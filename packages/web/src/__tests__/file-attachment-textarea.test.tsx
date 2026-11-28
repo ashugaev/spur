@@ -1,6 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { useRef } from "react";
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 import type * as fileAttachmentsModule from "@/lib/file-attachments";
