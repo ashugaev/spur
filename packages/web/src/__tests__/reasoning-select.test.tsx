@@ -68,6 +68,37 @@ describe("ReasoningSelect", () => {
 });
 
 describe("model capability revalidation", () => {
+  it.each(["claude", "opencode"] as const)(
+    "%s shows one catalog diagnostic while preserving optional discovery",
+    async (agent) => {
+      vi.stubGlobal(
+        "fetch",
+        vi
+          .fn()
+          .mockResolvedValue(Response.json({ error: "Catalog request failed" }, { status: 503 })),
+      );
+      const validity = vi.fn();
+      render(
+        <ModelReasoningField
+          agent={agent}
+          value={null}
+          onChange={vi.fn()}
+          carry={null}
+          spawnDefaults={{ model: null, worktree: false, loading: false, error: null }}
+          onValidityChange={validity}
+          reasoningLabel="Launch reasoning"
+          reasoningIntent={{ kind: "default-new" }}
+          onReasoningChange={vi.fn()}
+        />,
+      );
+      expect(await screen.findByRole("alert")).toHaveTextContent("Catalog request failed");
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      await waitFor(() =>
+        expect(validity).toHaveBeenLastCalledWith(agent === "opencode", "Catalog request failed"),
+      );
+    },
+  );
+
   it.each([
     { order: "catalog-first", supported: false },
     { order: "defaults-first", supported: false },
