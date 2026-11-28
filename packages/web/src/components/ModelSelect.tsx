@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FavoriteIcon } from "@/components/icons/FavoriteIcon";
 import { Skeleton } from "@/components/Skeleton";
+import { FormError } from "@/components/FormError";
 import { INPUT_CLASS } from "@/design/classes";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { useFavorites } from "@/hooks/useFavorites";
@@ -290,9 +291,7 @@ export function ModelSelect({
                 <Skeleton className="h-4 w-28" label="Loading models" />
               </div>
             ) : error ? (
-              <div className="px-2 py-2 text-label uppercase tracking-label text-[var(--color-status-error)]">
-                {error}
-              </div>
+              <FormError>{error}</FormError>
             ) : orderedModels.length === 0 ? (
               <div className="px-2 py-2 text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
                 No models

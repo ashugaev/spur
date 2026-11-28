@@ -146,11 +146,102 @@ function renderModal(mode: SpawnModalMode, overrides: Record<string, unknown> = 
     history: { entries: [], onSelect: vi.fn() },
     ...overrides,
   };
-  render(<SpawnModal {...props} />);
-  return { onSubmit, onClose };
+  const rendered = render(<SpawnModal {...props} />);
+  return {
+    onSubmit,
+    onClose,
+    rerenderMode: (next: SpawnModalMode) =>
+      rendered.rerender(<SpawnModal {...props} mode={next} />),
+  };
 }
 
 describe("SpawnModal", () => {
+  it("keeps the task before model and advanced settings in keyboard order", () => {
+    renderModal(spawnMode, { promptAriaLabel: "Task" });
+    const prompt = screen.getByRole("textbox", { name: "Task" });
+    const model = screen.getByRole("combobox", { name: "Spawn model" });
+    expect(prompt.compareDocumentPosition(model) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const settings = screen.getByRole("button", { name: /Settings/ });
+    expect(settings).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByLabelText("branch name")).not.toBeVisible();
+    fireEvent.click(settings);
+    expect(screen.getByLabelText("branch name")).toBeVisible();
+  });
+
+  it("retains advanced controls and user collapse across rerenders", () => {
+    const mode = { ...spawnMode, initialSettingsOpen: true } as SpawnModalMode;
+    const { rerenderMode } = renderModal(mode);
+    const branch = screen.getByLabelText("branch name");
+    expect(branch).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    rerenderMode({ ...mode, initialSettingsOpen: true } as SpawnModalMode);
+    expect(branch).toBeInTheDocument();
+    expect(branch).not.toBeVisible();
+  });
+
+  it("reveals a new settings error without stealing task focus", () => {
+    const { rerenderMode } = renderModal(spawnMode, {
+      promptAriaLabel: "Task",
+    });
+    const task = screen.getByRole("textbox", { name: "Task" });
+    task.focus();
+    rerenderMode({ ...spawnMode, settingsError: "workspace unavailable" } as SpawnModalMode);
+    expect(screen.getByRole("button", { name: /Settings/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(task).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
+    rerenderMode({ ...spawnMode, settingsError: "workspace unavailable" } as SpawnModalMode);
+    expect(screen.getByRole("button", { name: /Settings/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    rerenderMode({ ...spawnMode, settingsError: null } as SpawnModalMode);
+    rerenderMode({ ...spawnMode, settingsError: "second failure" } as SpawnModalMode);
+    expect(screen.getByRole("button", { name: /Settings/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
+  it("shows standard errors and associates the branch diagnostic", () => {
+    renderModal(
+      {
+        ...spawnMode,
+        branchInvalid: true,
+        branchDescriptionId: "branch-diagnostic",
+        branchNotesSlot: <div id="branch-diagnostic">Choose another branch</div>,
+      } as SpawnModalMode,
+      {
+        voice: makeVoiceInput({ voiceError: "Microphone denied" }),
+        error: { message: "Connection lost. Reconnect and retry.", onDismiss: vi.fn() },
+      },
+    );
+    expect(screen.getByLabelText("branch name")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText("branch name")).toHaveAttribute(
+      "aria-describedby",
+      "branch-diagnostic",
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(2);
+  });
+
+  it("does not create an empty settings disclosure for respawn", () => {
+    renderModal(respawnMode);
+    expect(screen.queryByRole("button", { name: /Settings/ })).not.toBeInTheDocument();
+  });
+
+  it("shows enabled Auto-close in the collapsed summary without expanding defaults", () => {
+    renderModal({
+      ...spawnMode,
+      selfDestruct: { value: true, onChange: vi.fn() },
+    } as SpawnModalMode);
+    expect(screen.getByRole("button", { name: /Settings.*Auto-close/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
   it.each([
     [spawnMode, "Spawn reasoning", "default-new"],
     [respawnMode, "Respawn reasoning", "clear"],
@@ -168,13 +259,14 @@ describe("SpawnModal", () => {
   );
   it("spawn mode renders project, workspace, self-destruct, steps, and prompt", () => {
     renderModal(spawnMode);
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
     expect(screen.getByLabelText("Spawn project")).toBeInTheDocument();
     expect(screen.getByLabelText("Agent")).toBeInTheDocument();
     expect(screen.getByLabelText("branch name")).toBeInTheDocument();
     expect(screen.getByLabelText("workspace mode")).toBeInTheDocument();
     expect(screen.getByLabelText("Plan")).toBeInTheDocument();
     expect(screen.getByLabelText("Auto-close session")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "+ Step" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add step" })).toBeInTheDocument();
   });
 
   it("insets the fullscreen mobile panel on all sides by the display safe area", () => {
@@ -231,6 +323,7 @@ describe("SpawnModal", () => {
         ],
       },
     });
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
     const select = screen.getByRole("combobox", { name: "Spawn session mode" });
     expect(select).toHaveValue("manager");
     fireEvent.change(select, { target: { value: "council" } });
@@ -251,14 +344,15 @@ describe("SpawnModal", () => {
     expect(screen.queryByLabelText("workspace mode")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Auto-close session")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("branch name")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "+ Step" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add step" })).not.toBeInTheDocument();
   });
 
   it("desk mode renders agent + model + branch + plan + steps but no project", () => {
     renderModal(deskMode);
+    fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
     expect(screen.getByLabelText("Agent")).toBeInTheDocument();
     expect(screen.getByLabelText("branch name")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "+ Step" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add step" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Spawn project")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Desk spawn model")).toBeInTheDocument();
     expect(screen.queryByLabelText("Spawn model")).not.toBeInTheDocument();
@@ -350,21 +444,20 @@ describe("SpawnModal", () => {
     expect(panel).not.toBeNull();
     expect(panel).toHaveClass("h-[100dvh]");
     expect(panel).toHaveClass("w-screen");
-    expect(panel).toHaveClass("sm:max-w-lg");
-    expect(panel).toHaveClass("sm:h-[calc(100dvh-2rem)]", "sm:max-h-[44rem]");
-    expect(document.querySelector("[data-spawn-modal-body]")).toHaveClass("overflow-hidden");
-    expect(document.querySelector("[data-spawn-modal-controls]")).toHaveClass(
+    expect(panel).toHaveClass("sm:max-w-[37.5rem]");
+    expect(panel).toHaveClass("sm:h-auto", "sm:max-h-[calc(100dvh-4rem)]");
+    expect(document.querySelector("[data-spawn-modal-body]")).toHaveClass(
       "overflow-y-auto",
       "overscroll-y-auto",
     );
     expect(screen.getByLabelText("Prompt input")).toHaveClass(
-      "min-h-[calc(6em+4rem+2px)]",
+      "min-h-[calc(6em+7.5rem+2px)]",
       "resize-none",
       "overflow-y-auto",
     );
   });
 
-  it("keeps optional controls in reachable auxiliary scrollers", () => {
+  it("keeps optional controls in the reachable modal body", () => {
     renderModal(
       {
         ...respawnMode,
@@ -374,11 +467,11 @@ describe("SpawnModal", () => {
       { voice: makeVoiceInput({ voiceError: "Voice failed" }) },
     );
 
-    const controls = document.querySelector("[data-spawn-modal-controls]");
+    const controls = document.querySelector("[data-spawn-modal-body]");
     const extras = document.querySelector("[data-spawn-modal-extras]");
     expect(controls).toHaveTextContent("Pull request warning");
     expect(extras).toHaveTextContent("Voice failed");
     expect(extras).toHaveTextContent("Startup images");
-    expect(extras).toHaveClass("overflow-y-auto", "overscroll-y-auto");
+    expect(controls).toHaveClass("overflow-y-auto", "overscroll-y-auto");
   });
 });

@@ -36,6 +36,12 @@ function openProjectMenu() {
   fireEvent.click(projectFilterButton());
 }
 
+function getWorkspaceMode(dialog: HTMLElement) {
+  const settings = within(dialog).getByRole("button", { name: /Settings/ });
+  if (settings.getAttribute("aria-expanded") === "false") fireEvent.click(settings);
+  return within(dialog).getByRole("combobox", { name: "workspace mode" });
+}
+
 vi.mock("next/font/google", () => ({
   JetBrains_Mono: () => ({ variable: "--font-jetbrains-mono" }),
 }));
@@ -852,6 +858,10 @@ describe("Dashboard project create/delete", () => {
     });
     expect(submitButton()).toBeDisabled();
     expect(within(dialog).getByText(/daemon unreachable/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: /Settings/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
 
     // Only a manual pick unblocks it, and only the user's own explicit
     // choice is what gets sent — never a guess.
@@ -1025,7 +1035,9 @@ describe("Dashboard project create/delete", () => {
       ),
     );
     expect(
-      await within(dialog).findByText("Branch preview failed. Token usage may still count."),
+      (
+        await within(dialog).findByText("Branch preview failed. Token usage may still count.")
+      ).closest('[role="alert"]'),
     ).toHaveAttribute("role", "alert");
     expect(within(dialog).getByText("Pre-flight tokens: 12")).toBeInTheDocument();
     expect(within(dialog).queryByText("Checking branch preview…")).not.toBeInTheDocument();
@@ -1124,7 +1136,7 @@ describe("Dashboard project create/delete", () => {
     // browser. The error banner's explicit "Use worktree" action is a real
     // <button>, so it always fires a click regardless of input modality and
     // regardless of whether the confirmed value matches what's shown.
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = getWorkspaceMode(dialog);
     expect(workspaceModeSelect).toHaveValue("worktree");
     fireEvent.click(within(dialog).getByRole("button", { name: "Use worktree" }));
 
@@ -1223,7 +1235,7 @@ describe("Dashboard project create/delete", () => {
     // Escape keydown: that bubbles to the modal's own window-level Escape
     // handler in jsdom, closing the whole modal — a real native <select>
     // popup's dismissal is opaque to the page and never does that.)
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = getWorkspaceMode(dialog);
     expect(workspaceModeSelect).toHaveValue("worktree");
     fireEvent.mouseDown(workspaceModeSelect);
     fireEvent.blur(workspaceModeSelect);
@@ -1420,7 +1432,7 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = getWorkspaceMode(dialog);
     // The restored draft (workspaceMode: "worktree") agrees with the
     // initial project's ("api") own resolved default, so this alone doesn't
     // distinguish the bug.
@@ -1561,7 +1573,7 @@ describe("Dashboard project create/delete", () => {
 
     expect(within(dialog).getByRole("combobox", { name: "Spawn project" })).toHaveValue("web");
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = getWorkspaceMode(dialog);
     await waitFor(() => {
       expect(workspaceModeSelect).toHaveValue("shared");
     });
@@ -1628,8 +1640,7 @@ describe("Dashboard project create/delete", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: "Spawn Session" })[0]);
     let dialog = screen.getByRole("dialog");
-    const workspaceModeSelect = () =>
-      within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = () => getWorkspaceMode(dialog);
     await waitFor(() => {
       expect(workspaceModeSelect()).toHaveValue("worktree");
     });
@@ -1753,7 +1764,7 @@ describe("Dashboard project create/delete", () => {
 
     expect(within(dialog).getByRole("combobox", { name: "Spawn project" })).toHaveValue("web");
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = getWorkspaceMode(dialog);
     await waitFor(() => {
       expect(workspaceModeSelect).toHaveValue("shared");
     });
@@ -1858,7 +1869,7 @@ describe("Dashboard project create/delete", () => {
       target: { value: "Do the thing" },
     });
 
-    const workspaceModeSelect = within(dialog).getByRole("combobox", { name: "workspace mode" });
+    const workspaceModeSelect = getWorkspaceMode(dialog);
     const projectSelect = within(dialog).getByRole("combobox", { name: "Spawn project" });
     await waitFor(() => {
       expect(workspaceModeSelect).toHaveValue("worktree");

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useRef } from "react";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 import type * as fileAttachmentsModule from "@/lib/file-attachments";
@@ -22,6 +23,7 @@ function HostedTextarea(props: {
   onAddFiles?: (files: FileList | File[] | null) => void;
   voice?: UseVoiceInput;
   adaptiveHeight?: boolean;
+  toolbar?: ReactNode;
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   return (
@@ -36,6 +38,7 @@ function HostedTextarea(props: {
       textareaRef={ref}
       value={props.value}
       voice={props.voice}
+      toolbar={props.toolbar}
     />
   );
 }
@@ -68,6 +71,22 @@ function makeVoiceInput(overrides: Partial<UseVoiceInput> = {}): UseVoiceInput {
 describe("FileAttachmentTextarea", () => {
   beforeEach(() => {
     filesFromDataTransferMock.mockReset();
+  });
+
+  it("keeps optional composer tools alongside attachment and voice actions", () => {
+    render(
+      <HostedTextarea
+        onChange={vi.fn()}
+        value="Task"
+        voice={makeVoiceInput()}
+        toolbar={<button type="button">History tool</button>}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "History tool" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start voice recording" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear composer" }));
+    expect(screen.getByRole("button", { name: "History tool" })).toBeVisible();
   });
 
   it.each([
