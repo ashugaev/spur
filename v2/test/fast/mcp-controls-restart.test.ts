@@ -24,11 +24,28 @@ interface StartupDiagnostic {
   close?: { code: number | null; signal: NodeJS.Signals | null };
 }
 
-function waitForOwnedReadiness(owned: ChildProcess, diagnostic: StartupDiagnostic): Promise<void> {
+function waitForOwnedReadiness(
+  owned: ChildProcess,
+  diagnostic: StartupDiagnostic,
+  observe?: (stage: "importing-server" | "starting-server" | "ready") => void,
+  timeoutDetail?: () => string,
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const fail = (reason: string) => reject(new Error(`${reason}: ${JSON.stringify(diagnostic)}`));
-    const timer = setTimeout(() => fail("Owned daemon startup timeout"), 15000);
+    const timer = setTimeout(
+      () => fail(`Owned daemon startup timeout${timeoutDetail ? `: ${timeoutDetail()}` : ""}`),
+      15000,
+    );
     owned.on("message", (message: unknown) => {
+      if (
+        message &&
+        typeof message === "object" &&
+        "pid" in message &&
+        message.pid === owned.pid &&
+        "startupStage" in message &&
+        (message.startupStage === "importing-server" || message.startupStage === "starting-server")
+      )
+        observe?.(message.startupStage);
       if (!message || typeof message !== "object" || !("stage" in message)) return;
       if (message.stage === "bootstrap" || message.stage === "imports-complete") {
         diagnostic.stage = message.stage;
@@ -40,6 +57,7 @@ function waitForOwnedReadiness(owned: ChildProcess, diagnostic: StartupDiagnosti
         message.pid === owned.pid
       ) {
         diagnostic.stage = "ready";
+        observe?.("ready");
         clearTimeout(timer);
         resolve();
       }
@@ -271,6 +289,7 @@ it("restarts only an owned backend, retains session/history/queue/wake and resol
   let generation = 0;
   let startup: Promise<void>;
   const childOutput: string[] = [];
+  const startupObservations: { generation: number; stage: string; elapsedMs: number }[] = [];
   const childExits: {
     pid: number | undefined;
     code: number | null;
@@ -278,7 +297,18 @@ it("restarts only an owned backend, retains session/history/queue/wake and resol
   }[] = [];
   const startupDiagnostics: StartupDiagnostic[] = [];
   const startChild = (): Promise<void> => {
-    generation++;
+    const ownedGeneration = ++generation;
+    const startedAt = Date.now();
+    let startupStage = "awaiting-fixture";
+    const observe = (stage: string) => {
+      startupStage = stage;
+      startupObservations.push({
+        generation: ownedGeneration,
+        stage,
+        elapsedMs: Date.now() - startedAt,
+      });
+    };
+    observe("awaiting-fixture");
     const owned = spawn(process.execPath, ["--import", tsx, fixture, config], {
       cwd: root,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -294,9 +324,15 @@ it("restarts only an owned backend, retains session/history/queue/wake and resol
         void startup.catch(() => undefined);
       }
     });
-    const diagnostic: StartupDiagnostic = { generation, stage: "spawned" };
+    const diagnostic: StartupDiagnostic = { generation: ownedGeneration, stage: "spawned" };
     startupDiagnostics.push(diagnostic);
-    return waitForOwnedReadiness(owned, diagnostic);
+    return waitForOwnedReadiness(
+      owned,
+      diagnostic,
+      observe,
+      () =>
+        `generation=${ownedGeneration}, last-observed-stage=${startupStage}, elapsedMs=${Date.now() - startedAt}, exitCode=${owned.exitCode}, signal=${owned.signalCode}`,
+    );
   };
   vi.stubEnv("SPUR_DISABLE_AUTOSTART", "1");
   vi.stubEnv("SPUR_MCP_TUNNEL_ENV_FILE", join(home, "absent-tunnel.env"));
@@ -334,6 +370,9 @@ it("restarts only an owned backend, retains session/history/queue/wake and resol
     sentinel = await paneIdentity();
     startup = startChild();
     await startup;
+    const initialInfo = await fetch(`http://127.0.0.1:${daemonPort}/info`);
+    expect(initialInfo.status).toBe(200);
+    expect(await initialInfo.json()).toMatchObject({ pid: child?.pid });
     host = await startMcpHttp(config);
     const first = await connect();
     const before = await first.callTool({ name: "mcp_status", arguments: {} });
@@ -498,6 +537,7 @@ it("restarts only an owned backend, retains session/history/queue/wake and resol
     const sourceAfter = await sourceSnapshot();
     Object.assign(evidence, {
       childOutput,
+      startupObservations,
       childExits,
       startupDiagnostics,
       sourceBefore,
