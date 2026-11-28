@@ -862,6 +862,8 @@ describe("Dashboard project create/delete", () => {
       "aria-expanded",
       "true",
     );
+    expect(within(dialog).getByText("Base branch")).toBeVisible();
+    expect(within(dialog).getByRole("textbox", { name: "Base branch" })).toBeVisible();
 
     // Only a manual pick unblocks it, and only the user's own explicit
     // choice is what gets sent — never a guess.

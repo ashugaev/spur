@@ -3297,15 +3297,18 @@ export function Dashboard() {
                 ) : null,
                 baseBranchSlot:
                   spawnWorkspaceMode === "worktree" ? (
-                    <input
-                      aria-label="Base branch"
-                      className={`w-full ${INPUT_CLASS}`}
-                      onChange={(event) => {
-                        setSpawnDefaultBranch(event.target.value);
-                      }}
-                      placeholder="Base branch"
-                      value={spawnDefaultBranch}
-                    />
+                    <label className="flex min-w-0 flex-col gap-1 text-label text-[var(--color-text-secondary)]">
+                      <span className="font-bold uppercase">Base branch</span>
+                      <input
+                        aria-label="Base branch"
+                        className={`w-full ${INPUT_CLASS}`}
+                        onChange={(event) => {
+                          setSpawnDefaultBranch(event.target.value);
+                        }}
+                        placeholder="Base branch"
+                        value={spawnDefaultBranch}
+                      />
+                    </label>
                   ) : null,
               }}
               onAddFiles={addSpawnFiles}
