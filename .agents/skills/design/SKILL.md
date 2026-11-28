@@ -9,8 +9,8 @@ COMPLETENESS: before implementation, including imported Claude Design.
 
   Compare current product/code with design; map scenarios/states to design coverage in design-spec.md.
   Cover conditions, transitions, dependencies, errors, loading, empty, disabled, variants and responsive layouts.
-  Send gaps to design agent for revision and user as missing-behavior report.
-  Recheck revisions before implementation; never silently remove or invent behavior.
+  Require received design to depict every current in-scope feature/state before dependent implementation; send omissions to design agent for drawing and user as gap report.
+  Recheck revisions; never invent missing elements/states/behavior or claim implemented code as received design.
 
 PREVIEW
 
@@ -32,10 +32,12 @@ HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
                     Approval status: pending or approved by user @ <ISO>;
                     approval message/scope; Telegram evidence or none: no channel
   *.html           preview
+  discrepancies.md maintain gap register: ID, evidence, status; retain closed entries
 
 APPROVAL
 
-  Ask in session chat: screenshot plus one line, no before/after restatement; typed reply counts.
+  Count supplied Claude Design plus implementation request as approval for matching scope/design system/behavior; never re-ask.
+  Without matching approval, ask in session chat: screenshot plus one line, no before/after restatement; typed reply counts.
   Mirror through `telegram` to authorized recipient when connected: attach screenshot, never substitute link; follow agent-protocol.md.
   Missing channel never blocks; matching prior approval counts, screenshot capture/delivery still required.
   Return APPROVED or PENDING_APPROVAL; manager owns wait/revisions.
