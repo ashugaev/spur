@@ -87,7 +87,7 @@ export function FileAttachmentTextarea({
       ) : null}
 
       <div
-        className={`pointer-events-none absolute inset-x-2 ${toolbar ? "bottom-12" : "bottom-2"} flex items-end justify-between gap-2`}
+        className={`pointer-events-none absolute inset-x-2 ${toolbar ? "bottom-14" : "bottom-2"} flex items-end justify-between gap-2`}
       >
         <div
           className={`pointer-events-auto flex min-w-0 ${toolbar ? "w-full" : "max-w-[calc(100%-6rem)]"} gap-1.5 overflow-x-auto`}
