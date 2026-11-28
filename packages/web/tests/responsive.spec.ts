@@ -106,6 +106,8 @@ test.describe("R1: Mobile viewport", () => {
     await page.getByRole("button", { name: /spawn session/i }).click();
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
     await page.getByPlaceholder("Prompt...").fill("Keep mobile draft");
+    const settings = page.getByRole("button", { name: /^settings\b/i });
+    await settings.click();
     await page.getByLabel("branch name").fill("feature/mobile-draft");
     await page.getByLabel("Plan").check();
     await expect.poll(() => settledPreflights).toBe(1);
@@ -115,6 +117,7 @@ test.describe("R1: Mobile viewport", () => {
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect.poll(() => settledPreflights).toBe(1);
     await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep mobile draft");
+    await expect(settings).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
     await page.getByRole("button", { name: "Close" }).click();
 
@@ -122,6 +125,7 @@ test.describe("R1: Mobile viewport", () => {
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect.poll(() => settledPreflights).toBe(2);
     await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep mobile draft");
+    await expect(settings).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByLabel("branch name")).toHaveValue("feature/mobile-draft");
     await expect(page.getByLabel("Plan")).toBeChecked();
   });
