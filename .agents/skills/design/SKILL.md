@@ -5,7 +5,15 @@ description: Prepare proposed UI screenshots and approval evidence before visibl
 
 DESIGN: workflow in docs/design-workflow.md.
 
-COMPLETENESS: before implementation, including imported Claude Design.
+SUPPLIED DESIGN
+
+  Treat supplied design as highest visual authority. Reproduce it pixel-perfect across in-scope states.
+  Never adapt supplied design to existing components, tokens or conventions.
+  Download original into handoff artifacts. Verify it came from the operator-supplied source. Record source URL or attachment ID, downloaded filename and verification evidence in design-spec.md.
+  Require original before implementation. Reject locally authored substitutes as evidence of source design.
+  Compare preview and implementation screenshots with original at matching viewport, theme and state. Record visual results in design-spec.md. Passing tests alone cannot establish fidelity.
+
+COMPLETENESS: before implementation.
 
   Compare current product/code with design; map scenarios/states to design coverage in design-spec.md.
   Cover conditions, transitions, dependencies, errors, loading, empty, disabled, variants and responsive layouts.
@@ -14,16 +22,15 @@ COMPLETENESS: before implementation, including imported Claude Design.
 
 PREVIEW
 
-  Load design-system and supplied design system; check tokens, components, typography, layout and states.
-  Report conflicts between supplied system and repository rules; never choose silently.
-  Render with existing components/tokens in isolated sidecar or local HTML.
+  Resolve conflicts through design-system SOURCE OF TRUTH.
+  Render in isolated sidecar or local HTML.
   Save screenshot before implementation; keep preview code in artifacts.
 
 CONTRAST: every action and label, both themes.
 
   Measure rendered/computed colors against composited backgrounds, including images/overlays.
   Thresholds and token fixes: design-system references/contrast.md.
-  Fix failures before handoff.
+  Route supplied-design contrast conflicts through design-system SOURCE OF TRUTH. Fix other failures before handoff.
 
 HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
 

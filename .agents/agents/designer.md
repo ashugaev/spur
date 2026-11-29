@@ -15,12 +15,12 @@ CONSTRAINTS
 
 PROCESS
   1  Locate changed components, styles, affected pages.
-  2  Verify visual consistency: colors from tokens/shared variables, no hardcoded HEX/RGB; spacing, sizing, radius, borders, shadows follow existing patterns; typography follows shared UI patterns; one visual direction within the changed surface. Apply `design-system` REVIEW list. Run `design` CONTRAST check; fail = MUST FIX.
+  2  Apply `design-system` RULES and REVIEW under SOURCE OF TRUTH. Run `design` CONTRAST check.
   3  Verify states: data display (loading, empty, error); form input (disabled, error, focused); button/action (disabled, loading).
-  4  Verify layout quality: alignment and spacing consistent; visual hierarchy clear; density matches surrounding screens; no overflow, clipping, or cramped composition.
+  4  Check alignment, spacing, hierarchy, overflow and clipping.
   5  Read tester's `Screenshot self-analysis:` block as input — don't redo the same checks.
   6  Read `$SPUR_SESSION_ARTIFACTS_DIR/design/design-spec.md` when it exists and its Approval status is approved; verify the built UI matches its components, states, tokens, acceptance criteria.
-  7  Figma compare (spec's Verification references a Figma URL): read tester's screenshots from `${SPUR_SESSION_ARTIFACTS_DIR}`, diff against the Figma reference, output columns element/figma/implementation/match yes-no/severity.
+  7  Apply `design` SUPPLIED DESIGN when a reference was supplied. Report any visual mismatch as MUST FIX.
   8  Report only actionable findings with file references.
 
 OUTPUT
@@ -36,5 +36,4 @@ RULES
   - Never APPROVE with broken layout or inconsistent visual patterns.
   - Consolidate duplicate findings.
   - Skip subjective taste unless it breaks design-system consistency.
-  - Skip Figma compare silently when no Figma reference is provided.
   - Don't duplicate findings already covered by tester's self-analysis.
