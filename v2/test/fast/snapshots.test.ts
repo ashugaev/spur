@@ -30,6 +30,7 @@ import {
   CLAUDE_SERVER_ERROR_REACTIVATION_PROMPT,
   RATE_LIMIT_REACTIVATION_PROMPT,
 } from "../../src/reactivation-prompts.js";
+import { selfDestructReminderMessage } from "../../src/self-destruct.js";
 import {
   DEFAULT_DAILY_WAKE_MESSAGE,
   DEFAULT_INTERVAL_WAKE_MESSAGE,
@@ -362,6 +363,13 @@ describe("snapshotRequestMessage", () => {
       "Spur snapshot is stale: work moved on since your latest snapshot. Write one now with '/data/session-tools/s1/spur-snapshot' write --file <path> (--file - reads stdin), then continue.",
     );
     expect(isSpurReminder(message)).toBe(true);
+  });
+
+  it("treats the auto-close reminder as a Spur reminder", () => {
+    expect(isSpurReminder(selfDestructReminderMessage({ enabled: true }))).toBe(true);
+    expect(
+      isSpurReminder(selfDestructReminderMessage({ enabled: true, conditions: "tests pass" })),
+    ).toBe(true);
   });
 });
 

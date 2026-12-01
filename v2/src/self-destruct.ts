@@ -6,6 +6,8 @@ export const SELF_DESTRUCT_TOOL_NAME = "spur-self-destruct";
 // guarded by the drift test in test/fast/self-destruct.test.ts.
 export const DEFAULT_SELF_DESTRUCT_CONDITION = "every objective in the task prompt is done";
 const SELF_DESTRUCT_INSTRUCTIONS_MARKER = "\nSelf-destruct:\n-";
+const SELF_DESTRUCT_COMMAND = `"$SPUR_SESSION_TOOL_DIR/${SELF_DESTRUCT_TOOL_NAME}"`;
+export const SELF_DESTRUCT_REMINDER_PREFIX = "Spur auto-close:";
 
 export function normalizeSelfDestructConfig(value: unknown): SelfDestructConfig | undefined {
   if (value === undefined) {
@@ -43,6 +45,11 @@ export function withSelfDestructInstructions(
   return `${prompt}
 
 Self-destruct:
-- When ${condition}, run \`"$SPUR_SESSION_TOOL_DIR/${SELF_DESTRUCT_TOOL_NAME}"\`.
+- When ${condition}, run \`${SELF_DESTRUCT_COMMAND}\`.
 - This closes and removes the temporary Spur agent session. Run it only after the condition above is satisfied.`;
+}
+
+export function selfDestructReminderMessage(config: SelfDestructConfig): string {
+  const condition = config.conditions ?? DEFAULT_SELF_DESTRUCT_CONDITION;
+  return `${SELF_DESTRUCT_REMINDER_PREFIX} you declared the task completed. If ${condition}, run \`${SELF_DESTRUCT_COMMAND}\` to close this session. Otherwise keep working.`;
 }
