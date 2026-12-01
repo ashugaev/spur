@@ -22,6 +22,7 @@ import { SessionLoadState, type SessionLoadFailure } from "@/components/SessionL
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { InputHistoryButton } from "@/components/InputHistory";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
+import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { artifactUrl, useSessionActionDialogs } from "@/components/SessionActionDialogs";
 import { TitleEditDialog } from "@/components/TitleEditDialog";
@@ -124,6 +125,7 @@ import {
   hasServiceProblems,
   isGithubPrCheckUnavailablePayload,
   isOpenPrActionRequiredPayload,
+  isQuotaBlockedPayload,
   isRestorable,
   isSessionNotRestorablePayload,
   isTokenBudgetBlocked,
@@ -133,6 +135,7 @@ import {
   type DashboardSession,
   type GithubPrCheckUnavailablePayload,
   type OpenPrAction,
+  type QuotaBlockedPayload,
   type OpenPrActionRequiredPayload,
   type SpurSidecarPortConflict,
   type SpurSidecarPortConflictCandidate,
@@ -1750,6 +1753,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     body?: Record<string, unknown>;
     payload: GithubPrCheckUnavailablePayload;
   } | null>(null);
+  const [quotaOverride, setQuotaOverride] = useState<{
+    action: "send" | "restore" | "reopen";
+    body?: Record<string, unknown>;
+    payload: QuotaBlockedPayload;
+  } | null>(null);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
@@ -2230,6 +2238,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           setPrCheckUnavailable({ action, body, payload });
           return false;
         }
+        if (
+          (action === "send" || action === "restore" || action === "reopen") &&
+          isQuotaBlockedPayload(payload)
+        ) {
+          setQuotaOverride({ action, body, payload });
+          return false;
+        }
         if (action === "restore" && isSessionNotRestorablePayload(payload)) {
           if (session) actionDialogs.openRecover(session, payload);
           setError(null);
@@ -2345,6 +2360,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (done) {
       setPrCheckUnavailable(null);
     }
+  };
+
+  const handleQuotaOverride = async () => {
+    if (!quotaOverride) return;
+    const done = await handleAction(
+      quotaOverride.action,
+      { ...(quotaOverride.body ?? {}), forceQuota: true },
+      { skipKillConfirm: true },
+    );
+    if (done) setQuotaOverride(null);
   };
 
   const handlePrCheckRetry = async () => {
@@ -4007,6 +4032,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               onAction={(action) => void handleOpenPrAction(action)}
               onCancel={() => setOpenPrAction(null)}
               payload={openPrAction.payload}
+            />
+          ) : null}
+          {quotaOverride ? (
+            <QuotaOverrideDialog
+              busy={busyAction === quotaOverride.action}
+              onCancel={() => setQuotaOverride(null)}
+              onConfirm={() => void handleQuotaOverride()}
+              payload={quotaOverride.payload}
+              verb={QUOTA_OVERRIDE_VERBS[quotaOverride.action]}
             />
           ) : null}
           {prCheckUnavailable ? (

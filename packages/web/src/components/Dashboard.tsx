@@ -24,6 +24,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { CloseIcon } from "@/components/icons/CloseIcon";
 import { FiltersModal } from "@/components/FiltersModal";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
+import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { SpawnModal } from "@/components/SpawnModal";
 import { TerminalModal } from "@/components/TerminalModal";
@@ -99,6 +100,8 @@ import {
   type UpdateProjectRequest,
   type UpdateProjectResponse,
   type WorkspaceMode,
+  type QuotaBlockedPayload,
+  isQuotaBlockedPayload,
 } from "@/lib/types";
 import { TagsContext, type TagChange } from "@/components/TagsContext";
 import { useBackendConnection } from "@/lib/backend-connection-context";
@@ -1133,6 +1136,13 @@ export function Dashboard() {
   } | null>(null);
   const [prCheckUnavailableBusy, setPrCheckUnavailableBusy] =
     useState<typeof prCheckUnavailable>(null);
+  const [quotaOverride, setQuotaOverride] = useState<{
+    action: "restore" | "reopen";
+    session: DashboardSession;
+    body: Record<string, unknown>;
+    payload: QuotaBlockedPayload;
+  } | null>(null);
+  const [quotaOverrideBusy, setQuotaOverrideBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [spawnProjectId, setSpawnProjectId] = useState("");
@@ -1189,6 +1199,9 @@ export function Dashboard() {
   const spawnAttachmentReadsRef = useRef({ pending: 0 });
   const [spawnAttachmentsPending, setSpawnAttachmentsPending] = useState(false);
   const [spawnError, setSpawnError] = useState<string | null>(null);
+  /** The spawnError text of an account_cooldown refusal; that error offers Create anyway. */
+  const [spawnQuotaError, setSpawnQuotaError] = useState<string | null>(null);
+  const [spawnForcing, setSpawnForcing] = useState(false);
   const resetSpawnAttachments = useCallback(() => {
     spawnAttachmentReadsRef.current = { pending: 0 };
     spawnAttachmentsRef.current = [];
@@ -2133,7 +2146,7 @@ export function Dashboard() {
     };
   }, [spawnProjectId, normalizedBranchPreview]);
 
-  const handleSpawn = async () => {
+  const handleSpawn = async (forceQuota = false) => {
     const nextProjectId = spawnProjectId.trim();
     const nextPrompt = spawnPrompt.trim();
     if (!nextProjectId || spawningRef.current || spawnAttachmentReadsRef.current.pending > 0)
@@ -2141,7 +2154,9 @@ export function Dashboard() {
 
     spawningRef.current = true;
     setSpawning(true);
-    setSpawnError(null);
+    setSpawnForcing(forceQuota);
+    // A forced retry keeps the refusal row visible while it runs.
+    if (!forceQuota) setSpawnError(null);
     try {
       await spawnPreflightOwnerRef.current.queue;
       if (!spawnPreflightBatchIdRef.current) {
@@ -2171,12 +2186,16 @@ export function Dashboard() {
       const response = await fetch("/api/spawn", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
         handleSpawnBatchConflict(nextProjectId, response.status, failure);
-        throw new Error(responseErrorMessage(failure, "Failed to spawn Spur session"));
+        const message = responseErrorMessage(failure, "Failed to spawn Spur session");
+        setSpawnQuotaError(
+          isQuotaBlockedPayload(failure) && failure.code === "account_cooldown" ? message : null,
+        );
+        throw new Error(message);
       }
       spawnHistory.saveEntry(nextPrompt);
       const session = (await response.json()) as SpurSessionView;
@@ -2218,6 +2237,7 @@ export function Dashboard() {
     } finally {
       spawningRef.current = false;
       setSpawning(false);
+      setSpawnForcing(false);
     }
   };
 
@@ -2506,6 +2526,12 @@ export function Dashboard() {
           actionDialogs.openRecover(session, payload);
           return false;
         }
+        if ((action === "restore" || action === "reopen") && isQuotaBlockedPayload(payload)) {
+          await reconcileAttempt(owner);
+          if (!lifecycleRef.current.isCurrent(owner)) return false;
+          setQuotaOverride({ action, session, body, payload });
+          return false;
+        }
         if (action === "kill" && isOpenPrActionRequiredPayload(payload)) {
           await reconcileAttempt(owner);
           if (!lifecycleRef.current.isCurrent(owner)) return false;
@@ -2722,6 +2748,21 @@ export function Dashboard() {
     }
   };
 
+  const handleQuotaOverride = async () => {
+    if (!quotaOverride || quotaOverrideBusy) return;
+    const dialog = quotaOverride;
+    setQuotaOverrideBusy(true);
+    try {
+      const done = await handleSessionTransition(dialog.session, dialog.action, {
+        ...dialog.body,
+        forceQuota: true,
+      });
+      if (done) setQuotaOverride((current) => (current === dialog ? null : current));
+    } finally {
+      setQuotaOverrideBusy(false);
+    }
+  };
+
   const handlePrCheckUnavailable = async (options: { skipPrCheck?: true }) => {
     if (!prCheckUnavailable) return;
     const dialog = prCheckUnavailable;
@@ -2843,7 +2884,14 @@ export function Dashboard() {
         !event.shiftKey &&
         ((event.ctrlKey && !event.metaKey) || (event.metaKey && !event.ctrlKey));
       if (!exactFindShortcut || event.isComposing) return;
-      if (spawnOpen || newProjectOpen || terminalSession || openPrAction || prCheckUnavailable)
+      if (
+        spawnOpen ||
+        newProjectOpen ||
+        terminalSession ||
+        openPrAction ||
+        prCheckUnavailable ||
+        quotaOverride
+      )
         return;
 
       const target = event.target;
@@ -2865,7 +2913,7 @@ export function Dashboard() {
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [newProjectOpen, openPrAction, prCheckUnavailable, spawnOpen, terminalSession]);
+  }, [newProjectOpen, openPrAction, prCheckUnavailable, quotaOverride, spawnOpen, terminalSession]);
 
   return (
     <TagsContext.Provider value={tagsContextValue}>
@@ -3335,7 +3383,19 @@ export function Dashboard() {
               }}
               error={
                 spawnError
-                  ? { message: spawnError, onDismiss: () => setSpawnError(null) }
+                  ? {
+                      message: spawnError,
+                      onDismiss: () => setSpawnError(null),
+                      ...(spawnError === spawnQuotaError
+                        ? {
+                            action: {
+                              label: "Create anyway",
+                              onClick: () => void handleSpawn(true),
+                              busy: spawnForcing,
+                            },
+                          }
+                        : {}),
+                    }
                   : undefined
               }
               onSubmit={() => void handleSpawn()}
@@ -3423,6 +3483,15 @@ export function Dashboard() {
               onAction={(action) => void handleOpenPrAction(action)}
               onCancel={() => setOpenPrAction(null)}
               payload={openPrAction.payload}
+            />
+          ) : null}
+          {quotaOverride ? (
+            <QuotaOverrideDialog
+              busy={quotaOverrideBusy}
+              onCancel={() => setQuotaOverride(null)}
+              onConfirm={() => void handleQuotaOverride()}
+              payload={quotaOverride.payload}
+              verb={QUOTA_OVERRIDE_VERBS[quotaOverride.action]}
             />
           ) : null}
           {prCheckUnavailable ? (

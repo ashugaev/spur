@@ -128,6 +128,18 @@ function ProviderSection({
     },
   });
 
+  const clearLimitMutation = useMutation<unknown, Error, string>({
+    mutationFn: (id) =>
+      postAuthJson(
+        `/api/auth-accounts/${encodeURIComponent(id)}/clear-limit`,
+        "POST",
+        {},
+        `Failed to clear ${name} usage limit`,
+      ),
+    ...errorHandlers,
+    onSettled: () => void refresh(),
+  });
+
   const addMutation = useMutation<{ id: string; createdAt: string }, Error>({
     mutationFn: async () => {
       const result = (await postAuthJson(
@@ -154,7 +166,12 @@ function ProviderSection({
 
   const defaultId = pool?.defaultAccountId ?? null;
   const rotating = poolMutation.isPending && "autoRotate" in (poolMutation.variables ?? {});
-  const busy = poolMutation.isPending || removeMutation.isPending || addMutation.isPending;
+  const busy =
+    poolMutation.isPending ||
+    removeMutation.isPending ||
+    addMutation.isPending ||
+    clearLimitMutation.isPending;
+  const clearingId = clearLimitMutation.isPending ? clearLimitMutation.variables : null;
 
   return (
     <section className="flex flex-col gap-1" data-testid={`auth-section-${provider}`}>
@@ -258,8 +275,26 @@ function ProviderSection({
                   className="flex flex-col items-end text-[var(--color-text-secondary)]"
                   title={quota?.title || undefined}
                 >
-                  {quota ? <span>{quota.left}</span> : null}
+                  {quota ? (
+                    <span
+                      className={quota.limited ? "text-[var(--color-status-attention)]" : undefined}
+                    >
+                      {quota.left}
+                    </span>
+                  ) : null}
                   {quota?.resets ? <span>{quota.resets}</span> : null}
+                  {account.limited ? (
+                    <button
+                      aria-busy={clearingId === account.id || undefined}
+                      aria-label={`Clear usage limit of ${account.displayName}`}
+                      className={`${SECONDARY_BUTTON_CLASS} mt-1`}
+                      disabled={busy}
+                      type="button"
+                      onClick={() => clearLimitMutation.mutate(account.id)}
+                    >
+                      <BusyContent busy={clearingId === account.id}>Clear limit</BusyContent>
+                    </button>
+                  ) : null}
                 </span>
                 <span className="flex justify-center">
                   {account.status !== "ready" ? (

@@ -6,6 +6,7 @@ import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { ModelReasoningField } from "@/components/ModelReasoningField";
+import { QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { RecoverActionDialog } from "@/components/RecoverActionDialog";
 import { SpawnModal } from "@/components/SpawnModal";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
@@ -17,7 +18,12 @@ import {
   mergeAttachmentsWithinLimit,
   type FileAttachment,
 } from "@/lib/file-attachments";
-import { errorMessage, readApiErrorMessage } from "@/lib/json-payload";
+import {
+  errorMessage,
+  readApiErrorMessage,
+  readResponsePayload,
+  responseErrorMessage,
+} from "@/lib/json-payload";
 import {
   initialReasoningIntent,
   serializeReasoningIntent,
@@ -31,9 +37,11 @@ import {
   PRIMARY_SUBMIT_HINT,
 } from "@/lib/submit-hotkeys";
 import {
+  isQuotaBlockedPayload,
   isTerminalSession,
   toDashboardSession,
   type DashboardSession,
+  type QuotaBlockedPayload,
   type SessionNotRestorablePayload,
   type SpurSessionView,
 } from "@/lib/types";
@@ -167,6 +175,10 @@ export function useSessionActionDialogs({
   const [deskSpawnSteps, setDeskSpawnSteps] = useState<{ id: number; value: string }[]>([]);
   const [deskSpawnAttachments, setDeskSpawnAttachments] = useState<FileAttachment[]>([]);
   const [deskSpawning, setDeskSpawning] = useState(false);
+  /** account_cooldown refusal text shown in the desk modal with Create anyway. */
+  const [deskSpawnQuotaError, setDeskSpawnQuotaError] = useState<string | null>(null);
+  const [deskSpawnForcing, setDeskSpawnForcing] = useState(false);
+  const [respawnQuotaPayload, setRespawnQuotaPayload] = useState<QuotaBlockedPayload | null>(null);
   const deskSpawningRef = useRef(false);
   const deskSpawnPromptRef = useRef<HTMLTextAreaElement>(null);
   const deskSpawnStepIdRef = useRef(0);
@@ -300,6 +312,7 @@ export function useSessionActionDialogs({
     setDeskSpawnPlanMode(false);
     setDeskSpawnSteps([]);
     setDeskSpawnAttachments([]);
+    setDeskSpawnQuotaError(null);
     setDeskSpawnOpen(true);
   };
 
@@ -330,7 +343,7 @@ export function useSessionActionDialogs({
     await openRespawn(target);
   };
 
-  const handleRespawn = async () => {
+  const handleRespawn = async (forceQuota = false) => {
     if (respawningRef.current || !session || !respawnAgent) return;
     const target = session;
     const agent = respawnAgent;
@@ -351,13 +364,19 @@ export function useSessionActionDialogs({
       const response = await fetch(`/api/sessions/${encodeURIComponent(target.id)}/respawn`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
       });
       if (!response.ok) {
-        throw new Error(await readApiErrorMessage(response, "Failed to respawn session"));
+        const failure = await readResponsePayload(response);
+        if (isQuotaBlockedPayload(failure)) {
+          setRespawnQuotaPayload(failure);
+          return;
+        }
+        throw new Error(responseErrorMessage(failure, "Failed to respawn session"));
       }
       const data = (await response.json()) as SpurSessionView;
       respawnHistory.saveEntry(nextPrompt);
+      setRespawnQuotaPayload(null);
       setRespawnOpen(false);
       onCreated(data);
     };
@@ -441,11 +460,12 @@ export function useSessionActionDialogs({
     }
   };
 
-  const handleDeskSpawn = async () => {
+  const handleDeskSpawn = async (forceQuota = false) => {
     if (!session || deskSpawningRef.current) return;
     const nextPrompt = deskSpawnPrompt.trim();
     deskSpawningRef.current = true;
     setDeskSpawning(true);
+    setDeskSpawnForcing(forceQuota);
     try {
       const payload = buildDeskSpawnPayload(
         {
@@ -464,13 +484,21 @@ export function useSessionActionDialogs({
       const response = await fetch("/api/spawn", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
       });
       if (!response.ok) {
-        throw new Error(await readApiErrorMessage(response, "Failed to spawn desk agent"));
+        const failure = await readResponsePayload(response);
+        const message = responseErrorMessage(failure, "Failed to spawn desk agent");
+        // A cooldown refusal stays in the modal with Create anyway; other errors toast.
+        if (isQuotaBlockedPayload(failure) && failure.code === "account_cooldown") {
+          setDeskSpawnQuotaError(message);
+          return;
+        }
+        throw new Error(message);
       }
       const created = (await response.json()) as SpurSessionView;
       deskSpawnHistory.saveEntry(nextPrompt);
+      setDeskSpawnQuotaError(null);
       setDeskSpawnOpen(false);
       onCreated(created);
     } catch (deskError) {
@@ -478,6 +506,7 @@ export function useSessionActionDialogs({
     } finally {
       deskSpawningRef.current = false;
       setDeskSpawning(false);
+      setDeskSpawnForcing(false);
     }
   };
 
@@ -799,6 +828,19 @@ export function useSessionActionDialogs({
               current.filter((_, currentIndex) => currentIndex !== index),
             )
           }
+          error={
+            deskSpawnQuotaError
+              ? {
+                  message: deskSpawnQuotaError,
+                  onDismiss: () => setDeskSpawnQuotaError(null),
+                  action: {
+                    label: "Create anyway",
+                    onClick: () => void handleDeskSpawn(true),
+                    busy: deskSpawnForcing,
+                  },
+                }
+              : undefined
+          }
           onSubmit={() => void handleDeskSpawn()}
           prompt={deskSpawnPrompt}
           promptAriaLabel="Desk agent prompt"
@@ -812,6 +854,15 @@ export function useSessionActionDialogs({
           submitting={deskSpawning}
           title="Desk agent"
           voice={deskSpawnVoice}
+        />
+      ) : null}
+      {respawnQuotaPayload ? (
+        <QuotaOverrideDialog
+          busy={busy === "respawn"}
+          onCancel={() => setRespawnQuotaPayload(null)}
+          onConfirm={() => void handleRespawn(true)}
+          payload={respawnQuotaPayload}
+          verb="Respawn"
         />
       ) : null}
     </>
