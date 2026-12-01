@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Hermetic Quality lease checks; never execute the real pnpm."""
 
+import json
 import os
 from pathlib import Path
+import runpy
 import select
 import signal
 import subprocess
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +42,23 @@ for fd in Path("/proc/self/fd").iterdir():
         pass
 (root / "entered").write_text(str(os.getpid()))
 mode = (root / "mode").read_text()
+if mode == "fork-race":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    member = os.fork()
+    if member == 0:
+        (root / "member-ready").touch()
+        while not (root / "fork").exists():
+            time.sleep(0.01)
+        late = os.fork()
+        if late == 0:
+            (root / "late").write_text(str(os.getpid()))
+            (root / "late-ready").touch()
+            time.sleep(25)
+            os._exit(0)
+        while not (root / "late-ready").exists():
+            time.sleep(0.01)
+        os._exit(0)
+    (root / "member").write_text(str(member))
 if mode in ("child", "resistant", "detached", "zombie"):
     code = "import signal,time; "
     if mode == "resistant":
@@ -378,6 +398,117 @@ class QualityHostLock(unittest.TestCase):
         self.assertEqual(workflow.count("python3 tests/ci/test_quality_host_lock.py"), 1)
         self.assertIn("      - run: pnpm build\n      - run: python3 tests/ci/test_quality_host_lock.py\n      - run: python3 scripts/ci-quality-test.py\n      - name: Telegram call offline boundaries", workflow)
         self.assertNotIn("      - run: pnpm test\n", workflow)
+
+    def test_fork_during_cleanup_cannot_release_lease(self):
+        wrapper = self.root / "fork-race.py"
+        wrapper.write_text(
+            "import json, os, runpy, signal, time\n"
+            "from pathlib import Path\n"
+            f"quality = runpy.run_path({str(HELPER)!r})\n"
+            "root = Path.cwd()\n"
+            "original_iterdir = Path.iterdir\n"
+            "original_killpg = os.killpg\n"
+            "original_close = os.close\n"
+            "term_sent = False\n"
+            "scheduled = False\n"
+            "def state(pid):\n"
+            "    try:\n"
+            "        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]\n"
+            "    except FileNotFoundError:\n"
+            "        return 'absent'\n"
+            "    except Exception:\n"
+            "        return 'unknown'\n"
+            "def killpg(group, sig):\n"
+            "    global term_sent\n"
+            "    result = original_killpg(group, sig)\n"
+            "    if sig == signal.SIGTERM:\n"
+            "        term_sent = True\n"
+            "    return result\n"
+            "def iterdir(path):\n"
+            "    global scheduled\n"
+            "    snapshot = list(original_iterdir(path))\n"
+            "    if str(path) == '/proc' and term_sent and not scheduled:\n"
+            "        scheduled = True\n"
+            "        (root / 'fork').touch()\n"
+            "        deadline = time.monotonic() + 5\n"
+            "        member = int((root / 'member').read_text())\n"
+            "        while not (root / 'late-ready').exists() or state(member) not in ('Z', 'X', 'absent'):\n"
+            "            if time.monotonic() > deadline:\n"
+            "                raise RuntimeError('fork handshake timed out')\n"
+            "            time.sleep(0.01)\n"
+            "        late = int((root / 'late').read_text())\n"
+            "        fields = Path(f'/proc/{late}/stat').read_text().rsplit(')', 1)[1].split()\n"
+            "        (root / 'snapshot').write_text(json.dumps({'omitted': str(late) not in [p.name for p in snapshot], 'state': fields[0], 'group': int(fields[2])}))\n"
+            "    return iter(snapshot)\n"
+            "def close(fd):\n"
+            "    try:\n"
+            "        info = os.fstat(fd)\n"
+            "        lock = Path.home() / '.cache/spur/ci-quality/test.lock'\n"
+            "        expected = lock.stat()\n"
+            "        if (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino):\n"
+            "            late = int((root / 'late').read_text())\n"
+            "            observed = state(late)\n"
+            "            with (root / 'lease-close').open('a') as receipt:\n"
+            "                receipt.write(json.dumps({'state': observed, 'device': info.st_dev, 'inode': info.st_ino}) + '\\n')\n"
+            "    except FileNotFoundError:\n"
+            "        pass\n"
+            "    finally:\n"
+            "        original_close(fd)\n"
+            "Path.iterdir = iterdir\n"
+            "os.killpg = killpg\n"
+            "os.close = close\n"
+            "raise SystemExit(quality['main']())\n")
+        first, a = self.start("fork-holder", "fork-race", helper=wrapper)
+        try:
+            self.entered(a)
+            self.wait_for(lambda: (a / "member-ready").exists())
+            second, b = self.start("fork-waiter")
+            self.queued(second, b)
+            identity = (self.lock.stat().st_dev, self.lock.stat().st_ino)
+            self.release(a)
+            self.result(first)
+            late = int((a / "late").read_text())
+            snapshot = json.loads((a / "snapshot").read_text())
+            self.assertTrue(snapshot["omitted"])
+            self.assertNotIn(snapshot["state"], ("Z", "X"))
+            self.assertEqual(snapshot["group"], int((a / "entered").read_text()))
+            observations = [json.loads(line) for line in (a / "lease-close").read_text().splitlines()]
+            self.assertEqual(len(observations), 1)
+            self.assertEqual((observations[0]["device"], observations[0]["inode"]), identity)
+            print("fork cleanup receipt: " + json.dumps({"snapshot": snapshot, "close": observations,
+                                                         "live_at_completion": self.live(late)}))
+            self.assertIn(observations[0]["state"], ("absent", "Z", "X"), "owned member live at lease close")
+            self.assertFalse(self.live(late), "owned member live at wrapper completion")
+            self.entered(b)
+            self.assertFalse(self.live(late))
+            self.release(b)
+            self.result(second)
+        finally:
+            for name in ("member", "late"):
+                if (a / name).exists():
+                    try:
+                        os.kill(int((a / name).read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_zombie_leader_with_threads_remains_live(self):
+        probe = runpy.run_path(str(HELPER))["live_group"]
+        proc = self.root / "proc"
+        entry = proc / "123"
+        entry.mkdir(parents=True)
+        for state in ("Z", "X"):
+            for threads in ("1", "2", "invalid", None):
+                with self.subTest(state=state, threads=threads):
+                    fields = [state, "1", "123"] + ["0"] * 14
+                    if threads is not None:
+                        fields.append(threads)
+                    (entry / "stat").write_text("123 (fixture) " + " ".join(fields))
+                    with patch.dict(probe.__globals__, Path=lambda _: proc):
+                        if threads in ("invalid", None):
+                            with self.assertRaises((ValueError, IndexError)):
+                                probe(123)
+                        else:
+                            self.assertEqual(probe(123), threads == "2")
 
 
 if __name__ == "__main__":
