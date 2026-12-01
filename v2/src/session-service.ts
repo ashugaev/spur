@@ -10001,7 +10001,7 @@ export class SessionService {
     });
 
     const paneTail =
-      attention !== "rate_limited"
+      attention === "error"
         ? await this.buildPaneTail(session.tmuxSession).catch(() => "")
         : "";
     const label = telegramSessionLabel(session);
