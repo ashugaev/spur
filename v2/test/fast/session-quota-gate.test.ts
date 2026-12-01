@@ -1,0 +1,482 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
+import type { AuthRegistration } from "../../src/auth-proxy.js";
+import type { AuthQuotaAccount, AuthQuotaCheck } from "../../src/auth-quota.js";
+import type { SessionRecord } from "../../src/types.js";
+import {
+  authAccountsReadMock,
+  authProxyClearCooldownMock,
+  authProxyCooldownBlockedHandler,
+  authProxyGetStateMock,
+  authProxyGetUsageMock,
+  authProxyRegisterSessionMock,
+  baseConfig,
+  createSessionStore,
+  disposeSessionServiceHarness,
+  isolateSessionSlotTool,
+  loadConfigMock,
+  loadSessionServiceModule,
+  readCgroupPressureMock,
+  readHostMemoryMock,
+  resetSessionServiceHarness,
+  runningSession,
+} from "../helpers/session-service-harness.js";
+
+const LIMITED_AT = "2026-03-18T10:00:00.000Z";
+const NOW = "2026-03-18T10:05:00.000Z";
+const PING = "Usage limit reset. Continue.";
+
+type Internals = {
+  registerWithQuotaGate(
+    selection: { sessionId: string; provider: "claude" | "codex"; accountId: string | null },
+    forceQuota: boolean,
+  ): Promise<AuthRegistration>;
+  releaseQuotaLatches(accountId: string, readStartedAt: number): Promise<void>;
+  runQuotaRecheckTick(): Promise<void>;
+  freshQuotaForClear(session: SessionRecord): Promise<{ status: string } | null>;
+  withSessionLifecycleLock<T>(sessionId: string, task: () => Promise<T>): Promise<T>;
+  authQuota: { check(accounts: AuthQuotaAccount[]): Promise<Map<string, AuthQuotaCheck>> };
+  sendWithAttempt(...args: unknown[]): Promise<unknown>;
+};
+
+function usageBody(used: number): string {
+  return JSON.stringify({
+    five_hour: { utilization: used, resets_at: "2026-03-18T15:00:00Z" },
+    seven_day: { utilization: 10, resets_at: "2026-03-20T00:00:00Z" },
+  });
+}
+
+function account(id: string, cooldown?: { until: string; since: string }) {
+  return {
+    id,
+    provider: "claude" as const,
+    status: "ready" as const,
+    credential: "oauth" as const,
+    ...(cooldown ? { cooldownUntil: cooldown.until, cooldownSince: cooldown.since } : {}),
+  };
+}
+
+const COOLED = { until: "2026-03-18T12:00:00.000Z", since: "2026-03-18T09:59:00.000Z" };
+
+function managedAuth(accountId = "primary") {
+  return {
+    sessionId: "api-1",
+    provider: "claude" as const,
+    mode: "auto" as const,
+    accountId: null,
+    effectiveAccountId: accountId,
+    generation: 1,
+  };
+}
+
+describe("usage limit gates and automatic release", () => {
+  let usedPercent: number;
+
+  beforeEach(async () => {
+    await resetSessionServiceHarness(() => []);
+    isolateSessionSlotTool();
+    usedPercent = 10;
+    authAccountsReadMock.mockReturnValue({
+      schema: 1,
+      accounts: [
+        { id: "primary", provider: "claude", createdAt: "2026-03-18T09:00:00.000Z" },
+        { id: "backup", provider: "claude", createdAt: "2026-03-18T09:00:00.000Z" },
+      ],
+      pools: { claude: { defaultAccountId: "primary", defaultGeneration: 0, autoRotate: true } },
+    });
+    authProxyGetStateMock.mockResolvedValue({
+      accounts: [account("primary", COOLED), account("backup")],
+      sessions: [],
+    });
+    authProxyGetUsageMock.mockImplementation(async (ids: string[]) =>
+      ids.map((accountId) => ({
+        accountId,
+        status: "ok",
+        httpStatus: 200,
+        body: usageBody(usedPercent),
+      })),
+    );
+    authProxyClearCooldownMock.mockResolvedValue({ cleared: true, active: false });
+  });
+
+  afterEach(disposeSessionServiceHarness);
+
+  // loadSessionServiceModule resets modules: errors must come from the instance the service loaded.
+  let CooldownError: typeof AuthorizationCooldownError;
+
+  async function service() {
+    const { SessionService } = await loadSessionServiceModule();
+    ({ AuthorizationCooldownError: CooldownError } = await import("../../src/auth-accounts.js"));
+    const created = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+      deferBackgroundLoops: true,
+    });
+    const send = vi.spyOn(created, "send").mockResolvedValue({} as never);
+    const clear = vi
+      .spyOn(created, "clearRateLimit")
+      .mockResolvedValue({ sessionId: "api-1", state: "waiting", deliveryScheduled: true });
+    return { service: created, internals: created as unknown as Internals, send, clear };
+  }
+
+  const pings = (send: ReturnType<typeof vi.fn>) =>
+    send.mock.calls.filter(([, request]) => (request as { message: string }).message === PING);
+
+  describe("register gate", () => {
+    const selection = { sessionId: "api-1", provider: "claude" as const, accountId: null };
+    function cooledUntilCleared() {
+      let cleared = false;
+      authProxyClearCooldownMock.mockImplementation(async () => {
+        cleared = true;
+        return { cleared: true, active: false };
+      });
+      authProxyRegisterSessionMock.mockImplementation(async (input, force?: boolean) => {
+        if (!cleared && force !== true)
+          throw new CooldownError("no account is ready outside the shared cooldown");
+        return {
+          ...input,
+          mode: "auto",
+          effectiveAccountId: "primary",
+          generation: 1,
+          endpoint: "http://127.0.0.1:9999",
+          token: "t",
+        };
+      });
+    }
+
+    it("binds without force when a fresh read shows headroom", async () => {
+      cooledUntilCleared();
+      const { service: created, internals } = await service();
+      await expect(internals.registerWithQuotaGate(selection, false)).resolves.toMatchObject({
+        effectiveAccountId: "primary",
+      });
+      expect(authProxyGetUsageMock).toHaveBeenCalledExactlyOnceWith(["primary"]);
+      expect(authProxyClearCooldownMock).toHaveBeenCalledExactlyOnceWith("primary", NOW);
+      expect(authProxyRegisterSessionMock.mock.calls.every((call) => call.length === 1)).toBe(true);
+      created.dispose();
+    });
+
+    it("refuses with a typed account_cooldown when the read is exhausted", async () => {
+      usedPercent = 100;
+      cooledUntilCleared();
+      const { service: created, internals } = await service();
+      const error = await internals
+        .registerWithQuotaGate(selection, false)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(CooldownError);
+      expect((error as AuthorizationCooldownError).payload).toEqual({
+        code: "account_cooldown",
+        error: "no account is ready outside the shared cooldown",
+        provider: "claude",
+        cooldownUntil: COOLED.until,
+      });
+      expect(authProxyClearCooldownMock).not.toHaveBeenCalled();
+      created.dispose();
+    });
+
+    it("forceQuota binds through the companion force", async () => {
+      usedPercent = 100;
+      cooledUntilCleared();
+      const { service: created, internals } = await service();
+      await expect(internals.registerWithQuotaGate(selection, true)).resolves.toMatchObject({
+        effectiveAccountId: "primary",
+      });
+      expect(authProxyRegisterSessionMock).toHaveBeenLastCalledWith(selection, true);
+      created.dispose();
+    });
+
+    it("never persists forceQuota in the durable spawn intent", async () => {
+      const config = baseConfig();
+      config.admission.memoryGuard.shedEnabled = false;
+      loadConfigMock.mockReturnValue(config);
+      readHostMemoryMock.mockReturnValue({
+        totalBytes: 65_000_000 * 1024,
+        availableBytes: 1,
+        swapTotalBytes: 4_000_000_000,
+        swapFreeBytes: 4_000_000_000,
+      });
+      readCgroupPressureMock.mockReturnValue({ someAvg10: 1, someAvg60: 1, fullAvg10: 0 });
+      const sessions = createSessionStore();
+      const { SessionService } = await loadSessionServiceModule();
+      const created = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        const accepted = await created.spawn(
+          { project: "api", prompt: "durable", forceQuota: true },
+          { triggerBirthKey: "queued-birth:quota", acceptQueued: true },
+        );
+        const record = sessions.get(accepted.id);
+        expect(record?.spawnIntent).toBeDefined();
+        expect(JSON.stringify(record)).not.toContain("forceQuota");
+      } finally {
+        created.dispose();
+        await created.settleBackgroundSpawns();
+      }
+    });
+  });
+
+  describe("automatic release", () => {
+    it("clears the cooldown and resumes latched sessions on the account once", async () => {
+      const sessions = createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }),
+        runningSession({ id: "api-2", auth: managedAuth("backup"), rateLimitedAt: LIMITED_AT }),
+        runningSession({
+          id: "api-3",
+          auth: managedAuth(),
+          rateLimitedAt: "2026-03-18T10:06:00.000Z",
+        }),
+      );
+      const { service: created, send, clear } = await service();
+      authProxyCooldownBlockedHandler.current!("primary");
+      await vi.waitFor(() => expect(pings(send)).toHaveLength(1));
+      expect(send).toHaveBeenCalledWith("api-1", { message: PING });
+      expect(clear).toHaveBeenCalledExactlyOnceWith("api-1", true, "auth-change");
+      expect(sessions.get("api-1")?.authChangePing).toEqual({
+        key: expect.stringMatching(new RegExp(`^quota:${LIMITED_AT}@2026-03-18T10:05:`)),
+        attempts: 1,
+        pinged: true,
+      });
+      authProxyCooldownBlockedHandler.current!("primary");
+      await vi.advanceTimersByTimeAsync(20);
+      expect(authProxyGetUsageMock).toHaveBeenCalledTimes(1);
+      expect(pings(send)).toHaveLength(1);
+      created.dispose();
+    });
+
+    it("releases no session while the cooldown stays active", async () => {
+      createSessionStore(runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }));
+      authProxyClearCooldownMock.mockResolvedValue({ cleared: false, active: true });
+      const { service: created, send, clear } = await service();
+      authProxyCooldownBlockedHandler.current!("primary");
+      await vi.waitFor(() => expect(authProxyClearCooldownMock).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(clear).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      created.dispose();
+    });
+
+    it("stops after the attempt cap and skips an owed account-change ping", async () => {
+      const sessions = createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }),
+        runningSession({
+          id: "api-2",
+          auth: managedAuth(),
+          rateLimitedAt: LIMITED_AT,
+          authChangePing: { key: "2:backup", attempts: 0, pinged: false },
+        }),
+      );
+      const { service: created, internals, send, clear } = await service();
+      clear.mockResolvedValue({ sessionId: "api-1", state: "working", deliveryScheduled: false });
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      expect(send).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.authChangePing).toMatchObject({ attempts: 2, pinged: false });
+      expect(sessions.get("api-2")?.authChangePing).toEqual({
+        key: "2:backup",
+        attempts: 0,
+        pinged: false,
+      });
+      expect(clear).toHaveBeenCalledTimes(1);
+      created.dispose();
+    });
+
+    it.each([
+      {
+        name: "a spent unpinged claim of the same latch",
+        latch: LIMITED_AT,
+        claim: { key: `quota:${LIMITED_AT}@2026-03-18T10:01:00.000Z`, attempts: 2, pinged: false },
+        released: false,
+      },
+      {
+        name: "a re-latch 59 minutes after a release",
+        latch: "2026-03-18T09:59:00.000Z",
+        claim: {
+          key: "quota:2026-03-18T08:00:00.000Z@2026-03-18T09:00:00.000Z",
+          attempts: 1,
+          pinged: true,
+        },
+        released: false,
+      },
+      {
+        name: "a re-latch 61 minutes after a release",
+        latch: "2026-03-18T10:01:00.000Z",
+        claim: {
+          key: "quota:2026-03-18T08:00:00.000Z@2026-03-18T09:00:00.000Z",
+          attempts: 1,
+          pinged: true,
+        },
+        released: true,
+      },
+    ])("one release per latch episode: $name", async ({ latch, claim, released }) => {
+      createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: latch, authChangePing: claim }),
+      );
+      const { service: created, internals, send } = await service();
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      expect(pings(send)).toHaveLength(released ? 1 : 0);
+      created.dispose();
+    });
+
+    it("keeps a released latch episode across a daemon restart", async () => {
+      createSessionStore(
+        runningSession({
+          auth: managedAuth(),
+          rateLimitedAt: LIMITED_AT,
+          authChangePing: {
+            key: `quota:${LIMITED_AT}@2026-03-18T10:02:00.000Z`,
+            attempts: 1,
+            pinged: true,
+          },
+        }),
+      );
+      const { service: restarted, internals, send, clear } = await service();
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      expect(send).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      restarted.dispose();
+    });
+
+    it("a gate check under a lifecycle lock resolves before the release waits on that lock", async () => {
+      createSessionStore(runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }));
+      const { service: created, internals, send } = await service();
+      await internals.withSessionLifecycleLock("api-1", async () => {
+        const checked = await internals.authQuota.check([{ ...account("primary"), limited: true }]);
+        expect(checked.get("primary")?.readStartedAt).toBe(Date.parse(NOW));
+        expect(send).not.toHaveBeenCalled();
+      });
+      await vi.waitFor(() => expect(pings(send)).toHaveLength(1));
+      created.dispose();
+    });
+  });
+
+  describe("send gate", () => {
+    async function sendService() {
+      const fixture = await service();
+      fixture.send.mockRestore();
+      const deliver = vi
+        .spyOn(fixture.internals, "sendWithAttempt")
+        .mockResolvedValue({ view: {}, attempt: null });
+      return { ...fixture, deliver };
+    }
+
+    it("clears a latch with fresh headroom, spends the episode and sends no ping", async () => {
+      const sessions = createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }),
+      );
+      const { service: created, clear, deliver } = await sendService();
+      await created.sendFromRequest("api-1", { message: "continue please" });
+      expect(clear).toHaveBeenCalledExactlyOnceWith("api-1", false, "send-gate");
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(sessions.get("api-1")?.authChangePing).toEqual({
+        key: `quota:${LIMITED_AT}@${NOW}`,
+        attempts: 2,
+        pinged: true,
+      });
+      const auto = vi.spyOn(created, "send");
+      authProxyCooldownBlockedHandler.current!("primary");
+      await vi.waitFor(() => expect(authProxyGetUsageMock).toHaveBeenCalled());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pings(auto)).toHaveLength(0);
+      created.dispose();
+    });
+
+    it("skips the release for a disputed latch and within one minute of the last read", async () => {
+      createSessionStore(
+        runningSession({
+          auth: managedAuth(),
+          rateLimitedAt: LIMITED_AT,
+          authChangePing: {
+            key: `quota:${LIMITED_AT}@2026-03-18T10:02:00.000Z`,
+            attempts: 1,
+            pinged: true,
+          },
+        }),
+      );
+      const { service: created, clear } = await sendService();
+      await created.sendFromRequest("api-1", { message: "hi", queue: false });
+      expect(clear).not.toHaveBeenCalled();
+      created.dispose();
+    });
+
+    it("forceQuota clears the account cooldown and the latch without a ping", async () => {
+      const sessions = createSessionStore(
+        runningSession({
+          auth: managedAuth(),
+          rateLimitedAt: LIMITED_AT,
+          authChangePing: {
+            key: `quota:${LIMITED_AT}@2026-03-18T10:02:00.000Z`,
+            attempts: 1,
+            pinged: true,
+          },
+        }),
+      );
+      const { service: created, clear, deliver } = await sendService();
+      await created.sendFromRequest("api-1", { message: "go", forceQuota: true });
+      expect(authProxyClearCooldownMock).toHaveBeenCalledExactlyOnceWith("primary", null);
+      expect(clear).toHaveBeenCalledExactlyOnceWith("api-1", true, "force-quota");
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(sessions.get("api-1")?.authChangePing).toMatchObject({ attempts: 2, pinged: true });
+      created.dispose();
+    });
+  });
+
+  describe("managed rate-limit clear", () => {
+    it("reads the managed account and needs a read newer than the latch", async () => {
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [account("primary"), account("backup")],
+        sessions: [],
+      });
+      const { service: created, internals } = await service();
+      const latched = runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT });
+      await expect(internals.freshQuotaForClear(latched)).resolves.toMatchObject({ status: "ok" });
+      const later = runningSession({
+        auth: managedAuth(),
+        rateLimitedAt: "2026-03-18T10:06:00.000Z",
+      });
+      await expect(internals.freshQuotaForClear(later)).resolves.toBeNull();
+      created.dispose();
+    });
+  });
+
+  describe("recheck timer", () => {
+    it("makes no usage read while nothing is blocked", async () => {
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [account("primary"), account("backup")],
+        sessions: [],
+      });
+      createSessionStore(runningSession({ auth: managedAuth() }));
+      const { service: created, internals } = await service();
+      await internals.runQuotaRecheckTick();
+      expect(authProxyGetUsageMock).not.toHaveBeenCalled();
+      created.dispose();
+    });
+
+    it("reads only blocked accounts and skips a tick while one runs", async () => {
+      createSessionStore(
+        runningSession({ auth: managedAuth("backup"), rateLimitedAt: LIMITED_AT }),
+      );
+      authProxyGetStateMock.mockResolvedValue({
+        accounts: [account("primary", COOLED), account("backup"), account("idle")],
+        sessions: [],
+      });
+      const { service: created, internals } = await service();
+      const first = internals.runQuotaRecheckTick();
+      await internals.runQuotaRecheckTick();
+      await first;
+      expect(authProxyGetUsageMock).toHaveBeenCalledExactlyOnceWith(["primary", "backup"]);
+      created.dispose();
+    });
+
+    it("clears a latched host Claude session once and does not reread inside a minute", async () => {
+      createSessionStore(runningSession({ rateLimitedAt: LIMITED_AT }));
+      authProxyGetStateMock.mockResolvedValue({ accounts: [account("primary")], sessions: [] });
+      const { service: created, internals, send } = await service();
+      const fresh = vi.spyOn(internals, "freshQuotaForClear").mockResolvedValue({
+        status: "ok",
+        windows: [{ label: "5h", usedPercent: 20, remainingPercent: 80, resetsAt: null }],
+      } as never);
+      await internals.runQuotaRecheckTick();
+      expect(pings(send)).toHaveLength(1);
+      await internals.runQuotaRecheckTick();
+      expect(fresh).toHaveBeenCalledTimes(1);
+      expect(pings(send)).toHaveLength(1);
+      created.dispose();
+    });
+  });
+});

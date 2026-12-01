@@ -88,9 +88,7 @@ const entrySchema = z.object({
   failures: z.number().int().nonnegative(),
   error: z.enum(QUOTA_FAILURE_KINDS).optional(),
   /** Last automatic cooldown clear; disputedUntil holds automatic clears after a refusal re-armed it. */
-  release: z
-    .object({ clearedAt: z.string(), disputedUntil: z.string().optional() })
-    .optional(),
+  release: z.object({ clearedAt: z.string(), disputedUntil: z.string().optional() }).optional(),
 });
 const fileSchema = z.object({ schema: z.literal(1), entries: z.record(z.string(), entrySchema) });
 type Entry = z.infer<typeof entrySchema>;
@@ -292,7 +290,10 @@ export class AuthQuota {
    * Updates the account's release record from its cooldown and reports whether automatic clears
    * are held. A refusal after an automatic clear holds them until that cooldown ends.
    */
-  releaseHeld(id: string, cooldown: { cooldownUntil?: string; cooldownSince?: string }): boolean {
+  releaseHeld(
+    id: string,
+    cooldown: { cooldownUntil?: string | undefined; cooldownSince?: string | undefined },
+  ): boolean {
     const entry = this.load()[id];
     const release = entry?.release;
     if (!entry || !release) return false;

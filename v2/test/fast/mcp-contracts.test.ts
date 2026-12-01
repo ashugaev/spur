@@ -26,10 +26,10 @@ const source = (name: string) => readFile(new URL(`../../src/${name}`, import.me
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "cbb577ed8b94cea18c7fe215cf796dc1ad5e265d5324b55de728707d611ff714",
-  "types.ts": "8b7c28b7961d8b773cbe01919101c71c9b92f8528923c69165eaeb875562b233",
+  "server.ts": "2a5d31686a5fd3d2fee294bdb8eeffb9e718ff1a7ef769257af74a242e77f374",
+  "types.ts": "fa0f50dc669b7d9033872355df6829bc31b23d9b2f3186b6cbefb26eff8f1dfc",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "78ffa24a6eb8c61a93bc52fefe2f7004725a1d9eebfbdbedefc66ab8e496b9e9",
+  "session-service.ts": "142db7c9b5c716c09a4a140a238da9855c4df07e96eea5ebb7136b7343f482bd",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -74,9 +74,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(126);
+    expect(routes).toHaveLength(127);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(126);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(127);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
@@ -487,7 +487,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(126);
+      expect(page.total).toBe(127);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -616,6 +616,40 @@ describe("catalog examples at the real daemon router", () => {
         },
       ]);
       expect((await request("get_latest_snapshots_by_link")).status).toBe(400);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("lists forceQuota on the override routes and the human-only clear-limit operation", () => {
+    for (const id of [
+      "spawn_session",
+      "spawn_background_session",
+      "send_message",
+      "restore_session",
+      "reopen_session",
+      "respawn_session",
+    ]) {
+      expect(
+        getDaemonOperation(id)?.body?.fields.find((entry) => entry.name === "forceQuota")
+          ?.description,
+        id,
+      ).toContain("403");
+    }
+    expect(getDaemonOperation("clear_auth_account_limit")).toMatchObject({
+      method: "POST",
+      path: "/auth-accounts/{accountId}/clear-limit",
+    });
+  });
+
+  it("denies a usage limit override sent through the MCP operation catalog", async () => {
+    const { server, request } = await fixture();
+    try {
+      const response = await request("clear_auth_account_limit", {}, { accountId: "work" });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "Agent session cannot override a usage limit",
+      });
     } finally {
       await server.stop();
     }

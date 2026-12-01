@@ -242,15 +242,23 @@ const SESSION_LOG_EVENT_LIMIT = 16;
 const SESSION_LOG_LOCAL_LIMIT = 8;
 const RUNTIME_LOGS_UNAVAILABLE = "(runtime log capture unavailable)";
 
-/** LEFT column of `auth accounts`: "" without quota, "62%", or "0% HH:MM" (local) when limited or empty. */
+/**
+ * LEFT column of `auth accounts`: "" without quota, "62%", "limited HH:MM" (local, cooldown end)
+ * when limited with quota left, or "0% HH:MM" when limited or empty.
+ */
 function authQuotaLeft(account: AuthAccountSummary): string {
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const clock = (iso: string | null | undefined): string => {
+    const at = iso ? new Date(iso) : undefined;
+    return at && !Number.isNaN(at.getTime())
+      ? ` ${pad(at.getHours())}:${pad(at.getMinutes())}`
+      : "";
+  };
+  if (account.limited && (account.quota?.leftPercent ?? 0) > 0)
+    return `limited${clock(account.cooldownUntil)}`;
   const exhausted = account.limited || account.quota?.leftPercent === 0;
   if (!exhausted) return account.quota ? `${Math.round(account.quota.leftPercent)}%` : "";
-  const resetsAt = account.quota?.resetsAt ?? account.cooldownUntil;
-  const reset = resetsAt ? new Date(resetsAt) : undefined;
-  if (!reset || Number.isNaN(reset.getTime())) return "0%";
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `0% ${pad(reset.getHours())}:${pad(reset.getMinutes())}`;
+  return `0%${clock(account.quota?.resetsAt ?? account.cooldownUntil)}`;
 }
 
 function enableTmuxMouse(sessionName: string): void {
@@ -819,6 +827,19 @@ function postSessionAction<T extends SessionView = SessionView>(
   body: object = {},
 ): Promise<T> {
   return postJson<T>(cliEntrypoint, `/sessions/${sessionId}/${action}`, body, configPath);
+}
+
+const FORCE_QUOTA_HELP =
+  "Start or deliver past a usage limit: clears the account cooldown or session limit";
+
+type SessionActionOptions = { force?: boolean; forceQuota?: boolean; json?: boolean };
+
+/** Restore and reopen body: --force and --force-quota stay separate overrides. */
+function sessionActionBody(options: SessionActionOptions): { force?: true; forceQuota?: true } {
+  return {
+    ...(options.force ? { force: true } : {}),
+    ...(options.forceQuota ? { forceQuota: true } : {}),
+  };
 }
 
 function resolveAutoPingSessionId(explicitSession: string | undefined): string {
@@ -3558,6 +3579,27 @@ export function createProgram(cliEntrypoint: string): Command {
           `${sessionId}\t${session.auth?.mode ?? "direct"}\t${session.auth?.effectiveAccountId ?? "host"}`,
         );
     });
+  auth
+    .command("clear-limit")
+    .description("Clear a managed profile's usage-limit cooldown by hand.")
+    .argument("<accountId>")
+    .option("--json", "Print raw JSON")
+    .action(async (accountId: string, options, command) => {
+      const configPath = prepareInstanceConfig(command.parent?.parent as Command).configPath;
+      const result = await postJson<{ accountId: string; cleared: boolean }>(
+        cliEntrypoint,
+        `/auth-accounts/${encodeURIComponent(accountId)}/clear-limit`,
+        {},
+        configPath,
+      );
+      if (options.json) printJson(result);
+      else
+        writeStdout(
+          result.cleared
+            ? `Cleared usage limit of ${accountId}`
+            : `${accountId} had no usage limit`,
+        );
+    });
 
   async function runAuthLogin(
     accountId: string,
@@ -3670,6 +3712,7 @@ export function createProgram(cliEntrypoint: string): Command {
       "--idempotency-key <key>",
       "Retry-safe key: a repeat with the same key and request returns the existing session",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (project: string, promptParts: string[] | undefined, options, command) => {
       const parentProgram = command.parent as Command;
@@ -3768,6 +3811,7 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(subscriptions ? { subscriptions } : {}),
         ...(links.length > 0 ? { slots: { links } } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(options.forceQuota ? { forceQuota: true } : {}),
       };
       await outputResult({
         json: Boolean(options.json),
@@ -4036,6 +4080,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<sessionId>", "Session id")
     .argument("<message...>", "Message to send")
     .option("--interrupt", "Interrupt active work; kills the tool call in flight")
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, messageParts: string[], options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4044,6 +4089,7 @@ export function createProgram(cliEntrypoint: string): Command {
         payload.queue = false;
         payload.interrupt = true;
       }
+      if (options.forceQuota) payload.forceQuota = true;
       await outputResult({
         json: Boolean(options.json),
         label: "sending message",
@@ -4681,6 +4727,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<sessionId>", "Session id")
     .addOption(reasoningEffortOption())
     .option("--force", "Replace respawn source even with dirty worktree or unpushed commits")
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4696,6 +4743,7 @@ export function createProgram(cliEntrypoint: string): Command {
               ...(options.reasoningEffort !== undefined
                 ? { reasoningEffort: options.reasoningEffort as ProviderReasoningEffort }
                 : {}),
+              ...(options.forceQuota ? { forceQuota: true } : {}),
             },
             configPath,
           ),
@@ -4713,13 +4761,11 @@ export function createProgram(cliEntrypoint: string): Command {
       "--force",
       "Restore even if a live agent process for this session id already exists outside its pane",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
-    .action(async (sessionId: string, options: { force?: boolean; json?: boolean }, command) => {
+    .action(async (sessionId: string, options: SessionActionOptions, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
-      const body: { force?: true } = {};
-      if (options.force) {
-        body.force = true;
-      }
+      const body = sessionActionBody(options);
       await outputResult({
         json: Boolean(options.json),
         label: "restoring session",
@@ -4737,13 +4783,11 @@ export function createProgram(cliEntrypoint: string): Command {
       "--force",
       "Reopen even if a live agent process for this session id already exists outside its pane",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
-    .action(async (sessionId: string, options: { force?: boolean; json?: boolean }, command) => {
+    .action(async (sessionId: string, options: SessionActionOptions, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
-      const body: { force?: true } = {};
-      if (options.force) {
-        body.force = true;
-      }
+      const body = sessionActionBody(options);
       await outputResult({
         json: Boolean(options.json),
         label: "reopening session",

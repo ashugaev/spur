@@ -416,6 +416,8 @@ const authProxyLoginStatusMock: Mock = vi.fn();
 const authProxyCancelLoginMock: Mock = vi.fn();
 const authProxyRemoveAccountMock: Mock = vi.fn();
 const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
+const authProxyClearCooldownMock: Mock = vi.fn();
+const authProxyCooldownBlockedHandler: { current?: (accountId: string) => void } = {};
 
 interface TestAccount {
   id: string;
@@ -506,6 +508,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
     .mockReset()
     .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
   authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue({ cleared: false, active: false });
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -645,9 +648,12 @@ vi.mock("../../src/auth-proxy.js", () => ({
       _configuration: unknown,
       _binaryPath: unknown,
       onRotated: (rotation: AuthRotation) => void,
+      onCooldownBlocked: (accountId: string) => void,
     ) {
       authProxyRotationHandler.current = onRotated;
+      authProxyCooldownBlockedHandler.current = onCooldownBlocked;
     }
+    clearCooldown = authProxyClearCooldownMock;
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
@@ -2427,6 +2433,8 @@ export {
   authProxyCancelLoginMock,
   authProxyRemoveAccountMock,
   authProxyRotationHandler,
+  authProxyClearCooldownMock,
+  authProxyCooldownBlockedHandler,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,

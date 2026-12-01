@@ -1656,7 +1656,7 @@ describe("startConfiguredTriggers", () => {
           await import("../../src/session-service.js");
         const error =
           reason === "rate_limit"
-            ? new SessionRateLimitedError("limited")
+            ? new SessionRateLimitedError("limited", "demo-1")
             : reason === "launch_pending"
               ? new LaunchPromptPendingError("Submit pending", "2026-03-18T10:04:00.000Z")
               : reason === "general"
@@ -7149,7 +7149,9 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValue(new SessionRateLimitedError("rate limited", "demo-1"));
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,
@@ -7193,7 +7195,9 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValue(new SessionRateLimitedError("rate limited", "demo-1"));
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,

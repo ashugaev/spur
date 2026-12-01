@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { AuthQuotaSummary, QuotaFailureKind } from "./auth-quota.js";
 import { listAccounts } from "./claude-accounts.js";
+import type { AccountCooldownPayload } from "./types.js";
 
 export const authProviderSchema = z.enum(["claude", "codex"]);
 export type AuthProvider = z.infer<typeof authProviderSchema>;
@@ -20,6 +21,23 @@ export class AuthorizationError extends Error {
 /** The companion refused a binding because an account quota cooldown is active. */
 export class AuthorizationCooldownError extends AuthorizationError {
   readonly code = "account_cooldown";
+  constructor(
+    message: string,
+    readonly provider: AuthProvider | null = null,
+    /** Earliest active cooldown end of the refused candidates, when known. */
+    readonly cooldownUntil: string | null = null,
+  ) {
+    super(message, 409);
+  }
+
+  get payload(): AccountCooldownPayload {
+    return {
+      code: this.code,
+      error: this.message,
+      provider: this.provider,
+      cooldownUntil: this.cooldownUntil,
+    };
+  }
 }
 
 const identitySchema = z.object({

@@ -462,7 +462,9 @@ describe("AuthQuota gate reads and release records", () => {
     await quota.check([claude("a")]);
     clock += 61_000;
     answer = (ids) =>
-      Promise.resolve(ids.map((id) => ({ accountId: id, status: "error" as const, httpStatus: 429 })));
+      Promise.resolve(
+        ids.map((id) => ({ accountId: id, status: "error" as const, httpStatus: 429 })),
+      );
     await quota.check([claude("a")]);
     expect(calls).toHaveLength(2);
     clock += 61_000;
@@ -511,7 +513,8 @@ describe("AuthQuota gate reads and release records", () => {
     clock += 61_000;
     await quota.check([limited("a")]);
     clock += 61_000;
-    answer = (ids) => Promise.resolve(ids.map((id) => ({ accountId: id, status: "error" as const })));
+    answer = (ids) =>
+      Promise.resolve(ids.map((id) => ({ accountId: id, status: "error" as const })));
     await quota.check([limited("a")]);
     quota.read([{ ...claude("a"), status: "sign_in_required" }]);
     const stored = (): { release?: { disputedUntil?: string } } | undefined =>

@@ -36,6 +36,7 @@ import {
 import { homedir, userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
+  AuthorizationCooldownError,
   AuthorizationError,
   AuthAccounts,
   authDisplayNames,
@@ -43,7 +44,12 @@ import {
   type AuthProvider,
   type AuthAccountSummary,
 } from "./auth-accounts.js";
-import { AuthQuota } from "./auth-quota.js";
+import {
+  AuthQuota,
+  GATE_MIN_INTERVAL_MS,
+  QUOTA_RELEASE_DISPUTE_MS,
+  type AuthQuotaAccount,
+} from "./auth-quota.js";
 import {
   AuthProxy,
   authProxyBinaryPath,
@@ -553,6 +559,7 @@ import {
   type HeadroomReport,
   type OpenPrAction,
   type OpenPrActionRequiredPayload,
+  type SessionRateLimitedPayload,
   type SessionNotRestorablePayload,
   type PreflightTokenUsageRecord,
   type SpawnBatchConflictPayload,
@@ -837,6 +844,13 @@ const CLAUDE_SERVER_ERROR_REACTIVATION_MS = 30 * 60 * 1000;
 const PIPELINE_POLL_INTERVAL_MS = 1_000;
 const SCHEDULED_WAKE_POLL_INTERVAL_MS = 1_000;
 const AUTH_CHANGE_PING_MESSAGE = "Account changed. Continue.";
+/** Continue ping after an automatic usage-limit release; claim keys carry QUOTA_CLAIM_PREFIX. */
+const QUOTA_RELEASE_PING_MESSAGE = "Usage limit reset. Continue.";
+const QUOTA_CLAIM_PREFIX = "quota:";
+/** Fallback usage recheck of blocked accounts and latched sessions. */
+const QUOTA_RECHECK_INTERVAL_MS = 600_000;
+/** Daemon bound on gate reads started by companion cooldownBlocked events, per account. */
+const COOLDOWN_BLOCKED_MIN_INTERVAL_MS = 60_000;
 const SIDECAR_REAPER_INTERVAL_MS = 60_000;
 const MEMORY_SHED_INTERVAL_MS = 1_000;
 // Consecutive 1s ticks above the restore floor plus margin required before
@@ -1366,7 +1380,9 @@ async function runInFlight<T, E extends InFlightCall<T>>(
 // Stored copy of a spawn request: attachment bytes become a sha256 so records stay small
 // while a changed file still reads as a different request.
 function birthFingerprint(request: SpawnSessionRequest): SpawnSessionRequest {
-  const fingerprint = structuredClone(request);
+  // A usage limit override belongs to one call; it never persists with the birth record.
+  const { forceQuota: _forceQuota, ...persisted } = request;
+  const fingerprint = structuredClone(persisted);
   if (fingerprint.attachments) {
     fingerprint.attachments = fingerprint.attachments.map((attachment) => ({
       ...attachment,
@@ -1378,6 +1394,23 @@ function birthFingerprint(request: SpawnSessionRequest): SpawnSessionRequest {
 
 export class SessionRateLimitedError extends Error {
   readonly statusCode = 409;
+  readonly code = "session_rate_limited";
+  constructor(
+    message: string,
+    readonly sessionId: string,
+    readonly resetAt: string | null = null,
+  ) {
+    super(message);
+  }
+
+  get payload(): SessionRateLimitedPayload {
+    return {
+      code: this.code,
+      error: this.message,
+      sessionId: this.sessionId,
+      resetAt: this.resetAt,
+    };
+  }
 }
 
 export class RateLimitClearError extends Error {
@@ -1605,7 +1638,7 @@ type PreparedTodoNudge = {
 };
 
 type DeliveryIntent =
-  | { kind: "direct" }
+  | { kind: "direct"; forceQuota?: true }
   | { kind: "queued-drain"; message: string }
   | { kind: "queued-flush"; message: string };
 
@@ -1632,6 +1665,8 @@ type PreparedSessionObservation = {
 
 type SessionPreparationOptions = {
   operation?: RestoreOperationContext;
+  /** Human override: a relaunch binds on an account in quota cooldown and clears it. */
+  forceQuota?: boolean;
   preparedObservation?: PreparedSessionObservation;
   observePreparedSession?: (session: SessionRecord) => void;
 };
@@ -4045,6 +4080,14 @@ export class SessionService {
   private readonly authAccounts: AuthAccounts;
   private readonly authProxy: AuthProxy;
   private readonly authQuota: AuthQuota;
+  private quotaRecheckTimer: ReturnType<typeof setInterval> | null = null;
+  private quotaRecheckRunning = false;
+  /** Last gate read started by a cooldownBlocked event, per account id. */
+  private readonly cooldownBlockedAt = new Map<string, number>();
+  /** Last usage read a send or recheck made to release a session latch, per session id. */
+  private readonly latchGateAt = new Map<string, number>();
+  /** Sessions whose latch a user send is releasing; automatic release skips them. */
+  private readonly latchReleaseOwners = new Set<string>();
   private readonly authAlerts: AuthAlerts;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
@@ -4595,6 +4638,7 @@ export class SessionService {
       }),
       authProxyBinaryPath,
       (rotation) => void this.recordAuthRotation(rotation),
+      (accountId) => void this.onCooldownBlocked(accountId),
     );
     this.authQuota = new AuthQuota({
       dataDir: this.config.dataDir,
@@ -4604,6 +4648,12 @@ export class SessionService {
         this.logEvent("auth.quota.cache_error", {
           level: "warn",
           message: `Account quota cache failed: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      onHeadroom: (account, readStartedAt) => this.onQuotaHeadroom(account, readStartedAt),
+      onHeadroomError: (error) =>
+        this.logEvent("auth.cooldown.release_failed", {
+          level: "warn",
+          message: `Usage limit release failed: ${error instanceof Error ? error.message : String(error)}`,
         }),
     });
     this.authAlerts = new AuthAlerts({
@@ -4668,6 +4718,7 @@ export class SessionService {
     this.startDashboardCacheLoop();
     this.startReaperLoop();
     this.startSessionGcLoop();
+    this.startQuotaRecheckLoop();
   }
 
   /**
@@ -4748,6 +4799,10 @@ export class SessionService {
     if (this.sessionGcTimer) {
       clearInterval(this.sessionGcTimer);
       this.sessionGcTimer = null;
+    }
+    if (this.quotaRecheckTimer) {
+      clearInterval(this.quotaRecheckTimer);
+      this.quotaRecheckTimer = null;
     }
     this.stopDashboardCacheLoop();
   }
@@ -7600,9 +7655,37 @@ export class SessionService {
   }
 
   private async freshQuotaForClear(session: SessionRecord): Promise<QuotaSourceResult | null> {
-    // Host credentials do not describe a managed session's proxy account; clear needs --force.
-    if (session.auth) return null;
-    return readFreshSessionQuota(this.usageReportDeps(), session);
+    if (!session.auth) return readFreshSessionQuota(this.usageReportDeps(), session);
+    // A managed session reads its proxy account: the read must start after the latch, and an
+    // account cooldown that stays active would refuse the next request.
+    const accountId = session.auth.effectiveAccountId;
+    const account = (await this.readAuthorizationState()).accounts.find(
+      (entry) => entry.id === accountId,
+    );
+    if (!account) return null;
+    const checked = (await this.authQuota.check([this.quotaAccount(account, true)])).get(accountId);
+    const latchedAt = Date.parse(session.rateLimitedAt ?? "");
+    if (
+      !checked?.quota ||
+      !(checked.readStartedAt !== undefined && checked.readStartedAt > latchedAt)
+    )
+      return null;
+    this.authSnapshot = undefined;
+    if (
+      (await this.readAuthorizationState()).accounts.some(
+        (entry) => entry.id === accountId && entry.cooldownUntil !== undefined,
+      )
+    )
+      return null;
+    return {
+      provider: account.provider,
+      source: "managed",
+      label: accountId,
+      fetchedAt: checked.quota.fetchedAt,
+      status: "ok",
+      plan: null,
+      windows: checked.quota.windows,
+    };
   }
 
   private usageReportDeps(): UsageReportDeps {
@@ -7808,6 +7891,7 @@ export class SessionService {
     project: ProjectConfig,
     accountId: string | null | undefined,
     managedBinding: boolean,
+    forceQuota: boolean,
   ): Promise<AuthRegistration | undefined> {
     const selection = await this.selectSessionAuthorization(
       sessionId,
@@ -7816,7 +7900,7 @@ export class SessionService {
       accountId,
       managedBinding,
     );
-    return selection ? this.authProxy.registerSession(selection) : undefined;
+    return selection ? this.registerWithQuotaGate(selection, forceQuota) : undefined;
   }
 
   private async selectSessionAuthorization(
@@ -8009,7 +8093,11 @@ export class SessionService {
         }
         // Re-checked under the lock: a session paused or stopped during the clear is never sent to.
         if (!(await this.updateAuthChangePing(sessionId, key, (claim) => claim))) return;
-        await this.send(sessionId, { message: AUTH_CHANGE_PING_MESSAGE });
+        await this.send(sessionId, {
+          message: key.startsWith(QUOTA_CLAIM_PREFIX)
+            ? QUOTA_RELEASE_PING_MESSAGE
+            : AUTH_CHANGE_PING_MESSAGE,
+        });
         await this.updateAuthChangePing(sessionId, key, (claim) => ({ ...claim, pinged: true }));
         return;
       } catch (error) {
@@ -8092,6 +8180,361 @@ export class SessionService {
       });
       return false;
     }
+  }
+
+  private quotaAccount(
+    account: AuthProxyState["accounts"][number],
+    limited: boolean,
+  ): AuthQuotaAccount {
+    return {
+      id: account.id,
+      provider: account.provider,
+      status: account.status,
+      ...(account.credential ? { credential: account.credential } : {}),
+      limited,
+    };
+  }
+
+  /** Ready accounts of the provider (or the pinned one) in quota cooldown, earliest end first. */
+  private async cooledAuthorizationAccounts(
+    provider: AuthProvider,
+    accountId: string | null,
+  ): Promise<AuthProxyState["accounts"]> {
+    this.authSnapshot = undefined;
+    return (await this.readAuthorizationState()).accounts
+      .filter(
+        (account) =>
+          account.provider === provider &&
+          account.status === "ready" &&
+          account.cooldownUntil !== undefined &&
+          (accountId === null || account.id === accountId),
+      )
+      .sort(
+        (left, right) =>
+          Date.parse(left.cooldownUntil ?? "") - Date.parse(right.cooldownUntil ?? ""),
+      );
+  }
+
+  /**
+   * Binds through the companion. A cooldown refusal reads usage of the cooled candidates once
+   * (headroom clears their cooldown) and retries; forceQuota then clears one cooldown.
+   */
+  private async withQuotaGate(
+    provider: AuthProvider,
+    accountId: string | null,
+    forceQuota: boolean,
+    bind: (force: boolean) => Promise<AuthRegistration>,
+  ): Promise<AuthRegistration> {
+    try {
+      return await bind(false);
+    } catch (error) {
+      if (!(error instanceof AuthorizationCooldownError)) throw error;
+    }
+    const cooled = await this.cooledAuthorizationAccounts(provider, accountId);
+    if (cooled.length > 0) {
+      await this.authQuota.check(
+        cooled.slice(0, 4).map((account) => this.quotaAccount(account, true)),
+      );
+      this.authSnapshot = undefined;
+    }
+    try {
+      return await bind(false);
+    } catch (error) {
+      if (!(error instanceof AuthorizationCooldownError)) throw error;
+      if (!forceQuota) {
+        const remaining = await this.cooledAuthorizationAccounts(provider, accountId);
+        throw new AuthorizationCooldownError(
+          error.message,
+          provider,
+          remaining[0]?.cooldownUntil ?? null,
+        );
+      }
+    }
+    const registration = await bind(true);
+    this.authSnapshot = undefined;
+    this.authQuota.dropRelease(registration.effectiveAccountId);
+    this.logEvent("auth.cooldown.cleared", {
+      level: "info",
+      sessionId: registration.sessionId,
+      message: `Usage limit of ${registration.effectiveAccountId} cleared by override`,
+      details: { accountId: registration.effectiveAccountId, actor: "force" },
+    });
+    return registration;
+  }
+
+  private registerWithQuotaGate(
+    selection: AuthorizationSelection,
+    forceQuota: boolean,
+  ): Promise<AuthRegistration> {
+    return this.withQuotaGate(selection.provider, selection.accountId, forceQuota, (force) =>
+      force
+        ? this.authProxy.registerSession(selection, true)
+        : this.authProxy.registerSession(selection),
+    );
+  }
+
+  /** Companion refused a request on an active cooldown: one gate read, bounded per account. */
+  private async onCooldownBlocked(accountId: string): Promise<void> {
+    const now = Date.now();
+    if (now - (this.cooldownBlockedAt.get(accountId) ?? 0) < COOLDOWN_BLOCKED_MIN_INTERVAL_MS)
+      return;
+    this.cooldownBlockedAt.set(accountId, now);
+    try {
+      const account = (await this.readAuthorizationState()).accounts.find(
+        (entry) => entry.id === accountId,
+      );
+      if (account?.status !== "ready" || account.credential !== "oauth") return;
+      await this.authQuota.check([this.quotaAccount(account, true)]);
+    } catch (error) {
+      this.logEvent("auth.cooldown.release_failed", {
+        level: "warn",
+        message: `Usage read after a cooldown refusal failed: ${error instanceof Error ? error.message : String(error)}`,
+        details: { accountId },
+      });
+    }
+  }
+
+  /**
+   * Runs inside the quota read chain: companion work only, never a session lock. Clears the
+   * account cooldown unless a refusal after an earlier automatic clear holds it, then dispatches
+   * session latch releases when no cooldown stays active.
+   */
+  private async onQuotaHeadroom(account: AuthQuotaAccount, readStartedAt: number): Promise<void> {
+    const entry = (await this.authProxy.getState()).accounts.find(
+      (candidate) => candidate.id === account.id,
+    );
+    if (!entry) return;
+    if (entry.cooldownUntil !== undefined) {
+      if (this.authQuota.releaseHeld(entry.id, entry)) {
+        this.logEvent("auth.cooldown.held", {
+          level: "info",
+          message: `Usage limit of ${entry.id} held: refused again after an automatic clear`,
+          details: { accountId: entry.id, cooldownUntil: entry.cooldownUntil },
+        });
+        return;
+      }
+      const result = await this.authProxy.clearCooldown(
+        entry.id,
+        new Date(readStartedAt).toISOString(),
+      );
+      if (result.cleared) {
+        this.authQuota.recordRelease(entry.id);
+        this.authSnapshot = undefined;
+        this.logEvent("auth.cooldown.cleared", {
+          level: "info",
+          message: `Usage limit of ${entry.id} cleared: fresh usage under 100%`,
+          details: { accountId: entry.id, actor: "quota" },
+        });
+      }
+      if (result.active) return;
+    }
+    void this.releaseQuotaLatches(entry.id, readStartedAt);
+  }
+
+  /**
+   * Whether an automatic or send-gate release may clear the session latch: one release per latch
+   * episode, none while an account-change ping is owed, none for a latch within
+   * QUOTA_RELEASE_DISPUTE_MS after the last release.
+   */
+  private quotaLatchReleasable(session: SessionRecord): boolean {
+    const latchedAt = session.rateLimitedAt;
+    if (!latchedAt) return false;
+    const claim = session.authChangePing;
+    if (!claim) return true;
+    if (!claim.key.startsWith(QUOTA_CLAIM_PREFIX))
+      return claim.pinged || claim.attempts >= AUTH_CHANGE_PING_MAX_ATTEMPTS;
+    const [claimLatch, releasedIso] = claim.key.slice(QUOTA_CLAIM_PREFIX.length).split("@");
+    if (claimLatch === latchedAt) return false;
+    const gap = Date.parse(latchedAt) - Date.parse(releasedIso ?? "");
+    return !(gap >= 0 && gap <= QUOTA_RELEASE_DISPUTE_MS);
+  }
+
+  /** Releases latches of running sessions on the account that latched before the usage read. */
+  private async releaseQuotaLatches(accountId: string, readStartedAt: number): Promise<void> {
+    for (const session of listSessions(this.config.dataDir)) {
+      const latchedAt = session.rateLimitedAt;
+      if (
+        session.status !== "running" ||
+        session.auth?.effectiveAccountId !== accountId ||
+        !latchedAt ||
+        !(Date.parse(latchedAt) < readStartedAt) ||
+        !this.isLiveStateRateLimited(session)
+      )
+        continue;
+      await this.releaseQuotaLatch(session.id, latchedAt).catch((error: unknown) =>
+        this.logEvent("session.rate_limit.release_failed", {
+          level: "warn",
+          sessionId: session.id,
+          message: `Usage limit release failed for ${session.id}`,
+          details: { error: error instanceof Error ? error.message : String(error) },
+        }),
+      );
+    }
+  }
+
+  /** Claims the latch episode under the lifecycle lock, then clears it and pings the agent once. */
+  private async releaseQuotaLatch(sessionId: string, latchedAt: string): Promise<void> {
+    const key = await this.withSessionLifecycleLock(sessionId, async () => {
+      const current = readSession(this.config.dataDir, sessionId);
+      if (
+        !current ||
+        current.status !== "running" ||
+        current.rateLimitedAt !== latchedAt ||
+        this.latchReleaseOwners.has(sessionId) ||
+        !this.isLiveStateRateLimited(current) ||
+        !this.quotaLatchReleasable(current)
+      )
+        return null;
+      const claim = {
+        key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${nowIso()}`,
+        attempts: 0,
+        pinged: false,
+      };
+      writeSession(this.config.dataDir, { ...current, authChangePing: claim });
+      return claim.key;
+    });
+    if (!key) return;
+    this.logEvent("session.rate_limit.quota_released", {
+      level: "info",
+      sessionId,
+      message: `Usage limit of ${sessionId} released: fresh usage under 100%`,
+      details: { rateLimitedAt: latchedAt },
+    });
+    await this.sendAuthChangePing(sessionId, key);
+  }
+
+  /**
+   * Before a user send to a latched running session. forceQuota clears the latch and the managed
+   * account cooldown; otherwise a usage read newer than the latch clears it, at most once a minute.
+   * The latch episode is then spent without a continue ping. A refused clear leaves the latch.
+   */
+  private async releaseLatchForSend(sessionId: string, forceQuota: boolean): Promise<void> {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (!session || session.status !== "running" || !this.isLiveStateRateLimited(session)) return;
+    const latchedAt = session.rateLimitedAt;
+    if (!forceQuota) {
+      if (!this.quotaLatchReleasable(session)) return;
+      const now = Date.now();
+      if (now - (this.latchGateAt.get(sessionId) ?? 0) < GATE_MIN_INTERVAL_MS) return;
+      this.latchGateAt.set(sessionId, now);
+    }
+    this.latchReleaseOwners.add(sessionId);
+    try {
+      if (forceQuota && session.auth) {
+        const accountId = session.auth.effectiveAccountId;
+        if ((await this.authProxy.clearCooldown(accountId, null)).cleared) {
+          this.authSnapshot = undefined;
+          this.authQuota.dropRelease(accountId);
+          this.logEvent("auth.cooldown.cleared", {
+            level: "info",
+            sessionId,
+            message: `Usage limit of ${accountId} cleared by override`,
+            details: { accountId, actor: "force" },
+          });
+        }
+      }
+      const cleared = await this.clearRateLimit(
+        sessionId,
+        forceQuota,
+        forceQuota ? "force-quota" : "send-gate",
+      ).catch((error: unknown) => {
+        if (error instanceof RateLimitClearError) return null;
+        throw error;
+      });
+      if (!cleared || !latchedAt) return;
+      await this.withSessionLifecycleLock(sessionId, async () => {
+        const current = readSession(this.config.dataDir, sessionId);
+        if (
+          !current ||
+          current.status !== "running" ||
+          current.authChangePing?.key !== session.authChangePing?.key
+        )
+          return;
+        writeSession(this.config.dataDir, {
+          ...current,
+          authChangePing: {
+            key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${nowIso()}`,
+            attempts: AUTH_CHANGE_PING_MAX_ATTEMPTS,
+            pinged: true,
+          },
+        });
+      });
+    } finally {
+      this.latchReleaseOwners.delete(sessionId);
+    }
+  }
+
+  private startQuotaRecheckLoop(): void {
+    if (this.quotaRecheckTimer) return;
+    this.quotaRecheckTimer = setInterval(() => {
+      void this.trackBackgroundLoop(this.runQuotaRecheckTick());
+    }, QUOTA_RECHECK_INTERVAL_MS);
+    this.quotaRecheckTimer.unref();
+  }
+
+  /**
+   * Fallback recheck: reads usage of cooled accounts and of accounts under latched managed
+   * sessions, and of latched host Claude sessions. No read when nothing is blocked.
+   */
+  private async runQuotaRecheckTick(): Promise<void> {
+    if (this.quotaRecheckRunning) return;
+    this.quotaRecheckRunning = true;
+    try {
+      const latched = listSessions(this.config.dataDir).filter(
+        (session) => session.status === "running" && this.isLiveStateRateLimited(session),
+      );
+      const blocked = new Map<string, AuthQuotaAccount>();
+      if (this.authAccounts.read().accounts.length > 0) {
+        for (const account of (await this.readAuthorizationState()).accounts) {
+          if (account.status !== "ready" || account.credential !== "oauth") continue;
+          if (
+            account.cooldownUntil !== undefined ||
+            latched.some((session) => session.auth?.effectiveAccountId === account.id)
+          )
+            blocked.set(account.id, this.quotaAccount(account, true));
+        }
+      }
+      if (blocked.size > 0) await this.authQuota.check([...blocked.values()]);
+      for (const session of latched) {
+        const latchedAt = session.rateLimitedAt;
+        if (session.auth || session.agent !== "claude" || !latchedAt) continue;
+        if (!this.quotaLatchReleasable(session)) continue;
+        const now = Date.now();
+        if (now - (this.latchGateAt.get(session.id) ?? 0) < GATE_MIN_INTERVAL_MS) continue;
+        this.latchGateAt.set(session.id, now);
+        const quota = await this.freshQuotaForClear(session);
+        if (
+          quota?.status === "ok" &&
+          quota.windows.length > 0 &&
+          quota.windows.every((window) => window.usedPercent < 100)
+        )
+          await this.releaseQuotaLatch(session.id, latchedAt);
+      }
+    } catch (error) {
+      this.logEvent("auth.quota.recheck_failed", {
+        level: "warn",
+        message: `Usage recheck failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      this.quotaRecheckRunning = false;
+    }
+  }
+
+  /** Human override: clears one managed account cooldown. */
+  async clearAuthorizationAccountLimit(
+    accountId: string,
+  ): Promise<{ accountId: string; cleared: boolean }> {
+    this.requireAuthorizationAccount(accountId);
+    const { cleared } = await this.authProxy.clearCooldown(accountId, null);
+    this.authSnapshot = undefined;
+    this.authQuota.dropRelease(accountId);
+    if (cleared)
+      this.logEvent("auth.cooldown.cleared", {
+        level: "info",
+        message: `Usage limit of ${accountId} cleared by hand`,
+        details: { accountId, actor: "human" },
+      });
+    return { accountId, cleared };
   }
 
   private resolveClaudeAuthPlanOptions(
@@ -8894,6 +9337,9 @@ export class SessionService {
   // runDashboardCacheTick owns their pruning.
   private pruneSessionScopedState(liveIds: ReadonlySet<string>): void {
     this.codexRateLimitPoller.prune(liveIds);
+    for (const sessionId of this.latchGateAt.keys()) {
+      if (!liveIds.has(sessionId)) this.latchGateAt.delete(sessionId);
+    }
     for (const sessionId of this.rateLimitClearRevisions.keys()) {
       if (!liveIds.has(sessionId)) this.rateLimitClearRevisions.delete(sessionId);
     }
@@ -15119,6 +15565,7 @@ export class SessionService {
         project,
         requestedAuthAccount(request, agent),
         false,
+        request.forceQuota === true,
       );
       preflightTokenUsage = preflightBatchId
         ? await this.preflightUsageStore.claim(preflightBatchId, request.project, sessionId)
@@ -16667,6 +17114,7 @@ export class SessionService {
         project,
         requestedAuthAccount(request, agent),
         false,
+        request.forceQuota === true,
       );
       const preflightBatchId = await this.preflightUsageStore.resolve(
         request.project,
@@ -16753,7 +17201,12 @@ export class SessionService {
         workspaceIdOf(placeholder),
         request.attachments,
       );
-      const { attachments: _attachments, configPath: _configPath, ...storedRequest } = request;
+      const {
+        attachments: _attachments,
+        configPath: _configPath,
+        forceQuota: _forceQuota,
+        ...storedRequest
+      } = request;
       placeholder.spawnReceipt = { version: 1, acceptedAt: createdAt };
       placeholder.spawnIntent = {
         version: 1,
@@ -17221,6 +17674,7 @@ export class SessionService {
           ? prepared.placeholder.auth.accountId
           : requestedAuthAccount(request, agent),
         prepared.placeholder.auth !== undefined,
+        false,
       );
       const managedLaunch = await managedAuthLaunch(
         authRegistration,
@@ -19315,6 +19769,14 @@ export class SessionService {
     );
   }
 
+  /** HTTP send: a usage-limited running session is released first when quota allows or forceQuota. */
+  async sendFromRequest(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
+    const target = readSession(this.config.dataDir, sessionId);
+    if (target?.status === "running" && this.isLiveStateRateLimited(target))
+      await this.releaseLatchForSend(sessionId, request.forceQuota === true);
+    return this.send(sessionId, request);
+  }
+
   async send(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
     const appended =
       request.queue !== false ? this.appendBehindTypingDelivery(sessionId, request) : null;
@@ -19400,6 +19862,7 @@ export class SessionService {
       const view = await this.deliverPrepared(sessionId, finalMessage, {
         interrupt: request.interrupt === true,
         ...(interruptRequestedAt !== undefined ? { interruptRequestedAt } : {}),
+        ...(request.forceQuota ? { forceQuota: true } : {}),
         entryPoint: "send",
         hasAttachments: (request.attachments?.length ?? 0) > 0,
         ...(wakeClaim
@@ -19422,6 +19885,7 @@ export class SessionService {
       await this.ensureReadyForQueuedSend(sessionId, activationStamp, {
         ...(operation ? { operation } : {}),
         ...(wakeClaim ? { wakeClaim } : {}),
+        ...(request.forceQuota ? { forceQuota: true } : {}),
       });
     } finally {
       operation?.dispose();
@@ -20001,7 +20465,11 @@ export class SessionService {
     }
     if (this.isLiveStateRateLimited(current)) {
       if (intent.kind !== "queued-drain") {
-        throw new SessionRateLimitedError(`Session ${sessionId} is rate limited`);
+        throw new SessionRateLimitedError(
+          `Session ${sessionId} is rate limited`,
+          sessionId,
+          current.rateLimitResetAt ?? null,
+        );
       }
       return null;
     }
@@ -20014,6 +20482,7 @@ export class SessionService {
         : await this.ensureSessionReadyForSend(current, {
             paneAlreadyOwned: true,
             ...(wakeClaim ? { wakeClaim } : {}),
+            ...(intent.kind === "direct" && intent.forceQuota ? { forceQuota: true } : {}),
           });
     const ready = readyResult.session;
     if (ready.tmuxSession !== paneKey) return null;
@@ -20196,7 +20665,11 @@ export class SessionService {
           }
           this.assertTokenBudgetAllowsActivation(current);
           if (this.isLiveStateRateLimited(current)) {
-            throw new SessionRateLimitedError(`Session ${sessionId} is rate limited`);
+            throw new SessionRateLimitedError(
+              `Session ${sessionId} is rate limited`,
+              sessionId,
+              current.rateLimitResetAt ?? null,
+            );
           }
           return {
             session: current,
@@ -20362,7 +20835,11 @@ export class SessionService {
                   Date.now(),
                 )
               ) {
-                throw new SessionRateLimitedError(`Session ${sessionId} is rate limited`);
+                throw new SessionRateLimitedError(
+                  `Session ${sessionId} is rate limited`,
+                  sessionId,
+                  current.rateLimitResetAt ?? null,
+                );
               }
               state = native.state;
               source = native.source;
@@ -20642,6 +21119,7 @@ export class SessionService {
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
+      forceQuota?: boolean;
     },
   ): Promise<SessionView> {
     // send and flush are user-driven: short ack pacing. deliver() (triggers)
@@ -20666,12 +21144,16 @@ export class SessionService {
             interrupt: options.interrupt === true,
           },
         });
-        throw new SessionRateLimitedError(`Session ${sessionId} is rate limited`);
+        throw new SessionRateLimitedError(
+          `Session ${sessionId} is rate limited`,
+          sessionId,
+          initialSession.rateLimitResetAt ?? null,
+        );
       }
       const result = await this.runDeliveryTransaction(
         sessionId,
         message,
-        { kind: "direct" },
+        { kind: "direct", ...(options.forceQuota ? { forceQuota: true as const } : {}) },
         {
           ...(options.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
           ...(options.interruptRequestedAt !== undefined
@@ -24373,6 +24855,7 @@ export class SessionService {
           project,
           session.auth.accountId,
           true,
+          options?.forceQuota === true,
         )
       : undefined;
     const managedLaunch = await managedAuthLaunch(
@@ -25208,7 +25691,9 @@ export class SessionService {
     let authRegistration: AuthRegistration | undefined;
     try {
       authRegistration = authorization.selection
-        ? await wait(this.authProxy.registerSession(authorization.selection))
+        ? await wait(
+            this.registerWithQuotaGate(authorization.selection, request.forceQuota === true),
+          )
         : undefined;
       operation?.assertActive();
     } catch (error) {
@@ -26085,6 +26570,7 @@ export class SessionService {
         "Direct authorization cannot switch in place; restore or respawn with a managed account",
       );
     }
+    const provider = session.auth.provider;
     if (accountId !== null) {
       const account = this.authAccounts.read().accounts.find((entry) => entry.id === accountId);
       if (!account || account.provider !== session.agent) {
@@ -26102,7 +26588,9 @@ export class SessionService {
         if (!current || !this.lifecycleStampMatches(current, claim)) {
           throw new Error(`Session ${sessionId} changed during auth selection`);
         }
-        const registration = await this.authProxy.switchSession(sessionId, accountId);
+        const registration = await this.withQuotaGate(provider, accountId, false, () =>
+          this.authProxy.switchSession(sessionId, accountId),
+        );
         this.authSnapshot = undefined;
         const { claudeAccountId: _legacyAccountId, ...base } = current;
         const auth = publicAuthSession(registration);
@@ -26663,17 +27151,20 @@ export class SessionService {
     // for a status other than "completed") only runs after this spawn
     // already succeeded — so admission never counts the source twice.
     const spawned = await this.spawn(
-      resolveRespawnRequest(session, {
-        ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
-        ...(bootstrap ? { bootstrap: true } : {}),
-        ...(!bootstrap && request.prompt !== undefined ? { prompt: request.prompt } : {}),
-        ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
-        ...(request.agent ? { agent: parseAgentName(request.agent) } : {}),
-        ...(request.model !== undefined ? { model: request.model } : {}),
-        ...(request.reasoningEffort !== undefined
-          ? { reasoningEffort: request.reasoningEffort }
-          : {}),
-      }),
+      {
+        ...resolveRespawnRequest(session, {
+          ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
+          ...(bootstrap ? { bootstrap: true } : {}),
+          ...(!bootstrap && request.prompt !== undefined ? { prompt: request.prompt } : {}),
+          ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+          ...(request.agent ? { agent: parseAgentName(request.agent) } : {}),
+          ...(request.model !== undefined ? { model: request.model } : {}),
+          ...(request.reasoningEffort !== undefined
+            ? { reasoningEffort: request.reasoningEffort }
+            : {}),
+        }),
+        ...(request.forceQuota ? { forceQuota: true } : {}),
+      },
       {
         modeResolution: "carried",
         validatedLaunchSelection: launchSelection,
