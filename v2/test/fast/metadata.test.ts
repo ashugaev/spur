@@ -1760,6 +1760,34 @@ describe("session workspaceId normalization", () => {
     expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
   });
 
+  it("round-trips selfDestructNudge and drops malformed slots", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      selfDestructNudge: { fingerprint: "c".repeat(64), attempts: 1 },
+    });
+    expect(readSession(dataDir, "api-2")?.selfDestructNudge).toEqual({
+      fingerprint: "c".repeat(64),
+      attempts: 1,
+    });
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-3",
+      tmuxSession: "api-3",
+      selfDestructNudge: { fingerprint: "invalid", attempts: 1 },
+    });
+    expect(readSession(dataDir, "api-3")?.selfDestructNudge).toBeUndefined();
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-4",
+      tmuxSession: "api-4",
+      selfDestructNudge: { fingerprint: "c".repeat(64), attempts: 2 },
+    });
+    expect(readSession(dataDir, "api-4")?.selfDestructNudge).toBeUndefined();
+  });
+
   it("round-trips authChangePing and drops malformed claims", async () => {
     const dataDir = await newDataDir();
     const claim = { key: "2:backup", attempts: 2, pinged: false };
