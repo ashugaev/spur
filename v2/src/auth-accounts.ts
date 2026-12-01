@@ -17,6 +17,11 @@ export class AuthorizationError extends Error {
   }
 }
 
+/** The companion refused a binding because an account quota cooldown is active. */
+export class AuthorizationCooldownError extends AuthorizationError {
+  readonly code = "account_cooldown";
+}
+
 const identitySchema = z.object({
   email: z.string().optional(),
   organizationName: z.string().optional(),

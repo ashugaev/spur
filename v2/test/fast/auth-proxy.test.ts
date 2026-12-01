@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AuthorizationCooldownError, AuthorizationError } from "../../src/auth-accounts.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
@@ -50,11 +51,91 @@ describe("authorization proxy private control", () => {
       }),
       () => "/fixture/auth-proxy",
       onRotated,
+      onCooldownBlocked,
     );
     return child;
   }
 
   const onRotated = vi.fn();
+  const onCooldownBlocked = vi.fn();
+
+  it("forwards cooldownBlocked events to the callback", async () => {
+    childWithControl((request, output, done) => {
+      if (request.method === "getState") {
+        output.write('{"event":"cooldownBlocked","accountId":"acct-a"}\n');
+      }
+      reply(output, request, { accounts: [], sessions: [] });
+      done();
+    });
+    await proxy!.getState();
+    expect(onCooldownBlocked).toHaveBeenCalledExactlyOnceWith("acct-a");
+  });
+
+  it("rejects account_cooldown with AuthorizationCooldownError and keeps other codes plain", async () => {
+    let code = "account_cooldown";
+    childWithControl((request, output, done) => {
+      if (request.method === "configure") reply(output, request, {});
+      else
+        output.write(
+          `${JSON.stringify({ id: request.id, ok: false, error: { code, message: "no account is ready outside the shared cooldown" } })}\n`,
+        );
+      done();
+    });
+    const params = { sessionId: "s-1", provider: "codex" as const, accountId: null };
+    const cooled = await proxy!.registerSession(params).catch((error: unknown) => error);
+    expect(cooled).toBeInstanceOf(AuthorizationCooldownError);
+    expect(cooled).toMatchObject({
+      code: "account_cooldown",
+      statusCode: 409,
+      message: "no account is ready outside the shared cooldown",
+    });
+    code = "auth_unavailable";
+    const plain = await proxy!.registerSession(params).catch((error: unknown) => error);
+    expect(plain).toBeInstanceOf(AuthorizationError);
+    expect(plain).not.toBeInstanceOf(AuthorizationCooldownError);
+  });
+
+  it("sends force only when true and clearCooldown with its wire shape", async () => {
+    const sent: unknown[] = [];
+    childWithControl((request, output, done) => {
+      if (request.method !== "configure") sent.push(request);
+      reply(
+        output,
+        request,
+        request.method === "clearCooldown"
+          ? { cleared: true, active: false }
+          : {
+              sessionId: "s-1",
+              provider: "codex",
+              mode: "auto",
+              accountId: null,
+              effectiveAccountId: "a",
+              generation: 1,
+              endpoint: "http://127.0.0.1:45678/",
+              token: "t",
+            },
+      );
+      done();
+    });
+    const params = { sessionId: "s-1", provider: "codex" as const, accountId: null };
+    await proxy!.registerSession(params);
+    await proxy!.registerSession(params, true);
+    await expect(proxy!.clearCooldown("a", "2026-12-01T10:00:00.000Z")).resolves.toEqual({
+      cleared: true,
+      active: false,
+    });
+    await proxy!.clearCooldown("a", null);
+    expect(sent).toEqual([
+      { id: expect.any(Number), method: "registerSession", params },
+      { id: expect.any(Number), method: "registerSession", params: { ...params, force: true } },
+      {
+        id: expect.any(Number),
+        method: "clearCooldown",
+        params: { accountId: "a", observedAt: "2026-12-01T10:00:00.000Z" },
+      },
+      { id: expect.any(Number), method: "clearCooldown", params: { accountId: "a", observedAt: null } },
+    ]);
+  });
 
   it("forwards companion rotation events without treating them as responses", async () => {
     childWithControl((request, output, done) => {
