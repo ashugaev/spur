@@ -10001,9 +10001,7 @@ export class SessionService {
     });
 
     const paneTail =
-      attention === "error"
-        ? await this.buildPaneTail(session.tmuxSession).catch(() => "")
-        : "";
+      attention === "error" ? await this.buildPaneTail(session.tmuxSession).catch(() => "") : "";
     const label = telegramSessionLabel(session);
     const text =
       attention === "needs_input"
