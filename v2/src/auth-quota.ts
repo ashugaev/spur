@@ -37,9 +37,10 @@ export interface AuthQuotaAccount {
   limited?: boolean;
 }
 
-/** One account's answer to a gate check: cached or fresh quota and the start of its last read. */
+/** One account's answer to a gate check: cached or fresh quota and the start of its last successful read. */
 export interface AuthQuotaCheck {
   quota?: AuthQuotaSummary;
+  /** Start of the last read that parsed; a failed, timed-out or still-running read never sets it. */
   readStartedAt?: number;
 }
 
@@ -129,8 +130,10 @@ export class AuthQuota {
   private queued = 0;
   /** Queued or running read per account id. */
   private readonly pending = new Map<string, Promise<void>>();
-  /** Start of the last read per account id, in memory. */
+  /** Start of the last read attempt per account id, in memory; bounds gate reads. */
   private readonly readStarts = new Map<string, number>();
+  /** Start of the last successful read per account id, in memory. */
+  private readonly successStarts = new Map<string, number>();
 
   constructor(
     private readonly options: {
@@ -277,7 +280,7 @@ export class AuthQuota {
     const at = this.options.now();
     for (const account of accounts) {
       const quota = this.served(this.load()[account.id], at);
-      const readStartedAt = this.readStarts.get(account.id);
+      const readStartedAt = this.successStarts.get(account.id);
       result.set(account.id, {
         ...(quota ? { quota } : {}),
         ...(readStartedAt !== undefined ? { readStartedAt } : {}),
@@ -378,12 +381,16 @@ export class AuthQuota {
       } catch {
         // A rejected call counts as one error for every requested id.
       }
-      const headroom = chunk.filter((account) =>
-        this.apply(
+      const headroom: AuthQuotaAccount[] = [];
+      for (const account of chunk) {
+        const outcome = this.apply(
           account,
           answers?.find((answer) => answer.accountId === account.id),
-        ),
-      );
+        );
+        if (outcome === "failed") continue;
+        this.successStarts.set(account.id, readStartedAt);
+        if (outcome === "headroom") headroom.push(account);
+      }
       this.save();
       for (const account of headroom) {
         if (!account.limited || !this.options.onHeadroom) continue;
@@ -396,8 +403,11 @@ export class AuthQuota {
     }
   }
 
-  /** Applies one answer; reports a parsed read whose windows are all under 100% used. */
-  private apply(account: AuthQuotaAccount, answer: UsageEntry | undefined): boolean {
+  /** Applies one answer: headroom when parsed with every window under 100% used, else ok or failed. */
+  private apply(
+    account: AuthQuotaAccount,
+    answer: UsageEntry | undefined,
+  ): "headroom" | "ok" | "failed" {
     const entries = this.load();
     const now = this.options.now();
     const previous = entries[account.id];
@@ -413,7 +423,9 @@ export class AuthQuota {
           failures: 0,
           ...release,
         };
-        return windows.length > 0 && windows.every((window) => window.usedPercent < 100);
+        return windows.length > 0 && windows.every((window) => window.usedPercent < 100)
+          ? "headroom"
+          : "ok";
       }
     }
     const failures = (previous?.failures ?? 0) + 1;
@@ -429,6 +441,6 @@ export class AuthQuota {
       error: failureKind(answer),
       ...release,
     };
-    return false;
+    return "failed";
   }
 }

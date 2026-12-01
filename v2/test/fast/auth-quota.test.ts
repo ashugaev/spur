@@ -432,6 +432,32 @@ describe("AuthQuota gate reads and release records", () => {
     expect(quota.read([claude("a")]).get("a")?.leftPercent).toBe(60);
   });
 
+  it("reports only a successful read start: a timeout keeps the older one with cached quota", async () => {
+    const quota = create();
+    const firstStart = clock;
+    await quota.check([claude("a")]);
+    clock += 61_000;
+    answer = () => new Promise(() => undefined);
+    const timedOut = (await quota.check([claude("a")], 10)).get("a");
+    expect(timedOut?.quota?.leftPercent).toBe(60);
+    expect(timedOut?.readStartedAt).toBe(firstStart);
+  });
+
+  it("keeps the older read start when a 429 holds the cached quota", async () => {
+    const quota = create();
+    const firstStart = clock;
+    await quota.check([claude("a")]);
+    clock += 61_000;
+    answer = (ids) =>
+      Promise.resolve(
+        ids.map((id) => ({ accountId: id, status: "error" as const, httpStatus: 429 })),
+      );
+    const held = (await quota.check([claude("a")])).get("a");
+    expect(calls).toHaveLength(2);
+    expect(held?.quota?.leftPercent).toBe(60);
+    expect(held?.readStartedAt).toBe(firstStart);
+  });
+
   it("never overlaps a gate read with a background refresh", async () => {
     let inFlight = 0;
     let overlap = false;

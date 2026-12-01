@@ -168,4 +168,26 @@ describe("spawn usage-limit override", () => {
     await waitFor(() => expect(spawnBodies).toHaveLength(2));
     expect(spawnBodies[1]).toMatchObject({ prompt: "Help", forceQuota: true });
   });
+
+  it("desk spawn drops Create anyway after a later non-cooldown failure", async () => {
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <SessionDetail sessionId="api-a1" />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Desk agent" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Desk agent prompt" }), {
+      target: { value: "Help" },
+    });
+    const submit = screen.getAllByRole("button", { name: /^spawn$/i }).at(-1)!;
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument();
+    plainFailure = true;
+    fireEvent.click(submit);
+    await waitFor(() => expect(spawnBodies).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Create anyway" })).toBeNull());
+  });
 });

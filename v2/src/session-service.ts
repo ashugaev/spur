@@ -8439,7 +8439,15 @@ export class SessionService {
         forceQuota ? "force-quota" : "send-gate",
       ).catch((error: unknown) => {
         if (error instanceof RateLimitClearError) return null;
-        throw error;
+        if (forceQuota) throw error;
+        // A failed usage gate never blocks the send; the normal path queues or refuses.
+        this.logEvent("session.rate_limit.send_gate_failed", {
+          level: "warn",
+          sessionId,
+          message: `Usage check before send failed for ${sessionId}`,
+          details: { error: error instanceof Error ? error.message : String(error) },
+        });
+        return null;
       });
       if (!cleared || !latchedAt) return;
       await this.withSessionLifecycleLock(sessionId, async () => {
@@ -26660,6 +26668,7 @@ export class SessionService {
             provider: account.provider,
             status: account.status,
             ...(account.credential ? { credential: account.credential } : {}),
+            limited: account.limited,
           })),
         )
       : undefined;

@@ -502,6 +502,8 @@ export function useSessionActionDialogs({
       setDeskSpawnOpen(false);
       onCreated(created);
     } catch (deskError) {
+      // A later non-cooldown failure must not keep offering Create anyway.
+      setDeskSpawnQuotaError(null);
       showErrorToast(errorMessage(deskError, "Failed to spawn desk agent"));
     } finally {
       deskSpawningRef.current = false;

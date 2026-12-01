@@ -376,6 +376,16 @@ describe("usage limit gates and automatic release", () => {
       created.dispose();
     });
 
+    it("falls through to the send when the usage gate fails", async () => {
+      createSessionStore(runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }));
+      authProxyGetStateMock.mockRejectedValue(new Error("companion down"));
+      const { service: created, clear, deliver } = await sendService();
+      clear.mockRestore();
+      await expect(created.sendFromRequest("api-1", { message: "hi" })).resolves.toBeDefined();
+      expect(deliver).toHaveBeenCalledTimes(1);
+      created.dispose();
+    });
+
     it("skips the release for a disputed latch and within one minute of the last read", async () => {
       createSessionStore(
         runningSession({
@@ -430,6 +440,45 @@ describe("usage limit gates and automatic release", () => {
         rateLimitedAt: "2026-03-18T10:06:00.000Z",
       });
       await expect(internals.freshQuotaForClear(later)).resolves.toBeNull();
+      created.dispose();
+    });
+
+    it.each(["429 keeping cached quota", "timed-out read"] as const)(
+      "never clears on a %s after the latch",
+      async (failure) => {
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: [account("primary"), account("backup")],
+          sessions: [],
+        });
+        const { service: created, internals } = await service();
+        // A successful read before the latch fills the cache.
+        await internals.authQuota.check([{ ...account("primary"), limited: true }]);
+        const latched = runningSession({
+          auth: managedAuth(),
+          rateLimitedAt: "2026-03-18T10:05:30.000Z",
+        });
+        vi.setSystemTime(new Date("2026-03-18T10:07:00.000Z"));
+        authProxyGetUsageMock.mockImplementation(async (ids: string[]) =>
+          failure === "timed-out read"
+            ? new Promise(() => undefined)
+            : ids.map((accountId) => ({ accountId, status: "error", httpStatus: 429 })),
+        );
+        const result = internals.freshQuotaForClear(latched);
+        await vi.advanceTimersByTimeAsync(11_000);
+        await expect(result).resolves.toBeNull();
+        expect(authProxyGetUsageMock).toHaveBeenCalledTimes(2);
+        created.dispose();
+      },
+    );
+  });
+
+  describe("accounts list quota reads", () => {
+    it("a background refresh from listAuthorizationAccounts clears a limited account", async () => {
+      const { service: created } = await service();
+      await created.listAuthorizationAccounts(undefined, { quota: true });
+      await vi.waitFor(() =>
+        expect(authProxyClearCooldownMock).toHaveBeenCalledWith("primary", NOW),
+      );
       created.dispose();
     });
   });

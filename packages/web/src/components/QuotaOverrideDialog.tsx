@@ -1,6 +1,6 @@
 import { BusyContent } from "@/components/BusyContent";
 import { IconCloseButton } from "@/components/IconCloseButton";
-import { DANGER_BUTTON_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
+import { FOCUS_RING_CLASS } from "@/design/classes";
 import { formatClockTime } from "@/lib/format";
 import { quotaBlockedUntil, type QuotaBlockedPayload } from "@/lib/types";
 
@@ -58,7 +58,7 @@ export function QuotaOverrideDialog({
           <button
             aria-busy={busy || undefined}
             aria-label={busy ? `${verb} anyway` : undefined}
-            className={`${DANGER_BUTTON_CLASS} px-3 py-1.5`}
+            className={`border border-[var(--color-status-error)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error)] hover:text-[var(--color-bg-elevated)] ${FOCUS_RING_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}
             disabled={busy}
             onClick={onConfirm}
             type="button"
@@ -66,7 +66,7 @@ export function QuotaOverrideDialog({
             <BusyContent busy={busy}>{verb} anyway</BusyContent>
           </button>
           <button
-            className={`${SECONDARY_BUTTON_CLASS} px-3 py-1.5`}
+            className={`border border-[var(--color-border-default)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-secondary)] transition hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)] ${FOCUS_RING_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}
             disabled={busy}
             onClick={onCancel}
             type="button"
