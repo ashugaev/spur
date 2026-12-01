@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
+import type { AuthorizationCooldownError } from "../../src/auth-accounts.js";
 import type { AuthRegistration } from "../../src/auth-proxy.js";
 import type { AuthQuotaAccount, AuthQuotaCheck } from "../../src/auth-quota.js";
 import type { SessionRecord } from "../../src/types.js";

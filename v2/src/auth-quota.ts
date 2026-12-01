@@ -271,7 +271,7 @@ export class AuthQuota {
         Promise.all(waits),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, timeoutMs);
-          timer.unref?.();
+          timer.unref();
         }),
       ]);
       clearTimeout(timer);
