@@ -50,37 +50,55 @@ def live_group(group):
             fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        if int(fields[2]) == group and fields[0] not in ("Z", "X"):
-            return True
+        if int(fields[2]) == group:
+            threads = int(fields[17])
+            if threads < 1:
+                raise ValueError("invalid Quality process thread count")
+            if fields[0] not in ("Z", "X") or threads > 1:
+                return True
     return False
 
 
 def stop_group(child):
+    barrier = False
+
     def finished():
+        nonlocal barrier
+        if not barrier:
+            try:
+                # WNOWAIT reserves this group identity. KILL closes future forks;
+                # an empty proc snapshot before this syscall cannot prove cleanup.
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            barrier = True
         if live_group(child.pid):
             return False
         child.wait(timeout=1)
         return True
 
-    for sig, grace in ((signal.SIGTERM, 1), (signal.SIGKILL, 3)):
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
         try:
-            if live_group(child.pid):
-                os.killpg(child.pid, sig)
-        except ProcessLookupError:
-            pass
+            if not live_group(child.pid):
+                break
         except Exception:
-            # Unknown membership must never become permission to unlock/signal.
             break
-        deadline = time.monotonic() + grace
-        while True:
-            try:
-                if finished():
-                    return
-            except Exception:
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(0.02)
+        time.sleep(0.02)
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            if finished():
+                return
+        except Exception:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.02)
     try:
         print("Quality cleanup unresolved; retaining host lease", file=sys.stderr, flush=True)
     except OSError:
