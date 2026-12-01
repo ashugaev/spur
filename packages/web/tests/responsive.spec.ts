@@ -176,7 +176,7 @@ test.describe("R1: Mobile viewport", () => {
     const footer = page.getByRole("contentinfo");
     await expect(footer).toBeVisible();
     const className = await footer.getAttribute("class");
-    expect(className).not.toContain("env(safe-area-inset-bottom)");
+    expect(className).not.toContain("pb-[");
 
     // env() resolves to 0 in a normal browser, so the max() falls back to the
     // base padding. A non-zero value proves the arbitrary-value calc() is valid
