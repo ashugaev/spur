@@ -44,6 +44,17 @@ type registerParams struct {
 	SessionID string   `json:"sessionId"`
 	Provider  provider `json:"provider"`
 	AccountID *string  `json:"accountId"`
+	// Force clears one account cooldown when cooldown alone refuses the binding.
+	Force bool `json:"force"`
+}
+type clearCooldownParams struct {
+	AccountID string `json:"accountId"`
+	// ObservedAt is the start of a usage read that showed headroom; null clears unconditionally.
+	ObservedAt *string `json:"observedAt"`
+}
+type clearCooldownResult struct {
+	Cleared bool `json:"cleared"`
+	Active  bool `json:"active"`
 }
 type switchParams struct {
 	SessionID string  `json:"sessionId"`
@@ -80,6 +91,8 @@ type accountStatus struct {
 	Error    string   `json:"error,omitempty"`
 	// CooldownUntil is set while a shared quota cooldown is active.
 	CooldownUntil string `json:"cooldownUntil,omitempty"`
+	// CooldownSince is the last quota refusal of an active cooldown, or the companion start for one it loaded.
+	CooldownSince string `json:"cooldownSince,omitempty"`
 	// Credential is the kind of the registered credential: oauth or api_key.
 	Credential string `json:"credential,omitempty"`
 	// BrokenAt is set from the first loss of sign-in after a verified sign-in until the next verified sign-in.
@@ -112,10 +125,10 @@ type stateSummary struct {
 	Sessions []sessionSummary `json:"sessions"`
 }
 type resultValue interface {
-	emptyResult | registration | stateSummary | loginStatus | usageResult
+	emptyResult | registration | stateSummary | loginStatus | usageResult | clearCooldownResult
 }
 type inputValue interface {
-	*runtimeState | *controlRequest | *configureParams | *registerParams | *switchParams | *sessionParams | *loginParams | *apiKeyParams | *importParams | *accountParams | *loginInputParams | *usageParams | *emptyResult
+	*runtimeState | *controlRequest | *configureParams | *registerParams | *switchParams | *sessionParams | *loginParams | *apiKeyParams | *importParams | *accountParams | *loginInputParams | *usageParams | *clearCooldownParams | *emptyResult
 }
 
 func decode[T inputValue](raw []byte, target T) error {
@@ -146,23 +159,32 @@ func (c *control) write(response controlResponse) {
 	_ = json.NewEncoder(c.out).Encode(response)
 }
 
-// forwardRotations writes queued rotation events until ctx ends.
+// forwardRotations writes queued rotation and cooldownBlocked events until ctx ends.
 func (c *control) forwardRotations(ctx context.Context) {
 	for {
+		var event any
 		select {
 		case <-ctx.Done():
 			return
-		case event := <-c.router.rotations:
-			c.mu.Lock()
-			_ = json.NewEncoder(c.out).Encode(event)
-			c.mu.Unlock()
+		case rotated := <-c.router.rotations:
+			event = rotated
+		case blocked := <-c.router.blocked:
+			event = blocked
 		}
+		c.mu.Lock()
+		_ = json.NewEncoder(c.out).Encode(event)
+		c.mu.Unlock()
 	}
 }
 
 func reply[T resultValue](c *control, id uint64, value T, err error) {
 	if err != nil {
-		c.write(controlResponse{ID: id, Error: &controlError{Code: "auth_unavailable", Message: err.Error()}})
+		code := "auth_unavailable"
+		var cooldown cooldownError
+		if errors.As(err, &cooldown) {
+			code = "account_cooldown"
+		}
+		c.write(controlResponse{ID: id, Error: &controlError{Code: code, Message: err.Error()}})
 		return
 	}
 	raw, err := json.Marshal(value)
@@ -220,6 +242,9 @@ func (c *control) handle(ctx context.Context, req controlRequest) {
 				}
 				if until := r.state.Cooldowns[a.ID]; until.After(time.Now()) {
 					entry.CooldownUntil = until.UTC().Format(time.RFC3339)
+					if since := r.quotaSeen[a.ID]; !since.IsZero() {
+						entry.CooldownSince = since.UTC().Format(time.RFC3339Nano)
+					}
 				}
 				result.Accounts = append(result.Accounts, entry)
 			}
@@ -256,7 +281,23 @@ func (c *control) handle(ctx context.Context, req controlRequest) {
 		err := decode(req.Params, &p)
 		var result registration
 		if err == nil {
-			result, err = r.register(p.SessionID, p.Provider, p.AccountID, false)
+			result, err = r.bind(p.SessionID, p.Provider, p.AccountID, false, p.Force)
+		}
+		reply(c, req.ID, result, err)
+	case "clearCooldown":
+		var p clearCooldownParams
+		err := decode(req.Params, &p)
+		var result clearCooldownResult
+		var observedAt *time.Time
+		if err == nil && p.ObservedAt != nil {
+			at, parseErr := time.Parse(time.RFC3339Nano, *p.ObservedAt)
+			if parseErr != nil {
+				err = errors.New("invalid usage observation time")
+			}
+			observedAt = &at
+		}
+		if err == nil {
+			result.Cleared, result.Active, err = r.clearCooldown(p.AccountID, observedAt)
 		}
 		reply(c, req.ID, result, err)
 	case "switchSession":
@@ -386,6 +427,8 @@ func (c *control) removeAccount(ctx context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.state.Cooldowns, id)
+	delete(r.quotaSeen, id)
+	delete(r.blockedAt, id)
 	delete(r.state.Verified, id)
 	delete(r.state.Broken, id)
 	return r.persistLocked()

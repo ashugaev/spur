@@ -71,6 +71,23 @@ func (r *router) nextEligibleLocked(p provider, sessionID, exclude string, candi
 	return accounts[0].ID
 }
 
+// cooldownError is a refusal caused by an active quota cooldown; the control reply codes it account_cooldown.
+type cooldownError string
+
+func (e cooldownError) Error() string { return string(e) }
+
+const sharedCooldownRefusal = cooldownError("no account is ready outside the shared cooldown")
+
+// cooledReadyLocked reports whether a ready account of the provider is held only by its cooldown.
+func (r *router) cooledReadyLocked(p provider) bool {
+	for id, a := range r.accounts {
+		if a.Provider == p && !r.removing[id] && r.readyAccount != nil && r.readyAccount(id, p) && r.state.Cooldowns[id].After(time.Now()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	current := b.Session.EffectiveAccountID
 	p := b.Session.Provider
@@ -81,6 +98,9 @@ func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 		}
 		// Auto leaves an account that needs sign-in without spending quota budget.
 		next := r.nextEligibleLocked(p, b.Session.SessionID, current, candidates)
+		if next == "" && r.cooledReadyLocked(p) {
+			return sharedCooldownRefusal
+		}
 		if next == "" {
 			return errors.New("no account is ready; sign in to an account")
 		}
@@ -96,9 +116,15 @@ func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	}
 	// Auto treats an account the SDK withheld from candidates as cooling.
 	if !auto || !r.pools[p].AutoRotate || b.Episode.Rotations >= r.policy.MaxRotationsPerEpisode {
+		if cooled {
+			return cooldownError("account quota exhausted; rotation unavailable")
+		}
 		return errors.New("account quota exhausted; rotation unavailable")
 	}
 	next := r.nextEligibleLocked(p, b.Session.SessionID, current, candidates)
+	if next == "" && cooled {
+		return sharedCooldownRefusal
+	}
 	if next == "" {
 		return errors.New("no account is ready outside the shared cooldown")
 	}
@@ -264,6 +290,7 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		}
 		until := time.Now().Add(duration)
 		id := profileID(result.AuthID)
+		r.quotaSeen[id] = time.Now()
 		if until.After(r.state.Cooldowns[id]) {
 			r.state.Cooldowns[id] = until
 			changed = true
@@ -330,6 +357,9 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		}
 		if err := r.rotateLocked(&b, nil); err != nil {
 			until := r.state.Cooldowns[b.Session.EffectiveAccountID]
+			if until.After(time.Now()) {
+				r.noteCooldownBlockedLocked(b.Session.EffectiveAccountID)
+			}
 			r.mu.Unlock()
 			if until.After(time.Now()) {
 				c.Header("Retry-After", until.UTC().Format(http.TimeFormat))
