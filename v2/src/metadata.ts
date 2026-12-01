@@ -240,13 +240,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function validNudgeSlot(
-  value: { fingerprint: string; attempts: number } | undefined,
+  value: unknown,
   maxAttempts: number,
 ): value is { fingerprint: string; attempts: number } {
   return (
-    value !== undefined &&
+    isRecord(value) &&
     typeof value.fingerprint === "string" &&
     /^[a-f0-9]{64}$/.test(value.fingerprint) &&
+    typeof value.attempts === "number" &&
     Number.isInteger(value.attempts) &&
     value.attempts >= 0 &&
     value.attempts <= maxAttempts

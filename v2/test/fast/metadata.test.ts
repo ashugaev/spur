@@ -1760,6 +1760,33 @@ describe("session workspaceId normalization", () => {
     expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
   });
 
+  it.each(["todoNudge", "snapshotNudge", "selfDestructNudge"] as const)(
+    "drops persisted null %s without losing the session",
+    async (slot) => {
+      const dataDir = await newDataDir();
+      const sessionDir = join(dataDir, "sessions", "api");
+      const sessionPath = join(sessionDir, "api-1.json");
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(
+        sessionPath,
+        JSON.stringify({
+          ...legacyBase,
+          id: "api-1",
+          tmuxSession: "api-1",
+          [slot]: null,
+        }),
+      );
+
+      const restored = readSession(dataDir, "api-1");
+      expect(restored).toMatchObject({ id: "api-1", prompt: legacyBase.prompt });
+      expect(restored).not.toHaveProperty(slot);
+      if (restored === null) throw new Error("Session was not restored");
+      writeSession(dataDir, restored);
+      expect(readSession(dataDir, "api-1")).toEqual(restored);
+      expect(readFileSync(sessionPath, "utf8")).not.toContain(`"${slot}"`);
+    },
+  );
+
   it("round-trips selfDestructNudge and drops malformed slots", async () => {
     const dataDir = await newDataDir();
     writeSession(dataDir, {
