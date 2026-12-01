@@ -4029,6 +4029,13 @@ const TELEGRAM_TOPIC_NAME_MAX = 128;
 // longer than this after the message arrived.
 const TELEGRAM_TYPING_MAX_MS = 10 * 60_000;
 
+function publicAuthChangePing(
+  claim: NonNullable<SessionRecord["authChangePing"]>,
+): NonNullable<SessionView["authChangePing"]> {
+  const { clearPending: _clearPending, ...visible } = claim;
+  return visible;
+}
+
 function publicSpawnIntent(intent: DurableSpawnIntent): NonNullable<SessionView["spawnIntent"]> {
   const { closeoutTakenFrom: _closeoutTakenFrom, ...view } = intent;
   return view;
@@ -8065,25 +8072,28 @@ export class SessionService {
   /**
    * Sends the one continue ping for a claimed account change, at most AUTH_CHANGE_PING_MAX_ATTEMPTS
    * tries. Sends only when the forced rate-limit clear succeeds and leaves the agent waiting at its
-   * prompt; any clear error or other state spends the claim without a send.
+   * prompt. Quota claims retain pending clears across failures, but spend delivery before sending.
    */
   private async sendAuthChangePing(sessionId: string, key: string): Promise<void> {
+    const quotaClaim = key.startsWith(QUOTA_CLAIM_PREFIX);
     const spend = () =>
       this.updateAuthChangePing(sessionId, key, (claim) => ({
         ...claim,
         attempts: AUTH_CHANGE_PING_MAX_ATTEMPTS,
+        ...(quotaClaim ? { clearPending: false } : {}),
       }));
     for (let attempt = 0; attempt < AUTH_CHANGE_PING_MAX_ATTEMPTS; attempt += 1) {
-      const counted = await this.updateAuthChangePing(sessionId, key, (claim) =>
-        claim.attempts >= AUTH_CHANGE_PING_MAX_ATTEMPTS
+      const counted = await this.updateAuthChangePing(sessionId, key, (claim) => {
+        if (quotaClaim) return claim.clearPending ? claim : null;
+        return claim.attempts >= AUTH_CHANGE_PING_MAX_ATTEMPTS
           ? null
-          : { ...claim, attempts: claim.attempts + 1 },
-      );
+          : { ...claim, attempts: claim.attempts + 1 };
+      });
       if (!counted) return;
       try {
         const cleared = await this.clearRateLimit(sessionId, true, "auth-change").catch(
           (error: unknown) => {
-            if (error instanceof RateLimitClearError) return null;
+            if (!quotaClaim && error instanceof RateLimitClearError) return null;
             throw error;
           },
         );
@@ -8092,11 +8102,14 @@ export class SessionService {
           return;
         }
         // Re-checked under the lock: a session paused or stopped during the clear is never sent to.
-        if (!(await this.updateAuthChangePing(sessionId, key, (claim) => claim))) return;
+        if (
+          !(await this.updateAuthChangePing(sessionId, key, (claim) =>
+            quotaClaim ? { ...claim, clearPending: false, attempts: claim.attempts + 1 } : claim,
+          ))
+        )
+          return;
         await this.send(sessionId, {
-          message: key.startsWith(QUOTA_CLAIM_PREFIX)
-            ? QUOTA_RELEASE_PING_MESSAGE
-            : AUTH_CHANGE_PING_MESSAGE,
+          message: quotaClaim ? QUOTA_RELEASE_PING_MESSAGE : AUTH_CHANGE_PING_MESSAGE,
         });
         await this.updateAuthChangePing(sessionId, key, (claim) => ({ ...claim, pinged: true }));
         return;
@@ -8107,6 +8120,7 @@ export class SessionService {
           message: "Could not send the continue ping after the account change",
           details: { error: error instanceof Error ? error.message : String(error), attempt },
         });
+        if (quotaClaim) return;
       }
     }
   }
@@ -8332,11 +8346,11 @@ export class SessionService {
   }
 
   /**
-   * Whether an automatic or send-gate release may clear the session latch: one release per latch
-   * episode, none while an account-change ping is owed, none for a latch within
+   * Whether an automatic or send-gate release may clear the session latch: pending clears may retry,
+   * completed episodes cannot; none while an account-change ping is owed, none for a latch within
    * QUOTA_RELEASE_DISPUTE_MS after the last release.
    */
-  private quotaLatchReleasable(session: SessionRecord): boolean {
+  private quotaLatchReleasable(session: SessionRecord, retryPendingClear = false): boolean {
     const latchedAt = session.rateLimitedAt;
     if (!latchedAt) return false;
     const claim = session.authChangePing;
@@ -8344,7 +8358,8 @@ export class SessionService {
     if (!claim.key.startsWith(QUOTA_CLAIM_PREFIX))
       return claim.pinged || claim.attempts >= AUTH_CHANGE_PING_MAX_ATTEMPTS;
     const [claimLatch, releasedIso] = claim.key.slice(QUOTA_CLAIM_PREFIX.length).split("@");
-    if (claimLatch === latchedAt) return false;
+    if (claimLatch === latchedAt)
+      return retryPendingClear && claim.clearPending === true && !claim.pinged;
     const gap = Date.parse(latchedAt) - Date.parse(releasedIso ?? "");
     return !(gap >= 0 && gap <= QUOTA_RELEASE_DISPUTE_MS);
   }
@@ -8382,15 +8397,24 @@ export class SessionService {
         current.rateLimitedAt !== latchedAt ||
         this.latchReleaseOwners.has(sessionId) ||
         !this.isLiveStateRateLimited(current) ||
-        !this.quotaLatchReleasable(current)
+        !this.quotaLatchReleasable(current, true)
       )
         return null;
+      if (
+        current.authChangePing?.clearPending &&
+        current.authChangePing.key.startsWith(`${QUOTA_CLAIM_PREFIX}${latchedAt}@`)
+      ) {
+        this.latchReleaseOwners.add(sessionId);
+        return current.authChangePing.key;
+      }
       const claim = {
         key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${nowIso()}`,
         attempts: 0,
         pinged: false,
+        clearPending: true,
       };
       writeSession(this.config.dataDir, { ...current, authChangePing: claim });
+      this.latchReleaseOwners.add(sessionId);
       return claim.key;
     });
     if (!key) return;
@@ -8400,7 +8424,11 @@ export class SessionService {
       message: `Usage limit of ${sessionId} released: fresh usage under 100%`,
       details: { rateLimitedAt: latchedAt },
     });
-    await this.sendAuthChangePing(sessionId, key);
+    try {
+      await this.sendAuthChangePing(sessionId, key);
+    } finally {
+      this.latchReleaseOwners.delete(sessionId);
+    }
   }
 
   /**
@@ -8506,7 +8534,7 @@ export class SessionService {
       for (const session of latched) {
         const latchedAt = session.rateLimitedAt;
         if (session.auth || session.agent !== "claude" || !latchedAt) continue;
-        if (!this.quotaLatchReleasable(session)) continue;
+        if (!this.quotaLatchReleasable(session, true)) continue;
         const now = Date.now();
         if (now - (this.latchGateAt.get(session.id) ?? 0) < GATE_MIN_INTERVAL_MS) continue;
         this.latchGateAt.set(session.id, now);
@@ -31540,6 +31568,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      authChangePing: _authChangePing,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
       ...dashboardSession
@@ -31581,6 +31610,9 @@ export class SessionService {
       source,
       view: {
         ...dashboardSession,
+        ...(session.authChangePing
+          ? { authChangePing: publicAuthChangePing(session.authChangePing) }
+          : {}),
         updatedAt: session.updatedAt,
         ...(session.rateLimitedAt ? { rateLimitedAt: session.rateLimitedAt } : {}),
         ...(session.rateLimitResetAt ? { rateLimitResetAt: session.rateLimitResetAt } : {}),
@@ -32035,11 +32067,15 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      authChangePing: _authChangePing,
       ...sessionWithoutDetailFields
     } = session;
 
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...(session.authChangePing
+        ? { authChangePing: publicAuthChangePing(session.authChangePing) }
+        : {}),
       ...(session.spawnIntent ? { spawnIntent: publicSpawnIntent(session.spawnIntent) } : {}),
       // See enrichDashboard: always resolved, with `deskId` as a compat alias
       // for a browser tab still running the previous bundle.

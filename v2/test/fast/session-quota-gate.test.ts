@@ -33,6 +33,7 @@ type Internals = {
   ): Promise<AuthRegistration>;
   releaseQuotaLatches(accountId: string, readStartedAt: number): Promise<void>;
   runQuotaRecheckTick(): Promise<void>;
+  refreshDashboardCacheEntry(record: SessionRecord): Promise<void>;
   freshQuotaForClear(session: SessionRecord): Promise<{ status: string } | null>;
   withSessionLifecycleLock<T>(sessionId: string, task: () => Promise<T>): Promise<T>;
   authQuota: { check(accounts: AuthQuotaAccount[]): Promise<Map<string, AuthQuotaCheck>> };
@@ -105,7 +106,7 @@ describe("usage limit gates and automatic release", () => {
   let CooldownError: typeof AuthorizationCooldownError;
 
   async function service() {
-    const { SessionService } = await loadSessionServiceModule();
+    const { SessionService, RateLimitClearError } = await loadSessionServiceModule();
     ({ AuthorizationCooldownError: CooldownError } = await import("../../src/auth-accounts.js"));
     const created = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
       deferBackgroundLoops: true,
@@ -114,11 +115,38 @@ describe("usage limit gates and automatic release", () => {
     const clear = vi
       .spyOn(created, "clearRateLimit")
       .mockResolvedValue({ sessionId: "api-1", state: "waiting", deliveryScheduled: true });
-    return { service: created, internals: created as unknown as Internals, send, clear };
+    return {
+      service: created,
+      internals: created as unknown as Internals,
+      send,
+      clear,
+      RateLimitClearError,
+    };
   }
 
   const pings = (send: ReturnType<typeof vi.fn>) =>
     send.mock.calls.filter(([, request]) => (request as { message: string }).message === PING);
+
+  it.each([true, false])(
+    "keeps clearPending=%s private in detail and list projections",
+    async (clearPending) => {
+      const claim = { key: `quota:${LIMITED_AT}@${NOW}`, attempts: 0, pinged: false };
+      const sessions = createSessionStore(
+        runningSession({ authChangePing: { ...claim, clearPending } }),
+      );
+      const { service: created, internals } = await service();
+      const detail = await created.get("api-1");
+      expect(detail.authChangePing).toEqual(claim);
+      await internals.refreshDashboardCacheEntry(sessions.get("api-1")!);
+      for (const view of ["full", "dashboard"] as const) {
+        const listed = (await created.list({ view })).find((item) => item.id === "api-1");
+        expect(listed).toBeDefined();
+        expect(listed?.authChangePing).toEqual(claim);
+      }
+      expect(sessions.get("api-1")?.authChangePing).toEqual({ ...claim, clearPending });
+      created.dispose();
+    },
+  );
 
   describe("register gate", () => {
     const selection = { sessionId: "api-1", provider: "claude" as const, accountId: null };
@@ -232,6 +260,7 @@ describe("usage limit gates and automatic release", () => {
         key: expect.stringMatching(new RegExp(`^quota:${LIMITED_AT}@2026-03-18T10:05:`)),
         attempts: 1,
         pinged: true,
+        clearPending: false,
       });
       authProxyCooldownBlockedHandler.current!("primary");
       await vi.advanceTimersByTimeAsync(20);
@@ -250,6 +279,93 @@ describe("usage limit gates and automatic release", () => {
       expect(clear).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
       created.dispose();
+    });
+
+    it("retries a failed clear on the next headroom read without spending delivery", async () => {
+      const sessions = createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }),
+      );
+      const { service: created, internals, send, clear, RateLimitClearError } = await service();
+      clear.mockRejectedValueOnce(new RateLimitClearError("Rate-limit source unavailable"));
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      const pending = sessions.get("api-1")?.authChangePing;
+      expect(pending).toMatchObject({ attempts: 0, pinged: false, clearPending: true });
+      expect(sessions.get("api-1")?.rateLimitedAt).toBe(LIMITED_AT);
+      expect(send).not.toHaveBeenCalled();
+
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW) + 60_000);
+      expect(clear).toHaveBeenCalledTimes(2);
+      expect(pings(send)).toHaveLength(1);
+      expect(sessions.get("api-1")?.authChangePing).toEqual({
+        ...pending,
+        attempts: 1,
+        pinged: true,
+        clearPending: false,
+      });
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW) + 120_000);
+      expect(clear).toHaveBeenCalledTimes(2);
+      expect(pings(send)).toHaveLength(1);
+      created.dispose();
+    });
+
+    it("recovers a persisted pending clear after a daemon restart", async () => {
+      const sessions = createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }),
+      );
+      const first = await service();
+      first.clear.mockRejectedValue(new first.RateLimitClearError("Rate-limit source unavailable"));
+      await first.internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      const persisted = structuredClone(sessions.get("api-1")!);
+      first.service.dispose();
+
+      createSessionStore(persisted);
+      const restarted = await service();
+      await restarted.internals.releaseQuotaLatches("primary", Date.parse(NOW) + 60_000);
+      await restarted.internals.releaseQuotaLatches("primary", Date.parse(NOW) + 120_000);
+      expect(restarted.clear).toHaveBeenCalledTimes(1);
+      expect(pings(restarted.send)).toHaveLength(1);
+      restarted.service.dispose();
+    });
+
+    it("keeps one owner while a pending clear is in flight", async () => {
+      createSessionStore(runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }));
+      const { service: created, internals, send, clear } = await service();
+      let finish!: () => void;
+      const clearing = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      clear.mockImplementation(async () => {
+        await clearing;
+        return { sessionId: "api-1", state: "waiting", deliveryScheduled: true };
+      });
+      const first = internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      await vi.waitFor(() => expect(clear).toHaveBeenCalledTimes(1));
+      await internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      finish();
+      await first;
+      expect(clear).toHaveBeenCalledTimes(1);
+      expect(pings(send)).toHaveLength(1);
+      created.dispose();
+    });
+
+    it.each(["accepted", "UNKNOWN"])("never replays %s delivery after restart", async (outcome) => {
+      const sessions = createSessionStore(
+        runningSession({ auth: managedAuth(), rateLimitedAt: LIMITED_AT }),
+      );
+      const first = await service();
+      first.send.mockImplementation(async () => {
+        expect(sessions.get("api-1")?.authChangePing).toMatchObject({ clearPending: false });
+        if (outcome === "UNKNOWN") throw new Error("provider delivery UNKNOWN");
+        return {} as never;
+      });
+      await first.internals.releaseQuotaLatches("primary", Date.parse(NOW));
+      expect(first.send).toHaveBeenCalledTimes(1);
+      first.service.dispose();
+      const restarted = await service();
+      await restarted.internals.releaseQuotaLatches("primary", Date.parse(NOW) + 60_000);
+      expect(restarted.clear).not.toHaveBeenCalled();
+      expect(restarted.send).not.toHaveBeenCalled();
+      restarted.service.dispose();
     });
 
     it("stops after the attempt cap and skips an owed account-change ping", async () => {
@@ -484,6 +600,44 @@ describe("usage limit gates and automatic release", () => {
   });
 
   describe("recheck timer", () => {
+    it.each([false, true])("retries a failed host Claude clear; restart=%s", async (restart) => {
+      const sessions = createSessionStore(runningSession({ rateLimitedAt: LIMITED_AT }));
+      authProxyGetStateMock.mockResolvedValue({ accounts: [account("primary")], sessions: [] });
+      const first = await service();
+      const quota = {
+        status: "ok",
+        windows: [{ label: "5h", usedPercent: 20, remainingPercent: 80, resetsAt: null }],
+      };
+      const fresh = vi.spyOn(first.internals, "freshQuotaForClear").mockResolvedValue(quota);
+      first.clear.mockRejectedValueOnce(
+        new first.RateLimitClearError("Rate-limit source unavailable"),
+      );
+      await first.internals.runQuotaRecheckTick();
+      expect(sessions.get("api-1")?.authChangePing).toMatchObject({
+        clearPending: true,
+        attempts: 0,
+        pinged: false,
+      });
+      expect(first.send).not.toHaveBeenCalled();
+      await first.internals.runQuotaRecheckTick();
+      expect(fresh).toHaveBeenCalledTimes(1);
+
+      let recovering = first;
+      if (restart) {
+        const persisted = structuredClone(sessions.get("api-1")!);
+        first.service.dispose();
+        createSessionStore(persisted);
+        recovering = await service();
+        vi.spyOn(recovering.internals, "freshQuotaForClear").mockResolvedValue(quota);
+      }
+      vi.setSystemTime(new Date(Date.parse(NOW) + 60_000));
+      await recovering.internals.runQuotaRecheckTick();
+      await recovering.internals.runQuotaRecheckTick();
+      expect(recovering.clear).toHaveBeenCalledTimes(restart ? 1 : 2);
+      expect(pings(recovering.send)).toHaveLength(1);
+      recovering.service.dispose();
+    });
+
     it("makes no usage read while nothing is blocked", async () => {
       authProxyGetStateMock.mockResolvedValue({
         accounts: [account("primary"), account("backup")],

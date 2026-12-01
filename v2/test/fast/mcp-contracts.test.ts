@@ -27,9 +27,9 @@ const source = (name: string) => readFile(new URL(`../../src/${name}`, import.me
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
   "server.ts": "2a5d31686a5fd3d2fee294bdb8eeffb9e718ff1a7ef769257af74a242e77f374",
-  "types.ts": "fa0f50dc669b7d9033872355df6829bc31b23d9b2f3186b6cbefb26eff8f1dfc",
+  "types.ts": "1e8dcc02657e79ece2aa9797898365064c2b89d9e264d9ee6ac648f427040eb2",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "2b4e7f1ee099b055328b87afcbc6331a6d19de9daac8644f3991b43e1a84baef",
+  "session-service.ts": "2991a8534500e39eb37d5e93e330c5a2cf8fd561b356125053a44f973569cd24",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",

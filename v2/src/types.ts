@@ -1455,7 +1455,13 @@ export interface SessionRecord {
     paneLatched: boolean;
   };
   /** One continue ping per account change: key is `generation:effectiveAccountId`, written before the send. */
-  authChangePing?: { key: string; attempts: number; pinged: boolean };
+  authChangePing?: {
+    key: string;
+    attempts: number;
+    pinged: boolean;
+    /** Quota release has not completed its clear; no provider delivery has started. */
+    clearPending?: boolean;
+  };
   serverErrorAt?: string;
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
@@ -1597,7 +1603,9 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "authChangePing"
 > {
+  authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
@@ -1667,9 +1675,11 @@ export type DashboardOmittedField =
   | "preflightTokenUsage"
   | "errorSource"
   | "terminalSlotsCaptured"
-  | "snapshotNudge";
+  | "snapshotNudge"
+  | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
