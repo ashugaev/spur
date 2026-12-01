@@ -19,6 +19,11 @@ export interface FooterPopover<T extends HTMLElement = HTMLDivElement> {
 // 0 never fires, so popovers outside a provider are unaffected.
 export const FooterPopoverCloseSignal = createContext(0);
 
+// Below sm a popover inside the footer strip anchors to the full-width strip
+// layer; this lines its right edge up with the strip's inset right edge.
+export const FOOTER_STRIP_POPOVER_RIGHT_CLASS =
+  "max-sm:right-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))]";
+
 export function isTouchPointer(): boolean {
   return typeof window !== "undefined" && window.matchMedia(TOUCH_POINTER_QUERY).matches;
 }

@@ -304,15 +304,26 @@ test.describe("R1: Mobile viewport", () => {
     const more = page.getByRole("button", { name: "More footer controls", exact: true });
     const strip = page.getByTestId("status-bar-more-strip");
 
+    // Theme and version line up with the strip's inset right edge; accounts
+    // spans the strip layer minus 8px on each side.
     const popovers = [
-      { trigger: "Theme", popover: page.getByRole("group", { name: "Theme" }) },
-      { trigger: "Manage agent accounts", popover: page.getByTestId("auth-accounts-popover") },
+      {
+        trigger: "Theme",
+        popover: page.getByRole("group", { name: "Theme" }),
+        alignsWithStrip: true,
+      },
+      {
+        trigger: "Manage agent accounts",
+        popover: page.getByTestId("auth-accounts-popover"),
+        alignsWithStrip: false,
+      },
       {
         trigger: /^Show Spur version information/,
         popover: page.getByRole("checkbox", { name: "Auto update" }).locator("../../.."),
+        alignsWithStrip: true,
       },
     ];
-    for (const { trigger, popover } of popovers) {
+    for (const { trigger, popover, alignsWithStrip } of popovers) {
       await more.click();
       await expect(strip).toBeVisible();
       await strip.getByRole("button", { name: trigger }).click();
@@ -321,8 +332,13 @@ test.describe("R1: Mobile viewport", () => {
       const popoverBox = await popover.boundingBox();
       if (!stripBox || !popoverBox) throw new Error("Expected strip and popover bounds");
       expect(popoverBox.y + popoverBox.height).toBeLessThanOrEqual(stripBox.y + 1);
-      expect(popoverBox.x).toBeGreaterThanOrEqual(0);
+      expect(popoverBox.x).toBeGreaterThanOrEqual(alignsWithStrip ? 8 : 0);
       expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(320);
+      if (alignsWithStrip) {
+        expect(
+          Math.abs(popoverBox.x + popoverBox.width - (stripBox.x + stripBox.width)),
+        ).toBeLessThanOrEqual(1);
+      }
       await expect(strip).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(popover).toBeHidden();

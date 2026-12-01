@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/cn";
-import { useFooterPopover } from "@/lib/footer-popover";
+import { FOOTER_STRIP_POPOVER_RIGHT_CLASS, useFooterPopover } from "@/lib/footer-popover";
 import { useTheme, type Theme } from "@/lib/theme-context";
 
 export function ThemeToggle() {
@@ -85,7 +85,10 @@ export function ThemeToggle() {
         <div
           role="group"
           aria-label="Theme"
-          className="absolute bottom-full right-0 z-50 mb-1.5 grid min-w-[180px] grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-1.5 border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised max-sm:right-2"
+          className={cn(
+            "absolute bottom-full right-0 z-50 mb-1.5 grid min-w-[180px] grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-1.5 border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised",
+            FOOTER_STRIP_POPOVER_RIGHT_CLASS,
+          )}
         >
           <div className="col-span-full mb-2 grid grid-cols-subgrid items-center border-b border-[var(--color-border-subtle)] pb-2">
             <span className="text-[var(--color-text-secondary)]">Theme</span>

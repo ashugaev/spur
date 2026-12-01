@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useBackendConnection } from "@/lib/backend-connection-context";
 import { formatRelativeTime } from "@/lib/format";
-import { useFooterPopover } from "@/lib/footer-popover";
+import { FOOTER_STRIP_POPOVER_RIGHT_CLASS, useFooterPopover } from "@/lib/footer-popover";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
 import { updateSeverity, type UpdateSeverity } from "@/lib/semver";
 import { AlertIcon } from "@/components/icons/AlertIcon";
@@ -239,7 +239,6 @@ export function useRuntimeVersionState() {
   const updateFailure = versionsQuery.data?.updateFailure ?? null;
 
   return {
-    infoQuery,
     versionsQuery,
     heartbeatVersion,
     triggerLabel,
@@ -466,7 +465,9 @@ export function VersionMenu() {
         />
       </button>
       {popover.open && switchPhase === "idle" ? (
-        <div className="absolute bottom-full right-0 z-50 max-sm:right-2 mb-1.5 w-[min(20rem,calc(100vw-1rem))] border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised">
+        <div
+          className={`absolute bottom-full right-0 z-50 mb-1.5 w-[min(20rem,calc(100vw-1rem))] border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised max-sm:w-[min(20rem,calc(100vw_-_0.5rem_-_max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))))] ${FOOTER_STRIP_POPOVER_RIGHT_CLASS}`}
+        >
           {updateFailure ? (
             <div
               className="mb-2 normal-case tracking-normal text-[var(--color-status-error)]"
