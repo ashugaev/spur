@@ -270,6 +270,10 @@ import { formatPipelineStepMessage } from "../../src/pipeline.js";
 import { createPage } from "../../src/pages.js";
 import { isSpurReminder, snapshotRequestMessage } from "../../src/snapshots.js";
 import {
+  DEFAULT_SELF_DESTRUCT_CONDITION,
+  selfDestructReminderMessage,
+} from "../../src/self-destruct.js";
+import {
   DEFAULT_DAILY_WAKE_MESSAGE,
   DEFAULT_INTERVAL_WAKE_MESSAGE,
   DEFAULT_WAKE_MESSAGE,
@@ -4301,6 +4305,251 @@ describe("SessionService", () => {
       expect(nudge).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: session.id }), {
         detached: true,
         agentActivityAt: new Date(activityMs),
+      });
+    });
+
+    describe("self-destruct reminder", () => {
+      const human = { kind: "human", origin: "ui" } as const;
+
+      async function setup(
+        selfDestruct: SessionRecord["selfDestruct"] | null = {
+          enabled: true,
+          conditions: "tests pass",
+        },
+        extra: Partial<SessionRecord> = {},
+      ) {
+        mockClaudeJsonlState("waiting");
+        workspaceExistsMock.mockReturnValue(true);
+        const sessions = createSessionStore(
+          runningSession({
+            agentLaunchId: "launch-a",
+            worktree: false,
+            ...(selfDestruct ? { selfDestruct } : {}),
+            ...extra,
+          }),
+        );
+        const service = await createDisposedSessionService();
+        return { sessions, service, ...harness(service) };
+      }
+
+      function harness(service: Awaited<ReturnType<typeof createDisposedSessionService>>) {
+        const internals = sessionServiceInternals(service);
+        const pending: Promise<void>[] = [];
+        const original = internals.maybeNudgeTodo.bind(internals);
+        const nudge = vi.spyOn(internals, "maybeNudgeTodo").mockImplementation((...args) => {
+          const run = original(...args);
+          pending.push(run);
+          return run;
+        });
+        const declare = async () =>
+          service.writeTaskStatus("api-1", {
+            state: "completed",
+            revision: (await service.readTaskStatus("api-1")).revision,
+            agentLaunchId: "launch-a",
+          });
+        const sweep = async () => {
+          vi.setSystemTime(Date.now() + 61_000);
+          await internals.pollAttentionStates(false);
+          await Promise.all(pending.splice(0));
+        };
+        return { internals, nudge, declare, sweep };
+      }
+
+      const reminders = () =>
+        sendMessageToTmuxMock.mock.calls
+          .map((call) => call[1])
+          .filter((text) => typeof text === "string" && text.startsWith("Spur auto-close:"));
+
+      it("sends once on completed", async () => {
+        const { sessions, service, declare, sweep } = await setup();
+        try {
+          await declare();
+          await sweep();
+          expect(reminders()).toEqual([
+            selfDestructReminderMessage({ enabled: true, conditions: "tests pass" }),
+          ]);
+          expect(reminders()[0]).toContain('"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"');
+          expect(reminders()[0]).toContain("tests pass");
+          expect(sessions.get("api-1")?.selfDestructNudge?.attempts).toBe(1);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("names the default condition when none is configured", async () => {
+        const { service, declare, sweep } = await setup({ enabled: true });
+        try {
+          await declare();
+          await sweep();
+          expect(reminders()).toEqual([selfDestructReminderMessage({ enabled: true })]);
+          expect(reminders()[0]).toContain(DEFAULT_SELF_DESTRUCT_CONDITION);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("no repeat across sweeps and re-declaration", async () => {
+        const { sessions, service, declare, sweep } = await setup();
+        try {
+          await declare();
+          await sweep();
+          await sweep();
+          await sweep();
+          await sweep();
+          await declare();
+          await sweep();
+          await sweep();
+          expect(reminders()).toHaveLength(1);
+          expect(sessions.get("api-1")?.selfDestructNudge?.attempts).toBe(1);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("re-declared completed without human message sends nothing", async () => {
+        const { sessions, service, declare, sweep } = await setup();
+        try {
+          await declare();
+          await sweep();
+          const retired = (await service.readTaskStatus("api-1")).revision;
+          expect(await declare()).toEqual({ revision: retired, state: "completed" });
+          await sweep();
+          await sweep();
+          expect(reminders()).toHaveLength(1);
+          expect(sessions.get("api-1")?.selfDestructNudge?.attempts).toBe(1);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("automated send does not re-arm", async () => {
+        const { sessions, service, declare, sweep } = await setup();
+        try {
+          await declare();
+          await sweep();
+          await service.send("api-1", { message: "github event", queue: false });
+          await declare();
+          await sweep();
+          await service.deliver("api-1", "scheduled wake");
+          await declare();
+          await sweep();
+          expect(reminders()).toHaveLength(1);
+          expect(sessions.get("api-1")?.selfDestructNudge?.attempts).toBe(1);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("human send/deliver re-arms once", async () => {
+        const { sessions, service, declare, sweep } = await setup();
+        try {
+          await declare();
+          await sweep();
+          await service.send(
+            "api-1",
+            { message: "one more fix", queue: false },
+            { todoActor: human },
+          );
+          expect(sessions.get("api-1")?.selfDestructNudge).toBeUndefined();
+          await declare();
+          await sweep();
+          await sweep();
+          expect(reminders()).toHaveLength(2);
+          await service.deliver("api-1", "telegram reply", {
+            todoActor: { kind: "human", origin: "telegram" },
+          });
+          await declare();
+          await sweep();
+          await sweep();
+          expect(reminders()).toHaveLength(3);
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("restart no duplicate", async () => {
+        const { sessions, service, declare, sweep } = await setup();
+        try {
+          await declare();
+          await sweep();
+        } finally {
+          service.dispose();
+        }
+        const restarted = await createDisposedSessionService();
+        const next = harness(restarted);
+        try {
+          await next.declare();
+          await next.sweep();
+          expect(reminders()).toHaveLength(1);
+          expect(next.nudge).not.toHaveBeenCalled();
+          expect(sessions.get("api-1")?.selfDestructNudge?.attempts).toBe(1);
+        } finally {
+          restarted.dispose();
+        }
+      });
+
+      it.each([
+        ["absent", null],
+        ["disabled", { enabled: false }],
+      ] as const)("flag off sends nothing (%s)", async (_label, selfDestruct) => {
+        const { sessions, service, nudge, declare, sweep } = await setup(selfDestruct);
+        try {
+          await declare();
+          await sweep();
+          await sweep();
+          expect(nudge).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(sessions.get("api-1")).not.toHaveProperty("selfDestructNudge");
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("skips the sweep nudge once the slot is spent", async () => {
+        const { service, nudge, declare, sweep } = await setup(undefined, {
+          selfDestructNudge: { fingerprint: "a".repeat(64), attempts: 1 },
+        });
+        try {
+          await declare();
+          await sweep();
+          expect(nudge).not.toHaveBeenCalled();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("clears task status on delivery", async () => {
+        const { sessions, service, internals, declare, sweep } = await setup();
+        const selfDestruct = vi.spyOn(service, "selfDestruct");
+        const completeAgentMessage = (
+          service as unknown as {
+            completeAgentMessage: (
+              started: unknown,
+              options?: { authorizeResend?: (send: () => Promise<void>) => Promise<boolean> },
+            ) => Promise<unknown>;
+          }
+        ).completeAgentMessage.bind(service);
+        const resends: boolean[] = [];
+        vi.spyOn(
+          internals as unknown as { completeAgentMessage: typeof completeAgentMessage },
+          "completeAgentMessage",
+        ).mockImplementation(async (started, options) => {
+          resends.push((await options?.authorizeResend?.(async () => {})) === true);
+          return completeAgentMessage(started, options);
+        });
+        try {
+          await declare();
+          const before = sessions.get("api-1")?.taskStatusRevision ?? 0;
+          await sweep();
+          expect(reminders()).toHaveLength(1);
+          expect(resends).toEqual([true]);
+          expect(sessions.get("api-1")?.taskStatus).toBeUndefined();
+          expect(sessions.get("api-1")?.taskStatusRevision).toBe(before + 1);
+          expect(selfDestruct).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
       });
     });
 

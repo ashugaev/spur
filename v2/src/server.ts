@@ -2485,7 +2485,15 @@ export async function startServer(
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
         const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
-        sendJson(response, 200, await service.send(sendSessionId, body));
+        sendJson(
+          response,
+          200,
+          await service.send(
+            sendSessionId,
+            body,
+            humanTodoOptions(origin, request.headers["x-spur-caller-session"]),
+          ),
+        );
         return;
       }
 
