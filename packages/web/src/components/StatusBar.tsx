@@ -1,7 +1,9 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
+import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
+import { cn } from "@/lib/cn";
 import {
   ActivityIcon,
   GithubIcon,
@@ -10,10 +12,10 @@ import {
   reviewProviderFromUrl,
 } from "@/lib/link-icons";
 import { formatAbsoluteTime } from "@/lib/format";
-import { useFooterPopover } from "@/lib/footer-popover";
+import { FooterPopoverCloseSignal, useFooterPopover } from "@/lib/footer-popover";
 import { AuthAccountsMenu } from "@/components/AuthAccountsMenu";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { VersionMenu } from "@/components/VersionMenu";
+import { VersionMenu, VersionWarningGlyph, useRuntimeVersionState } from "@/components/VersionMenu";
 import type { GitHubStatusResponse } from "@/lib/github-status";
 import type { GitLabStatusResponse } from "@/lib/gitlab-status";
 import type { PlatformStatusResponse } from "@/lib/platform-status";
@@ -24,6 +26,8 @@ const RESOURCE_POLL_MS = 15_000;
 const CPU_RAM_ATTENTION_THRESHOLD = 85;
 const DISK_ERROR_THRESHOLD = 85;
 const PLATFORM_STATUS_POLL_MS = 120_000;
+const FOOTER_ICON_BUTTON_CLASS =
+  "-m-1.5 flex items-center gap-1.5 p-1.5 text-[var(--color-text-secondary)] outline-none transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)]";
 
 type HealthLevel = "ready" | "attention" | "error" | "unknown";
 type PlatformKind = "github" | "gitlab";
@@ -286,10 +290,40 @@ export function StatusBar({
     githubStatus === null || githubStatus.configured === true || providersInUse.has("github");
   const showGitlab =
     gitlabStatus === null || gitlabStatus.configured === true || providersInUse.has("gitlab");
+  const { severity: versionSeverity, updateFailure } = useRuntimeVersionState();
+
+  // Below sm, Theme, accounts and version live in a strip opened by the
+  // ellipsis; at sm and wider the strip wrappers are display:contents.
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [stripCloseCount, setStripCloseCount] = useState(0);
+  const restoreFocusRef = useRef(false);
+  const closeStrip = () => {
+    setMoreOpen(false);
+    setStripCloseCount((count) => count + 1);
+  };
+  const moreMenu = useAnchoredMenu({
+    open: moreOpen,
+    contentDeps: [],
+    onClose: (reason) => {
+      if (reason === "escape") {
+        // A modal opened from a strip control owns Escape; the strip stays.
+        if (moreMenu.containerRef.current?.querySelector('[aria-modal="true"]')) return;
+        restoreFocusRef.current = true;
+      }
+      closeStrip();
+    },
+  });
+  // After the close commits: child Escape handlers focus their own trigger
+  // first, and that trigger is hidden once the strip closes.
+  useEffect(() => {
+    if (moreOpen || !restoreFocusRef.current) return;
+    restoreFocusRef.current = false;
+    moreMenu.buttonRef.current?.focus();
+  }, [moreOpen, moreMenu.buttonRef]);
 
   return (
-    <footer className="fixed bottom-0 left-0 right-0 z-40 flex min-h-6 flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--color-border-default)] bg-[var(--color-bg-surface)] py-1 pl-[max(0.5rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] pr-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))] text-label uppercase tracking-meta sm:pl-[max(1rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] sm:pr-[max(1rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))]">
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 sm:gap-x-6">
+    <footer className="fixed bottom-0 left-0 right-0 z-40 flex min-h-6 flex-nowrap items-center gap-x-3 gap-y-1 border-t border-[var(--color-border-default)] bg-[var(--color-bg-surface)] py-1 pl-[max(0.5rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] pr-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))] text-label uppercase tracking-meta sm:flex-wrap sm:pl-[max(1rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] sm:pr-[max(1rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))]">
+      <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-x-3 gap-y-1 sm:flex-wrap sm:gap-x-6">
         <div
           ref={onlinePopover.containerRef}
           className="group/status relative"
@@ -369,7 +403,7 @@ export function StatusBar({
       >
         <button
           aria-label="Cron jobs"
-          className="-m-1.5 flex items-center gap-1.5 p-1.5 text-[var(--color-text-secondary)] outline-none transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)]"
+          className={FOOTER_ICON_BUTTON_CLASS}
           onClick={onOpenCron}
           title="Cron jobs"
           type="button"
@@ -389,7 +423,7 @@ export function StatusBar({
         </button>
         <button
           aria-label="Usage"
-          className="-m-1.5 flex items-center gap-1.5 p-1.5 text-[var(--color-text-secondary)] outline-none transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)]"
+          className={FOOTER_ICON_BUTTON_CLASS}
           onClick={onOpenUsage}
           title="Usage"
           type="button"
@@ -409,9 +443,47 @@ export function StatusBar({
             <path d="M20 20V4" />
           </svg>
         </button>
-        <ThemeToggle />
-        <AuthAccountsMenu />
-        <VersionMenu />
+        <div ref={moreMenu.containerRef} className="contents">
+          <button
+            ref={moreMenu.buttonRef}
+            aria-expanded={moreOpen}
+            aria-haspopup="true"
+            aria-label="More footer controls"
+            className={cn(FOOTER_ICON_BUTTON_CLASS, "sm:hidden")}
+            title="More footer controls"
+            type="button"
+            onClick={() => (moreOpen ? closeStrip() : setMoreOpen(true))}
+          >
+            <svg aria-hidden="true" className="h-4 w-4" fill="currentColor" viewBox="0 0 24 24">
+              <circle cx="5" cy="12" r="1.5" />
+              <circle cx="12" cy="12" r="1.5" />
+              <circle cx="19" cy="12" r="1.5" />
+            </svg>
+            <VersionWarningGlyph
+              severity={versionSeverity}
+              testIdPrefix="more-version"
+              updateFailure={updateFailure}
+            />
+          </button>
+          <div
+            className={cn(
+              moreOpen ? "flex" : "hidden",
+              "pointer-events-none absolute inset-x-0 bottom-full mb-1.5 justify-end pr-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))] sm:contents",
+            )}
+            data-testid="status-bar-more-layer"
+          >
+            <div
+              className="pointer-events-auto flex items-center gap-3 border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-3 shadow-raised sm:contents"
+              data-testid="status-bar-more-strip"
+            >
+              <FooterPopoverCloseSignal.Provider value={stripCloseCount}>
+                <ThemeToggle />
+                <AuthAccountsMenu />
+                <VersionMenu />
+              </FooterPopoverCloseSignal.Provider>
+            </div>
+          </div>
+        </div>
       </div>
     </footer>
   );

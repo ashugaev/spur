@@ -1,6 +1,6 @@
 "use client";
 
-import { type FocusEvent, useEffect, useRef, useState } from "react";
+import { createContext, type FocusEvent, useContext, useEffect, useRef, useState } from "react";
 
 const HOVER_OPEN_DELAY_MS = 100;
 const TOUCH_POINTER_QUERY = "(hover: none) and (pointer: coarse)";
@@ -14,6 +14,10 @@ export interface FooterPopover<T extends HTMLElement = HTMLDivElement> {
   toggle(): void;
   dismiss(): void;
 }
+
+// Each increment closes every useFooterPopover below the provider. The default
+// 0 never fires, so popovers outside a provider are unaffected.
+export const FooterPopoverCloseSignal = createContext(0);
 
 export function isTouchPointer(): boolean {
   return typeof window !== "undefined" && window.matchMedia(TOUCH_POINTER_QUERY).matches;
@@ -65,6 +69,12 @@ export function useFooterPopover<T extends HTMLElement = HTMLDivElement>({
     },
     [],
   );
+
+  const closeSignal = useContext(FooterPopoverCloseSignal);
+  useEffect(() => {
+    if (closeSignal === 0) return;
+    close();
+  }, [closeSignal]);
 
   useEffect(() => {
     if (!isTouchPointer() || !open) return;

@@ -3723,15 +3723,28 @@ describe("StatusBar", () => {
     resources,
     github,
     gitlab,
+    versions,
+    accounts = false,
   }: {
     resources: Record<string, unknown>;
     github?: Record<string, unknown>;
     gitlab?: Record<string, unknown>;
+    versions?: { current: string } & Record<string, unknown>;
+    accounts?: boolean;
   }) {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources") {
         return new Response(JSON.stringify(resources));
+      }
+      if (versions && url === "/api/runtime/versions") {
+        return new Response(JSON.stringify(versions));
+      }
+      if (versions && url === "/api/runtime/info") {
+        return new Response(JSON.stringify({ version: versions.current }));
+      }
+      if (accounts && url === "/api/auth-accounts") {
+        return new Response(JSON.stringify({ accounts: [], pools: {} }));
       }
       if (url === "/api/github-status") {
         return new Response(
@@ -3785,6 +3798,190 @@ describe("StatusBar", () => {
     fireEvent.click(button);
     expect(onOpenUsage).toHaveBeenCalledTimes(1);
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes("/api/usage"))).toBe(false);
+  });
+
+  describe("more footer controls strip", () => {
+    const moreButton = () =>
+      screen.getByRole("button", { name: "More footer controls", exact: true });
+    const strip = () => screen.getByTestId("status-bar-more-strip");
+
+    function pressEscape() {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    }
+
+    it("keeps the footer and left cluster on one row below sm", () => {
+      renderStatusBar();
+      const footer = screen.getByRole("contentinfo");
+      for (const row of [footer, footer.firstElementChild as HTMLElement]) {
+        expect(row.classList.contains("flex-nowrap")).toBe(true);
+        expect(row.classList.contains("sm:flex-wrap")).toBe(true);
+        expect(row.classList.contains("flex-wrap")).toBe(false);
+      }
+    });
+
+    it("more trigger toggles the strip", () => {
+      renderStatusBar();
+      const layer = screen.getByTestId("status-bar-more-layer");
+      expect(moreButton()).toHaveAttribute("aria-expanded", "false");
+      expect(moreButton().className).toContain("sm:hidden");
+      expect(layer.classList.contains("hidden")).toBe(true);
+      expect(layer.classList.contains("sm:contents")).toBe(true);
+      fireEvent.click(moreButton());
+      expect(moreButton()).toHaveAttribute("aria-expanded", "true");
+      expect(layer.classList.contains("flex")).toBe(true);
+      expect(layer.classList.contains("hidden")).toBe(false);
+      fireEvent.click(moreButton());
+      expect(moreButton()).toHaveAttribute("aria-expanded", "false");
+      expect(layer.classList.contains("hidden")).toBe(true);
+    });
+
+    it("renders Theme, accounts and version once inside the more strip", () => {
+      renderStatusBar();
+      for (const name of ["Theme", "Manage agent accounts", /^Show Spur version information/]) {
+        const triggers = screen.getAllByRole("button", { name });
+        expect(triggers).toHaveLength(1);
+        expect(strip().contains(triggers[0]!)).toBe(true);
+      }
+      expect(strip().contains(screen.getByRole("button", { name: "Cron jobs" }))).toBe(false);
+      expect(strip().contains(screen.getByRole("button", { name: "Usage" }))).toBe(false);
+    });
+
+    it.each([
+      {
+        label: "an update",
+        versions: {
+          current: "1.4.0",
+          available: [
+            { tag: "1.5.0", publishedAt: "2026-05-30T00:00:00.000Z" },
+            { tag: "1.4.0", publishedAt: "2026-05-01T00:00:00.000Z" },
+          ],
+        },
+        present: "more-version-alert-icon",
+      },
+      {
+        label: "an update failure",
+        versions: {
+          current: "1.4.0",
+          available: [
+            { tag: "1.5.0", publishedAt: "2026-05-30T00:00:00.000Z" },
+            { tag: "1.4.0", publishedAt: "2026-05-01T00:00:00.000Z" },
+          ],
+          updateFailure: { version: "1.5.0", failureKind: "rolled_back", initiator: "auto" },
+        },
+        present: "more-version-rollback-icon",
+      },
+      {
+        label: "no warning",
+        versions: {
+          current: "1.4.0",
+          available: [{ tag: "1.4.0", publishedAt: "2026-05-01T00:00:00.000Z" }],
+        },
+        present: null,
+      },
+    ])("shows the version warning glyph on the more trigger for $label", async (scenario) => {
+      mockStatusBarFetch({ resources: { available: false }, versions: scenario.versions });
+      renderStatusBar();
+      // The version trigger settles on the same data, so the ellipsis has it too.
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: /^Show Spur version information/ }),
+        ).toHaveTextContent("1.4.0");
+      });
+      await waitFor(() => {
+        expect(screen.queryAllByTestId(/^version-/)).toHaveLength(scenario.present ? 1 : 0);
+      });
+      const more = moreButton();
+      for (const testId of ["more-version-alert-icon", "more-version-rollback-icon"]) {
+        if (testId === scenario.present) {
+          expect(within(more).getByTestId(testId)).toBeInTheDocument();
+        } else {
+          expect(within(more).queryByTestId(testId)).toBeNull();
+        }
+      }
+      expect(more).toHaveAccessibleName("More footer controls");
+    });
+
+    it("Escape closes the strip, its open child popovers and focuses the more trigger", async () => {
+      mockStatusBarFetch({ resources: { available: false }, accounts: true });
+      renderStatusBar();
+      fireEvent.click(moreButton());
+      fireEvent.click(screen.getByRole("button", { name: "Manage agent accounts" }));
+      fireEvent.click(screen.getByRole("button", { name: "Theme" }));
+      expect(screen.getByTestId("auth-accounts-popover")).toBeInTheDocument();
+      expect(screen.getByRole("group", { name: "Theme" })).toBeInTheDocument();
+      screen.getByRole("button", { name: "Theme" }).focus();
+
+      pressEscape();
+
+      await waitFor(() => expect(moreButton()).toHaveFocus());
+      expect(moreButton()).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("auth-accounts-popover")).toBeNull();
+      expect(screen.queryByRole("group", { name: "Theme" })).toBeNull();
+    });
+
+    it("mouse outside pointerdown closes the strip and the accounts popover, not focus", () => {
+      mockStatusBarFetch({ resources: { available: false }, accounts: true });
+      renderStatusBar();
+      fireEvent.click(moreButton());
+      fireEvent.click(screen.getByRole("button", { name: "Manage agent accounts" }));
+      const popover = screen.getByTestId("auth-accounts-popover");
+
+      fireEvent.pointerDown(popover);
+      expect(moreButton()).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTestId("auth-accounts-popover")).toBeInTheDocument();
+
+      const usage = screen.getByRole("button", { name: "Usage" });
+      usage.focus();
+      fireEvent.pointerDown(document.body);
+      expect(moreButton()).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("auth-accounts-popover")).toBeNull();
+      expect(usage).toHaveFocus();
+    });
+
+    it("pointerdown on Cron closes the strip and still opens cron", () => {
+      const onOpenCron = vi.fn();
+      renderStatusBar(onOpenCron);
+      fireEvent.click(moreButton());
+      const cron = screen.getByRole("button", { name: "Cron jobs" });
+      fireEvent.pointerDown(cron);
+      fireEvent.click(cron);
+      expect(moreButton()).toHaveAttribute("aria-expanded", "false");
+      expect(onOpenCron).toHaveBeenCalledTimes(1);
+    });
+
+    it("closing the strip with the more trigger closes its child popovers", () => {
+      renderStatusBar();
+      fireEvent.click(moreButton());
+      fireEvent.click(screen.getByRole("button", { name: "Theme" }));
+      expect(screen.getByRole("group", { name: "Theme" })).toBeInTheDocument();
+      fireEvent.pointerDown(moreButton());
+      fireEvent.click(moreButton());
+      expect(moreButton()).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("group", { name: "Theme" })).toBeNull();
+    });
+
+    it("Escape with the version switch dialog open keeps the strip open", async () => {
+      mockStatusBarFetch({
+        resources: { available: false },
+        versions: {
+          current: "1.4.0",
+          available: [
+            { tag: "1.5.0", publishedAt: "2026-05-30T00:00:00.000Z" },
+            { tag: "1.4.0", publishedAt: "2026-05-01T00:00:00.000Z" },
+          ],
+        },
+      });
+      renderStatusBar();
+      fireEvent.click(moreButton());
+      fireEvent.click(screen.getByRole("button", { name: /^Show Spur version information/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "Switch Spur to 1.5.0" }));
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      pressEscape();
+
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(moreButton()).toHaveAttribute("aria-expanded", "true");
+    });
   });
 
   function expectAggregatedStatusButtonHasIcon(): void {

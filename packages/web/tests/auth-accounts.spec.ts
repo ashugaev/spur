@@ -288,6 +288,8 @@ test.describe("Agent accounts menu", () => {
     await mockSessions(page, []);
     await mockAccounts(page);
     await page.goto("/");
+    // Below sm the accounts trigger lives in the footer strip.
+    await page.getByRole("button", { name: "More footer controls", exact: true }).click();
     await openMenu(page);
 
     const popover = page.getByTestId("auth-accounts-popover");
