@@ -18,6 +18,14 @@ CONTRAST: every actionable element (button, icon, link, control) and its label.
   Measure rendered pixels or computed colors, never token names.
   Fail: fix before handoff.
 
+USER DESIGN: design the user supplies (Figma, Claude Design export, HTML, screenshot) is the approved spec.
+
+  Build pixel-perfect: sizes, spacing, radius, borders, type, colors, shadows, icons, every state shown.
+  Measure the rendered design: computed styles, bounding boxes. Never estimate by eye.
+  Value with no matching token: list it; never swap in the nearest token silently.
+  Case the design omits, or needing data or behavior the app lacks: add to gap list, report to user; never invent.
+  Scope: elements the design shows and surfaces they open.
+
 HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
 
   proposed-ui.png   screenshot of changed components and affected states, at phone, iPad mini and desktop widths (design-system patterns.md TARGET SIZES)
