@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
-import { createElement, type FocusEvent, type ReactNode } from "react";
+import type { FocusEvent } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FooterPopoverCloseSignal, isTouchPointer, useFooterPopover } from "@/lib/footer-popover";
+import { isTouchPointer, useFooterPopover } from "@/lib/footer-popover";
 
 function blurOutEvent(): FocusEvent<HTMLDivElement> {
   return {
@@ -174,46 +174,6 @@ describe("useFooterPopover", () => {
       act(() => result.current.onMouseEnter());
       expect(result.current.open).toBe(false);
       act(() => vi.advanceTimersByTime(100));
-      expect(result.current.open).toBe(true);
-    });
-  });
-
-  describe("FooterPopoverCloseSignal", () => {
-    function renderWithSignal() {
-      const signal = { value: 0 };
-      const hook = renderHook(() => useFooterPopover(), {
-        wrapper: ({ children }: { children: ReactNode }) =>
-          createElement(FooterPopoverCloseSignal.Provider, { value: signal.value }, children),
-      });
-      return { ...hook, signal };
-    }
-
-    it("closes a pinned popover when the close signal increments", () => {
-      const { result, rerender, signal } = renderWithSignal();
-      act(() => result.current.toggle());
-      expect(result.current.open).toBe(true);
-      signal.value = 1;
-      rerender();
-      expect(result.current.open).toBe(false);
-    });
-
-    it("closes a hovered popover when the close signal increments", () => {
-      vi.useFakeTimers();
-      const { result, rerender, signal } = renderWithSignal();
-      act(() => {
-        result.current.onMouseEnter();
-        vi.runAllTimers();
-      });
-      expect(result.current.open).toBe(true);
-      signal.value = 1;
-      rerender();
-      expect(result.current.open).toBe(false);
-    });
-
-    it("ignores the default close signal", () => {
-      const { result, rerender } = renderWithSignal();
-      act(() => result.current.toggle());
-      rerender();
       expect(result.current.open).toBe(true);
     });
   });

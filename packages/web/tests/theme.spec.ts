@@ -141,8 +141,6 @@ test("menu aligns labels and marks, fits a 320px viewport, and Escape restores f
 }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await prepare(page, "light", "dark");
-  const more = page.getByRole("button", { name: "More footer controls", exact: true });
-  await more.click();
   const trigger = page.getByRole("button", { name: "Theme" });
   await trigger.click();
   const panel = page.getByRole("group", { name: "Theme" });
@@ -175,10 +173,7 @@ test("menu aligns labels and marks, fits a 320px viewport, and Escape restores f
   await page.getByRole("checkbox", { name: "Auto theme" }).focus();
   await page.keyboard.press("Escape");
   await expect(panel).toBeHidden();
-  // Below sm the Theme trigger lives in the closed footer strip; focus returns
-  // to the ellipsis that opened it.
-  await expect(trigger).toBeHidden();
-  await expect(more).toBeFocused();
+  await expect(trigger).toBeFocused();
 });
 
 test("keyboard reaches Auto, Light, and Dark in order", async ({ page }) => {

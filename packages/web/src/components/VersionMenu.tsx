@@ -178,10 +178,17 @@ function messageForSwitchError(
   return "Switch failed. Check the daemon log and try again.";
 }
 
-// Runtime version queries and the state derived from them. Every caller shares
-// the react-query cache on the same keys.
-export function useRuntimeVersionState() {
+export function VersionMenu() {
+  const popover = useFooterPopover();
+  const { phase: switchPhase, startSwitch, dismiss: dismissVersionSwitch } = useVersionSwitch();
   const { version: heartbeatVersion } = useBackendConnection();
+  const [pending, setPending] = useState<string | null>(null);
+  const [heartbeatPulse, setHeartbeatPulse] = useState<{
+    version: string | null;
+    key: number;
+  }>({ version: null, key: 0 });
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const queryClient = useQueryClient();
 
   const infoQuery = useQuery<RuntimeInfoResponse>({
     queryKey: ["runtime", "info"],
@@ -214,98 +221,6 @@ export function useRuntimeVersionState() {
     // after a reload.
     refetchInterval: 60_000,
   });
-
-  const triggerLabel = (() => {
-    // The 5s heartbeat already holds the daemon's current version, far more
-    // often than infoQuery's single per-mount fetch. Ahead of the rest of
-    // the ladder so an out-of-band upgrade moves the label with no reload.
-    if (heartbeatVersion) return heartbeatVersion;
-    if (infoQuery.isError) return "dev";
-    if (infoQuery.data) return infoQuery.data.version;
-    return "…";
-  })();
-
-  const available = versionsQuery.data?.available ?? [];
-  // `||`, not `??`: an empty version from either source must fall through to
-  // the next one, matching the `{current || triggerLabel}` fallback below.
-  const current = heartbeatVersion || versionsQuery.data?.current || infoQuery.data?.version || "";
-  const latest = available[0]?.tag ?? "";
-  const severity = updateSeverity(latest, current);
-  const updateAvailable = severity !== "none";
-  const autoUpdateOn = versionsQuery.data?.autoUpdate ?? false;
-  // Gated on the notice, never on severity: an install that failed and was not
-  // rolled back leaves the host running the newest release, i.e. severity
-  // "none", and that is exactly the state that must not stay invisible.
-  const updateFailure = versionsQuery.data?.updateFailure ?? null;
-
-  return {
-    infoQuery,
-    versionsQuery,
-    heartbeatVersion,
-    triggerLabel,
-    available,
-    current,
-    latest,
-    severity,
-    updateAvailable,
-    autoUpdateOn,
-    updateFailure,
-  };
-}
-
-// The notice wins the icon slot: one glyph, never two. The popover still lists
-// every release, so no severity information is lost. The colour is the token,
-// not SEVERITY_TEXT_CLASS: a rollback is not a severity, so a recolour of
-// `major` must not drag it along.
-export function VersionWarningGlyph({
-  severity,
-  updateFailure,
-  testIdPrefix,
-}: {
-  severity: UpdateSeverity;
-  updateFailure: UpdateFailure | null;
-  testIdPrefix: string;
-}) {
-  if (updateFailure) {
-    return (
-      <RollbackIcon
-        className="h-3 w-3 text-[var(--color-status-error)]"
-        data-testid={`${testIdPrefix}-rollback-icon`}
-      />
-    );
-  }
-  if (severity === "none") return null;
-  return (
-    <AlertIcon
-      aggressive={severity === "major"}
-      className={`h-3 w-3 ${SEVERITY_TEXT_CLASS[severity]}`}
-      data-testid={`${testIdPrefix}-alert-icon`}
-    />
-  );
-}
-
-export function VersionMenu() {
-  const popover = useFooterPopover();
-  const { phase: switchPhase, startSwitch, dismiss: dismissVersionSwitch } = useVersionSwitch();
-  const {
-    versionsQuery,
-    heartbeatVersion,
-    triggerLabel,
-    available,
-    current,
-    latest,
-    severity,
-    updateAvailable,
-    autoUpdateOn,
-    updateFailure,
-  } = useRuntimeVersionState();
-  const [pending, setPending] = useState<string | null>(null);
-  const [heartbeatPulse, setHeartbeatPulse] = useState<{
-    version: string | null;
-    key: number;
-  }>({ version: null, key: 0 });
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const queryClient = useQueryClient();
 
   const switchMutation = useMutation<SwitchSuccess, Error, string>({
     mutationFn: async (version) => {
@@ -373,6 +288,29 @@ export function VersionMenu() {
     },
   });
 
+  const triggerLabel = (() => {
+    // The 5s heartbeat already holds the daemon's current version, far more
+    // often than infoQuery's single per-mount fetch. Ahead of the rest of
+    // the ladder so an out-of-band upgrade moves the label with no reload.
+    if (heartbeatVersion) return heartbeatVersion;
+    if (infoQuery.isError) return "dev";
+    if (infoQuery.data) return infoQuery.data.version;
+    return "…";
+  })();
+
+  const available = versionsQuery.data?.available ?? [];
+  // `||`, not `??`: an empty version from either source must fall through to
+  // the next one, matching the `{current || triggerLabel}` fallback below.
+  const current = heartbeatVersion || versionsQuery.data?.current || infoQuery.data?.version || "";
+  const latest = available[0]?.tag ?? "";
+  const severity = updateSeverity(latest, current);
+  const updateAvailable = severity !== "none";
+  const autoUpdateOn = versionsQuery.data?.autoUpdate ?? false;
+  // Gated on the notice, never on severity: an install that failed and was not
+  // rolled back leaves the host running the newest release, i.e. severity
+  // "none", and that is exactly the state that must not stay invisible.
+  const updateFailure = versionsQuery.data?.updateFailure ?? null;
+
   useEffect(() => {
     if (!heartbeatVersion) return;
     setHeartbeatPulse((current) => {
@@ -415,7 +353,7 @@ export function VersionMenu() {
   return (
     <div
       ref={popover.containerRef}
-      className="sm:relative"
+      className="relative"
       onBlur={popover.onBlur}
       onMouseEnter={popover.onMouseEnter}
       onMouseLeave={popover.onMouseLeave}
@@ -459,14 +397,25 @@ export function VersionMenu() {
         >
           {triggerLabel}
         </span>
-        <VersionWarningGlyph
-          severity={severity}
-          testIdPrefix="version"
-          updateFailure={updateFailure}
-        />
+        {/* The notice wins the icon slot: one glyph, never two. The popover
+            still lists every release, so no severity information is lost.
+            The colour is the token, not SEVERITY_TEXT_CLASS: a rollback is not
+            a severity, so a recolour of `major` must not drag it along. */}
+        {updateFailure ? (
+          <RollbackIcon
+            className="h-3 w-3 text-[var(--color-status-error)]"
+            data-testid="version-rollback-icon"
+          />
+        ) : severity === "none" ? null : (
+          <AlertIcon
+            aggressive={severity === "major"}
+            className={`h-3 w-3 ${SEVERITY_TEXT_CLASS[severity]}`}
+            data-testid="version-alert-icon"
+          />
+        )}
       </button>
       {popover.open && switchPhase === "idle" ? (
-        <div className="absolute bottom-full right-0 z-50 max-sm:right-2 mb-1.5 w-[min(20rem,calc(100vw-1rem))] border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised">
+        <div className="absolute bottom-full right-0 z-50 mb-1.5 w-[min(20rem,calc(100vw-1rem))] border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised">
           {updateFailure ? (
             <div
               className="mb-2 normal-case tracking-normal text-[var(--color-status-error)]"

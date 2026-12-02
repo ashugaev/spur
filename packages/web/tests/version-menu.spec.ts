@@ -76,8 +76,6 @@ test.describe("Version menu Auto checkbox", () => {
     await page.clock.install();
 
     await page.goto("/");
-    // Below sm the version trigger lives in the footer strip.
-    await page.getByRole("button", { name: "More footer controls", exact: true }).click();
     const trigger = page.getByRole("button", { name: /Show Spur version information/ });
     await expect(trigger).toContainText("1.4.0");
     const label = trigger.locator("span").first();
@@ -160,7 +158,6 @@ test.describe("Version menu Auto checkbox", () => {
     await page.setViewportSize({ width: 320, height: 800 });
 
     await page.goto("/");
-    await page.getByRole("button", { name: "More footer controls", exact: true }).click();
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
 
     const autoLabel = page.getByRole("checkbox", { name: "Auto update" }).locator("..");

@@ -5,7 +5,6 @@ import {
   makeWorkingSession,
   mockSessions,
   gotoMocked,
-  type Page,
 } from "./fixtures.js";
 
 // Header controls share one row but not one exact pixel — the 17px brand
@@ -26,14 +25,6 @@ function expectOneRowBand(boxes: ({ y: number } | null)[]) {
   }
   const ys = present.map((box) => box.y);
   expect(Math.max(...ys) - Math.min(...ys)).toBeLessThanOrEqual(ROW_BAND_TOLERANCE_PX);
-}
-
-// env(safe-area-inset-bottom) is 0 in a desktop browser; an inline value on the
-// root overrides the :root token the same way a notched phone would set it.
-async function setSafeBottom(page: Page, value: string) {
-  await page.evaluate((inset) => {
-    document.documentElement.style.setProperty("--safe-bottom", inset);
-  }, value);
 }
 
 // R1: Mobile (<640px)
@@ -201,134 +192,6 @@ test.describe("R1: Mobile viewport", () => {
     expect(padding.left).toBeGreaterThanOrEqual(8);
     expect(padding.right).toBeGreaterThanOrEqual(8);
     expect(padding.bottom).toBe(4);
-  });
-
-  test("footer stays one row at 320/375/393 with safe-bottom 0 and 34px", async ({ page }) => {
-    await mockSessions(page, [makeWorkingSession({ id: "mob-footer-row" })]);
-    await page.goto("/");
-    const footer = page.getByRole("contentinfo");
-    const rowControls = [
-      footer.getByRole("button", { name: "Show aggregated system status" }),
-      footer.getByRole("button", { name: "Cron jobs" }),
-      footer.getByRole("button", { name: "Usage" }),
-      footer.getByRole("button", { name: "More footer controls", exact: true }),
-    ];
-    const fab = page.getByRole("button", { name: "Spawn Session" });
-
-    for (const width of [320, 375, 393]) {
-      for (const inset of ["0px", "34px"]) {
-        await page.setViewportSize({ width, height: 844 });
-        await setSafeBottom(page, inset);
-
-        for (const control of rowControls) await expect(control).toBeVisible();
-        for (const name of ["Theme", "Manage agent accounts", /^Show Spur version information/]) {
-          await expect(footer.getByRole("button", { name })).toBeHidden();
-        }
-
-        const footerBox = await footer.boundingBox();
-        if (!footerBox) throw new Error("Expected footer bounds");
-        expect(footerBox.height, `${width}px / ${inset}`).toBeLessThanOrEqual(28);
-        const centers = await Promise.all(
-          rowControls.map(async (control) => {
-            const box = await control.boundingBox();
-            if (!box) throw new Error("Expected footer control bounds");
-            return box.y + box.height / 2;
-          }),
-        );
-        expect(
-          Math.max(...centers) - Math.min(...centers),
-          `${width}px / ${inset}`,
-        ).toBeLessThanOrEqual(2);
-        const scroll = await page.evaluate(() => ({
-          scrollWidth: document.documentElement.scrollWidth,
-          innerWidth: window.innerWidth,
-        }));
-        expect(scroll.scrollWidth).toBeLessThanOrEqual(scroll.innerWidth);
-        const fabBox = await fab.boundingBox();
-        if (!fabBox) throw new Error("Expected FAB bounds");
-        expect(fabBox.y + fabBox.height).toBeLessThanOrEqual(footerBox.y);
-      }
-    }
-  });
-
-  test("footer strip opens above the footer aligned to the inset edge", async ({ page }) => {
-    await mockSessions(page, []);
-    await page.goto("/");
-    const footer = page.getByRole("contentinfo");
-    const more = footer.getByRole("button", { name: "More footer controls", exact: true });
-    const strip = page.getByTestId("status-bar-more-strip");
-
-    for (const inset of ["0px", "34px"]) {
-      await setSafeBottom(page, inset);
-      await more.click();
-      await expect(more).toHaveAttribute("aria-expanded", "true");
-      await expect(strip).toBeVisible();
-      for (const name of ["Theme", "Manage agent accounts", /^Show Spur version information/]) {
-        await expect(strip.getByRole("button", { name })).toBeVisible();
-      }
-
-      const geometry = await footer.evaluate((node) => ({
-        top: node.getBoundingClientRect().top,
-        paddingRight: parseFloat(getComputedStyle(node).paddingRight),
-        innerWidth: window.innerWidth,
-      }));
-      const stripBox = await strip.boundingBox();
-      if (!stripBox) throw new Error("Expected strip bounds");
-      expect(
-        Math.abs(stripBox.x + stripBox.width - (geometry.innerWidth - geometry.paddingRight)),
-        inset,
-      ).toBeLessThanOrEqual(1);
-      expect(stripBox.y + stripBox.height).toBeLessThanOrEqual(geometry.top);
-      expect(stripBox.x).toBeGreaterThanOrEqual(0);
-      expect(stripBox.y).toBeGreaterThanOrEqual(0);
-
-      // Empty space in the left status cluster sits outside the strip subtree.
-      const footerBox = await footer.boundingBox();
-      if (!footerBox) throw new Error("Expected footer bounds");
-      await page.mouse.click(
-        footerBox.x + footerBox.width * 0.45,
-        footerBox.y + footerBox.height / 2,
-      );
-      await expect(strip).toBeHidden();
-      await expect(more).toHaveAttribute("aria-expanded", "false");
-    }
-  });
-
-  test("strip child popovers open above the strip inside a 320px viewport with 34px inset", async ({
-    page,
-  }) => {
-    await mockSessions(page, []);
-    await page.setViewportSize({ width: 320, height: 640 });
-    await page.goto("/");
-    await setSafeBottom(page, "34px");
-    const more = page.getByRole("button", { name: "More footer controls", exact: true });
-    const strip = page.getByTestId("status-bar-more-strip");
-
-    const popovers = [
-      { trigger: "Theme", popover: page.getByRole("group", { name: "Theme" }) },
-      { trigger: "Manage agent accounts", popover: page.getByTestId("auth-accounts-popover") },
-      {
-        trigger: /^Show Spur version information/,
-        popover: page.getByRole("checkbox", { name: "Auto update" }).locator("../../.."),
-      },
-    ];
-    for (const { trigger, popover } of popovers) {
-      await more.click();
-      await expect(strip).toBeVisible();
-      await strip.getByRole("button", { name: trigger }).click();
-      await expect(popover).toBeVisible();
-      const stripBox = await strip.boundingBox();
-      const popoverBox = await popover.boundingBox();
-      if (!stripBox || !popoverBox) throw new Error("Expected strip and popover bounds");
-      expect(popoverBox.y + popoverBox.height).toBeLessThanOrEqual(stripBox.y + 1);
-      expect(popoverBox.x).toBeGreaterThanOrEqual(0);
-      expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(320);
-      await expect(strip).toBeVisible();
-      await page.keyboard.press("Escape");
-      await expect(popover).toBeHidden();
-      await expect(strip).toBeHidden();
-      await expect(more).toBeFocused();
-    }
   });
 
   test("no horizontal scroll on mobile", async ({ page }) => {
@@ -607,35 +470,6 @@ test.describe("R2: Tablet viewport (768px)", () => {
     const row = page.locator(".data-row").first();
     await expect(row).toBeVisible();
     await expect(page.getByText("claude").first()).toBeVisible();
-  });
-
-  test("footer keeps all right controls inline at 768px", async ({ page }) => {
-    await mockSessions(page, []);
-    await page.goto("/");
-    const footer = page.getByRole("contentinfo");
-    await expect(
-      footer.getByRole("button", { name: "More footer controls", exact: true }),
-    ).toBeHidden();
-    const controls = [
-      footer.getByRole("button", { name: "Show aggregated system status" }),
-      footer.getByRole("button", { name: "Cron jobs" }),
-      footer.getByRole("button", { name: "Usage" }),
-      footer.getByRole("button", { name: "Theme" }),
-      footer.getByRole("button", { name: "Manage agent accounts" }),
-      footer.getByRole("button", { name: /^Show Spur version information/ }),
-    ];
-    for (const control of controls) await expect(control).toBeVisible();
-    const boxes = await Promise.all(controls.map((control) => control.boundingBox()));
-    const centers = boxes.map((box) => {
-      if (!box) throw new Error("Expected footer control bounds");
-      return box.y + box.height / 2;
-    });
-    expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(2);
-    // Right cluster order: Cron, Usage, Theme, accounts, version.
-    const xs = boxes.slice(1).map((box) => box?.x ?? 0);
-    expect([...xs].sort((a, b) => a - b)).toEqual(xs);
-    await expect(page.getByTestId("status-bar-more-layer")).toHaveCSS("display", "contents");
-    await expect(page.getByTestId("status-bar-more-strip")).toHaveCSS("display", "contents");
   });
 
   // Keep the mobile project menu reachable while preserving one header row.

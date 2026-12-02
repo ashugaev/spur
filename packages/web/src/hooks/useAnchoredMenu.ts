@@ -11,7 +11,7 @@ export interface AnchoredMenu {
 
 interface UseAnchoredMenuOptions {
   open: boolean;
-  onClose: (reason: "outside" | "escape") => void;
+  onClose: () => void;
   // Content values that change the menu's size; positioning re-runs when they change.
   contentDeps: readonly unknown[];
   // Which side to try first; falls back to the other side when the preferred
@@ -48,10 +48,10 @@ export function useAnchoredMenu({
     const onPointerDown = (event: PointerEvent) => {
       if (!open) return;
       if (containerRef.current?.contains(event.target as Node)) return;
-      onCloseRef.current("outside");
+      onCloseRef.current();
     };
     const onEscape = (event: KeyboardEvent) => {
-      if (open && event.key === "Escape") onCloseRef.current("escape");
+      if (open && event.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onEscape);
