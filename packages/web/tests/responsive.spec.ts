@@ -194,6 +194,43 @@ test.describe("R1: Mobile viewport", () => {
     expect(padding.bottom).toBe(4);
   });
 
+  for (const width of [320, 375, 393]) {
+    for (const safeBottom of [0, 34]) {
+      test(`footer stays on one row at ${width}px with ${safeBottom}px bottom inset`, async ({
+        page,
+      }) => {
+        await page.setViewportSize({ width, height: 800 });
+        await mockSessions(page, [makeWorkingSession({ id: `mob-row-${width}-${safeBottom}` })]);
+        await page.goto("/");
+        // Browsers report env() insets as 0; override the token the footer reads.
+        await page.evaluate((inset) => {
+          document.documentElement.style.setProperty("--safe-bottom", `${inset}px`);
+        }, safeBottom);
+
+        const footer = page.getByRole("contentinfo");
+        await expect(footer).toBeVisible();
+        await expect(footer).toHaveCSS("padding-left", `${Math.max(8, safeBottom)}px`);
+        await expect(footer).toHaveCSS("padding-right", `${Math.max(8, safeBottom)}px`);
+        await expect(footer.getByTestId("status-bar-version")).toBeHidden();
+
+        const buttons = footer.getByRole("button");
+        await expect(buttons.first()).toBeVisible();
+        const boxes = await buttons.evaluateAll((nodes) =>
+          nodes.map((node) => {
+            const rect = node.getBoundingClientRect();
+            return { y: rect.top + rect.height / 2, right: rect.right };
+          }),
+        );
+        expect(boxes.length).toBeGreaterThanOrEqual(5);
+        const ys = boxes.map((box) => box.y);
+        expect(Math.max(...ys) - Math.min(...ys)).toBeLessThanOrEqual(1);
+        expect(Math.max(...boxes.map((box) => box.right))).toBeLessThanOrEqual(
+          width - Math.max(8, safeBottom) + 6,
+        );
+      });
+    }
+  }
+
   test("no horizontal scroll on mobile", async ({ page }) => {
     await mockSessions(page, [makeWorkingSession({ id: "mob-scroll-1" })]);
     await page.goto("/");

@@ -163,7 +163,7 @@ test.describe("D6e: Backend-connection gate", () => {
     await expect(page.locator("[inert]")).toHaveCount(0);
     await expect.poll(() => state.healthyServed, { timeout: 10_000 }).toBeGreaterThan(0);
 
-    // Inspect the mounted version state in the hidden mobile footer strip
+    // The footer version control is mounted but hidden below sm; read its text
     // without interacting behind the open terminal modal.
     const versionTrigger = page
       .locator("footer")
