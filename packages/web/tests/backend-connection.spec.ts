@@ -163,12 +163,11 @@ test.describe("D6e: Backend-connection gate", () => {
     await expect(page.locator("[inert]")).toHaveCount(0);
     await expect.poll(() => state.healthyServed, { timeout: 10_000 }).toBeGreaterThan(0);
 
-    // /api/runtime/versions is not routed in this spec, so versionsQuery
-    // answers from the live sidecar daemon with an unrelated `current` —
-    // assert text only here, never the severity glyph.
+    // Inspect the mounted version state in the hidden mobile footer strip
+    // without interacting behind the open terminal modal.
     const versionTrigger = page
       .locator("footer")
-      .getByRole("button", { name: /Show Spur version information/ });
+      .getByRole("button", { name: /Show Spur version information/, includeHidden: true });
     await expect(versionTrigger).toContainText("1.4.2");
 
     state.alive = false;
