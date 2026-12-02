@@ -13,7 +13,6 @@ import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { StatusBar } from "@/components/StatusBar";
-import { PHONE_QUERY } from "@/hooks/useMediaQuery";
 import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
@@ -3959,41 +3958,6 @@ describe("StatusBar", () => {
       fireEvent.click(moreButton());
       expect(moreButton()).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByRole("group", { name: "Theme" })).toBeNull();
-    });
-
-    it("closes the strip when the viewport leaves phone width", () => {
-      const originalMatchMedia = window.matchMedia;
-      let phone = true;
-      const listeners: Array<(event: MediaQueryListEvent) => void> = [];
-      window.matchMedia = (query: string): MediaQueryList => ({
-        matches: query === PHONE_QUERY && phone,
-        media: query,
-        onchange: null,
-        addListener: () => undefined,
-        removeListener: () => undefined,
-        addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
-          if (query === PHONE_QUERY) listeners.push(listener);
-        },
-        removeEventListener: () => undefined,
-        dispatchEvent: () => false,
-      });
-      try {
-        renderStatusBar();
-        fireEvent.click(moreButton());
-        expect(moreButton()).toHaveAttribute("aria-expanded", "true");
-
-        phone = false;
-        act(() => {
-          for (const listener of listeners) {
-            listener({ matches: false } as MediaQueryListEvent);
-          }
-        });
-
-        expect(moreButton()).toHaveAttribute("aria-expanded", "false");
-        expect(screen.getByTestId("status-bar-more-layer").classList.contains("hidden")).toBe(true);
-      } finally {
-        window.matchMedia = originalMatchMedia;
-      }
     });
 
     it("Escape with the version switch dialog open keeps the strip open", async () => {

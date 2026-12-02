@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
-import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/cn";
 import {
   ActivityIcon,
@@ -27,10 +26,6 @@ const RESOURCE_POLL_MS = 15_000;
 const CPU_RAM_ATTENTION_THRESHOLD = 85;
 const DISK_ERROR_THRESHOLD = 85;
 const PLATFORM_STATUS_POLL_MS = 120_000;
-// Footer right padding below sm; the strip layer repeats it so the strip's
-// right edge meets the footer's inset edge.
-const FOOTER_PHONE_INSET_RIGHT_CLASS =
-  "pr-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))]";
 const FOOTER_ICON_BUTTON_CLASS =
   "-m-1.5 flex items-center gap-1.5 p-1.5 text-[var(--color-text-secondary)] outline-none transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)]";
 
@@ -325,20 +320,9 @@ export function StatusBar({
     restoreFocusRef.current = false;
     moreMenu.buttonRef.current?.focus();
   }, [moreOpen, moreMenu.buttonRef]);
-  // At sm and wider the strip is display:contents and its ellipsis is hidden;
-  // an open strip left over from a rotation or resize would keep dismissal live.
-  const isPhone = useMediaQuery(PHONE_QUERY);
-  useEffect(() => {
-    if (!isPhone) setMoreOpen(false);
-  }, [isPhone]);
 
   return (
-    <footer
-      className={cn(
-        "fixed bottom-0 left-0 right-0 z-40 flex min-h-6 flex-nowrap items-center gap-x-3 gap-y-1 border-t border-[var(--color-border-default)] bg-[var(--color-bg-surface)] py-1 pl-[max(0.5rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] text-label uppercase tracking-meta sm:flex-wrap sm:pl-[max(1rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] sm:pr-[max(1rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))]",
-        FOOTER_PHONE_INSET_RIGHT_CLASS,
-      )}
-    >
+    <footer className="fixed bottom-0 left-0 right-0 z-40 flex min-h-6 flex-nowrap items-center gap-x-3 gap-y-1 border-t border-[var(--color-border-default)] bg-[var(--color-bg-surface)] py-1 pl-[max(0.5rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] pr-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))] text-label uppercase tracking-meta sm:flex-wrap sm:pl-[max(1rem,calc(var(--safe-left)_+_2px),var(--safe-bottom))] sm:pr-[max(1rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))]">
       <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-x-3 gap-y-1 sm:flex-wrap sm:gap-x-6">
         <div
           ref={onlinePopover.containerRef}
@@ -484,8 +468,7 @@ export function StatusBar({
           <div
             className={cn(
               moreOpen ? "flex" : "hidden",
-              "pointer-events-none absolute inset-x-0 bottom-full mb-1.5 justify-end sm:contents",
-              FOOTER_PHONE_INSET_RIGHT_CLASS,
+              "pointer-events-none absolute inset-x-0 bottom-full mb-1.5 justify-end pr-[max(0.5rem,calc(var(--safe-right)_+_2px),var(--safe-bottom))] sm:contents",
             )}
             data-testid="status-bar-more-layer"
           >
