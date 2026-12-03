@@ -82,9 +82,10 @@ export function foldCodexQuestionLine(
       /^<send_user_message_question_reply>\n([\s\S]*)\n<\/send_user_message_question_reply>$/.exec(
         content["text"].trim(),
       );
-    if (!match) continue;
+    const envelope = match?.[1];
+    if (envelope === undefined) continue;
     try {
-      const replies: unknown = JSON.parse(match[1]);
+      const replies: unknown = JSON.parse(envelope);
       if (!Array.isArray(replies)) continue;
       for (const reply of replies) {
         if (

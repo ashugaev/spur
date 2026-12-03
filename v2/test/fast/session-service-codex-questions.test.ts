@@ -21,7 +21,7 @@ afterEach(disposeSessionServiceHarness);
 async function fixture(native = true) {
   const owner = runningSession({
     agent: "codex",
-    agentSessionId: native ? "root" : undefined,
+    ...(native ? { agentSessionId: "root" } : {}),
     agentLaunchId: "launch-1",
   });
   const sessions = createSessionStore(owner);
