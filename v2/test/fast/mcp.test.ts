@@ -274,7 +274,7 @@ it("discovers and invokes scoped Cron editor operations with nullable overrides 
           query: [
             { name: "project", required: true },
             { name: "source", required: true },
-            { name: "trigger", required: true },
+            { name: "trigger", required: false },
           ],
         },
       ],
