@@ -193,7 +193,7 @@ test.describe("Cron YAML editor", () => {
       } else await route.fulfill({ json: draft });
     });
     await openEditor(page);
-    await expect(page.getByLabel("Schedule")).toHaveValue("0 5 * * *");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveValue("0 5 * * *");
     await expect(page.getByText(/schedule and state affect: audit, sibling/)).toBeVisible();
     await page.getByLabel("Block 2 prompt").fill("Saved second prompt");
     await page.getByRole("button", { name: "Save YAML" }).click();
@@ -265,7 +265,7 @@ test.describe("Cron YAML editor", () => {
     await expect(page.getByLabel("Block 1 prompt")).toHaveValue("Keep conflicted text");
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Reload YAML" }).click();
-    await expect(page.getByLabel("Schedule")).toHaveValue("0 7 * * *");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveValue("0 7 * * *");
     await expect(page.getByLabel("Block 1 prompt")).toHaveValue("Disk prompt");
   });
 
@@ -281,13 +281,16 @@ test.describe("Cron YAML editor", () => {
       );
     });
     await openEditor(page);
-    await page.getByLabel("Schedule").fill("invalid cron");
+    await page.getByLabel("Schedule", { exact: true }).fill("invalid cron");
     await page.getByRole("button", { name: "Save YAML" }).click();
     const alert = page.getByRole("dialog").getByRole("alert");
     await expect(alert).toContainText("Invalid cron schedule.");
     await expect(alert).toBeFocused();
     await expect(alert).toBeInViewport({ ratio: 1 });
-    await expect(page.getByLabel("Schedule")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
     const overflow = await page
       .getByRole("dialog")
       .locator("form")
@@ -295,7 +298,7 @@ test.describe("Cron YAML editor", () => {
     expect(overflow).toBe(false);
     page.once("dialog", (dialog) => dialog.dismiss());
     await page.keyboard.press("Escape");
-    await expect(page.getByLabel("Schedule")).toHaveValue("invalid cron");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveValue("invalid cron");
     page.once("dialog", (dialog) => dialog.accept());
     await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: "Edit YAML" })).toBeFocused();
