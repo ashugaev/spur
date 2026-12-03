@@ -142,6 +142,8 @@
   border-color: var(--desk-edge);
   padding-inline: 8px;
   color: var(--color-text-primary);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
 }
 
 .phoneDesk::before {

@@ -74,6 +74,12 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
     return colorByName.get(name) ?? "var(--color-text-tertiary)";
   }
 
+  const readableForeground = variant === "dots" ? undefined : "var(--color-text-primary)";
+  function chipStyle(name: string) {
+    const color = colorFor(name);
+    return { ...tagChipStyle(color), color: readableForeground ?? color };
+  }
+
   const visibleDots = applied.slice(0, MAX_DOTS);
   const overflow = applied.length - visibleDots.length;
 
@@ -89,7 +95,7 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
         <div className="border-b border-[var(--color-border-subtle)] px-2 py-1.5">
           <div className="flex flex-wrap gap-1">
             {applied.map((name) => (
-              <span className={CHIP_CLASS} key={name} style={tagChipStyle(colorFor(name))}>
+              <span className={CHIP_CLASS} key={name} style={chipStyle(name)}>
                 {name}
                 <button
                   aria-label={`Remove tag ${name}`}
@@ -116,7 +122,10 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
             role="menuitem"
             type="button"
           >
-            <span className="text-label uppercase tracking-meta" style={{ color: tag.color }}>
+            <span
+              className="text-label uppercase tracking-meta"
+              style={{ color: readableForeground ?? tag.color }}
+            >
               {tag.name}
             </span>
             <span className="mt-0.5 block text-label leading-snug text-[var(--color-text-tertiary)]">
@@ -154,7 +163,7 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
           <span
             className={cn(CHIP_CLASS, "max-w-32 shrink-0", index > 0 && styles.extraTag)}
             key={name}
-            style={tagChipStyle(colorFor(name))}
+            style={chipStyle(name)}
             title={name}
           >
             <span className="truncate">{name}</span>

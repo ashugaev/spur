@@ -100,8 +100,9 @@ describe("TagEditor header variant", () => {
     renderEditor(["bug"], "header");
     const chip = screen.getByText("bug").closest("span[style]");
     expect(chip).toBeTruthy();
-    expect(chip?.getAttribute("style")).toContain("rgb(220, 106, 106)");
-    expect(chip?.getAttribute("style")).toContain("color-mix(in srgb");
+    expect(chip?.getAttribute("style")).toContain("color: var(--color-text-primary)");
+    expect(chip?.getAttribute("style")).toContain("color-mix(in srgb, rgb(220, 106, 106) 10%");
+    expect(chip?.getAttribute("style")).toContain("color-mix(in srgb, rgb(220, 106, 106) 55%");
   });
 
   it("exposes a manage-tags trigger that opens the add/remove popover", () => {
