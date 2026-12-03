@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readEventLog } from "../../src/event-log.js";
-import { readSession, writeSession } from "../../src/metadata.js";
 import { shellEscape } from "../../src/agents/shell-escape.js";
 import { loadConfig, loadProjectConfig } from "../../src/config.js";
 import { EventBus } from "../../src/event-bus.js";
@@ -15,6 +14,7 @@ import {
   readGitHubSourceSnapshot,
   readPendingSendBatches,
   readSession,
+  writeSession,
 } from "../../src/metadata.js";
 import { SessionService } from "../../src/session-service.js";
 import { startConfiguredTriggers as startTriggerController } from "../../src/triggers.js";
