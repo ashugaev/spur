@@ -2040,7 +2040,7 @@ if (process.argv[2] === "app-server") {
       try {
         elapsed += 60_001;
         expect((await service.get(sessionId)).state).toBe("rate_limited");
-        await pollUntil(() => readFileSync(probesFile, "utf8"), {
+        await pollUntil(async () => readFileSync(probesFile, "utf8"), {
           timeoutMs: 5_000,
           accept: (value) => value.includes("false"),
         });
@@ -2051,16 +2051,25 @@ if (process.argv[2] === "app-server") {
           sourceId: "web-watch",
           data: { sessionId, serviceId: "web", ruleId: "crash" },
         });
-        await pollUntil(pending, { timeoutMs: 5_000, accept: (count) => count === 1 });
+        await pollUntil(async () => pending(), {
+          timeoutMs: 5_000,
+          accept: (count) => count === 1,
+        });
         expect((await service.get(sessionId)).state).toBe("rate_limited");
         expect(submissions()).toBe(0);
 
         await writeFile(permissionFile, "true");
         elapsed += 60_001;
-        await pollUntil(pending, { timeoutMs: 25_000, accept: (count) => count === 0 });
+        await pollUntil(async () => pending(), {
+          timeoutMs: 25_000,
+          accept: (count) => count === 0,
+        });
         expect((await service.get(sessionId)).state).toBe("waiting");
         expect(readSession(context.dataDir, sessionId)?.rateLimitedAt).toBeUndefined();
-        await pollUntil(submissions, { timeoutMs: 5_000, accept: (count) => count === 1 });
+        await pollUntil(async () => submissions(), {
+          timeoutMs: 5_000,
+          accept: (count) => count === 1,
+        });
         expect(readFileSync(probesFile, "utf8")).toBe("false\ntrue\n");
       } finally {
         await controller.stop();
