@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import type * as FsPromises from "node:fs/promises";
+import type * as Reaper from "../../src/sidecars/reap.js";
+import type * as RuntimeTmux from "../../src/runtime-tmux.js";
+import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
+import type * as AgentProcesses from "../../src/agent-processes.js";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,12 +28,50 @@ import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
+// Router contracts own no live tmux fleet, detached agents or process table.
+vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Reaper>();
+  return {
+    ...actual,
+    snapshotProcesses: async (): Promise<Reaper.ProcSnapshot> => ({
+      ok: true,
+      byPid: new Map(),
+      byPgid: new Map(),
+    }),
+  };
+});
+vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof RuntimeTmux>();
+  return {
+    ...actual,
+    listTmuxSessionNames: async () => new Set<string>(),
+    readTmuxServerPid: async () => ({ status: "absent" as const }),
+    tmuxSessionExists: async () => false,
+    getTmuxSessionPresence: async () => ({ present: false, unresponsive: false }),
+    getTmuxSessionActivity: async () => null,
+    refreshTmuxFleetSnapshot: async () => {},
+    getFleetSessionRssBytes: async () => new Map<string, number>(),
+    killTmuxSession: async () => {},
+  };
+});
+vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof PlaywrightSidecar>();
+  return { ...actual, sweepLeakedPlaywright: async () => 0 };
+});
+vi.mock("../../src/agent-processes.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentProcesses>();
+  return {
+    ...actual,
+    listDetachedSessionOwners: async () => ({ status: "ok" as const, sessionIds: [] }),
+  };
+});
+
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
   "server.ts": "2a5d31686a5fd3d2fee294bdb8eeffb9e718ff1a7ef769257af74a242e77f374",
   "types.ts": "1e8dcc02657e79ece2aa9797898365064c2b89d9e264d9ee6ac648f427040eb2",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "2991a8534500e39eb37d5e93e330c5a2cf8fd561b356125053a44f973569cd24",
+  "session-service.ts": "d0f1405ca0cefae81bf033a7d8499ecd92946ce62f483c51ce8a0ac2977a065c",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
