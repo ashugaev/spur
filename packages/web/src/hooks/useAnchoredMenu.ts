@@ -24,6 +24,7 @@ interface UseAnchoredMenuOptions {
   // button's left edge (default), "end" lines the menu's right edge up with
   // the button's right edge. Both clamp within the viewport.
   align?: "start" | "end";
+  closeOnEscape?: boolean;
 }
 
 // A fixed-position dropdown anchored to a trigger button: closes on outside
@@ -36,6 +37,7 @@ export function useAnchoredMenu({
   contentDeps,
   preferredSide = "above",
   align = "start",
+  closeOnEscape = true,
 }: UseAnchoredMenuOptions): AnchoredMenu {
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -51,7 +53,9 @@ export function useAnchoredMenu({
       onCloseRef.current();
     };
     const onEscape = (event: KeyboardEvent) => {
-      if (open && event.key === "Escape") onCloseRef.current();
+      if (open && closeOnEscape && !event.defaultPrevented && event.key === "Escape") {
+        onCloseRef.current();
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onEscape);
@@ -59,7 +63,7 @@ export function useAnchoredMenu({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onEscape);
     };
-  }, [open]);
+  }, [closeOnEscape, open]);
 
   useLayoutEffect(() => {
     if (!open) {

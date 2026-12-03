@@ -83,8 +83,8 @@ describe("SessionDetail tag flow", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    const chip = await screen.findByText("bug");
-    expect(chip.getAttribute("style")).toContain("color-mix(in srgb");
+    const name = await screen.findByText("bug");
+    expect(name.closest("span[style]")?.getAttribute("style")).toContain("color-mix(in srgb");
   });
 
   it("POSTs the added tag and refreshes the session on success", async () => {

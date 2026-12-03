@@ -3,14 +3,19 @@
 import { useMemo, useState } from "react";
 import { useTags } from "@/components/TagsContext";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
+import { FOCUS_RING_CLASS } from "@/design/classes";
 import { CHIP_CLASS, tagChipStyle } from "@/design/tag";
 import type { DashboardSession } from "@/lib/types";
+import { cn } from "@/lib/cn";
+import styles from "./SessionHeader.module.css";
 
-export type TagEditorVariant = "dots" | "chips";
+export type TagEditorVariant = "dots" | "header" | "menu";
 
 interface TagEditorProps {
   session: Pick<DashboardSession, "id" | "tags">;
   variant: TagEditorVariant;
+  disabled?: boolean;
+  menuItemClassName?: string;
 }
 
 // Show at most this many dots before collapsing the rest into a "+N" indicator
@@ -33,7 +38,7 @@ function PlusIcon() {
   );
 }
 
-export function TagEditor({ session, variant }: TagEditorProps) {
+export function TagEditor({ session, variant, disabled, menuItemClassName }: TagEditorProps) {
   const { catalog, applyTags } = useTags();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -127,35 +132,78 @@ export function TagEditor({ session, variant }: TagEditorProps) {
     </div>
   ) : null;
 
-  if (variant === "chips") {
+  if (variant !== "dots") {
+    const compact = variant === "menu";
+    const visibleChips = compact ? [] : applied.slice(0, 3);
+    const chipClass =
+      "inline-flex h-5 items-center border border-[var(--color-border-subtle)] px-1.5 text-label uppercase tracking-meta text-[var(--color-text-tertiary)]";
     return (
-      <div className="relative inline-flex items-center gap-1" ref={containerRef}>
-        {applied.map((name) => (
-          <span className={CHIP_CLASS} key={name} style={tagChipStyle(colorFor(name))}>
-            {name}
+      <div
+        className={cn("relative items-center gap-1", compact ? "flex" : "inline-flex")}
+        onKeyDown={(event) => {
+          if (open && compact && event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(false);
+            buttonRef.current?.focus();
+          }
+        }}
+        ref={containerRef}
+      >
+        {visibleChips.map((name, index) => (
+          <span
+            className={cn(CHIP_CLASS, "max-w-32 shrink-0", index > 0 && styles.extraTag)}
+            key={name}
+            style={tagChipStyle(colorFor(name))}
+            title={name}
+          >
+            <span className="truncate">{name}</span>
           </span>
         ))}
+        {!compact && applied.length > 3 ? (
+          <span
+            className={cn(chipClass, styles.desktopTagCount)}
+            title={applied.slice(3).join(", ")}
+          >
+            +{applied.length - 3}
+          </span>
+        ) : null}
+        {!compact && applied.length > 1 ? (
+          <span
+            className={cn(chipClass, styles.tabletTagCount)}
+            title={applied.slice(1).join(", ")}
+          >
+            +{applied.length - 1}
+          </span>
+        ) : null}
         <button
           aria-expanded={open}
           aria-haspopup="menu"
           aria-label="Manage tags"
-          className="inline-flex h-5 items-center gap-1 border border-[var(--color-border-subtle)] px-1.5 text-label uppercase tracking-meta text-[var(--color-text-tertiary)] transition hover:border-[var(--color-border-default)] hover:text-[var(--color-text-secondary)]"
-          disabled={busy}
+          className={
+            compact
+              ? menuItemClassName
+              : cn(
+                  chipClass,
+                  "gap-1 transition hover:border-[var(--color-border-default)] hover:text-[var(--color-text-secondary)] disabled:opacity-50",
+                  FOCUS_RING_CLASS,
+                )
+          }
+          disabled={busy || disabled}
           onClick={() => setOpen((value) => !value)}
           ref={buttonRef}
+          role={compact ? "menuitem" : undefined}
           type="button"
         >
           <PlusIcon />
-          Tag
+          {compact ? "Manage tags" : "Tag"}
         </button>
         {popover}
       </div>
     );
   }
 
-  // Hide the dot cluster below the sm breakpoint: the dense dashboard row has no
-  // room for it on narrow/mobile viewports. The chips variant (detail view) stays
-  // visible at all widths because that layout has space.
+  // The dashboard row hides the dot cluster on phones.
   return (
     <div className="relative hidden shrink-0 items-center sm:inline-flex" ref={containerRef}>
       <button
