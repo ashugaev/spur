@@ -28555,7 +28555,7 @@ export class SessionService {
       banner: { text: banner.text, occurrences: banner.occurrences, at: observedAt },
     });
     if (structured) return rateLimitActive(structured, Date.now()) ? structured : null;
-    return activityMs > observedAt ? null : banner.detection;
+    return activityMs > observedAt ? { limited: false, reason: "" } : banner.detection;
   }
 
   private resolveCodexRateLimit(
