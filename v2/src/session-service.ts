@@ -13679,6 +13679,7 @@ export class SessionService {
       );
       const current = readSession(this.config.dataDir, sessionId);
       const sameOwner =
+        Boolean(session.agentSessionId) &&
         current !== null &&
         sameSessionRuntimeOwner(current, session) &&
         current.agentLaunchId === session.agentLaunchId &&
@@ -13751,7 +13752,6 @@ export class SessionService {
     startIndex: number;
   } | null> {
     return this.serializeConversationRead(session.id, async (isLive) => {
-      if (!session.agentSessionId) return null;
       const result = await readCodexConversationTail(
         this.codexSessionsDir(session.id),
         this.codexConversationReaders.get(session.id),

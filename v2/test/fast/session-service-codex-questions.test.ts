@@ -140,10 +140,17 @@ describe("Codex native question conversation bridge", () => {
     expect((await service.getConversation(owner.id, { from: 0 })).codexQuestions).toBeNull();
   });
 
-  it("does not expose native state or read an unbound rollout without a native session id", async () => {
+  it("preserves legacy history without exposing questions when the native session id is missing", async () => {
     const { service } = await fixture(false);
     const response = await service.getConversation("api-1");
-    expect(response.codexQuestions ?? null).toBeNull();
-    expect(readCodexConversationTailMock).not.toHaveBeenCalled();
+    expect(response.totalEntries).toBe(1100);
+    expect(response.entries).toHaveLength(100);
+    expect(response.entries[0]).toMatchObject({ kind: "message", text: "Progress 1000" });
+    expect(response.codexQuestions).toBeNull();
+    expect(readCodexConversationTailMock).toHaveBeenCalledWith(
+      expect.any(String),
+      undefined,
+      undefined,
+    );
   });
 });
