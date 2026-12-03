@@ -25232,7 +25232,7 @@ export class SessionService {
     let restoreGeneration: PaneGeneration | null = null;
     let restoreAgentLaunchId: string | null = null;
     let launched = false;
-    let provisionalWritten = false;
+    const provisionalPhase = { written: false };
     const runningRecord = (latest: SessionRecord): SessionRecord => {
       const { error: _ignoredError, errorSource: _ignoredErrorSource, ...base } = latest;
       const record: SessionRecord = this.applyReservedSidecars(
@@ -25495,7 +25495,7 @@ export class SessionService {
         );
         operation?.assertActive();
         writeSession(this.config.dataDir, provisional);
-        provisionalWritten = true;
+        provisionalPhase.written = true;
         return this.lifecycleStamp(provisional);
       });
       try {
@@ -25669,7 +25669,7 @@ export class SessionService {
         this.restoreWarmupUntil.delete(sessionId);
       }
       if (operation?.signal.aborted) {
-        if (restoreAgentLaunchId !== null && !provisionalWritten) {
+        if (restoreAgentLaunchId !== null && !provisionalPhase.written) {
           await this.reconcileAbortedRestoreLaunch({
             lifecycleIds,
             claim,
