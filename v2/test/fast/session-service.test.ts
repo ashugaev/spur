@@ -3324,6 +3324,29 @@ describe("SessionService", () => {
       }
     });
 
+    it("reports an adoption whose follow-up fails as recovered with the error", async () => {
+      const run = await abortAfterLaunch(liveAdopt, ({ service }) => {
+        vi.spyOn(
+          service as unknown as {
+            refreshDashboardCacheEntry(record: SessionRecord): Promise<void>;
+          },
+          "refreshDashboardCacheEntry",
+        ).mockRejectedValue(new Error("cache refresh failed"));
+      });
+      try {
+        expect(run.sessions.get(run.record.id)?.status).toBe("running");
+        expect(run.sessions.get(run.record.id)?.agentLaunchId).toBe(run.launchId);
+        expect(run.events()).toEqual([
+          expect.objectContaining({
+            event: "session.restore.recovered",
+            details: expect.objectContaining({ reconcileError: "cache refresh failed" }),
+          }),
+        ]);
+      } finally {
+        run.service.dispose();
+      }
+    });
+
     it.each([
       ["capture_unavailable", { capture: { status: "unavailable" }, alive: true }],
       ["process_alive_unconfirmed", { capture: liveAdopt.capture, alive: false, exited: false }],
@@ -3331,6 +3354,10 @@ describe("SessionService", () => {
       [
         "capture_unavailable_agent_gone",
         { capture: { status: "unavailable" }, alive: false, exited: true },
+      ],
+      [
+        "launch_capture_owned_agent_gone",
+        { capture: liveAdopt.capture, alive: false, exited: true },
       ],
     ] satisfies [string, Probe][])(
       "leaves the record and pane untouched when ownership proof is %s",

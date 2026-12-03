@@ -25888,17 +25888,19 @@ export class SessionService {
   }): Promise<void> {
     const { candidate } = input;
     const sessionId = candidate.id;
-    let outcome: "pane_killed" | "untouched" = "untouched";
+    // Asserted, not annotated: the lock callback assigns it, and an annotated
+    // initializer would narrow every later read to "untouched".
+    let outcome = "untouched" as "adopted" | "pane_killed" | "untouched";
     let reconcileError: string | undefined;
     try {
-      const adopted = await this.withSessionLifecycleLocks(input.lifecycleIds, async () => {
+      await this.withSessionLifecycleLocks(input.lifecycleIds, async () => {
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !latest ||
           this.reopensInFlight.get(sessionId)?.invalidated === true ||
           !this.lifecycleStateMatches(latest, input.claim)
         ) {
-          return null;
+          return;
         }
         let generation = input.restoreGeneration;
         if (!generation) {
@@ -25908,7 +25910,7 @@ export class SessionService {
             generation = null;
           }
         }
-        if (!generation || !(await this.paneGenerationMatches(latest, generation))) return null;
+        if (!generation || !(await this.paneGenerationMatches(latest, generation))) return;
         const capture = await captureAgentProcessesForLaunch({
           sessionId,
           agentLaunchId: input.agentLaunchId,
@@ -25927,35 +25929,41 @@ export class SessionService {
           );
           running.restoredAt = nowIso();
           writeSession(this.config.dataDir, running);
+          outcome = "adopted";
           await this.refreshDashboardCacheEntry(running);
           requestGitHubMergeConflictRestoreReplays(this.config, running.project, running.id);
           this.stateCache.delete(sessionId);
           if (this.shouldRunDelivery(running)) this.scheduleDeliveryRunner(running.id);
-          return running;
+          return;
         }
         if (
           capture.status === "ok" &&
+          capture.processes.length === 0 &&
           alive === false &&
           (await this.confirmAgentExited(candidate))
         ) {
           await this.killAgentPaneAndConfirmExit(candidate, { failOnSurvivors: false });
-          await this.cleanupSessionServices(latest);
           outcome = "pane_killed";
+          await this.cleanupSessionServices(latest);
         }
-        return null;
       });
-      if (adopted) {
-        this.logEvent("session.restore.recovered", {
-          level: "warn",
-          sessionId,
-          projectId: candidate.project,
-          message: `Recovered ${sessionId} after restore was cancelled with a live owned agent`,
-          details: { reason: "cancelled_after_launch", agent: candidate.agent, processAlive: true },
-        });
-        return;
-      }
     } catch (error) {
       reconcileError = error instanceof Error ? error.message : String(error);
+    }
+    if (outcome === "adopted") {
+      this.logEvent("session.restore.recovered", {
+        level: "warn",
+        sessionId,
+        projectId: candidate.project,
+        message: `Recovered ${sessionId} after restore was cancelled with a live owned agent`,
+        details: {
+          reason: "cancelled_after_launch",
+          agent: candidate.agent,
+          processAlive: true,
+          ...(reconcileError !== undefined ? { reconcileError } : {}),
+        },
+      });
+      return;
     }
     const message = input.reason instanceof Error ? input.reason.message : String(input.reason);
     this.logEvent("session.restore.failed", {
