@@ -36800,7 +36800,7 @@ describe("SessionService", () => {
     return sessions;
   }
 
-  it("pushes a Telegram attention notice with pane tail on needs_input transition", async () => {
+  it("pushes a one-line needs_input notice without a pane tail", async () => {
     const { config, telegramSource } = telegramProjectConfig();
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
@@ -36825,15 +36825,9 @@ describe("SessionService", () => {
     expect(sendTelegramReplyMock).toHaveBeenCalledWith(
       telegramSource,
       expect.objectContaining({ chatId: -1001, messageThreadId: 22 }),
-      expect.stringContaining("needs input"),
-      expect.objectContaining({ preformatted: expect.any(String) }),
+      "🔴 api-1 needs input",
+      {},
     );
-    const text = sendTelegramReplyMock.mock.calls.at(-1)?.[2] as string;
-    expect(text).toMatch(/^🔴 api-1 needs input/);
-    expect(text).not.toContain("```");
-    expect(sendTelegramReplyMock.mock.calls.at(-1)?.[3]).toMatchObject({
-      preformatted: "Please confirm before I proceed.",
-    });
     expect(editTelegramTopicMock).toHaveBeenCalledWith(
       telegramSource,
       -1001,
@@ -36939,7 +36933,7 @@ describe("SessionService", () => {
     });
     seedClaudeAttentionSession();
     mockClaudeJsonlState("waiting");
-    captureTmuxPaneMock.mockResolvedValue("Fatal: something went wrong.");
+    captureTmuxPaneOrEmptyMock.mockResolvedValue("Fatal: something went wrong.");
 
     const { SessionService } = await loadSessionServiceModule();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
@@ -36952,7 +36946,7 @@ describe("SessionService", () => {
       telegramSource,
       expect.objectContaining({ chatId: -1001, messageThreadId: 22 }),
       expect.stringContaining("error"),
-      expect.any(Object),
+      { preformatted: "Fatal: something went wrong." },
     );
     const text = sendTelegramReplyMock.mock.calls.at(-1)?.[2] as string;
     expect(text).toMatch(/^🔴 api-1 error/);
