@@ -20,7 +20,12 @@ import { createInterface } from "node:readline";
 import { shellEscape } from "./shell-escape.js";
 import { resolveWorktreePathCandidates } from "./worktree-path.js";
 import type { AgentLaunchPlan, AgentResumePlan } from "./types.js";
-import type { ProviderReasoningEffort, TranscriptEntry, SidecarMcpBinding } from "../types.js";
+import type {
+  ProviderReasoningEffort,
+  TranscriptEntry,
+  SidecarMcpBinding,
+  CodexQuestionState,
+} from "../types.js";
 import { MAX_RETAINED_CONVERSATION_ENTRIES } from "../claude-jsonl-state.js";
 import { createConcurrencyGate } from "../concurrency-gate.js";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "../jsonl-scan.js";
@@ -28,6 +33,12 @@ import { hashHistoryTail, PREFIX_VERIFY_BYTES } from "../agent-history-delta.js"
 import { detectCodexRateLimit, type RateLimitDetection } from "../rate-limit-detect.js";
 import { agentExecutableCommand } from "./executable.js";
 import type { ProviderTokenUsageSample } from "../token-usage.js";
+import {
+  codexQuestionState,
+  foldCodexQuestionLine,
+  newCodexQuestionFold,
+  type CodexQuestionFold,
+} from "./codex-questions.js";
 
 const CODEX_SESSIONS_DIR = join(homedir(), ".codex", "sessions");
 const MAX_SESSION_SCAN_DEPTH = 4;
@@ -2199,6 +2210,7 @@ function codexToolEntry(
 }
 
 interface CodexTranscriptFold {
+  questions: CodexQuestionFold;
   // MAX_RETAINED_CONVERSATION_ENTRIES, or Infinity for a full read.
   limit: number;
   // Newest entries, oldest first; at most `limit` once a pass finishes.
@@ -2217,6 +2229,7 @@ interface CodexTranscriptFold {
 
 function newCodexTranscriptFold(limit: number): CodexTranscriptFold {
   return {
+    questions: newCodexQuestionFold(),
     limit,
     entries: [],
     totalEntries: 0,
@@ -2230,6 +2243,11 @@ function newCodexTranscriptFold(limit: number): CodexTranscriptFold {
 function cloneCodexTranscriptFold(fold: CodexTranscriptFold): CodexTranscriptFold {
   return {
     ...fold,
+    questions: {
+      ...fold.questions,
+      seen: new Set(fold.questions.seen),
+      pending: new Map(fold.questions.pending),
+    },
     entries: fold.entries.slice(),
     outputs: new Map(fold.outputs),
     toolOrdinals: new Map(
@@ -2268,6 +2286,7 @@ function appendCodexTranscriptEntry(
 }
 
 function foldCodexTranscriptLine(fold: CodexTranscriptFold, parsed: Record<string, unknown>): void {
+  foldCodexQuestionLine(fold.questions, parsed);
   const timestamp = typeof parsed["timestamp"] === "string" ? parsed["timestamp"] : undefined;
   const parsedTimestampMs = timestamp ? Date.parse(timestamp) : NaN;
   const ts: { timestampMs: number } | Record<string, never> = Number.isFinite(parsedTimestampMs)
@@ -2438,6 +2457,7 @@ export async function readCodexConversationTail(
   reader: CodexConversationReaderState | undefined,
   threadId?: string,
 ): Promise<{
+  codexQuestions: CodexQuestionState | null;
   entries: TranscriptEntry[];
   totalEntries: number;
   startIndex: number;
@@ -2473,6 +2493,7 @@ export async function readCodexConversationTail(
   }
   const { entries, totalEntries } = cursor.fold;
   return {
+    codexQuestions: threadId ? codexQuestionState(cursor.fold.questions) : null,
     entries,
     totalEntries,
     startIndex: totalEntries - entries.length,

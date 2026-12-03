@@ -1434,7 +1434,14 @@ export type TranscriptEntry =
       timestampMs?: number;
     };
 
+export interface CodexQuestionState {
+  threadId: string;
+  turnId: string;
+  questions: { itemId: string; index: number; prompt: string; options: string[] }[];
+}
+
 export interface ConversationResponse {
+  codexQuestions?: CodexQuestionState | null;
   messages: ConversationMessage[];
   entries: TranscriptEntry[];
   durationMs: number;

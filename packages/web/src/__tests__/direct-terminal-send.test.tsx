@@ -195,6 +195,33 @@ describe("DirectTerminal send failures", () => {
   });
 });
 
+describe("DirectTerminal Codex question scope", () => {
+  it.each([
+    { agent: "claude" as const, agentInputEnabled: true },
+    { agent: "codex" as const, agentInputEnabled: false },
+  ])(
+    "does not read Codex questions for $agent with agentInputEnabled=$agentInputEnabled",
+    async (props) => {
+      const fetchMock = vi.fn(async () => new Response("{}"));
+      vi.stubGlobal("fetch", fetchMock);
+      const { DirectTerminal } = await import("@/components/DirectTerminal");
+      await act(async () => {
+        render(<DirectTerminal {...props} sessionId="own-pane" />);
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+          "data-ws-status",
+          "connected",
+        ),
+      );
+      expect(
+        fetchMock.mock.calls.flat().some((value) => String(value).includes("/conversation")),
+      ).toBe(false);
+      expect(screen.queryByRole("button", { name: /Codex question/ })).not.toBeInTheDocument();
+    },
+  );
+});
+
 describe("DirectTerminal header agent and model", () => {
   beforeEach(() => {
     window.localStorage.clear();

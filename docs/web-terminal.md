@@ -1,6 +1,14 @@
 # Web terminal
 
-> Scope: web terminal link discovery and buffer controls. Caveman, no overhead.
+> Scope: web terminal controls.
+
+## Codex questions
+
+`Questions N` opens Codex's native question editor. Shown only for connected Codex terminals with current native question evidence and a visible answer shortcut. Hidden in sidecars and other agents.
+
+Choose options or type a free answer in Codex's editor; submit with Enter. The button sends the displayed shortcut once. An opening failure shows an error; no automatic retry or answer confirmation.
+
+## Links
 
 The terminal toolbar lists visible `HTTP` and `HTTPS` links discovered in the newest 100 rows of terminal output. A discovered link stays listed after its row leaves that window; past 100 links, the oldest discovery not currently on screen is dropped first, so the list can briefly exceed 100 by the number of links still visible, but never drops one still on screen.
 

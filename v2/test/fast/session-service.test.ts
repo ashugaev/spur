@@ -62885,6 +62885,7 @@ describe("SessionService", () => {
         status: "running",
         createdAt: "2026-03-18T10:00:00.000Z",
         updatedAt: "2026-03-18T10:01:00.000Z",
+        ...(overrides.agent === "codex" ? { agentSessionId: "thread-own" } : {}),
         ...overrides,
       } as SessionRecord;
     }
@@ -63290,6 +63291,7 @@ describe("SessionService", () => {
       expect(readCodexConversationTailMock).toHaveBeenCalledWith(
         expect.stringContaining("api-1"),
         undefined,
+        "thread-own",
       );
       expect(readAgentConversationMock).not.toHaveBeenCalled();
       expect(result.messages).toEqual([
@@ -63422,6 +63424,7 @@ describe("SessionService", () => {
           2,
           expect.stringContaining("api-1"),
           first,
+          "thread-own",
         );
       });
 
@@ -63454,6 +63457,7 @@ describe("SessionService", () => {
         expect(readCodexConversationTailMock).toHaveBeenLastCalledWith(
           expect.stringContaining("api-1"),
           expect.objectContaining({ totalEntries: 5 }),
+          "thread-own",
         );
       });
 
@@ -63478,6 +63482,7 @@ describe("SessionService", () => {
           2,
           expect.stringContaining("api-1"),
           undefined,
+          "thread-own",
         );
       });
 
@@ -63523,6 +63528,7 @@ describe("SessionService", () => {
           2,
           expect.stringContaining("api-1"),
           undefined,
+          "thread-own",
         );
         service.dispose();
       });
@@ -63561,6 +63567,7 @@ describe("SessionService", () => {
           2,
           expect.stringContaining("api-1"),
           undefined,
+          "thread-own",
         );
       });
 
@@ -63580,6 +63587,7 @@ describe("SessionService", () => {
           2,
           expect.stringContaining("api-1"),
           first,
+          "thread-own",
         );
       });
     });
