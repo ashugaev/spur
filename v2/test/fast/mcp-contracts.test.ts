@@ -21,6 +21,10 @@ import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
 import { SESSION_STATES, type CronJobEditDraft } from "../../src/types.js";
 import { parseTaskStatusRequest } from "../../src/task-status.js";
+import type * as Reap from "../../src/sidecars/reap.js";
+import type * as RuntimeTmux from "../../src/runtime-tmux.js";
+import type * as Playwright from "../../src/sidecars/playwright.js";
+import type * as AgentProcesses from "../../src/agent-processes.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
@@ -29,7 +33,7 @@ const reviewedFingerprints = {
   "server.ts": "c07a94ab63a5e9f7c77363d075871561c2d35e7d15af7be5e9a125811f96c1a2",
   "types.ts": "03798c463e6460000058b495d17847eb5dbd00cfde541744a9f00052356890b0",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "f845624a8b876209d252d3f07855b4a27c5e07196156bae0887058d934365025",
+  "session-service.ts": "cd01af8a1a907203250eda96da5c34d5dd41489672fa6f53a1d790adaae46f1d",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -60,6 +64,113 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     return actual.lstat(...args);
   }) as typeof actual.lstat;
   return { ...actual, lstat, default: { ...actual, lstat } };
+});
+
+vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Reap>();
+  return {
+    ...actual,
+    snapshotProcesses: async (): ReturnType<typeof actual.snapshotProcesses> => ({
+      ok: false,
+      byPid: new Map(),
+      byPgid: new Map(),
+    }),
+  };
+});
+
+vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof RuntimeTmux>();
+  return {
+    ...actual,
+    listTmuxSessionNames: async (): ReturnType<typeof actual.listTmuxSessionNames> => new Set(),
+    refreshTmuxFleetSnapshot: async (): ReturnType<typeof actual.refreshTmuxFleetSnapshot> =>
+      undefined,
+    readTmuxServerPid: async (): ReturnType<typeof actual.readTmuxServerPid> => ({
+      status: "absent",
+    }),
+    tmuxSessionExists: async (): ReturnType<typeof actual.tmuxSessionExists> => false,
+    sidecarTmuxAlive: async (): ReturnType<typeof actual.sidecarTmuxAlive> => false,
+    isProcessRunningInTmux: async (): ReturnType<typeof actual.isProcessRunningInTmux> => false,
+    getTmuxSessionPresence: async (): ReturnType<typeof actual.getTmuxSessionPresence> => ({
+      present: false,
+      unresponsive: false,
+    }),
+    getSidecarTmuxPresence: async (): ReturnType<typeof actual.getSidecarTmuxPresence> => ({
+      present: false,
+      unresponsive: false,
+    }),
+    getTmuxSessionActivity: async (): ReturnType<typeof actual.getTmuxSessionActivity> => null,
+    tmuxPaneDead: async (): ReturnType<typeof actual.tmuxPaneDead> => true,
+    getTmuxPanePresence: async (): ReturnType<typeof actual.getTmuxPanePresence> => ({
+      dead: true,
+      unresponsive: false,
+    }),
+    getTmuxPanePid: async (): ReturnType<typeof actual.getTmuxPanePid> => null,
+    lookupTmuxPanePid: async (): ReturnType<typeof actual.lookupTmuxPanePid> => ({
+      status: "ok",
+      panePid: null,
+      paneDead: true,
+    }),
+    lookupTmuxSessionPanePids: async (): ReturnType<typeof actual.lookupTmuxSessionPanePids> => ({
+      status: "ok",
+      panePids: [],
+    }),
+    getFleetSessionRssBytes: async (): ReturnType<typeof actual.getFleetSessionRssBytes> =>
+      new Map(),
+    probeTmuxProcessMatch: async (): ReturnType<typeof actual.probeTmuxProcessMatch> => ({
+      alive: false,
+      matchedByName: false,
+      unresponsive: false,
+    }),
+    captureTmuxPane: async (): ReturnType<typeof actual.captureTmuxPane> => "",
+    captureTmuxPaneOrEmpty: async (): ReturnType<typeof actual.captureTmuxPaneOrEmpty> => "",
+    killTmuxSession: async (): ReturnType<typeof actual.killTmuxSession> => undefined,
+    killTmuxSessionTree: async (): ReturnType<typeof actual.killTmuxSessionTree> => true,
+    createTmuxSession: async (): ReturnType<typeof actual.createTmuxSession> => {
+      throw new Error("MCP fixture refuses agent launch");
+    },
+    createTmuxCommandSession: async (): ReturnType<typeof actual.createTmuxCommandSession> => {
+      throw new Error("MCP fixture refuses command launch");
+    },
+    createTmuxSidecarSession: async (): ReturnType<typeof actual.createTmuxSidecarSession> => {
+      throw new Error("MCP fixture refuses sidecar launch");
+    },
+  };
+});
+
+vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Playwright>();
+  return {
+    ...actual,
+    sweepLeakedPlaywright: async (): ReturnType<typeof actual.sweepLeakedPlaywright> => 0,
+  };
+});
+
+vi.mock("../../src/agent-processes.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentProcesses>();
+  return {
+    ...actual,
+    listDetachedSessionOwners: async (): ReturnType<typeof actual.listDetachedSessionOwners> => ({
+      status: "ok",
+      sessionIds: [],
+    }),
+    findForeignAgentProcessesForSession: async (): ReturnType<
+      typeof actual.findForeignAgentProcessesForSession
+    > => {
+      throw new Error("MCP fixture refuses agent launch");
+    },
+    terminateAgentProcesses: async (
+      ...args: Parameters<typeof actual.terminateAgentProcesses>
+    ): ReturnType<typeof actual.terminateAgentProcesses> => {
+      if (args[0].length !== 0) throw new Error("MCP fixture refuses process termination");
+      return { status: "clear" };
+    },
+    terminateDetachedSessionProcesses: async (): ReturnType<
+      typeof actual.terminateDetachedSessionProcesses
+    > => ({
+      status: "unavailable",
+    }),
+  };
 });
 
 afterEach(() => {
