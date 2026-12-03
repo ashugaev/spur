@@ -19,6 +19,7 @@ const CRON: CronJobsResponse = {
         {
           sourceId: "nightly",
           schedule: "0 3 * * *",
+          enabled: true,
           runOnStart: false,
           disk: "changed",
           recentTicks: ["2026-10-27T03:00:00.000Z"],
@@ -161,6 +162,7 @@ const EDIT_DRAFT: CronJobEditDraft = {
   ownerPath: "/repo/my-project/spur.yaml",
   revision: "a".repeat(64),
   schedule: "0 5 * * *",
+  enabled: true,
   sourceTriggerIds: ["audit", "sibling"],
   blocks: [
     { prompt: "Disk prompt", agent: "claude", model: "custom-unlisted", reasoningEffort: "high" },
@@ -192,7 +194,7 @@ test.describe("Cron YAML editor", () => {
     });
     await openEditor(page);
     await expect(page.getByLabel("Schedule")).toHaveValue("0 5 * * *");
-    await expect(page.getByText(/schedule affects: audit, sibling/)).toBeVisible();
+    await expect(page.getByText(/schedule and state affect: audit, sibling/)).toBeVisible();
     await page.getByLabel("Block 2 prompt").fill("Saved second prompt");
     await page.getByRole("button", { name: "Save YAML" }).click();
     await expect(page.getByText("Saved and applied.")).toBeVisible();

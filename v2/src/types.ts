@@ -358,6 +358,7 @@ interface BaseSourceConfig {
 export interface CronSourceConfig extends BaseSourceConfig {
   type: "cron";
   schedule: string;
+  enabled: boolean;
 }
 
 export interface ScriptSourceConfig extends BaseSourceConfig {
@@ -2275,6 +2276,7 @@ export interface CronTriggerView {
 export interface CronSourceView {
   sourceId: string;
   schedule: string;
+  enabled: boolean;
   runOnStart: boolean;
   disk: CronDiskState;
   recentTicks: string[];
@@ -2304,14 +2306,16 @@ export interface CronJobEditUpdate {
   revision: string;
   schedule: string;
   blocks: CronJobEditBlock[];
+  enabled?: boolean;
 }
 
 export interface CronJobEditDraft extends CronJobEditUpdate {
   projectId: string;
   sourceId: string;
-  triggerId: string;
+  triggerId?: string;
   ownerPath: string;
   sourceTriggerIds: string[];
+  enabled: boolean;
 }
 
 export interface CronJobEditResult extends CronJobEditDraft {
