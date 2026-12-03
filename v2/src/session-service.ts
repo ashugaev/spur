@@ -20883,6 +20883,13 @@ export class SessionService {
     if (!sourcePath) {
       return null;
     }
+    // The snapshot predates the lookup await. Complete removes the artifacts dir
+    // and writes the terminal status without yielding, so this re-read either
+    // sees it terminal or runs before the removal.
+    const latest = readSession(this.config.dataDir, session.id);
+    if (!latest || isTerminalSessionStatus(latest.status)) {
+      return null;
+    }
     const stampKey = historyStampKey(session.id, sourcePath);
     try {
       const artifactId = stateTransitionArtifactId(

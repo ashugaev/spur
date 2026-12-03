@@ -43214,6 +43214,69 @@ describe("SessionService", () => {
     expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", ["codex-home"]);
   });
 
+  it("keeps the artifacts dir removed when a state-transition capture started before complete lands after it", async () => {
+    const store = createSessionStore();
+    const running: SessionRecord = {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+    };
+    store.set("api-1", running);
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    workspaceExistsMock.mockReturnValue(true);
+    mkdirSync(artifactDirForSession("api-1"), { recursive: true });
+    writeFileSync(join(artifactDirForSession("api-1"), "capture.png"), "artifact-bytes", "utf8");
+    const historyPath = resolve(TEST_ARTIFACTS_ROOT, "held-transition-source.jsonl");
+    writeFileSync(historyPath, '{"type":"assistant","message":"tail"}\n', "utf8");
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+    const internals = service as unknown as {
+      stateHistory: Map<string, SessionStateTransition[]>;
+      updateStateHistory(
+        session: SessionRecord,
+        state: SessionState,
+        stateSource: StateSource,
+        historySourcePath: string | null,
+        serverError: boolean,
+      ): Promise<SessionStateTransition[]>;
+    };
+    internals.stateHistory.set("api-1", [
+      { state: "working", at: "2026-03-18T10:00:30.000Z", source: "jsonl" },
+    ]);
+    // Classification holds a pre-complete snapshot; its history lookup stalls
+    // until complete has removed the dir.
+    let releaseLookup = (): void => {};
+    let lookupHeld = false;
+    findLatestClaudeSessionFileMock.mockImplementationOnce(async () => {
+      lookupHeld = true;
+      await new Promise<void>((release) => {
+        releaseLookup = release;
+      });
+      return historyPath;
+    });
+    const capture = internals.updateStateHistory({ ...running }, "waiting", "jsonl", null, false);
+    expect(lookupHeld).toBe(true);
+
+    await service.complete("api-1");
+    expect(existsSync(artifactDirForSession("api-1"))).toBe(false);
+
+    releaseLookup();
+    await capture;
+    const dir = artifactDirForSession("api-1");
+    expect(existsSync(dir) ? readdirSync(dir) : []).toEqual([]);
+    service.dispose();
+  });
+
   it("deletes the workspace state file only on the last member's teardown", async () => {
     const store = createSessionStore();
     const base = {
