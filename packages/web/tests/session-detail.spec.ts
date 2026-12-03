@@ -558,6 +558,34 @@ test.describe("S1: Session detail header", () => {
     await expect(title).toHaveCSS("font-weight", "700");
   });
 
+  test("a long phone title reveals its full text and leaves Desk clickable", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const title =
+      "Verify the full session title remains readable when it is long enough to span several lines and reaches the adjacent Desk control on a narrow phone screen";
+    const session = makeWorkingSession({
+      id: "detail-phone-title",
+      slots: { title, links: [] },
+    });
+    await mockSessionDetail(page, session);
+    await page.goto(`/sessions/${session.id}`);
+
+    const rename = page.getByRole("button", { name: `Rename: ${title}` });
+    const tooltip = page.getByRole("tooltip");
+    await rename.focus();
+    await expect(tooltip).toHaveText(title);
+    await rename.press("Escape");
+    await expect(tooltip).toBeHidden();
+
+    await rename.hover();
+    await expect(tooltip).toHaveText(title);
+    const desk = page.getByRole("button", { name: "Desk · 1" });
+    const tipBox = (await tooltip.boundingBox())!;
+    const deskBox = (await desk.boundingBox())!;
+    expect(boxesOverlap(tipBox, deskBox)).toBe(true);
+    await desk.click();
+    await expect(page.getByRole("menu", { name: "Desk · 1" })).toBeVisible();
+  });
+
   test("tab title shows only the task title", async ({ page }) => {
     const session = makeWorkingSession({
       id: "detail-s1-title",

@@ -219,6 +219,7 @@
 
   .titleTip {
     max-width: calc(100vw - 4rem);
+    pointer-events: none;
   }
 
   .tags,
