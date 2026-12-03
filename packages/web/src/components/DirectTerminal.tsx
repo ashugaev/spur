@@ -662,14 +662,16 @@ export function DirectTerminal({
 
         const scanTerminalLinks = (mode: "merge" | "keep" | "reset") => {
           if (!mounted || !terminal) return;
-          const frame = readCodexQuestionFrame(terminal);
-          setQuestionFrame((previous) =>
-            previous.expanded === frame.expanded &&
-            previous.offer?.key === frame.offer?.key &&
-            previous.offer?.count === frame.offer?.count
-              ? previous
-              : frame,
-          );
+          if (keyBar && agentInputEnabled && agent === "codex") {
+            const frame = readCodexQuestionFrame(terminal);
+            setQuestionFrame((previous) =>
+              previous.expanded === frame.expanded &&
+              previous.offer?.key === frame.offer?.key &&
+              previous.offer?.count === frame.offer?.count
+                ? previous
+                : frame,
+            );
+          }
           const activeBuffer = terminal.buffer.active;
           const startIndex = Math.max(0, activeBuffer.length - 100);
           const rows = [];
@@ -949,7 +951,15 @@ export function DirectTerminal({
       terminal?.dispose();
       terminalInstanceRef.current = null;
     };
-  }, [clearPendingAckTimers, rejectPendingAck, sendTerminalInput, sessionId]);
+  }, [
+    agent,
+    agentInputEnabled,
+    clearPendingAckTimers,
+    keyBar,
+    rejectPendingAck,
+    sendTerminalInput,
+    sessionId,
+  ]);
 
   // Swap the live xterm theme when the UI theme changes, without tearing
   // down the websocket connection (that effect intentionally excludes `theme`).
