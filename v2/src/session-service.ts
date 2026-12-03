@@ -25232,6 +25232,31 @@ export class SessionService {
     let restoreGeneration: PaneGeneration | null = null;
     let restoreAgentLaunchId: string | null = null;
     let launched = false;
+    let provisionalWritten = false;
+    const runningRecord = (latest: SessionRecord): SessionRecord => {
+      const { error: _ignoredError, errorSource: _ignoredErrorSource, ...base } = latest;
+      const record: SessionRecord = this.applyReservedSidecars(
+        {
+          ...base,
+          planMode: resolvePlanMode(current),
+          restrictWrites: resolveRestrictWrites(current),
+          launchCommand: restoredLaunchCommand,
+          ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
+          ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
+          status: "running",
+          updatedAt: nowIso(),
+          ...(cursorRestoreBoundary ? { cursorRestoreBoundary } : {}),
+          ...(codexRestoreStartedAt ? { codexRestoreStartedAt } : {}),
+        },
+        mcpSidecarUpdate,
+      );
+      delete record.stopReason;
+      delete record.submitUnconfirmedAt;
+      delete record.queuedMessageTyped;
+      delete record.submitRequeuedMessage;
+      delete record.submitFailedMessage;
+      return record;
+    };
 
     try {
       const sessionToolDir = this.prepareSessionTools(current.id, current.agent, current.project);
@@ -25470,6 +25495,7 @@ export class SessionService {
         );
         operation?.assertActive();
         writeSession(this.config.dataDir, provisional);
+        provisionalWritten = true;
         return this.lifecycleStamp(provisional);
       });
       try {
@@ -25642,7 +25668,24 @@ export class SessionService {
       if (this.restoreWarmupUntil.get(sessionId) === warmupUntil) {
         this.restoreWarmupUntil.delete(sessionId);
       }
-      if (operation?.signal.aborted) throw operation.signal.reason;
+      if (operation?.signal.aborted) {
+        if (restoreAgentLaunchId !== null && !provisionalWritten) {
+          await this.reconcileAbortedRestoreLaunch({
+            lifecycleIds,
+            claim,
+            restoreGeneration,
+            candidate: {
+              ...current,
+              launchCommand: restoredLaunchCommand,
+              agentLaunchId: restoreAgentLaunchId,
+            },
+            agentLaunchId: restoreAgentLaunchId,
+            runningRecord,
+            reason: operation.signal.reason,
+          });
+        }
+        throw operation.signal.reason;
+      }
       if (error instanceof SubmitAckTimeoutError && error.processAlive) {
         return withLocks(async () => {
           const latest = readSession(this.config.dataDir, sessionId);
@@ -25655,32 +25698,8 @@ export class SessionService {
           ) {
             throw error;
           }
-          const {
-            error: _ignoredError,
-            errorSource: _ignoredErrorSource,
-            ...recoveredBase
-          } = latest;
-          const recovered: SessionRecord = this.applyReservedSidecars(
-            {
-              ...recoveredBase,
-              planMode: resolvePlanMode(current),
-              restrictWrites: resolveRestrictWrites(current),
-              launchCommand: restoredLaunchCommand,
-              ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
-              status: "running",
-              updatedAt: nowIso(),
-              ...(cursorRestoreBoundary ? { cursorRestoreBoundary } : {}),
-              ...(codexRestoreStartedAt ? { codexRestoreStartedAt } : {}),
-            },
-            mcpSidecarUpdate,
-          );
-          delete recovered.stopReason;
-          delete recovered.submitUnconfirmedAt;
-          delete recovered.queuedMessageTyped;
-          delete recovered.submitRequeuedMessage;
-          delete recovered.submitFailedMessage;
           const persistedRecovered = await this.captureAgentSessionId(
-            recovered,
+            runningRecord(latest),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
           );
@@ -25850,6 +25869,105 @@ export class SessionService {
         this.scheduleDeliveryRunner(restoredWithSidecars.id);
       }
       return this.enrich(restoredWithSidecars);
+    });
+  }
+
+  // A restore cancelled after its agent launch but before the provisional
+  // running write. The caller already holds the abort; this settles the record
+  // under fresh lifecycle locks: adopt the owned live agent, kill its own pane
+  // once the agent is confirmed exited, or touch nothing. Never throws, so the
+  // abort reason stays the caller's error.
+  private async reconcileAbortedRestoreLaunch(input: {
+    lifecycleIds: readonly string[];
+    claim: SessionLifecycleStamp;
+    restoreGeneration: PaneGeneration | null;
+    candidate: SessionRecord;
+    agentLaunchId: string;
+    runningRecord: (latest: SessionRecord) => SessionRecord;
+    reason: unknown;
+  }): Promise<void> {
+    const { candidate } = input;
+    const sessionId = candidate.id;
+    let outcome: "pane_killed" | "untouched" = "untouched";
+    let reconcileError: string | undefined;
+    try {
+      const adopted = await this.withSessionLifecycleLocks(input.lifecycleIds, async () => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (
+          !latest ||
+          this.reopensInFlight.get(sessionId)?.invalidated === true ||
+          !this.lifecycleStateMatches(latest, input.claim)
+        ) {
+          return null;
+        }
+        let generation = input.restoreGeneration;
+        if (!generation) {
+          try {
+            generation = await this.capturePaneGeneration(latest);
+          } catch {
+            generation = null;
+          }
+        }
+        if (!generation || !(await this.paneGenerationMatches(latest, generation))) return null;
+        const capture = await captureAgentProcessesForLaunch({
+          sessionId,
+          agentLaunchId: input.agentLaunchId,
+          processMatchers: sessionProcessMatchers(candidate),
+        });
+        let alive: boolean | null;
+        try {
+          alive = await agentProcessAlive(candidate, { fresh: true });
+        } catch {
+          alive = null;
+        }
+        if (capture.status === "ok" && capture.processes.length > 0 && alive === true) {
+          const running = await this.captureAgentSessionId(
+            input.runningRecord(latest),
+            AGENT_SESSION_ID_REFRESH_WAIT_MS,
+          );
+          running.restoredAt = nowIso();
+          writeSession(this.config.dataDir, running);
+          await this.refreshDashboardCacheEntry(running);
+          requestGitHubMergeConflictRestoreReplays(this.config, running.project, running.id);
+          this.stateCache.delete(sessionId);
+          if (this.shouldRunDelivery(running)) this.scheduleDeliveryRunner(running.id);
+          return running;
+        }
+        if (
+          capture.status === "ok" &&
+          alive === false &&
+          (await this.confirmAgentExited(candidate))
+        ) {
+          await this.killAgentPaneAndConfirmExit(candidate, { failOnSurvivors: false });
+          await this.cleanupSessionServices(latest);
+          outcome = "pane_killed";
+        }
+        return null;
+      });
+      if (adopted) {
+        this.logEvent("session.restore.recovered", {
+          level: "warn",
+          sessionId,
+          projectId: candidate.project,
+          message: `Recovered ${sessionId} after restore was cancelled with a live owned agent`,
+          details: { reason: "cancelled_after_launch", agent: candidate.agent, processAlive: true },
+        });
+        return;
+      }
+    } catch (error) {
+      reconcileError = error instanceof Error ? error.message : String(error);
+    }
+    const message = input.reason instanceof Error ? input.reason.message : String(input.reason);
+    this.logEvent("session.restore.failed", {
+      level: "error",
+      sessionId,
+      projectId: candidate.project,
+      message: `Failed to restore ${sessionId}: ${message}`,
+      details: {
+        reason: "cancelled_after_launch",
+        outcome,
+        ...(reconcileError !== undefined ? { reconcileError } : {}),
+      },
     });
   }
 
