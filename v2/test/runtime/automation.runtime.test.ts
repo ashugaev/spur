@@ -1,8 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readEventLog } from "../../src/event-log.js";
+import { readSession, writeSession } from "../../src/metadata.js";
+import { shellEscape } from "../../src/agents/shell-escape.js";
 import { loadConfig, loadProjectConfig } from "../../src/config.js";
 import { EventBus } from "../../src/event-bus.js";
 import { AutoPingService } from "../../src/auto-ping.js";
@@ -1921,6 +1924,150 @@ describe.skipIf(!tmuxOk)("Spur automation (runtime)", () => {
       });
     },
   );
+
+  it("delivers a persisted ping into tmux after Codex quota recovery", async () => {
+    const context = await createRuntimeTestContext(await findFreePort());
+    const sessionId = `rt-codex-quota-${context.port}`;
+    activeContexts.push({ context, sessionPrefix: sessionId });
+    const configPath = await context.writeConfig(
+      "codex-quota.yaml",
+      automationConfig(
+        context,
+        sessionId,
+        `    sources:
+      web-watch:
+        type: service
+        service: web
+        rules:
+          crash:
+            match: "SERVICE_ERROR"
+    triggers:
+      web-problem:
+        source: web-watch
+        event: service:crash
+        send:
+          prompt: "runtime-quota-ping"
+`,
+      ),
+    );
+    const codex = join(context.rootDir, "codex");
+    const codexHome = join(context.dataDir, "session-tools", sessionId, "codex-home");
+    const permissionFile = join(codexHome, "quota-permission");
+    const probesFile = join(context.rootDir, "quota-probes");
+    const paneInput = join(context.rootDir, "pane-input");
+    await mkdir(codexHome, { recursive: true });
+    await writeFile(permissionFile, "false");
+    await writeFile(probesFile, "");
+    await writeFile(paneInput, "");
+    await writeFile(
+      codex,
+      `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { createInterface } = require("node:readline");
+const lines = createInterface({ input: process.stdin });
+if (process.argv[2] === "app-server") {
+  lines.on("line", (line) => {
+    const request = JSON.parse(line);
+    if (request.method === "initialize") {
+      console.log(JSON.stringify({ id: request.id, result: {} }));
+    } else if (request.method === "account/rateLimits/read") {
+      const allowed = readFileSync(join(process.env.CODEX_HOME, "quota-permission"), "utf8") === "true";
+      appendFileSync(${JSON.stringify(probesFile)}, allowed + "\\n");
+      console.log(JSON.stringify({ id: request.id, result: { ordinaryUsageAllowed: allowed } }));
+    }
+  });
+} else {
+  process.title = "codex";
+  console.log("■ Your workspace is out of credits");
+  lines.on("line", (line) => appendFileSync(${JSON.stringify(paneInput)}, line + "\\n"));
+}
+`,
+      { mode: 0o755 },
+    );
+
+    await withRuntimeEnv(context, async () => {
+      process.env.SPUR_CODEX_BIN = codex;
+      await execFileAsync("tmux", [
+        "-L",
+        context.tmuxSocketName,
+        "new-session",
+        "-d",
+        "-s",
+        sessionId,
+        "-c",
+        context.repoDir,
+        shellEscape(codex),
+      ]);
+      const now = new Date().toISOString();
+      const hookDir = join(context.dataDir, "session-agent-state");
+      await mkdir(hookDir, { recursive: true });
+      await writeFile(
+        join(hookDir, `${sessionId}.json`),
+        JSON.stringify({ state: "waiting", updatedAt: now }),
+      );
+      writeSession(context.dataDir, {
+        id: sessionId,
+        project: "api",
+        agent: "codex",
+        status: "running",
+        prompt: "quota test",
+        branch: "main",
+        worktree: false,
+        worktreePath: context.repoDir,
+        tmuxSession: sessionId,
+        launchCommand: shellEscape(codex),
+        createdAt: now,
+        updatedAt: now,
+        rateLimitedAt: now,
+      });
+
+      const realNow = Date.now.bind(Date);
+      let elapsed = 0;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsed);
+      const service = new SessionService(configPath, now, { deferBackgroundLoops: true });
+      currentService = service;
+      const bus = new EventBus();
+      const controller = startConfiguredTriggers({
+        config: loadProjectConfig(configPath, loadConfig(configPath)),
+        bus,
+        sessionService: service,
+        logger: { warn: console.warn },
+      });
+      const pending = () => readPendingSendBatches(context.dataDir).size;
+      const submissions = () =>
+        countOccurrences(readFileSync(paneInput, "utf8"), "runtime-quota-ping");
+      try {
+        elapsed += 60_001;
+        expect((await service.get(sessionId)).state).toBe("rate_limited");
+        await pollUntil(() => readFileSync(probesFile, "utf8"), {
+          timeoutMs: 5_000,
+          accept: (value) => value.includes("false"),
+        });
+        bus.emit({
+          name: "service:crash",
+          occurrenceId: `quota-recovery-${sessionId}`,
+          projectId: "api",
+          sourceId: "web-watch",
+          data: { sessionId, serviceId: "web", ruleId: "crash" },
+        });
+        await pollUntil(pending, { timeoutMs: 5_000, accept: (count) => count === 1 });
+        expect((await service.get(sessionId)).state).toBe("rate_limited");
+        expect(submissions()).toBe(0);
+
+        await writeFile(permissionFile, "true");
+        elapsed += 60_001;
+        await pollUntil(pending, { timeoutMs: 25_000, accept: (count) => count === 0 });
+        expect((await service.get(sessionId)).state).toBe("waiting");
+        expect(readSession(context.dataDir, sessionId)?.rateLimitedAt).toBeUndefined();
+        await pollUntil(submissions, { timeoutMs: 5_000, accept: (count) => count === 1 });
+        expect(readFileSync(probesFile, "utf8")).toBe("false\ntrue\n");
+      } finally {
+        await controller.stop();
+        clock.mockRestore();
+      }
+    });
+  });
 
   it("does not emit service problem alerts without tmux log scraping", async () => {
     const port = await findFreePort();

@@ -35277,6 +35277,98 @@ describe("SessionService", () => {
     );
   });
 
+  it("recovers a persisted Codex pane limit from API proof and reblocks a new banner", async () => {
+    const retainedAt = Date.now() - 120_000;
+    const rateLimitedAt = new Date(retainedAt).toISOString();
+    const session = runningSession({
+      agent: "codex",
+      launchCommand: agentLaunchCommand("codex"),
+      agentLaunchId: "original-launch",
+      rateLimitedAt,
+    });
+    const sessions = createSessionStore(session);
+    readAgentHookStateMock.mockReturnValue({
+      state: "waiting",
+      updatedAt: new Date(retainedAt - 1_000).toISOString(),
+    });
+    readCodexRolloutStateMock.mockResolvedValue({ rollout: null, rateLimit: null });
+    const banner = "■ Your workspace is out of credits";
+    captureTmuxPaneMock.mockResolvedValue(banner);
+    let probeAt = retainedAt - 1;
+    let allowed: boolean | null = true;
+    codexRateLimitPermissionMock.mockImplementation(
+      (_id: string, _home: string, observedAtMs: number) =>
+        probeAt > observedAtMs ? allowed : null,
+    );
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", new Date().toISOString(), {
+      deferBackgroundLoops: true,
+    });
+    const internals = sessionServiceInternals(service);
+    try {
+      expect((await internals.classifySessionRecord(session, { scanPane: false })).state).toBe(
+        "rate_limited",
+      );
+      expect(codexRateLimitPermissionMock).toHaveBeenLastCalledWith(
+        "api-1",
+        expect.any(String),
+        retainedAt,
+      );
+      probeAt = Date.now();
+      allowed = false;
+      expect((await internals.classifySessionRecord(session, { scanPane: false })).state).toBe(
+        "rate_limited",
+      );
+      expect(sessions.get("api-1")?.rateLimitedAt).toBe(rateLimitedAt);
+
+      allowed = true;
+      expect((await internals.classifySessionRecord(session, { scanPane: false })).state).toBe(
+        "rate_limited",
+      );
+      expect((await service.get("api-1")).state).toBe("waiting");
+      expect(sessions.get("api-1")?.rateLimitedAt).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      captureTmuxPaneMock.mockResolvedValue(`${banner}\n■ Usage limit reached for this account`);
+      expect((await service.get("api-1")).state).toBe("rate_limited");
+      expect(sessions.get("api-1")?.rateLimitedAt).toBe(new Date().toISOString());
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      probeAt = Date.now();
+      expect((await service.get("api-1")).state).toBe("waiting");
+      const restored = sessions.get("api-1")!;
+      sessions.set("api-1", { ...restored, agentLaunchId: "restored-launch" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await service.get("api-1")).state).toBe("rate_limited");
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps a custom Codex provider limit out of the account quota probe", async () => {
+    const session = runningSession({
+      agent: "codex",
+      launchCommand: `${agentLaunchCommand("codex")} -c 'model_provider = "custom"'`,
+    });
+    createSessionStore(session);
+    readCodexRolloutStateMock.mockResolvedValue({
+      rollout: null,
+      rateLimit: { limited: true, reason: "codex usage_limit_exceeded" },
+    });
+    codexRateLimitPermissionMock.mockReturnValue(true);
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", new Date().toISOString(), {
+      deferBackgroundLoops: true,
+    });
+    try {
+      expect((await service.get("api-1")).state).toBe("rate_limited");
+      expect(codexRateLimitPermissionMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("preserves quota refold delivery until new evidence requires a fresh allow", async () => {
     const startedAt = Date.now();
     const session = runningSession({

@@ -820,7 +820,9 @@ export async function buildAgentRestorePlan(
   return agentAdapter(agent).buildRestorePlan(worktreePath, prompt, options);
 }
 
-export function extractCommandBinary(launchCommand: string, fallbackBinary: string): string {
+function* launchCommandWords(
+  launchCommand: string,
+): Generator<{ value: string; assignment: boolean }> {
   let index = 0;
   while (index < launchCommand.length) {
     while (index < launchCommand.length) {
@@ -863,7 +865,7 @@ export function extractCommandBinary(launchCommand: string, fallbackBinary: stri
         }
         if (char === "\\") {
           const next = launchCommand[index + 1];
-          if (next === undefined) return fallbackBinary;
+          if (next === undefined) return;
           if (next === "\n") {
             index += 2;
             continue;
@@ -896,7 +898,7 @@ export function extractCommandBinary(launchCommand: string, fallbackBinary: stri
       }
       if (char === "\\") {
         const next = launchCommand[index + 1];
-        if (next === undefined) return fallbackBinary;
+        if (next === undefined) return;
         if (next === "\n") {
           index += 2;
           continue;
@@ -922,11 +924,22 @@ export function extractCommandBinary(launchCommand: string, fallbackBinary: stri
       index += 1;
     }
 
-    if (!wordStarted || quote !== null) return fallbackBinary;
+    if (!wordStarted || quote !== null) return;
+    yield { value, assignment };
+  }
+}
+
+export function extractCommandBinary(launchCommand: string, fallbackBinary: string): string {
+  for (const { value, assignment } of launchCommandWords(launchCommand)) {
     if (!assignment) return value || fallbackBinary;
   }
-
   return fallbackBinary;
+}
+
+export function agentLaunchArguments(launchCommand: string): string[] {
+  const words = [...launchCommandWords(launchCommand)];
+  const binaryIndex = words.findIndex(({ assignment }) => !assignment);
+  return binaryIndex < 0 ? [] : words.slice(binaryIndex + 1).map(({ value }) => value);
 }
 
 export function buildAgentResumePlan(
