@@ -36760,6 +36760,7 @@ describe("SessionService", () => {
 
   function telegramProjectConfig() {
     const config = baseConfig();
+    config.worktreeDir = join(config.dataDir, "worktrees");
     const telegramSource = {
       type: "telegram" as const,
       runOnStart: false,
@@ -36771,7 +36772,10 @@ describe("SessionService", () => {
     return { config, telegramSource };
   }
 
-  function seedClaudeAttentionSession(slots?: { title?: string; links: [] }) {
+  function seedClaudeAttentionSession(
+    slots?: { title?: string; links: [] },
+    worktreePath = "/tmp/spur-worktrees/api/api-1",
+  ) {
     const sessions = createSessionStore();
     sessions.set(
       "api-1",
@@ -36783,7 +36787,7 @@ describe("SessionService", () => {
         prompt: "hello",
         branch: "api-1",
         worktree: true,
-        worktreePath: "/tmp/spur-worktrees/api/api-1",
+        worktreePath,
         tmuxSession: "api-1",
         launchCommand: "claude --dangerously-skip-permissions",
         status: "running",
@@ -36794,8 +36798,12 @@ describe("SessionService", () => {
     return sessions;
   }
 
-  it("pushes a Telegram attention notice with pane tail on needs_input transition", async () => {
+  it("pushes a one-line needs_input notice without a pane tail", async () => {
     const { config, telegramSource } = telegramProjectConfig();
+    config.configPath = join(config.dataDir, "spur.yaml");
+    upsertConfigRegistryPathMock.mockReturnValue([config.configPath]);
+    const fixtureIdentity = lstatSync(config.dataDir);
+    const worktreePath = join(config.worktreeDir, "api", "api-1");
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
       sessionId: "api-1",
@@ -36805,12 +36813,27 @@ describe("SessionService", () => {
       messageThreadId: 22,
       updatedAt: "2026-03-18T10:02:00.000Z",
     });
-    seedClaudeAttentionSession();
+    seedClaudeAttentionSession(undefined, worktreePath);
     mockClaudeJsonlState("waiting");
     captureTmuxPaneOrEmptyMock.mockResolvedValue("Please confirm before I proceed.");
 
     const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+    const currentFixture = lstatSync(config.dataDir);
+    expect(currentFixture.isDirectory() && !currentFixture.isSymbolicLink()).toBe(true);
+    expect([
+      currentFixture.dev,
+      currentFixture.ino,
+      currentFixture.uid,
+      currentFixture.mode,
+    ]).toEqual([
+      fixtureIdentity.dev,
+      fixtureIdentity.ino,
+      fixtureIdentity.uid,
+      fixtureIdentity.mode,
+    ]);
+    expect(lstatSync(config.worktreeDir, { throwIfNoEntry: false })).toBeUndefined();
+    expect(lstatSync(worktreePath, { throwIfNoEntry: false })).toBeUndefined();
+    const service = new SessionService(config.configPath, "2026-03-18T10:00:00.000Z");
 
     await vi.advanceTimersByTimeAsync(0);
     mockClaudeJsonlState("needs_input");
@@ -36819,15 +36842,9 @@ describe("SessionService", () => {
     expect(sendTelegramReplyMock).toHaveBeenCalledWith(
       telegramSource,
       expect.objectContaining({ chatId: -1001, messageThreadId: 22 }),
-      expect.stringContaining("needs input"),
-      expect.objectContaining({ preformatted: expect.any(String) }),
+      "🔴 api-1 needs input",
+      {},
     );
-    const text = sendTelegramReplyMock.mock.calls.at(-1)?.[2] as string;
-    expect(text).toMatch(/^🔴 api-1 needs input/);
-    expect(text).not.toContain("```");
-    expect(sendTelegramReplyMock.mock.calls.at(-1)?.[3]).toMatchObject({
-      preformatted: "Please confirm before I proceed.",
-    });
     expect(editTelegramTopicMock).toHaveBeenCalledWith(
       telegramSource,
       -1001,
@@ -36922,6 +36939,10 @@ describe("SessionService", () => {
 
   it("pushes an error notice with the error emoji", async () => {
     const { config, telegramSource } = telegramProjectConfig();
+    config.configPath = join(config.dataDir, "spur.yaml");
+    upsertConfigRegistryPathMock.mockReturnValue([config.configPath]);
+    const fixtureIdentity = lstatSync(config.dataDir);
+    const worktreePath = join(config.worktreeDir, "api", "api-1");
     loadConfigMock.mockReturnValue(config);
     readTelegramReplyTargetMock.mockReturnValue({
       sessionId: "api-1",
@@ -36931,12 +36952,27 @@ describe("SessionService", () => {
       messageThreadId: 22,
       updatedAt: "2026-03-18T10:02:00.000Z",
     });
-    seedClaudeAttentionSession();
+    seedClaudeAttentionSession(undefined, worktreePath);
     mockClaudeJsonlState("waiting");
-    captureTmuxPaneMock.mockResolvedValue("Fatal: something went wrong.");
+    captureTmuxPaneOrEmptyMock.mockResolvedValue("Fatal: something went wrong.");
 
     const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+    const currentFixture = lstatSync(config.dataDir);
+    expect(currentFixture.isDirectory() && !currentFixture.isSymbolicLink()).toBe(true);
+    expect([
+      currentFixture.dev,
+      currentFixture.ino,
+      currentFixture.uid,
+      currentFixture.mode,
+    ]).toEqual([
+      fixtureIdentity.dev,
+      fixtureIdentity.ino,
+      fixtureIdentity.uid,
+      fixtureIdentity.mode,
+    ]);
+    expect(lstatSync(config.worktreeDir, { throwIfNoEntry: false })).toBeUndefined();
+    expect(lstatSync(worktreePath, { throwIfNoEntry: false })).toBeUndefined();
+    const service = new SessionService(config.configPath, "2026-03-18T10:00:00.000Z");
 
     await vi.advanceTimersByTimeAsync(0);
     mockClaudeJsonlState("error");
@@ -36946,7 +36982,7 @@ describe("SessionService", () => {
       telegramSource,
       expect.objectContaining({ chatId: -1001, messageThreadId: 22 }),
       expect.stringContaining("error"),
-      expect.any(Object),
+      { preformatted: "Fatal: something went wrong." },
     );
     const text = sendTelegramReplyMock.mock.calls.at(-1)?.[2] as string;
     expect(text).toMatch(/^🔴 api-1 error/);
