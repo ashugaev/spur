@@ -11,6 +11,8 @@ import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { useInputHistory } from "@/hooks/useInputHistory";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import { useScreenWakeLock } from "@/hooks/useScreenWakeLock";
+import { CodexQuestionsButton } from "@/components/CodexQuestionsButton";
+import { readCodexQuestionFrame, type CodexQuestionFrame } from "@/lib/codex-question-offer";
 import { StopSquareIcon, VoiceConfirmModal, VoiceControls } from "@/components/VoiceInput";
 import "xterm/css/xterm.css";
 import type { FitAddon as FitAddonType } from "@xterm/addon-fit";
@@ -253,6 +255,15 @@ export function DirectTerminal({
 }: DirectTerminalProps) {
   const terminalRef = useRef<HTMLDivElement>(null);
   const terminalInstanceRef = useRef<TerminalType | null>(null);
+  const [questionFrame, setQuestionFrame] = useState<CodexQuestionFrame>({
+    offer: null,
+    expanded: false,
+  });
+  const readQuestionFrame = useCallback(
+    () => readCodexQuestionFrame(terminalInstanceRef.current),
+    [],
+  );
+  const focusTerminal = useCallback(() => terminalInstanceRef.current?.focus(), []);
   const hotkeyMenuRef = useRef<HTMLDivElement>(null);
   const arrowMenuRef = useRef<HTMLDivElement>(null);
   const websocketRef = useRef<WebSocket | null>(null);
@@ -581,6 +592,7 @@ export function DirectTerminal({
 
   useEffect(() => {
     terminalLinksRef.current = [];
+    setQuestionFrame({ offer: null, expanded: false });
     discoveredTerminalLinksRef.current = [];
     setTerminalLinks([]);
     setTerminalLinksOpen(false);
@@ -650,6 +662,16 @@ export function DirectTerminal({
 
         const scanTerminalLinks = (mode: "merge" | "keep" | "reset") => {
           if (!mounted || !terminal) return;
+          if (agentInputEnabled && agent === "codex") {
+            const frame = readCodexQuestionFrame(terminal);
+            setQuestionFrame((previous) =>
+              previous.expanded === frame.expanded &&
+              previous.offer?.key === frame.offer?.key &&
+              previous.offer?.count === frame.offer?.count
+                ? previous
+                : frame,
+            );
+          }
           const activeBuffer = terminal.buffer.active;
           const startIndex = Math.max(0, activeBuffer.length - 100);
           const rows = [];
@@ -806,6 +828,7 @@ export function DirectTerminal({
 
           nextSocket.onopen = () => {
             if (websocket !== nextSocket || !terminal) return;
+            setQuestionFrame({ offer: null, expanded: false });
             setStatus("connected");
             setError(null);
             terminal.focus();
@@ -837,11 +860,13 @@ export function DirectTerminal({
 
           nextSocket.onerror = () => {
             if (websocket !== nextSocket || !mounted) return;
+            setQuestionFrame({ offer: null, expanded: false });
             setStatus("reconnecting");
             setError("Terminal connection failed. Retrying…");
           };
 
           nextSocket.onclose = (event) => {
+            if (websocket === nextSocket) setQuestionFrame({ offer: null, expanded: false });
             if (websocket === nextSocket) {
               websocket = null;
               websocketRef.current = null;
@@ -926,7 +951,14 @@ export function DirectTerminal({
       terminal?.dispose();
       terminalInstanceRef.current = null;
     };
-  }, [clearPendingAckTimers, rejectPendingAck, sendTerminalInput, sessionId]);
+  }, [
+    agent,
+    agentInputEnabled,
+    clearPendingAckTimers,
+    rejectPendingAck,
+    sendTerminalInput,
+    sessionId,
+  ]);
 
   // Swap the live xterm theme when the UI theme changes, without tearing
   // down the websocket connection (that effect intentionally excludes `theme`).
@@ -1104,6 +1136,17 @@ export function DirectTerminal({
           >
             Enter
           </button>
+          {agentInputEnabled && agent === "codex" ? (
+            <CodexQuestionsButton
+              key={sessionApiId}
+              connected={status === "connected"}
+              focusTerminal={focusTerminal}
+              frame={questionFrame}
+              readFrame={readQuestionFrame}
+              sendKey={sendTerminalInput}
+              sessionId={sessionApiId}
+            />
+          ) : null}
           {terminalLinks.length > 0 ? (
             <div className="shrink-0" ref={terminalLinksMenu.containerRef}>
               <button

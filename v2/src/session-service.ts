@@ -544,6 +544,7 @@ import {
   type CompleteSessionRequest,
   type ConversationMessage,
   type ConversationResponse,
+  type CodexQuestionState,
   type CreateProjectRequest,
   type CreateProjectResponse,
   type DashboardSessionView,
@@ -13669,7 +13670,22 @@ export class SessionService {
       const tail = await this.readCodexConversationSerialized(session);
       const state = statusFallbackState(session);
       if (!tail) return buildConversationResponse([], 0, 0, state, durationMs);
-      return pageConversationTail(tail, options, state, durationMs, readFullEntries);
+      const response = await pageConversationTail(
+        tail,
+        options,
+        state,
+        durationMs,
+        readFullEntries,
+      );
+      const current = readSession(this.config.dataDir, sessionId);
+      const sameOwner =
+        Boolean(session.agentSessionId) &&
+        current !== null &&
+        sameSessionRuntimeOwner(current, session) &&
+        current.agentLaunchId === session.agentLaunchId &&
+        current.agentSessionId === session.agentSessionId &&
+        current.status === "running";
+      return { ...response, codexQuestions: sameOwner ? tail.codexQuestions : null };
     }
 
     const entries = await readFullEntries();
@@ -13730,6 +13746,7 @@ export class SessionService {
   }
 
   private readCodexConversationSerialized(session: SessionRecord): Promise<{
+    codexQuestions: CodexQuestionState | null;
     entries: TranscriptEntry[];
     totalEntries: number;
     startIndex: number;
@@ -13738,6 +13755,7 @@ export class SessionService {
       const result = await readCodexConversationTail(
         this.codexSessionsDir(session.id),
         this.codexConversationReaders.get(session.id),
+        session.agentSessionId,
       );
       if (!result) return null;
       const { reader, ...conversation } = result;

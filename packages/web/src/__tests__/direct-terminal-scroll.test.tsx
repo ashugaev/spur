@@ -22,6 +22,7 @@ interface MockBufferRow {
 interface MockBuffer {
   type: "normal" | "alternate";
   baseY: number;
+  cursorY: number;
   rows: Array<MockBufferRow | undefined>;
   length: number;
   getLine: (index: number) => { isWrapped: boolean; translateToString: () => string } | undefined;
@@ -34,6 +35,7 @@ function createBuffer(
   return {
     type,
     baseY: 0,
+    cursorY: 0,
     rows,
     get length() {
       return this.rows.length;
@@ -301,6 +303,8 @@ afterEach(() => {
 async function mountTerminal({
   sessionId = "test-session",
   agent = "claude",
+  agentInputEnabled = true,
+  keyBar = false,
   activity,
   model,
   title,
@@ -308,6 +312,8 @@ async function mountTerminal({
 }: {
   sessionId?: string;
   agent?: "claude" | "codex" | "cursor";
+  agentInputEnabled?: boolean;
+  keyBar?: boolean;
   activity?: "working" | "waiting" | "needs_input" | "stopped" | "error" | "killed";
   model?: string;
   title?: string;
@@ -320,6 +326,8 @@ async function mountTerminal({
       <DirectTerminal
         activity={activity}
         agent={agent}
+        agentInputEnabled={agentInputEnabled}
+        keyBar={keyBar}
         model={model}
         onClose={onClose}
         sessionId={sessionId}
@@ -382,7 +390,12 @@ describe("DirectTerminal scroll integration", () => {
     expect(fetch).not.toHaveBeenCalledWith("/api/runtime/terminal", { cache: "no-store" });
   });
 
-  it("scans only the newest 100 active-buffer rows during initial setup", async () => {
+  it.each([
+    { agent: "claude" as const, keyBar: true },
+    { agent: "cursor" as const, keyBar: true },
+    { agent: "codex" as const, agentInputEnabled: false },
+    { agent: "codex" as const, agentInputEnabled: false, keyBar: true },
+  ])("scans only the newest 100 active-buffer rows during initial setup: %j", async (options) => {
     normalBuffer.rows = [
       { text: "https://excluded.example" },
       ...Array.from({ length: 99 }, () => ({ text: "" })),
@@ -390,7 +403,7 @@ describe("DirectTerminal scroll integration", () => {
     ];
     const getLine = vi.spyOn(normalBuffer, "getLine");
 
-    await mountTerminal();
+    await mountTerminal(options);
 
     expect(await screen.findByRole("button", { name: "Open terminal links" })).toHaveTextContent(
       "1",
@@ -403,6 +416,50 @@ describe("DirectTerminal scroll integration", () => {
       "https://included.example",
     );
     expect(screen.queryByText("https://excluded.example")).not.toBeInTheDocument();
+  });
+
+  it("scans the own Codex live footer and opens its structured native question", async () => {
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/runtime/voice") {
+        return new Response(JSON.stringify({ available: true, language: "auto" }));
+      }
+      if (!url.endsWith("/conversation")) throw new Error(`Unexpected fetch: ${url}`);
+      return new Response(
+        JSON.stringify({
+          codexQuestions: {
+            threadId: "root",
+            turnId: "turn",
+            questions: [{ itemId: "question", index: 0, prompt: "Color?", options: ["Blue"] }],
+          },
+        }),
+      );
+    });
+
+    await mountTerminal({ agent: "codex" });
+    expect(screen.queryByTestId("terminal-key-bar")).not.toBeInTheDocument();
+    expect(screen.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+      "data-ws-status",
+      "connected",
+    );
+    normalBuffer.rows = Array.from({ length: 101 }, () => ({ text: "" }));
+    normalBuffer.baseY = 77;
+    normalBuffer.cursorY = 22;
+    normalBuffer.rows[95] = { text: "• Queued follow-up inputs" };
+    normalBuffer.rows[96] = { text: "? 1 question" };
+    normalBuffer.rows[97] = { text: "shift+← to answer" };
+    normalBuffer.rows[99] = { text: "› Ask Codex to do anything" };
+    expect(parsedWriteCallback).not.toBeNull();
+    act(() => parsedWriteCallback?.());
+
+    const control = await screen.findByRole("button", { name: "Open 1 Codex question" });
+    fireEvent.click(control);
+    expect(sentRawPayloads()).toEqual(["\x1b[1;2D"]);
+    normalBuffer.rows[97] = { text: "" };
+    act(() => parsedWriteCallback?.());
+    await waitFor(() => {
+      expect(control).not.toBeInTheDocument();
+    });
   });
 
   it("refreshes links after parsed writes, resize, and active-buffer changes", async () => {

@@ -771,6 +771,71 @@ test.describe("scenario migration E2E: terminal touch scroll", () => {
   });
 });
 
+test.describe("Codex native questions", () => {
+  test("opens the native editor with its rendered binding and hides for expanded or disconnected state", async ({
+    page,
+  }) => {
+    const session = makeWorkingSession({
+      id: "codex-questions",
+      project: "my-project",
+      agent: "codex",
+    });
+    await mockSessions(page, [session], DEFAULT_PROJECTS);
+    await page.route(`**/api/sessions/${session.id}/conversation**`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          entries: [],
+          messages: [],
+          startIndex: 0,
+          totalEntries: 0,
+          durationMs: 0,
+          state: "working",
+          codexQuestions: {
+            threadId: "root",
+            turnId: "turn",
+            questions: [
+              { itemId: "call", index: 0, prompt: "Choose color", options: ["Blue", "Green"] },
+            ],
+          },
+        }),
+      }),
+    );
+    const terminal = await openTerminal(page, session);
+    const control = terminal.getByRole("button", { name: "Open 1 Codex question" });
+    await expect(control).toHaveCount(0);
+    await emitTerminalOutput(
+      page,
+      "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    shift+← to answer\r\n\r\n› Ask Codex to do anything",
+    );
+    await expect(control).toBeVisible();
+    await control.focus();
+    await page.keyboard.press("Enter");
+    await expect(control).toBeDisabled();
+    expect((await terminalSentData(page)).filter((data) => data === "\x1b[1;2D")).toHaveLength(1);
+    await emitTerminalOutput(
+      page,
+      "\x1b[2J\x1b[H• Queued follow-up inputs\r\nChoose color\r\n  Blue\r\n  Green\r\nenter submit   ctrl+] skip   shift+→ main prompt",
+    );
+    await expect(control).toHaveCount(0);
+    await emitTerminalOutput(
+      page,
+      "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    shift+← to answer\r\n\r\n› Ask Codex to do anything",
+    );
+    await expect(control).toBeEnabled();
+    await page.evaluate(() => {
+      const state = (
+        window as unknown as {
+          __scenarioTerminalState: { sockets: { close: (code: number, reason: string) => void }[] };
+        }
+      ).__scenarioTerminalState;
+      state.sockets.at(-1)?.close(1008, "Test disconnect");
+    });
+    await expect(control).toHaveCount(0);
+  });
+});
+
 test.describe("scenario migration E2E: terminal links", () => {
   test("discovers recent links and keeps the disclosure accessible at desktop and mobile", async ({
     page,
