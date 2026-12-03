@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import type * as FsPromises from "node:fs/promises";
+import type * as Reaper from "../../src/sidecars/reap.js";
+import type * as RuntimeTmux from "../../src/runtime-tmux.js";
+import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
+import type * as AgentProcesses from "../../src/agent-processes.js";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,12 +28,62 @@ import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
+// Router contracts own no live tmux fleet, detached agents or process table.
+vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Reaper>();
+  return {
+    ...actual,
+    snapshotProcesses: async (): Promise<Reaper.ProcSnapshot> => ({
+      ok: true,
+      byPid: new Map(),
+      byPgid: new Map(),
+    }),
+  };
+});
+vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof RuntimeTmux>();
+  return {
+    ...actual,
+    listTmuxSessionNames: async () => new Set<string>(),
+    readTmuxServerPid: async () => ({ status: "absent" as const }),
+    tmuxSessionExists: async () => false,
+    getTmuxSessionPresence: async () => ({ present: false, unresponsive: false }),
+    getTmuxSessionActivity: async () => null,
+    refreshTmuxFleetSnapshot: async () => {},
+    getFleetSessionRssBytes: async () => new Map<string, number>(),
+    killTmuxSession: async () => {},
+    tmuxPaneDead: async () => true,
+    getTmuxPanePresence: async () => ({ dead: true, unresponsive: false }),
+    captureTmuxPane: async () => null,
+    captureTmuxPaneOrEmpty: async () => "",
+    isProcessRunningInTmux: async () => false,
+    probeTmuxProcessMatch: async () => ({
+      alive: false,
+      matchedByName: false,
+      unresponsive: false,
+    }),
+    sidecarTmuxAlive: async () => false,
+    getSidecarTmuxPresence: async () => ({ present: false, unresponsive: false }),
+  };
+});
+vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof PlaywrightSidecar>();
+  return { ...actual, sweepLeakedPlaywright: async () => 0 };
+});
+vi.mock("../../src/agent-processes.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentProcesses>();
+  return {
+    ...actual,
+    listDetachedSessionOwners: async () => ({ status: "ok" as const, sessionIds: [] }),
+  };
+});
+
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
   "server.ts": "60952f6488f8ced8f412a995919da87c303a83b51c0bd59fde5f5913670063e6",
   "types.ts": "ba3d5dd9f96fbfb0a3f6dd3655bbedecac3f0bf01ac8177365399becb1e05951",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "3a0a0763829daf9eaf76e7bb1fb514f87f22011de0093903062401726b09e9e8",
+  "session-service.ts": "b40cce6ba63e01fd2960b43b58af605beaf80c521a3533607a822e5777389f5e",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -534,7 +588,17 @@ describe("catalog examples at the real daemon router", () => {
       updatedAt: "2026-10-17T00:00:00.000Z",
       slots: { links: [{ label: "pr", url: "https://example.com/pull/42" }] },
     });
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const server = await startServer(
+      configPath,
+      { info: () => undefined, warn: () => undefined },
+      {
+        sidecarSnapshot: async () => ({
+          ok: true,
+          byPid: new Map(),
+          byPgid: new Map(),
+        }),
+      },
+    );
     const request = (
       operationId: string,
       requestBody?: unknown,
