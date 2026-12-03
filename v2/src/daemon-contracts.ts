@@ -1032,7 +1032,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_conversation",
     "GET",
     "/sessions/{sessionId}/conversation",
-    "Read raw structured conversation including tools/reasoning/questions; optional message projection.",
+    "Read structured conversation and optional current Codex questions; messages view excludes question state.",
     {
       query: [
         field("from", "integer", "Structured conversation entry cursor."),
@@ -1046,7 +1046,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         ),
       ],
       examples: [{}, { query: { from: "0", view: "messages", limit: "50" } }],
-      response: "ConversationHistory | ConversationPage",
+      response: "ConversationResponse | ConversationPage",
     },
   ),
   operation(
