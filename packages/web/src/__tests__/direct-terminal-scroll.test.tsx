@@ -393,7 +393,7 @@ describe("DirectTerminal scroll integration", () => {
   it.each([
     { agent: "claude" as const, keyBar: true },
     { agent: "cursor" as const, keyBar: true },
-    { agent: "codex" as const },
+    { agent: "codex" as const, agentInputEnabled: false },
     { agent: "codex" as const, agentInputEnabled: false, keyBar: true },
   ])("scans only the newest 100 active-buffer rows during initial setup: %j", async (options) => {
     normalBuffer.rows = [
@@ -436,7 +436,8 @@ describe("DirectTerminal scroll integration", () => {
       );
     });
 
-    await mountTerminal({ agent: "codex", keyBar: true });
+    await mountTerminal({ agent: "codex" });
+    expect(screen.queryByTestId("terminal-key-bar")).not.toBeInTheDocument();
     expect(screen.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
       "data-ws-status",
       "connected",

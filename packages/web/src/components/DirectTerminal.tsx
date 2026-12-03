@@ -662,7 +662,7 @@ export function DirectTerminal({
 
         const scanTerminalLinks = (mode: "merge" | "keep" | "reset") => {
           if (!mounted || !terminal) return;
-          if (keyBar && agentInputEnabled && agent === "codex") {
+          if (agentInputEnabled && agent === "codex") {
             const frame = readCodexQuestionFrame(terminal);
             setQuestionFrame((previous) =>
               previous.expanded === frame.expanded &&
@@ -955,7 +955,6 @@ export function DirectTerminal({
     agent,
     agentInputEnabled,
     clearPendingAckTimers,
-    keyBar,
     rejectPendingAck,
     sendTerminalInput,
     sessionId,
