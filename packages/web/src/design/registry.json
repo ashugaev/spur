@@ -1,5 +1,5 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "surfaces": ["--color-bg-base", "--color-bg-surface", "--color-bg-elevated"],
   "overlays": ["--color-hover-overlay"],
   "tokens": {
@@ -374,6 +374,9 @@
     },
     "CHECKBOX_CLASS": {
       "since": "1.0.0"
+    },
+    "SAFE_GAP_X_CLASS": {
+      "since": "2.3.0"
     },
     "HARD_WRAP_TEXT_CLASS": {
       "since": "1.0.0"

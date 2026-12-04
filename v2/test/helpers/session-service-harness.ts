@@ -522,7 +522,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
+const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
 let TEST_HOME = join(TEST_DATA_DIR, "home");
@@ -1607,6 +1607,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   const timersPromises = await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
   timerPromisesSleepMock.mockReset().mockImplementation((ms) => timersPromises.setTimeout(ms));
   rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
+  mkdirSync(TEST_ARTIFACTS_ROOT);
   resetAccountStoreMocks(accounts);
   readCodexUserConfigMock.mockReset().mockResolvedValue("");
 

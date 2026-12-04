@@ -765,7 +765,9 @@ describe("verifyPaneAgentLaunch", () => {
       argv,
     })),
   )("verifies foreground agent $argv without a fleet snapshot", async ({ argv }) => {
-    fakeTable[1]!.argv = argv;
+    const candidate = fakeTable[1];
+    if (!candidate) throw new Error("Missing foreground agent fixture");
+    candidate.argv = argv;
     expect(await verifyPaneAgentLaunch(launch)).toBe(true);
     expect(snapshotProcessesMock).not.toHaveBeenCalled();
   });
@@ -778,7 +780,8 @@ describe("verifyPaneAgentLaunch", () => {
     "wrong cwd",
     "wrong launch",
   ])("does not verify %s", async (evidence) => {
-    const candidate = fakeTable[1]!;
+    const candidate = fakeTable[1];
+    if (!candidate) throw new Error("Missing foreground agent fixture");
     if (evidence === "background") candidate.foreground = false;
     if (evidence === "shell command") candidate.argv = ["/bin/sh", "-c", "/bin/codex"];
     if (evidence === "reused pid") {
