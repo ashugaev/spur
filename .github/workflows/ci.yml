@@ -71,9 +71,12 @@ jobs:
     timeout-minutes: 20
     env:
       SPUR_BUILD_RESTART: "0"
-      GOCACHE: ${{ runner.temp }}/spur-install-candidate-go-${{ github.run_id }}-${{ github.run_attempt }}/build
-      GOMODCACHE: ${{ runner.temp }}/spur-install-candidate-go-${{ github.run_id }}-${{ github.run_attempt }}/mod
     steps:
+      - name: Isolate Go caches
+        shell: bash
+        run: |
+          cache_root="$RUNNER_TEMP/spur-install-candidate-go-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf 'GOCACHE=%s/build\nGOMODCACHE=%s/mod\n' "$cache_root" "$cache_root" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
