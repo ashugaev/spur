@@ -523,7 +523,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
+const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
 let TEST_HOME = join(TEST_DATA_DIR, "home");

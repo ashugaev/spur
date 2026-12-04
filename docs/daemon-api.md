@@ -66,7 +66,7 @@
 - `POST /sessions/:id/submit-failed/retry` — re-queues `submitFailedMessage` at the head
 - `POST /sessions/:id/submit-failed/dismiss` — drops `submitFailedMessage`
 - `POST /sessions/:id/source-reply`: `requestInterfaceApproval` semantic proposal; `images` `{name,data}[]` base64, invalid -> 400 before any send; body cap 15 MB; response `images` count; `v2/src/session-service.ts`.
-- `GET /sessions/:id/source-info` — read-only association and cached bot identity; `v2/src/server.ts`, `v2/src/session-service.ts`.
+- `GET /sessions/:id/source-info` — read-only association; `diagnostics=1` substitutes redacted routing diagnostics/runtime identity; `v2/src/server.ts`, `v2/src/session-service.ts`, `v2/src/types.ts`.
 - `POST /sessions/:id/opened`
 - `POST /sessions/:id/pause`
 - `POST /sessions/:id/rate-limit/clear` — rejects MCP origin and caller-session header; optional `force`; without it a managed session needs an account usage read started after the limit; `v2/src/server.ts`.

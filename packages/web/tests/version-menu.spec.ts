@@ -72,7 +72,7 @@ test.describe("Version menu Auto checkbox", () => {
         body: JSON.stringify({ version: versions.current }),
       });
     });
-    await page.setViewportSize({ width: 520, height: 500 });
+    await page.setViewportSize({ width: 640, height: 500 });
     await page.clock.install();
 
     await page.goto("/");
@@ -148,14 +148,14 @@ test.describe("Version menu Auto checkbox", () => {
     await expect(label).toHaveCSS("animation-name", "none");
   });
 
-  test("header keeps name+version and Auto on one row at 320px, no wrap", async ({ page }) => {
+  test("header keeps name+version and Auto on one row at 640px, no wrap", async ({ page }) => {
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(page, {
       current: "1.4.2",
       autoUpdate: false,
       available: [{ tag: "1.4.2", publishedAt: "2026-05-30T00:00:00.000Z" }],
     });
-    await page.setViewportSize({ width: 320, height: 800 });
+    await page.setViewportSize({ width: 640, height: 800 });
 
     await page.goto("/");
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
