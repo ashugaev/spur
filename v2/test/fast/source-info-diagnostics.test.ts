@@ -83,7 +83,7 @@ describe("source info diagnostics", () => {
     { reason: "source-unavailable", change: { source: undefined }, reads: [] },
     {
       reason: "not-telegram",
-      change: { source: { type: "cron", runOnStart: false, schedule: "unused" } },
+      change: { source: { type: "cron", runOnStart: false, schedule: "unused", enabled: true } },
       reads: [],
     },
     { reason: "chat-unconfigured", change: { source: unconfiguredSource }, reads: [] },
@@ -132,7 +132,13 @@ describe("source info diagnostics", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it.each([
+  it.each<{
+    source: Parameters<typeof projectSourceInfoDiagnostics>[0]["source"];
+    type: ReturnType<typeof projectSourceInfoDiagnostics>["sourceType"];
+    present: boolean;
+    configured: boolean;
+    forum: boolean;
+  }>([
     { source, type: "telegram", present: true, configured: true, forum: true },
     {
       source: { ...source, chatId: 42 },
@@ -150,7 +156,12 @@ describe("source info diagnostics", () => {
     },
     { source: undefined, type: "absent", present: false, configured: false, forum: false },
     {
-      source: { type: "cron" as const, runOnStart: false, schedule: "private-schedule" },
+      source: {
+        type: "cron",
+        runOnStart: false,
+        schedule: "private-schedule",
+        enabled: true,
+      },
       type: "other",
       present: true,
       configured: false,
