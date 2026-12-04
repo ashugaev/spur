@@ -18204,7 +18204,6 @@ export class SessionService {
         throw new Error(`Launch generation changed for ${record.id}`);
       const latest = readSession(this.config.dataDir, record.id);
       if (
-        this.admissionStopped ||
         latest?.spawnIntent?.submission.state !== "confirmed" ||
         isTerminalSessionStatus(latest.status) ||
         latest.agentLaunchId !== record.agentLaunchId
