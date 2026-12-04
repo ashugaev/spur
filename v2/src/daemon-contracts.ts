@@ -1382,7 +1382,12 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "GET",
     "/sessions/{sessionId}/source-info",
     "Read existing canonical Telegram topic and cached bot identity without allocating.",
-    { response: "SourceInfoResponse; source:null without an eligible assigned topic." },
+    {
+      query: [
+        field("diagnostics", '"1"', "Redacted routing diagnostics; omit for topic identity."),
+      ],
+      response: "SourceInfoResponse by default; SourceInfoDiagnostics when diagnostics=1.",
+    },
   ),
   operation(
     "enable_source_poll",

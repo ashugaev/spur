@@ -5,6 +5,9 @@ import type * as Reaper from "../../src/sidecars/reap.js";
 import type * as RuntimeTmux from "../../src/runtime-tmux.js";
 import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
 import type * as AgentProcesses from "../../src/agent-processes.js";
+import type * as SessionServiceModule from "../../src/session-service.js";
+import type * as Version from "../../src/version.js";
+import type * as AgentExecutable from "../../src/agents/executable.js";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -23,12 +26,26 @@ import { createTempDir, findFreePort } from "../helpers/common.js";
 import { writeSession } from "../../src/metadata.js";
 import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
-import { SESSION_STATES, type CronJobEditDraft } from "../../src/types.js";
+import {
+  SESSION_STATES,
+  type AgentName,
+  type CronJobEditDraft,
+  type SendMessageRequest,
+  type SessionView,
+} from "../../src/types.js";
 import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
-// Router contracts own no live tmux fleet, detached agents or process table.
+const externalEffects = vi.hoisted(() => ({
+  calls: [] as string[],
+  block(name: string): never {
+    this.calls.push(name);
+    throw new Error(`Router contract attempted external effect: ${name}`);
+  },
+}));
+
+// The router owns real fixture state and timers, but no host agents or process fleet.
 vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
   const actual = await importOriginal<typeof Reaper>();
   return {
@@ -51,7 +68,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     getTmuxSessionActivity: async () => null,
     refreshTmuxFleetSnapshot: async () => {},
     getFleetSessionRssBytes: async () => new Map<string, number>(),
-    killTmuxSession: async () => {},
+    killTmuxSession: async () => externalEffects.block("killTmuxSession"),
     tmuxPaneDead: async () => true,
     getTmuxPanePresence: async () => ({ dead: true, unresponsive: false }),
     captureTmuxPane: async () => null,
@@ -64,6 +81,10 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     }),
     sidecarTmuxAlive: async () => false,
     getSidecarTmuxPresence: async () => ({ present: false, unresponsive: false }),
+    createTmuxSession: async () => externalEffects.block("createTmuxSession"),
+    createTmuxCommandSession: async () => externalEffects.block("createTmuxCommandSession"),
+    createTmuxSidecarSession: async () => externalEffects.block("createTmuxSidecarSession"),
+    sendMessageToTmux: async () => externalEffects.block("sendMessageToTmux"),
   };
 });
 vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
@@ -75,15 +96,55 @@ vi.mock("../../src/agent-processes.js", async (importOriginal) => {
   return {
     ...actual,
     listDetachedSessionOwners: async () => ({ status: "ok" as const, sessionIds: [] }),
+    terminateAgentProcesses: async () => externalEffects.block("terminateAgentProcesses"),
+    terminateDetachedSessionProcesses: async () =>
+      externalEffects.block("terminateDetachedSessionProcesses"),
   };
+});
+vi.mock("../../src/version.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Version>();
+  return { ...actual, getVersion: () => "0.0.0-contract" };
+});
+vi.mock("../../src/agents/executable.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentExecutable>();
+  return {
+    ...actual,
+    resolveAgentExecutable: (agent: AgentName) => ({
+      command: actual.agentExecutableCommand(agent),
+      path: null,
+      source: "path" as const,
+    }),
+  };
+});
+vi.mock("../../src/session-service.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SessionServiceModule>();
+  class ContractSessionService extends actual.SessionService {
+    constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
+      super(...args);
+      // Keep late wake callbacks blocked after vi.restoreAllMocks restores service spies.
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: async (_id: string, _request: SendMessageRequest): Promise<never> =>
+          externalEffects.block("sendWithAttempt"),
+      });
+    }
+
+    override async recoverManagedAuthorization(): Promise<void> {}
+
+    override async spawn(
+      ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
+    ): Promise<SessionView> {
+      throw new Error("Router contract has no agent launches");
+    }
+  }
+  return { ...actual, SessionService: ContractSessionService };
 });
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "60952f6488f8ced8f412a995919da87c303a83b51c0bd59fde5f5913670063e6",
-  "types.ts": "ba3d5dd9f96fbfb0a3f6dd3655bbedecac3f0bf01ac8177365399becb1e05951",
+  "server.ts": "47800e5a151fd77e9c5975997e9d5b29c2b8e49e1ae004e81ad7258c3073850b",
+  "types.ts": "d11b1cc0cce3b1e40f01b79009fa38bbd88d301e56923f8874a033e8aa507c81",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "b40cce6ba63e01fd2960b43b58af605beaf80c521a3533607a822e5777389f5e",
+  "session-service.ts": "76873144e0f54a3bfd6a74751100388b6570ecad677d5630a7efe20051eeb8af",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -96,6 +157,7 @@ const reviewedFingerprints = {
   "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
   "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
   "review-interface-consent.ts": "03fc56319c45e14e4685e169387ee96677487abf12aaea0ad8a313090cda7d3d",
+  "source-info-diagnostics.ts": "c090d43842d7517d67181d5404565bfcdf9e355fa7d4cd3a284e874f5ee2c802",
 };
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
@@ -119,6 +181,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 afterEach(() => {
   sourceGate.path = undefined;
   vi.restoreAllMocks();
+  expect(externalEffects.calls).toEqual([]);
+  externalEffects.calls.length = 0;
 });
 
 describe("daemon MCP operation contracts", () => {
@@ -149,6 +213,12 @@ describe("daemon MCP operation contracts", () => {
     expect(getDaemonOperation("list_session_transitions")?.path).toBe("/sessions/transitions");
     expect(getDaemonOperation("spawn_background_session")?.path).toBe("/sessions/background");
     expect(getDaemonOperation("missing")).toBeUndefined();
+    expect(getDaemonOperation("get_source_info")?.query).toContainEqual(
+      expect.objectContaining({ name: "diagnostics", type: '"1"', required: false }),
+    );
+    expect(getDaemonOperation("get_source_info")?.responses[0]?.description).toContain(
+      "SourceInfoDiagnostics when diagnostics=1",
+    );
   });
 
   it.each(Object.entries(reviewedFingerprints))(
@@ -571,7 +641,7 @@ describe("catalog examples at the real daemon router", () => {
     const dataDir = join(root, "data");
     await writeFile(
       configPath,
-      `server:\n  host: 127.0.0.1\n  port: ${port}\ndataDir: ${dataDir}\nauthRotation:\n  switchAuth: true\nworktreeDir: ${join(root, "worktrees")}\nprojects:\n  test:\n    path: ${repo}\n${cron ? "    sources:\n      nightly: {type: cron, schedule: '0 0 1 1 *', runOnStart: false}\n    triggers:\n      audit:\n        source: nightly\n        event: cron:tick\n        spawn: {prompt: inspect tasks}\n" : ""}`,
+      `server:\n  host: 127.0.0.1\n  port: ${port}\ndataDir: ${dataDir}\nautoUpdate: false\nauthRotation:\n  switchAuth: true\nworktreeDir: ${join(root, "worktrees")}\nprojects:\n  test:\n    path: ${repo}\n${cron ? "    sources:\n      nightly: {type: cron, schedule: '0 0 1 1 *', runOnStart: false}\n    triggers:\n      audit:\n        source: nightly\n        event: cron:tick\n        spawn: {prompt: inspect tasks}\n" : ""}`,
     );
     writeSession(dataDir, {
       id: "test-contract",
@@ -623,6 +693,61 @@ describe("catalog examples at the real daemon router", () => {
     };
     return { server, request, configPath };
   }
+
+  it("keeps immediate delivery blocked after service spies are restored", async () => {
+    const { server } = await fixture();
+    try {
+      expect(externalEffects.calls).toEqual([]);
+      vi.restoreAllMocks();
+      expect(Object.getOwnPropertyDescriptor(server, "sendWithAttempt")).toMatchObject({
+        configurable: false,
+        writable: false,
+      });
+      await expect(
+        server.send("test-contract", { message: "Blocked contract delivery", queue: false }),
+      ).rejects.toThrow("Router contract attempted external effect: sendWithAttempt");
+      expect(externalEffects.calls).toEqual(["sendWithAttempt"]);
+      externalEffects.calls.pop();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
+    const { server, request } = await fixture();
+    try {
+      const normal = await request("get_source_info");
+      expect(normal.status).toBe(200);
+      expect(await normal.json()).toEqual({ sessionId: "test-contract", source: null });
+      const diagnostic = await request("get_source_info", undefined, {}, { diagnostics: "1" });
+      expect(diagnostic.status).toBe(200);
+      const body: unknown = await diagnostic.json();
+      expect(body).toEqual({
+        provenance: "none",
+        projectConfigured: true,
+        sourcePresent: false,
+        sourceType: "absent",
+        chatIdConfigured: false,
+        forum: false,
+        bindingValid: false,
+        bindingRejection: "no-retained-target",
+        runtime: { version: server.info().version, buildId: server.info().buildId },
+      });
+      expect(JSON.stringify(body)).not.toMatch(
+        /test-contract|"(?:sessionId|projectId|sourceId|chatId|messageThreadId|token)"/,
+      );
+      const missing = await request(
+        "get_source_info",
+        undefined,
+        { sessionId: "private-missing" },
+        { diagnostics: "1" },
+      );
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "Session not found" });
+    } finally {
+      await server.stop();
+    }
+  });
 
   it("reads task status through catalog routing but retains the agent-only mutation guard", async () => {
     const { server, request } = await fixture();
