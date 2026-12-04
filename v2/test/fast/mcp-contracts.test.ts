@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import type * as FsPromises from "node:fs/promises";
+import type * as Reaper from "../../src/sidecars/reap.js";
+import type * as RuntimeTmux from "../../src/runtime-tmux.js";
+import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
+import type * as AgentProcesses from "../../src/agent-processes.js";
+import type * as SessionServiceModule from "../../src/session-service.js";
+import type * as Version from "../../src/version.js";
+import type * as AgentExecutable from "../../src/agents/executable.js";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,55 +26,28 @@ import { createTempDir, findFreePort } from "../helpers/common.js";
 import { writeSession } from "../../src/metadata.js";
 import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
-import { SESSION_STATES, type CronJobEditDraft } from "../../src/types.js";
+import {
+  SESSION_STATES,
+  type AgentName,
+  type CronJobEditDraft,
+  type SendMessageRequest,
+  type SessionView,
+} from "../../src/types.js";
 import { parseTaskStatusRequest } from "../../src/task-status.js";
-import type * as Reap from "../../src/sidecars/reap.js";
-import type * as RuntimeTmux from "../../src/runtime-tmux.js";
-import type * as Playwright from "../../src/sidecars/playwright.js";
-import type * as AgentProcesses from "../../src/agent-processes.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
-// Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
-const reviewedFingerprints = {
-  "server.ts": "c07a94ab63a5e9f7c77363d075871561c2d35e7d15af7be5e9a125811f96c1a2",
-  "types.ts": "03798c463e6460000058b495d17847eb5dbd00cfde541744a9f00052356890b0",
-  "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "cd01af8a1a907203250eda96da5c34d5dd41489672fa6f53a1d790adaae46f1d",
-  "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
-  "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
-  "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
-  "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
-  "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
-  "shared-memory.ts": "f5804ebc0592f40c37cf30a1545d88b37075cd6e7e63b3c9e1817bf42c93de67",
-  "wake-schedule.ts": "9362828bd94ab5d691118c8ec3539cd1c0c96c97def38a3a7de4ac495deed0e8",
-  "agents/models.ts": "0ea72b5d8bfe02bb9f1cebb5d816091acdfa4ee579c9f441d1bda73c35bf8480",
-  "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
-  "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
-  "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
-  "review-interface-consent.ts": "03fc56319c45e14e4685e169387ee96677487abf12aaea0ad8a313090cda7d3d",
-};
-
-// Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
-const sourceGate = vi.hoisted(() => ({
-  path: undefined as string | undefined,
-  held: Promise.resolve(),
-  reached: () => {},
+const externalEffects = vi.hoisted(() => ({
+  calls: [] as string[],
+  block(name: string): never {
+    this.calls.push(name);
+    throw new Error(`Router contract attempted external effect: ${name}`);
+  },
 }));
-vi.mock("node:fs/promises", async (importOriginal) => {
-  const actual = await importOriginal<typeof FsPromises>();
-  const lstat = (async (...args: Parameters<typeof actual.lstat>) => {
-    if (sourceGate.path !== undefined && String(args[0]) === sourceGate.path) {
-      sourceGate.reached();
-      await sourceGate.held;
-    }
-    return actual.lstat(...args);
-  }) as typeof actual.lstat;
-  return { ...actual, lstat, default: { ...actual, lstat } };
-});
 
+// The router owns real fixture state and timers, but no host agents or process fleet.
 vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof Reap>();
+  const actual = await importOriginal<typeof Reaper>();
   return {
     ...actual,
     snapshotProcesses: async (): ReturnType<typeof actual.snapshotProcesses> => ({
@@ -77,7 +57,6 @@ vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
     }),
   };
 });
-
 vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof RuntimeTmux>();
   return {
@@ -124,28 +103,27 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     }),
     captureTmuxPane: async (): ReturnType<typeof actual.captureTmuxPane> => "",
     captureTmuxPaneOrEmpty: async (): ReturnType<typeof actual.captureTmuxPaneOrEmpty> => "",
-    killTmuxSession: async (): ReturnType<typeof actual.killTmuxSession> => undefined,
-    killTmuxSessionTree: async (): ReturnType<typeof actual.killTmuxSessionTree> => true,
-    createTmuxSession: async (): ReturnType<typeof actual.createTmuxSession> => {
-      throw new Error("MCP fixture refuses agent launch");
-    },
-    createTmuxCommandSession: async (): ReturnType<typeof actual.createTmuxCommandSession> => {
-      throw new Error("MCP fixture refuses command launch");
-    },
-    createTmuxSidecarSession: async (): ReturnType<typeof actual.createTmuxSidecarSession> => {
-      throw new Error("MCP fixture refuses sidecar launch");
-    },
+    killTmuxSession: async (): ReturnType<typeof actual.killTmuxSession> =>
+      externalEffects.block("killTmuxSession"),
+    killTmuxSessionTree: async (): ReturnType<typeof actual.killTmuxSessionTree> =>
+      externalEffects.block("killTmuxSessionTree"),
+    createTmuxSession: async (): ReturnType<typeof actual.createTmuxSession> =>
+      externalEffects.block("createTmuxSession"),
+    createTmuxCommandSession: async (): ReturnType<typeof actual.createTmuxCommandSession> =>
+      externalEffects.block("createTmuxCommandSession"),
+    createTmuxSidecarSession: async (): ReturnType<typeof actual.createTmuxSidecarSession> =>
+      externalEffects.block("createTmuxSidecarSession"),
+    sendMessageToTmux: async (): ReturnType<typeof actual.sendMessageToTmux> =>
+      externalEffects.block("sendMessageToTmux"),
   };
 });
-
 vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof Playwright>();
+  const actual = await importOriginal<typeof PlaywrightSidecar>();
   return {
     ...actual,
     sweepLeakedPlaywright: async (): ReturnType<typeof actual.sweepLeakedPlaywright> => 0,
   };
 });
-
 vi.mock("../../src/agent-processes.js", async (importOriginal) => {
   const actual = await importOriginal<typeof AgentProcesses>();
   return {
@@ -156,26 +134,98 @@ vi.mock("../../src/agent-processes.js", async (importOriginal) => {
     }),
     findForeignAgentProcessesForSession: async (): ReturnType<
       typeof actual.findForeignAgentProcessesForSession
-    > => {
-      throw new Error("MCP fixture refuses agent launch");
-    },
-    terminateAgentProcesses: async (
-      ...args: Parameters<typeof actual.terminateAgentProcesses>
-    ): ReturnType<typeof actual.terminateAgentProcesses> => {
-      if (args[0].length !== 0) throw new Error("MCP fixture refuses process termination");
-      return { status: "clear" };
-    },
+    > => externalEffects.block("findForeignAgentProcessesForSession"),
+    terminateAgentProcesses: async (): ReturnType<typeof actual.terminateAgentProcesses> =>
+      externalEffects.block("terminateAgentProcesses"),
     terminateDetachedSessionProcesses: async (): ReturnType<
       typeof actual.terminateDetachedSessionProcesses
-    > => ({
-      status: "unavailable",
+    > => externalEffects.block("terminateDetachedSessionProcesses"),
+  };
+});
+vi.mock("../../src/version.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Version>();
+  return { ...actual, getVersion: () => "0.0.0-contract" };
+});
+vi.mock("../../src/agents/executable.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentExecutable>();
+  return {
+    ...actual,
+    resolveAgentExecutable: (agent: AgentName) => ({
+      command: actual.agentExecutableCommand(agent),
+      path: null,
+      source: "path" as const,
     }),
   };
+});
+vi.mock("../../src/session-service.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SessionServiceModule>();
+  class ContractSessionService extends actual.SessionService {
+    constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
+      super(...args);
+      // Installed before startServer starts background loops or scheduled sources.
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
+          throw new Error("Router contract has no agent delivery");
+        },
+        writable: false,
+        configurable: false,
+      });
+    }
+
+    override async recoverManagedAuthorization(): Promise<void> {}
+
+    override async spawn(
+      ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
+    ): Promise<SessionView> {
+      throw new Error("Router contract has no agent launches");
+    }
+  }
+  return { ...actual, SessionService: ContractSessionService };
+});
+
+// Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
+const reviewedFingerprints = {
+  "server.ts": "89b828c06b645535e415b9d933bd9c14e1f50919bb492bfd07760480ba0a10b5",
+  "types.ts": "c0e636947aa4c6d50668969f63ee7287b76a2e3fd4e12d730c1ce459f95af7fa",
+  "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
+  "session-service.ts": "73089d5a22a5cef55b1bdcf8b12f0feb7c08b0008bd3e12812ef569bb2425cdd",
+  "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
+  "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
+  "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
+  "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
+  "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
+  "shared-memory.ts": "f5804ebc0592f40c37cf30a1545d88b37075cd6e7e63b3c9e1817bf42c93de67",
+  "wake-schedule.ts": "9362828bd94ab5d691118c8ec3539cd1c0c96c97def38a3a7de4ac495deed0e8",
+  "agents/models.ts": "0ea72b5d8bfe02bb9f1cebb5d816091acdfa4ee579c9f441d1bda73c35bf8480",
+  "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
+  "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
+  "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
+  "review-interface-consent.ts": "03fc56319c45e14e4685e169387ee96677487abf12aaea0ad8a313090cda7d3d",
+};
+
+// Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
+const sourceGate = vi.hoisted(() => ({
+  path: undefined as string | undefined,
+  held: Promise.resolve(),
+  reached: () => {},
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  const lstat = (async (...args: Parameters<typeof actual.lstat>) => {
+    if (sourceGate.path !== undefined && String(args[0]) === sourceGate.path) {
+      sourceGate.reached();
+      await sourceGate.held;
+    }
+    return actual.lstat(...args);
+  }) as typeof actual.lstat;
+  return { ...actual, lstat, default: { ...actual, lstat } };
 });
 
 afterEach(() => {
   sourceGate.path = undefined;
   vi.restoreAllMocks();
+  expect(externalEffects.calls).toEqual([]);
+  externalEffects.calls.length = 0;
 });
 
 describe("daemon MCP operation contracts", () => {
@@ -206,6 +256,12 @@ describe("daemon MCP operation contracts", () => {
     expect(getDaemonOperation("list_session_transitions")?.path).toBe("/sessions/transitions");
     expect(getDaemonOperation("spawn_background_session")?.path).toBe("/sessions/background");
     expect(getDaemonOperation("missing")).toBeUndefined();
+    expect(getDaemonOperation("get_source_info")?.query).toContainEqual(
+      expect.objectContaining({ name: "diagnostics", type: '"1"', required: false }),
+    );
+    expect(getDaemonOperation("get_source_info")?.responses[0]?.description).toContain(
+      "SourceInfoDiagnostics when diagnostics=1",
+    );
   });
 
   it.each(Object.entries(reviewedFingerprints))(
@@ -628,7 +684,7 @@ describe("catalog examples at the real daemon router", () => {
     const dataDir = join(root, "data");
     await writeFile(
       configPath,
-      `server:\n  host: 127.0.0.1\n  port: ${port}\ndataDir: ${dataDir}\nauthRotation:\n  switchAuth: true\nworktreeDir: ${join(root, "worktrees")}\nprojects:\n  test:\n    path: ${repo}\n${cron ? "    sources:\n      nightly: {type: cron, schedule: '0 0 1 1 *', runOnStart: false}\n    triggers:\n      audit:\n        source: nightly\n        event: cron:tick\n        spawn: {prompt: inspect tasks}\n" : ""}`,
+      `server:\n  host: 127.0.0.1\n  port: ${port}\ndataDir: ${dataDir}\nautoUpdate: false\nauthRotation:\n  switchAuth: true\nworktreeDir: ${join(root, "worktrees")}\nprojects:\n  test:\n    path: ${repo}\n${cron ? "    sources:\n      nightly: {type: cron, schedule: '0 0 1 1 *', runOnStart: false}\n    triggers:\n      audit:\n        source: nightly\n        event: cron:tick\n        spawn: {prompt: inspect tasks}\n" : ""}`,
     );
     writeSession(dataDir, {
       id: "test-contract",
@@ -670,6 +726,58 @@ describe("catalog examples at the real daemon router", () => {
     };
     return { server, request, configPath };
   }
+
+  it("keeps agent delivery blocked after restoring mocks", async () => {
+    const { server } = await fixture();
+    try {
+      vi.restoreAllMocks();
+      expect(Object.getOwnPropertyDescriptor(server, "sendWithAttempt")).toMatchObject({
+        writable: false,
+        configurable: false,
+      });
+      await expect(
+        server.send("test-contract", { message: "Must remain blocked", queue: false }),
+      ).rejects.toThrow("Router contract has no agent delivery");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
+    const { server, request } = await fixture();
+    try {
+      const normal = await request("get_source_info");
+      expect(normal.status).toBe(200);
+      expect(await normal.json()).toEqual({ sessionId: "test-contract", source: null });
+      const diagnostic = await request("get_source_info", undefined, {}, { diagnostics: "1" });
+      expect(diagnostic.status).toBe(200);
+      const body: unknown = await diagnostic.json();
+      expect(body).toEqual({
+        provenance: "none",
+        projectConfigured: true,
+        sourcePresent: false,
+        sourceType: "absent",
+        chatIdConfigured: false,
+        forum: false,
+        bindingValid: false,
+        bindingRejection: "no-retained-target",
+        runtime: { version: server.info().version, buildId: server.info().buildId },
+      });
+      expect(JSON.stringify(body)).not.toMatch(
+        /test-contract|"(?:sessionId|projectId|sourceId|chatId|messageThreadId|token)"/,
+      );
+      const missing = await request(
+        "get_source_info",
+        undefined,
+        { sessionId: "private-missing" },
+        { diagnostics: "1" },
+      );
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "Session not found" });
+    } finally {
+      await server.stop();
+    }
+  });
 
   it("reads task status through catalog routing but retains the agent-only mutation guard", async () => {
     const { server, request } = await fixture();

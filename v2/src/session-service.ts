@@ -293,6 +293,10 @@ import {
 } from "./telegram-source-state.js";
 import { telegramStatusEmoji } from "./telegram-status-emoji.js";
 import {
+  projectSourceInfoDiagnostics,
+  sourceInfoBindingRejection,
+} from "./source-info-diagnostics.js";
+import {
   clearGitHubPollDisabledSession,
   listGitHubPollDisabledSourceIds,
   requestGitHubMergeConflictRestoreReplay,
@@ -594,6 +598,8 @@ import {
   type SidecarProcessIdentity,
   type SourcePollEnableResponse,
   type SourceInfoResponse,
+  type SourceInfoDiagnostics,
+  type SourceInfoBindingRejection,
   type TelegramBotIdentity,
   type SourceReplyButton,
   type SourceReplyRequest,
@@ -19178,32 +19184,47 @@ export class SessionService {
     };
   }
 
+  sourceInfoDiagnostics(sessionId: string): SourceInfoDiagnostics {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (!session) throw new SessionResourceNotFoundError("Session not found");
+    const stored = readTelegramReplyTarget(this.config.dataDir, session.id);
+    const selected = stored ?? this.configuredTelegramReplyTarget(session);
+    const project = this.config.projects[selected?.projectId ?? session.project];
+    return projectSourceInfoDiagnostics({
+      provenance: stored ? "retained" : selected ? "configured" : "none",
+      projectConfigured: project !== undefined,
+      source: selected ? project?.sources[selected.sourceId] : undefined,
+      bindingRejection: this.telegramReplyTargetRejection(session, stored),
+      runtime: this.info(),
+    });
+  }
+
+  private telegramReplyTargetRejection(
+    session: SessionRecord,
+    target: TelegramReplyTarget | null,
+  ): SourceInfoBindingRejection {
+    const terminal = isTerminalSessionStatus(session.status);
+    return sourceInfoBindingRejection({
+      terminal,
+      target,
+      source:
+        target && !terminal
+          ? this.config.projects[target.projectId]?.sources[target.sourceId]
+          : undefined,
+      topicDeleting: (stored) =>
+        telegramTopicIsDeleting(this.config.dataDir, stored.chatId, stored.messageThreadId),
+      bindingMatches: (stored) =>
+        readTelegramBindings(this.config.dataDir, stored.projectId, stored.sourceId).get(
+          telegramBindingKey(stored.chatId, stored.messageThreadId),
+        )?.sessionId === session.id,
+    });
+  }
+
   private telegramReplyTarget(
     session: SessionRecord,
     storedTarget = readTelegramReplyTarget(this.config.dataDir, session.id),
   ): TelegramReplyTarget | null {
-    if (!storedTarget || isTerminalSessionStatus(session.status)) return null;
-    const source = this.config.projects[storedTarget.projectId]?.sources[storedTarget.sourceId];
-    if (
-      !source ||
-      source.type !== "telegram" ||
-      source.chatId === undefined ||
-      source.chatId >= 0 ||
-      storedTarget.chatId !== source.chatId ||
-      (storedTarget.messageThreadId ?? 1) <= 1 ||
-      telegramTopicIsDeleting(
-        this.config.dataDir,
-        storedTarget.chatId,
-        storedTarget.messageThreadId,
-      )
-    )
-      return null;
-    return readTelegramBindings(
-      this.config.dataDir,
-      storedTarget.projectId,
-      storedTarget.sourceId,
-    ).get(telegramBindingKey(storedTarget.chatId, storedTarget.messageThreadId))?.sessionId ===
-      session.id
+    return this.telegramReplyTargetRejection(session, storedTarget) === "none"
       ? storedTarget
       : null;
   }
