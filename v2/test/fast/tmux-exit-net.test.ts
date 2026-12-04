@@ -65,7 +65,10 @@ describe.skipIf(!tmuxOk)("tmux exit net (abnormal-exit safety)", () => {
       `spur-fixture-a-${process.pid}`,
       `spur-fixture-b-${process.pid}`,
     ];
-    const socketPaths = sockets.map((socket) => join(markerDir, `tmux-${uid}`, socket));
+    const socketPaths: [string, string] = [
+      join(markerDir, `tmux-${uid}`, sockets[0]),
+      join(markerDir, `tmux-${uid}`, sockets[1]),
+    ];
     const env = {
       ...process.env,
       TMUX_TMPDIR: markerDir,
@@ -188,7 +191,7 @@ describe.skipIf(!tmuxOk)("tmux exit net (abnormal-exit safety)", () => {
         return await Promise.race([
           completion,
           new Promise<undefined>((resolve) => {
-            timer = setTimeout(resolve, remaining);
+            timer = setTimeout(resolve, remaining, undefined);
           }),
         ]);
       } finally {
