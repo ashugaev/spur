@@ -85,7 +85,7 @@ Empty `[prompt...]` skips default `spawn.steps`. `--link` sets initial links (la
 
 ## source
 
-`spur source poll-enable --session <id>` re-enables GitHub signal polling after a not-found PR permanently disabled a session (see [source.poll.disabled](configuration.md#events)). `--session` defaults to `SPUR_SESSION`. `--json` prints raw JSON. Clears the disable in every `github`-type source of the session's project, and in registry entries of removed or renamed sources; `cleared: []` when nothing was disabled. Route: [daemon-api.md#session-routes](daemon-api.md#session-routes). `spur source info [--session <id>] [--json]`: read published canonical topic/cached bot identity without allocation; null when absent/disabled/terminal; session defaults to `SPUR_SESSION` — `v2/src/cli.ts`, `v2/src/session-service.ts`.
+`spur source poll-enable --session <id>` re-enables GitHub signal polling after a not-found PR permanently disabled a session (see [source.poll.disabled](configuration.md#events)). `--session` defaults to `SPUR_SESSION`. `--json` prints raw JSON. Clears the disable in every `github`-type source of the session's project, and in registry entries of removed or renamed sources; `cleared: []` when nothing was disabled. Route: [daemon-api.md#session-routes](daemon-api.md#session-routes). `spur source info [--session <id>] [--json] [--diagnostics]`: read canonical topic/cached bot identity; `--diagnostics` substitutes redacted routing booleans/rejection reason and runtime version/buildId, without allocation; session defaults to `SPUR_SESSION` — `v2/src/cli.ts`, `v2/src/session-service.ts`.
 
 ## source reply
 
