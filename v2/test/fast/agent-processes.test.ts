@@ -8,9 +8,11 @@ interface FakeProc {
   rssKb: number;
   elapsedSeconds: number;
   args: string;
+  argv?: string[];
   env?: Record<string, string>;
   // Kernel session id; undefined reads as an unreadable /proc stat.
   sid?: number | undefined;
+  foreground?: boolean;
 }
 
 let fakeTable: FakeProc[] = [];
@@ -50,10 +52,16 @@ const listSessionMemberPidsMock = vi.fn(async (sid: number) =>
   fakeTable.filter((proc) => proc.sid === sid).map((proc) => proc.pid),
 );
 const readProcessStatMock = vi.fn(async (pid: number) => {
-  const sid = fakeTable.find((proc) => proc.pid === pid)?.sid;
+  const proc = fakeTable.find((proc) => proc.pid === pid);
+  const sid = proc?.sid;
   const identity = identities.get(pid);
-  return sid === undefined || identity === undefined ? null : { sid, identity };
+  return sid === undefined || identity === undefined
+    ? null
+    : { sid, identity, live: !deadPids.has(pid), foreground: proc?.foreground ?? true };
 });
+const readProcessCommandMock = vi.fn(
+  async (pid: number) => fakeTable.find((proc) => proc.pid === pid)?.argv ?? [],
+);
 // Real /proc reads on the fake pids used below (10/11/20/21/70/etc.) would hit
 // live kernel-thread pids on this host — the vi.mock spread only passes an
 // UNNAMED export through to the real implementation, so this must be named
@@ -96,6 +104,7 @@ vi.mock("../../src/process-tree.js", async (importOriginal) => {
   return {
     ...actual,
     listProcesses: listProcessesMock,
+    readProcessCommand: readProcessCommandMock,
     snapshotProcesses: snapshotProcessesMock,
     readProcessEnvValue: readProcessEnvValueMock,
     readProcessEnvValues: readProcessEnvValuesMock,
@@ -137,6 +146,7 @@ const {
   scanUnownedAgentProcesses,
   terminateAgentProcesses,
   terminateDetachedSessionProcesses,
+  verifyPaneAgentLaunch,
 } = await import("../../src/agent-processes.js");
 
 function session(
@@ -172,6 +182,7 @@ beforeEach(() => {
   readProcessIdentityMock.mockClear();
   listSessionMemberPidsMock.mockClear();
   readProcessStatMock.mockClear();
+  readProcessCommandMock.mockClear();
   readProcessCwdMock.mockClear();
   readProcessEnvValueMock.mockClear();
   readProcessEnvValuesMock.mockClear();
@@ -709,6 +720,79 @@ describe("terminateAgentProcesses", () => {
     });
     expect(outcome).toEqual({ status: "survivors", pids: [13] });
     expect(signalPidMock).toHaveBeenCalledWith(13, "SIGKILL");
+  });
+});
+
+describe("verifyPaneAgentLaunch", () => {
+  const launch = {
+    sessionId: "api-1",
+    agentLaunchId: "launch-a",
+    sessionToolDir: "/tools/api-1",
+    panePid: 30,
+    paneIdentity: "start-30",
+    cwd: "/workspace",
+    processMatchers: ["codex"],
+  };
+
+  beforeEach(() => {
+    processSnapshotUnavailable = true;
+    fakeTable = [
+      { pid: 30, ppid: 1, sid: 30, rssKb: 1, elapsedSeconds: 1, args: "sh", argv: ["sh"] },
+      {
+        pid: 31,
+        ppid: 30,
+        sid: 30,
+        rssKb: 1,
+        elapsedSeconds: 1,
+        args: "/bin/codex",
+        argv: ["/bin/codex"],
+        env: {
+          SPUR_SESSION: launch.sessionId,
+          SPUR_AGENT_LAUNCH_ID: launch.agentLaunchId,
+          SPUR_SESSION_TOOL_DIR: launch.sessionToolDir,
+        },
+      },
+    ];
+    identities = new Map([
+      [30, "start-30"],
+      [31, "start-31"],
+    ]);
+    cwdByPid.set(31, launch.cwd);
+  });
+
+  it.each(
+    [["/bin/codex"], ["/bin/node", "/bin/codex"], ["/bin/sh", "/bin/codex"]].map((argv) => ({
+      argv,
+    })),
+  )("verifies foreground agent $argv without a fleet snapshot", async ({ argv }) => {
+    fakeTable[1]!.argv = argv;
+    expect(await verifyPaneAgentLaunch(launch)).toBe(true);
+    expect(snapshotProcessesMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "background",
+    "shell command",
+    "reused pid",
+    "wrong generation",
+    "wrong cwd",
+    "wrong launch",
+  ])("does not verify %s", async (evidence) => {
+    const candidate = fakeTable[1]!;
+    if (evidence === "background") candidate.foreground = false;
+    if (evidence === "shell command") candidate.argv = ["/bin/sh", "-c", "/bin/codex"];
+    if (evidence === "reused pid") {
+      readProcessCommandMock.mockImplementationOnce(async () => ["sh"]);
+      readProcessCommandMock.mockImplementationOnce(async () => {
+        identities.set(candidate.pid, "replacement");
+        return ["/bin/codex"];
+      });
+    }
+    if (evidence === "wrong generation") identities.set(30, "replacement");
+    if (evidence === "wrong cwd") cwdByPid.set(31, "/other");
+    if (evidence === "wrong launch")
+      candidate.env = { ...candidate.env, SPUR_AGENT_LAUNCH_ID: "other" };
+    expect(await verifyPaneAgentLaunch(launch)).toBe(false);
   });
 });
 

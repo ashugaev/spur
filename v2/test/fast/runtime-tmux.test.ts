@@ -2024,7 +2024,7 @@ describe("runtime-tmux", () => {
     ]);
   });
 
-  it("auto-confirms the Cursor workspace trust prompt before reporting ready", async () => {
+  it.each([false, true])("checks Cursor trust in readOnly=%s mode", async (readOnly) => {
     let captureCount = 0;
     execFileAsyncMock.mockImplementation(async (_file, args) => {
       if (args[0] === "capture-pane") {
@@ -2042,13 +2042,16 @@ describe("runtime-tmux", () => {
 
     const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
 
-    await waitForTmuxReady("api-1", ["Cursor Agent", "Composer"], 5_000, { agent: "cursor" });
+    await waitForTmuxReady("api-1", ["Cursor Agent", "Composer"], 5_000, {
+      agent: "cursor",
+      readOnly,
+    });
 
     expect(
       execFileAsyncMock.mock.calls.some(
         ([, args]) => args[0] === "send-keys" && args.includes("Enter"),
       ),
-    ).toBe(true);
+    ).toBe(!readOnly);
     expect(sleepMock).toHaveBeenCalledWith(1_000);
   });
 
