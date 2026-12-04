@@ -1862,6 +1862,33 @@ export type SourceInfoResponse =
       bot: TelegramBotIdentity | null;
     };
 
+export const SOURCE_INFO_BINDING_REJECTIONS = [
+  "none",
+  "no-retained-target",
+  "session-terminal",
+  "source-unavailable",
+  "not-telegram",
+  "chat-unconfigured",
+  "not-forum",
+  "chat-mismatch",
+  "topic-missing",
+  "topic-deleting",
+  "binding-mismatch",
+] as const;
+export type SourceInfoBindingRejection = (typeof SOURCE_INFO_BINDING_REJECTIONS)[number];
+
+export interface SourceInfoDiagnostics {
+  provenance: "retained" | "configured" | "none";
+  projectConfigured: boolean;
+  sourcePresent: boolean;
+  sourceType: "telegram" | "other" | "absent";
+  chatIdConfigured: boolean;
+  forum: boolean;
+  bindingValid: boolean;
+  bindingRejection: SourceInfoBindingRejection;
+  runtime: Pick<RuntimeInfo, "version" | "buildId">;
+}
+
 export interface SourceReplyButton {
   text: string;
   value: string;
