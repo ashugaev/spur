@@ -5,7 +5,9 @@ import {
   sourceInfoBindingRejection,
 } from "../../src/source-info-diagnostics.js";
 import type {
+  SourceConfig,
   SourceInfoBindingRejection,
+  SourceInfoDiagnostics,
   TelegramReplyTarget,
   TelegramSourceConfig,
 } from "../../src/types.js";
@@ -132,7 +134,13 @@ describe("source info diagnostics", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it.each([
+  it.each<{
+    source: SourceConfig | undefined;
+    type: SourceInfoDiagnostics["sourceType"];
+    present: boolean;
+    configured: boolean;
+    forum: boolean;
+  }>([
     { source, type: "telegram", present: true, configured: true, forum: true },
     {
       source: { ...source, chatId: 42 },
@@ -150,7 +158,7 @@ describe("source info diagnostics", () => {
     },
     { source: undefined, type: "absent", present: false, configured: false, forum: false },
     {
-      source: { type: "cron" as const, runOnStart: false, schedule: "private-schedule" },
+      source: { type: "cron", runOnStart: false, schedule: "private-schedule" },
       type: "other",
       present: true,
       configured: false,
