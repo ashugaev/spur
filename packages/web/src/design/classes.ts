@@ -26,6 +26,14 @@ export const ATTENTION_BUTTON_CLASS = `${BUTTON_BASE_CLASS} border-[var(--color-
 export const CHECKBOX_CLASS =
   "accent-[var(--color-accent)] outline-hidden focus-visible:outline-1 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)]";
 
+/**
+ * Side padding that clears rounded bottom corners and side notches: per side the
+ * largest of the floor, that side's inset, and the bottom inset. Floor 0.5rem;
+ * callers raise it with `[--safe-gap-min:<length>]`.
+ */
+export const SAFE_GAP_X_CLASS =
+  "pl-[max(var(--safe-gap-min,0.5rem),var(--safe-left),var(--safe-bottom))] pr-[max(var(--safe-gap-min,0.5rem),var(--safe-right),var(--safe-bottom))]";
+
 export const HARD_WRAP_TEXT_CLASS = "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]";
 
 export const STATUS_CARD_CLASS =

@@ -9,6 +9,8 @@ SUPPLIED DESIGN
 
   Treat supplied design as highest visual authority. Reproduce it pixel-perfect across in-scope states.
   Never adapt supplied design to existing components, tokens or conventions.
+  Measure original's computed styles and bounding boxes; never estimate by eye.
+  List values without matching tokens; never substitute nearest token silently.
   Retrieve Claude Design through Claude Code ToolSearch `select:DesignSync`. Use read-only `list_projects`, `get_project`, `list_files`, and `get_file`.
   Run interactive `/design-login` when DesignSync reports missing authorization. Check DesignSync even when Codex has no connector or `claude mcp list` omits it.
   Download original into handoff artifacts. Verify it came from the operator-supplied source. Record source URL or attachment ID, downloaded filename and verification evidence in design-spec.md.
