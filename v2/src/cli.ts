@@ -41,6 +41,7 @@ import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
 import { registerReviewGate } from "./review-gate.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
   deleteJson,
@@ -5799,21 +5800,42 @@ export function createProgram(cliEntrypoint: string): Command {
     .command("info")
     .description("Read the associated chat and cached bot identity without sending.")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option("--diagnostics", "Read redacted routing diagnostics instead of topic identity")
     .option("--json", "Print raw JSON")
-    .action(async (options: { session?: string; json?: boolean }, command: Command) => {
-      const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
-      if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
-      await outputResult({
-        json: Boolean(options.json),
-        label: "reading source association",
-        action: () =>
-          getExistingJson<SourceInfoResponse>(
-            `/sessions/${encodeURIComponent(sessionId)}/source-info`,
-            getConfigPath(command.parent?.parent as Command),
-          ),
-        render: renderSourceInfo,
-      });
-    });
+    .action(
+      async (
+        options: { session?: string; json?: boolean; diagnostics?: boolean },
+        command: Command,
+      ) => {
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
+        const path = `/sessions/${encodeURIComponent(sessionId)}/source-info`;
+        const configPath = getConfigPath(command.parent?.parent as Command);
+        if (options.diagnostics) {
+          await outputResult({
+            json: Boolean(options.json),
+            label: "reading source diagnostics",
+            action: async () => {
+              try {
+                return parseSourceInfoDiagnostics(
+                  await getExistingJson<unknown>(`${path}?diagnostics=1`, configPath),
+                );
+              } catch {
+                throw new Error("Source diagnostics unavailable");
+              }
+            },
+            render: (diagnostics) => JSON.stringify(diagnostics, null, 2),
+          });
+          return;
+        }
+        await outputResult({
+          json: Boolean(options.json),
+          label: "reading source association",
+          action: () => getExistingJson<SourceInfoResponse>(path, configPath),
+          render: renderSourceInfo,
+        });
+      },
+    );
 
   source
     .command("reply")
