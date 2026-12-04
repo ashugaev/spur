@@ -34,7 +34,7 @@ RULES
   Never APPROVE with broken layout or inconsistent visual patterns.
   Consolidate duplicate findings.
   Skip subjective taste unless it breaks design-system consistency.
-  Skip design compare silently when no design reference is provided or required.
+  Skip design compare silently when no design reference is provided and none is required.
   Don't duplicate findings already covered by tester's self-analysis.
   Never APPROVE missing/stale/unapproved design evidence or unexplained/unapproved differences; use evidence contract's statuses.
   Claim no differences only after complete independent comparison.
