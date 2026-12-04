@@ -71,6 +71,8 @@ jobs:
     timeout-minutes: 20
     env:
       SPUR_BUILD_RESTART: "0"
+      GOCACHE: ${{ runner.temp }}/spur-install-candidate-go-${{ github.run_id }}-${{ github.run_attempt }}/build
+      GOMODCACHE: ${{ runner.temp }}/spur-install-candidate-go-${{ github.run_id }}-${{ github.run_attempt }}/mod
     steps:
       - uses: actions/checkout@v5
         with:
@@ -85,7 +87,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: companion/auth-proxy/go.mod
-          cache-dependency-path: companion/auth-proxy/go.sum
+          cache: false
       - run: pnpm install --frozen-lockfile
       - id: candidate
         env:
