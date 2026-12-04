@@ -13,6 +13,7 @@ import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { StatusBar } from "@/components/StatusBar";
+import { SAFE_GAP_X_CLASS } from "@/design/classes";
 import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
@@ -3806,11 +3807,25 @@ describe("StatusBar", () => {
   it("insets the footer with safe-area padding for rounded/notched screens", () => {
     renderStatusBar();
     const footer = screen.getByRole("contentinfo");
-    expect(footer.className).not.toContain("env(safe-area-inset-bottom)");
-    expect(footer.className).toContain("pl-[max(0.5rem,calc(env(safe-area-inset-left)_+_2px))]");
-    expect(footer.className).toContain("pr-[max(0.5rem,calc(env(safe-area-inset-right)_+_2px))]");
-    expect(footer.className).toContain("sm:pl-[max(1rem,calc(env(safe-area-inset-left)_+_2px))]");
-    expect(footer.className).toContain("sm:pr-[max(1rem,calc(env(safe-area-inset-right)_+_2px))]");
+    expect(footer.className).toContain("py-1");
+    expect(footer.className).not.toContain("pb-[");
+    expect(footer.className.split(" ")).toEqual(
+      expect.arrayContaining([...SAFE_GAP_X_CLASS.split(" "), "sm:[--safe-gap-min:1rem]"]),
+    );
+    expect(footer.className).not.toContain("safe-area-inset");
+  });
+
+  it("hides the version control below sm and keeps it mounted", () => {
+    renderStatusBar();
+    const version = screen.getByTestId("status-bar-version");
+    expect(version.className.split(" ")).toEqual(["hidden", "sm:block"]);
+    expect(screen.getByTestId("status-bar-right-cluster").lastElementChild).toBe(version);
+    expect(
+      within(version).getByRole("button", {
+        name: /Show Spur version information/,
+        hidden: true,
+      }),
+    ).toBeTruthy();
   });
 
   it("renders resource metrics when runtime resources are available", async () => {
