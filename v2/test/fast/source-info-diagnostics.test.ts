@@ -5,9 +5,7 @@ import {
   sourceInfoBindingRejection,
 } from "../../src/source-info-diagnostics.js";
 import type {
-  SourceConfig,
   SourceInfoBindingRejection,
-  SourceInfoDiagnostics,
   TelegramReplyTarget,
   TelegramSourceConfig,
 } from "../../src/types.js";
@@ -135,8 +133,8 @@ describe("source info diagnostics", () => {
   });
 
   it.each<{
-    source: SourceConfig | undefined;
-    type: SourceInfoDiagnostics["sourceType"];
+    source: Parameters<typeof projectSourceInfoDiagnostics>[0]["source"];
+    type: ReturnType<typeof projectSourceInfoDiagnostics>["sourceType"];
     present: boolean;
     configured: boolean;
     forum: boolean;
@@ -158,7 +156,7 @@ describe("source info diagnostics", () => {
     },
     { source: undefined, type: "absent", present: false, configured: false, forum: false },
     {
-      source: { type: "cron", runOnStart: false, schedule: "private-schedule" },
+      source: { type: "cron" as const, runOnStart: false, schedule: "private-schedule" },
       type: "other",
       present: true,
       configured: false,

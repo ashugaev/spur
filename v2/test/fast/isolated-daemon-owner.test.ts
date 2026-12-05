@@ -142,6 +142,7 @@ afterEach(async () => {
   controls.snapshot = null;
   controls.fastDelay = false;
   controls.changedLifecycle = false;
+  vi.unstubAllEnvs();
 });
 
 class FakeChild extends EventEmitter {
@@ -250,6 +251,45 @@ async function raw(
 }
 
 describe("isolated owner control", () => {
+  it("starts the daemon without the parent session's managed auth binding", async () => {
+    const toolDir = join(tmpdir(), "spur-env-scrub-tool");
+    const inherited = {
+      SPUR_SESSION_TOOL_DIR: toolDir,
+      CLAUDE_CONFIG_DIR: join(toolDir, "managed-claude-home"),
+      ANTHROPIC_AUTH_TOKEN: "SENTINEL_PARENT_TOKEN_DO_NOT_USE",
+      ANTHROPIC_BASE_URL: "SENTINEL_PARENT_URL",
+      SPUR_AUTH_PROXY_TOKEN: "SENTINEL_PARENT_CODEX_TOKEN",
+      SPUR_ENV_SCRUB_KEEP: "keep",
+      ANTHROPIC_MODEL: "kept-model",
+      SPUR_ISOLATED_TEST: "kept-isolated-marker",
+    };
+    for (const [key, value] of Object.entries(inherited)) vi.stubEnv(key, value);
+    const fixture = await launch(`
+      const { writeFileSync } = require("node:fs");
+      const { dirname, join } = require("node:path");
+      const keys = ${JSON.stringify(Object.keys(inherited))};
+      writeFileSync(join(dirname(process.argv[3]), process.pid + ".env.json"),
+        JSON.stringify(Object.fromEntries(keys.map(key => [key, process.env[key] ?? null]))));
+      setInterval(() => {}, 1000);
+    `);
+    const expected = {
+      ...inherited,
+      CLAUDE_CONFIG_DIR: null,
+      ANTHROPIC_AUTH_TOKEN: null,
+      ANTHROPIC_BASE_URL: null,
+      SPUR_AUTH_PROXY_TOKEN: null,
+    };
+    async function expectScrubbed(): Promise<void> {
+      const pid = (await record(fixture)).daemon?.pid;
+      await expect
+        .poll(() => readFile(join(fixture.directory, `${pid}.env.json`), "utf8"))
+        .toBe(JSON.stringify(expected));
+    }
+    await expectScrubbed();
+    await requestIsolatedDaemon(fixture.configPath, "restart");
+    await expectScrubbed();
+  });
+
   it("confirms graceful exit without escalation, and permits exact terminal escalation only with current ownership and an empty accounted tree", async () => {
     for (const graceful of [true, false]) {
       const child = prepareFake();

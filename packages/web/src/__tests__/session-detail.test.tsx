@@ -7556,6 +7556,7 @@ describe("SessionDetail load state", () => {
   });
 
   it("retries immediately from the starting card", async () => {
+    vi.useFakeTimers();
     let sessionCalls = 0;
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
@@ -7570,13 +7571,18 @@ describe("SessionDetail load state", () => {
     });
 
     render(<SessionDetail sessionId="api-a1" />);
-    await screen.findByText("Retrying · attempt 1");
-    const before = sessionCalls;
-    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
-    await waitFor(() => {
-      expect(screen.getByText("Retrying · attempt 2")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
     });
-    expect(sessionCalls).toBe(before + 1);
+    expect(screen.getByText("Retrying · attempt 1")).toBeInTheDocument();
+    expect(sessionCalls).toBe(1);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Retrying · attempt 2")).toBeInTheDocument();
+    expect(sessionCalls).toBe(2);
   });
 
   function mockSessionStatus(status: () => number) {
