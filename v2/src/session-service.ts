@@ -448,7 +448,11 @@ import {
   type WorkspaceState,
 } from "./workspace-store.js";
 import { assertPrAlertRoutes, PrAlertOwnerRequestError } from "./pr-alert-owner.js";
-import { normalizeSelfDestructConfig, withSelfDestructInstructions } from "./self-destruct.js";
+import {
+  normalizeSelfDestructConfig,
+  selfDestructReminderMessage,
+  withSelfDestructInstructions,
+} from "./self-destruct.js";
 import {
   getSessionMemoryRecord,
   listSessionMemoryRecords,
@@ -659,6 +663,7 @@ import {
   type TodoActor,
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+  SELF_DESTRUCT_NUDGE_MAX_ATTEMPTS,
   type TodoMutationRequest,
   type TodoProjection,
   type LatestSnapshotEntry,
@@ -1603,7 +1608,7 @@ type PreparedTodoNudge = {
   lifecycleIds: string[];
   generation: PaneGeneration;
   stamp: SessionLifecycleStamp;
-  slot: "todoNudge" | "snapshotNudge";
+  slot: "todoNudge" | "snapshotNudge" | "selfDestructNudge";
   fingerprint: string;
   attempts: number;
   session: AgentMessageTarget;
@@ -8824,7 +8829,10 @@ export class SessionService {
           }
           if (
             view.status === "running" &&
-            view.state === "waiting" &&
+            (view.state === "waiting" ||
+              (view.state === "completed" &&
+                session.selfDestruct?.enabled === true &&
+                session.selfDestructNudge === undefined)) &&
             !this.isInRestoreWarmup(session.id)
           ) {
             this.scheduleTodoNudge(session, classified.agentActivityAt);
@@ -10672,24 +10680,31 @@ export class SessionService {
         });
         if (!prepared) return;
 
+        // The auto-close reminder retires the completed declaration once, so the session
+        // reads as working while the agent decides.
+        const retireTaskRevision =
+          prepared.slot === "selfDestructNudge"
+            ? this.taskRevisionRetirer(prepared.sessionId)
+            : null;
+        const authorize = (send: () => Promise<void>) =>
+          this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
+            if (!(await this.todoNudgeMatches(prepared))) return false;
+            if (retireTaskRevision) {
+              const current = readSession(this.config.dataDir, prepared.sessionId);
+              if (!current) return false;
+              retireTaskRevision(current);
+            }
+            await send();
+            return true;
+          });
         const submission = await this.beginAgentMessage(prepared.session, prepared.message, {
           interrupt: false,
           interactive: true,
-          authorizeInput: (send) =>
-            this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) return false;
-              await send();
-              return true;
-            }),
+          authorizeInput: authorize,
         });
 
         const outcome = await this.completeAgentMessage(submission, {
-          authorizeResend: (send) =>
-            this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-              if (!(await this.todoNudgeMatches(prepared))) return false;
-              await send();
-              return true;
-            }),
+          authorizeResend: authorize,
           recoveryGenerationMatches: () =>
             this.withSessionLifecycleLocks(prepared.lifecycleIds, () =>
               this.todoNudgeMatches(prepared),
@@ -10771,6 +10786,27 @@ export class SessionService {
     )
       return null;
     session = current;
+    if (session.selfDestruct?.enabled === true && taskStatusView(session).state === "completed") {
+      if (session.selfDestructNudge) return null;
+      const message = selfDestructReminderMessage(session.selfDestruct);
+      const selfDestructNudge = {
+        fingerprint: createHash("sha256").update(message).digest("hex"),
+        attempts: SELF_DESTRUCT_NUDGE_MAX_ATTEMPTS,
+      };
+      session = { ...session, selfDestructNudge };
+      writeSession(this.config.dataDir, session);
+      return {
+        sessionId: session.id,
+        workspaceId: workspaceIdOf(session),
+        lifecycleIds,
+        generation: await this.capturePaneGeneration(session),
+        stamp: this.lifecycleStamp(session),
+        slot: "selfDestructNudge",
+        ...selfDestructNudge,
+        session,
+        message,
+      };
+    }
     const snapshotRequest = this.prepareSnapshotRequest(session, workAt);
     // Rewrites the tools first: an older session may lack the wrapper, and a failed write
     // must not burn one of the request attempts. Failure skips the request, not the ToDo nudge.
@@ -11015,6 +11051,17 @@ export class SessionService {
       session.snapshotNudge?.fingerprint === fingerprint ? session.snapshotNudge.attempts : 0;
     if (priorAttempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) return null;
     return { fingerprint, attempts: priorAttempts + 1 };
+  }
+
+  /** One-shot: the first call clears the task declaration and advances its revision. */
+  private taskRevisionRetirer(sessionId: string): (current: SessionRecord) => void {
+    let retired = false;
+    return (current) => {
+      if (retired) return;
+      writeSession(this.config.dataDir, clearTaskStatus(current, true));
+      this.dashboardCache.delete(sessionId);
+      retired = true;
+    };
   }
 
   private async todoNudgeMatches(prepared: PreparedTodoNudge): Promise<boolean> {
@@ -19334,7 +19381,27 @@ export class SessionService {
     );
   }
 
-  async send(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
+  async send(
+    sessionId: string,
+    request: SendMessageRequest,
+    options?: { todoActor?: TodoActor },
+  ): Promise<SessionView> {
+    const view = await this.sendMessage(sessionId, request);
+    if (options?.todoActor?.kind === "human") await this.rearmSelfDestructNudge(sessionId);
+    return view;
+  }
+
+  // A human message re-arms the single auto-close reminder; automated sends never do.
+  private rearmSelfDestructNudge(sessionId: string): Promise<void> {
+    return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const current = readSession(this.config.dataDir, sessionId);
+      if (!current?.selfDestructNudge) return;
+      const { selfDestructNudge: _selfDestructNudge, ...rest } = current;
+      writeSession(this.config.dataDir, rest);
+    });
+  }
+
+  private async sendMessage(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
     const appended =
       request.queue !== false ? this.appendBehindTypingDelivery(sessionId, request) : null;
     if (appended) {
@@ -19844,6 +19911,7 @@ export class SessionService {
       sensitive?: true;
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      todoActor?: TodoActor;
     },
   ): Promise<SessionView> {
     const session = readSession(this.config.dataDir, sessionId);
@@ -19857,13 +19925,15 @@ export class SessionService {
       throw new Error(`Session is not running: ${sessionId}`);
     }
 
-    return this.deliverPrepared(sessionId, message, {
+    const view = await this.deliverPrepared(sessionId, message, {
       ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
       ...(options?.sensitive ? { sensitive: true as const } : {}),
       ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
       ...(options?.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
       entryPoint: "deliver",
     });
+    if (options?.todoActor?.kind === "human") await this.rearmSelfDestructNudge(sessionId);
+    return view;
   }
 
   // Content-keyed: both queue ops locate the exact string in the queue rather
@@ -20415,13 +20485,7 @@ export class SessionService {
             (await this.paneGenerationMatches(current, prepared.generation)),
           );
         });
-      let taskRevisionRetired = false;
-      const retireTaskRevision = (current: SessionRecord): void => {
-        if (taskRevisionRetired) return;
-        writeSession(this.config.dataDir, clearTaskStatus(current, true));
-        this.dashboardCache.delete(sessionId);
-        taskRevisionRetired = true;
-      };
+      const retireTaskRevision = this.taskRevisionRetirer(sessionId);
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
           const current = readSession(this.config.dataDir, sessionId);
@@ -31059,6 +31123,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      selfDestructNudge: _selfDestructNudge,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
       ...dashboardSession
@@ -31554,6 +31619,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      selfDestructNudge: _selfDestructNudge,
       ...sessionWithoutDetailFields
     } = session;
 

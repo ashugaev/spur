@@ -8022,6 +8022,63 @@ describe("startConfiguredTriggers", () => {
       }
     });
 
+    it("forwards the human telegram actor on telegram delivery", async () => {
+      const policyDir = mkdtempSync(join(tmpdir(), "spur-trigger-telegram-actor-"));
+      const autoPing = new AutoPingService(policyDir);
+      const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity()));
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const bus = new EventBus();
+      const controller = startConfiguredTriggers({
+        config: telegramConfig() as never,
+        bus,
+        sessionService: { get: getMock, deliver: deliverMock } as never,
+        autoPing,
+        logger: { warn: vi.fn() },
+      });
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(2_100);
+        expect(deliverMock).toHaveBeenCalledTimes(1);
+        expect(deliverMock.mock.calls[0]?.[2]).toEqual({
+          interrupt: false,
+          sensitive: true,
+          todoActor: { kind: "human", origin: "telegram" },
+        });
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(policyDir, { recursive: true, force: true });
+      }
+    });
+
+    it("sends no telegram actor on GitHub delivery", async () => {
+      const policyDir = mkdtempSync(join(tmpdir(), "spur-trigger-github-actor-"));
+      const autoPing = new AutoPingService(policyDir);
+      const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity()));
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const bus = new EventBus();
+      const controller = startConfiguredTriggers({
+        config: config() as never,
+        bus,
+        sessionService: { get: getMock, deliver: deliverMock } as never,
+        autoPing,
+        logger: { warn: vi.fn() },
+      });
+      try {
+        bus.emit(githubEvent());
+        await advanceSendWindow();
+        expect(deliverMock).toHaveBeenCalled();
+        expect(deliverMock.mock.calls[0]?.[2]).toEqual({ interrupt: false, sensitive: true });
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(policyDir, { recursive: true, force: true });
+      }
+    });
+
     it("merges telegram messages inside the 2s window into one delivery", async () => {
       const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity()));
       const { bus, controller, deliverMock } = await startTelegram(getMock);

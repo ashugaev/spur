@@ -1284,6 +1284,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const delivery = deps.sessionService.deliver(submission.sessionId, submission.format(), {
         interrupt,
         sensitive: true,
+        ...(submission.interactive
+          ? { todoActor: { kind: "human" as const, origin: "telegram" as const } }
+          : {}),
         ...(isPrAlertEvent(batch.eventName)
           ? {
               allowDelivery,

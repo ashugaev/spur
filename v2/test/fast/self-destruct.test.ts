@@ -4,6 +4,7 @@ import {
   DEFAULT_SELF_DESTRUCT_CONDITION,
   SELF_DESTRUCT_TOOL_NAME,
   normalizeSelfDestructConfig,
+  selfDestructReminderMessage,
   withSelfDestructInstructions,
 } from "../../src/self-destruct.js";
 
@@ -51,6 +52,25 @@ describe("self destruct", () => {
     });
     expect(customPrompt).toContain("tests pass and changes are committed");
     expect(withSelfDestructInstructions(customPrompt, { enabled: true })).toBe(customPrompt);
+  });
+
+  it("pins the spawn instruction text", () => {
+    expect(withSelfDestructInstructions("Do work", { enabled: true })).toBe(
+      `Do work
+
+Self-destruct:
+- When every objective in the task prompt is done, run \`"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"\`.
+- This closes and removes the temporary Spur agent session. Run it only after the condition above is satisfied.`,
+    );
+  });
+
+  it("builds the auto-close reminder with the default and custom condition", () => {
+    expect(selfDestructReminderMessage({ enabled: true })).toBe(
+      'Spur auto-close: you declared the task completed. If every objective in the task prompt is done, run `"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"` to close this session. Otherwise keep working.',
+    );
+    expect(selfDestructReminderMessage({ enabled: true, conditions: "tests pass" })).toBe(
+      'Spur auto-close: you declared the task completed. If tests pass, run `"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"` to close this session. Otherwise keep working.',
+    );
   });
 
   // DEFAULT_SELF_DESTRUCT_CONDITION is hand-mirrored in

@@ -16,6 +16,7 @@ import {
   CLAUDE_SERVER_ERROR_REACTIVATION_PROMPT,
   RATE_LIMIT_REACTIVATION_PROMPT,
 } from "./reactivation-prompts.js";
+import { SELF_DESTRUCT_REMINDER_PREFIX } from "./self-destruct.js";
 import { DEFAULT_WAKE_FORMAT_PATTERN, DEFAULT_WAKE_MESSAGE } from "./wake-schedule.js";
 import type {
   AgentName,
@@ -92,8 +93,9 @@ export const SNAPSHOT_HOOK_TOOL_NAME = "spur-snapshot-hook";
 export const SNAPSHOT_HOOK_TURN_FILE = "snapshot-hook-turn";
 
 /**
- * Text a Spur reminder starts with: ToDo nudges (session-service.ts), the snapshot request, and
- * the default one-off wake message and the rate-limit and server-error continue prompts.
+ * Text a Spur reminder starts with: ToDo nudges (session-service.ts), the snapshot request, the
+ * auto-close reminder, the default one-off wake message and the rate-limit and server-error
+ * continue prompts.
  * Interval and daily wakes arrive wrapped and match DEFAULT_WAKE_FORMAT_PATTERN instead. A wake
  * with its own message is real input.
  */
@@ -102,6 +104,7 @@ export const SNAPSHOT_REMINDER_PREFIXES: readonly string[] = [
   "Spur ToDo needs human input:",
   "Spur ToDo is empty.",
   "Spur snapshot is stale:",
+  SELF_DESTRUCT_REMINDER_PREFIX,
   DEFAULT_WAKE_MESSAGE,
   RATE_LIMIT_REACTIVATION_PROMPT,
   CLAUDE_SERVER_ERROR_REACTIVATION_PROMPT,

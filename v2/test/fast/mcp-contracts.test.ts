@@ -110,12 +110,13 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
       super(...args);
       // Installed before startServer starts background loops or scheduled sources.
-      vi.spyOn(
-        this as unknown as {
-          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
-        },
-        "sendWithAttempt",
-      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: vi
+          .fn<(id: string, request: SendMessageRequest) => Promise<unknown>>()
+          .mockRejectedValue(new Error("Router contract has no agent delivery")),
+        writable: false,
+        configurable: false,
+      });
     }
 
     override async recoverManagedAuthorization(): Promise<void> {}
@@ -131,10 +132,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
-  "types.ts": "0e985117d4f4fd310522de104dfcf876981f8bc4c93837f5d41c02693dd29c9a",
+  "server.ts": "050a06492680be0cf1c16fcad3087ab374049cfe14069c6a3a02fd0aab4d419a",
+  "types.ts": "d3a6fcec65e895c0d4d87f515ec5571e7ade639534deb0dc6782ee52aefd894f",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "5bf0a11bce5819e410eeecf728cedef8a54b19b8ae50ad1936883c8b07a16112",
+  "session-service.ts": "89d6ddda04d37725b47ddcca5b7a31471a05ea0fe1e50fa571585b389740ed6b",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -672,6 +673,21 @@ describe("catalog examples at the real daemon router", () => {
     };
     return { server, request, configPath };
   }
+
+  it("keeps the agent delivery guard after restoring mocks", async () => {
+    const { server, request } = await fixture();
+    try {
+      vi.restoreAllMocks();
+      const response = await request("send_message", { message: "Continue", queue: false });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({
+        error: "Router contract has no agent delivery",
+      });
+      expect(externalEffects.calls).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
 
   it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
     const { server, request } = await fixture();
