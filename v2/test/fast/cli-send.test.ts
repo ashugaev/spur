@@ -126,6 +126,16 @@ describe("send CLI", () => {
     expect(text.indexOf("Queued message")).toBeLessThan(text.indexOf("Held behind"));
   });
 
+  it("ends the hold line with a period and no Submit prompt hint when the runtime is down", async () => {
+    postJsonMock.mockResolvedValue({ ...typedHold(), runtimeAlive: false });
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    const text = outputText();
+    expect(text).toContain(`Held behind an unconfirmed message typed at ${holdAt}.`);
+    expect(text).not.toContain("Submit prompt");
+  });
+
   it("prints the launch hold line without a ceiling promise when no typed marker matches", async () => {
     postJsonMock.mockResolvedValue(
       baseSession({

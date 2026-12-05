@@ -122,6 +122,16 @@ describe("queue CLI", () => {
     expect(holdIndex).toBeLessThan(text.indexOf("#1"));
   });
 
+  it("list ends the hold line with a period and no Submit prompt hint when the runtime is down", async () => {
+    getJsonMock.mockResolvedValue({ ...typedHeld(), runtimeAlive: false });
+
+    await parseQueue(["queue", "api-1", "list"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(text).toContain(`Held behind an unconfirmed message typed at ${holdAt}.`);
+    expect(text).not.toContain("Submit prompt");
+  });
+
   it("list prints the launch hold line with an empty queue", async () => {
     getJsonMock.mockResolvedValue({ ...sessionWithQueue([]), submitUnconfirmedAt: holdAt });
 
