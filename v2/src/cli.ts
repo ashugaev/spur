@@ -5,8 +5,10 @@ import {
   collectHostInstallChecks,
   hasErrorSeverity,
   renderHostInstallChecks,
+  resolveSystemdScope,
   runNpmInit,
   type ConfigRegistryPathEntry,
+  type NpmInitTailscaleMode,
   type HostInstallCheck,
 } from "./host-install.js";
 import {
@@ -38,6 +40,7 @@ import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
   deleteJson,
@@ -107,6 +110,7 @@ import { setTmuxSocketName, withTmuxSocketArgs } from "./runtime-tmux.js";
 import { assertBranchNameMatches } from "./branch-name.js";
 import { assertValidSharedMemoryScope } from "./shared-memory.js";
 import { reinitUnits, runUpdate, runUpdateMonitor } from "./update.js";
+import { readWebUnitOptions } from "./update-health.js";
 import {
   buildMergedConfig,
   dropWorktreeInternalPaths,
@@ -1937,7 +1941,7 @@ function helpNotes(command: Command): string[] {
   }
   if (command.name() === "init") {
     return [
-      "Run once per host after `npm install -g`. Installs user systemd units, enables linger, starts spur-daemon and spur-web.",
+      "Run once per host after `npm install -g`. Installs user systemd units, enables linger, starts spur-daemon and spur-web. Installs Tailscale only with `--tailscale`.",
       "`npm install` alone does not register or start services.",
     ];
   }
@@ -2902,14 +2906,38 @@ export function createProgram(cliEntrypoint: string): Command {
       await runMcpTunnel(program.opts<{ config?: string }>().config);
     });
 
+  const initTailscaleFlags = new Set<string>();
   program
     .command("init")
     .description("Install user systemd units and start Spur after npm install.")
     .option("--no-start", "Install units and linger only; do not start services")
     .option("--expose-web", "Bind web UI to 0.0.0.0 instead of 127.0.0.1")
     .option("--web-port <port>", "Web listen port (default 5555)")
-    .option("--no-tailscale", "Skip Tailscale private-access setup; web UI stays on 127.0.0.1 only")
-    .action((options) => {
+    .option(
+      "--tailscale",
+      "Install Tailscale if missing (needs root or sudo) and bind the web UI to the tailnet IP",
+    )
+    .option(
+      "--no-tailscale",
+      "Skip Tailscale and drop an existing tailnet bind; the spur-web unit binds 127.0.0.1 only",
+    )
+    .on("option:tailscale", () => initTailscaleFlags.add("--tailscale"))
+    .on("option:no-tailscale", () => initTailscaleFlags.add("--no-tailscale"))
+    .action((options, command: Command) => {
+      // commander cannot express this conflict: both flags share one attribute.
+      if (initTailscaleFlags.size === 2) {
+        command.error("spur init: --tailscale and --no-tailscale cannot be used together", {
+          exitCode: 2,
+        });
+      }
+      const tailscale: NpmInitTailscaleMode | undefined =
+        options.tailscale === true
+          ? "install"
+          : options.tailscale === false
+            ? "off"
+            : readWebUnitOptions(resolveSystemdScope(homedir())).tailscale
+              ? "keep"
+              : undefined;
       runNpmInit(cliEntrypoint, {
         ...(program.opts<{ config?: string }>().config
           ? { configPath: program.opts<{ config?: string }>().config }
@@ -2917,7 +2945,7 @@ export function createProgram(cliEntrypoint: string): Command {
         noStart: Boolean(options.noStart),
         exposeWeb: Boolean(options.exposeWeb),
         webPort: options.webPort,
-        tailscale: Boolean(options.tailscale),
+        ...(tailscale !== undefined ? { tailscale } : {}),
       });
     });
 
@@ -5770,21 +5798,42 @@ export function createProgram(cliEntrypoint: string): Command {
     .command("info")
     .description("Read the associated chat and cached bot identity without sending.")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option("--diagnostics", "Read redacted routing diagnostics instead of topic identity")
     .option("--json", "Print raw JSON")
-    .action(async (options: { session?: string; json?: boolean }, command: Command) => {
-      const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
-      if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
-      await outputResult({
-        json: Boolean(options.json),
-        label: "reading source association",
-        action: () =>
-          getExistingJson<SourceInfoResponse>(
-            `/sessions/${encodeURIComponent(sessionId)}/source-info`,
-            getConfigPath(command.parent?.parent as Command),
-          ),
-        render: renderSourceInfo,
-      });
-    });
+    .action(
+      async (
+        options: { session?: string; json?: boolean; diagnostics?: boolean },
+        command: Command,
+      ) => {
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
+        const path = `/sessions/${encodeURIComponent(sessionId)}/source-info`;
+        const configPath = getConfigPath(command.parent?.parent as Command);
+        if (options.diagnostics) {
+          await outputResult({
+            json: Boolean(options.json),
+            label: "reading source diagnostics",
+            action: async () => {
+              try {
+                return parseSourceInfoDiagnostics(
+                  await getExistingJson<unknown>(`${path}?diagnostics=1`, configPath),
+                );
+              } catch {
+                throw new Error("Source diagnostics unavailable");
+              }
+            },
+            render: (diagnostics) => JSON.stringify(diagnostics, null, 2),
+          });
+          return;
+        }
+        await outputResult({
+          json: Boolean(options.json),
+          label: "reading source association",
+          action: () => getExistingJson<SourceInfoResponse>(path, configPath),
+          render: renderSourceInfo,
+        });
+      },
+    );
 
   source
     .command("reply")

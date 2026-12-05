@@ -1603,6 +1603,7 @@ export interface SessionView extends Omit<
   runtimeAlive: boolean;
   workspaceExists: boolean;
   state: SessionState;
+  stateSource?: StateSource;
   stateHistory?: SessionStateTransition[];
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
@@ -1674,6 +1675,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   runtimeAlive: boolean;
   workspaceExists: boolean;
   state: SessionState;
+  stateSource?: StateSource;
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
   slots?: SessionSlots;
@@ -1854,6 +1856,33 @@ export type SourceInfoResponse =
       messageThreadId?: number;
       bot: TelegramBotIdentity | null;
     };
+
+export const SOURCE_INFO_BINDING_REJECTIONS = [
+  "none",
+  "no-retained-target",
+  "session-terminal",
+  "source-unavailable",
+  "not-telegram",
+  "chat-unconfigured",
+  "not-forum",
+  "chat-mismatch",
+  "topic-missing",
+  "topic-deleting",
+  "binding-mismatch",
+] as const;
+export type SourceInfoBindingRejection = (typeof SOURCE_INFO_BINDING_REJECTIONS)[number];
+
+export interface SourceInfoDiagnostics {
+  provenance: "retained" | "configured" | "none";
+  projectConfigured: boolean;
+  sourcePresent: boolean;
+  sourceType: "telegram" | "other" | "absent";
+  chatIdConfigured: boolean;
+  forum: boolean;
+  bindingValid: boolean;
+  bindingRejection: SourceInfoBindingRejection;
+  runtime: Pick<RuntimeInfo, "version" | "buildId">;
+}
 
 export interface SourceReplyButton {
   text: string;

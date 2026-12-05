@@ -15,7 +15,7 @@ import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ensureSessionSlotTool,
   SLOT_TOOL_NAME,
@@ -1079,6 +1079,14 @@ describe("removeSessionSlotTool", () => {
 describe("snapshot hook tool", () => {
   const FRESHNESS_MS = 10 * 60_000;
 
+  beforeEach(() => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 0, 1, 0, 2, 30));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   async function setup(
     options: {
       snapshotAgoMs?: number;
@@ -1125,7 +1133,11 @@ describe("snapshot hook tool", () => {
 
   function runHook(toolDir: string, payload: Record<string, unknown>): string {
     return execFileSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
-      env: { ...process.env },
+      env: {
+        ...process.env,
+        // The fixture and hook must share a clock across claim-window boundaries.
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript,Date.now=()=>${Date.now()}`,
+      },
       input: JSON.stringify(payload),
       encoding: "utf8",
     });

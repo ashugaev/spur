@@ -812,6 +812,8 @@ type Workflow = {
       with?: { stage?: Stage };
       steps?: {
         id?: string;
+        name?: string;
+        shell?: string;
         uses?: string;
         run?: string;
         env?: { SPUR_TEST_DEPLOY_EXPORT_DIR?: string };
@@ -819,6 +821,8 @@ type Workflow = {
           script?: string;
           ref?: string;
           "persist-credentials"?: boolean;
+          "go-version-file"?: string;
+          cache?: boolean;
           name?: string;
           path?: string;
           "if-no-files-found"?: string;
@@ -950,11 +954,25 @@ test("PR install artifact follows Quality admission and binds the canonical expo
   expect(job["timeout-minutes"]).toBe(20);
   expect(job.env).toEqual({ SPUR_BUILD_RESTART: "0" });
   const steps = present(job.steps);
-  expect(steps[0]).toEqual({
+  const initializer = present(steps[0]);
+  expect(initializer).toEqual({
+    name: "Isolate Go caches",
+    shell: "bash",
+    run: 'cache_root="$RUNNER_TEMP/spur-install-candidate-go-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"\nprintf \'GOCACHE=%s/build\\nGOMODCACHE=%s/mod\\n\' "$cache_root" "$cache_root" >> "$GITHUB_ENV"\n',
+  });
+  expect(steps[1]).toEqual({
     uses: "actions/checkout@v5",
     with: { ref: "${{ github.event.pull_request.head.sha }}", "persist-credentials": false },
   });
+  expect(steps.findIndex((step) => step.uses === "actions/setup-go@v6")).toBeGreaterThan(1);
+  expect(steps.filter((step) => step.uses === "actions/setup-go@v6")).toEqual([
+    {
+      uses: "actions/setup-go@v6",
+      with: { "go-version-file": "companion/auth-proxy/go.mod", cache: false },
+    },
+  ]);
   expect(steps.filter((step) => step.run).map((step) => step.run)).toEqual([
+    initializer.run,
     "pnpm install --frozen-lockfile",
     'bash scripts/test-deploy.sh\nprintf \'directory=%s\\n\' "$SPUR_TEST_DEPLOY_EXPORT_DIR" >> "$GITHUB_OUTPUT"\n',
   ]);

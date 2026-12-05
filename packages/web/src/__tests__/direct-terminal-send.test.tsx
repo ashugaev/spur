@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { SAFE_GAP_X_CLASS } from "@/design/classes";
 
 const mockVoiceState = {
   canUseVoice: true,
@@ -258,14 +259,12 @@ describe("DirectTerminal controls safe-area", () => {
     expect(controls.className).toContain("py-1.5");
     expect(controls.className).not.toContain("pt-[");
     expect(controls.className).not.toContain("pb-[");
-    // Side padding grows to clear rounded bottom corners (portrait) or a side
-    // notch (landscape); resolves to the 0.5rem base on flat screens.
-    expect(controls.className).toContain(
-      "pl-[max(0.5rem,env(safe-area-inset-left),env(safe-area-inset-bottom))]",
+    // Side padding comes from the shared safe-gap recipe, the same one the
+    // dashboard footer uses.
+    expect(controls.className.split(" ")).toEqual(
+      expect.arrayContaining(SAFE_GAP_X_CLASS.split(" ")),
     );
-    expect(controls.className).toContain(
-      "pr-[max(0.5rem,env(safe-area-inset-right),env(safe-area-inset-bottom))]",
-    );
+    expect(controls.className).not.toContain("safe-area-inset");
   });
 });
 
