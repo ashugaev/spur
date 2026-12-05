@@ -123,8 +123,10 @@ describe("Codex app-server rate-limit probe", () => {
     poller.dispose();
   });
 
-  it("does not reuse a permission result older than a new usage-limit error", async () => {
-    spawnMock.mockImplementation(() => fakeAppServer(true));
+  it("does not reuse old permission while a new usage-limit probe is in flight", async () => {
+    const refreshed = fakeAppServer(true);
+    refreshed.stdin.write.mockImplementation(() => true);
+    spawnMock.mockReturnValueOnce(fakeAppServer(true)).mockReturnValueOnce(refreshed);
     const poller = new CodexRateLimitPoller();
     expect(poller.permission("first", "/tmp/codex-home", 0)).toBeNull();
     await vi.advanceTimersByTimeAsync(60_000);
@@ -135,6 +137,12 @@ describe("Codex app-server rate-limit probe", () => {
     expect(spawnMock).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(59_000);
     expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(poller.permission("first", "/tmp/codex-home", 62_000)).toBeNull();
+
+    refreshed.stdout.emit("data", Buffer.from('{"id":1,"result":{}}\n'));
+    refreshed.stdout.emit("data", Buffer.from('{"id":2,"result":{"ordinaryUsageAllowed":true}}\n'));
+    await Promise.resolve();
+    expect(poller.permission("first", "/tmp/codex-home", 62_000)).toBe(true);
     poller.dispose();
   });
 
