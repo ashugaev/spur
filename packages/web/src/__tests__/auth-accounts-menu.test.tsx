@@ -187,6 +187,51 @@ describe("AuthAccountsMenu", () => {
     expect(home.getByRole("button", { name: "Switch Claude to home@x.com" })).toBeTruthy();
   });
 
+  it("shows Limited with Clear limit on a limited row with fresh quota, and clears it", async () => {
+    const limitedFresh = {
+      ...HOME,
+      quota: { ...WORK.quota!, leftPercent: 100 },
+    };
+    let cleared = false;
+    routes["GET /api/auth-accounts"] = () => ({
+      payload: {
+        ...ACCOUNTS,
+        accounts: [WORK, cleared ? { ...limitedFresh, limited: false } : limitedFresh, KEY],
+      },
+    });
+    routes["POST /api/auth-accounts/claude-home/clear-limit"] = () => {
+      cleared = true;
+      return { payload: { accountId: "claude-home", cleared: true } };
+    };
+    await openMenu();
+    const home = within(screen.getByTestId("auth-account-claude-home"));
+    expect(home.getByText("Limited").className).toContain("status-attention");
+    expect(home.getByText(`until ${UNTIL}`)).toBeTruthy();
+    const work = within(screen.getByTestId("auth-account-claude-work"));
+    expect(work.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
+    fireEvent.click(home.getByRole("button", { name: "Clear usage limit of home@x.com" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        url: "/api/auth-accounts/claude-home/clear-limit",
+        method: "POST",
+        body: {},
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId("auth-account-claude-home")).getByText("100% left"),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
+  });
+
+  it("offers Clear limit on a limited row with exhausted quota", async () => {
+    await openMenu();
+    const home = within(screen.getByTestId("auth-account-claude-home"));
+    expect(home.getByText("0% left")).toBeTruthy();
+    expect(home.getByRole("button", { name: "Clear usage limit of home@x.com" })).toBeTruthy();
+  });
+
   it("shows Sign in only for accounts that are not ready", async () => {
     await openMenu();
 

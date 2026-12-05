@@ -104,6 +104,13 @@ const overrides = field(
   "{worktree?:boolean,defaultBranch?:string}",
   "Override project workspace settings.",
 );
+const forceQuota = field(
+  "forceQuota",
+  "boolean",
+  "Human override of a usage limit: clears the account cooldown or session limit that refuses the request. MCP origin or caller-session header: 403.",
+  false,
+  false,
+);
 const subscriptionFields = [
   field("targetSessionId", "string", "Session whose state transitions trigger delivery.", true),
   field(
@@ -165,6 +172,7 @@ const spawn = body("SpawnSessionRequest", [
     "string",
     "1-128 chars, no control characters. Same key and request returns the existing session with replayed:true (201); different request or project returns 409 idempotency_key_conflict {code,sessionId,error}. Global; kept until spur gc archives the session; a key whose spawn errored keeps returning that session.",
   ),
+  forceQuota,
 ]);
 const send = body("SendMessageRequest", [
   field("message", "string", "Message text; attachments may accompany the message.", true),
@@ -175,6 +183,7 @@ const send = body("SendMessageRequest", [
     "boolean",
     "Requires queue:false; interrupts active work, killing the tool call in flight. Repeats within 5 seconds queue at the tail; waiting sessions receive ordinary delivery.",
   ),
+  forceQuota,
 ]);
 const restore = body("RestoreSessionRequest", [
   field("operationId", "string", "Optional lifecycle operation ID for receipt reconciliation."),
@@ -193,6 +202,7 @@ const restore = body("RestoreSessionRequest", [
     false,
   ),
   field("overrideTokenBudget", "boolean", "Override token budget restriction.", false, false),
+  forceQuota,
 ]);
 const limit = field("limit", "integer", "Maximum returned entries.", false, 200);
 const project = field("configPath", "string", "Nonblank project configuration path.", true);
@@ -379,6 +389,7 @@ const requestBodies = {
     agent,
     model,
     nullableEffort,
+    forceQuota,
   ]),
   handoff: body("HandoffSessionRequest", [
     { ...agent, required: true },
@@ -585,6 +596,16 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("apiKey", "string", "Provider API key; never returned or logged.", true),
       ]),
       examples: [{ body: { apiKey: "<api-key>" } }],
+    },
+  ),
+  operation(
+    "clear_auth_account_limit",
+    "POST",
+    "/auth-accounts/{accountId}/clear-limit",
+    "Human override: clear the account's quota cooldown; returns {accountId,cleared}. MCP origin or caller-session header: 403.",
+    {
+      body: body("ClearAuthAccountLimitRequest", []),
+      examples: [{ body: {} }],
     },
   ),
   operation(
@@ -1368,7 +1389,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "clear_session_rate_limit",
     "POST",
     "/sessions/{sessionId}/rate-limit/clear",
-    "Clear a live session's stale rate limit after checking provider quota.",
+    "Clear a live session's stale rate limit after checking provider quota; a managed session reads its account usage, which must start after the limit.",
     {
       body: body("RateLimitClearRequest", [
         field("force", "boolean", "Skip provider quota check.", false, false),

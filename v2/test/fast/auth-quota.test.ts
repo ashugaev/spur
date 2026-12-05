@@ -336,3 +336,236 @@ describe("AuthQuota", () => {
     expect(quotaFromWindows([])).toBeUndefined();
   });
 });
+
+describe("AuthQuota gate reads and release records", () => {
+  let dataDir: string;
+  let clock: number;
+  let calls: string[][];
+  let answer: (ids: string[]) => Promise<UsageEntry[]>;
+  let headroom: { id: string; readStartedAt: number }[];
+  let fetchClock: number[];
+
+  const create = (): AuthQuota =>
+    new AuthQuota({
+      dataDir,
+      now: () => clock,
+      onSaveError: () => undefined,
+      fetchUsage: (ids) => {
+        calls.push(ids);
+        fetchClock.push(clock);
+        return answer(ids);
+      },
+      onHeadroom: (account, readStartedAt) => {
+        headroom.push({ id: account.id, readStartedAt });
+        return Promise.resolve();
+      },
+    });
+  const limited = (id: string): AuthQuotaAccount => ({ ...claude(id), limited: true });
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "spur-auth-quota-gate-"));
+    clock = Date.parse("2026-11-16T12:00:00Z");
+    calls = [];
+    headroom = [];
+    fetchClock = [];
+    answer = (ids) => Promise.resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+  });
+  afterEach(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  it("calls onHeadroom only for limited accounts with every window under 100", async () => {
+    answer = (ids) =>
+      Promise.resolve(
+        ids.map((id) => ok(id, id === "full" ? claudeBody(100, 40) : claudeBody(10, 40))),
+      );
+    const quota = create();
+    const result = await quota.check([limited("a"), claude("free"), limited("full")]);
+    expect(headroom).toEqual([{ id: "a", readStartedAt: clock }]);
+    expect(result.get("a")).toMatchObject({ readStartedAt: clock, quota: { leftPercent: 60 } });
+    answer = (ids) => Promise.resolve(ids.map((id) => ok(id, "{}")));
+    clock += 61_000;
+    await quota.check([limited("a")]);
+    expect(headroom).toHaveLength(1);
+  });
+
+  it("stamps readStartedAt before the provider call", async () => {
+    answer = (ids) => {
+      clock += 5_000;
+      return Promise.resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+    };
+    const start = clock;
+    const result = await create().check([limited("a")]);
+    expect(fetchClock).toEqual([start]);
+    expect(result.get("a")?.readStartedAt).toBe(start);
+  });
+
+  it("serves the cache within 60 s and joins an in-flight read", async () => {
+    let release: (() => void) | undefined;
+    answer = (ids) =>
+      new Promise((resolve) => {
+        release = () => resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+      });
+    const quota = create();
+    const first = quota.check([claude("a")]);
+    const joined = quota.check([claude("a")]);
+    expect(calls).toEqual([["a"]]);
+    release?.();
+    await Promise.all([first, joined]);
+    clock += 30_000;
+    expect((await quota.check([claude("a")])).get("a")?.quota?.leftPercent).toBe(60);
+    expect(calls).toHaveLength(1);
+    clock += 31_000;
+    answer = (ids) => Promise.resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+    await quota.check([claude("a")]);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("returns after the timeout and applies a late answer", async () => {
+    let release: (() => void) | undefined;
+    answer = (ids) =>
+      new Promise((resolve) => {
+        release = () => resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+      });
+    const quota = create();
+    expect((await quota.check([limited("a")], 10)).get("a")?.quota).toBeUndefined();
+    release?.();
+    await vi.waitFor(() => expect(headroom).toHaveLength(1));
+    expect(quota.read([claude("a")]).get("a")?.leftPercent).toBe(60);
+  });
+
+  it("reports only a successful read start: a timeout keeps the older one with cached quota", async () => {
+    const quota = create();
+    const firstStart = clock;
+    await quota.check([claude("a")]);
+    clock += 61_000;
+    answer = () => new Promise(() => undefined);
+    const timedOut = (await quota.check([claude("a")], 10)).get("a");
+    expect(timedOut?.quota?.leftPercent).toBe(60);
+    expect(timedOut?.readStartedAt).toBe(firstStart);
+  });
+
+  it("keeps the older read start when a 429 holds the cached quota", async () => {
+    const quota = create();
+    const firstStart = clock;
+    await quota.check([claude("a")]);
+    clock += 61_000;
+    answer = (ids) =>
+      Promise.resolve(
+        ids.map((id) => ({ accountId: id, status: "error" as const, httpStatus: 429 })),
+      );
+    const held = (await quota.check([claude("a")])).get("a");
+    expect(calls).toHaveLength(2);
+    expect(held?.quota?.leftPercent).toBe(60);
+    expect(held?.readStartedAt).toBe(firstStart);
+  });
+
+  it("never overlaps a gate read with a background refresh", async () => {
+    let inFlight = 0;
+    let overlap = false;
+    const releases: (() => void)[] = [];
+    answer = (ids) => {
+      inFlight += 1;
+      if (inFlight > 1) overlap = true;
+      return new Promise((resolve) => {
+        releases.push(() => {
+          inFlight -= 1;
+          resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+        });
+      });
+    };
+    const quota = create();
+    quota.read([claude("a"), claude("b")]);
+    const gate = quota.check([claude("c")]);
+    expect(calls).toHaveLength(1);
+    releases[0]?.();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    releases[1]?.();
+    await gate;
+    expect(overlap).toBe(false);
+  });
+
+  it("makes no getUsage call during failure backoff and returns the cached quota", async () => {
+    const quota = create();
+    await quota.check([claude("a")]);
+    clock += 61_000;
+    answer = (ids) =>
+      Promise.resolve(
+        ids.map((id) => ({ accountId: id, status: "error" as const, httpStatus: 429 })),
+      );
+    await quota.check([claude("a")]);
+    expect(calls).toHaveLength(2);
+    clock += 61_000;
+    const result = await quota.check([claude("a")]);
+    expect(calls).toHaveLength(2);
+    expect(result.get("a")?.quota?.leftPercent).toBe(60);
+  });
+
+  it("holds automatic clears after a refusal re-arms a released cooldown, across restart", async () => {
+    const quota = create();
+    await quota.check([limited("a")]);
+    quota.recordRelease("a");
+    const since = new Date(clock + 60_000).toISOString();
+    const until = new Date(clock + 3_600_000).toISOString();
+    expect(quota.releaseHeld("a", { cooldownUntil: until, cooldownSince: since })).toBe(true);
+    const restarted = create();
+    expect(restarted.releaseHeld("a", {})).toBe(true);
+    clock += 3_600_001;
+    expect(restarted.releaseHeld("a", {})).toBe(false);
+    const stored = JSON.parse(readFileSync(join(dataDir, "auth-quota.json"), "utf8")) as {
+      entries: Record<string, { release?: unknown }>;
+    };
+    expect(stored.entries.a?.release).toBeUndefined();
+  });
+
+  it("does not hold for a cooldown older than the release or after a human clear", async () => {
+    const quota = create();
+    await quota.check([limited("a")]);
+    quota.recordRelease("a");
+    const until = new Date(clock + 3_600_000).toISOString();
+    const before = new Date(clock - 1).toISOString();
+    expect(quota.releaseHeld("a", { cooldownUntil: until, cooldownSince: before })).toBe(false);
+    quota.dropRelease("a");
+    const after = new Date(clock + 1).toISOString();
+    expect(quota.releaseHeld("a", { cooldownUntil: until, cooldownSince: after })).toBe(false);
+  });
+
+  it("keeps the release record through apply and sign-in loss until it lapses", async () => {
+    const quota = create();
+    await quota.check([limited("a")]);
+    quota.recordRelease("a");
+    quota.releaseHeld("a", {
+      cooldownUntil: new Date(clock + 3_600_000).toISOString(),
+      cooldownSince: new Date(clock + 1).toISOString(),
+    });
+    clock += 61_000;
+    await quota.check([limited("a")]);
+    clock += 61_000;
+    answer = (ids) =>
+      Promise.resolve(ids.map((id) => ({ accountId: id, status: "error" as const })));
+    await quota.check([limited("a")]);
+    quota.read([{ ...claude("a"), status: "sign_in_required" }]);
+    const stored = (): { release?: { disputedUntil?: string } } | undefined =>
+      (
+        JSON.parse(readFileSync(join(dataDir, "auth-quota.json"), "utf8")) as {
+          entries: Record<string, { release?: { disputedUntil?: string } }>;
+        }
+      ).entries.a;
+    expect(stored()?.release?.disputedUntil).toBeDefined();
+    clock += 3_600_000;
+    quota.read([{ ...claude("a"), status: "sign_in_required" }]);
+    expect(stored()).toBeUndefined();
+    const other = create();
+    await other.check([limited("b")]);
+    other.recordRelease("b");
+    other.releaseHeld("b", {
+      cooldownUntil: new Date(clock + 3_600_000).toISOString(),
+      cooldownSince: new Date(clock + 1).toISOString(),
+    });
+    other.read([]);
+    const entries = (
+      JSON.parse(readFileSync(join(dataDir, "auth-quota.json"), "utf8")) as {
+        entries: Record<string, unknown>;
+      }
+    ).entries;
+    expect(entries.b).toBeUndefined();
+  });
+});

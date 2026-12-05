@@ -108,6 +108,7 @@ import { POST as startAuthLogin } from "@/app/api/auth-accounts/[id]/login/route
 import { POST as submitAuthLoginInput } from "@/app/api/auth-accounts/[id]/login-input/route";
 import { GET as readAuthLoginStatus } from "@/app/api/auth-accounts/[id]/login-status/route";
 import { POST as saveAuthApiKey } from "@/app/api/auth-accounts/[id]/api-key/route";
+import { POST as clearAuthLimit } from "@/app/api/auth-accounts/[id]/clear-limit/route";
 import { GET as listAuthAlerts } from "@/app/api/auth-alerts/route";
 import { POST as startTerminalLogin } from "@/app/api/auth-terminal-logins/route";
 import {
@@ -733,6 +734,109 @@ describe("Spur web API routes", () => {
       });
     },
   );
+
+  it("POST /api/spawn forwards forceQuota and an account_cooldown payload unchanged", async () => {
+    const cooldown = {
+      code: "account_cooldown",
+      error: "no account is ready outside the shared cooldown",
+      provider: "claude",
+      cooldownUntil: "2026-12-01T19:41:00Z",
+    };
+    mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError(cooldown.error, 409, cooldown));
+    const response = await spawnSession(
+      new NextRequest("http://localhost:3000/api/spawn", {
+        method: "POST",
+        body: JSON.stringify({ projectId: "api", prompt: "x", forceQuota: true }),
+      }),
+    );
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(cooldown);
+    expect(
+      JSON.parse((mockedSpurRequestJson.mock.calls[0]?.[1] as { body: string }).body),
+    ).toMatchObject({ forceQuota: true });
+  });
+
+  it("POST /api/sessions/:id/respawn forwards forceQuota and an account_cooldown payload", async () => {
+    const cooldown = {
+      code: "account_cooldown",
+      error: "account quota exhausted; rotation unavailable",
+      provider: "codex",
+      cooldownUntil: null,
+    };
+    mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError(cooldown.error, 409, cooldown));
+    const response = await respawnSession(
+      new Request("http://localhost:3000/api/sessions/api-a1/respawn", {
+        method: "POST",
+        body: JSON.stringify({ forceQuota: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(cooldown);
+    expect(JSON.parse((mockedSpurRequestJson.mock.calls[0]?.[1] as { body: string }).body)).toEqual(
+      { forceQuota: true },
+    );
+  });
+
+  it("POST /api/sessions/:id/send forwards forceQuota and a session_rate_limited payload", async () => {
+    const limited = {
+      code: "session_rate_limited",
+      error: "Session api-a1 is rate limited",
+      sessionId: "api-a1",
+      resetAt: null,
+    };
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify(limited), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const response = await sendMessage(
+      new NextRequest("http://localhost:3000/api/sessions/api-a1/send", {
+        method: "POST",
+        body: JSON.stringify({ message: "go", queue: false, forceQuota: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(limited);
+    expect(
+      JSON.parse((mockedSpurRequest.mock.calls[0]?.[1] as { body: string }).body),
+    ).toMatchObject({ forceQuota: true });
+  });
+
+  it("POST /api/sessions/:id/restore forwards forceQuota", async () => {
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify(sessionFixture({})), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await restoreSession(
+      new Request("http://localhost:3000/api/sessions/api-a1/restore", {
+        method: "POST",
+        body: JSON.stringify({ forceQuota: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(JSON.parse((mockedSpurRequest.mock.calls[0]?.[1] as { body: string }).body)).toEqual({
+      forceQuota: true,
+    });
+  });
+
+  it("POST /api/auth-accounts/:id/clear-limit posts the daemon route", async () => {
+    mockedSpurRequestJson.mockResolvedValue({ accountId: "work", cleared: true });
+    const response = await clearAuthLimit(
+      new Request("http://localhost:3000/api/auth-accounts/work/clear-limit", { method: "POST" }),
+      { params: Promise.resolve({ id: "work" }) },
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ accountId: "work", cleared: true });
+    expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+      "/auth-accounts/work/clear-limit",
+      expect.objectContaining({ method: "POST", body: "{}" }),
+    );
+  });
 
   // ── POST /api/diagnose-update ────────────────────────────────────────────
 

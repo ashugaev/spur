@@ -834,6 +834,41 @@ describe("client.ensureServer", () => {
       "Session api-1 is not restorable. Try `spur respawn api-1` to start a fresh session.",
     );
   });
+
+  it.each([
+    {
+      payload: {
+        code: "account_cooldown",
+        error: "no account is ready outside the shared cooldown",
+        provider: "claude",
+        cooldownUntil: null,
+      },
+      path: "/sessions",
+      message:
+        "no account is ready outside the shared cooldown. Retry with --force-quota or spur auth clear-limit <accountId>.",
+    },
+    {
+      payload: {
+        code: "session_rate_limited",
+        error: "Session api-1 is rate limited",
+        sessionId: "api-1",
+        resetAt: null,
+      },
+      path: "/sessions/api-1/send",
+      message: "Session api-1 is rate limited. Retry with --force-quota.",
+    },
+  ])(
+    "formats a $payload.code refusal with the override hint",
+    async ({ payload, path, message }) => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo()), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 409 }));
+      const { postJson } = await loadClientModule();
+      await expect(postJson("/tmp/dist/cli.js", path, {}, "/tmp/spur.yaml")).rejects.toThrow(
+        message,
+      );
+    },
+  );
 });
 
 describe("client deadlines", () => {

@@ -1455,7 +1455,13 @@ export interface SessionRecord {
     paneLatched: boolean;
   };
   /** One continue ping per account change: key is `generation:effectiveAccountId`, written before the send. */
-  authChangePing?: { key: string; attempts: number; pinged: boolean };
+  authChangePing?: {
+    key: string;
+    attempts: number;
+    pinged: boolean;
+    /** Quota release has not completed its clear; no provider delivery has started. */
+    clearPending?: boolean;
+  };
   serverErrorAt?: string;
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
@@ -1597,7 +1603,9 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "authChangePing"
 > {
+  authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
@@ -1667,9 +1675,11 @@ export type DashboardOmittedField =
   | "preflightTokenUsage"
   | "errorSource"
   | "terminalSlotsCaptured"
-  | "snapshotNudge";
+  | "snapshotNudge"
+  | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
@@ -1780,6 +1790,8 @@ export interface SpawnSessionRequest {
   claudeAccountId?: string;
   subscriptions?: SubscribeSessionStatesRequest[];
   idempotencyKey?: string;
+  /** Human override: start on an account in quota cooldown and clear that cooldown. Never persisted. */
+  forceQuota?: boolean;
 }
 
 export interface SpawnSessionResponse extends SessionView {
@@ -1794,7 +1806,7 @@ export interface DurableSpawnReceipt {
 export interface DurableSpawnIntent {
   version: 1;
   phase: "queued" | "workspace_ready" | "launching" | "submitted";
-  request: Omit<SpawnSessionRequest, "attachments" | "configPath">;
+  request: Omit<SpawnSessionRequest, "attachments" | "configPath" | "forceQuota">;
   mode?: { name: string; skill: string };
   defaultBranch: string;
   preflightBatchId: string;
@@ -1838,6 +1850,8 @@ export interface SendMessageRequest {
   attachments?: SendMessageAttachment[];
   queue?: boolean;
   interrupt?: boolean;
+  /** Human override: clear the session usage limit before delivery. */
+  forceQuota?: boolean;
 }
 
 export interface TelegramBotIdentity {
@@ -2142,6 +2156,8 @@ export interface RestoreSessionRequest {
   restart?: boolean;
   force?: boolean;
   overrideTokenBudget?: boolean;
+  /** Human override: bind on an account in quota cooldown and clear that cooldown. */
+  forceQuota?: boolean;
 }
 
 export interface OpenPrActionRequiredPayload {
@@ -2180,6 +2196,22 @@ export interface IdempotencyKeyConflictPayload {
   error: string;
 }
 
+/** 409: every candidate account of the provider is in quota cooldown. */
+export interface AccountCooldownPayload {
+  code: "account_cooldown";
+  error: string;
+  provider: "claude" | "codex" | null;
+  cooldownUntil: string | null;
+}
+
+/** 409: the session is latched on a usage limit. */
+export interface SessionRateLimitedPayload {
+  code: "session_rate_limited";
+  error: string;
+  sessionId: string;
+  resetAt: string | null;
+}
+
 export interface RespawnSessionRequest {
   prompt?: string;
   attachments?: SendMessageAttachment[];
@@ -2189,6 +2221,8 @@ export interface RespawnSessionRequest {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort | null;
+  /** Human override: start on an account in quota cooldown and clear that cooldown. */
+  forceQuota?: boolean;
 }
 
 export interface HandoffSessionRequest {

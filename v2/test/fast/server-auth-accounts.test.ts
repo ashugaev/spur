@@ -289,4 +289,28 @@ describe("managed authorization HTTP boundary", () => {
     expect(response.status).toBe(200);
     expect(change).toHaveBeenCalledWith("agent-1", null, { reason: "manual", force: false });
   });
+
+  it("clear-limit clears the cooldown for humans, 403 for agents, 404 for unknown ids", async () => {
+    vi.spyOn(AuthAccounts.prototype, "read").mockReturnValue(account("claude"));
+    const clear = vi
+      .spyOn(AuthProxy.prototype, "clearCooldown")
+      .mockResolvedValue({ cleared: true, active: false });
+    const base = await fixture();
+    const send = (id: string, headers: Record<string, string>, body: object = {}) =>
+      fetch(`${base}/auth-accounts/${id}/clear-limit`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+    for (const headers of [{ "x-spur-origin": "mcp" }, { "x-spur-caller-session": "agent-1" }]) {
+      expect((await send("work", headers)).status).toBe(403);
+    }
+    expect(clear).not.toHaveBeenCalled();
+    expect((await send("work", { "x-spur-origin": "ui" }, { force: true })).status).toBe(400);
+    expect((await send("missing", { "x-spur-origin": "cli" })).status).toBe(404);
+    const response = await send("work", { "x-spur-origin": "ui" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ accountId: "work", cleared: true });
+    expect(clear).toHaveBeenCalledExactlyOnceWith("work", null);
+  });
 });

@@ -416,6 +416,8 @@ const authProxyLoginStatusMock: Mock = vi.fn();
 const authProxyCancelLoginMock: Mock = vi.fn();
 const authProxyRemoveAccountMock: Mock = vi.fn();
 const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
+const authProxyClearCooldownMock: Mock = vi.fn();
+const authProxyCooldownBlockedHandler: { current?: (accountId: string) => void } = {};
 
 interface TestAccount {
   id: string;
@@ -506,6 +508,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
     .mockReset()
     .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
   authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue({ cleared: false, active: false });
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -520,7 +523,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
+const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
 let TEST_HOME = join(TEST_DATA_DIR, "home");
@@ -645,9 +648,12 @@ vi.mock("../../src/auth-proxy.js", () => ({
       _configuration: unknown,
       _binaryPath: unknown,
       onRotated: (rotation: AuthRotation) => void,
+      onCooldownBlocked: (accountId: string) => void,
     ) {
       authProxyRotationHandler.current = onRotated;
+      authProxyCooldownBlockedHandler.current = onCooldownBlocked;
     }
+    clearCooldown = authProxyClearCooldownMock;
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
@@ -2427,6 +2433,8 @@ export {
   authProxyCancelLoginMock,
   authProxyRemoveAccountMock,
   authProxyRotationHandler,
+  authProxyClearCooldownMock,
+  authProxyCooldownBlockedHandler,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,
