@@ -101,6 +101,67 @@ describe("send CLI", () => {
     await parseSend(["send", "api-1", "hello"]);
 
     expect(outputText()).toContain("Queued message for api-1 (1 pending).");
+    expect(outputText()).not.toContain("Held behind");
+  });
+
+  const holdAt = "2026-03-18T10:05:00.000Z";
+  const typedHold = (): SessionView =>
+    baseSession({
+      queuedMessages: { messages: ["hello"], awaitingPrompt: true },
+      submitUnconfirmedAt: holdAt,
+      queuedMessageTyped: { message: "x", typedAt: holdAt },
+    });
+  const launchHoldLine = `Held behind the unconfirmed launch prompt sent at ${holdAt}; press Submit prompt in the web view to submit it.`;
+
+  it("prints the typed hold line after the queued line when a send is held", async () => {
+    postJsonMock.mockResolvedValue(typedHold());
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    const text = outputText();
+    expect(text).toContain("Queued message for api-1 (1 pending).");
+    expect(text).toContain(
+      `Held behind an unconfirmed message typed at ${holdAt}; press Submit prompt in the web view to submit it.`,
+    );
+    expect(text.indexOf("Queued message")).toBeLessThan(text.indexOf("Held behind"));
+  });
+
+  it("prints the launch hold line without a ceiling promise when no typed marker matches", async () => {
+    postJsonMock.mockResolvedValue(
+      baseSession({
+        queuedMessages: { messages: ["hello"], awaitingPrompt: true },
+        submitUnconfirmedAt: holdAt,
+      }),
+    );
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    expect(outputText()).toContain(launchHoldLine);
+    expect(outputText()).not.toContain("Retry/Dismiss");
+  });
+
+  it("treats a typed marker from an older send as a launch hold", async () => {
+    postJsonMock.mockResolvedValue(
+      baseSession({
+        queuedMessages: { messages: ["hello"], awaitingPrompt: true },
+        submitUnconfirmedAt: holdAt,
+        queuedMessageTyped: { message: "x", typedAt: "2026-03-18T10:00:00.000Z" },
+      }),
+    );
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    expect(outputText()).toContain(launchHoldLine);
+  });
+
+  it("keeps --json output equal to the raw SessionView while the queue is held", async () => {
+    const response = typedHold();
+    postJsonMock.mockResolvedValue(response);
+
+    await parseSend(["send", "api-1", "hello", "--json"]);
+
+    expect(JSON.parse(outputText())).toEqual(response);
+    expect(outputText()).not.toContain("Held behind");
   });
 
   it("prints the queued line with the exact pending count for N=2 (A1)", async () => {

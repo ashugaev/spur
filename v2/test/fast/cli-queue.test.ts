@@ -104,6 +104,54 @@ describe("queue CLI", () => {
     expect(postJsonMock).not.toHaveBeenCalled();
   });
 
+  const holdAt = "2026-03-18T10:05:00.000Z";
+  const typedHeld = () => ({
+    ...sessionWithQueue(["first"]),
+    submitUnconfirmedAt: holdAt,
+    queuedMessageTyped: { message: "x", typedAt: holdAt },
+  });
+
+  it("list prints the typed hold line above the entries", async () => {
+    getJsonMock.mockResolvedValue(typedHeld());
+
+    await parseQueue(["queue", "api-1", "list"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    const holdIndex = text.indexOf(`Held behind an unconfirmed message typed at ${holdAt}`);
+    expect(holdIndex).toBeGreaterThanOrEqual(0);
+    expect(holdIndex).toBeLessThan(text.indexOf("#1"));
+  });
+
+  it("list prints the launch hold line with an empty queue", async () => {
+    getJsonMock.mockResolvedValue({ ...sessionWithQueue([]), submitUnconfirmedAt: holdAt });
+
+    await parseQueue(["queue", "api-1", "list"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(text).toContain(`Held behind the unconfirmed launch prompt sent at ${holdAt}`);
+    expect(text).toContain("No queued messages for api-1.");
+  });
+
+  it("list prints no hold line without submitUnconfirmedAt", async () => {
+    getJsonMock.mockResolvedValue(sessionWithQueue(["first"]));
+
+    await parseQueue(["queue", "api-1", "list"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(text).toContain("first");
+    expect(text).not.toContain("Held behind");
+  });
+
+  it("list --json prints the raw session while held", async () => {
+    const response = typedHeld();
+    getJsonMock.mockResolvedValue(response);
+
+    await parseQueue(["queue", "api-1", "list", "--json"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(JSON.parse(text)).toEqual(response);
+  });
+
   it("rejects an index argument on list", async () => {
     await expect(parseQueue(["queue", "api-1", "list", "1", "--json"])).rejects.toThrow(
       "queue list does not accept an index",
