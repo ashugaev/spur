@@ -69,6 +69,18 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     refreshTmuxFleetSnapshot: async () => {},
     getFleetSessionRssBytes: async () => new Map<string, number>(),
     killTmuxSession: async () => externalEffects.block("killTmuxSession"),
+    tmuxPaneDead: async () => true,
+    getTmuxPanePresence: async () => ({ dead: true, unresponsive: false }),
+    captureTmuxPane: async () => null,
+    captureTmuxPaneOrEmpty: async () => "",
+    isProcessRunningInTmux: async () => false,
+    probeTmuxProcessMatch: async () => ({
+      alive: false,
+      matchedByName: false,
+      unresponsive: false,
+    }),
+    sidecarTmuxAlive: async () => false,
+    getSidecarTmuxPresence: async () => ({ present: false, unresponsive: false }),
     createTmuxSession: async () => externalEffects.block("createTmuxSession"),
     createTmuxCommandSession: async () => externalEffects.block("createTmuxCommandSession"),
     createTmuxSidecarSession: async () => externalEffects.block("createTmuxSidecarSession"),
@@ -109,13 +121,11 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
   class ContractSessionService extends actual.SessionService {
     constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
       super(...args);
-      // Installed before startServer starts background loops or scheduled sources.
-      vi.spyOn(
-        this as unknown as {
-          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
-        },
-        "sendWithAttempt",
-      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+      // Keep late wake callbacks blocked after vi.restoreAllMocks restores service spies.
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: async (_id: string, _request: SendMessageRequest): Promise<never> =>
+          externalEffects.block("sendWithAttempt"),
+      });
     }
 
     override async recoverManagedAuthorization(): Promise<void> {}
@@ -131,10 +141,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
-  "types.ts": "0e985117d4f4fd310522de104dfcf876981f8bc4c93837f5d41c02693dd29c9a",
+  "server.ts": "47800e5a151fd77e9c5975997e9d5b29c2b8e49e1ae004e81ad7258c3073850b",
+  "types.ts": "d11b1cc0cce3b1e40f01b79009fa38bbd88d301e56923f8874a033e8aa507c81",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "5bf0a11bce5819e410eeecf728cedef8a54b19b8ae50ad1936883c8b07a16112",
+  "session-service.ts": "76873144e0f54a3bfd6a74751100388b6570ecad677d5630a7efe20051eeb8af",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -147,6 +157,7 @@ const reviewedFingerprints = {
   "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
   "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
   "review-interface-consent.ts": "03fc56319c45e14e4685e169387ee96677487abf12aaea0ad8a313090cda7d3d",
+  "source-info-diagnostics.ts": "c090d43842d7517d67181d5404565bfcdf9e355fa7d4cd3a284e874f5ee2c802",
 };
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
@@ -181,9 +192,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(126);
+    expect(routes).toHaveLength(130);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(126);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(130);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
@@ -600,7 +611,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(126);
+      expect(page.total).toBe(130);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -647,7 +658,17 @@ describe("catalog examples at the real daemon router", () => {
       updatedAt: "2026-10-17T00:00:00.000Z",
       slots: { links: [{ label: "pr", url: "https://example.com/pull/42" }] },
     });
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    const server = await startServer(
+      configPath,
+      { info: () => undefined, warn: () => undefined },
+      {
+        sidecarSnapshot: async () => ({
+          ok: true,
+          byPid: new Map(),
+          byPgid: new Map(),
+        }),
+      },
+    );
     const request = (
       operationId: string,
       requestBody?: unknown,
@@ -672,6 +693,25 @@ describe("catalog examples at the real daemon router", () => {
     };
     return { server, request, configPath };
   }
+
+  it("keeps immediate delivery blocked after service spies are restored", async () => {
+    const { server } = await fixture();
+    try {
+      expect(externalEffects.calls).toEqual([]);
+      vi.restoreAllMocks();
+      expect(Object.getOwnPropertyDescriptor(server, "sendWithAttempt")).toMatchObject({
+        configurable: false,
+        writable: false,
+      });
+      await expect(
+        server.send("test-contract", { message: "Blocked contract delivery", queue: false }),
+      ).rejects.toThrow("Router contract attempted external effect: sendWithAttempt");
+      expect(externalEffects.calls).toEqual(["sendWithAttempt"]);
+      externalEffects.calls.pop();
+    } finally {
+      await server.stop();
+    }
+  });
 
   it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
     const { server, request } = await fixture();
@@ -918,6 +958,32 @@ describe("catalog examples at the real daemon router", () => {
         schedule: "0 1 1 1 *",
       });
       expect(await (await request("list_sessions")).json()).toEqual(sessionsBefore);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("executes Cron storage note, list, file and clear catalog requests", async () => {
+    const { server, request } = await fixture(true);
+    const params = { projectId: "test", triggerId: "audit" };
+    try {
+      const saved = await request("update_cron_storage_note", { note: "carry over" }, params);
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject({ note: "carry over", files: [] });
+      expect(await (await request("get_cron_storage", undefined, params)).json()).toMatchObject({
+        note: "carry over",
+      });
+      const file = await request("get_cron_storage_file", undefined, {
+        ...params,
+        path: "note.md",
+      });
+      expect(file.status).toBe(200);
+      expect(await file.text()).toBe("carry over");
+      expect((await request("clear_cron_storage", undefined, params)).status).toBe(200);
+      expect(await (await request("get_cron_storage", undefined, params)).json()).toMatchObject({
+        note: "",
+        noteUpdatedAt: null,
+      });
     } finally {
       await server.stop();
     }
