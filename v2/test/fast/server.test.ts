@@ -12,13 +12,18 @@ import { writeSession } from "../../src/metadata.js";
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
 import { startServer, type StartedServer } from "../../src/server.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
+import { AuthProxy } from "../../src/auth-proxy.js";
+import { PrAlertOwnerRequestError } from "../../src/pr-alert-owner.js";
 import { TodoEmptyLedgerError, TodoOpenWorkError } from "../../src/todo.js";
 import {
   buildForeignAgentProcessMessage,
   ForeignAgentProcessError,
+  IdempotencyKeyConflictError,
+  InvalidIdempotencyKeyError,
   LaunchPromptPendingError,
   OpenPrActionRequiredError,
   QueueDeliveryInFlightError,
+  RateLimitClearError,
   SessionEndedError,
   SessionNotReopenableError,
   SessionNotRestorableError,
@@ -30,7 +35,12 @@ import {
   SpawnBatchConflictError,
   SessionService,
 } from "../../src/session-service.js";
-import type { SessionRecord, SessionView, SidecarStopView } from "../../src/types.js";
+import type {
+  SessionRecord,
+  SessionView,
+  SidecarStopView,
+  SpawnSessionResponse,
+} from "../../src/types.js";
 import {
   type ConfigRegistryFile,
   readConfigRegistryFile,
@@ -39,6 +49,116 @@ import {
 import { findFreePort, startOnFreePort } from "../helpers/common.js";
 
 describe("startServer", () => {
+  it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
+    const port = await findFreePort();
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const clear = vi.spyOn(SessionService.prototype, "clearRateLimit").mockResolvedValue({
+      sessionId: "api-1",
+      state: "waiting",
+      deliveryScheduled: false,
+    });
+    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    try {
+      const url = `http://127.0.0.1:${port}/sessions/api-1/rate-limit/clear`;
+      const denied = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-caller-session": "agent-1" },
+        body: JSON.stringify({ force: true }),
+      });
+      expect(denied.status).toBe(403);
+      expect(clear).not.toHaveBeenCalled();
+      const deniedMcp = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "mcp" },
+        body: JSON.stringify({ force: true }),
+      });
+      expect(deniedMcp.status).toBe(403);
+      expect(clear).not.toHaveBeenCalled();
+      const accepted = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "cli" },
+        body: JSON.stringify({ force: true }),
+      });
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({
+        sessionId: "api-1",
+        state: "waiting",
+        deliveryScheduled: false,
+      });
+      expect(clear).toHaveBeenCalledWith("api-1", true, "cli");
+      clear.mockRejectedValueOnce(
+        new RateLimitClearError(
+          "Quota exhausted; reset 2026-03-18T11:00:00Z",
+          "2026-03-18T11:00:00Z",
+        ),
+      );
+      const exhausted = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(exhausted.status).toBe(409);
+      expect(await exhausted.json()).toEqual({
+        error: "Quota exhausted; reset 2026-03-18T11:00:00Z",
+        resetAt: "2026-03-18T11:00:00Z",
+      });
+    } finally {
+      await server.stop();
+      clear.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it.each([
+    { method: "spawn", path: "/sessions", kind: "invalid", status: 400 },
+    { method: "spawnInBackground", path: "/sessions/background", kind: "conflict", status: 409 },
+  ] as const)(
+    "PR alert ownership HTTP $status at $path preserves native intent and error payload",
+    async ({ method, path, kind, status }) => {
+      const root = await mkdtemp(join(tmpdir(), "spur-pr-alert-http-"));
+      const port = await findFreePort();
+      const configPath = join(root, "spur.yaml");
+      await mkdir(join(root, "repo"));
+      await writeFile(
+        configPath,
+        [
+          "server:",
+          "  host: 127.0.0.1",
+          `  port: ${port}`,
+          `dataDir: ${join(root, "data")}`,
+          `worktreeDir: ${join(root, "worktrees")}`,
+          "projects:",
+          "  demo:",
+          `    path: ${join(root, "repo")}`,
+        ].join("\n"),
+      );
+      const error = new PrAlertOwnerRequestError(kind, "owner admission rejected");
+      const spawn = vi.spyOn(SessionService.prototype, method).mockRejectedValue(error);
+      let server: StartedServer | undefined;
+      try {
+        server = await startServer(configPath);
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ project: "demo", prompt: "owner", prAlertOwner: true }),
+        });
+        expect(response.status).toBe(status);
+        expect(await response.json()).toEqual({
+          code: `pr_alert_owner_${kind}`,
+          error: error.message,
+        });
+        expect(spawn.mock.calls[0]?.[0]).toMatchObject({ prAlertOwner: true });
+      } finally {
+        spawn.mockRestore();
+        await server?.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
   it("wires source attachment preparation to the requested session", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-source-preparation-"));
     const port = await findFreePort();
@@ -209,6 +329,7 @@ describe("startServer", () => {
         expect(serviceSpy).toHaveBeenCalledWith(
           ...(operation === "spawn" ? [] : ["demo-1"]),
           expect.objectContaining({ reasoningEffort: "ultra" }),
+          ...(operation === "spawn" ? [{ acceptQueued: true }] : []),
           ...(operation === "handoff" ? [undefined] : []),
         );
       } finally {
@@ -764,10 +885,10 @@ describe("startServer", () => {
   });
 
   it.each([
-    { enabled: false, status: 404 },
+    { enabled: false, status: 400 },
     { enabled: true, status: 400 },
   ])(
-    "POST /sessions/:id/switch-auth gate with authRotation.switchAuth=$enabled returns $status",
+    "POST /sessions/:id/switch-auth validates accounts with legacy menu=$enabled",
     async ({ enabled, status }) => {
       const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
       const repoDir = join(root, "repo");
@@ -808,59 +929,139 @@ describe("startServer", () => {
     },
   );
 
-  it("returns 429 naming the cap and live count when spawn is denied by the admission cap", async () => {
-    const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
-    const repoDir = join(root, "repo");
-    const dataDir = join(root, "data");
-    const worktreeDir = join(root, "worktrees");
-    const port = await findFreePort();
-    await mkdir(repoDir, { recursive: true });
-    const configPath = join(root, "spur.yaml");
-    await writeFile(
-      configPath,
-      [
-        "server:",
-        "  host: 127.0.0.1",
-        `  port: ${port}`,
-        `dataDir: ${dataDir}`,
-        `worktreeDir: ${worktreeDir}`,
-        "projects:",
-        "  demo:",
-        `    path: ${repoDir}`,
-      ].join("\n"),
-      "utf8",
-    );
+  it.each([
+    { route: "/sessions", pressure: "cap" },
+    { route: "/sessions/background", pressure: "cap" },
+    { route: "/sessions", pressure: "memory" },
+    { route: "/sessions/background", pressure: "memory" },
+  ] as const)(
+    "resource spawn queue HTTP: $route accepts under $pressure pressure",
+    async ({ route, pressure }) => {
+      const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
+      const repoDir = join(root, "repo");
+      const dataDir = join(root, "data");
+      const worktreeDir = join(root, "worktrees");
+      const port = await findFreePort();
+      await mkdir(repoDir, { recursive: true });
+      const configPath = join(root, "spur.yaml");
+      await writeFile(
+        configPath,
+        [
+          "server:",
+          "  host: 127.0.0.1",
+          `  port: ${port}`,
+          `dataDir: ${dataDir}`,
+          `worktreeDir: ${worktreeDir}`,
+          "admission:",
+          "  maxLiveSessions: 1",
+          "  memoryGuard:",
+          "    enforce: true",
+          "    shedEnabled: false",
+          "    minAvailableBytes: 1073741824",
+          "    minFreeSwapBytes: 0",
+          "    admissionFloorBytes: 4294967296",
+          "    shedCriticalFloorBytes: 1073741824",
+          "projects:",
+          "  demo:",
+          `    path: ${repoDir}`,
+        ].join("\n"),
+        "utf8",
+      );
 
-    const { SessionAdmissionDeniedError } = await import("../../src/session-service.js");
-    const originalSpawn = SessionService.prototype.spawn;
-    let server: Awaited<ReturnType<typeof startServer>> | undefined;
-    try {
-      SessionService.prototype.spawn = async function mockSpawn() {
-        throw new SessionAdmissionDeniedError(
-          'Cannot spawn session for project "demo": at the global cap of 2 live sessions (2 live now). Stop one of: demo-1 (demo).',
-          "cap",
-        );
-      };
-
-      server = await startServer(configPath, {
-        info: () => undefined,
-        warn: () => undefined,
+      const memorySpy = vi.spyOn(hostMemory, "readHostMemory").mockReturnValue({
+        totalBytes: 64_000_000_000,
+        availableBytes: pressure === "memory" ? 0 : 32_000_000_000,
+        swapTotalBytes: 8_000_000_000,
+        swapFreeBytes: 8_000_000_000,
       });
+      const cgroupSpy = vi.spyOn(hostMemory, "readCgroupMemorySnapshot").mockReturnValue(null);
+      const pressureSpy = vi.spyOn(hostMemory, "readCgroupPressure").mockReturnValue(null);
+      let server: StartedServer | undefined;
+      try {
+        server = await startServer(configPath, {
+          info: () => undefined,
+          warn: () => undefined,
+        });
+        if (pressure === "cap") {
+          writeSession(dataDir, {
+            id: "demo-occupied",
+            project: "demo",
+            agent: "claude",
+            prompt: "occupy the cap",
+            branch: "main",
+            worktree: false,
+            worktreePath: repoDir,
+            tmuxSession: "demo-occupied",
+            launchCommand: "claude",
+            status: "running",
+            createdAt: "2026-04-15T00:00:00.000Z",
+            updatedAt: "2026-04-15T00:00:00.000Z",
+          });
+        }
 
-      const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ project: "demo", prompt: "hello" }),
-      });
-      expect(response.status).toBe(429);
-      const body = (await response.json()) as { error: string };
-      expect(body.error).toContain("2");
-      expect(body.error).toContain("cap");
-    } finally {
-      SessionService.prototype.spawn = originalSpawn;
-      await server?.stop();
-    }
-  });
+        const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            project: "demo",
+            prompt: "hello",
+            branch: "feature/queued",
+            model: "opus",
+          }),
+          signal: AbortSignal.timeout(3_000),
+        });
+        expect(response.status).toBe(201);
+        const body = (await response.json()) as SessionView;
+        expect(body).toMatchObject({
+          id: expect.stringMatching(/^demo-/),
+          project: "demo",
+          prompt: "hello",
+          branch: "feature/queued",
+          model: "opus",
+          status: "spawning",
+          launchCommand: "",
+          runtimeAlive: false,
+          workspaceExists: false,
+        });
+        expect(fs.existsSync(body.worktreePath)).toBe(false);
+        const headroom = await fetch(`http://127.0.0.1:${port}/headroom`);
+        expect(await headroom.json()).toMatchObject({
+          live: { count: pressure === "cap" ? 1 : 0 },
+          projectedRoom: pressure === "cap" ? 0 : 1,
+        });
+        expect(
+          readEventLog(dataDir).filter((entry) => entry.event === "session.spawn.failed"),
+        ).toEqual([]);
+
+        for (const invalid of [
+          { request: { project: "missing" }, error: /Unknown project/ },
+          { request: { mode: "missing" }, error: /Unknown mode/ },
+          { request: { branch: "" }, error: /branch must be a non-empty string/ },
+        ]) {
+          const invalidResponse = await fetch(`http://127.0.0.1:${port}${route}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ project: "demo", prompt: "invalid", ...invalid.request }),
+            signal: AbortSignal.timeout(3_000),
+          });
+          expect(invalidResponse.status).toBeGreaterThanOrEqual(400);
+          expect(invalidResponse.status).not.toBe(429);
+          expect(await invalidResponse.json()).toMatchObject({
+            error: expect.stringMatching(invalid.error),
+          });
+        }
+      } finally {
+        try {
+          await server?.stop();
+        } finally {
+          memorySpy.mockRestore();
+          cgroupSpy.mockRestore();
+          pressureSpy.mockRestore();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 
   it("flushes a pending collapsed warn before the final daemon.stopped log", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
@@ -1181,7 +1382,7 @@ describe("startServer", () => {
     );
 
     const originalList = SessionService.prototype.list;
-    const calls: Array<{ includeCompleted?: boolean; view?: "full" | "dashboard" }> = [];
+    const calls: Array<Parameters<SessionService["list"]>[0]> = [];
     SessionService.prototype.list = async function mockList(options = {}) {
       calls.push(options);
       return [
@@ -1226,15 +1427,37 @@ describe("startServer", () => {
       const dashboardResponse = await fetch(`http://127.0.0.1:${port}/sessions?view=dashboard`);
       expect(dashboardResponse.status).toBe(200);
       await expect(dashboardResponse.json()).resolves.toMatchObject([{ id: "demo-done" }]);
+
+      const query = new URLSearchParams({ includeCompleted: "1" });
+      query.append("link", "BOARD-TASK=https://example.com/task?a=b");
+      query.append("link", "board-role");
+      const filteredResponse = await fetch(`http://127.0.0.1:${port}/sessions?${query}`);
+      expect(filteredResponse.status).toBe(200);
+      expect(await filteredResponse.json()).toMatchObject([{ id: "demo-done" }]);
+      for (const invalid of ["board-role=reviewer", "=https://example.com/role", "board-role="]) {
+        const invalidResponse = await fetch(
+          `http://127.0.0.1:${port}/sessions?${new URLSearchParams({ link: invalid })}`,
+        );
+        expect(invalidResponse.status).toBe(400);
+      }
     } finally {
       SessionService.prototype.list = originalList;
       await server.stop();
     }
 
     expect(calls).toEqual([
-      { includeCompleted: false, view: "full", signal: expect.any(AbortSignal) },
-      { includeCompleted: true, view: "full", signal: expect.any(AbortSignal) },
-      { includeCompleted: false, view: "dashboard", signal: expect.any(AbortSignal) },
+      { includeCompleted: false, view: "full", links: [], signal: expect.any(AbortSignal) },
+      { includeCompleted: true, view: "full", links: [], signal: expect.any(AbortSignal) },
+      { includeCompleted: false, view: "dashboard", links: [], signal: expect.any(AbortSignal) },
+      {
+        includeCompleted: true,
+        view: "full",
+        links: [
+          { label: "board-task", url: "https://example.com/task?a=b" },
+          { label: "board-role" },
+        ],
+        signal: expect.any(AbortSignal),
+      },
     ]);
   });
 
@@ -2290,15 +2513,74 @@ describe("startServer", () => {
       });
 
       expect(spawnArgs).toHaveLength(1);
-      // Options (2nd argument) carry the internal origin; the HTTP route passes none.
-      expect(spawnArgs[0]?.[1]).toBeUndefined();
+      // The HTTP route opts into queue receipts without forwarding source-only metadata.
+      expect(spawnArgs[0]?.[1]).toEqual({ acceptQueued: true });
     } finally {
       SessionService.prototype.spawn = originalSpawn;
       await server?.stop();
     }
   });
 
-  it("routes POST /sessions/background to background spawn", async () => {
+  it("resource spawn queue HTTP: healthy foreground waits for its launched result", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
+    const repoDir = join(root, "repo");
+    const port = await findFreePort();
+    await mkdir(repoDir, { recursive: true });
+    const configPath = join(root, "spur.yaml");
+    await writeFile(
+      configPath,
+      [
+        "server:",
+        "  host: 127.0.0.1",
+        `  port: ${port}`,
+        `dataDir: ${join(root, "data")}`,
+        `worktreeDir: ${join(root, "worktrees")}`,
+        "projects:",
+        "  demo:",
+        `    path: ${repoDir}`,
+      ].join("\n"),
+    );
+    const launched = { id: "demo-1", status: "running" } as SessionView;
+    let resolveLaunch!: (session: SessionView) => void;
+    const launch = new Promise<SessionView>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const spawnSpy = vi.spyOn(SessionService.prototype, "spawn").mockReturnValue(launch);
+    const backgroundSpy = vi.spyOn(SessionService.prototype, "spawnInBackground");
+    let server: StartedServer | undefined;
+    try {
+      server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+      let acknowledged = false;
+      const response = fetch(`http://127.0.0.1:${port}/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project: "demo", prompt: "hello" }),
+        signal: AbortSignal.timeout(3_000),
+      }).then((result) => {
+        acknowledged = true;
+        return result;
+      });
+      await vi.waitFor(() => expect(spawnSpy).toHaveBeenCalledOnce());
+      expect(spawnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ project: "demo", prompt: "hello" }),
+        { acceptQueued: true },
+      );
+      expect(acknowledged).toBe(false);
+      expect(backgroundSpy).not.toHaveBeenCalled();
+      resolveLaunch(launched);
+      const result = await response;
+      expect(result.status).toBe(201);
+      expect(await result.json()).toMatchObject(launched);
+    } finally {
+      resolveLaunch(launched);
+      spawnSpy.mockRestore();
+      backgroundSpy.mockRestore();
+      await server?.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resource spawn queue HTTP: routes POST /sessions/background to background spawn", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
@@ -2420,6 +2702,70 @@ describe("startServer", () => {
       await server.stop();
     }
   });
+
+  it.each([
+    ["/sessions", "foreground"],
+    ["/sessions/background", "background"],
+  ] as const)(
+    "idempotency HTTP at %s: 201 replayed, 409 idempotency_key_conflict, 400 invalid key",
+    async (route, delivery) => {
+      const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
+      const repoDir = join(root, "repo");
+      const port = await findFreePort();
+      await mkdir(repoDir, { recursive: true });
+      const configPath = join(root, "spur.yaml");
+      await writeFile(
+        configPath,
+        [
+          "server:",
+          "  host: 127.0.0.1",
+          `  port: ${port}`,
+          `dataDir: ${join(root, "data")}`,
+          `worktreeDir: ${join(root, "worktrees")}`,
+          "projects:",
+          "  demo:",
+          `    path: ${repoDir}`,
+        ].join("\n"),
+        "utf8",
+      );
+      const spawnFromRequest = vi
+        .spyOn(SessionService.prototype, "spawnFromRequest")
+        .mockResolvedValueOnce({ id: "demo-1", replayed: true } as SpawnSessionResponse)
+        .mockRejectedValueOnce(new IdempotencyKeyConflictError("different request", "demo-1"))
+        .mockRejectedValueOnce(new InvalidIdempotencyKeyError("bad key"));
+      const server = await startServer(configPath, {
+        info: () => undefined,
+        warn: () => undefined,
+      });
+      try {
+        const post = () =>
+          fetch(`http://127.0.0.1:${port}${route}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ project: "demo", prompt: "ship it", idempotencyKey: "k" }),
+          });
+        const replayed = await post();
+        expect(replayed.status).toBe(201);
+        await expect(replayed.json()).resolves.toMatchObject({ id: "demo-1", replayed: true });
+        const conflict = await post();
+        expect(conflict.status).toBe(409);
+        await expect(conflict.json()).resolves.toEqual({
+          code: "idempotency_key_conflict",
+          sessionId: "demo-1",
+          error: "different request",
+        });
+        expect((await post()).status).toBe(400);
+        expect(spawnFromRequest).toHaveBeenCalledTimes(3);
+        expect(spawnFromRequest).toHaveBeenCalledWith(
+          expect.objectContaining({ project: "demo", idempotencyKey: "k" }),
+          delivery,
+        );
+      } finally {
+        spawnFromRequest.mockRestore();
+        await server.stop();
+      }
+    },
+  );
 
   it("routes backlog list through the session service", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
@@ -3899,6 +4245,9 @@ describe("startServer", () => {
       "utf8",
     );
 
+    const state = vi
+      .spyOn(AuthProxy.prototype, "getState")
+      .mockResolvedValue({ accounts: [], sessions: [] });
     const server = await startServer(configPath, {
       info: () => undefined,
       warn: () => undefined,
@@ -3929,9 +4278,10 @@ describe("startServer", () => {
       });
       expect(response.status).toBe(409);
       await expect(response.json()).resolves.toMatchObject({
-        error: expect.stringContaining("in use by 1 running session"),
+        error: expect.stringContaining("in use by a running session"),
       });
     } finally {
+      state.mockRestore();
       await server.stop();
     }
   });
@@ -3960,6 +4310,7 @@ describe("startServer", () => {
     );
 
     // Stub the login pane so the route mapping is tested without spawning tmux.
+    const configure = vi.spyOn(AuthProxy.prototype, "configure").mockResolvedValue();
     const startLoginSpy = vi
       .spyOn(SessionService.prototype, "startAccountLogin")
       .mockResolvedValue({ loginTmuxSession: "claude-login-test" });
@@ -3980,10 +4331,15 @@ describe("startServer", () => {
         loginTmuxSession: string;
       };
       expect(payload.loginTmuxSession).toBe("claude-login-test");
-      expect(payload.account).toMatchObject({ label: "work", authenticated: false });
+      expect(payload.account).toMatchObject({
+        label: "New Claude account",
+        authenticated: false,
+      });
       expect(payload.account.id).toEqual(expect.any(String));
       expect(payload.account).not.toHaveProperty("configDir");
+      expect(payload.account).not.toHaveProperty("identity");
     } finally {
+      configure.mockRestore();
       startLoginSpy.mockRestore();
       await server.stop();
     }

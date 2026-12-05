@@ -102,6 +102,26 @@ describe("user-action logging (server)", () => {
     expect(readUserActionLog(dataDir)).toHaveLength(0);
   });
 
+  it("does not log store document writes", async () => {
+    const { port, dataDir, stop } = await bootServer();
+    await mkdir(join(dataDir, "pages", "films"), { recursive: true });
+    try {
+      const base = `http://127.0.0.1:${port}/stores/page%3Afilms`;
+      const init = { headers: { "content-type": "application/json", "x-spur-origin": "ui" } };
+      const add = await fetch(`${base}/docs/notes`, {
+        ...init,
+        method: "POST",
+        body: JSON.stringify({ data: { text: "hi" } }),
+      });
+      expect(add.status).toBe(201);
+      const query = await fetch(`${base}/query/notes`, { ...init, method: "POST", body: "{}" });
+      expect(query.status).toBe(200);
+    } finally {
+      await stop();
+    }
+    expect(readUserActionLog(dataDir)).toHaveLength(0);
+  });
+
   it("logs an unrecognized mutating route as action unknown", async () => {
     const { port, dataDir, stop } = await bootServer();
     try {
@@ -144,5 +164,34 @@ describe("user-action logging (server)", () => {
     } finally {
       await stop();
     }
+  });
+
+  it("does not log a handoff request carrying a caller session", async () => {
+    const { port, dataDir, stop } = await bootServer();
+    const url = `http://127.0.0.1:${port}/sessions/demo-1/handoff`;
+    try {
+      const agent = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-spur-origin": "cli",
+          "x-spur-caller-session": "demo-1",
+        },
+        body: JSON.stringify({ agent: "codex" }),
+      });
+      expect(agent.ok).toBe(false);
+      expect(readUserActionLog(dataDir)).toHaveLength(0);
+      const human = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "cli" },
+        body: JSON.stringify({ agent: "codex" }),
+      });
+      expect(human.status).toBeGreaterThanOrEqual(400);
+    } finally {
+      await stop();
+    }
+    expect(readUserActionLog(dataDir)).toMatchObject([
+      { action: "session.handoff", actor: "user" },
+    ]);
   });
 });

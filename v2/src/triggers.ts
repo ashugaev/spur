@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
+import { allowsPrAlertBatch, isPrAlertEvent } from "./pr-alert-owner.js";
 import { renderSpawnPrompt } from "./prompt-template.js";
 import { logSpurEvent, logUserInputEvent, type SpurLogEntry } from "./event-log.js";
 import {
@@ -11,6 +12,7 @@ import {
 } from "./send-batches.js";
 import {
   deletePendingSendBatch,
+  readSession,
   readPendingSpawnWork,
   writePendingSpawnWork,
   deletePendingSpawnWork,
@@ -57,6 +59,7 @@ interface TriggerLogger {
 
 export interface TriggerGroupController {
   stop(): Promise<void>;
+  nudgeSession(sessionId: string): void;
 }
 
 interface StartConfiguredTriggersDeps {
@@ -72,6 +75,9 @@ interface StartConfiguredTriggersDeps {
   // dozens of fixtures build `sessionService` as `as never` and would pass
   // typecheck while throwing "is not a function" at runtime.
   memoryHoldEngaged?: () => boolean;
+  // Owner notice for a dropped send trigger; same optional-dep shape as
+  // `memoryHoldEngaged`, default no-op.
+  noticeBlockedTrigger?: (sessionId: string, triggerId: string) => void;
 }
 
 interface PendingBatch {
@@ -107,7 +113,7 @@ type DeliveryOutcome =
   | { status: "failed"; error: string };
 
 type WorkItemLifecycleBaseDraft = WorkItemEventData & {
-  autoComplete: boolean;
+  autoClose: boolean;
   createdAt: string;
 };
 
@@ -161,7 +167,10 @@ function isWorkItemEventData(data: unknown): data is WorkItemEventData {
   );
 }
 
-function isSendTriggerAllowed(session: SessionView, triggerId: string): boolean {
+function isSendTriggerAllowed(
+  session: Pick<SessionView, "allowedTriggers">,
+  triggerId: string,
+): boolean {
   if (session.allowedTriggers === undefined) {
     return true;
   }
@@ -170,11 +179,11 @@ function isSendTriggerAllowed(session: SessionView, triggerId: string): boolean 
 
 function createWorkItemLifecycleBase(
   workItemData: WorkItemEventData,
-  autoComplete: boolean,
+  autoClose: boolean,
 ): WorkItemLifecycleBaseDraft {
   return {
     ...workItemData,
-    autoComplete,
+    autoClose,
     createdAt: new Date().toISOString(),
   };
 }
@@ -223,7 +232,7 @@ async function shouldClaimWorkItemSpawn(
   triggerId: string,
   sourceId: string,
   workItemData: WorkItemEventData,
-  autoComplete: boolean,
+  autoClose: boolean,
   spawnWorkId?: string,
 ): Promise<WorkItemSuppressed | null> {
   const existing = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
@@ -269,7 +278,7 @@ async function shouldClaimWorkItemSpawn(
   }
 
   recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-    ...createWorkItemLifecycleBase(workItemData, autoComplete),
+    ...createWorkItemLifecycleBase(workItemData, autoClose),
     state: "pending",
     ...(spawnWorkId !== undefined ? { spawnWorkId } : {}),
   });
@@ -284,7 +293,7 @@ async function runSpawnTrigger(
   sourceId: string,
   eventName: string,
   blocks: TriggerSpawnBlockConfig[],
-  autoComplete: boolean | undefined,
+  autoClose: boolean | undefined,
   restrictWrites: boolean | undefined,
   allowedTriggers: string[] | undefined,
   deskGroup: boolean | undefined,
@@ -315,7 +324,7 @@ async function runSpawnTrigger(
     WORK_ITEM_NEW_EVENT_NAMES.has(eventName) && isWorkItemEventData(eventData) ? eventData : null;
 
   try {
-    if (autoComplete && !workItemData) {
+    if (autoClose && !workItemData) {
       throw new Error(`Cannot auto-complete ${eventName}: incompatible work-item payload`);
     }
     if (workItemData && work.nextBlockIndex > 0) {
@@ -333,7 +342,7 @@ async function runSpawnTrigger(
         triggerId,
         sourceId,
         workItemData,
-        autoComplete === true,
+        autoClose === true,
         work.workId,
       );
       if (suppressed) {
@@ -411,14 +420,21 @@ async function runSpawnTrigger(
         if (!queue.current()) return;
         const birthKey = `${work.workId}:${blockIndex}`;
         let session: SessionView;
+        let spawnFailure: { error: unknown } | undefined;
         try {
           session = await service.spawn(spawnRequest, { triggerBirthKey: birthKey });
         } catch (error) {
           const birth = service.getTriggerBirth(projectId, birthKey, spawnRequest);
           if (!birth) throw error;
+          spawnFailure = { error };
           session = await service.get(birth.id);
         }
         if (!queue.current()) return;
+        const birth = service.getTriggerBirth(projectId, birthKey, spawnRequest);
+        if (session.status === "killed" || birth?.status === "killed") {
+          if (spawnFailure) throw spawnFailure.error;
+          throw new Error(`Spawn cancelled for ${session.id}`);
+        }
         work.blocks[blockIndex] = { birthKey, state: "succeeded", sessionId: session.id };
         work.nextBlockIndex = blockIndex + 1;
         work.lastSessionId = session.id;
@@ -429,7 +445,7 @@ async function runSpawnTrigger(
         if (!queue.save()) return;
         if (workItemData) {
           recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-            ...createWorkItemLifecycleBase(workItemData, autoComplete === true),
+            ...createWorkItemLifecycleBase(workItemData, autoClose === true),
             state: "running",
             sessionId: session.id,
           });
@@ -472,7 +488,7 @@ async function runSpawnTrigger(
         if (!queue.save()) return;
         if (workItemData && work.lastSessionId === undefined) {
           recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-            ...createWorkItemLifecycleBase(workItemData, autoComplete === true),
+            ...createWorkItemLifecycleBase(workItemData, autoClose === true),
             state: "failed",
             error: message,
           });
@@ -516,7 +532,7 @@ async function runSpawnTrigger(
       (claim === undefined || (claim.state === "pending" && claim.spawnWorkId === work.workId))
     ) {
       recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-        ...createWorkItemLifecycleBase(workItemData, autoComplete === true),
+        ...createWorkItemLifecycleBase(workItemData, autoClose === true),
         state: "failed",
         error: message,
       });
@@ -535,7 +551,7 @@ async function runSpawnTrigger(
   }
 }
 
-async function runWorkItemAutoCompleteTrigger(
+async function runWorkItemAutoCloseTrigger(
   dataDir: string,
   service: SessionService,
   projectId: string,
@@ -547,7 +563,7 @@ async function runWorkItemAutoCompleteTrigger(
   const now = Date.now();
 
   for (const lifecycle of lifecycles.values()) {
-    if (lifecycle.state !== "running" || !lifecycle.autoComplete) {
+    if (lifecycle.state !== "running" || !lifecycle.autoClose) {
       continue;
     }
     const createdAt = Date.parse(lifecycle.createdAt);
@@ -592,7 +608,10 @@ async function runWorkItemAutoCompleteTrigger(
         });
         continue;
       }
-      if (session.status !== "running" || session.state !== "waiting") {
+      if (
+        session.status !== "running" ||
+        (session.state !== "waiting" && session.state !== "completed")
+      ) {
         continue;
       }
 
@@ -663,7 +682,10 @@ function sendWindowMs(batch: SendBatch): number {
 function isDeliverableState(session: SessionView, windowMs: number): boolean {
   return (
     session.state === "stale" ||
-    (session.state === "waiting" && isIdleEnoughToReceive(session.lastActivityAt, windowMs))
+    ((session.state === "waiting" ||
+      session.state === "completed" ||
+      (session.state === "needs_input" && session.stateSource === "task_status")) &&
+      isIdleEnoughToReceive(session.lastActivityAt, windowMs))
   );
 }
 
@@ -845,6 +867,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const logger = deps.logger ?? DEFAULT_TRIGGER_LOGGER;
   const autoPing = deps.autoPing;
   const memoryHoldEngaged = deps.memoryHoldEngaged ?? (() => false);
+  const noticeBlockedTrigger = deps.noticeBlockedTrigger ?? (() => {});
   const unsubscribers: Array<() => void> = [];
   const inFlight = new Set<Promise<void>>();
   const pendingBatches = new Map<string, PendingBatch>();
@@ -854,9 +877,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   const tickFlushQueued = new Set<string>();
   const routeLeases = new Map<string, string>();
   const loggedSuppressions = new Map<string, Set<string>>();
-  const autoCompleteChecks: Array<() => void> = [];
+  const autoCloseChecks: Array<() => void> = [];
   let flushTimer: NodeJS.Timeout | null = null;
-  let autoCompleteTimer: NodeJS.Timeout | null = null;
+  let autoCloseTimer: NodeJS.Timeout | null = null;
   let stopped = false;
   const interactiveFlushTimers = new Set<NodeJS.Timeout>();
 
@@ -902,6 +925,29 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       clearInterval(flushTimer);
       flushTimer = null;
     }
+    return true;
+  };
+
+  const dropWrongPrAlertTarget = (
+    queueKey: string,
+    batch: PendingBatch,
+    session: SessionView,
+  ): boolean => {
+    if (
+      !isPrAlertEvent(batch.eventName) ||
+      allowsPrAlertBatch(deps.config.dataDir, session, batch.batch.serialize())
+    )
+      return false;
+    clearBatch(queueKey, batch);
+    logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
+      level: "warn",
+      sessionId: session.id,
+      projectId: batch.projectId,
+      sourceId: batch.sourceId,
+      triggerId: batch.triggerId,
+      message: "Dropped PR alert after its owner or PR binding changed",
+      details: { reason: "pr_alert_owner_changed" },
+    });
     return true;
   };
 
@@ -1225,14 +1271,65 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         ...submission.muteGrant(),
       });
       submission.attachHandle(handle);
+      let accepted = false;
+      let denied = false;
+      const allowDelivery = () => {
+        const current = readSession(deps.config.dataDir, submission.sessionId) ?? session;
+        const allowed =
+          isSendTriggerAllowed(current, batch.triggerId) &&
+          allowsPrAlertBatch(deps.config.dataDir, current, submission.serialize());
+        if (!allowed) denied = true;
+        return allowed;
+      };
       const delivery = deps.sessionService.deliver(submission.sessionId, submission.format(), {
         interrupt,
         sensitive: true,
+        ...(isPrAlertEvent(batch.eventName)
+          ? {
+              allowDelivery,
+              observeDelivery: (stage: "input-started" | "accepted") => {
+                if (stage === "accepted") accepted = true;
+              },
+            }
+          : {}),
       });
       return {
         run: async (): Promise<DeliveryOutcome> => {
           try {
-            await delivery;
+            try {
+              await delivery;
+            } catch (error) {
+              if (!isPrAlertEvent(batch.eventName) || !denied) throw error;
+            }
+            if (isPrAlertEvent(batch.eventName) && !accepted && (!allowDelivery() || denied)) {
+              return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
+                const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
+                if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
+                if (conflictClaims.length > 0) autoPing.refundMergeConflict(batch.routeFingerprint);
+                if (latest.revision !== claimedRevision) {
+                  const latestBatch = restoreSendBatch(latest.batch);
+                  if (!latestBatch) return { status: "suppressed" };
+                  batch.batch = latestBatch;
+                  batch.retryAccounting = reconcileRetryAccounting(
+                    latestBatch,
+                    latest.retryAccounting ?? [],
+                  );
+                  claimed = { ...latest, claim: latest.claim };
+                  claimedRevision = latest.revision ?? 0;
+                  refundSubmitted();
+                  persistResult();
+                } else if (
+                  deletePendingSendBatchConditional(deps.config.dataDir, {
+                    workId: batch.workId,
+                    claimId,
+                    revision: claimedRevision,
+                  })
+                ) {
+                  clearBatch(queueKey, batch, { deletePersisted: false });
+                }
+                return { status: "suppressed" };
+              });
+            }
             return await autoPing.withRouteLock(batch.routeFingerprint, async () => {
               const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
               if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
@@ -1528,7 +1625,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       work.sourceId,
       work.eventName,
       trigger.spawn.blocks,
-      trigger.spawn.autoComplete,
+      trigger.spawn.autoClose,
       trigger.spawn.restrictWrites,
       trigger.spawn.allowedTriggers,
       trigger.spawnDeskGroup,
@@ -1627,6 +1724,27 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
   };
 
+  const dropNotAllowed = (
+    queueKey: string,
+    batch: PendingBatch,
+    session: SessionView,
+    ids: { sessionId: string; projectId: string; sourceId: string; triggerId: string },
+  ): void => {
+    clearBatch(queueKey, batch);
+    logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
+      level: "warn",
+      ...ids,
+      message: `Dropped queued trigger update for ${ids.sessionId}: trigger ${ids.triggerId} is not allowed`,
+      details: {
+        reason: "trigger_not_allowed",
+      },
+    });
+    logger.warn(
+      `[trigger:${ids.projectId}/${ids.triggerId}] dropped queued update: trigger not allowed for ${ids.sessionId}`,
+    );
+    if (session.closeoutOwner === true) noticeBlockedTrigger(ids.sessionId, ids.triggerId);
+  };
+
   const flushPending = async (queueKey: string, batch: PendingBatch): Promise<void> => {
     if (!pendingBatches.has(queueKey)) return;
 
@@ -1666,24 +1784,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
 
     if (!isSendTriggerAllowed(session, batch.triggerId)) {
-      clearBatch(queueKey, batch);
-      logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
-        level: "warn",
+      dropNotAllowed(queueKey, batch, session, {
         sessionId: batch.batch.sessionId,
         projectId: batch.projectId,
         sourceId: batch.sourceId,
         triggerId: batch.triggerId,
-        message: `Dropped queued trigger update for ${batch.batch.sessionId}: trigger ${batch.triggerId} is not allowed`,
-        details: {
-          reason: "trigger_not_allowed",
-        },
       });
-      logger.warn(
-        `[trigger:${batch.projectId}/${batch.triggerId}] dropped queued update: trigger not allowed for ${batch.batch.sessionId}`,
-      );
       return;
     }
 
+    if (dropWrongPrAlertTarget(queueKey, batch, session)) return;
     const deliverable = isDeliverableState(session, sendWindowMs(batch.batch));
     if (batch.eventName.endsWith(":ci_failed")) {
       const trigger = deps.config.projects[batch.projectId]?.triggers[batch.triggerId];
@@ -1891,24 +2001,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
 
     if (!isSendTriggerAllowed(session, triggerId)) {
-      clearBatch(queueKey, batch);
-      logTriggerEvent(deps.config.dataDir, "trigger.send.dropped", {
-        level: "warn",
+      dropNotAllowed(queueKey, batch, session, {
         sessionId: sendBatch.sessionId,
         projectId,
         sourceId: trigger.source,
         triggerId,
-        message: `Dropped queued trigger update for ${sendBatch.sessionId}: trigger ${triggerId} is not allowed`,
-        details: {
-          reason: "trigger_not_allowed",
-        },
       });
-      logger.warn(
-        `[trigger:${projectId}/${triggerId}] dropped queued update: trigger not allowed for ${sendBatch.sessionId}`,
-      );
       return;
     }
 
+    if (dropWrongPrAlertTarget(queueKey, batch, session)) return;
     if (batch.eventName.endsWith(":ci_failed")) {
       await flushPending(queueKey, batch);
       return;
@@ -2135,11 +2237,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
 
       unsubscribers.push(unsubscribe);
 
-      if (!isSendTrigger(trigger) && trigger.spawn.autoComplete === true) {
-        autoCompleteChecks.push(() => {
+      if (!isSendTrigger(trigger) && trigger.spawn.autoClose === true) {
+        autoCloseChecks.push(() => {
           const queueKey = `${projectId}:${triggerId}:${trigger.source}:work-item-auto-complete`;
           enqueue(queueKey, async () => {
-            await runWorkItemAutoCompleteTrigger(
+            await runWorkItemAutoCloseTrigger(
               deps.config.dataDir,
               deps.sessionService,
               projectId,
@@ -2153,19 +2255,26 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
   }
 
-  if (autoCompleteChecks.length > 0) {
-    for (const check of autoCompleteChecks) {
+  if (autoCloseChecks.length > 0) {
+    for (const check of autoCloseChecks) {
       check();
     }
-    autoCompleteTimer = setInterval(() => {
+    autoCloseTimer = setInterval(() => {
       if (stopped) return;
-      for (const check of autoCompleteChecks) {
+      for (const check of autoCloseChecks) {
         check();
       }
     }, WORK_ITEM_AUTO_COMPLETE_CHECK_INTERVAL_MS);
   }
 
   return {
+    nudgeSession(sessionId: string): void {
+      if (stopped) return;
+      for (const [queueKey, batch] of pendingBatches) {
+        if (batch.batch.sessionId === sessionId)
+          enqueue(queueKey, () => flushPending(queueKey, batch));
+      }
+    },
     async stop(): Promise<void> {
       stopped = true;
       for (const [queueKey, batch] of pendingBatches) {
@@ -2187,9 +2296,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       }
       for (const timer of interactiveFlushTimers) clearTimeout(timer);
       interactiveFlushTimers.clear();
-      if (autoCompleteTimer) {
-        clearInterval(autoCompleteTimer);
-        autoCompleteTimer = null;
+      if (autoCloseTimer) {
+        clearInterval(autoCloseTimer);
+        autoCloseTimer = null;
       }
       for (let index = unsubscribers.length - 1; index >= 0; index -= 1) {
         try {

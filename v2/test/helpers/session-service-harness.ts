@@ -17,6 +17,7 @@ import type {
   capturePaneAgentProcesses,
   AgentProcessRef,
   AgentTerminationOutcome,
+  DetachedSweepOutcome,
   SessionAgentScan,
 } from "../../src/agent-processes.js";
 import type * as eventLogModule from "../../src/event-log.js";
@@ -28,9 +29,17 @@ import type * as jsonlLogIoModule from "../../src/jsonl-log-io.js";
 import type * as agentsIndexModule from "../../src/agents/index.js";
 import type * as claudeModule from "../../src/agents/claude.js";
 import type * as codexModule from "../../src/agents/codex.js";
+import type * as authAccountsModule from "../../src/auth-accounts.js";
+import type { AuthAccountsState } from "../../src/auth-accounts.js";
+import type { AuthRegistration, AuthRotation } from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as ghModule from "../../src/gh.js";
 import type * as registryModule from "../../src/registry.js";
+import type * as metadataModule from "../../src/metadata.js";
+let actualMetadataModule: typeof metadataModule;
+export function sessionMetadataModule(): typeof metadataModule {
+  return actualMetadataModule;
+}
 import type * as sessionPrModule from "../../src/session-pr.js";
 import type * as releasesCacheModule from "../../src/releases-cache.js";
 import type * as sessionMemoryModule from "../../src/session-memory.js";
@@ -89,6 +98,7 @@ const waitForOpenCodeLaunchMessageMock: Mock = vi.fn();
 const withOpenCodeLaunchIdentityLockMock: Mock = vi.fn();
 const readOpenCodeStateMock: Mock = vi.fn();
 const readOpenCodeStructuredStateMock: Mock = vi.fn();
+const openCodeHeartbeatExpiredMock: Mock = vi.fn();
 const resolveCursorLaunchModelMock = vi.fn(
   async (model: string | undefined): Promise<string | undefined> => model,
 );
@@ -128,6 +138,7 @@ const deleteServiceSourceStatesForSessionMock: Mock = vi.fn();
 const deleteTelegramSourceStateForSessionMock: Mock = vi.fn();
 const deleteTelegramReplyTargetMock: Mock = vi.fn();
 const hasPendingTelegramSendMock: Mock = vi.fn();
+const pendingTriggerSendWorkIdsMock: Mock = vi.fn();
 const listActiveServiceProblemsMock: Mock = vi.fn();
 const listServiceInstancesMock: Mock = vi.fn();
 const listServiceInstancesForSessionMock: Mock = vi.fn();
@@ -228,7 +239,9 @@ const probeTmuxProcessMatchMock = vi.fn<
 >();
 const killTmuxSessionMock: Mock = vi.fn();
 const captureAgentProcessesForLaunchMock = vi.fn(() =>
-  Promise.resolve<{ status: "ok"; processes: AgentProcessRef[] } | { status: "unavailable" }>({
+  Promise.resolve<
+    { status: "ok"; processes: AgentProcessRef[]; complete?: boolean } | { status: "unavailable" }
+  >({
     status: "ok",
     processes: [],
   }),
@@ -243,6 +256,26 @@ const capturePaneAgentProcessesMock = vi.fn<typeof capturePaneAgentProcesses>(
 const terminateAgentProcessesMock = vi.fn<
   (processes: readonly AgentProcessRef[]) => Promise<AgentTerminationOutcome>
 >(() => Promise.resolve({ status: "clear" }));
+const terminateDetachedSessionProcessesMock = vi.fn<
+  (
+    input: {
+      sessionId: string;
+      sessionToolDir: string;
+      tmuxServerPid: number | null;
+    },
+    options?: { signal?: AbortSignal },
+  ) => Promise<DetachedSweepOutcome>
+>(() => Promise.resolve({ status: "clear", matched: 0 }));
+const listDetachedSessionOwnersMock = vi.fn<
+  (input: {
+    toolDirFor: (sessionId: string) => string;
+    tmuxServerPid: number | null;
+    signal?: AbortSignal;
+  }) => Promise<{ status: "unavailable" } | { status: "ok"; sessionIds: string[] }>
+>(() => Promise.resolve({ status: "ok", sessionIds: [] }));
+const readTmuxServerPidMock = vi.fn<() => Promise<runtimeTmuxModule.TmuxServerPid>>(() =>
+  Promise.resolve({ status: "running", pid: 4844 }),
+);
 // "unavailable" is the safe default: it is what a real host without a
 // readable process environment (e.g. macOS, or a CI sandbox without procfs)
 // returns, and matches the P2 guard's own never-blocks-on-what-it-cannot-see
@@ -308,6 +341,9 @@ const hasUncommittedChangesMock: Mock = vi.fn();
 const isGitWorktreeMock: Mock = vi.fn();
 const hasUnpushedCommitsMock: Mock = vi.fn();
 const readCurrentBranchMock: Mock = vi.fn();
+const readWorktreeHeadMock: Mock = vi.fn();
+const countCommitsSinceMock: Mock = vi.fn();
+const readBranchDestinationMock: Mock = vi.fn();
 const readRemoteUrlsMock: Mock = vi.fn();
 const removeWorktreeMock: Mock = vi.fn();
 const pruneRepoWorktreesMock: Mock = vi.fn();
@@ -363,6 +399,23 @@ const touchAccountUsedMock: Mock = vi.fn();
 const ensureDefaultAccountMock: Mock = vi.fn();
 const seedSessionHomeMock: Mock = vi.fn();
 const swapSessionCredentialsMock: Mock = vi.fn();
+const authAccountsReadMock: Mock = vi.fn();
+const authAccountsRemoveMock: Mock = vi.fn();
+const authAccountsRecordIdentitiesMock: Mock = vi.fn();
+const authProxyConfigureMock: Mock = vi.fn();
+const authProxyGetStateMock: Mock = vi.fn();
+const authProxyGetUsageMock: Mock = vi.fn();
+const authProxySetApiKeyMock: Mock = vi.fn();
+const authProxyRegisterSessionMock: Mock = vi.fn();
+const authProxySwitchSessionMock: Mock = vi.fn();
+const authProxyRevokeSessionMock: Mock = vi.fn();
+const authProxyRecoverMock: Mock = vi.fn();
+const authProxyDisposeMock: Mock = vi.fn();
+const authProxyLoginMock: Mock = vi.fn();
+const authProxyLoginStatusMock: Mock = vi.fn();
+const authProxyCancelLoginMock: Mock = vi.fn();
+const authProxyRemoveAccountMock: Mock = vi.fn();
+const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
 
 interface TestAccount {
   id: string;
@@ -394,6 +447,65 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
   ensureDefaultAccountMock.mockReset();
   seedSessionHomeMock.mockReset();
   swapSessionCredentialsMock.mockReset();
+  authAccountsReadMock.mockReset().mockImplementation(
+    (): AuthAccountsState => ({
+      schema: 1,
+      accounts: accounts().map(({ id, createdAt }) => ({ id, provider: "claude", createdAt })),
+      pools: accounts().length
+        ? {
+            claude: {
+              defaultAccountId: accounts()[0]!.id,
+              defaultGeneration: 0,
+              autoRotate: false,
+            },
+          }
+        : {},
+    }),
+  );
+  authAccountsRemoveMock.mockReset();
+  authAccountsRecordIdentitiesMock.mockReset();
+  authProxyConfigureMock.mockReset().mockResolvedValue(undefined);
+  authProxyGetUsageMock.mockReset().mockResolvedValue([]);
+  authProxySetApiKeyMock.mockReset();
+  authProxyGetStateMock.mockReset().mockImplementation(async () => ({
+    accounts: accounts().map(({ id, authenticated }) => ({
+      id,
+      provider: "claude",
+      status: authenticated ? "ready" : "sign-in-required",
+    })),
+    sessions: [],
+  }));
+  authProxyRegisterSessionMock.mockReset().mockImplementation(
+    async (input: {
+      sessionId: string;
+      provider: "claude" | "codex";
+      accountId: string | null;
+    }): Promise<AuthRegistration> => ({
+      ...input,
+      mode: input.accountId === null ? "auto" : "pinned",
+      effectiveAccountId: input.accountId ?? "default-profile",
+      generation: 1,
+      endpoint: "http://127.0.0.1:9999",
+      token: "fixture-routing-key",
+    }),
+  );
+  authProxySwitchSessionMock.mockReset();
+  authProxyRevokeSessionMock.mockReset().mockResolvedValue(undefined);
+  authProxyRecoverMock.mockReset().mockResolvedValue(undefined);
+  authProxyDisposeMock.mockReset();
+  authProxyLoginMock
+    .mockReset()
+    .mockImplementation(async (accountId: string) => ({ accountId, status: "pending" }));
+  authProxyLoginStatusMock.mockReset().mockImplementation(async (accountId: string) => ({
+    accountId,
+    status: accounts().find((account) => account.id === accountId)?.authenticated
+      ? "ready"
+      : "sign-in-required",
+  }));
+  authProxyCancelLoginMock
+    .mockReset()
+    .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
+  authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -401,6 +513,7 @@ const configureCursorTurnEndedStoreMock: Mock = vi.fn();
 const sendDesktopNotificationMock: Mock = vi.fn();
 const findLatestClaudeSessionFileMock: Mock = vi.fn();
 const codexHookHomePathMock = vi.fn((sessionToolDir: string) => `${sessionToolDir}/codex-home`);
+const readCodexUserConfigMock: Mock = vi.fn();
 const captureCodexRolloutBaselineMock: Mock = vi.fn();
 const findLatestCodexSessionFileMock: Mock = vi.fn();
 const readCodexRolloutStateMock: Mock = vi.fn();
@@ -410,6 +523,8 @@ const ghMock: Mock = vi.fn();
 const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
+let TEST_HOME = join(TEST_DATA_DIR, "home");
+let hostHome: string | undefined;
 
 const writeTelegramOfferMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
@@ -418,6 +533,12 @@ const consentPolicyMock: Mock = vi.fn();
 const consentRepositoryMock: Mock = vi.fn();
 const readTelegramBindingsMock: Mock = vi.fn();
 const readTelegramReplyTargetMock: Mock = vi.fn();
+const readArchivedSessionMock: Mock = vi.fn();
+const listTelegramTopicSessionIdsMock: Mock = vi.fn();
+const readTelegramTopicGcClockMock: Mock = vi.fn();
+const writeTelegramTopicGcClockMock: Mock = vi.fn();
+const readTelegramTopicGcFailuresMock: Mock = vi.fn();
+const writeTelegramTopicGcFailuresMock: Mock = vi.fn();
 const sendTelegramReplyMock: Mock = vi.fn();
 const sendTelegramChatActionMock: Mock = vi.fn();
 const editTelegramTopicMock: Mock = vi.fn();
@@ -501,7 +622,47 @@ vi.mock("../../src/claude-accounts.js", () => ({
   ensureDefaultAccount: ensureDefaultAccountMock,
   seedSessionHome: seedSessionHomeMock,
   swapSessionCredentials: swapSessionCredentialsMock,
+  ensureAccountProjectsLink: vi.fn(),
   sessionClaudeHome: (sessionToolDir: string) => `${sessionToolDir}/claude-home`,
+}));
+
+vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof authAccountsModule>()),
+  AuthAccounts: class {
+    read = authAccountsReadMock;
+    remove = authAccountsRemoveMock;
+    add = vi.fn();
+    recordIdentities = authAccountsRecordIdentitiesMock;
+    updatePool = vi.fn();
+  },
+}));
+
+vi.mock("../../src/auth-proxy.js", () => ({
+  authProxyBinaryPath: () => "/fixture/auth-proxy",
+  AuthProxy: class {
+    constructor(
+      _dataDir: string,
+      _configuration: unknown,
+      _binaryPath: unknown,
+      onRotated: (rotation: AuthRotation) => void,
+    ) {
+      authProxyRotationHandler.current = onRotated;
+    }
+    configure = authProxyConfigureMock;
+    getState = authProxyGetStateMock;
+    getUsage = authProxyGetUsageMock;
+    setApiKey = authProxySetApiKeyMock;
+    registerSession = authProxyRegisterSessionMock;
+    switchSession = authProxySwitchSessionMock;
+    revokeSession = authProxyRevokeSessionMock;
+    recover = authProxyRecoverMock;
+    dispose = authProxyDisposeMock;
+    login = authProxyLoginMock;
+    loginInput = vi.fn();
+    loginStatus = authProxyLoginStatusMock;
+    cancelLogin = authProxyCancelLoginMock;
+    removeAccount = authProxyRemoveAccountMock;
+  },
 }));
 
 vi.mock("../../src/cursor-jsonl-state.js", () => ({
@@ -533,6 +694,7 @@ vi.mock("../../src/agents/opencode.js", async (importOriginal) => {
     withOpenCodeLaunchIdentityLock: withOpenCodeLaunchIdentityLockMock,
     readOpenCodeState: readOpenCodeStateMock,
     readOpenCodeStructuredState: readOpenCodeStructuredStateMock,
+    openCodeHeartbeatExpired: openCodeHeartbeatExpiredMock,
   };
 });
 
@@ -672,41 +834,70 @@ vi.mock("../../src/ids.js", () => ({
   reserveNextSessionId: reserveNextSessionIdMock,
 }));
 
-vi.mock("../../src/metadata.js", () => ({
-  readInterfaceConsent: readInterfaceConsentMock,
-  writeInterfaceConsent: writeInterfaceConsentMock,
-  writeTelegramOffer: writeTelegramOfferMock,
-  retireTelegramLegacyState: vi.fn(),
-  telegramBindingKey: (chatId: number, messageThreadId?: number) =>
-    `${chatId}:${messageThreadId ?? "main"}`,
-  archiveSessions: archiveSessionsMock,
-  clearGitHubPollDisabledSession: clearGitHubPollDisabledSessionMock,
-  listGitHubPollDisabledSourceIds: (...args: unknown[]): string[] =>
-    (listGitHubPollDisabledSourceIdsMock(...args) as string[] | undefined) ?? [],
-  deleteRuntimeLogCursorsForSession: deleteRuntimeLogCursorsForSessionMock,
-  deleteServiceInstance: deleteServiceInstanceMock,
-  deleteServiceInstancesForSession: deleteServiceInstancesForSessionMock,
-  deleteServiceSourceStatesForService: deleteServiceSourceStatesForServiceMock,
-  deleteServiceSourceStatesForSession: deleteServiceSourceStatesForSessionMock,
-  deleteTelegramSourceStateForSession: deleteTelegramSourceStateForSessionMock,
-  deleteTelegramReplyTarget: deleteTelegramReplyTargetMock,
-  hasPendingTelegramSend: hasPendingTelegramSendMock,
-  listActiveServiceProblems: listActiveServiceProblemsMock,
-  listServiceInstances: listServiceInstancesMock,
-  listServiceInstancesForSession: listServiceInstancesForSessionMock,
-  listSessions: listSessionsMock,
-  readAvailableBacklogItems: readAvailableBacklogItemsMock,
-  readServiceInstance: readServiceInstanceMock,
-  readSession: readSessionMock,
-  readTelegramBindings: readTelegramBindingsMock,
-  readTelegramReplyTarget: readTelegramReplyTargetMock,
-  recordTelegramMessages: recordTelegramMessagesMock,
-  requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
-  writeTelegramBindings: writeTelegramBindingsMock,
-  writeTelegramReplyTarget: writeTelegramReplyTargetMock,
-  writeServiceInstance: writeServiceInstanceMock,
-  writeSession: writeSessionMock,
-}));
+// Real trigger-store and snapshot functions ride along for tests that run the
+// real triggers.ts against this service; session-service.ts uses none of them.
+vi.mock("../../src/metadata.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof metadataModule>();
+  actualMetadataModule = actual;
+  return {
+    observeSessionWrites: actual.observeSessionWrites,
+    deletePendingSendBatch: actual.deletePendingSendBatch,
+    deletePendingSendBatchConditional: actual.deletePendingSendBatchConditional,
+    deletePendingSpawnWork: actual.deletePendingSpawnWork,
+    deleteWorkItemLifecycle: actual.deleteWorkItemLifecycle,
+    readGitHubSourceSnapshot: actual.readGitHubSourceSnapshot,
+    readPendingSendBatch: actual.readPendingSendBatch,
+    readPendingSendBatches: actual.readPendingSendBatches,
+    readPendingSpawnWork: actual.readPendingSpawnWork,
+    readReviewSourceSnapshot: actual.readReviewSourceSnapshot,
+    readWorkItemLifecycles: actual.readWorkItemLifecycles,
+    recordPendingSendBatch: actual.recordPendingSendBatch,
+    recordWorkItemLifecycle: actual.recordWorkItemLifecycle,
+    updatePendingSendBatchConditional: actual.updatePendingSendBatchConditional,
+    writePendingSpawnWork: actual.writePendingSpawnWork,
+    readInterfaceConsent: readInterfaceConsentMock,
+    writeInterfaceConsent: writeInterfaceConsentMock,
+    writeTelegramOffer: writeTelegramOfferMock,
+    retireTelegramLegacyState: vi.fn(),
+    telegramBindingKey: (chatId: number, messageThreadId?: number) =>
+      `${chatId}:${messageThreadId ?? "main"}`,
+    archiveSessions: archiveSessionsMock,
+    clearGitHubPollDisabledSession: clearGitHubPollDisabledSessionMock,
+    listGitHubPollDisabledSourceIds: (...args: unknown[]): string[] =>
+      (listGitHubPollDisabledSourceIdsMock(...args) as string[] | undefined) ?? [],
+    deleteRuntimeLogCursorsForSession: deleteRuntimeLogCursorsForSessionMock,
+    deleteServiceInstance: deleteServiceInstanceMock,
+    deleteServiceInstancesForSession: deleteServiceInstancesForSessionMock,
+    deleteServiceSourceStatesForService: deleteServiceSourceStatesForServiceMock,
+    deleteServiceSourceStatesForSession: deleteServiceSourceStatesForSessionMock,
+    deleteTelegramSourceStateForSession: deleteTelegramSourceStateForSessionMock,
+    deleteTelegramReplyTarget: deleteTelegramReplyTargetMock,
+    hasPendingTelegramSend: hasPendingTelegramSendMock,
+    pendingTriggerSendWorkIds: pendingTriggerSendWorkIdsMock,
+    listActiveServiceProblems: listActiveServiceProblemsMock,
+    listServiceInstances: listServiceInstancesMock,
+    listServiceInstancesForSession: listServiceInstancesForSessionMock,
+    listSessions: listSessionsMock,
+    listArchivedSessions: actual.listArchivedSessions,
+    readAvailableBacklogItems: readAvailableBacklogItemsMock,
+    readServiceInstance: readServiceInstanceMock,
+    readSession: readSessionMock,
+    readTelegramBindings: readTelegramBindingsMock,
+    readTelegramReplyTarget: readTelegramReplyTargetMock,
+    readArchivedSession: readArchivedSessionMock,
+    listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
+    readTelegramTopicGcClock: readTelegramTopicGcClockMock,
+    writeTelegramTopicGcClock: writeTelegramTopicGcClockMock,
+    readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
+    writeTelegramTopicGcFailures: writeTelegramTopicGcFailuresMock,
+    recordTelegramMessages: recordTelegramMessagesMock,
+    requestGitHubMergeConflictRestoreReplay: requestGitHubMergeConflictRestoreReplayMock,
+    writeTelegramBindings: writeTelegramBindingsMock,
+    writeTelegramReplyTarget: writeTelegramReplyTargetMock,
+    writeServiceInstance: writeServiceInstanceMock,
+    writeSession: writeSessionMock,
+  };
+});
 
 vi.mock("../../src/review-interface-consent.js", async (importOriginal) => ({
   ...(await importOriginal<typeof interfaceConsentModule>()),
@@ -739,6 +930,7 @@ vi.mock("../../src/agent-hook-state.js", () => ({
 vi.mock("../../src/agents/codex.js", async (importOriginal) => ({
   ...(await importOriginal<typeof codexModule>()),
   codexHookHomePath: codexHookHomePathMock,
+  readCodexUserConfig: readCodexUserConfigMock,
   captureCodexRolloutBaseline: captureCodexRolloutBaselineMock,
   findLatestCodexSessionFile: findLatestCodexSessionFileMock,
   readCodexRolloutState: readCodexRolloutStateMock,
@@ -819,6 +1011,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof runtimeTmuxModule>();
   return {
     PromptReadyTimeoutError: actual.PromptReadyTimeoutError,
+    ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
@@ -840,6 +1033,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     getFleetSessionRssBytes: getFleetSessionRssBytesMock,
     isProcessRunningInTmux: isProcessRunningInTmuxMock,
     probeTmuxProcessMatch: probeTmuxProcessMatchMock,
+    readTmuxServerPid: readTmuxServerPidMock,
     killTmuxSession: killTmuxSessionMock,
     killTmuxSessionTree: killTmuxSessionTreeMock,
     setTmuxSocketName: setTmuxSocketNameMock,
@@ -858,6 +1052,8 @@ vi.mock("../../src/agent-processes.js", () => ({
   captureAgentProcessesForLaunch: captureAgentProcessesForLaunchMock,
   capturePaneAgentProcesses: capturePaneAgentProcessesMock,
   terminateAgentProcesses: terminateAgentProcessesMock,
+  terminateDetachedSessionProcesses: terminateDetachedSessionProcessesMock,
+  listDetachedSessionOwners: listDetachedSessionOwnersMock,
   findForeignAgentProcessesForSession: findForeignAgentProcessesForSessionMock,
 }));
 
@@ -915,6 +1111,10 @@ vi.mock("../../src/session-artifacts.js", () => ({
     mkdirSync(dir, { recursive: true });
     return dir;
   }),
+  SESSION_WORK_DIR: ".spur-work",
+  sessionArtifactsDir: vi.fn((_dataDir: string, sessionId: string) =>
+    artifactDirForSession(sessionId),
+  ),
   deleteSessionArtifactById: deleteSessionArtifactByIdMock,
   deleteSessionArtifactsExcept: deleteSessionArtifactsExceptMock,
   deleteSessionArtifactsDir: vi.fn((_dataDir: string, sessionId: string) => {
@@ -960,6 +1160,9 @@ vi.mock("../../src/workspace.js", () => ({
   isGitWorktree: isGitWorktreeMock,
   pruneRepoWorktrees: pruneRepoWorktreesMock,
   readCurrentBranch: readCurrentBranchMock,
+  readWorktreeHead: readWorktreeHeadMock,
+  countCommitsSince: countCommitsSinceMock,
+  readBranchDestination: readBranchDestinationMock,
   readRemoteUrls: readRemoteUrlsMock,
   removeWorktree: removeWorktreeMock,
   resolveRepoPathFromWorktree: resolveRepoPathFromWorktreeMock,
@@ -1236,6 +1439,7 @@ function runningSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
 }
 
 type SessionServiceInternals = {
+  sendAuthChangePing(sessionId: string, key: string): Promise<void>;
   captureAgentSessionId(session: SessionRecord, timeoutMs: number): Promise<SessionRecord>;
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
@@ -1247,6 +1451,7 @@ type SessionServiceInternals = {
     windowMs: number,
   ): Promise<{ found: boolean; lastScannedFile: string | null }>;
   paneGenerationMatches(session: SessionRecord, expected: unknown): Promise<boolean>;
+  retainLaunchedError(session: SessionRecord, error: unknown): Promise<SessionRecord>;
   sendAgentMessage(
     session: {
       id: string;
@@ -1260,11 +1465,20 @@ type SessionServiceInternals = {
     options?: { interrupt?: boolean; freshLaunch?: boolean; interactive?: boolean },
   ): Promise<AgentSendOutcome>;
   writeAgentMessage: SessionServiceInternals["sendAgentMessage"];
-  scheduleTodoNudge(session: SessionRecord): void;
+  scheduleTodoNudge(session: SessionRecord, agentActivityAt: Date | null): void;
   waitForQueuedMessage(sessionId: string): Promise<string>;
   queuedDeliveryAckedAt: Map<string, number>;
   withWorkspaceLifecycleLocks<T>(sessionId: string, task: () => Promise<T>): Promise<T>;
+  withSessionLifecycleLocks<T>(sessionIds: readonly string[], task: () => Promise<T>): Promise<T>;
   enrichDashboard(session: SessionRecord): Promise<{ id: string; model?: string }>;
+  dashboardCache: Map<string, { id: string; state: SessionState }>;
+  runDashboardCacheTick(): Promise<void>;
+  startDashboardCacheLoop(): void;
+  warmFullViewCache(): Promise<void>;
+  repairBootKeptErrors(): Promise<void>;
+  fullViewCache: Map<string, { input: SessionRecord }>;
+  fullViewCacheReady: Promise<void> | null;
+  listedActivityHighWater: Map<string, string>;
   classifySessionRecord(
     session: SessionRecord,
     options?: { scanPane?: boolean },
@@ -1291,7 +1505,10 @@ type SessionServiceInternals = {
     message: string,
     options: { entryPoint: "send" | "deliver" | "flush" },
   ): Promise<unknown>;
-  maybeNudgeTodo(session: SessionRecord): Promise<void>;
+  maybeNudgeTodo(
+    session: SessionRecord,
+    options?: { detached?: boolean; agentActivityAt?: Date | null },
+  ): Promise<void>;
   enrichWithClassified(
     session: SessionRecord,
     claudeAccounts?: { id: string; label?: string; authenticated: boolean }[],
@@ -1321,6 +1538,7 @@ type SessionServiceInternals = {
   lastObservedRunStates: Map<string, SessionState>;
   todoNudgeDisabled: Map<string, { kind: "ledger_corrupt" | "target_gone"; reason: string }>;
   todoNudgeBackoff: Map<string, { failures: number; nextRetryAtMs: number }>;
+  snapshotCorruptLogged: Map<string, number>;
   scheduleHealedSidecarRestart(session: SessionRecord): void;
   sidecarHealTasks: Map<string, Promise<void>>;
   settleSubmitHold(
@@ -1337,6 +1555,21 @@ function sessionServiceInternals(service: unknown): SessionServiceInternals {
   return service as SessionServiceInternals;
 }
 
+// Records the ids `enrichWithClassified` runs for; `onEnrich` fires per call.
+function enrichedIds(service: unknown, onEnrich?: () => void) {
+  const internals = service as {
+    enrichWithClassified(record: SessionRecord, ...rest: unknown[]): Promise<unknown>;
+  };
+  const original = internals.enrichWithClassified.bind(internals);
+  const ids: string[] = [];
+  const spy = vi.spyOn(internals, "enrichWithClassified").mockImplementation((record, ...rest) => {
+    ids.push(record.id);
+    onEnrich?.();
+    return original(record, ...rest);
+  });
+  return { ids, restore: () => spy.mockRestore() };
+}
+
 // Typed, because vitest's `toBe` accepts any expected value: renaming an outcome
 // in the source has to fail the typecheck, not only the next test run.
 const SUBMITTED: AgentSendOutcome = "submitted";
@@ -1350,6 +1583,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   // launch-command assertions. Same reason agents-claude.test.ts clears it.
   delete process.env["SPUR_CLAUDE_BIN"];
   TEST_DATA_DIR = mkdtempSync(join(tmpdir(), "spur-session-service-"));
+  // Managed Claude homes link from ~/.claude; never let a test reach the real host home.
+  hostHome ??= process.env["HOME"];
+  TEST_HOME = join(TEST_DATA_DIR, "home");
+  mkdirSync(TEST_HOME);
+  process.env["HOME"] = TEST_HOME;
   nextUuid = 1;
   vi.mocked(randomUUID).mockReset().mockImplementation(fixtureUuid);
   ({ normalizeSessionPrBinding } = await import("../../src/session-pr.js"));
@@ -1367,6 +1605,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   timerPromisesSleepMock.mockReset().mockImplementation((ms) => timersPromises.setTimeout(ms));
   rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
   resetAccountStoreMocks(accounts);
+  readCodexUserConfigMock.mockReset().mockResolvedValue("");
 
   upsertConfigRegistryPathMock.mockReset().mockReturnValue(["/tmp/spur.yaml"]);
   addUnconfiguredProjectMock.mockReset().mockReturnValue([]);
@@ -1391,7 +1630,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   buildAgentLaunchPlanMock
     .mockReset()
     .mockImplementation(
-      (agent: string, initialMessage: string, options?: { planMode?: boolean }) => ({
+      (
+        agent: string,
+        initialMessage: string,
+        options?: { planMode?: boolean; agentSessionId?: string },
+      ) => ({
         agent,
         launchCommand:
           agent === "codex"
@@ -1401,6 +1644,14 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
               : "claude --dangerously-skip-permissions",
         initialMessage,
         readyMarkers: agent === "codex" ? ["OpenAI Codex", "›"] : ["Claude Code", "❯"],
+        ...(agent === "claude" && options?.agentSessionId
+          ? {
+              claudeRegistration: {
+                sessionsDir: "/home/test/.claude/sessions",
+                sessionId: options.agentSessionId,
+              },
+            }
+          : {}),
       }),
     );
   buildAgentRestorePlanMock.mockReset().mockResolvedValue({
@@ -1409,13 +1660,17 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     initialMessage:
       'This session was restored after the agent exited. You are back in the same worktree and branch. Pull the latest main first, then check whether the original task is still needed — another agent may have already done it. If it is already done, run `"$SPUR_SESSION_TOOL_DIR/spur-self-destruct"` and close this session\'s pull request if it duplicates that work; if it is not a duplicate but only extends or overlaps work already merged, trim this PR down to the remaining necessary changes. Otherwise continue the original task. Original task:\n\nhello',
     readyMarkers: ["❯"],
+    claudeRegistration: {
+      sessionsDir: "/home/test/.claude/sessions",
+      sessionId: "session-uuid",
+    },
   });
   buildAgentResumePlanMock
     .mockReset()
     .mockImplementation(
       (
-        _agent: string,
-        _agentSessionId: string,
+        agent: string,
+        agentSessionId: string,
         _launchCommand: string,
         options?: { planMode?: boolean },
       ) => ({
@@ -1423,6 +1678,14 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
           ? "claude --resume session-uuid --dangerously-skip-permissions --permission-mode plan"
           : "claude --resume session-uuid --dangerously-skip-permissions",
         readyMarkers: ["❯"],
+        ...(agent === "claude"
+          ? {
+              claudeRegistration: {
+                sessionsDir: "/home/test/.claude/sessions",
+                sessionId: agentSessionId || "session-uuid",
+              },
+            }
+          : {}),
       }),
     );
   findAgentSessionIdMock.mockReset().mockResolvedValue("session-uuid");
@@ -1440,6 +1703,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readOpenCodeStructuredStateMock.mockReset().mockImplementation(async (...args: unknown[]) => ({
     state: await readOpenCodeStateMock(...args),
   }));
+  openCodeHeartbeatExpiredMock.mockReset().mockResolvedValue(false);
   agentProcessMatchersMock
     .mockReset()
     .mockImplementation((agent: string, launchCommand: string) => {
@@ -1560,11 +1824,18 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
       : new Map();
   });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
+  readArchivedSessionMock.mockReset().mockReturnValue(null);
+  listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
+  readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
+  writeTelegramTopicGcClockMock.mockReset();
+  readTelegramTopicGcFailuresMock.mockReset().mockReturnValue({});
+  writeTelegramTopicGcFailuresMock.mockReset();
   sendTelegramReplyMock.mockReset().mockResolvedValue({ messageIds: [] });
   recordTelegramMessagesMock.mockReset();
   sendTelegramChatActionMock.mockReset().mockResolvedValue({});
   deleteTelegramReplyTargetMock.mockReset();
   hasPendingTelegramSendMock.mockReset().mockReturnValue(false);
+  pendingTriggerSendWorkIdsMock.mockReset().mockReturnValue([]);
   editTelegramTopicMock.mockReset().mockResolvedValue(true);
   closeTelegramTopicMock.mockReset().mockResolvedValue(undefined);
   writeTelegramBindingsMock.mockReset();
@@ -1708,10 +1979,20 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   captureAgentProcessesForLaunchMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   capturePaneAgentProcessesMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   terminateAgentProcessesMock.mockReset().mockResolvedValue({ status: "clear" });
+  terminateDetachedSessionProcessesMock
+    .mockReset()
+    .mockResolvedValue({ status: "clear", matched: 0 });
+  listDetachedSessionOwnersMock.mockReset().mockResolvedValue({ status: "ok", sessionIds: [] });
+  readTmuxServerPidMock.mockReset().mockResolvedValue({ status: "running", pid: 4844 });
   findForeignAgentProcessesForSessionMock.mockReset().mockResolvedValue({ status: "unavailable" });
   killTmuxSessionTreeMock.mockReset().mockResolvedValue(true);
   sendMessageToTmuxMock.mockReset().mockResolvedValue(undefined);
-  sendInterruptKeysToTmuxMock.mockReset().mockResolvedValue(true);
+  sendInterruptKeysToTmuxMock
+    .mockReset()
+    .mockImplementation(async (_session, _agent, onInterrupt?: () => void) => {
+      onInterrupt?.();
+      return true;
+    });
   sendSensitiveMessageToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendSubmitKeyToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendMenuSelectionKeysMock.mockReset().mockResolvedValue(undefined);
@@ -1737,6 +2018,15 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   hasUnpushedCommitsMock.mockReset().mockResolvedValue(false);
   isGitWorktreeMock.mockReset().mockResolvedValue(true);
   readCurrentBranchMock.mockReset().mockResolvedValue("main");
+  readWorktreeHeadMock.mockReset().mockResolvedValue({ branch: null, headSha: null, dirty: null });
+  countCommitsSinceMock.mockReset().mockResolvedValue(null);
+  readBranchDestinationMock
+    .mockReset()
+    .mockImplementation(async (_path: string, branch: string) => ({
+      status: "known",
+      push: { url: "git@github.com:acme/api.git", branch },
+      upstream: null,
+    }));
   readRemoteUrlsMock
     .mockReset()
     .mockResolvedValue(new Map([["origin", "git@github.com:acme/api.git"]]));
@@ -1927,6 +2217,16 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   });
 }
 
+// Tests whose launch really writes under the slot tool dir (managed Claude home) must call this,
+// or they write to the host-shared /tmp/spur-tools, which another OS user may own.
+export function isolateSessionSlotTool(): void {
+  ensureSessionSlotToolMock.mockImplementation(({ sessionId }: { sessionId: string }) => {
+    const dir = join(TEST_DATA_DIR, "session-tools", sessionId);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  });
+}
+
 // afterEach body: drain and dispose every SessionService the test built.
 export async function disposeSessionServiceHarness(): Promise<void> {
   for (const service of activeSessionServices.splice(0)) {
@@ -1938,6 +2238,8 @@ export async function disposeSessionServiceHarness(): Promise<void> {
   vi.clearAllTimers();
   rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
   rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+  if (hostHome === undefined) delete process.env["HOME"];
+  else process.env["HOME"] = hostHome;
   vi.useRealTimers();
   vi.restoreAllMocks();
 }
@@ -1973,6 +2275,7 @@ export {
   withOpenCodeLaunchIdentityLockMock,
   readOpenCodeStateMock,
   readOpenCodeStructuredStateMock,
+  openCodeHeartbeatExpiredMock,
   resolveCursorLaunchModelMock,
   validateOpenCodeModelMock,
   resolveAgentReasoningEffortMock,
@@ -2000,6 +2303,7 @@ export {
   deleteTelegramSourceStateForSessionMock,
   deleteTelegramReplyTargetMock,
   hasPendingTelegramSendMock,
+  pendingTriggerSendWorkIdsMock,
   listServiceInstancesForSessionMock,
   readServiceInstanceMock,
   writeServiceInstanceMock,
@@ -2040,6 +2344,9 @@ export {
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
   terminateAgentProcessesMock,
+  terminateDetachedSessionProcessesMock,
+  listDetachedSessionOwnersMock,
+  readTmuxServerPidMock,
   findForeignAgentProcessesForSessionMock,
   killTmuxSessionTreeMock,
   sendMessageToTmuxMock,
@@ -2059,6 +2366,9 @@ export {
   isGitWorktreeMock,
   hasUnpushedCommitsMock,
   readCurrentBranchMock,
+  readWorktreeHeadMock,
+  countCommitsSinceMock,
+  readBranchDestinationMock,
   removeWorktreeMock,
   pruneRepoWorktreesMock,
   resolveRepoPathFromWorktreeMock,
@@ -2100,6 +2410,23 @@ export {
   ensureDefaultAccountMock,
   seedSessionHomeMock,
   swapSessionCredentialsMock,
+  authAccountsReadMock,
+  authAccountsRemoveMock,
+  authProxyConfigureMock,
+  authAccountsRecordIdentitiesMock,
+  authProxyGetStateMock,
+  authProxyGetUsageMock,
+  authProxySetApiKeyMock,
+  authProxyRegisterSessionMock,
+  authProxySwitchSessionMock,
+  authProxyRevokeSessionMock,
+  authProxyRecoverMock,
+  authProxyDisposeMock,
+  authProxyLoginMock,
+  authProxyLoginStatusMock,
+  authProxyCancelLoginMock,
+  authProxyRemoveAccountMock,
+  authProxyRotationHandler,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,
@@ -2111,6 +2438,7 @@ export {
   TEST_ARTIFACTS_ROOT,
   artifactDirForSession,
   TEST_DATA_DIR,
+  TEST_HOME,
   writeTelegramOfferMock,
   readInterfaceConsentMock,
   writeInterfaceConsentMock,
@@ -2118,6 +2446,12 @@ export {
   consentRepositoryMock,
   readTelegramBindingsMock,
   readTelegramReplyTargetMock,
+  readArchivedSessionMock,
+  listTelegramTopicSessionIdsMock,
+  readTelegramTopicGcClockMock,
+  writeTelegramTopicGcClockMock,
+  readTelegramTopicGcFailuresMock,
+  writeTelegramTopicGcFailuresMock,
   sendTelegramReplyMock,
   sendTelegramChatActionMock,
   editTelegramTopicMock,
@@ -2142,8 +2476,10 @@ export {
   serviceKey,
   mockClaudeJsonlState,
   mockClaudeSessionStatus,
+  findLatestClaudeSessionFileMock,
   runningSession,
   sessionServiceInternals,
+  enrichedIds,
   SUBMITTED,
   SUBMIT_UNCONFIRMED,
 };

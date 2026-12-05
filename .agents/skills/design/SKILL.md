@@ -8,25 +8,39 @@ DESIGN: screenshot contract; workflow in docs/design-workflow.md.
 PREVIEW
 
   Render proposed UI in isolated sidecar or local HTML preview, any runtime.
-  Load frontend-codestyle; use existing components and tokens.
+  Load design-system; use existing components and tokens.
   Save screenshot before dependent implementation; preview code stays in artifacts.
+
+CONTRAST: every actionable element (button, icon, link, control) and its label.
+
+  Background: surface it renders on, incl. images, translucent and overlay layers, both themes.
+  Thresholds and token fixes: design-system references/contrast.md.
+  Measure rendered pixels or computed colors, never token names.
+  Fail: fix before handoff.
+
+USER DESIGN: design the user supplies (Figma, Claude Design export, HTML, screenshot) is the approved spec.
+
+  Build pixel-perfect: sizes, spacing, radius, borders, type, colors, shadows, icons, every state shown.
+  Measure the rendered design: computed styles, bounding boxes. Never estimate by eye.
+  Value with no matching token: list it; never swap in the nearest token silently.
+  Case the design omits, or needing data or behavior the app lacks: add to gap list, report to user; never invent.
+  Scope: elements the design shows and surfaces they open.
 
 HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
 
-  proposed-ui.png   screenshot of changed components and affected states
+  proposed-ui.png   screenshot of changed components and affected states, at phone, iPad mini and desktop widths (design-system patterns.md TARGET SIZES)
   design-spec.md    current -> proposed behavior; screenshot paths;
                     components/states; acceptance criteria;
                     Approval status: pending | approved by user @ <ISO>;
-                    approval message and scope; Telegram delivery evidence
+                    approval message and scope; Telegram delivery evidence or unavailable
   *.html           local preview when used
 
 APPROVAL
 
-  Mirror approval request in current channel and authorized session Telegram:
-  screenshot plus one-line request, never prose current -> proposed restatement;
-  follow agent-protocol.md.
-  Attach screenshot to Telegram through `telegram` skill; never substitute a link.
-  Route text/buttons and screenshot to one authorized recipient per `telegram` skill.
-  Reuse prior approval matching scope; still save and send screenshot proof.
+  Ask approval in current session chat; typed reply there is approval. Mirror through available Telegram per agent-protocol.md.
+  Request is screenshot plus one-line request, never prose current -> proposed restatement.
+  Telegram mirror: attach screenshot through `telegram` skill, never substitute a link; route request and screenshot to one authorized recipient.
+  Absent or failed Telegram: continue approval in current chat only.
+  Reuse prior approval matching scope; still save screenshot proof.
   Return APPROVED or PENDING_APPROVAL; manager owns wait and revisions.
   Downstream agents read design-spec.md; changed scope needs matching approval.

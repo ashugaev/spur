@@ -37,12 +37,21 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: companion/auth-proxy/go.mod
+          cache-dependency-path: companion/auth-proxy/go.sum
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck
+      - name: Test managed account proxy
+        run: go -C companion/auth-proxy test -race -p 2 ./...
+      - run: bash tests/package/auth-proxy-package.test.sh
+      - run: bash v2/test/auth-proxy-licenses.test.sh
       - run: pnpm build
-      - run: pnpm test
+      - run: python3 tests/ci/test_quality_host_lock.py
+      - run: python3 scripts/ci-quality-test.py
       - name: Telegram call offline boundaries
         env:
           VOICE_TEST_VENV: ${{ runner.temp }}/telegram-call-venv
@@ -63,6 +72,11 @@ jobs:
     env:
       SPUR_BUILD_RESTART: "0"
     steps:
+      - name: Isolate Go caches
+        shell: bash
+        run: |
+          cache_root="$RUNNER_TEMP/spur-install-candidate-go-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf 'GOCACHE=%s/build\nGOMODCACHE=%s/mod\n' "$cache_root" "$cache_root" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -73,6 +87,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: companion/auth-proxy/go.mod
+          cache: false
       - run: pnpm install --frozen-lockfile
       - id: candidate
         env:
@@ -138,6 +156,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: companion/auth-proxy/go.mod
+          cache-dependency-path: companion/auth-proxy/go.sum
       - name: Start tmux server
         run: tmux start-server
       - run: pnpm install --frozen-lockfile
@@ -164,6 +186,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: companion/auth-proxy/go.mod
+          cache-dependency-path: companion/auth-proxy/go.sum
       - name: Start tmux server
         run: tmux start-server
       - run: pnpm install --frozen-lockfile

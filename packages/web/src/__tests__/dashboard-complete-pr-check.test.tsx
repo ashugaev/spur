@@ -220,7 +220,7 @@ function mockFetchRateLimitedThenRetryOk(completeBodies: unknown[]) {
 }
 
 async function clickDone() {
-  const done = await screen.findByRole("button", { name: "Mark api-c9e9 as done" });
+  const done = await screen.findByRole("button", { name: "Close session api-c9e9" });
   fireEvent.click(done);
 }
 
@@ -327,7 +327,7 @@ describe("Dashboard complete with an unavailable PR check", () => {
     await clickDone();
     fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
 
-    const done = await screen.findByRole("button", { name: "Mark api-c9e9 as done" });
+    const done = await screen.findByRole("button", { name: "Close session api-c9e9" });
     await waitFor(() => expect(done).not.toBeDisabled());
 
     fireEvent.click(done);
@@ -512,9 +512,75 @@ describe("Dashboard lifecycle reconciliation", () => {
       await client.refetchQueries({ queryKey: ["sessions"] });
     });
   }
-  const doneButton = () => screen.queryByRole("button", { name: `Mark ${source.id} as done` });
+  const doneButton = () => screen.queryByRole("button", { name: `Close session ${source.id}` });
   const restoreButton = () =>
     screen.queryByRole("button", { name: `Restore session ${source.id}` });
+
+  it.each(["success", "error", "pr-check"] as const)(
+    "dismisses leave-open before pending complete and refresh settle: %s",
+    async (outcome) => {
+      render(<Dashboard />);
+      await clickDone();
+      await act(async () => {
+        post.resolve(new Response(JSON.stringify(openPrActionPayload), { status: 409 }));
+      });
+      await screen.findByRole("dialog", { name: "Open Pull Request" });
+      post = deferredResponse();
+      fireEvent.click(screen.getByRole("button", { name: "Leave Pull Request Open" }));
+      expect(screen.queryByRole("dialog", { name: "Open Pull Request" })).not.toBeInTheDocument();
+      await waitFor(() => expect(posts).toHaveLength(2));
+      expect(doneButton()).not.toBeInTheDocument();
+      const retry = vi
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith("/complete"))[1];
+      expect(JSON.parse(String(retry[1]?.body))).toEqual({
+        scope: "desk",
+        prAction: "leave_open",
+        operationId: expect.any(String),
+      });
+
+      if (outcome === "success") {
+        current.set(source.id, { ...source, status: "completed" });
+        const refresh = deferredResponse();
+        nextList = refresh;
+        await act(async () => {
+          post.resolve(new Response(JSON.stringify({ completedIds: [source.id] })));
+        });
+        await waitFor(() => expect(nextList).toBeUndefined());
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(doneButton()).not.toBeInTheDocument();
+        await act(async () => {
+          refresh.resolve(new Response(JSON.stringify(list)));
+        });
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      } else {
+        await act(async () => {
+          post.resolve(
+            new Response(
+              JSON.stringify(
+                outcome === "error"
+                  ? { error: "Leave-open completion failed" }
+                  : prCheckUnavailablePayload,
+              ),
+              { status: outcome === "error" ? 500 : 409 },
+            ),
+          );
+        });
+        if (outcome === "error") {
+          expect(await screen.findByText("Leave-open completion failed")).toBeInTheDocument();
+          expect(doneButton()).toBeInTheDocument();
+          expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        } else {
+          expect(
+            await screen.findByRole("dialog", { name: "GitHub PR Check Unavailable" }),
+          ).toBeInTheDocument();
+          expect(
+            screen.queryByRole("dialog", { name: "Open Pull Request" }),
+          ).not.toBeInTheDocument();
+        }
+      }
+    },
+  );
 
   it.each(["complete", "restore"] as const)(
     "protects pending %s through three scheduled five-second polls",
@@ -526,7 +592,7 @@ describe("Dashboard lifecycle reconciliation", () => {
         await vi.advanceTimersByTimeAsync(1);
       });
       const button = screen.getByRole("button", {
-        name: action === "complete" ? `Mark ${source.id} as done` : `Restore session ${source.id}`,
+        name: action === "complete" ? `Close session ${source.id}` : `Restore session ${source.id}`,
       });
       fireEvent.click(button);
       for (let index = 0; index < 3; index += 1) {
@@ -612,7 +678,7 @@ describe("Dashboard lifecycle reconciliation", () => {
       if (action === "restore") useSessionLinkPrInfoMock.mockReturnValue({ state: null });
       const { client } = render(<Dashboard />);
       const button = await screen.findByRole("button", {
-        name: action === "complete" ? `Mark ${source.id} as done` : `Restore session ${source.id}`,
+        name: action === "complete" ? `Close session ${source.id}` : `Restore session ${source.id}`,
       });
       fireEvent.click(button);
       const stale = deferredResponse();
@@ -652,16 +718,15 @@ describe("Dashboard lifecycle reconciliation", () => {
     const child: SpurSessionView = { ...anchor, id: "api-child", parentSessionId: source.id };
     list = { ...list, sessions: [anchor, child] };
     current.set(child.id, child);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const confirm = vi.spyOn(window, "confirm");
     const { client } = render(<Dashboard />);
     await clickDone();
     await waitFor(() => expect(screen.queryByText("Cross repo session")).not.toBeInTheDocument());
     expect(
-      screen.queryByRole("button", { name: `Mark ${child.id} as done` }),
+      screen.queryByRole("button", { name: `Close session ${child.id}` }),
     ).not.toBeInTheDocument();
-    expect(window.confirm).toHaveBeenCalledWith(
-      "Complete this desk? 1 subagent on this checkout will be ended.",
-    );
+    expect(confirm).not.toHaveBeenCalled();
+    expect(posts).toEqual([`/api/sessions/${source.id}/complete`]);
     const addition: SpurSessionView = {
       ...source,
       id: "api-new",
@@ -740,7 +805,7 @@ describe("Dashboard lifecycle reconciliation", () => {
       list = { ...list, sessions: [anchor, child] };
       current.set(anchor.id, anchor);
       current.set(child.id, child);
-      vi.spyOn(window, "confirm").mockReturnValue(true);
+      const confirm = vi.spyOn(window, "confirm");
       const { client } = render(<Dashboard />);
       await clickDone();
       await waitFor(() => expect(doneButton()).not.toBeInTheDocument());
@@ -764,9 +829,7 @@ describe("Dashboard lifecycle reconciliation", () => {
       post = deferredResponse();
       await clickDone();
       await waitFor(() => expect(posts).toHaveLength(2));
-      expect(window.confirm).toHaveBeenLastCalledWith(
-        "Complete this desk? 1 subagent on this checkout will be ended.",
-      );
+      expect(confirm).not.toHaveBeenCalled();
     },
   );
 
@@ -776,9 +839,8 @@ describe("Dashboard lifecycle reconciliation", () => {
     list = { ...list, sessions: [anchor, child] };
     current.set(anchor.id, anchor);
     current.set(child.id, child);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     const { client } = render(<Dashboard />);
-    const anchorButton = await screen.findByRole("button", { name: `Mark ${anchor.id} as done` });
+    const anchorButton = await screen.findByRole("button", { name: `Close session ${anchor.id}` });
     fireEvent.click(anchorButton);
     const added: SpurSessionView = {
       ...anchor,
@@ -787,7 +849,7 @@ describe("Dashboard lifecycle reconciliation", () => {
     };
     list = { ...list, sessions: [anchor, child, added] };
     await refetch(client);
-    const intersecting = screen.getByRole("button", { name: `Mark ${added.id} as done` });
+    const intersecting = screen.getByRole("button", { name: `Close session ${added.id}` });
     fireEvent.click(intersecting);
     expect(posts).toHaveLength(1);
     const detail = deferredResponse();
@@ -801,7 +863,7 @@ describe("Dashboard lifecycle reconciliation", () => {
     detail.resolve(new Response(JSON.stringify(anchor)));
     await waitFor(() => expect(screen.getByText("failed")).toBeInTheDocument());
     post = deferredResponse();
-    fireEvent.click(screen.getByRole("button", { name: `Mark ${added.id} as done` }));
+    fireEvent.click(screen.getByRole("button", { name: `Close session ${added.id}` }));
     await waitFor(() => expect(posts).toHaveLength(2));
   });
 
@@ -816,7 +878,7 @@ describe("Dashboard lifecycle reconciliation", () => {
     current.set(other.id, other);
     const { client } = render(<Dashboard />);
     await clickDone();
-    fireEvent.click(screen.getByRole("button", { name: `Mark ${other.id} as done` }));
+    fireEvent.click(screen.getByRole("button", { name: `Close session ${other.id}` }));
     list = { ...list, sessions: [source, { ...other, status: "completed" }] };
     current.set(source.id, { ...source, status: "completed" });
     await act(async () => {
@@ -826,19 +888,19 @@ describe("Dashboard lifecycle reconciliation", () => {
     list = { ...list, sessions: [source, other] };
     await refetch(client);
     expect(
-      screen.queryByRole("button", { name: `Mark ${other.id} as done` }),
+      screen.queryByRole("button", { name: `Close session ${other.id}` }),
     ).not.toBeInTheDocument();
     await act(async () => {
       otherPost.resolve(new Response(JSON.stringify({ error: "other failed" }), { status: 500 }));
     });
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: `Mark ${other.id} as done` })).toBeInTheDocument(),
+      expect(screen.getByRole("button", { name: `Close session ${other.id}` })).toBeInTheDocument(),
     );
   });
 
   it("rejects repeated attempts and releases failed reconciliation for retry", async () => {
     const { client } = render(<Dashboard />);
-    const button = await screen.findByRole("button", { name: `Mark ${source.id} as done` });
+    const button = await screen.findByRole("button", { name: `Close session ${source.id}` });
     fireEvent.click(button);
     fireEvent.click(button);
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -867,7 +929,7 @@ describe("Dashboard lifecycle reconciliation", () => {
     current.set(other.id, other);
     const { client } = render(<Dashboard />);
     await clickDone();
-    fireEvent.click(screen.getByRole("button", { name: `Mark ${other.id} as done` }));
+    fireEvent.click(screen.getByRole("button", { name: `Close session ${other.id}` }));
     const added: SpurSessionView = {
       ...source,
       id: "api-added",
@@ -882,11 +944,11 @@ describe("Dashboard lifecycle reconciliation", () => {
     await waitFor(() => expect(doneButton()).toBeInTheDocument());
     expect(screen.getByText("Added desk")).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: `Mark ${other.id} as done` }),
+      screen.queryByRole("button", { name: `Close session ${other.id}` }),
     ).not.toBeInTheDocument();
     await refetch(client);
     expect(
-      screen.queryByRole("button", { name: `Mark ${other.id} as done` }),
+      screen.queryByRole("button", { name: `Close session ${other.id}` }),
     ).not.toBeInTheDocument();
   });
 

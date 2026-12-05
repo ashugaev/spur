@@ -1747,10 +1747,10 @@ describe("runtime-tmux", () => {
     expect(pasteIndex).toBeGreaterThan(cuIndex);
   });
 
-  it("swallows tmux cancel failure and continues the send path", async () => {
+  it("swallows tmux not-in-mode cancellation and continues the send path", async () => {
     execFileAsyncMock.mockImplementation(async (_file, args) => {
       if (args[0] === "send-keys" && args.includes("-X") && args.includes("cancel")) {
-        throw new Error("cancel not available");
+        throw new Error("not in a mode");
       }
       return { stdout: "", stderr: "" };
     });
@@ -1928,7 +1928,10 @@ describe("runtime-tmux", () => {
 
     await expect(sendInterruptKeysToTmux("api-1", "codex")).resolves.toBe(true);
 
-    expect(execFileAsyncMock.mock.calls.map(([, args]) => args.slice(-1)[0])).toEqual(["C-c"]);
+    expect(execFileAsyncMock.mock.calls.map(([, args]) => args.slice(-1)[0])).toEqual([
+      "cancel",
+      "C-c",
+    ]);
     expect(sleepMock).toHaveBeenCalledWith(500);
   });
 
@@ -1939,7 +1942,10 @@ describe("runtime-tmux", () => {
 
     await expect(sendInterruptKeysToTmux("api-1", "claude")).resolves.toBe(true);
 
-    expect(execFileAsyncMock.mock.calls.map(([, args]) => args.slice(-1)[0])).toEqual(["C-c"]);
+    expect(execFileAsyncMock.mock.calls.map(([, args]) => args.slice(-1)[0])).toEqual([
+      "cancel",
+      "C-c",
+    ]);
   });
 
   // opencode binds ctrl+c to app_exit: C-c here kills the agent and the
@@ -1952,6 +1958,7 @@ describe("runtime-tmux", () => {
     await expect(sendInterruptKeysToTmux("api-1", "opencode")).resolves.toBe(true);
 
     expect(execFileAsyncMock.mock.calls.map(([, args]) => args.slice(-1)[0])).toEqual([
+      "cancel",
       "Escape",
       "Escape",
     ]);
@@ -1967,6 +1974,39 @@ describe("runtime-tmux", () => {
 
     expect(execFileAsyncMock).not.toHaveBeenCalled();
     expect(sleepMock).not.toHaveBeenCalled();
+  });
+
+  it("exits copy-mode before stamping and delivering the interrupt key", async () => {
+    let copyMode = true;
+    let interrupted = false;
+    const writes: string[] = [];
+    execFileAsyncMock.mockImplementation(async (_file, args) => {
+      if (args.includes("-X") && args.includes("cancel")) {
+        copyMode = false;
+        writes.push("cancel");
+      } else if (args.includes("C-c")) {
+        interrupted = !copyMode;
+        writes.push("C-c");
+      }
+      return { stdout: "", stderr: "" };
+    });
+    const { sendInterruptKeysToTmux } = await import("../../src/runtime-tmux.js");
+    await expect(
+      sendInterruptKeysToTmux("api-1", "claude", () => writes.push("stamp")),
+    ).resolves.toBe(true);
+    expect(interrupted).toBe(true);
+    expect(writes).toEqual(["cancel", "stamp", "C-c"]);
+  });
+
+  it("does not stamp or send interrupt keys when copy-mode cancellation fails", async () => {
+    execFileAsyncMock.mockRejectedValue(new Error("connection lost"));
+    const stamp = vi.fn();
+    const { sendInterruptKeysToTmux } = await import("../../src/runtime-tmux.js");
+    await expect(sendInterruptKeysToTmux("api-1", "claude", stamp)).rejects.toThrow(
+      "connection lost",
+    );
+    expect(stamp).not.toHaveBeenCalled();
+    expect(execFileAsyncMock.mock.calls.map(([, args]) => args.slice(-1)[0])).toEqual(["cancel"]);
   });
 
   it("types a cursor message without any interrupt key", async () => {
@@ -2128,6 +2168,516 @@ describe("runtime-tmux", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  describe("claude readiness", () => {
+    const paneFixture = (name: string): string =>
+      readFileSync(join(__dirname, "../fixtures/claude-startup-panes", name), "utf8");
+    const REPL = "Claude Code\n❯ ";
+
+    // Default clock: each capture costs 1s and sleeps are free. With
+    // `realSleeps`, captures are free and each sleep advances the clock by its
+    // duration; `onTick` sees the clock after every sleep.
+    function claudeHarness(
+      panes: (captureCount: number, now: number) => string,
+      onCapture?: (captureCount: number) => void,
+      clock?: { captureMs?: number; realSleeps?: boolean; onTick?: (now: number) => void },
+    ) {
+      let now = 0;
+      let captures = 0;
+      const captureTimes: number[] = [];
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      if (clock?.realSleeps) {
+        sleepMock.mockImplementation(async (ms: number) => {
+          now += ms;
+          clock.onTick?.(now);
+        });
+      }
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args[0] === "capture-pane") {
+          captures += 1;
+          now += clock?.captureMs ?? (clock?.realSleeps ? 0 : 1_000);
+          captureTimes.push(now);
+          onCapture?.(captures);
+          return { stdout: panes(captures, now), stderr: "" };
+        }
+        if (args[0] === "list-panes") {
+          // pid far above pid_max: ancestry unreadable, so id match alone counts.
+          return { stdout: "api-1 1 1 0 2000000000 /dev/pts/1", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      });
+      return {
+        captures: () => captures,
+        captureTimes: () => captureTimes,
+        elapsed: () => now,
+        restore: () => nowSpy.mockRestore(),
+      };
+    }
+
+    function tmuxCalls(name: string): number {
+      return execFileAsyncMock.mock.calls.filter(([, args]) => args[0] === name).length;
+    }
+
+    function inputCalls(): number {
+      return execFileAsyncMock.mock.calls.filter(([, args]) =>
+        ["send-keys", "paste-buffer", "load-buffer"].includes(args[0] ?? ""),
+      ).length;
+    }
+
+    function makeSessionsDir(): string {
+      return mkdtempSync(join(TEST_TMP_DIR, "claude-reg-"));
+    }
+
+    function writeRegistration(dir: string): void {
+      writeFileSync(
+        join(dir, "42.json"),
+        JSON.stringify({ pid: 42, sessionId: "sid-1", kind: "interactive", status: "idle" }),
+      );
+    }
+
+    it("waits for the session registration while the ready markers are already visible", async () => {
+      const dir = makeSessionsDir();
+      const h = claudeHarness(
+        () => REPL,
+        (n) => {
+          if (n === 3) writeRegistration(dir);
+        },
+      );
+      try {
+        const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+        await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, {
+          agent: "claude",
+          claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+        });
+        expect(h.captures()).toBe(3);
+        expect(inputCalls()).toBe(0);
+      } finally {
+        h.restore();
+      }
+    });
+
+    it("reads the pane pid once across registration-absent polls", async () => {
+      const dir = makeSessionsDir();
+      const h = claudeHarness(
+        () => REPL,
+        (n) => {
+          if (n === 6) writeRegistration(dir);
+        },
+      );
+      try {
+        const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+        await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, {
+          agent: "claude",
+          claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+        });
+        expect(h.captures()).toBe(6);
+        expect(tmuxCalls("list-panes")).toBe(1);
+      } finally {
+        h.restore();
+      }
+    });
+
+    it("times out with a PromptReadyTimeoutError naming the sessions dir when registration never appears", async () => {
+      const dir = makeSessionsDir();
+      const h = claudeHarness(() => REPL);
+      try {
+        const { waitForTmuxReady, PromptReadyTimeoutError } =
+          await import("../../src/runtime-tmux.js");
+        await expect(
+          waitForTmuxReady("api-1", ["Claude Code", "❯"], 5_000, {
+            agent: "claude",
+            claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+          }),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof PromptReadyTimeoutError &&
+            err.message.includes(`registration not seen in ${dir} for session sid-1`),
+        );
+      } finally {
+        h.restore();
+      }
+    });
+
+    it("resolves on markers alone when the plan has no registration target", async () => {
+      const h = claudeHarness(() => REPL);
+      try {
+        const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+        await waitForTmuxReady("api-1", ["Claude Code", "❯"], 5_000, { agent: "claude" });
+        expect(h.captures()).toBe(1);
+        expect(tmuxCalls("list-panes")).toBe(0);
+      } finally {
+        h.restore();
+      }
+    });
+
+    it.each([
+      ["workspace-trust.txt", "workspace trust dialog"],
+      ["bypass-warning.txt", "bypass permissions warning"],
+      ["api-key-prompt.txt", "custom API key prompt"],
+      ["resume-summary-prompt.txt", "resume summary prompt"],
+    ])("refuses to proceed past %s and types nothing", async (name, screen) => {
+      const dir = makeSessionsDir();
+      writeRegistration(dir);
+      const h = claudeHarness(() => paneFixture(name));
+      try {
+        const { waitForTmuxReady, ClaudeStartupDialogError, PromptReadyTimeoutError } =
+          await import("../../src/runtime-tmux.js");
+        await expect(
+          waitForTmuxReady("api-1", ["❯"], 120_000, {
+            agent: "claude",
+            claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+          }),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof ClaudeStartupDialogError &&
+            !(err instanceof PromptReadyTimeoutError) &&
+            err.screen === screen &&
+            err.message.includes(screen),
+        );
+        // Captures 1s apart: the third spans 2s of dialog, past the 1.5s refusal.
+        expect(h.captures()).toBe(3);
+        expect(inputCalls()).toBe(0);
+      } finally {
+        h.restore();
+      }
+    });
+
+    it("names the dialog when the timeout is shorter than the refusal delay", async () => {
+      const h = claudeHarness(() => paneFixture("workspace-trust.txt"));
+      try {
+        const { waitForTmuxReady, ClaudeStartupDialogError } =
+          await import("../../src/runtime-tmux.js");
+        await expect(
+          waitForTmuxReady("api-1", ["❯"], 1_000, { agent: "claude" }),
+        ).rejects.toBeInstanceOf(ClaudeStartupDialogError);
+        expect(h.captures()).toBe(1);
+      } finally {
+        h.restore();
+      }
+    });
+
+    it("resolves when a dialog is answered before the refusal delay", async () => {
+      const dir = makeSessionsDir();
+      writeRegistration(dir);
+      // Two dialog captures 1s apart stay under the 1.5s refusal.
+      const h = claudeHarness((n) => (n <= 2 ? paneFixture("workspace-trust.txt") : REPL));
+      try {
+        const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+        await waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, {
+          agent: "claude",
+          claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+        });
+        expect(h.captures()).toBe(3);
+        expect(inputCalls()).toBe(0);
+      } finally {
+        h.restore();
+      }
+    });
+
+    describe("ready marker drift", () => {
+      const DRIFTED = "Claude Next\n> ";
+      const markerWarning = (spy: ReturnType<typeof vi.spyOn>): boolean =>
+        spy.mock.calls.some(([text]: unknown[]) => String(text).includes("ready markers"));
+
+      it("proceeds on registration alone after the grace and warns", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        const h = claudeHarness(() => DRIFTED);
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, {
+            agent: "claude",
+            claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+          });
+          expect(h.elapsed()).toBeGreaterThanOrEqual(30_000);
+          expect(h.elapsed()).toBeLessThan(35_000);
+          expect(markerWarning(stderrSpy)).toBe(true);
+          expect(inputCalls()).toBe(0);
+        } finally {
+          h.restore();
+          stderrSpy.mockRestore();
+        }
+      });
+
+      it("never bypasses the markers while a dialog footer is visible", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        // Dialog shows at capture 30: the grace would lapse at 31, the dialog
+        // refusal lands at 32.
+        const h = claudeHarness((n) => (n <= 29 ? DRIFTED : paneFixture("bypass-warning.txt")));
+        try {
+          const { waitForTmuxReady, ClaudeStartupDialogError } =
+            await import("../../src/runtime-tmux.js");
+          await expect(
+            waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, {
+              agent: "claude",
+              claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+            }),
+          ).rejects.toBeInstanceOf(ClaudeStartupDialogError);
+          expect(markerWarning(stderrSpy)).toBe(false);
+          expect(inputCalls()).toBe(0);
+        } finally {
+          h.restore();
+          stderrSpy.mockRestore();
+        }
+      });
+
+      it("restarts the grace when a dialog interrupts it", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        const h = claudeHarness((n) =>
+          n >= 6 && n <= 7 ? paneFixture("workspace-trust.txt") : DRIFTED,
+        );
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, {
+            agent: "claude",
+            claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+          });
+          // Grace restarts at capture 8, so it lapses at capture 38.
+          expect(h.captures()).toBe(38);
+          expect(markerWarning(stderrSpy)).toBe(true);
+        } finally {
+          h.restore();
+          stderrSpy.mockRestore();
+        }
+      });
+
+      it("keeps the timeout when the plan has no registration target", async () => {
+        const h = claudeHarness(() => DRIFTED);
+        try {
+          const { waitForTmuxReady, PromptReadyTimeoutError } =
+            await import("../../src/runtime-tmux.js");
+          await expect(
+            waitForTmuxReady("api-1", ["Claude Code", "❯"], 30_000, { agent: "claude" }),
+          ).rejects.toBeInstanceOf(PromptReadyTimeoutError);
+          expect(tmuxCalls("list-panes")).toBe(0);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("keeps the timeout when Claude never registers", async () => {
+        const dir = makeSessionsDir();
+        const h = claudeHarness(() => DRIFTED);
+        try {
+          const { waitForTmuxReady, PromptReadyTimeoutError } =
+            await import("../../src/runtime-tmux.js");
+          await expect(
+            waitForTmuxReady("api-1", ["Claude Code", "❯"], 30_000, {
+              agent: "claude",
+              claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+            }),
+          ).rejects.toBeInstanceOf(PromptReadyTimeoutError);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("resolves at once when markers and registration are both present", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        const h = claudeHarness(() => REPL);
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, {
+            agent: "claude",
+            claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+          });
+          expect(h.captures()).toBe(1);
+          expect(markerWarning(stderrSpy)).toBe(false);
+        } finally {
+          h.restore();
+          stderrSpy.mockRestore();
+        }
+      });
+    });
+
+    it("ignores a dismissed dialog left in scrollback above a ready REPL", async () => {
+      const dir = makeSessionsDir();
+      writeRegistration(dir);
+      const h = claudeHarness(() => paneFixture("trust-scrollback-then-repl.txt"));
+      try {
+        const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+        await waitForTmuxReady("api-1", ["Claude Code", "❯"], 5_000, {
+          agent: "claude",
+          claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+        });
+        expect(h.captures()).toBe(1);
+      } finally {
+        h.restore();
+      }
+    });
+
+    describe("poll cadence", () => {
+      const claudeOptions = (dir: string) => ({
+        agent: "claude" as const,
+        claudeRegistration: { sessionsDir: dir, sessionId: "sid-1" },
+      });
+
+      function registerAt(dir: string, atMs: number): (now: number) => void {
+        let written = false;
+        return (now) => {
+          if (!written && now >= atMs) {
+            written = true;
+            writeRegistration(dir);
+          }
+        };
+      }
+
+      it("captures right after a registration that lands between captures", async () => {
+        const dir = makeSessionsDir();
+        // Captures run at 6324 and 8552 here; registration lands just after the first.
+        const registeredAt = 6_400;
+        const h = claudeHarness(() => REPL, undefined, {
+          realSleeps: true,
+          onTick: registerAt(dir, registeredAt),
+        });
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, claudeOptions(dir));
+          const readyAt = h.captureTimes().at(-1) ?? 0;
+          expect(readyAt).toBeGreaterThanOrEqual(registeredAt);
+          expect(readyAt - registeredAt).toBeLessThanOrEqual(300);
+          expect(inputCalls()).toBe(0);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("keeps the pre-registration capture cadence while reading the registration in between", async () => {
+        const dir = makeSessionsDir();
+        const h = claudeHarness(() => REPL, undefined, {
+          realSleeps: true,
+          onTick: registerAt(dir, 10_000),
+        });
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, claudeOptions(dir));
+          // 500ms + 228ms jitter for "api-1", backing off after 5s.
+          expect(h.captureTimes().filter((t) => t < 10_000)).toEqual([
+            0, 728, 1_456, 2_184, 2_912, 3_640, 4_368, 5_096, 6_324, 8_552,
+          ]);
+          expect(tmuxCalls("list-panes")).toBe(1);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("captures every 250ms once registered until the markers show", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const h = claudeHarness(
+          (_n, now) => (now >= 1_000 ? REPL : "Claude Code\nloading"),
+          undefined,
+          {
+            realSleeps: true,
+          },
+        );
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, claudeOptions(dir));
+          expect(h.captureTimes()).toEqual([0, 250, 500, 750, 1_000]);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("returns to the backoff cadence 3s after registration when the markers drift", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+        const h = claudeHarness(() => "Claude Next\n> ", undefined, { realSleeps: true });
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, claudeOptions(dir));
+          const times = h.captureTimes();
+          const gaps = times.slice(1).map((t, i) => t - (times[i] ?? 0));
+          // 250ms captures through 3s, then 500ms + 228ms jitter backing off to 2s.
+          expect(times.filter((t) => t <= 3_000)).toEqual(
+            Array.from({ length: 13 }, (_, i) => i * 250),
+          );
+          expect(gaps.slice(12, 16)).toEqual([728, 728, 728, 1_228]);
+          expect(gaps.at(-1)).toBe(2_228);
+          expect(times.length).toBeLessThan(30);
+        } finally {
+          h.restore();
+          stderrSpy.mockRestore();
+        }
+      });
+
+      it("refuses a dialog about 1.5s after first sight even once captures backed off", async () => {
+        let firstDialogAt: number | null = null;
+        const h = claudeHarness(
+          (_n, now) => {
+            if (now < 6_000) return "Starting Claude Code...";
+            firstDialogAt ??= now;
+            return paneFixture("workspace-trust.txt");
+          },
+          undefined,
+          { realSleeps: true },
+        );
+        try {
+          const { waitForTmuxReady, ClaudeStartupDialogError } =
+            await import("../../src/runtime-tmux.js");
+          await expect(
+            waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, { agent: "claude" }),
+          ).rejects.toBeInstanceOf(ClaudeStartupDialogError);
+          // First sight at 6324, past the 5s backoff point (next gap would be 2228).
+          expect(firstDialogAt).toBe(6_324);
+          const refusedAfterMs = (h.captureTimes().at(-1) ?? 0) - 6_324;
+          expect(refusedAfterMs).toBeGreaterThanOrEqual(1_500);
+          expect(refusedAfterMs).toBeLessThanOrEqual(1_750);
+          expect(inputCalls()).toBe(0);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("proceeds past a dialog seen on one capture only", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const h = claudeHarness(
+          (n) => (n === 1 ? paneFixture("workspace-trust.txt") : REPL),
+          undefined,
+          {
+            captureMs: 2_000,
+          },
+        );
+        try {
+          const { waitForTmuxReady } = await import("../../src/runtime-tmux.js");
+          await waitForTmuxReady("api-1", ["Claude Code", "❯"], 60_000, claudeOptions(dir));
+          expect(h.captures()).toBe(2);
+          expect(inputCalls()).toBe(0);
+        } finally {
+          h.restore();
+        }
+      });
+
+      it("refuses a dialog seen on two captures 1.5s apart", async () => {
+        const dir = makeSessionsDir();
+        writeRegistration(dir);
+        const h = claudeHarness(() => paneFixture("workspace-trust.txt"), undefined, {
+          captureMs: 1_600,
+        });
+        try {
+          const { waitForTmuxReady, ClaudeStartupDialogError } =
+            await import("../../src/runtime-tmux.js");
+          await expect(
+            waitForTmuxReady("api-1", ["Claude Code", "❯"], 120_000, claudeOptions(dir)),
+          ).rejects.toBeInstanceOf(ClaudeStartupDialogError);
+          expect(h.captures()).toBe(2);
+          expect(inputCalls()).toBe(0);
+        } finally {
+          h.restore();
+        }
+      });
+    });
   });
 
   it("sends a bare digit keystroke to select a menu option within the first nine", async () => {
@@ -2464,6 +3014,74 @@ describe("runtime-tmux", () => {
     const { isProcessRunningInTmux } = await import("../../src/runtime-tmux.js");
 
     expect(await isProcessRunningInTmux("lqcx-a1", ["codex"], { fresh: true })).toBe(false);
+  });
+
+  it.each([false, true])(
+    "reports an owned agent outside the foreground group as unknown (paneChildFallback=%s)",
+    async (paneChildFallback) => {
+      execFileAsyncMock.mockImplementation(async (file, args) => {
+        if (file === "tmux" && args.includes("list-panes") && args.includes("-a")) {
+          return { stdout: "s 1 1 0 100 /dev/pts/1", stderr: "" };
+        }
+        if (file === "ps") {
+          return {
+            stdout: [
+              "100 1 100 102 pts/1 4200 -zsh",
+              "101 100 101 102 pts/1 90000 /opt/codex",
+              "102 101 102 102 pts/1 2048 sleep 30",
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        throw new Error(`unexpected exec: ${file} ${args.join(" ")}`);
+      });
+
+      const { isProcessRunningInTmux, probeTmuxProcessMatch } =
+        await import("../../src/runtime-tmux.js");
+      const diagnostic = "Agent process is outside the pane's foreground process group.";
+
+      await expect(probeTmuxProcessMatch("s", ["codex"], { paneChildFallback })).resolves.toEqual({
+        alive: false,
+        matchedByName: false,
+        unresponsive: false,
+        diagnostic,
+      });
+      await expect(
+        isProcessRunningInTmux("s", ["codex"], { paneChildFallback }),
+      ).rejects.toMatchObject({ name: "TmuxProbeUnknownError", message: diagnostic });
+    },
+  );
+
+  it("keeps a foreground named agent on another tty alive despite an earlier background match", async () => {
+    execFileAsyncMock.mockImplementation(async (file, args) => {
+      if (file === "tmux" && args.includes("list-panes") && args.includes("-a")) {
+        return {
+          stdout: ["s 1 1 0 100 /dev/pts/1", "s 0 0 0 200 /dev/pts/2"].join("\n"),
+          stderr: "",
+        };
+      }
+      if (file === "ps") {
+        return {
+          stdout: [
+            "100 1 100 102 pts/1 4200 -zsh",
+            "101 100 101 102 pts/1 90000 /opt/codex",
+            "102 101 102 102 pts/1 2048 sleep 30",
+            "200 1 200 201 pts/2 4200 -zsh",
+            "201 200 201 201 pts/2 90000 /opt/codex",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      throw new Error(`unexpected exec: ${file} ${args.join(" ")}`);
+    });
+
+    const { probeTmuxProcessMatch } = await import("../../src/runtime-tmux.js");
+
+    await expect(probeTmuxProcessMatch("s", ["codex"])).resolves.toEqual({
+      alive: true,
+      matchedByName: true,
+      unresponsive: false,
+    });
   });
 
   it("keeps reading a foreground codex alive", async () => {

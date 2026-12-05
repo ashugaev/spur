@@ -203,7 +203,8 @@ test.describe("spawn modal capture", () => {
     });
     await mockSessionDetail(page, deskSession);
     await page.goto(`/sessions/${deskSession.id}`);
-    await page.getByRole("button", { name: /^desk agent$/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: /^desk agent$/i }).click();
     const deskModal = page
       .getByRole("heading", { name: "Desk agent" })
       .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
@@ -399,7 +400,7 @@ test.describe("spawn modal capture", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     const modal = modalForHeading(page, /spawn session/i);
-    await modal.getByLabel("Self-destruct").check();
+    await modal.getByLabel("Auto-close session").check();
     const addStep = modal.getByRole("button", { name: "+ Step" });
     for (let index = 0; index < 8; index += 1) {
       await addStep.evaluate((button: HTMLButtonElement) => button.click());
@@ -407,7 +408,7 @@ test.describe("spawn modal capture", () => {
 
     await expectModalGeometry(page, /spawn session/i);
     await expectAuxiliaryTargetVisible(modal, "[data-spawn-modal-controls]", addStep);
-    await expect(modal.getByLabel("Self-destruct conditions")).toBeAttached();
+    await expect(modal.getByLabel("Auto-close conditions")).toBeAttached();
     await expect(modal.getByPlaceholder("Base branch")).toBeAttached();
     await expectFooterInViewport(page, modal, /^spawn$/i);
   });
@@ -475,7 +476,8 @@ test.describe("spawn modal capture", () => {
     await mockSessionDetail(page, session);
     await page.setViewportSize({ width: 375, height: 340 });
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^desk agent$/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: /^desk agent$/i }).click();
     const modal = modalForHeading(page, "Desk agent");
     const addStep = modal.getByRole("button", { name: "+ Step" });
     for (let index = 0; index < 8; index += 1) {

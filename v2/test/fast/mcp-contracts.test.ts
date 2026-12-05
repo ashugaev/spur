@@ -1,5 +1,15 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import type * as FsPromises from "node:fs/promises";
+import type * as Reaper from "../../src/sidecars/reap.js";
+import type * as RuntimeTmux from "../../src/runtime-tmux.js";
+import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
+import type * as AgentProcesses from "../../src/agent-processes.js";
+import type * as SessionServiceModule from "../../src/session-service.js";
+import type * as Version from "../../src/version.js";
+import type * as AgentExecutable from "../../src/agents/executable.js";
 import { join } from "node:path";
+import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DAEMON_OPERATIONS,
@@ -14,29 +24,155 @@ import {
 } from "../helpers/daemon-contract-coverage.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 import { writeSession } from "../../src/metadata.js";
+import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
-import type { CronJobEditDraft } from "../../src/types.js";
+import {
+  SESSION_STATES,
+  type AgentName,
+  type CronJobEditDraft,
+  type SendMessageRequest,
+  type SessionView,
+} from "../../src/types.js";
+import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
 
+const externalEffects = vi.hoisted(() => ({
+  calls: [] as string[],
+  block(name: string): never {
+    this.calls.push(name);
+    throw new Error(`Router contract attempted external effect: ${name}`);
+  },
+}));
+
+// The router owns real fixture state and timers, but no host agents or process fleet.
+vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Reaper>();
+  return {
+    ...actual,
+    snapshotProcesses: async (): Promise<Reaper.ProcSnapshot> => ({
+      ok: true,
+      byPid: new Map(),
+      byPgid: new Map(),
+    }),
+  };
+});
+vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof RuntimeTmux>();
+  return {
+    ...actual,
+    listTmuxSessionNames: async () => new Set<string>(),
+    readTmuxServerPid: async () => ({ status: "absent" as const }),
+    tmuxSessionExists: async () => false,
+    getTmuxSessionPresence: async () => ({ present: false, unresponsive: false }),
+    getTmuxSessionActivity: async () => null,
+    refreshTmuxFleetSnapshot: async () => {},
+    getFleetSessionRssBytes: async () => new Map<string, number>(),
+    killTmuxSession: async () => externalEffects.block("killTmuxSession"),
+    createTmuxSession: async () => externalEffects.block("createTmuxSession"),
+    createTmuxCommandSession: async () => externalEffects.block("createTmuxCommandSession"),
+    createTmuxSidecarSession: async () => externalEffects.block("createTmuxSidecarSession"),
+    sendMessageToTmux: async () => externalEffects.block("sendMessageToTmux"),
+  };
+});
+vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof PlaywrightSidecar>();
+  return { ...actual, sweepLeakedPlaywright: async () => 0 };
+});
+vi.mock("../../src/agent-processes.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentProcesses>();
+  return {
+    ...actual,
+    listDetachedSessionOwners: async () => ({ status: "ok" as const, sessionIds: [] }),
+    terminateAgentProcesses: async () => externalEffects.block("terminateAgentProcesses"),
+    terminateDetachedSessionProcesses: async () =>
+      externalEffects.block("terminateDetachedSessionProcesses"),
+  };
+});
+vi.mock("../../src/version.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Version>();
+  return { ...actual, getVersion: () => "0.0.0-contract" };
+});
+vi.mock("../../src/agents/executable.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentExecutable>();
+  return {
+    ...actual,
+    resolveAgentExecutable: (agent: AgentName) => ({
+      command: actual.agentExecutableCommand(agent),
+      path: null,
+      source: "path" as const,
+    }),
+  };
+});
+vi.mock("../../src/session-service.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SessionServiceModule>();
+  class ContractSessionService extends actual.SessionService {
+    constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
+      super(...args);
+      // Installed before startServer starts background loops or scheduled sources.
+      vi.spyOn(
+        this as unknown as {
+          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
+        },
+        "sendWithAttempt",
+      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+    }
+
+    override async recoverManagedAuthorization(): Promise<void> {}
+
+    override async spawn(
+      ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
+    ): Promise<SessionView> {
+      throw new Error("Router contract has no agent launches");
+    }
+  }
+  return { ...actual, SessionService: ContractSessionService };
+});
+
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "f78a9b3394cb98286fdff572158745c9804cf00f77df48a3dba1527419f9210f",
-  "types.ts": "107adafc49c533009d550e2de862b93797fa80b7db94be70134d0f9fd6209238",
-  "cron-job-editor.ts": "33fc7b2993819693ef511d9312f9eb8f4260feb2f263421aec2d4e5ac613ec06",
-  "session-service.ts": "7f2cdc6b66e94159a6c27a896d71888b3d7786afd3a8f3a68814e905832a6ccb",
+  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
+  "types.ts": "0e985117d4f4fd310522de104dfcf876981f8bc4c93837f5d41c02693dd29c9a",
+  "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
+  "session-service.ts": "5bf0a11bce5819e410eeecf728cedef8a54b19b8ae50ad1936883c8b07a16112",
+  "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
+  "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
+  "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
   "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
   "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
   "shared-memory.ts": "f5804ebc0592f40c37cf30a1545d88b37075cd6e7e63b3c9e1817bf42c93de67",
-  "wake-schedule.ts": "7232e30422a546b50e136334c9737934370b2ac04bfc4ca3a62c03e811ba1452",
+  "wake-schedule.ts": "9362828bd94ab5d691118c8ec3539cd1c0c96c97def38a3a7de4ac495deed0e8",
   "agents/models.ts": "0ea72b5d8bfe02bb9f1cebb5d816091acdfa4ee579c9f441d1bda73c35bf8480",
-  "todo.ts": "2170888ce1a3527e303f5f6b27edd7ccbfabf2d9ad26d22cdc9518f891095288",
+  "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
   "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
   "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
   "review-interface-consent.ts": "03fc56319c45e14e4685e169387ee96677487abf12aaea0ad8a313090cda7d3d",
 };
 
-afterEach(() => vi.restoreAllMocks());
+// Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
+const sourceGate = vi.hoisted(() => ({
+  path: undefined as string | undefined,
+  held: Promise.resolve(),
+  reached: () => {},
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  const lstat = (async (...args: Parameters<typeof actual.lstat>) => {
+    if (sourceGate.path !== undefined && String(args[0]) === sourceGate.path) {
+      sourceGate.reached();
+      await sourceGate.held;
+    }
+    return actual.lstat(...args);
+  }) as typeof actual.lstat;
+  return { ...actual, lstat, default: { ...actual, lstat } };
+});
+
+afterEach(() => {
+  sourceGate.path = undefined;
+  vi.restoreAllMocks();
+  expect(externalEffects.calls).toEqual([]);
+  externalEffects.calls.length = 0;
+});
 
 describe("daemon MCP operation contracts", () => {
   it("covers every concrete imperative dispatch branch with no duplicates", async () => {
@@ -45,12 +181,33 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(83);
+    expect(routes).toHaveLength(126);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(83);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(126);
+    expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
+      expect.objectContaining({ name: "link", type: "string[]", required: true }),
+    );
+    expect(getDaemonOperation("list_closeouts")?.query).toContainEqual(
+      expect.objectContaining({ name: "link", type: "string[]", required: true }),
+    );
+    expect(getDaemonOperation("get_closeout_file")?.catchAllPathParams).toEqual(["path"]);
+    for (const id of ["get_closeout", "get_closeout_file"])
+      expect(getDaemonOperation(id)?.query).toContainEqual(
+        expect.objectContaining({ name: "version", type: "integer", required: false }),
+      );
     expect(getDaemonOperation("spawn_session")?.path).toBe("/sessions");
+    expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
+      expect.objectContaining({ name: "link", type: "string[]", required: false }),
+    );
+    expect(getDaemonOperation("list_session_transitions")?.path).toBe("/sessions/transitions");
     expect(getDaemonOperation("spawn_background_session")?.path).toBe("/sessions/background");
     expect(getDaemonOperation("missing")).toBeUndefined();
+    expect(getDaemonOperation("get_source_info")?.query).toContainEqual(
+      expect.objectContaining({ name: "diagnostics", type: '"1"', required: false }),
+    );
+    expect(getDaemonOperation("get_source_info")?.responses[0]?.description).toContain(
+      "SourceInfoDiagnostics when diagnostics=1",
+    );
   });
 
   it.each(Object.entries(reviewedFingerprints))(
@@ -62,6 +219,30 @@ describe("daemon MCP operation contracts", () => {
       ).toBe(fingerprint);
     },
   );
+
+  it("exposes optional state provenance through session detail and list contracts", async () => {
+    const types = await source("types.ts");
+    const parsed = ts.createSourceFile("types.ts", types, ts.ScriptTarget.Latest, true);
+    for (const dto of ["SessionView", "DashboardSessionView"]) {
+      const declaration = parsed.statements.find(
+        (node): node is ts.InterfaceDeclaration =>
+          ts.isInterfaceDeclaration(node) && node.name.text === dto,
+      );
+      const provenance = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "stateSource",
+      );
+      expect(provenance?.questionToken, dto).toBeDefined();
+      expect(provenance?.type?.getText(parsed), dto).toBe("StateSource");
+    }
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe("SessionView");
+    expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toBe(
+      "SessionListView[]; x-spur-lifecycle-instance-id header",
+    );
+    expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
+      expect.objectContaining({ name: "view", type: '"full"|"dashboard"', required: false }),
+    );
+  });
 
   it("detects route additions, DTO additions and parser behavior changes", async () => {
     const server = await source("server.ts");
@@ -87,6 +268,116 @@ describe("daemon MCP operation contracts", () => {
     expect(parserMutation).not.toBe(server);
     expect(contractFingerprint(parserMutation)).not.toBe(contractFingerprint(server));
     expect(contractFingerprint(`// comment\n${server}`)).toBe(contractFingerprint(server));
+  });
+
+  it("describes the task-status boundary without granting an MCP agent identity", async () => {
+    const read = getDaemonOperation("get_task_status");
+    const write = getDaemonOperation("set_task_status");
+    expect(read).toMatchObject({
+      method: "GET",
+      path: "/sessions/{sessionId}/task-status",
+      pathParams: ["sessionId"],
+      body: null,
+    });
+    expect(write).toMatchObject({
+      method: "POST",
+      path: read?.path,
+      pathParams: ["sessionId"],
+      body: { type: "TaskStatusRequest" },
+    });
+    expect(write?.summary).toContain("403 task_status_forbidden");
+    const types = await source("types.ts");
+    for (const { name } of interfaceFields(types, "TaskStatusView")) {
+      expect(read?.responses[0]?.description).toContain(name);
+      expect(write?.responses[0]?.description).toContain(name);
+    }
+    for (const state of ["completed", "needs_input", "clear"] as const) {
+      expect(write?.body?.fields.find((entry) => entry.name === "state")?.type).toContain(
+        `"${state}"`,
+      );
+      for (const revision of [0, Number.MAX_SAFE_INTEGER]) {
+        const body = { state, revision, agentLaunchId: "current-launch-id" };
+        expect(parseTaskStatusRequest(body)).toEqual(body);
+      }
+    }
+    for (const revision of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "0", undefined]) {
+      expect(() =>
+        parseTaskStatusRequest({
+          state: "completed",
+          revision,
+          agentLaunchId: "current-launch-id",
+        }),
+      ).toThrow();
+    }
+    for (const state of ["done", "working", "waiting", undefined]) {
+      expect(() =>
+        parseTaskStatusRequest({ state, revision: 0, agentLaunchId: "current-launch-id" }),
+      ).toThrow();
+    }
+    for (const name of ["state", "revision", "agentLaunchId"]) {
+      expect(write?.body?.fields).toContainEqual(expect.objectContaining({ name, required: true }));
+    }
+    for (const id of ["subscribe_session_states", "spawn_session", "spawn_background_session"]) {
+      const stateField = getDaemonOperation(id)?.body?.fields.find(
+        (entry) => entry.name === (id === "subscribe_session_states" ? "states" : "subscriptions"),
+      );
+      for (const state of SESSION_STATES) expect(stateField?.type).toContain(`"${state}"`);
+    }
+  });
+
+  it("describes accepted spawn identities without changing the 201 response contract", () => {
+    const foreground = getDaemonOperation("spawn_session");
+    const background = getDaemonOperation("spawn_background_session");
+    expect(foreground?.responses[0]).toMatchObject({ status: 201 });
+    expect(foreground?.responses[0]?.description).toContain("spawning identity before launch");
+    expect(foreground?.responses[0]?.description).toContain("Healthy foreground");
+    expect(background?.responses[0]).toMatchObject({ status: 201 });
+    expect(background?.responses[0]?.description).toContain("across daemon restart");
+    expect(background?.responses[0]?.description).toContain("ownership remains held");
+  });
+
+  it("describes source binding, Page summary DTOs and protected static files", async () => {
+    const update = getDaemonOperation("update_page_source");
+    expect(update).toMatchObject({
+      method: "PATCH",
+      path: "/pages/{pageId}/source",
+      pathParams: ["pageId"],
+      pathParameters: [{ name: "pageId", required: true }],
+      body: { type: "object", fields: [{ name: "path", type: "string|null", required: true }] },
+    });
+    expect(update?.responses.map((entry) => entry.status)).toEqual(
+      expect.arrayContaining([200, 400, 404]),
+    );
+    expect(update?.examples).toEqual(
+      expect.arrayContaining([
+        { pathParams: { pageId: "example-pageId" }, body: { path: "/path/to/site" } },
+        { pathParams: { pageId: "example-pageId" }, body: { path: null } },
+      ]),
+    );
+    const create = getDaemonOperation("create_page");
+    expect(create?.body?.fields).toContainEqual(
+      expect.objectContaining({ name: "source", type: "{path:string}", required: false }),
+    );
+    const pages = await source("pages.ts");
+    expect(create?.body?.fields.map((entry) => entry.name).sort()).toEqual(
+      interfaceFields(pages, "CreatePageRequest")
+        .map((entry) => entry.name)
+        .sort(),
+    );
+    for (const id of ["list_pages", "create_page", "update_page_source"]) {
+      const response = getDaemonOperation(id)?.responses[0]?.description;
+      for (const field of [
+        ...interfaceFields(pages, "PageConfig"),
+        ...interfaceFields(pages, "PageSyncStatus"),
+      ]) {
+        expect(response, `${id}: ${field.name}`).toContain(field.name);
+      }
+      for (const name of ["id", "path", "url", "sync", "pending", "syncing", "synced", "error"])
+        expect(response).toContain(name);
+    }
+    for (const name of ["dot paths", "data.sqlite*", "page.yaml", "_spur"]) {
+      expect(getDaemonOperation("get_page_file")?.summary).toContain(name);
+    }
   });
 
   it("fails closed on unfamiliar dispatch/matcher syntax", async () => {
@@ -167,6 +458,8 @@ describe("daemon MCP operation contracts", () => {
       ["complete_session", "CompleteSessionRequest"],
       ["kill_session", "KillSessionRequest"],
       ["save_cron_job_draft", "CronJobEditUpdate"],
+      ["write_snapshot", "WriteSnapshotRequest"],
+      ["set_task_status", "TaskStatusRequest"],
     ] as const;
     for (const [id, dto] of mappings) {
       const actual = getDaemonOperation(id)?.body?.fields.map(({ name, required }) => ({
@@ -190,7 +483,36 @@ describe("daemon MCP operation contracts", () => {
     }
   });
 
-  it("describes the scoped Cron disk draft and nullable save-only contract", async () => {
+  it("exposes interrupt send outcomes in the successful response contract", () => {
+    const response = getDaemonOperation("send_message")?.responses.find(
+      ({ status }) => status === 200,
+    );
+    for (const field of ["sendOutcome", "interrupted", "interrupt_guard", "no_interrupt"])
+      expect(response?.description).toContain(field);
+  });
+
+  it("states idempotencyKey replay and conflict semantics on spawn and handoff contracts", () => {
+    for (const id of ["spawn_session", "spawn_background_session", "handoff_session"]) {
+      const description = getDaemonOperation(id)?.body?.fields.find(
+        (entry) => entry.name === "idempotencyKey",
+      )?.description;
+      expect(description, id).toContain("replayed");
+      expect(description, id).toContain("idempotency_key_conflict");
+    }
+  });
+
+  it("states reuseWorkspaceSessionId closeout take in the spawn contracts", () => {
+    for (const id of ["spawn_session", "spawn_background_session"]) {
+      expect(
+        getDaemonOperation(id)?.body?.fields.find(
+          (entry) => entry.name === "reuseWorkspaceSessionId",
+        )?.description,
+        id,
+      ).toContain("Takes closeout");
+    }
+  });
+
+  it("describes the scoped Cron disk draft and save-and-reload contract", async () => {
     for (const operationId of ["get_cron_job_draft", "save_cron_job_draft"]) {
       const operation = getDaemonOperation(operationId);
       expect(operation?.path).toBe("/projects/cron/edit");
@@ -216,8 +538,32 @@ describe("daemon MCP operation contracts", () => {
       expect(definitions).toMatch(new RegExp(`${key}: [^;]+\\|null;`));
     }
     expect(save?.responses.find(({ status }) => status === 200)?.description).toContain(
-      'activation:"pending"',
+      'activation:"applied"|"failed"',
     );
+    expect(save?.sources).toContain("v2/src/server.ts");
+  });
+
+  it("states allowedTriggers omit and empty-array semantics in the spawn contracts", () => {
+    for (const operationId of ["spawn_session", "spawn_background_session"]) {
+      const description = getDaemonOperation(operationId)?.body?.fields.find(
+        ({ name }) => name === "allowedTriggers",
+      )?.description;
+      expect(description, operationId).toContain("Omit to allow all");
+      expect(description, operationId).toContain("[] blocks every send trigger");
+    }
+  });
+
+  it("exposes optional explicit PR alert ownership only on native spawn contracts", () => {
+    for (const operationId of ["spawn_session", "spawn_background_session"]) {
+      expect(
+        getDaemonOperation(operationId)?.body?.fields.find(({ name }) => name === "prAlertOwner"),
+      ).toMatchObject({ name: "prAlertOwner", type: "boolean", required: false });
+    }
+    expect(
+      getDaemonOperation("respawn_session")?.body?.fields.some(
+        ({ name }) => name === "prAlertOwner",
+      ),
+    ).toBe(false);
   });
 
   it("provides examples, path/query/body metadata, errors and source references for every operation", () => {
@@ -254,7 +600,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(83);
+      expect(page.total).toBe(126);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -284,7 +630,7 @@ describe("catalog examples at the real daemon router", () => {
     const dataDir = join(root, "data");
     await writeFile(
       configPath,
-      `server:\n  host: 127.0.0.1\n  port: ${port}\ndataDir: ${dataDir}\nauthRotation:\n  switchAuth: true\nworktreeDir: ${join(root, "worktrees")}\nprojects:\n  test:\n    path: ${repo}\n${cron ? "    sources:\n      nightly: {type: cron, schedule: '0 0 1 1 *', runOnStart: false}\n    triggers:\n      audit:\n        source: nightly\n        event: cron:tick\n        spawn: {prompt: inspect tasks}\n" : ""}`,
+      `server:\n  host: 127.0.0.1\n  port: ${port}\ndataDir: ${dataDir}\nautoUpdate: false\nauthRotation:\n  switchAuth: true\nworktreeDir: ${join(root, "worktrees")}\nprojects:\n  test:\n    path: ${repo}\n${cron ? "    sources:\n      nightly: {type: cron, schedule: '0 0 1 1 *', runOnStart: false}\n    triggers:\n      audit:\n        source: nightly\n        event: cron:tick\n        spawn: {prompt: inspect tasks}\n" : ""}`,
     );
     writeSession(dataDir, {
       id: "test-contract",
@@ -299,6 +645,7 @@ describe("catalog examples at the real daemon router", () => {
       status: "stopped",
       createdAt: "2026-10-17T00:00:00.000Z",
       updatedAt: "2026-10-17T00:00:00.000Z",
+      slots: { links: [{ label: "pr", url: "https://example.com/pull/42" }] },
     });
     const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
     const request = (
@@ -326,7 +673,207 @@ describe("catalog examples at the real daemon router", () => {
     return { server, request, configPath };
   }
 
-  it("executes scoped Cron draft/save catalog requests without changing loaded settings or sessions", async () => {
+  it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
+    const { server, request } = await fixture();
+    try {
+      const normal = await request("get_source_info");
+      expect(normal.status).toBe(200);
+      expect(await normal.json()).toEqual({ sessionId: "test-contract", source: null });
+      const diagnostic = await request("get_source_info", undefined, {}, { diagnostics: "1" });
+      expect(diagnostic.status).toBe(200);
+      const body: unknown = await diagnostic.json();
+      expect(body).toEqual({
+        provenance: "none",
+        projectConfigured: true,
+        sourcePresent: false,
+        sourceType: "absent",
+        chatIdConfigured: false,
+        forum: false,
+        bindingValid: false,
+        bindingRejection: "no-retained-target",
+        runtime: { version: server.info().version, buildId: server.info().buildId },
+      });
+      expect(JSON.stringify(body)).not.toMatch(
+        /test-contract|"(?:sessionId|projectId|sourceId|chatId|messageThreadId|token)"/,
+      );
+      const missing = await request(
+        "get_source_info",
+        undefined,
+        { sessionId: "private-missing" },
+        { diagnostics: "1" },
+      );
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: "Session not found" });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("reads task status through catalog routing but retains the agent-only mutation guard", async () => {
+    const { server, request } = await fixture();
+    try {
+      const read = await request("get_task_status");
+      expect(read.status).toBe(200);
+      expect(await read.json()).toEqual({ revision: 0 });
+      for (const state of ["completed", "needs_input", "clear"]) {
+        const write = await request("set_task_status", {
+          state,
+          revision: 0,
+          agentLaunchId: "current-launch-id",
+          callerSessionId: "test-contract",
+          "x-spur-caller-session": "test-contract",
+        });
+        expect(write.status).toBe(403);
+        expect(await write.json()).toMatchObject({ code: "task_status_forbidden" });
+      }
+      expect(await (await request("get_task_status")).json()).toEqual({ revision: 0 });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("writes and reads work snapshots through MCP operator rights", async () => {
+    const { server, request } = await fixture();
+    try {
+      const written = await request("write_snapshot", { content: "# Now\nMCP" });
+      expect(written.status).toBe(200);
+      expect(await written.json()).toMatchObject({ version: 1, final: false });
+      expect((await request("write_snapshot", { content: " " })).status).toBe(400);
+      const latest = await request("get_snapshot", undefined, { version: "latest" });
+      expect(latest.status).toBe(200);
+      expect(await latest.json()).toMatchObject({
+        version: 1,
+        content: "# Now\nMCP",
+        freshness: { activitySince: null, stale: false },
+      });
+      const list = await request("list_snapshots");
+      expect(await list.json()).toMatchObject([{ version: 1 }]);
+      const desc = await request("list_snapshots", undefined, {}, { order: "desc", limit: "1" });
+      expect(await desc.json()).toMatchObject([{ version: 1 }]);
+      const byLink = await request(
+        "get_latest_snapshots_by_link",
+        undefined,
+        {},
+        { link: "pr=https://example.com/pull/42", includeDone: "1" },
+      );
+      expect(byLink.status).toBe(200);
+      expect(await byLink.json()).toMatchObject([
+        {
+          sessionId: "test-contract",
+          status: "stopped",
+          snapshot: { version: 1, done: [], freshness: { stale: false } },
+        },
+      ]);
+      expect((await request("get_latest_snapshots_by_link")).status).toBe(400);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("denies a force clear sent through the MCP operation catalog", async () => {
+    const { server, request } = await fixture();
+    try {
+      const response = await request("clear_session_rate_limit", { force: true });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "Agent session cannot clear a rate limit",
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("binds and detaches source through catalog requests and rejects malformed bodies without mutation", async () => {
+    // Test owns the page-source cadence: start() is inert, checks fire via sync.reconcile().
+    const start = vi.spyOn(PageSourceSync.prototype, "start").mockImplementation(() => undefined);
+    const { server, request } = await fixture();
+    expect(start).toHaveBeenCalledTimes(1);
+    const sync = start.mock.contexts[0] as PageSourceSync;
+    const pageId = "mcp-page";
+    const params = { pageId };
+    const path = join(server.config.dataDir, "missing-site");
+    const pageDir = join(server.config.dataDir, "pages", pageId);
+    const persisted = async () => ({
+      config: createHash("sha256")
+        .update(await readFile(join(pageDir, "page.yaml")))
+        .digest("hex"),
+      entries: (await readdir(pageDir)).sort(),
+    });
+    const malformed = [[], null, {}, { path: 1 }, { path: "relative" }, { path: `${path}\u0000` }];
+    let release = () => {};
+    try {
+      expect((await request("create_page", { id: pageId })).status).toBe(201);
+      const bound = await request("update_page_source", { path }, params);
+      expect(bound.status).toBe(200);
+      expect(await bound.json()).toMatchObject({
+        id: pageId,
+        url: `/p/${pageId}/`,
+        source: { path },
+        sync: { state: "error" },
+      });
+      const before = await persisted();
+      for (const body of malformed) {
+        expect((await request("update_page_source", body, params)).status).toBe(400);
+        expect(await persisted()).toEqual(before);
+        expect(await (await request("list_pages")).json()).toMatchObject({
+          pages: [{ id: pageId, source: { path }, sync: { state: "error" } }],
+        });
+      }
+      // Background check held mid-flight: list_pages reports "syncing"; a 400 neither resets
+      // that status nor persists anything.
+      sourceGate.held = new Promise<void>((resolve) => (release = resolve));
+      const reached = new Promise<void>((resolve) => (sourceGate.reached = resolve));
+      sourceGate.path = path;
+      void sync.reconcile();
+      await reached;
+      expect(await (await request("list_pages")).json()).toMatchObject({
+        pages: [{ id: pageId, source: { path }, sync: { state: "syncing" } }],
+      });
+      for (const body of malformed.slice(0, 4)) {
+        expect((await request("update_page_source", body, params)).status).toBe(400);
+        expect(await persisted()).toEqual(before);
+        expect(await (await request("list_pages")).json()).toMatchObject({
+          pages: [{ id: pageId, source: { path }, sync: { state: "syncing" } }],
+        });
+      }
+      // A relative path may queue behind the held check; either way it is rejected.
+      const relative = request("update_page_source", { path: "relative" }, params);
+      release();
+      expect((await relative).status).toBe(400);
+      sourceGate.path = undefined;
+      expect(await persisted()).toEqual(before);
+      expect(await (await request("list_pages")).json()).toMatchObject({
+        pages: [{ id: pageId, source: { path }, sync: { state: "error" } }],
+      });
+      expect((await request("update_page_source", { path }, { pageId: "missing" })).status).toBe(
+        404,
+      );
+      const detached = await request("update_page_source", { path: null }, params);
+      expect(detached.status).toBe(200);
+      const detachedPage: unknown = await detached.json();
+      expect(detachedPage).toMatchObject({ id: pageId, url: `/p/${pageId}/` });
+      expect(detachedPage).not.toHaveProperty("source");
+      expect(detachedPage).not.toHaveProperty("sync");
+      const created = await request("create_page", { id: "sourced", source: { path } });
+      expect(created.status).toBe(201);
+      expect(await created.json()).toMatchObject({
+        id: "sourced",
+        source: { path },
+        sync: { state: "error" },
+      });
+      for (const file of ["page.yaml", ".source-sync.json", "data.sqlite"]) {
+        expect((await request("get_page_file", undefined, { pageId, path: file })).status).toBe(
+          404,
+        );
+      }
+    } finally {
+      sourceGate.path = undefined;
+      release();
+      await server.stop();
+    }
+  });
+
+  it("executes scoped Cron draft/save catalog requests and applies loaded settings without changing sessions", async () => {
     const { server, request, configPath } = await fixture(true);
     const query = { project: "test", source: "nightly", trigger: "audit" };
     try {
@@ -346,7 +893,7 @@ describe("catalog examples at the real daemon router", () => {
       expect(save.status).toBe(200);
       expect(await save.json()).toMatchObject({
         saved: true,
-        activation: "pending",
+        activation: "applied",
         blocks: body.blocks,
       });
       const reopened = (await (
@@ -366,7 +913,10 @@ describe("catalog examples at the real daemon router", () => {
           )
         ).status,
       ).toBe(422);
-      expect(server.config.projects["test"]).toEqual(loadedBefore);
+      expect(server.config.projects["test"]).not.toEqual(loadedBefore);
+      expect(server.config.projects["test"]?.sources["nightly"]).toMatchObject({
+        schedule: "0 1 1 1 *",
+      });
       expect(await (await request("list_sessions")).json()).toEqual(sessionsBefore);
     } finally {
       await server.stop();

@@ -7,6 +7,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agentInterruptKeys, agentSendMode } from "./agents/index.js";
+import { claudeStartupDialog } from "./agents/claude.js";
+import type { ClaudeLaunchRegistration } from "./agents/types.js";
+import { readClaudeLaunchRegistration } from "./claude-session-status.js";
 import { cursorShowsReadyPrompt, cursorShowsWorkspaceTrustPrompt } from "./cursor-state.js";
 import { shellEscape } from "./agents/shell-escape.js";
 import { NPM_PIN_SANITIZE_ENV_KEYS } from "./npm-prefix.js";
@@ -404,6 +407,27 @@ const CURSOR_TRUST_CONFIRM_MAX_ATTEMPTS = 3;
 const CURSOR_READY_SETTLE_DELAY_MS = 1_000;
 const CODEX_READY_SETTLE_DELAY_MS = 500;
 const AGENT_READY_TIMEOUT_MS = 120_000;
+// A Claude dialog footer seen on consecutive captures spanning this long fails
+// readiness: nobody is answering it, and typing into it would pick its default
+// option. The span check needs at least two captures, so one sighting never fails.
+const CLAUDE_DIALOG_REFUSE_AFTER_MS = 1_500;
+// While a dialog is up, the next capture lands when the refusal is due, never
+// sooner than this and never later than the normal cadence.
+const CLAUDE_DIALOG_POLL_FLOOR_MS = 250;
+// Claude registered with no dialog on screen but the ready markers missing this
+// long: its terminal output drifted. Registration normally leads the markers by
+// well under a second, and startup dialogs never write it. 30s leaves room for a
+// slow first render on a loaded host before proceeding on registration alone.
+const CLAUDE_MARKER_GRACE_MS = 30_000;
+// Before Claude registers, its registration file is re-read at this interval
+// inside each capture wait: a local file read, no tmux load. Registration seen
+// cuts the wait short and the pane is captured at once.
+const CLAUDE_REGISTRATION_POLL_MS = 200;
+// Capture cadence for the first CLAUDE_REGISTERED_FAST_WINDOW_MS after Claude
+// registers; markers normally follow within it. Past the window the normal
+// backoff resumes for the rest of the marker grace.
+const CLAUDE_REGISTERED_POLL_MS = 250;
+const CLAUDE_REGISTERED_FAST_WINDOW_MS = 3_000;
 const AGENT_READY_POLL_INITIAL_MS = 500;
 const AGENT_READY_POLL_MAX_MS = 2_000;
 const AGENT_READY_POLL_JITTER_MAX_MS = 250;
@@ -466,6 +490,25 @@ async function tmuxRead(...args: string[]): Promise<string> {
     signal: AbortSignal.timeout(TMUX_COMMAND_TIMEOUT_MS),
   });
   return stdout.trimEnd();
+}
+
+export type TmuxServerPid =
+  | { status: "running"; pid: number }
+  | { status: "absent" }
+  | { status: "unavailable" };
+
+// Pid of the tmux server on the configured socket. "absent" only for the
+// known no-server shape (isKnownAbsentTmuxServer); any other failure or a
+// non-integer reply is "unavailable" so callers never read it as "no server".
+export async function readTmuxServerPid(): Promise<TmuxServerPid> {
+  let stdout: string;
+  try {
+    stdout = await tmuxRead("display-message", "-p", "#{pid}");
+  } catch (error) {
+    return isKnownAbsentTmuxServer(error) ? { status: "absent" } : { status: "unavailable" };
+  }
+  const pid = /^\d+$/.test(stdout) ? Number.parseInt(stdout, 10) : 0;
+  return pid > 0 ? { status: "running", pid } : { status: "unavailable" };
 }
 
 // Restore mutations wait for close, including after cancellation, before their
@@ -1133,31 +1176,36 @@ export async function probeTmuxProcessMatch(
       }
     }
     const ppidByPid = new Map(rows.map((row) => [row.pid, row.ppid]));
+    let hasBackgroundAgent = false;
     for (const row of rows) {
-      if (!ttySet.has(row.tty)) {
+      if (!ttySet.has(row.tty) || !processRes.some((processRe) => processRe.test(row.args))) {
         continue;
       }
-      // A name match counts only in the tty's foreground group: a pane
-      // whose agent wrapper died leaves the shell in the foreground, and an
-      // orphaned agent binary still on the tty in the background must not
-      // read alive, or a send lands in the shell. Unresolvable foreground
-      // group (no pane-pid row, unparseable tpgid): name match alone.
-      const fgPgid = fgPgidByTty.get(row.tty);
-      if (fgPgid !== undefined && fgPgid > 0 && row.pgid !== fgPgid) {
-        continue;
-      }
-      // And only under the pane's own shell. When the wrapper dies, the
+      // Require the pane's own shell. When the wrapper dies, the
       // orphaned binary keeps the job's process group, and the tty's
       // foreground group stays that job until the shell takes the terminal
-      // back: it passed the check above while the pane already showed the
-      // shell, and a send typed into it. Reparented to init or a subreaper,
-      // it no longer descends from the pane pid.
+      // back. Reparented to init or a subreaper, it no longer descends from
+      // the pane pid and must not keep the session live or uncertain.
       if (panePids.size > 0 && !descendsFromPane(row.pid, panePids, ppidByPid)) {
         continue;
       }
-      if (processRes.some((processRe) => processRe.test(row.args))) {
-        return { alive: true, matchedByName: true, unresponsive };
+      // An owned agent may hand the foreground to a child temporarily.
+      // It is neither confirmed exited nor ready for input. Keep scanning
+      // for a foreground named match on this session's other ttys.
+      const fgPgid = fgPgidByTty.get(row.tty);
+      if (fgPgid !== undefined && fgPgid > 0 && row.pgid !== fgPgid) {
+        hasBackgroundAgent = true;
+        continue;
       }
+      return { alive: true, matchedByName: true, unresponsive };
+    }
+    if (hasBackgroundAgent) {
+      return {
+        alive: false,
+        matchedByName: false,
+        unresponsive,
+        diagnostic: "Agent process is outside the pane's foreground process group.",
+      };
     }
     // Pane-child fallback (issue #806, hardened against #857 P1): a
     // SPUR_*_BIN wrapper that exec's a binary whose filename is not one of
@@ -1645,6 +1693,23 @@ export async function sendSensitiveMessageToTmux(
 const INTERRUPT_KEY_GAP_MS = 200;
 const INTERRUPT_SETTLE_MS = 500;
 
+async function cancelCopyMode(target: string, operation?: RestoreOperationContext): Promise<void> {
+  try {
+    await mutateTmux(operation, "send-keys", "-t", target, "-X", "cancel");
+  } catch (error) {
+    const detail =
+      error !== null &&
+      typeof error === "object" &&
+      "stderr" in error &&
+      typeof error.stderr === "string"
+        ? error.stderr
+        : error instanceof Error
+          ? error.message
+          : "";
+    if (!detail.includes("not in a mode")) throw error;
+  }
+}
+
 /**
  * Sends the agent's interrupt key sequence and waits for the turn to settle.
  * Returns false when the agent has no interrupt key, so nothing was sent.
@@ -1652,12 +1717,15 @@ const INTERRUPT_SETTLE_MS = 500;
 export async function sendInterruptKeysToTmux(
   sessionName: string,
   agent: AgentName,
+  onInterrupt?: () => void,
 ): Promise<boolean> {
   const keys = agentInterruptKeys(agent);
   if (keys.length === 0) {
     return false;
   }
   const target = exactPaneTarget(sessionName);
+  await cancelCopyMode(target);
+  onInterrupt?.();
   for (const [index, key] of keys.entries()) {
     if (index > 0) {
       await sleep(INTERRUPT_KEY_GAP_MS);
@@ -1678,12 +1746,8 @@ export async function sendMessageToTmux(
     options?.agent !== undefined &&
     agentSendMode(options.agent) === "bracketed_paste" &&
     !process.env["SPUR_SKIP_CODEX_SUBMIT_ACK"];
-  // Exit copy-mode before issuing line-edit keys. `-X cancel` is a no-op
-  // outside copy-mode; if a user accidentally entered it (mouse drag, PageUp),
-  // C-u and Enter would otherwise be interpreted by the copy buffer and never
-  // reach the agent's stdin. Older tmux builds may exit non-zero here — swallow.
   const operation = options?.operation;
-  await mutateTmux(operation, "send-keys", "-t", target, "-X", "cancel").catch(() => {});
+  await cancelCopyMode(target, operation);
   await mutateTmux(operation, "send-keys", "-t", target, "C-u");
   if (useBracketedPaste) {
     // Codex TUI enables bracketed paste and handles it as a distinct paste event.
@@ -1752,11 +1816,33 @@ export class PromptReadyTimeoutError extends Error {
   }
 }
 
+// Claude sits on a startup dialog (bypass, trust, API key, resume, usage
+// limit). Not a PromptReadyTimeoutError: callers that continue after that one
+// (restore with a live agent) must not type into a dialog.
+export class ClaudeStartupDialogError extends Error {
+  readonly screen: string;
+
+  constructor(args: { sessionName: string; screen: string; capture: string }) {
+    const detail = args.capture.trim()
+      ? `\nLast pane output:\n${args.capture.trimEnd().split("\n").slice(-40).join("\n")}`
+      : "";
+    super(
+      `Claude ${args.screen} blocks the prompt in tmux session "${args.sessionName}"; answer it in the terminal or fix the Claude config, then retry${detail}`,
+    );
+    this.name = "ClaudeStartupDialogError";
+    this.screen = args.screen;
+  }
+}
+
 export async function waitForTmuxReady(
   sessionName: string,
   readyMarkers: string[],
   timeoutMs = AGENT_READY_TIMEOUT_MS,
-  options?: { agent?: AgentName; operation?: RestoreOperationContext },
+  options?: {
+    agent?: AgentName;
+    operation?: RestoreOperationContext;
+    claudeRegistration?: ClaudeLaunchRegistration;
+  },
 ): Promise<void> {
   const wait = <T>(promise: Promise<T>): Promise<T> => options?.operation?.wait(promise) ?? promise;
   options?.operation?.assertActive();
@@ -1770,6 +1856,13 @@ export async function waitForTmuxReady(
   let lastCapture = "";
   let lastCursorTrustConfirmAt = 0;
   let cursorTrustConfirmAttempts = 0;
+  let claudeDialog: string | null = null;
+  let claudeDialogSinceMs = 0;
+  let claudeRegistrationMissing = false;
+  let claudePanePid: number | null = null;
+  let claudeRegistered = false;
+  let claudeRegisteredAtMs: number | null = null;
+  let claudeMarkerGraceSinceMs: number | null = null;
   let pollDelayMs = AGENT_READY_POLL_INITIAL_MS;
   const pollJitterMs = tmuxReadyPollJitterMs(sessionName);
   while (Date.now() < deadline) {
@@ -1797,7 +1890,42 @@ export async function waitForTmuxReady(
       await wait(sleep(CURSOR_READY_SETTLE_DELAY_MS));
       return;
     }
-    if (readyMarkers.every((marker) => capture.includes(marker))) {
+    if (options?.agent === "claude") {
+      const dialog = claudeStartupDialog(capture);
+      if (dialog !== null && dialog !== claudeDialog) {
+        claudeDialogSinceMs = Date.now();
+      }
+      claudeDialog = dialog;
+      if (dialog !== null && Date.now() - claudeDialogSinceMs >= CLAUDE_DIALOG_REFUSE_AFTER_MS) {
+        throw new ClaudeStartupDialogError({ sessionName, screen: dialog, capture });
+      }
+    }
+    const markersShown = readyMarkers.every((marker) => capture.includes(marker));
+    if (options?.agent === "claude" && options.claudeRegistration) {
+      if (claudeDialog === null) {
+        // Markers alone are not enough: Claude draws them before its REPL takes
+        // input. Its own sessions/<pid>.json appears once the REPL is up.
+        claudePanePid ??= await wait(getTmuxPanePid(sessionName, { fresh: true }));
+        claudeRegistered ||= await wait(
+          readClaudeLaunchRegistration(options.claudeRegistration, claudePanePid),
+        );
+        if (claudeRegistered && markersShown) return;
+        if (markersShown) claudeRegistrationMissing = true;
+        if (claudeRegistered) {
+          claudeMarkerGraceSinceMs ??= Date.now();
+          if (Date.now() - claudeMarkerGraceSinceMs >= CLAUDE_MARKER_GRACE_MS) {
+            process.stderr.write(
+              `spur: Claude registered in tmux session "${sessionName}" but its ready markers ` +
+                `(${readyMarkers.join(", ")}) never appeared; proceeding on registration alone. ` +
+                `Claude's terminal output may have changed.\n`,
+            );
+            return;
+          }
+        }
+      } else {
+        claudeMarkerGraceSinceMs = null;
+      }
+    } else if (claudeDialog === null && markersShown) {
       if (options?.agent === "codex") {
         // Codex can print its prompt before the next stdin read is ready.
         await wait(sleep(CODEX_READY_SETTLE_DELAY_MS));
@@ -1819,15 +1947,59 @@ export async function waitForTmuxReady(
       await wait(sleep(AGENT_READY_POLL_INITIAL_MS));
       continue;
     }
-    await wait(sleep(pollDelayMs + pollJitterMs));
+    const pendingClaudeRegistration =
+      options?.agent === "claude" && claudeDialog === null && !claudeRegistered
+        ? options.claudeRegistration
+        : undefined;
+    if (pendingClaudeRegistration) {
+      // Same capture cadence as before registration; only the file is read
+      // between captures, so registration ends the wait within one slice.
+      const captureDelayMs = pollDelayMs + pollJitterMs;
+      for (
+        let waitedMs = 0;
+        waitedMs < captureDelayMs && !claudeRegistered;
+        waitedMs += CLAUDE_REGISTRATION_POLL_MS
+      ) {
+        await wait(sleep(Math.min(CLAUDE_REGISTRATION_POLL_MS, captureDelayMs - waitedMs)));
+        claudeRegistered = await wait(
+          readClaudeLaunchRegistration(pendingClaudeRegistration, claudePanePid),
+        );
+      }
+      if (claudeRegistered) continue;
+    } else if (
+      claudeRegistered &&
+      Date.now() - (claudeRegisteredAtMs ??= Date.now()) < CLAUDE_REGISTERED_FAST_WINDOW_MS
+    ) {
+      await wait(sleep(CLAUDE_REGISTERED_POLL_MS));
+      continue;
+    } else {
+      const captureDelayMs = pollDelayMs + pollJitterMs;
+      const dialogRefuseInMs = CLAUDE_DIALOG_REFUSE_AFTER_MS - (Date.now() - claudeDialogSinceMs);
+      await wait(
+        sleep(
+          claudeDialog === null
+            ? captureDelayMs
+            : Math.min(captureDelayMs, Math.max(dialogRefuseInMs, CLAUDE_DIALOG_POLL_FLOOR_MS)),
+        ),
+      );
+    }
     if (Date.now() - startedAt >= AGENT_READY_POLL_BACKOFF_AFTER_MS) {
       pollDelayMs = Math.min(pollDelayMs * 2, AGENT_READY_POLL_MAX_MS);
     }
   }
 
-  const detail = lastCapture.trim()
-    ? `\nLast pane output:\n${lastCapture.trimEnd().split("\n").slice(-40).join("\n")}`
-    : "";
+  if (claudeDialog !== null) {
+    throw new ClaudeStartupDialogError({ sessionName, screen: claudeDialog, capture: lastCapture });
+  }
+  const registrationDetail =
+    claudeRegistrationMissing && options?.claudeRegistration
+      ? `\nClaude session registration not seen in ${options.claudeRegistration.sessionsDir} for session ${options.claudeRegistration.sessionId}`
+      : "";
+  const detail =
+    registrationDetail +
+    (lastCapture.trim()
+      ? `\nLast pane output:\n${lastCapture.trimEnd().split("\n").slice(-40).join("\n")}`
+      : "");
   throw new PromptReadyTimeoutError({ sessionName, elapsedMs: Date.now() - startedAt, detail });
 }
 

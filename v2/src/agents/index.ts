@@ -7,7 +7,7 @@ import {
   buildClaudeRestorePlan,
   buildClaudeResumePlan,
   claudeCommand,
-  ensureClaudeRestrictWritesSettings,
+  ensureClaudeSettings,
   findClaudeSessionId,
 } from "./claude.js";
 import { captureClaudeSubmitBaseline, scanClaudeJsonlForMessage } from "./claude-submit-ack.js";
@@ -49,6 +49,7 @@ import {
   buildOpenCodeResumePlan,
   assertOpenCodeCompatibility,
   captureOpenCodeSubmitBaseline,
+  ensureOpenCodeHeartbeatPlugin,
   findOpenCodeSessionId,
   invalidateOpenCodeState,
   opencodeCommand,
@@ -155,6 +156,8 @@ export interface AgentSubmitAckContext {
   cursorConfigDir?: string;
   /** Opt-in historical Codex receipt from its original persisted native file. */
   codexAckScope?: "current-native-baseline";
+  /** claude: ignore entries older than this in a transcript other than the baseline file. */
+  ackNotBeforeMs?: number;
 }
 
 export interface SubmitAckScanResult {
@@ -217,6 +220,7 @@ interface AgentAdapter {
     cursorConfigDir?: string;
     claudeConfigDir?: string;
     modelsCacheHome?: string;
+    managedAuth?: boolean;
     model?: string;
     reasoningEffort?: ProviderReasoningEffort;
     reasoningVariantNames?: string[];
@@ -476,9 +480,9 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
       claudeConfigDir,
     }) => {
       const result: { claudeSettingsPath?: string; claudeMcpConfigPath?: string } = {};
-      if (restrictWrites) {
-        result.claudeSettingsPath = await ensureClaudeRestrictWritesSettings(sessionToolDir);
-      }
+      result.claudeSettingsPath = await ensureClaudeSettings(sessionToolDir, {
+        restrictWrites: restrictWrites ?? false,
+      });
       // Either an MCP sidecar to inject or a host server to suppress makes the
       // generated file authoritative (--strict-mcp-config). With neither, stay
       // out of the way and let Claude resolve MCP servers itself.
@@ -546,6 +550,7 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
             text,
             ctx.worktreePath,
             ctx.agentSessionId,
+            ctx.ackNotBeforeMs !== undefined ? { notBeforeMs: ctx.ackNotBeforeMs } : undefined,
           );
           return { found: result.found, lastScannedFile: result.scannedFile };
         },
@@ -574,12 +579,14 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
       mcpExclude,
       restrictWrites,
       modelsCacheHome,
+      managedAuth,
     }) => ({
       codexHomePath: await ensureCodexHooksConfig(sessionToolDir, [worktreePath], {
         ...(restrictWrites ? { restrictWrites: true } : {}),
         ...(mcpBindings?.length ? { mcpBindings } : {}),
         ...(mcpExclude?.length ? { mcpExclude } : {}),
         ...(modelsCacheHome ? { modelsCacheHome } : {}),
+        ...(managedAuth ? { managedAuth: true } : {}),
       }),
     }),
     processMatchers: (launchCommand) => defaultProcessMatchers("codex", launchCommand),
@@ -733,6 +740,7 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     findSessionId: (worktreePath) => findOpenCodeSessionId(worktreePath),
     readConversation: (ctx) => readOpenCodeConversation(ctx.agentSessionId, ctx.worktreePath),
     setup: async ({
+      sessionToolDir,
       mcpBindings,
       restrictWrites,
       model,
@@ -746,6 +754,7 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
         model && reasoningEffort && reasoningVariantNames
           ? { model, reasoningEffort, variantNames: reasoningVariantNames }
           : undefined,
+        await ensureOpenCodeHeartbeatPlugin(sessionToolDir),
       );
       return configContent ? { opencodeConfigContent: configContent } : {};
     },
@@ -955,6 +964,7 @@ export async function setupAgentHooks(args: {
   cursorConfigDir?: string;
   claudeConfigDir?: string;
   modelsCacheHome?: string;
+  managedAuth?: boolean;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];

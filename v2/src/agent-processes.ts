@@ -16,11 +16,13 @@ import {
   listSessionMemberPids,
   readProcessCwd,
   readProcessEnvValue,
+  readProcessEnvValues,
   readProcessIdentity,
   readProcessStat,
   signalPid,
   snapshotProcesses,
   snapshotProcessLiveness,
+  type ProcessEnvRead,
   type ProcessIdentityReader,
   type ProcessSnapshotEntry,
 } from "./process-tree.js";
@@ -147,15 +149,20 @@ function collapseToShallowest(
 async function filterAliveRefs(
   refs: readonly AgentProcessRef[],
   readIdentity: ProcessIdentityReader,
+  signal?: AbortSignal,
 ): Promise<AgentProcessRef[]> {
+  signal?.throwIfAborted();
   const snapshot = await snapshotProcessLiveness();
+  signal?.throwIfAborted();
   const alive =
     snapshot.status === "unavailable"
       ? [...refs]
       : refs.filter((ref) => snapshot.alivePids.has(ref.pid));
   const kept: AgentProcessRef[] = [];
   for (const ref of alive) {
-    if (await isStillSameProcess(ref, readIdentity)) {
+    const same = await isStillSameProcess(ref, readIdentity);
+    signal?.throwIfAborted();
+    if (same) {
       kept.push(ref);
     }
   }
@@ -167,12 +174,13 @@ async function pollUntilDead(
   graceMs: number,
   pollMs: number,
   readIdentity: ProcessIdentityReader,
+  signal?: AbortSignal,
 ): Promise<AgentProcessRef[]> {
   const deadline = Date.now() + graceMs;
-  let alive = await filterAliveRefs(refs, readIdentity);
+  let alive = await filterAliveRefs(refs, readIdentity, signal);
   while (alive.length > 0 && Date.now() < deadline) {
-    await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
-    alive = await filterAliveRefs(alive, readIdentity);
+    await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())), undefined, { signal });
+    alive = await filterAliveRefs(alive, readIdentity, signal);
   }
   return alive;
 }
@@ -253,7 +261,10 @@ export async function capturePaneAgentProcesses(
       }
       const before = await readProcessStat(pid);
       if (before === null || before.sid !== panePid) continue;
-      if (!(await matchesLaunchMarkers(pid, sessionId, agentLaunchId))) continue;
+      const markers = await readSessionMarkers(pid);
+      if (!markersMatch(markers, { sessionId, launch: { kind: "exact", id: agentLaunchId } })) {
+        continue;
+      }
       const after = await readProcessStat(pid);
       if (after !== null && after.sid === panePid && after.identity === before.identity) {
         refs.push({ pid, identity: after.identity });
@@ -264,18 +275,49 @@ export async function capturePaneAgentProcesses(
   return { status: "ok", processes: refs };
 }
 
-async function matchesLaunchMarkers(
-  pid: number,
-  sessionId: string,
-  agentLaunchId: string,
-): Promise<boolean> {
-  const sessionEnv = await readProcessEnvValue(pid, "SPUR_SESSION");
-  const launchEnv = await readProcessEnvValue(pid, "SPUR_AGENT_LAUNCH_ID");
+interface SessionMarkers {
+  sessionEnv: ProcessEnvRead;
+  launchEnv: ProcessEnvRead;
+  toolDirEnv: ProcessEnvRead;
+}
+
+// One /proc/<pid>/environ read for every Spur ownership marker.
+async function readSessionMarkers(pid: number): Promise<SessionMarkers> {
+  const read = await readProcessEnvValues(pid, [
+    "SPUR_SESSION",
+    "SPUR_AGENT_LAUNCH_ID",
+    "SPUR_SESSION_TOOL_DIR",
+  ]);
+  if (read.status !== "ok") {
+    return {
+      sessionEnv: read,
+      launchEnv: read,
+      toolDirEnv: read,
+    };
+  }
+  return {
+    sessionEnv: { status: "ok", value: read.values.SPUR_SESSION },
+    launchEnv: { status: "ok", value: read.values.SPUR_AGENT_LAUNCH_ID },
+    toolDirEnv: { status: "ok", value: read.values.SPUR_SESSION_TOOL_DIR },
+  };
+}
+
+interface MarkerExpectation {
+  sessionId: string;
+  launch: { kind: "exact"; id: string } | { kind: "any-nonempty" };
+  toolDir?: string;
+}
+
+function markersMatch(markers: SessionMarkers, expect: MarkerExpectation): boolean {
+  const { sessionEnv, launchEnv, toolDirEnv } = markers;
+  if (sessionEnv.status !== "ok" || sessionEnv.value !== expect.sessionId) return false;
+  if (launchEnv.status !== "ok") return false;
+  if (expect.launch.kind === "exact" ? launchEnv.value !== expect.launch.id : !launchEnv.value) {
+    return false;
+  }
   return (
-    sessionEnv.status === "ok" &&
-    sessionEnv.value === sessionId &&
-    launchEnv.status === "ok" &&
-    launchEnv.value === agentLaunchId
+    expect.toolDir === undefined ||
+    (toolDirEnv.status === "ok" && toolDirEnv.value === expect.toolDir)
   );
 }
 
@@ -287,22 +329,45 @@ export async function captureAgentProcessesForLaunch(input: {
   sessionId: string;
   agentLaunchId: string;
   processMatchers: readonly string[];
-}): Promise<PaneAgentCapture> {
+  recovery?: true;
+}): Promise<PaneAgentCapture & { complete?: boolean }> {
   if (!(await canReadProcessEnv())) {
     return { status: "unavailable" };
   }
   const matchers = compileMatchers(input.processMatchers);
   if (matchers.length === 0) {
-    return { status: "ok", processes: [] };
+    return { status: "ok", processes: [], ...(input.recovery ? { complete: false } : {}) };
   }
   const snapshot = await snapshotProcesses();
   if (snapshot.status === "unavailable") {
     return { status: "unavailable" };
   }
   const matching: ProcessSnapshotEntry[] = [];
+  const uncertainPids: number[] = [];
+  const recoveryIdentities = new Map<number, string | null>();
   for (const proc of snapshot.processes) {
     if (!matchers.some((matcher) => matcher.test(proc.args))) continue;
-    if (await matchesLaunchMarkers(proc.pid, input.sessionId, input.agentLaunchId)) {
+    const identity = input.recovery ? await readProcessIdentity(proc.pid) : null;
+    const markers = await readSessionMarkers(proc.pid);
+    const { sessionEnv, launchEnv } = markers;
+    const identityAfter = input.recovery ? await readProcessIdentity(proc.pid) : null;
+    if (input.recovery)
+      recoveryIdentities.set(proc.pid, identity === identityAfter ? identity : null);
+    if (
+      input.recovery &&
+      (identity === null ||
+        identity !== identityAfter ||
+        sessionEnv.status !== "ok" ||
+        (sessionEnv.value === input.sessionId && launchEnv.status !== "ok"))
+    ) {
+      uncertainPids.push(proc.pid);
+    }
+    if (
+      markersMatch(markers, {
+        sessionId: input.sessionId,
+        launch: { kind: "exact", id: input.agentLaunchId },
+      })
+    ) {
       matching.push(proc);
     }
   }
@@ -310,12 +375,23 @@ export async function captureAgentProcessesForLaunch(input: {
     matching.map((proc) => proc.pid),
     snapshot.processes,
   );
-  return {
-    status: "ok",
-    processes: await Promise.all(
-      pids.map(async (pid) => ({ pid, identity: await readProcessIdentity(pid) })),
-    ),
-  };
+  const processes = await Promise.all(
+    pids.map(async (pid) => ({
+      pid,
+      identity: input.recovery
+        ? (recoveryIdentities.get(pid) ?? null)
+        : await readProcessIdentity(pid),
+    })),
+  );
+  if (!input.recovery) return { status: "ok", processes };
+  let complete = processes.every((proc) => proc.identity !== null);
+  if (uncertainPids.length > 0) {
+    const fresh = await snapshotProcesses();
+    complete &&=
+      fresh.status === "ok" &&
+      uncertainPids.every((pid) => !fresh.processes.some((proc) => proc.pid === pid));
+  }
+  return { status: "ok", processes, complete };
 }
 
 export type AgentTerminationOutcome = { status: "clear" } | { status: "survivors"; pids: number[] };
@@ -339,29 +415,153 @@ export async function terminateAgentProcesses(
     termGraceMs?: number;
     killGraceMs?: number;
     readIdentity?: ProcessIdentityReader;
+    signal?: AbortSignal;
   },
 ): Promise<AgentTerminationOutcome> {
   const hupGraceMs = options?.hupGraceMs ?? DEFAULT_GRACE_MS;
   const termGraceMs = options?.termGraceMs ?? DEFAULT_GRACE_MS;
   const killGraceMs = options?.killGraceMs ?? DEFAULT_GRACE_MS;
   const readIdentity = options?.readIdentity ?? readProcessIdentity;
+  const signal = options?.signal;
 
-  let survivors = await filterAliveRefs([...processes].reverse(), readIdentity);
+  let survivors = await filterAliveRefs([...processes].reverse(), readIdentity, signal);
+  signal?.throwIfAborted();
   if (survivors.length === 0) {
     return { status: "clear" };
   }
 
-  for (const signal of ["SIGHUP", "SIGTERM", "SIGKILL"] as const) {
+  for (const processSignal of ["SIGHUP", "SIGTERM", "SIGKILL"] as const) {
     const graceMs =
-      signal === "SIGHUP" ? hupGraceMs : signal === "SIGTERM" ? termGraceMs : killGraceMs;
-    for (const ref of survivors) signalPid(ref.pid, signal);
-    survivors = await pollUntilDead(survivors, graceMs, POLL_MS, readIdentity);
+      processSignal === "SIGHUP"
+        ? hupGraceMs
+        : processSignal === "SIGTERM"
+          ? termGraceMs
+          : killGraceMs;
+    for (const ref of survivors) {
+      signal?.throwIfAborted();
+      signalPid(ref.pid, processSignal);
+    }
+    survivors = await pollUntilDead(survivors, graceMs, POLL_MS, readIdentity, signal);
+    signal?.throwIfAborted();
     if (survivors.length === 0) {
       return { status: "clear" };
     }
   }
 
   return { status: "survivors", pids: survivors.map((ref) => ref.pid) };
+}
+
+// Terminal-teardown sweep for processes that left the pane (setsid/detached
+// daemons, e.g. a browser daemon) and were adopted by a subreaper, so neither
+// pane descent nor pane-session membership reaches them. Ownership is the
+// exact triple SPUR_SESSION === sessionId, SPUR_SESSION_TOOL_DIR ===
+// sessionToolDir (this instance's per-session dir; session ids repeat across
+// daemon instances) and a non-empty SPUR_AGENT_LAUNCH_ID of any generation
+// (sidecars carry an empty one). No agent matchers, no collapse: daemon and its
+// children are each targeted directly.
+// Never signals this process, its ancestors, or the tmux server. If this
+// process itself carries SPUR_SESSION === sessionId (daemon started from that
+// session's pane) the markers cannot tell it from its own children: unavailable.
+export async function terminateDetachedSessionProcesses(
+  input: { sessionId: string; sessionToolDir: string; tmuxServerPid: number | null },
+  options?: Parameters<typeof terminateAgentProcesses>[1],
+): Promise<DetachedSweepOutcome> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
+  if (process.env.SPUR_SESSION === input.sessionId) {
+    return { status: "unavailable" };
+  }
+  const envReadable = await canReadProcessEnv();
+  signal?.throwIfAborted();
+  if (!envReadable) {
+    return { status: "unavailable" };
+  }
+  const snapshot = await snapshotProcesses();
+  signal?.throwIfAborted();
+  if (snapshot.status === "unavailable") {
+    return { status: "unavailable" };
+  }
+  const excluded = sweepExclusions(snapshot.processes, input.tmuxServerPid);
+  const expectation: MarkerExpectation = {
+    sessionId: input.sessionId,
+    launch: { kind: "any-nonempty" },
+    toolDir: input.sessionToolDir,
+  };
+  const refs: AgentProcessRef[] = [];
+  for (const proc of snapshot.processes) {
+    if (excluded.has(proc.pid)) continue;
+    const before = await readProcessIdentity(proc.pid);
+    signal?.throwIfAborted();
+    if (before === null) continue;
+    const markers = await readSessionMarkers(proc.pid);
+    signal?.throwIfAborted();
+    if (!markersMatch(markers, expectation)) continue;
+    const after = await readProcessIdentity(proc.pid);
+    signal?.throwIfAborted();
+    if (after === before) {
+      refs.push({ pid: proc.pid, identity: before });
+    }
+  }
+  const outcome = await terminateAgentProcesses(refs, options);
+  signal?.throwIfAborted();
+  return { ...outcome, matched: refs.length };
+}
+
+export type DetachedSweepOutcome =
+  | { status: "clear"; matched: number }
+  | { status: "survivors"; pids: number[]; matched: number }
+  | { status: "unavailable" };
+
+// This process, its ancestors and the tmux server are never swept.
+function sweepExclusions(
+  processes: readonly ProcessSnapshotEntry[],
+  tmuxServerPid: number | null,
+): Set<number> {
+  const byPid = new Map(processes.map((proc) => [proc.pid, proc]));
+  const excluded = new Set<number>([process.pid]);
+  if (tmuxServerPid !== null) excluded.add(tmuxServerPid);
+  for (
+    let pid = byPid.get(process.pid)?.ppid;
+    pid !== undefined && pid > 0 && !excluded.has(pid);
+    pid = byPid.get(pid)?.ppid
+  ) {
+    excluded.add(pid);
+  }
+  return excluded;
+}
+
+// Session ids owning live processes under this instance's tool dir root: a
+// non-empty SPUR_AGENT_LAUNCH_ID and SPUR_SESSION_TOOL_DIR === toolDirFor(id).
+// Discovery only; signalling stays in terminateDetachedSessionProcesses, which
+// re-snapshots and re-checks identity. Shares its exclusion set.
+export async function listDetachedSessionOwners(input: {
+  toolDirFor: (sessionId: string) => string;
+  tmuxServerPid: number | null;
+  signal?: AbortSignal;
+}): Promise<{ status: "unavailable" } | { status: "ok"; sessionIds: string[] }> {
+  input.signal?.throwIfAborted();
+  const envReadable = await canReadProcessEnv();
+  input.signal?.throwIfAborted();
+  if (!envReadable) return { status: "unavailable" };
+  const snapshot = await snapshotProcesses();
+  input.signal?.throwIfAborted();
+  if (snapshot.status === "unavailable") return { status: "unavailable" };
+  const excluded = sweepExclusions(snapshot.processes, input.tmuxServerPid);
+  const sessionIds = new Set<string>();
+  for (const proc of snapshot.processes) {
+    if (excluded.has(proc.pid)) continue;
+    const markers = await readSessionMarkers(proc.pid);
+    input.signal?.throwIfAborted();
+    const id = markers.sessionEnv.status === "ok" ? markers.sessionEnv.value : undefined;
+    if (!id) continue;
+    const expectation: MarkerExpectation = {
+      sessionId: id,
+      launch: { kind: "any-nonempty" },
+      toolDir: input.toolDirFor(id),
+    };
+    if (markersMatch(markers, expectation)) sessionIds.add(id);
+  }
+  return { status: "ok", sessionIds: [...sessionIds] };
 }
 
 // pids only: this scan is a launch-guard verdict, never a signalling target,

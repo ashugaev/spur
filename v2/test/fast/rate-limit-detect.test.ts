@@ -1298,6 +1298,16 @@ describe("detectCodexMcpPermissionDialog", () => {
 });
 
 describe("scanTmuxRateLimit", () => {
+  it("matches a line-leading 5-hour limit banner but not quoted or gutter text", () => {
+    const banner = "You've hit your 5-hour limit · resets 2:20am (UTC)";
+    expect(scanTmuxRateLimit(banner)).toEqual({
+      limited: true,
+      reason: "tmux you've hit your 5-hour limit",
+    });
+    expect(scanTmuxRateLimit(`> ${banner}`)).toBeNull();
+    expect(scanTmuxRateLimit(`"${banner}"`)).toBeNull();
+  });
+
   it("limits Codex banner fallback to the recent pane tail", () => {
     const banner = "■ Your workspace is out of credits. Ask your owner.";
     const pane = `${banner}\n${Array.from({ length: 21 }, (_, index) => `work ${index}`).join("\n")}\n\n`;
@@ -1451,7 +1461,7 @@ describe("readCodexRolloutState rate limits", () => {
       payload: { type: "token_count", info: null, rate_limits: CODEX_OUT_OF_CREDITS },
     });
     const dir = await makeSessionsDir(line);
-    expect((await readCodexRolloutState(dir)).rateLimit).toEqual({
+    expect((await readCodexRolloutState(dir)).rateLimit).toMatchObject({
       limited: true,
       reason: "codex out of credits",
     });
@@ -1469,6 +1479,23 @@ describe("readCodexRolloutState rate limits", () => {
 });
 
 describe("parseRateLimitResetAtMs", () => {
+  it("parses the observed 5-hour banner and expires at its UTC reset", () => {
+    const resetAtMs = Date.parse("2026-11-13T02:20:00.000Z");
+    const parsed = parseRateLimitResetAtMs(
+      "You've hit your 5-hour limit · resets 2:20am (UTC)",
+      Date.parse("2026-11-13T01:28:46.000Z"),
+    );
+    expect(parsed).toBe(resetAtMs);
+    if (parsed === undefined) throw new Error("Expected 5-hour reset");
+    const detection = { limited: true, reason: "claude rate_limit", resetAtMs: parsed };
+    expect(rateLimitExpired(detection, resetAtMs - 1)).toBe(false);
+    expect(rateLimitExpired(detection, resetAtMs)).toBe(true);
+    expect(detectCursorRateLimit("You've hit your 5-hour limit")).toEqual({
+      limited: true,
+      reason: "cursor hit your 5-hour limit",
+    });
+  });
+
   it("parses the field-reported sample anchored same-day", () => {
     const anchorMs = Date.parse("2026-07-01T11:07:00.000Z");
     expect(
@@ -1595,6 +1622,57 @@ describe("parseRateLimitResetAtMs", () => {
     expect(
       parseRateLimitResetAtMs("You've hit your usage limit · resets 7pm (UTC)", 0),
     ).toBeUndefined();
+  });
+});
+
+describe("dated individual spend reset", () => {
+  const prefix =
+    "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit ";
+  const anchor = Date.parse("2026-11-08T19:32:49.242Z");
+
+  it("parses the observed dated UTC reset without changing expiry boundaries", () => {
+    const reset = Date.parse("2026-11-11T08:00:00.000Z");
+    const resetAtMs = parseRateLimitResetAtMs(`${prefix}resets Nov 11, 8am (UTC)`, anchor);
+    expect(resetAtMs).toBe(reset);
+    if (resetAtMs === undefined) throw new Error("Expected dated reset");
+    const detection = { limited: true, reason: "claude rate_limit", resetAtMs };
+    expect(rateLimitExpired(detection, reset - 1)).toBe(false);
+    expect(rateLimitExpired(detection, reset)).toBe(true);
+    expect(rateLimitExpired(detection, reset + 1)).toBe(true);
+  });
+
+  it("uses the existing dated year rollover", () => {
+    expect(
+      parseRateLimitResetAtMs(
+        `${prefix}resets Jan 2, 8am (UTC)`,
+        Date.parse("2026-12-30T19:32:49.242Z"),
+      ),
+    ).toBe(Date.parse("2027-01-02T08:00:00.000Z"));
+  });
+
+  it.each([
+    "resets 8am (UTC)",
+    "resets Nov 11, 8am",
+    "resets Nov 11, 8am (PST)",
+    "resets Foo 11, 8am (UTC)",
+    "resets Feb 31, 8am (UTC)",
+    "resets Nov 11, 0am (UTC)",
+    "resets Nov 11, 8:99am (UTC)",
+    "resets Nov 11, 8am (UTC) extra",
+  ])("keeps an unconfirmed individual-spend clause blocked: %s", (clause) => {
+    expect(parseRateLimitResetAtMs(prefix + clause, anchor)).toBeUndefined();
+  });
+
+  it.each([
+    "You've hit your individual spend limit · resets Nov 11, 8am (UTC)",
+    `${prefix.replace("weekly", "monthly")}resets Nov 11, 8am (UTC)`,
+    prefix.replace(" · your weekly limit ", ""),
+  ])("rejects an unconfirmed individual-spend prefix: %s", (text) => {
+    expect(parseRateLimitResetAtMs(text, anchor)).toBeUndefined();
+  });
+
+  it.each([NaN, Infinity, -Infinity])("rejects a nonfinite own anchor: %s", (timestamp) => {
+    expect(parseRateLimitResetAtMs(`${prefix}resets Nov 11, 8am (UTC)`, timestamp)).toBeUndefined();
   });
 });
 

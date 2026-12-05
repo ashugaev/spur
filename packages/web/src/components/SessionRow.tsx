@@ -7,7 +7,7 @@ import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { SendIcon } from "@/components/icons/SendIcon";
 import {
-  CheckIcon,
+  CloseSessionIcon,
   EditIcon,
   PauseIcon,
   PlayIcon,
@@ -19,6 +19,7 @@ import { SessionLinkBadge, useSessionLinkPrInfo } from "@/components/SessionLink
 import { TagEditor } from "@/components/TagEditor";
 import { TokenCount } from "@/components/TokenCount";
 import { formatRelativeTime, formatSidecarAge, getSessionTitle } from "@/lib/format";
+import { CLOSE_SESSION_TOOLTIP } from "@/lib/session-lifecycle";
 import {
   isReviewLinkLabel,
   isTrackerLinkLabel,
@@ -103,12 +104,12 @@ function WakeIndicator({
       </button>
       {open ? (
         <span
-          className="absolute left-0 top-6 z-30 w-[17rem] border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] px-2.5 py-2 text-[var(--color-text-secondary)] shadow-[0_8px_30px_var(--color-shadow-menu)]"
+          className="absolute left-0 top-6 z-30 w-[17rem] border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] px-2.5 py-2 text-[var(--color-text-secondary)] shadow-overlay"
           id={panelId}
           role="status"
         >
           <span className="flex items-center justify-between gap-3">
-            <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-[var(--color-status-attention)]">
+            <span className="text-label font-bold uppercase tracking-label text-[var(--color-status-attention)]">
               {summary.label}
             </span>
             <span className="font-mono text-[var(--color-text-primary)]">
@@ -116,12 +117,12 @@ function WakeIndicator({
             </span>
           </span>
           {summary.intervalMs ? (
-            <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-text-tertiary)]">
+            <span className="mt-1 block font-mono text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
               every {formatIntervalDuration(summary.intervalMs)}
             </span>
           ) : null}
           {summary.dailyAt ? (
-            <span className="mt-1 block font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-text-tertiary)]">
+            <span className="mt-1 block font-mono text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
               daily {summary.dailyAt.join(", ")}
             </span>
           ) : null}
@@ -187,7 +188,7 @@ function RunningSidecarIndicator({
           id={panelId}
           role="status"
         >
-          <span className="block text-[10px] font-bold uppercase tracking-[0.12em] text-[var(--color-status-ready)]">
+          <span className="block text-label font-bold uppercase tracking-label text-[var(--color-status-ready)]">
             Running Sidecars
           </span>
           <span className="mt-1 flex min-w-0 flex-col gap-1 font-mono text-[var(--color-text-primary)]">
@@ -230,6 +231,7 @@ export type SessionRowAction =
   | "desk"
   | "handoff"
   | "pause"
+  | "restart"
   | "restore"
   | "continue"
   | "reopen"
@@ -264,13 +266,17 @@ function RowActionsMenu({
     items.push({ label, action, icon });
   if (canUseDeskCheckout(session)) add("Desk agent", "desk", <AccountsIcon className={ICON} />);
   if (canHandoff(session)) add("Handoff", "handoff", <SendIcon className={ICON} />);
-  if (canPause(session)) add("Pause", "pause", <PauseIcon className={ICON} />);
+  if (canPause(session)) {
+    add("Pause", "pause", <PauseIcon className={ICON} />);
+    add("Restart session", "restart", <RestoreIcon className={ICON} />);
+  }
   if (restorable && !budgetBlocked) add("Restore", "restore", <RestoreIcon className={ICON} />);
   if (restorable && budgetBlocked)
     add("Continue anyway", "continue", <PlayIcon className={ICON} />);
   if (canReopen(session)) add("Reopen", "reopen", <RestoreIcon className={ICON} />);
   if (canRecover(session)) add("Recover", "recover", <AlertIcon className={ICON} />);
-  if (canComplete(session)) add("Complete", "complete", <CheckIcon className={ICON} />);
+  if (canComplete(session))
+    add("Close Session", "complete", <CloseSessionIcon className="h-3 w-3 shrink-0" />);
   if (canRespawn(session)) add("Edit & Respawn", "respawn", <EditIcon className={ICON} />);
   const showKill = !isTerminalSession(session);
   if (items.length === 0 && !showKill)
@@ -312,7 +318,7 @@ function RowActionsMenu({
       {menuOpen ? (
         <div
           aria-label="Session actions"
-          className="fixed z-30 w-44 border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] py-1 shadow-[0_8px_30px_var(--color-shadow-menu)]"
+          className="fixed z-30 w-44 border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] py-1 shadow-overlay"
           ref={menuRef}
           role="menu"
           style={menuStyle}
@@ -323,6 +329,7 @@ function RowActionsMenu({
               key={item.action}
               onClick={() => void select(item.action)}
               role="menuitem"
+              title={item.action === "complete" ? CLOSE_SESSION_TOOLTIP : undefined}
               type="button"
             >
               {item.icon}
@@ -401,11 +408,18 @@ export function SessionRow({
   const [activePopover, setActivePopover] = useState<ActiveRowPopover>(null);
   const isAttentionState = session.state === "needs_input";
   const hasSeenAttention = isAttentionState && session.hasUnseenAttention === false;
-  const attentionTextOpacity = hasSeenAttention ? "opacity-70" : "";
+  // Seen attention steps text down one level; opacity would break AA.
+  const projectColor = hasSeenAttention
+    ? "text-[var(--color-text-secondary)]"
+    : "text-[var(--color-text-primary)]";
+  const branchColor = hasSeenAttention
+    ? "text-[var(--color-text-tertiary)]"
+    : "text-[var(--color-text-secondary)]";
+  // Override the unlayered global anchor color for idle and hover states.
   const titleColor =
     isAttentionState && !hasSeenAttention
-      ? "text-[var(--color-text-primary)]"
-      : "text-[var(--color-text-secondary)]";
+      ? "text-[var(--color-text-primary)]!"
+      : "text-[var(--color-text-secondary)]!";
 
   const togglePopover = (popover: Exclude<ActiveRowPopover, null>) => {
     setActivePopover((current) => (current === popover ? null : popover));
@@ -414,21 +428,19 @@ export function SessionRow({
   return (
     <DataRow>
       <span
-        className={`hidden w-[7rem] shrink-0 truncate font-semibold uppercase text-[var(--color-text-primary)] sm:inline ${attentionTextOpacity}`}
+        className={`hidden w-[7rem] shrink-0 truncate font-bold uppercase ${projectColor} sm:inline`}
       >
         {session.projectName}
       </span>
 
-      <span className="hidden shrink-0 sm:inline">
-        <TokenCount session={session} align="left" hideEmpty />
-      </span>
+      <TokenCount session={session} align="left" hideEmpty />
       <span className="hidden w-[3.5rem] shrink-0 text-[var(--color-text-tertiary)] md:inline">
         {session.agent}
       </span>
 
       {deskMemberCount !== undefined && deskMemberCount > 1 ? (
         <span
-          className="hidden shrink-0 items-center gap-0.5 rounded border border-[var(--color-border-subtle)] px-1 py-0.5 font-mono text-[10px] tabular-nums leading-none text-[var(--color-text-tertiary)] sm:inline-flex"
+          className="hidden shrink-0 items-center gap-0.5 border border-[var(--color-border-subtle)] px-1 py-0.5 font-mono text-label tabular-nums leading-none text-[var(--color-text-tertiary)] sm:inline-flex"
           title={`${deskMemberCount} agents on this checkout`}
         >
           <svg
@@ -462,7 +474,7 @@ export function SessionRow({
       />
 
       <Link
-        className={`min-w-0 flex-1 truncate ${titleColor} hover:text-[var(--color-text-primary)] hover:no-underline ${attentionTextOpacity}`}
+        className={`min-w-0 flex-1 truncate ${titleColor} hover:text-[var(--color-text-primary)]! hover:no-underline`}
         href={buildSessionPath(session.id, projectFilterId)}
       >
         {title}
@@ -493,7 +505,7 @@ export function SessionRow({
       ) : null}
 
       <span
-        className={`hidden w-[8rem] shrink-0 truncate text-right font-mono text-[var(--color-text-secondary)] lg:inline ${attentionTextOpacity}`}
+        className={`hidden w-[8rem] shrink-0 truncate text-right font-mono ${branchColor} lg:inline`}
       >
         {session.branch}
       </span>
@@ -504,7 +516,7 @@ export function SessionRow({
 
       {showDone ? (
         <RowIconButton
-          label={`Mark ${session.id} as done`}
+          label={`Close session ${session.id}`}
           disabled={completing}
           activeClass="border-[var(--color-border-default)] text-[var(--color-text-secondary)] hover:border-[var(--color-status-ready)] hover:text-[var(--color-status-ready)]"
           onClick={async () => {

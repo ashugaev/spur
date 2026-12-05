@@ -102,9 +102,22 @@ import { GET as getSessionConversation } from "@/app/api/sessions/[id]/conversat
 import { DELETE as deleteProject, PATCH as updateProject } from "@/app/api/projects/[id]/route";
 import { POST as createProject } from "@/app/api/projects/route";
 import { POST as switchAuth } from "@/app/api/sessions/[id]/switch-auth/route";
-import { GET as listClaudeAccounts } from "@/app/api/claude-accounts/route";
+import { GET as listAuthAccounts, POST as addAuthAccount } from "@/app/api/auth-accounts/route";
+import { DELETE as removeAuthAccount } from "@/app/api/auth-accounts/[id]/route";
+import { POST as startAuthLogin } from "@/app/api/auth-accounts/[id]/login/route";
+import { POST as submitAuthLoginInput } from "@/app/api/auth-accounts/[id]/login-input/route";
+import { GET as readAuthLoginStatus } from "@/app/api/auth-accounts/[id]/login-status/route";
+import { POST as saveAuthApiKey } from "@/app/api/auth-accounts/[id]/api-key/route";
+import { GET as listAuthAlerts } from "@/app/api/auth-alerts/route";
+import { POST as startTerminalLogin } from "@/app/api/auth-terminal-logins/route";
+import {
+  DELETE as stopTerminalLogin,
+  GET as readTerminalLogin,
+} from "@/app/api/auth-terminal-logins/[id]/route";
+import { PATCH as updateAuthPool } from "@/app/api/auth-pools/[provider]/route";
 import { GET as getSpawnDefaults } from "@/app/api/projects/[id]/spawn-defaults/route";
 import { GET as getCronJobs } from "@/app/api/cron/route";
+import { GET as getUsage } from "@/app/api/usage/route";
 import { GET as getCronDraft, PATCH as patchCronDraft } from "@/app/api/cron/edit/route";
 import { POST as postAutoUpdate } from "@/app/api/runtime/auto-update/route";
 
@@ -178,7 +191,7 @@ describe("Spur web API routes", () => {
 
   // ── GET /api/sessions ──────────────────────────────────────────────────
 
-  it("GET /api/sessions returns all sessions when no project filter", async () => {
+  it("GET /api/sessions returns parseable dashboard JSON when the browser accepts gzip", async () => {
     mockedSpurRequest.mockResolvedValueOnce(
       new Response(
         JSON.stringify([
@@ -214,7 +227,11 @@ describe("Spur web API routes", () => {
         },
       ]);
 
-    const response = await listSessions(new NextRequest("http://localhost:3000/api/sessions"));
+    const response = await listSessions(
+      new NextRequest("http://localhost:3000/api/sessions", {
+        headers: { "accept-encoding": "gzip, deflate, br" },
+      }),
+    );
     const payload = (await response.json()) as {
       sessions: unknown[];
       backlog: unknown[];
@@ -222,6 +239,7 @@ describe("Spur web API routes", () => {
     };
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("content-encoding")).toBeNull();
     expect(payload.sessions).toHaveLength(2);
     expect(payload.backlog).toHaveLength(1);
     expect(payload.daemonAlive).toBe(true);
@@ -589,6 +607,28 @@ describe("Spur web API routes", () => {
     expect(response.status).toBe(201);
     const body = JSON.parse(String(mockedSpurRequestJson.mock.calls[0]?.[1]?.body));
     expect(body).not.toHaveProperty("mode");
+  });
+
+  it.each([
+    ["acc-1", "acc-1"],
+    [undefined, undefined],
+  ])("POST /api/spawn forwards authAccountId %s", async (sent, forwarded) => {
+    mockedSpurRequestJson.mockResolvedValue(sessionFixture());
+
+    await spawnSession(
+      new NextRequest("http://localhost:3000/api/spawn", {
+        method: "POST",
+        body: JSON.stringify({
+          projectId: "api",
+          prompt: "Do work",
+          agent: "codex",
+          authAccountId: sent,
+        }),
+      }),
+    );
+
+    const body = JSON.parse(String(mockedSpurRequestJson.mock.calls[0]?.[1]?.body));
+    expect(body.authAccountId).toBe(forwarded);
   });
 
   it("POST /api/spawn forwards reuseWorkspaceSessionId with overrides", async () => {
@@ -1583,7 +1623,23 @@ describe("Spur web API routes", () => {
     );
 
     expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "Invalid close scope" });
+    expect(mockedSpurRequest).not.toHaveBeenCalled();
     expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+  });
+
+  it("POST /api/sessions/:id/complete describes an untyped proxy failure as closing", async () => {
+    mockedSpurRequest.mockRejectedValue("connection failed");
+    const response = await completeSession(
+      new NextRequest("http://localhost/api/sessions/api-a1/complete", { method: "POST" }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(response.status).toBe(502);
+    await expect(response.json()).resolves.toEqual({ error: "Failed to close Spur session" });
+    expect(mockedSpurRequest).toHaveBeenCalledWith(
+      "/sessions/api-a1/complete",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({}) }),
+    );
   });
 
   it.each(["high", null, undefined])(
@@ -3015,6 +3071,422 @@ describe("Spur web API routes", () => {
       expect(payload.reviewDecision).toBe("approved");
     });
 
+    function review(state: string, second: number, login = "alice") {
+      return {
+        state,
+        submittedAt: new Date(Date.UTC(2026, 10, 7, 0, 0, second)).toISOString(),
+        author: { login },
+      };
+    }
+
+    function nativePolicy(parameters: Record<string, unknown> = {}) {
+      return {
+        headRefOid: "a".repeat(40),
+        baseRefOid: "b".repeat(40),
+        baseRefName: "main",
+        baseRef: {
+          target: { oid: "b".repeat(40) },
+          branchProtectionRule: null,
+          rules: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                type: "PULL_REQUEST",
+                parameters: {
+                  requiredApprovingReviewCount: 0,
+                  requireCodeOwnerReview: false,
+                  requireLastPushApproval: false,
+                  requiredReviewers: [],
+                  ...parameters,
+                },
+              },
+            ],
+          },
+        },
+        reviewRequests: { nodes: [], pageInfo: { hasNextPage: false } },
+        reviews: { nodes: [], pageInfo: { hasPreviousPage: false } },
+      };
+    }
+
+    it.each([
+      [{}, "none"],
+      [{ requiredApprovingReviewCount: 2 }, "required"],
+      [{ requireLastPushApproval: true }, "required"],
+      [{ requiredReviewers: [{ minimumApprovals: 1, filePatterns: [] }] }, "required"],
+      [{ requiredReviewers: [{ minimumApprovals: 0, filePatterns: ["src/**"] }] }, "none"],
+      [{ requiredReviewers: [{ minimumApprovals: 1, filePatterns: ["src/**"] }] }, "unavailable"],
+    ])("classifies complete native rules %j as %s", async (parameters, reviewRequirement) => {
+      fetchMock.mockResolvedValueOnce(ghOk(makePrGql(nativePolicy(parameters))));
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads owner absence at the exact PR base through the existing GitHub channel", async () => {
+      fetchMock.mockResolvedValueOnce(
+        ghOk(makePrGql(nativePolicy({ requireCodeOwnerReview: true }))),
+      );
+      fetchMock.mockResolvedValueOnce(
+        ghOk({ data: { repository: { github: null, root: null, docs: null } } }),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement: "none" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(url).toBe("https://api.github.com/graphql");
+      expect(JSON.parse(init.body as string)).toMatchObject({
+        variables: {
+          github: `${"b".repeat(40)}:.github/CODEOWNERS`,
+          root: `${"b".repeat(40)}:CODEOWNERS`,
+          docs: `${"b".repeat(40)}:docs/CODEOWNERS`,
+        },
+      });
+    });
+
+    it.each([
+      { data: { repository: { github: { __typename: "Blob" }, root: null, docs: null } } },
+      {
+        data: { repository: { github: null, root: null, docs: null } },
+        errors: [{ message: "permission denied" }],
+      },
+      { data: { repository: { github: null } } },
+    ])("keeps unresolved owner applicability unavailable (%j)", async (owners) => {
+      fetchMock.mockResolvedValueOnce(
+        ghOk(makePrGql(nativePolicy({ requireCodeOwnerReview: true }))),
+      );
+      fetchMock.mockResolvedValueOnce(ghOk(owners));
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement: "unavailable" });
+    });
+
+    it("uses positive code-owner requests without pretending empty requests prove absence", async () => {
+      const policy = nativePolicy({ requireCodeOwnerReview: true });
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          makePrGql({
+            ...policy,
+            reviewRequests: { nodes: [{ asCodeOwner: true }], pageInfo: { hasNextPage: false } },
+          }),
+        ),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement: "required" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([true, false, null])(
+      "distinguishes current blocking CR eligibility (%j)",
+      async (authorCanPushToRepository) => {
+        const policy = nativePolicy();
+        fetchMock.mockResolvedValueOnce(
+          ghOk(
+            makePrGql({
+              ...policy,
+              reviews: {
+                nodes: [{ ...review("CHANGES_REQUESTED", 1), authorCanPushToRepository }],
+                pageInfo: { hasPreviousPage: false },
+              },
+            }),
+          ),
+        );
+        const response = await getPrStatus(
+          new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+        );
+        expect(await response.json()).toMatchObject({
+          reviewRequirement:
+            authorCanPushToRepository === true
+              ? "required"
+              : authorCanPushToRepository === false
+                ? "none"
+                : "unavailable",
+          reviewers: { approved: [], changesRequested: ["alice"] },
+        });
+      },
+    );
+
+    it("does not turn voluntary write-eligible changes requests into a native requirement without a rule", async () => {
+      const policy = nativePolicy();
+      policy.baseRef.rules.nodes = [];
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          makePrGql({
+            ...policy,
+            reviews: {
+              nodes: [{ ...review("CHANGES_REQUESTED", 1), authorCanPushToRepository: true }],
+              pageInfo: { hasPreviousPage: false },
+            },
+          }),
+        ),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement: "none" });
+    });
+
+    it("uses only the current account opinion when deciding whether CR blocks a native PR rule", async () => {
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          makePrGql({
+            ...nativePolicy(),
+            reviews: {
+              nodes: [
+                { ...review("CHANGES_REQUESTED", 1), authorCanPushToRepository: true },
+                { ...review("APPROVED", 2), authorCanPushToRepository: true },
+              ],
+              pageInfo: { hasPreviousPage: false },
+            },
+          }),
+        ),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({
+        reviewRequirement: "none",
+        reviewers: { approved: ["alice"], changesRequested: [] },
+      });
+    });
+
+    it("retains GitHub's positive required-review decision even when visible rules contain no PR rule", async () => {
+      const policy = nativePolicy();
+      const baseRef = {
+        ...policy.baseRef,
+        rules: {
+          nodes: [{ type: "COPILOT_CODE_REVIEW", parameters: {} }],
+          pageInfo: { hasNextPage: false },
+        },
+      };
+      fetchMock.mockResolvedValueOnce(
+        ghOk(makePrGql({ ...policy, baseRef, reviewDecision: "REVIEW_REQUIRED" })),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({
+        reviewRequirement: "required",
+        reviewDecision: "review_required",
+      });
+    });
+
+    it("keeps a positive native decision despite denied policy subfields", async () => {
+      fetchMock.mockResolvedValueOnce(
+        ghOk({
+          ...makePrGql({ reviewDecision: "REVIEW_REQUIRED", baseRef: null }),
+          errors: [
+            { message: "policy permission denied", path: ["repository", "pullRequest", "baseRef"] },
+          ],
+        }),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({
+        reviewRequirement: "required",
+        reviewDecision: "review_required",
+        error: "policy permission denied",
+      });
+    });
+
+    it("includes classic protection in the same native classifier", async () => {
+      const policy = nativePolicy();
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          makePrGql({
+            ...policy,
+            baseRef: {
+              ...policy.baseRef,
+              branchProtectionRule: {
+                requiresApprovingReviews: true,
+                requiredApprovingReviewCount: 1,
+                requiresCodeOwnerReviews: false,
+                requireLastPushApproval: false,
+              },
+            },
+          }),
+        ),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement: "required" });
+    });
+
+    it.each([
+      { baseRef: null },
+      { baseRefOid: null },
+      {
+        baseRef: {
+          ...nativePolicy().baseRef,
+          rules: { nodes: [], pageInfo: { hasNextPage: true } },
+        },
+      },
+      { baseRef: { ...nativePolicy().baseRef, target: { oid: "c".repeat(40) } } },
+      { reviews: { nodes: [], pageInfo: { hasPreviousPage: true } } },
+    ])("never proves no native requirement from incomplete data (%j)", async (change) => {
+      fetchMock.mockResolvedValueOnce(ghOk(makePrGql({ ...nativePolicy(), ...change })));
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewRequirement: "unavailable" });
+    });
+
+    it("reduces the live five-review history to two current approvals with null aggregate decision", async () => {
+      fetchMock.mockResolvedValue(
+        ghOk(
+          makePrGql({
+            reviewDecision: null,
+            reviews: {
+              pageInfo: { hasPreviousPage: false },
+              nodes: [
+                review("CHANGES_REQUESTED", 1, "alice"),
+                review("CHANGES_REQUESTED", 2, "bob"),
+                review("APPROVED", 3, "bob"),
+                review("APPROVED", 4, "alice"),
+                review("APPROVED", 5, "alice"),
+              ],
+            },
+          }),
+        ),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({
+        reviewDecision: null,
+        reviewers: { approved: ["alice", "bob"], changesRequested: [] },
+      });
+      const query = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string) as { query: string };
+      expect(query.query).toContain("reviews(last:100)");
+      expect(query.query).toContain("submittedAt");
+      expect(query.query).toContain("reviewDecision");
+      expect(query.query).not.toContain("latestOpinionatedReviews");
+      expect(query.query).toContain("pageInfo { hasPreviousPage }");
+    });
+
+    it.each([
+      [
+        "comments and pending keep approval",
+        [
+          review("APPROVED", 1),
+          { state: "COMMENTED", author: { login: "alice" } },
+          { state: "PENDING", submittedAt: null, author: { login: "alice" } },
+        ],
+        ["alice"],
+        [],
+      ],
+      [
+        "changes replace approval",
+        [review("APPROVED", 1), review("CHANGES_REQUESTED", 2)],
+        [],
+        ["alice"],
+      ],
+      [
+        "approval replaces changes",
+        [review("CHANGES_REQUESTED", 1), review("APPROVED", 2)],
+        ["alice"],
+        [],
+      ],
+      ["dismissal clears approval", [review("APPROVED", 1), review("DISMISSED", 2)], [], []],
+      [
+        "approval restores after dismissal",
+        [review("APPROVED", 1), review("DISMISSED", 2), review("APPROVED", 3)],
+        ["alice"],
+        [],
+      ],
+      [
+        "latest account spelling survives case folding",
+        [review("CHANGES_REQUESTED", 1, "ALICE"), review("APPROVED", 2, "alice")],
+        ["alice"],
+        [],
+      ],
+      [
+        "publication time beats connection order",
+        [review("APPROVED", 3), review("CHANGES_REQUESTED", 1), review("DISMISSED", 2)],
+        ["alice"],
+        [],
+      ],
+      [
+        "equal publication times preserve connection order",
+        [review("APPROVED", 1), review("CHANGES_REQUESTED", 1)],
+        [],
+        ["alice"],
+      ],
+      [
+        "deleted authors do not affect current opinions",
+        [review("APPROVED", 1), { state: "CHANGES_REQUESTED", author: null }],
+        ["alice"],
+        [],
+      ],
+    ])("reduces review history: %s", async (_name, nodes, approved, changesRequested) => {
+      fetchMock.mockResolvedValue(
+        ghOk(makePrGql({ reviews: { nodes, pageInfo: { hasPreviousPage: false } } })),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({ reviewers: { approved, changesRequested } });
+    });
+
+    it.each([
+      undefined,
+      null,
+      { nodes: [], pageInfo: { hasPreviousPage: true } },
+      { nodes: [], pageInfo: {} },
+      { nodes: "invalid", pageInfo: { hasPreviousPage: false } },
+      { nodes: [null], pageInfo: { hasPreviousPage: false } },
+      {
+        nodes: [{ state: "APPROVED", author: { login: 3 } }],
+        pageInfo: { hasPreviousPage: false },
+      },
+      {
+        nodes: [{ ...review("APPROVED", 1), submittedAt: null }],
+        pageInfo: { hasPreviousPage: false },
+      },
+      {
+        nodes: [{ ...review("CHANGES_REQUESTED", 1), submittedAt: "invalid" }],
+        pageInfo: { hasPreviousPage: false },
+      },
+      {
+        nodes: [{ ...review("DISMISSED", 1), submittedAt: "123" }],
+        pageInfo: { hasPreviousPage: false },
+      },
+      { nodes: [review("UNKNOWN", 1)], pageInfo: { hasPreviousPage: false } },
+    ])(
+      "hides unavailable or incomplete reviewer metadata without losing PR status (%j)",
+      async (reviews) => {
+        fetchMock.mockResolvedValue(ghOk(makePrGql({ reviewDecision: "APPROVED", reviews })));
+        const response = await getPrStatus(
+          new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+        );
+        expect(await response.json()).toMatchObject({
+          state: "open",
+          reviewDecision: "approved",
+          reviewers: null,
+        });
+      },
+    );
+
+    it("distinguishes a complete empty reviewer list from unknown", async () => {
+      fetchMock.mockResolvedValue(
+        ghOk(makePrGql({ reviews: { nodes: [], pageInfo: { hasPreviousPage: false } } })),
+      );
+      const response = await getPrStatus(
+        new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+      );
+      expect(await response.json()).toMatchObject({
+        reviewers: { approved: [], changesRequested: [] },
+      });
+    });
+
     it("does not infer approval from resolved review threads", async () => {
       fetchMock.mockResolvedValue(
         ghOk(
@@ -3382,6 +3854,177 @@ describe("Spur web API routes", () => {
       }
     });
 
+    it("stale error response keeps checks and reviewers.pending", async () => {
+      const url = nextPrUrl();
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          makePrGql({
+            reviews: { nodes: [], pageInfo: { hasPreviousPage: false } },
+            reviewRequests: {
+              nodes: [{ requestedReviewer: { __typename: "User", login: "zed" } }],
+              pageInfo: { hasNextPage: false },
+            },
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      state: "FAILURE",
+                      contexts: {
+                        nodes: [{ __typename: "StatusContext", context: "ci", state: "FAILURE" }],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+        ),
+      );
+      await getPrStatus(new NextRequest(`http://localhost:3000/api/pr-status?url=${url}`));
+      const realNow = Date.now;
+      try {
+        Date.now = () => realNow() + 200_000;
+        fetchMock.mockResolvedValueOnce(ghErr(503));
+        const errResp = await getPrStatus(
+          new NextRequest(`http://localhost:3000/api/pr-status?url=${url}`),
+        );
+        expect(await errResp.json()).toMatchObject({
+          stale: true,
+          checks: [{ name: "ci", state: "failed" }],
+          reviewers: { pending: [{ name: "zed", team: false }] },
+        });
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    it("selects reviewer identity and check contexts", async () => {
+      fetchMock.mockResolvedValueOnce(ghOk(makePrGql()));
+      await getPrStatus(new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`));
+      const body = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string) as { query: string };
+      expect(body.query).toContain("requestedReviewer");
+      expect(body.query).toContain("EnterpriseTeam");
+      expect(body.query).toContain("contexts(first:100)");
+    });
+
+    describe("reviewer requests and checks normalization", () => {
+      const reviews = { nodes: [], pageInfo: { hasPreviousPage: false } };
+      const approvedReviews = {
+        nodes: [
+          {
+            state: "APPROVED",
+            submittedAt: "2026-11-07T06:42:56Z",
+            author: { login: "alice" },
+          },
+        ],
+        pageInfo: { hasPreviousPage: false },
+      };
+      function requests(...nodes: unknown[]) {
+        return { nodes, pageInfo: { hasNextPage: false } };
+      }
+      function rollup(...nodes: unknown[]) {
+        return {
+          nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: { nodes } } } }],
+        };
+      }
+      async function fetchStatus(overrides: Record<string, unknown>) {
+        fetchMock.mockResolvedValueOnce(ghOk(makePrGql({ reviews, ...overrides })));
+        const response = await getPrStatus(
+          new NextRequest(`http://localhost:3000/api/pr-status?url=${nextPrUrl()}`),
+        );
+        return (await response.json()) as {
+          ciStatus: string | null;
+          reviewers: { approved: string[]; pending?: unknown } | null;
+          checks: unknown;
+        };
+      }
+
+      it("normalizes users, bots, teams and skips null reviewers, sorted by name", async () => {
+        const payload = await fetchStatus({
+          reviewRequests: requests(
+            { requestedReviewer: { __typename: "Team", slug: "core" } },
+            { requestedReviewer: null },
+            { requestedReviewer: { __typename: "Bot", login: "bot" } },
+            { requestedReviewer: { __typename: "EnterpriseTeam", slug: "ent" } },
+            { requestedReviewer: { __typename: "User", login: "alice" } },
+          ),
+        });
+        expect(payload.reviewers?.pending).toEqual([
+          { name: "alice", team: false },
+          { name: "bot", team: false },
+          { name: "core", team: true },
+          { name: "ent", team: true },
+        ]);
+      });
+
+      it.each([
+        [{ requestedReviewer: { __typename: "Weird", login: "x" } }],
+        [{ requestedReviewer: { __typename: "User", login: "" } }],
+        [{ requestedReviewer: { __typename: "Team" } }],
+        [{}],
+      ])("omits pending but keeps approvals for malformed request %j", async (node) => {
+        const payload = await fetchStatus({
+          reviews: approvedReviews,
+          reviewRequests: requests(node),
+        });
+        expect(payload.reviewers?.pending).toBeUndefined();
+        expect(payload.reviewers?.approved).toEqual(["alice"]);
+      });
+
+      it.each([
+        [{ __typename: "CheckRun", name: "a", status: "IN_PROGRESS", conclusion: null }, "pending"],
+        [{ __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: null }, "pending"],
+        [
+          { __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "SUCCESS" },
+          "passed",
+        ],
+        [
+          { __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "NEUTRAL" },
+          "passed",
+        ],
+        [
+          { __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "SKIPPED" },
+          "passed",
+        ],
+        [
+          { __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "FAILURE" },
+          "failed",
+        ],
+        [
+          { __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "TIMED_OUT" },
+          "failed",
+        ],
+        [
+          { __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "CANCELLED" },
+          "failed",
+        ],
+        [{ __typename: "StatusContext", context: "a", state: "SUCCESS" }, "passed"],
+        [{ __typename: "StatusContext", context: "a", state: "ERROR" }, "failed"],
+        [{ __typename: "StatusContext", context: "a", state: "FAILURE" }, "failed"],
+        [{ __typename: "StatusContext", context: "a", state: "PENDING" }, "pending"],
+        [{ __typename: "StatusContext", context: "a", state: "EXPECTED" }, "pending"],
+      ])("maps check %j to %s", async (node, state) => {
+        const payload = await fetchStatus({ commits: rollup(node) });
+        expect(payload.checks).toEqual([{ name: "a", state }]);
+      });
+
+      it("yields an empty list when the rollup is null", async () => {
+        const payload = await fetchStatus({});
+        expect(payload.checks).toEqual([]);
+      });
+
+      it.each([
+        [{ __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "WEIRD" }],
+        [{ __typename: "CheckRun", name: "", status: "COMPLETED", conclusion: "SUCCESS" }],
+        [{ __typename: "Other", name: "a" }],
+      ])("nulls checks but keeps ciStatus for malformed node %j", async (node) => {
+        const payload = await fetchStatus({ commits: rollup(node) });
+        expect(payload.checks).toBeNull();
+        expect(payload.ciStatus).toBe("failure");
+      });
+    });
+
     it("with no prior success, an error returns EMPTY_PR_STATUS with error and stale:false", async () => {
       const doReset = (globalThis as Record<string, unknown>)["__spurResetPrStatusCache"];
       if (typeof doReset === "function") (doReset as () => void)();
@@ -3675,6 +4318,134 @@ describe("Spur web API routes", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    it("returns reviewer metadata through the shared batch selection", async () => {
+      const url = nextPrUrl();
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          aliasedGql({
+            pr0: makePrNode({
+              reviews: {
+                nodes: [
+                  {
+                    state: "CHANGES_REQUESTED",
+                    submittedAt: "2026-11-07T06:42:56Z",
+                    author: { login: "alice" },
+                  },
+                ],
+                pageInfo: { hasPreviousPage: false },
+              },
+            }),
+          }),
+        ),
+      );
+      const response = await postBatch([url]);
+      expect(await response.json()).toMatchObject({
+        results: { [url]: { reviewers: { approved: [], changesRequested: ["alice"] } } },
+      });
+      const query = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string) as { query: string };
+      expect(query.query).toContain("reviews(last:100)");
+      expect(query.query).toContain("submittedAt");
+      expect(query.query).toContain("reviewDecision");
+      expect(query.query).not.toContain("latestOpinionatedReviews");
+    });
+
+    it("returns pending reviewers and checks in batch results", async () => {
+      const url = nextPrUrl();
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          aliasedGql({
+            pr0: makePrNode({
+              reviews: { nodes: [], pageInfo: { hasPreviousPage: false } },
+              reviewRequests: {
+                nodes: [{ requestedReviewer: { __typename: "Team", slug: "core" } }],
+                pageInfo: { hasNextPage: false },
+              },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        state: "SUCCESS",
+                        contexts: {
+                          nodes: [
+                            {
+                              __typename: "CheckRun",
+                              name: "lint",
+                              status: "COMPLETED",
+                              conclusion: "SUCCESS",
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          }),
+        ),
+      );
+      const response = await postBatch([url]);
+      expect(await response.json()).toMatchObject({
+        results: {
+          [url]: {
+            reviewers: { pending: [{ name: "core", team: true }] },
+            checks: [{ name: "lint", state: "passed" }],
+          },
+        },
+      });
+    });
+
+    it("shares the authoritative positive REVIEW_REQUIRED decision in batch responses", async () => {
+      const url = nextPrUrl();
+      fetchMock.mockResolvedValueOnce(
+        ghOk(
+          aliasedGql({
+            pr0: makePrNode({
+              reviewDecision: "REVIEW_REQUIRED",
+              headRefOid: "a".repeat(40),
+              baseRefOid: "b".repeat(40),
+              baseRefName: "main",
+              baseRef: {
+                target: { oid: "b".repeat(40) },
+                branchProtectionRule: null,
+                rules: {
+                  nodes: [{ type: "COPILOT_CODE_REVIEW", parameters: {} }],
+                  pageInfo: { hasNextPage: false },
+                },
+              },
+            }),
+          }),
+        ),
+      );
+      const response = await postBatch([url]);
+      expect(await response.json()).toMatchObject({
+        results: { [url]: { reviewRequirement: "required", reviewDecision: "review_required" } },
+      });
+    });
+
+    it("preserves positive native decision and alias error for denied policy fields in batch", async () => {
+      const url = nextPrUrl();
+      fetchMock.mockResolvedValueOnce(
+        ghOk({
+          ...aliasedGql({ pr0: makePrNode({ reviewDecision: "REVIEW_REQUIRED", baseRef: null }) }),
+          errors: [
+            { message: "policy permission denied", path: ["pr0", "pullRequest", "baseRef"] },
+          ],
+        }),
+      );
+      const response = await postBatch([url]);
+      expect(await response.json()).toMatchObject({
+        results: {
+          [url]: {
+            reviewRequirement: "required",
+            reviewDecision: "review_required",
+            error: "policy permission denied",
+          },
+        },
+      });
+    });
+
     it("returns 400 for more than 100 urls", async () => {
       const urls = Array.from({ length: 101 }, () => nextPrUrl());
       const response = await postBatch(urls);
@@ -3765,6 +4536,79 @@ describe("Spur web API routes", () => {
         expect(payload.results[readyUrl]?.stale).toBe(true);
         expect(payload.results[readyUrl]?.state).toBe("open");
         expect(payload.results[readyUrl]?.error).toContain("GitHub rate limit");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("arms the rate-limit window from a 200 body with a path-less RATE_LIMITED error", async () => {
+      const firstUrl = nextPrUrl();
+      fetchMock.mockResolvedValueOnce(
+        ghOk({
+          data: null,
+          errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+        }),
+      );
+
+      const first = await postBatch([firstUrl]);
+      const firstPayload = (await first.json()) as {
+        results: Record<string, { state: string | null; error?: string }>;
+      };
+      expect(firstPayload.results[firstUrl]?.state).toBeNull();
+      expect(firstPayload.results[firstUrl]?.error).toContain("API rate limit exceeded");
+
+      fetchMock.mockClear();
+      const secondUrl = nextPrUrl();
+      const second = await postBatch([secondUrl]);
+      const secondPayload = (await second.json()) as {
+        results: Record<string, { error?: string }>;
+      };
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(secondPayload.results[secondUrl]?.error).toContain("GitHub rate limit");
+    });
+
+    it("keeps the last-good snapshot, marked stale, when a 200 body carries a path-less error", async () => {
+      vi.useFakeTimers();
+      try {
+        const url = nextPrUrl();
+        fetchMock.mockResolvedValueOnce(ghOk(aliasedGql({ pr0: makePrNode() })));
+        await postBatch([url]); // warms last-good + the short-lived response cache
+        vi.advanceTimersByTime(130_000); // expire the short-lived cache; last-good persists
+
+        fetchMock.mockResolvedValueOnce(
+          ghOk({ data: null, errors: [{ message: "Something went wrong while executing" }] }),
+        );
+        const response = await postBatch([url]);
+        const payload = (await response.json()) as {
+          results: Record<string, { state: string | null; stale?: boolean; error?: string }>;
+        };
+
+        expect(payload.results[url]?.state).toBe("open");
+        expect(payload.results[url]?.stale).toBe(true);
+        expect(payload.results[url]?.error).toContain("Something went wrong");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the last-good snapshot, marked stale, when a 200 body carries a message-less RATE_LIMITED error", async () => {
+      vi.useFakeTimers();
+      try {
+        const url = nextPrUrl();
+        fetchMock.mockResolvedValueOnce(ghOk(aliasedGql({ pr0: makePrNode() })));
+        await postBatch([url]);
+        vi.advanceTimersByTime(130_000);
+
+        fetchMock.mockResolvedValueOnce(ghOk({ data: null, errors: [{ type: "RATE_LIMITED" }] }));
+        const response = await postBatch([url]);
+        const payload = (await response.json()) as {
+          results: Record<string, { state: string | null; stale?: boolean; error?: string }>;
+        };
+
+        expect(payload.results[url]?.state).toBe("open");
+        expect(payload.results[url]?.stale).toBe(true);
+        expect(payload.results[url]?.error).toBe("GitHub GraphQL error");
       } finally {
         vi.useRealTimers();
       }
@@ -3930,13 +4774,11 @@ describe("Spur web API routes", () => {
     });
   });
 
-  // ── Claude account rotation ────────────────────────────────────────────
+  // ── Authorization account rotation ─────────────────────────────────────
 
-  describe("Claude account rotation", () => {
+  describe("Authorization account rotation", () => {
     it("POST /api/sessions/:id/switch-auth forwards accountId to the daemon", async () => {
-      mockedSpurRequestJson.mockResolvedValue(
-        sessionFixture({ id: "api-a1", activeClaudeAccountId: "acc-2" }),
-      );
+      mockedSpurRequestJson.mockResolvedValue(sessionFixture({ id: "api-a1" }));
 
       const response = await switchAuth(
         new Request("http://localhost:3000/api/sessions/api-a1/switch-auth", {
@@ -3983,29 +4825,327 @@ describe("Spur web API routes", () => {
       expect(mockedSpurRequestJson).not.toHaveBeenCalled();
     });
 
-    it("GET /api/claude-accounts maps the daemon accounts shape", async () => {
-      const accounts = [
-        { id: "acc-1", label: "Work", authenticated: true, lastUsedAt: "2026-07-01T00:00:00.000Z" },
-        { id: "acc-2", authenticated: false },
-      ];
-      mockedSpurRequestJson.mockResolvedValue({ accounts });
+    it("POST /api/sessions/:id/switch-auth forwards accountId null as Auto", async () => {
+      mockedSpurRequestJson.mockResolvedValue(sessionFixture());
 
-      const response = await listClaudeAccounts();
-      const payload = (await response.json()) as { accounts: unknown[] };
+      const response = await switchAuth(
+        new Request("http://localhost:3000/api/sessions/api-a1/switch-auth", {
+          method: "POST",
+          body: JSON.stringify({ accountId: null }),
+        }),
+        { params: Promise.resolve({ id: "api-a1" }) },
+      );
 
       expect(response.status).toBe(200);
-      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/claude-accounts");
-      expect(payload.accounts).toEqual(accounts);
+      const body = JSON.parse((mockedSpurRequestJson.mock.calls[0]?.[1] as { body: string }).body);
+      expect(body).toEqual({ accountId: null });
     });
 
-    it("GET /api/claude-accounts returns 502 when the daemon fails", async () => {
+    it("POST /api/sessions/:id/switch-auth keeps the daemon 409 status", async () => {
+      mockedSpurRequestJson.mockRejectedValue(
+        new SpurDaemonError("Direct authorization cannot switch in place", 409),
+      );
+
+      const response = await switchAuth(
+        new Request("http://localhost:3000/api/sessions/api-a1/switch-auth", {
+          method: "POST",
+          body: JSON.stringify({ accountId: "acc-2" }),
+        }),
+        { params: Promise.resolve({ id: "api-a1" }) },
+      );
+
+      expect(response.status).toBe(409);
+    });
+
+    it("GET /api/auth-accounts returns accounts and pools", async () => {
+      const result = {
+        accounts: [
+          {
+            id: "acc-1",
+            provider: "codex",
+            label: "Work",
+            createdAt: "2026-07-01T00:00:00.000Z",
+            authenticated: true,
+            status: "ready",
+          },
+        ],
+        pools: { codex: { defaultAccountId: "acc-1", defaultGeneration: 0, autoRotate: true } },
+      };
+      mockedSpurRequestJson.mockResolvedValue(result);
+
+      const response = await listAuthAccounts();
+
+      expect(response.status).toBe(200);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts");
+      expect(await response.json()).toEqual(result);
+    });
+
+    it("GET /api/auth-accounts returns 502 when the daemon is unreachable", async () => {
       mockedSpurRequestJson.mockRejectedValue(new Error("daemon down"));
 
-      const response = await listClaudeAccounts();
-      const payload = (await response.json()) as { error: string };
+      const response = await listAuthAccounts();
 
       expect(response.status).toBe(502);
-      expect(payload.error).toBe("daemon down");
+      expect(((await response.json()) as { error: string }).error).toBe("daemon down");
+    });
+
+    it("POST /api/auth-accounts forwards the provider only, even when a label is sent", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ account: { id: "acc-9" } });
+
+      const response = await addAuthAccount(
+        new Request("http://localhost:3000/api/auth-accounts", {
+          method: "POST",
+          body: JSON.stringify({ provider: "codex", label: "  Work  " }),
+        }),
+      );
+
+      expect(response.status).toBe(201);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-accounts",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ provider: "codex" }),
+        }),
+      );
+    });
+
+    it("DELETE /api/auth-accounts/:id keeps the daemon in-use 409", async () => {
+      mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError("in use", 409));
+
+      const response = await removeAuthAccount(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1", { method: "DELETE" }),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(response.status).toBe(409);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts/acc-1", {
+        method: "DELETE",
+      });
+    });
+
+    it("POST /api/auth-accounts/:id/login starts sign-in", async () => {
+      const login = { accountId: "acc-1", status: "pending", url: "https://example.test/auth" };
+      mockedSpurRequestJson.mockResolvedValue(login);
+
+      const response = await startAuthLogin(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1/login", { method: "POST" }),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(await response.json()).toEqual(login);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-accounts/acc-1/login",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    it("GET /api/auth-accounts/:id/login-status reads sign-in state", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ accountId: "acc-1", status: "ready" });
+
+      const response = await readAuthLoginStatus(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1/login-status"),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(response.status).toBe(200);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-accounts/acc-1/login-status");
+    });
+
+    it.each([
+      [{ input: "  code-1  " }, { input: "code-1" }],
+      [{ cancel: true }, { cancel: true }],
+    ])("POST /api/auth-accounts/:id/login-input forwards %j", async (sent, forwarded) => {
+      mockedSpurRequestJson.mockResolvedValue({ accountId: "acc-1", status: "pending" });
+
+      await submitAuthLoginInput(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1/login-input", {
+          method: "POST",
+          body: JSON.stringify(sent),
+        }),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-accounts/acc-1/login-input",
+        expect.objectContaining({ body: JSON.stringify(forwarded) }),
+      );
+    });
+
+    it("POST /api/auth-accounts/:id/login-input rejects an empty body", async () => {
+      const response = await submitAuthLoginInput(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1/login-input", {
+          method: "POST",
+          body: JSON.stringify({ input: "  " }),
+        }),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(response.status).toBe(400);
+      expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+    });
+
+    it("POST /api/auth-accounts/:id/login forwards the chosen method", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ accountId: "acc-1", status: "pending" });
+
+      await startAuthLogin(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1/login", {
+          method: "POST",
+          body: JSON.stringify({ method: "browser", extra: 1 }),
+        }),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-accounts/acc-1/login",
+        expect.objectContaining({ body: JSON.stringify({ method: "browser" }) }),
+      );
+    });
+
+    it("POST /api/auth-accounts/:id/api-key forwards only the key, keeps the daemon status", async () => {
+      mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError("rejected", 400));
+
+      const response = await saveAuthApiKey(
+        new Request("http://localhost:3000/api/auth-accounts/acc-1/api-key", {
+          method: "POST",
+          body: JSON.stringify({ label: " ci ", apiKey: "sk-test-key" }),
+        }),
+        { params: Promise.resolve({ id: "acc-1" }) },
+      );
+
+      expect(response.status).toBe(400);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-accounts/acc-1/api-key",
+        expect.objectContaining({ body: JSON.stringify({ apiKey: "sk-test-key" }) }),
+      );
+      expect(JSON.stringify(await response.json())).not.toContain("sk-test-key");
+    });
+
+    it.each([{ label: "ci" }, { apiKey: "" }])(
+      "POST /api/auth-accounts/:id/api-key rejects %j before the daemon",
+      async (sent) => {
+        const response = await saveAuthApiKey(
+          new Request("http://localhost:3000/api/auth-accounts/acc-1/api-key", {
+            method: "POST",
+            body: JSON.stringify(sent),
+          }),
+          { params: Promise.resolve({ id: "acc-1" }) },
+        );
+
+        expect(response.status).toBe(400);
+        expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["null", "[]", "7", '"text"'])(
+      "sign-in routes answer 400, not 500, for the JSON body %s",
+      async (raw) => {
+        const post = (url: string) =>
+          new Request(url, {
+            method: "POST",
+            body: raw,
+            headers: { "content-type": "text/plain" },
+          });
+        const params = { params: Promise.resolve({ id: "acc-1" }) };
+
+        const responses = [
+          await saveAuthApiKey(
+            post("http://localhost:3000/api/auth-accounts/acc-1/api-key"),
+            params,
+          ),
+          await startTerminalLogin(post("http://localhost:3000/api/auth-terminal-logins")),
+          await startAuthLogin(post("http://localhost:3000/api/auth-accounts/acc-1/login"), params),
+        ];
+
+        expect(responses.map((response) => response.status)).toEqual([400, 400, 400]);
+        expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+      },
+    );
+
+    it("GET /api/auth-alerts proxies the daemon alerts", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ alerts: [] });
+
+      const response = await listAuthAlerts();
+
+      expect(await response.json()).toEqual({ alerts: [] });
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-alerts");
+    });
+
+    it.each([
+      [{ accountId: "acc-1", extra: 1 }, { accountId: "acc-1" }],
+      [{ host: "codex" }, { host: "codex" }],
+    ])("POST /api/auth-terminal-logins forwards the target %j", async (sent, forwarded) => {
+      mockedSpurRequestJson.mockResolvedValue({ id: "auth-login-acc-1", status: "running" });
+
+      const response = await startTerminalLogin(
+        new Request("http://localhost:3000/api/auth-terminal-logins", {
+          method: "POST",
+          body: JSON.stringify(sent),
+        }),
+      );
+
+      expect(response.status).toBe(200);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-terminal-logins",
+        expect.objectContaining({ method: "POST", body: JSON.stringify(forwarded) }),
+      );
+    });
+
+    it("POST /api/auth-terminal-logins rejects an empty target", async () => {
+      const response = await startTerminalLogin(
+        new Request("http://localhost:3000/api/auth-terminal-logins", {
+          method: "POST",
+          body: JSON.stringify({}),
+        }),
+      );
+
+      expect(response.status).toBe(400);
+      expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+    });
+
+    it("GET /api/auth-terminal-logins/:id keeps the daemon 404", async () => {
+      mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError("unknown", 404));
+
+      const response = await readTerminalLogin(
+        new Request("http://localhost:3000/api/auth-terminal-logins/auth-login-acc-1"),
+        { params: Promise.resolve({ id: "auth-login-acc-1" }) },
+      );
+
+      expect(response.status).toBe(404);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-terminal-logins/auth-login-acc-1");
+    });
+
+    it("DELETE /api/auth-terminal-logins/:id stops the terminal sign-in", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ stopped: "auth-login-acc-1" });
+
+      const response = await stopTerminalLogin(
+        new Request("http://localhost:3000/api/auth-terminal-logins/auth-login-acc-1", {
+          method: "DELETE",
+        }),
+        { params: Promise.resolve({ id: "auth-login-acc-1" }) },
+      );
+
+      expect(await response.json()).toEqual({ stopped: "auth-login-acc-1" });
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/auth-terminal-logins/auth-login-acc-1", {
+        method: "DELETE",
+      });
+    });
+
+    it("PATCH /api/auth-pools/:provider forwards only supplied fields", async () => {
+      mockedSpurRequestJson.mockResolvedValue({ pool: { autoRotate: false } });
+
+      const response = await updateAuthPool(
+        new Request("http://localhost:3000/api/auth-pools/claude", {
+          method: "PATCH",
+          body: JSON.stringify({ autoRotate: false }),
+        }),
+        { params: Promise.resolve({ provider: "claude" }) },
+      );
+
+      expect(response.status).toBe(200);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith(
+        "/auth-pools/claude",
+        expect.objectContaining({ method: "PATCH", body: JSON.stringify({ autoRotate: false }) }),
+      );
     });
 
     // ── GET /api/projects/:id/spawn-defaults ──────────────────────────────
@@ -4089,6 +5229,37 @@ describe("Spur web API routes", () => {
 
       expect(response.status).toBe(404);
       expect(payload.error).toBe("Unknown project: api");
+    });
+
+    it("GET /api/usage forwards to the daemon with a 15s timeout", async () => {
+      const report = { generatedAt: "2026-11-06T00:00:00.000Z", quotas: [], tokens: [] };
+      mockedSpurRequestJson.mockResolvedValue(report);
+
+      const response = await getUsage();
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(report);
+      expect(mockedSpurRequestJson).toHaveBeenCalledWith("/usage", { timeoutMs: 15_000 });
+    });
+
+    it("GET /api/usage preserves the daemon error status", async () => {
+      mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError("usage failed", 503));
+
+      const response = await getUsage();
+      const payload = (await response.json()) as { error: string };
+
+      expect(response.status).toBe(503);
+      expect(payload.error).toBe("usage failed");
+    });
+
+    it("GET /api/usage returns 502 with the message for a plain error", async () => {
+      mockedSpurRequestJson.mockRejectedValue(new Error("daemon down"));
+
+      const response = await getUsage();
+      const payload = (await response.json()) as { error: string };
+
+      expect(response.status).toBe(502);
+      expect(payload.error).toBe("daemon down");
     });
 
     it("GET/PATCH /api/cron/edit preserves encoded identity and scoped body", async () => {

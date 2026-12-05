@@ -399,20 +399,48 @@ export async function mockPrStatusBatch(
   return { count: () => requestCount };
 }
 
-export async function mockPrState(page: Page, state: PrState): Promise<void> {
-  await page.route(/\/api\/pr-status\?/, (route) => {
+/**
+ * One handler for both PR status paths: GitHub pull URLs reach the app through
+ * POST /api/pr-status/batch, everything else (GitLab) through GET
+ * /api/pr-status?url=. The batch response echoes every requested URL.
+ */
+export async function mockPrStatusFor(
+  page: Page,
+  respond: (url: string) => Record<string, unknown>,
+): Promise<void> {
+  await page.route(/\/api\/pr-status(\?|\/batch$)/, (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const payload = request.postDataJSON() as { urls?: unknown } | null;
+      const urls = Array.isArray(payload?.urls) ? payload.urls : [];
+      const results: Record<string, unknown> = {};
+      for (const url of urls) {
+        if (typeof url === "string") results[url] = respond(url);
+      }
+      void route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ results }),
+      });
+      return;
+    }
+    const url = new URL(request.url()).searchParams.get("url") ?? "";
     void route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({
-        state,
-        ciStatus: null,
-        canMerge: false,
-        totalThreads: 0,
-        unresolvedThreads: 0,
-      }),
+      body: JSON.stringify(respond(url)),
     });
   });
+}
+
+export async function mockPrState(page: Page, state: PrState): Promise<void> {
+  await mockPrStatusFor(page, () => ({
+    state,
+    ciStatus: null,
+    canMerge: false,
+    totalThreads: 0,
+    unresolvedThreads: 0,
+  }));
 }
 
 export async function mockTagCatalog(page: Page): Promise<void> {
@@ -447,7 +475,12 @@ const NEUTRAL_PR_STATUS = {
 // Routes every page fetches on load, independent of what a spec exercises.
 // Registered after the catch-all (so they win over it) and before the spec body
 // (so a spec's own route wins over them).
-const APP_SHELL_ROUTES: { pattern: string | RegExp; status?: number; body: unknown }[] = [
+const APP_SHELL_ROUTES: {
+  pattern: string | RegExp;
+  method?: string;
+  status?: number;
+  body: unknown;
+}[] = [
   {
     pattern: /\/api\/projects\/[^/]+\/preflight-batches$/,
     body: { preflightBatchId: "10000000-0000-4000-8000-000000000001" },
@@ -463,6 +496,10 @@ const APP_SHELL_ROUTES: { pattern: string | RegExp; status?: number; body: unkno
   { pattern: "**/api/runtime/voice", body: { available: false } },
   { pattern: "**/api/runtime/resources", body: { available: false, daemonAlive: true } },
   { pattern: "**/api/tags", body: { tags: [] } },
+  // Footer AuthAccountsMenu loads the managed account list on mount.
+  { pattern: "**/api/auth-accounts", method: "GET", body: { accounts: [], pools: {} } },
+  // Dashboard AuthAlertsBanner polls sign-in alerts on mount.
+  { pattern: "**/api/auth-alerts", method: "GET", body: { alerts: [] } },
   { pattern: "**/api/github-status", body: DEFAULT_GITHUB_STATUS },
   { pattern: "**/api/gitlab-status", body: DEFAULT_GITLAB_STATUS },
   { pattern: /\/api\/pr-status\/batch$/, body: { results: {} } },
@@ -504,8 +541,9 @@ async function installApiRouteGuards(target: ApiRouteTarget, seen: string[]): Pr
     seen.push(route.request().url());
     await route.abort("failed");
   });
-  for (const { pattern, status, body } of APP_SHELL_ROUTES) {
+  for (const { pattern, method, status, body } of APP_SHELL_ROUTES) {
     await target.route(pattern, async (route) => {
+      if (method && route.request().method() !== method) return route.fallback();
       await route.fulfill({
         status: status ?? 200,
         contentType: "application/json",

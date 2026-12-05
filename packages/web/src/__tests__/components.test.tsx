@@ -13,6 +13,7 @@ import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { StatusBar } from "@/components/StatusBar";
+import { SAFE_GAP_X_CLASS } from "@/design/classes";
 import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
@@ -678,7 +679,7 @@ describe("Dashboard", () => {
     expect(screen.queryByText("Send message")).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText("Message...")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Complete" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close Session" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Kill" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Details" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Fix auth" })).toHaveAttribute(
@@ -1647,8 +1648,8 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
-    fireEvent.click(screen.getByRole("checkbox", { name: "Self-destruct" }));
-    fireEvent.change(screen.getByLabelText("Self-destruct conditions"), {
+    fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
+    fireEvent.change(screen.getByLabelText("Auto-close conditions"), {
       target: { value: "  tests pass  " },
     });
     const spawnButton = screen.getByRole("button", { name: "Spawn" });
@@ -1681,8 +1682,8 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
-    expect(screen.getByRole("checkbox", { name: "Self-destruct" })).not.toBeChecked();
-    expect(screen.queryByLabelText("Self-destruct conditions")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Auto-close session" })).not.toBeChecked();
+    expect(screen.queryByLabelText("Auto-close conditions")).not.toBeInTheDocument();
   });
 
   it("shows the default self-destruct condition as a placeholder and omits conditions when left blank", async () => {
@@ -1721,9 +1722,9 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
-    fireEvent.click(screen.getByRole("checkbox", { name: "Self-destruct" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
 
-    const conditionsField = screen.getByLabelText("Self-destruct conditions");
+    const conditionsField = screen.getByLabelText("Auto-close conditions");
     expect(conditionsField).toHaveAttribute(
       "placeholder",
       `Leave empty for default: ${DEFAULT_SELF_DESTRUCT_CONDITION}`,
@@ -2459,8 +2460,8 @@ describe("Dashboard", () => {
       target: { value: "release" },
     });
     fireEvent.click(screen.getByRole("checkbox", { name: "Plan" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Self-destruct" }));
-    fireEvent.change(screen.getByLabelText("Self-destruct conditions"), {
+    fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
+    fireEvent.change(screen.getByLabelText("Auto-close conditions"), {
       target: { value: "After review" },
     });
     fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
@@ -2498,8 +2499,8 @@ describe("Dashboard", () => {
     expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
     expect(screen.getByPlaceholderText("Base branch")).toHaveValue("release");
     expect(screen.getByRole("checkbox", { name: "Plan" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Self-destruct" })).toBeChecked();
-    expect(screen.getByLabelText("Self-destruct conditions")).toHaveValue("After review");
+    expect(screen.getByRole("checkbox", { name: "Auto-close session" })).toBeChecked();
+    expect(screen.getByLabelText("Auto-close conditions")).toHaveValue("After review");
     expect(screen.getByLabelText("step 1")).toHaveValue("Run tests");
   });
 
@@ -3751,13 +3752,18 @@ describe("StatusBar", () => {
     });
   }
 
-  function renderStatusBar(onOpenCron: () => void = () => undefined) {
+  function renderStatusBar(
+    onOpenCron: () => void = () => undefined,
+    onOpenUsage: () => void = () => undefined,
+  ) {
     const client = createTestQueryClient();
     client.setQueryData(["sessions"], { sessions: [], projects: [], daemonAlive: true });
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    return rtlRender(<StatusBar onOpenCron={onOpenCron} />, { wrapper: Wrapper });
+    return rtlRender(<StatusBar onOpenCron={onOpenCron} onOpenUsage={onOpenUsage} />, {
+      wrapper: Wrapper,
+    });
   }
 
   it("opens cron jobs from the first button of the right cluster", () => {
@@ -3767,6 +3773,19 @@ describe("StatusBar", () => {
     expect(screen.getByTestId("status-bar-right-cluster").firstElementChild).toBe(button);
     fireEvent.click(button);
     expect(onOpenCron).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens usage from the second button of the right cluster", () => {
+    const fetchSpy = vi.spyOn(global, "fetch");
+    const onOpenUsage = vi.fn();
+    renderStatusBar(undefined, onOpenUsage);
+    const button = screen.getByRole("button", { name: "Usage" });
+    const cluster = screen.getByTestId("status-bar-right-cluster");
+    expect(cluster.children[0]).toBe(screen.getByRole("button", { name: "Cron jobs" }));
+    expect(cluster.children[1]).toBe(button);
+    fireEvent.click(button);
+    expect(onOpenUsage).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes("/api/usage"))).toBe(false);
   });
 
   function expectAggregatedStatusButtonHasIcon(): void {
@@ -3779,7 +3798,7 @@ describe("StatusBar", () => {
     const client = createTestQueryClient();
     const html = renderToString(
       <QueryClientProvider client={client}>
-        <StatusBar onOpenCron={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
       </QueryClientProvider>,
     );
     expect(html).toContain("Show Spur version information");
@@ -3788,11 +3807,25 @@ describe("StatusBar", () => {
   it("insets the footer with safe-area padding for rounded/notched screens", () => {
     renderStatusBar();
     const footer = screen.getByRole("contentinfo");
-    expect(footer.className).not.toContain("env(safe-area-inset-bottom)");
-    expect(footer.className).toContain("pl-[max(0.5rem,calc(env(safe-area-inset-left)_+_2px))]");
-    expect(footer.className).toContain("pr-[max(0.5rem,calc(env(safe-area-inset-right)_+_2px))]");
-    expect(footer.className).toContain("sm:pl-[max(1rem,calc(env(safe-area-inset-left)_+_2px))]");
-    expect(footer.className).toContain("sm:pr-[max(1rem,calc(env(safe-area-inset-right)_+_2px))]");
+    expect(footer.className).toContain("py-1");
+    expect(footer.className).not.toContain("pb-[");
+    expect(footer.className.split(" ")).toEqual(
+      expect.arrayContaining([...SAFE_GAP_X_CLASS.split(" "), "sm:[--safe-gap-min:1rem]"]),
+    );
+    expect(footer.className).not.toContain("safe-area-inset");
+  });
+
+  it("hides the version control below sm and keeps it mounted", () => {
+    renderStatusBar();
+    const version = screen.getByTestId("status-bar-version");
+    expect(version.className.split(" ")).toEqual(["hidden", "sm:block"]);
+    expect(screen.getByTestId("status-bar-right-cluster").lastElementChild).toBe(version);
+    expect(
+      within(version).getByRole("button", {
+        name: /Show Spur version information/,
+        hidden: true,
+      }),
+    ).toBeTruthy();
   });
 
   it("renders resource metrics when runtime resources are available", async () => {
@@ -4130,8 +4163,8 @@ describe("StatusBar", () => {
 
     rtlRender(
       <>
-        <StatusBar onOpenCron={() => undefined} />
-        <StatusBar onOpenCron={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
       </>,
       { wrapper: Wrapper },
     );
@@ -4140,6 +4173,52 @@ describe("StatusBar", () => {
       expect(resourceFetches).toBeGreaterThan(0);
     });
     expect(resourceFetches).toBe(1);
+  });
+
+  it("sends no resources poll while the tab is hidden and refetches on return", async () => {
+    vi.useFakeTimers();
+    try {
+      let resourceFetches = 0;
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/runtime/resources") {
+          resourceFetches += 1;
+          return new Response(JSON.stringify({ available: false }));
+        }
+        return new Response("{}");
+      });
+      renderStatusBar();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(resourceFetches).toBe(1);
+
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(resourceFetches).toBe(1);
+
+      // Returning to the tab refetches the stale snapshot at once.
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(resourceFetches).toBe(2);
+    } finally {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      vi.useRealTimers();
+    }
   });
 
   it("shows daemon offline when the sessions query errors", async () => {
@@ -4159,7 +4238,9 @@ describe("StatusBar", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-    rtlRender(<StatusBar onOpenCron={() => undefined} />, { wrapper: Wrapper });
+    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+      wrapper: Wrapper,
+    });
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
@@ -4182,7 +4263,9 @@ describe("StatusBar", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-    rtlRender(<StatusBar onOpenCron={() => undefined} />, { wrapper: Wrapper });
+    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+      wrapper: Wrapper,
+    });
 
     expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
       "data-status",
@@ -4203,7 +4286,9 @@ describe("StatusBar", () => {
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    return rtlRender(<StatusBar onOpenCron={() => undefined} />, { wrapper: Wrapper });
+    return rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+      wrapper: Wrapper,
+    });
   }
 
   it("hides both provider badges when neither configured nor referenced by sessions", async () => {
@@ -4313,7 +4398,9 @@ describe("StatusBar", () => {
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    rtlRender(<StatusBar onOpenCron={() => undefined} />, { wrapper: Wrapper });
+    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+      wrapper: Wrapper,
+    });
 
     expect(screen.getByLabelText("GitHub connection checking")).toBeInTheDocument();
     expect(screen.getByLabelText("GitLab connection checking")).toBeInTheDocument();

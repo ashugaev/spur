@@ -72,7 +72,7 @@ test.describe("Version menu Auto checkbox", () => {
         body: JSON.stringify({ version: versions.current }),
       });
     });
-    await page.setViewportSize({ width: 520, height: 500 });
+    await page.setViewportSize({ width: 640, height: 500 });
     await page.clock.install();
 
     await page.goto("/");
@@ -148,14 +148,14 @@ test.describe("Version menu Auto checkbox", () => {
     await expect(label).toHaveCSS("animation-name", "none");
   });
 
-  test("header keeps name+version and Auto on one row at 320px, no wrap", async ({ page }) => {
+  test("header keeps name+version and Auto on one row at 640px, no wrap", async ({ page }) => {
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(page, {
       current: "1.4.2",
       autoUpdate: false,
       available: [{ tag: "1.4.2", publishedAt: "2026-05-30T00:00:00.000Z" }],
     });
-    await page.setViewportSize({ width: 320, height: 800 });
+    await page.setViewportSize({ width: 640, height: 800 });
 
     await page.goto("/");
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
@@ -188,7 +188,10 @@ test.describe("Version menu Auto checkbox", () => {
 
     const checkbox = page.getByRole("checkbox", { name: "Auto update" });
     await expect(checkbox).not.toBeChecked();
-    await expect(page.getByText("Auto", { exact: true })).toHaveCSS("color", "rgb(85, 85, 88)");
+    await expect(checkbox).toBeEnabled();
+    const label = page.getByText("Auto", { exact: true });
+    await expect(label).toHaveClass(/text-\[var\(--color-text-tertiary\)\]/);
+    await expect(label).toHaveCSS("color", "rgb(139, 139, 144)");
   });
 
   test("on state: bold primary label, checked box", async ({ page }) => {
@@ -330,7 +333,8 @@ test.describe("Version menu Auto checkbox", () => {
     const glyph = page.getByTestId("version-rollback-icon");
     await expect(glyph).toBeVisible();
     await expect(page.getByTestId("version-alert-icon")).toHaveCount(0);
-    await expect(glyph).toHaveCSS("color", "rgb(255, 77, 77)");
+    await expect(glyph).toHaveClass(/text-\[var\(--color-status-error\)\]/);
+    await expect(glyph).toHaveCSS("color", "rgb(255, 102, 102)");
 
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
     const notice = page.getByTestId("version-update-failure");

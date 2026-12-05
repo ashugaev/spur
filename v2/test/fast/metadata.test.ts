@@ -13,11 +13,19 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   archiveSessions,
+  listArchivedSessions,
+  listTelegramTopicSessionIds,
+  readArchivedSession,
+  readTelegramTopicGcClock,
+  writeTelegramTopicGcClock,
+  readTelegramTopicGcFailures,
+  writeTelegramTopicGcFailures,
   deletePendingSendBatch,
   deletePendingSendBatchConditional,
   deleteTelegramSourceStateForSession,
   deleteWorkItemLifecycle,
   hasPendingTelegramSend,
+  pendingTriggerSendWorkIds,
   listSessions,
   clearGitHubPollDisabledSession,
   listGitHubPollDisabledEntries,
@@ -58,15 +66,18 @@ import {
   writeTelegramBindings,
   writeTelegramReplyTarget,
   writeSession,
+  observeSessionWrites,
   updatePendingSendBatchConditional,
 } from "../../src/metadata.js";
 import { appendEventLog, readEventLog } from "../../src/event-log.js";
 import type {
+  DurableSpawnIntent,
   PersistedPendingBatch,
   PersistedSpawnWork,
   SessionRecord,
   SubmitAckBaseline,
   TelegramChoice,
+  WorkItemLifecycleRecord,
 } from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
 
@@ -108,7 +119,7 @@ it("round-trips pending spawn ownership and rejects stale checkpoints and malfor
     number: 1,
     title: "task",
     repo: "repo",
-    autoComplete: false,
+    autoClose: false,
     createdAt: work.createdAt,
     state: "pending",
     spawnWorkId: "work",
@@ -130,6 +141,22 @@ async function newDataDir(): Promise<string> {
 }
 
 describe("work-item registry", () => {
+  it("round-trips PR alert rollback source observation IDs and rejects malformed IDs", async () => {
+    const dataDir = await newDataDir();
+    const snapshot = { prNumber: 42, signals: new Map(), ownerRollbackId: "api-failed" };
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", snapshot);
+    expect(readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toEqual(
+      snapshot,
+    );
+    writeReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1", {
+      ...snapshot,
+      ownerRollbackId: "",
+    });
+    expect(() => readReviewSourceSnapshot(dataDir, "github", "api", "pr-watch", "api-1")).toThrow(
+      "Invalid PR alert rollback identifier",
+    );
+  });
+
   it("round-trips confirmed conflict clear IDs and rejects malformed IDs", async () => {
     const dataDir = await newDataDir();
     const snapshot = {
@@ -387,6 +414,112 @@ describe("github poll-disabled registry", () => {
 });
 
 describe("work-item lifecycle registry", () => {
+  const lifecycleBase = {
+    externalId: "acme/api#7",
+    url: "https://github.com/acme/api/pull/7",
+    number: 7,
+    title: "Review me",
+    repo: "acme/api",
+    createdAt: "2026-05-11T10:00:00.000Z",
+  };
+  it.each([
+    [{}, true],
+    [{ autoComplete: true }, true],
+    [{ autoComplete: false }, false],
+    [{ autoComplete: "false" }, true],
+    [{ autoClose: true }, true],
+    [{ autoClose: false }, false],
+    [{ autoClose: true, autoComplete: true }, true],
+    [{ autoClose: false, autoComplete: false }, false],
+    [{ autoClose: false, autoComplete: true }, false],
+    [{ autoClose: true, autoComplete: false }, false],
+    [{ autoClose: "false", autoComplete: false }, false],
+    [{ autoClose: false, autoComplete: "true" }, false],
+    [{ autoClose: null, autoComplete: "false" }, true],
+  ] as const)("decodes policy %j as %s without rewriting", async (policy, autoClose) => {
+    const dataDir = await newDataDir();
+    const dir = join(dataDir, "source-state", "work-item-lifecycle", "api");
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, "pr-watch.json");
+    const bytes = JSON.stringify({
+      records: [{ ...lifecycleBase, sessionId: "api-a1b2", ...policy }],
+    });
+    await writeFile(path, bytes);
+    expect(
+      readWorkItemLifecycles(dataDir, "api", "pr-watch").get(lifecycleBase.externalId),
+    ).toEqual({
+      ...lifecycleBase,
+      sessionId: "api-a1b2",
+      state: "running",
+      autoClose,
+    });
+    expect(readFileSync(path, "utf8")).toBe(bytes);
+  });
+
+  it("preserves false in every lifecycle state through record and delete for legacy readers", async () => {
+    const dataDir = await newDataDir();
+    const records: WorkItemLifecycleRecord[] = [
+      {
+        ...lifecycleBase,
+        externalId: "pending",
+        autoClose: false,
+        state: "pending",
+        spawnWorkId: "owned-work",
+      },
+      {
+        ...lifecycleBase,
+        externalId: "running",
+        autoClose: false,
+        state: "running",
+        sessionId: "api-a1b2",
+      },
+      {
+        ...lifecycleBase,
+        externalId: "failed",
+        autoClose: false,
+        state: "failed",
+        error: "spawn failed",
+      },
+      {
+        ...lifecycleBase,
+        externalId: "completed",
+        autoClose: false,
+        state: "completed",
+        sessionId: "api-a1b2",
+        completedAt: "2026-05-11T11:00:00.000Z",
+      },
+    ];
+    const path = join(dataDir, "source-state", "work-item-lifecycle", "api", "pr-watch.json");
+    const assertSurvivors = () => {
+      expect([...readWorkItemLifecycles(dataDir, "api", "pr-watch").values()]).toEqual(
+        [...records].sort((left, right) => left.externalId.localeCompare(right.externalId)),
+      );
+      const disk = JSON.parse(readFileSync(path, "utf8")) as {
+        records: Array<{ externalId: string; autoComplete?: unknown; autoClose?: unknown }>;
+      };
+      expect(disk.records.every((record) => !Object.hasOwn(record, "autoClose"))).toBe(true);
+      // Old binaries recognize only autoComplete and default absent/malformed values to true.
+      const legacy = disk.records.map((record) => ({
+        id: record.externalId,
+        autoComplete: typeof record.autoComplete === "boolean" ? record.autoComplete : true,
+      }));
+      expect(legacy).toEqual(
+        [...records]
+          .sort((left, right) => left.externalId.localeCompare(right.externalId))
+          .map((record) => ({ id: record.externalId, autoComplete: false })),
+      );
+    };
+    for (const record of records) recordWorkItemLifecycle(dataDir, "api", "pr-watch", record);
+    assertSurvivors();
+    recordWorkItemLifecycle(dataDir, "api", "pr-watch", {
+      ...lifecycleBase,
+      autoClose: true,
+      state: "pending",
+    });
+    deleteWorkItemLifecycle(dataDir, "api", "pr-watch", lifecycleBase.externalId);
+    assertSurvivors();
+  });
+
   it("round-trips lifecycle records", async () => {
     const dataDir = await newDataDir();
     recordWorkItemLifecycle(dataDir, "api", "pr-watch", {
@@ -398,7 +531,7 @@ describe("work-item lifecycle registry", () => {
       title: "Review me",
       repo: "acme/api",
       createdAt: "2026-05-11T10:00:00.000Z",
-      autoComplete: true,
+      autoClose: true,
     });
 
     expect(readWorkItemLifecycles(dataDir, "api", "pr-watch").get("acme/api#7")).toEqual({
@@ -410,7 +543,7 @@ describe("work-item lifecycle registry", () => {
       title: "Review me",
       repo: "acme/api",
       createdAt: "2026-05-11T10:00:00.000Z",
-      autoComplete: true,
+      autoClose: true,
     });
   });
 
@@ -449,7 +582,7 @@ describe("work-item lifecycle registry", () => {
       title: "Review me",
       repo: "acme/api",
       createdAt: "2026-05-11T10:00:00.000Z",
-      autoComplete: true,
+      autoClose: true,
     });
   });
 
@@ -464,7 +597,7 @@ describe("work-item lifecycle registry", () => {
       title: "Review me",
       repo: "acme/api",
       createdAt: "2026-05-11T10:00:00.000Z",
-      autoComplete: true,
+      autoClose: true,
     });
 
     deleteWorkItemLifecycle(dataDir, "api", "pr-watch", "acme/api#7");
@@ -1120,6 +1253,256 @@ describe("pending send batches", () => {
   });
 });
 
+describe("durable spawn metadata", () => {
+  function acceptedSession(): SessionRecord & { spawnIntent: DurableSpawnIntent } {
+    const at = "2026-10-14T10:00:00.000Z";
+    return {
+      id: "api-1",
+      project: "api",
+      workspaceId: "api-1",
+      agent: "claude",
+      model: "opus",
+      reasoningEffort: "high",
+      claudeAccountId: "account-1",
+      prompt: "review changes",
+      branch: "feature/review",
+      worktree: true,
+      worktreePath: "/tmp/worktrees/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "",
+      status: "spawning",
+      createdAt: at,
+      updatedAt: at,
+      startupAttachmentIds: ["input/context.txt"],
+      queuedMessages: { messages: ["check tests"], awaitingPrompt: false },
+      spawnReceipt: { version: 1, acceptedAt: at },
+      spawnIntent: {
+        version: 1,
+        phase: "queued",
+        request: {
+          project: "api",
+          prompt: "review changes",
+          originalTaskPrompt: "original task",
+          steps: ["review changes", "report findings"],
+          agent: "claude",
+          model: "opus",
+          reasoningEffort: "high",
+          mode: "manager",
+          planMode: true,
+          restrictWrites: true,
+          allowedTriggers: ["review"],
+          branch: "feature/review",
+          overrides: { worktree: true, defaultBranch: "main" },
+          reuseWorkspaceSessionId: "api-anchor",
+          bareSpawnMessage: true,
+          preflightBatchId: "preflight-1",
+          slots: { links: [{ label: "tracker", url: "https://example.com/issue/1" }] },
+          selfDestruct: { enabled: true, conditions: "review complete" },
+          bootstrap: false,
+          claudeAccountId: "account-1",
+          subscriptions: [{ targetSessionId: "api-anchor", states: ["stopped"], message: "done" }],
+        },
+        mode: { name: "manager", skill: "manager" },
+        defaultBranch: "main",
+        preflightBatchId: "preflight-1",
+        startupAttachments: [{ id: "input/context.txt", name: "context.txt" }],
+        launchSelection: {
+          model: "opus",
+          reasoningEffort: "high",
+          reasoningVariantNames: ["high"],
+        },
+        submission: { state: "pending" },
+        telegramOrigin: { projectId: "api", sourceId: "tg", chatId: -123, messageThreadId: 7 },
+      },
+    };
+  }
+
+  it.each(["queued", "workspace_ready", "launching", "submitted"] as const)(
+    "round-trips the %s checkpoint and replay behavior",
+    async (phase) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      session.spawnIntent.phase = phase;
+      if (phase === "launching" || phase === "submitted") {
+        session.agentLaunchId = "launch-1";
+        session.agentSessionId = "provider-1";
+        session.spawnIntent.pane = { pid: 1234, starttime: 5678 };
+        session.spawnIntent.submission = {
+          state: phase === "submitted" ? "confirmed" : "uncertain",
+          uncertainAt: session.createdAt,
+          message: "review changes",
+          ackBaseline: { agent: "claude", file: "/tmp/transcript.jsonl", size: 42 },
+        };
+      }
+      writeSession(dataDir, session);
+      expect(readSession(dataDir, session.id)).toMatchObject(session);
+      expect(listSessions(dataDir)[0]?.spawnIntent).toEqual(session.spawnIntent);
+    },
+  );
+
+  it.each(["owner", "suppressed"] as const)(
+    "round-trips explicit PR alert intent and internal %s provenance",
+    async (kind) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      session.spawnIntent.request.prAlertOwner = true;
+      session.prAlertTransfer = {
+        kind,
+        predecessorWorkspaceId: "api-old",
+        predecessorSessionId: "api-old",
+      };
+      writeSession(dataDir, session);
+      expect(readSession(dataDir, session.id)?.spawnIntent?.request.prAlertOwner).toBe(true);
+      expect(readSession(dataDir, session.id)?.prAlertTransfer).toEqual(session.prAlertTransfer);
+      expect(listSessions(dataDir)[0]?.prAlertTransfer).toEqual(session.prAlertTransfer);
+    },
+  );
+
+  it("rejects malformed PR alert transfer provenance before write", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.prAlertTransfer = {
+      kind: "owner",
+      predecessorWorkspaceId: "",
+      predecessorSessionId: "api-old",
+    };
+    expect(() => writeSession(dataDir, session)).toThrow("Invalid PR alert transfer");
+  });
+
+  it.each([null, "invalid", { kind: "helper" }])(
+    "rejects raw malformed PR alert provenance without rewriting it: %j",
+    async (prAlertTransfer) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      writeSession(dataDir, session);
+      const path = join(dataDir, "sessions", "api", "api-1.json");
+      const bytes = JSON.stringify({ ...session, prAlertTransfer });
+      writeFileSync(path, bytes);
+      expect(() => readSession(dataDir, session.id)).toThrow("Invalid PR alert transfer");
+      expect(readFileSync(path, "utf8")).toBe(bytes);
+    },
+  );
+
+  it("round-trips a durable Cursor correlated baseline before its transcript exists", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.agent = "cursor";
+    session.spawnIntent.request.agent = "cursor";
+    session.spawnIntent.submission.ackBaseline = {
+      agent: "cursor",
+      file: null,
+      size: 0,
+      deliveryId: "12345678-1234-4123-8123-123456789abc",
+    };
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.spawnIntent).toEqual(session.spawnIntent);
+    expect(listSessions(dataDir)[0]?.spawnIntent).toEqual(session.spawnIntent);
+  });
+
+  it.each([
+    { label: "version", patch: { version: 2 } },
+    { label: "phase", patch: { phase: "unknown" } },
+    {
+      label: "attachment traversal",
+      patch: { startupAttachments: [{ id: "../other/file", name: "file" }] },
+    },
+    {
+      label: "attachment data",
+      patch: { startupAttachments: [{ id: "file", name: "file", data: "secret" }] },
+    },
+    { label: "submission state", patch: { submission: { state: "unknown" } } },
+    { label: "uncertainty time", patch: { submission: { state: "uncertain" } } },
+    {
+      label: "ack baseline",
+      patch: {
+        submission: { state: "pending", ackBaseline: { agent: "codex", offsets: { file: "bad" } } },
+      },
+    },
+    {
+      label: "negative baseline",
+      patch: {
+        submission: { state: "pending", ackBaseline: { agent: "claude", file: "file", size: -1 } },
+      },
+    },
+    {
+      label: "uncorrelated Cursor baseline",
+      patch: {
+        submission: { state: "pending", ackBaseline: { agent: "cursor", file: null, size: 0 } },
+      },
+    },
+    { label: "pane identity", patch: { pane: { pid: 1234, starttime: "bad" } } },
+    { label: "mode", patch: { mode: { name: "manager" } } },
+    { label: "credentials", patch: { credentials: "secret" } },
+    {
+      label: "inline attachment",
+      patch: { request: { project: "api", attachments: [{ name: "file", data: "secret" }] } },
+    },
+    { label: "config path", patch: { request: { project: "api", configPath: "/tmp/config" } } },
+    { label: "project mismatch", patch: { request: { project: "other" } } },
+    {
+      label: "subscription",
+      patch: {
+        request: {
+          project: "api",
+          subscriptions: [{ targetSessionId: "api-2", states: ["unknown"] }],
+        },
+      },
+    },
+  ])("rejects corrupt $label instead of stripping durable intent", async ({ patch }) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    writeSession(dataDir, session);
+    const path = join(dataDir, "sessions", "api", "api-1.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ ...session, spawnIntent: { ...session.spawnIntent, ...patch } }),
+    );
+    expect(() => readSession(dataDir, session.id)).toThrow("Invalid durable spawn metadata");
+    expect(() => listSessions(dataDir)).toThrow("Invalid durable spawn metadata");
+  });
+
+  it.each([
+    { label: "missing receipt", patch: { spawnReceipt: undefined } },
+    {
+      label: "receipt version",
+      patch: { spawnReceipt: { version: 2, acceptedAt: "2026-10-14T10:00:00.000Z" } },
+    },
+    { label: "receipt time", patch: { spawnReceipt: { version: 1, acceptedAt: "invalid" } } },
+    { label: "terminal intent", patch: { status: "killed" } },
+  ])("rejects $label at the write boundary", async ({ patch }) => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    expect(() => writeSession(dataDir, { ...session, ...patch } as SessionRecord)).toThrow(
+      "Invalid durable spawn metadata",
+    );
+    expect(readSession(dataDir, session.id)).toBeNull();
+  });
+
+  it("keeps legacy records compatible without fabricating durable state", async () => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, spawnReceipt: _receipt, ...legacy } = acceptedSession();
+    writeSession(dataDir, legacy);
+    expect(readSession(dataDir, legacy.id)).toMatchObject(legacy);
+    expect(readSession(dataDir, legacy.id)).not.toHaveProperty("spawnIntent");
+    expect(readSession(dataDir, legacy.id)).not.toHaveProperty("spawnReceipt");
+  });
+
+  it("preserves the accepted receipt after retirement and archival", async () => {
+    const dataDir = await newDataDir();
+    const { spawnIntent: _intent, ...accepted } = acceptedSession();
+    const terminal: SessionRecord = { ...accepted, status: "killed" };
+    writeSession(dataDir, terminal);
+    expect(readSession(dataDir, terminal.id)?.spawnReceipt).toEqual(terminal.spawnReceipt);
+    archiveSessions(dataDir, [terminal]);
+    expect(listSessions(dataDir)).toEqual([]);
+    const archived = JSON.parse(
+      readFileSync(join(dataDir, "sessions-archive", "api", "api-1.json"), "utf-8"),
+    );
+    expect(archived).toMatchObject({ status: "killed", spawnReceipt: terminal.spawnReceipt });
+    expect(archived).not.toHaveProperty("spawnIntent");
+  });
+});
+
 describe("session workspaceId normalization", () => {
   const legacyBase = {
     project: "api",
@@ -1134,6 +1517,45 @@ describe("session workspaceId normalization", () => {
     updatedAt: "2026-03-18T10:01:00.000Z",
   };
 
+  it("publishes normalized reset metadata after commit and unregisters synchronous observers", async () => {
+    const dataDir = await newDataDir();
+    const record: SessionRecord = {
+      ...legacyBase,
+      id: "api-1",
+      tmuxSession: "api-1",
+      rateLimitedAt: "2026-03-18T10:00:00.000Z",
+      rateLimitResetAt: "2026-03-18T12:00:00+01:00",
+    };
+    const seen: SessionRecord[] = [];
+    const unregister = observeSessionWrites(dataDir, (current) => {
+      expect(readSession(dataDir, current.id)).toEqual(current);
+      seen.push(current);
+    });
+    try {
+      writeSession(dataDir, record);
+      expect(readSession(dataDir, record.id)?.rateLimitResetAt).toBe("2026-03-18T11:00:00.000Z");
+      writeSession(dataDir, { ...record, status: "completed" });
+      expect(readSession(dataDir, record.id)).not.toHaveProperty("rateLimitedAt");
+      expect(readSession(dataDir, record.id)).not.toHaveProperty("rateLimitResetAt");
+      expect(seen.map((session) => session.status)).toEqual(["running", "completed"]);
+    } finally {
+      unregister();
+    }
+    writeSession(dataDir, record);
+    expect(seen).toHaveLength(2);
+  });
+
+  it("propagates observer failure after committed status", async () => {
+    const dataDir = await newDataDir();
+    const record: SessionRecord = { ...legacyBase, id: "api-1", tmuxSession: "api-1" };
+    const unregister = observeSessionWrites(dataDir, () => {
+      throw new Error("journal failed");
+    });
+    expect(() => writeSession(dataDir, record)).toThrow("journal failed");
+    expect(readSession(dataDir, record.id)?.status).toBe("running");
+    unregister();
+  });
+
   it("survives a write/read round-trip", async () => {
     // Guards the whitelist trap: normalizeSessionRecord drops any field it
     // does not list, and its own default would then silently re-derive
@@ -1147,6 +1569,68 @@ describe("session workspaceId normalization", () => {
     });
 
     expect(readSession(dataDir, "api-2")?.workspaceId).toBe("api-1");
+  });
+
+  it("keeps a captured empty terminal slot state distinct from legacy records", async () => {
+    const dataDir = await newDataDir();
+    const record: SessionRecord = {
+      ...legacyBase,
+      id: "api-1",
+      tmuxSession: "api-1",
+      status: "completed",
+      terminalSlotsCaptured: true,
+      slots: { links: [] },
+    };
+    writeSession(dataDir, record);
+    expect(readSession(dataDir, record.id)).toMatchObject({ terminalSlotsCaptured: true });
+    expect(readSession(dataDir, record.id)).not.toHaveProperty("slots");
+
+    writeSession(dataDir, { ...record, terminalSlotsCaptured: false } as unknown as SessionRecord);
+    expect(readSession(dataDir, record.id)).not.toHaveProperty("terminalSlotsCaptured");
+  });
+
+  it("persists a rate-limit clear fence and drops malformed provenance", async () => {
+    const dataDir = await newDataDir();
+    const record: SessionRecord = { ...legacyBase, id: "api-2", tmuxSession: "api-2" };
+    const fence = {
+      agentLaunchId: "launch-1",
+      sourceOrdinals: { "/transcript.jsonl": 2 },
+      paneLatched: true,
+    };
+    writeSession(dataDir, { ...record, rateLimitClearFence: fence });
+    expect(readSession(dataDir, record.id)?.rateLimitClearFence).toEqual(fence);
+    writeSession(dataDir, {
+      ...record,
+      rateLimitClearFence: { ...fence, sourceOrdinals: { "/transcript.jsonl": -1 } },
+    });
+    expect(readSession(dataDir, record.id)?.rateLimitClearFence).toBeUndefined();
+  });
+
+  it("persists the claude status owner and drops a malformed one", async () => {
+    const dataDir = await newDataDir();
+    const record: SessionRecord = { ...legacyBase, id: "api-2", tmuxSession: "api-2" };
+    const owner = {
+      agentLaunchId: "launch-1",
+      agentSessionId: "ses_1",
+      pid: 4242,
+      procStart: "777",
+    };
+    writeSession(dataDir, { ...record, claudeStatusOwner: owner });
+    expect(readSession(dataDir, record.id)?.claudeStatusOwner).toEqual(owner);
+    const { procStart: _procStart, ...withoutProcStart } = owner;
+    writeSession(dataDir, { ...record, claudeStatusOwner: withoutProcStart });
+    expect(readSession(dataDir, record.id)?.claudeStatusOwner).toEqual(withoutProcStart);
+    for (const malformed of [
+      { ...owner, pid: 0 },
+      { ...owner, agentLaunchId: 7 },
+      { ...owner, procStart: "" },
+    ]) {
+      writeSession(dataDir, {
+        ...record,
+        claudeStatusOwner: malformed as unknown as NonNullable<SessionRecord["claudeStatusOwner"]>,
+      });
+      expect(readSession(dataDir, record.id)?.claudeStatusOwner).toBeUndefined();
+    }
   });
 
   it("persists the restore idle baseline and accepts legacy records without one", async () => {
@@ -1255,6 +1739,53 @@ describe("session workspaceId normalization", () => {
     },
   );
 
+  it("round-trips snapshotNudge and drops a malformed fingerprint", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      snapshotNudge: { fingerprint: "b".repeat(64), attempts: 2 },
+    });
+    expect(readSession(dataDir, "api-2")?.snapshotNudge).toEqual({
+      fingerprint: "b".repeat(64),
+      attempts: 2,
+    });
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-3",
+      tmuxSession: "api-3",
+      snapshotNudge: { fingerprint: "invalid", attempts: 1 },
+    });
+    expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
+  });
+
+  it("round-trips authChangePing and drops malformed claims", async () => {
+    const dataDir = await newDataDir();
+    const claim = { key: "2:backup", attempts: 2, pinged: false };
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      authChangePing: claim,
+    });
+    expect(readSession(dataDir, "api-2")?.authChangePing).toEqual(claim);
+    for (const bad of [
+      { ...claim, key: "" },
+      { ...claim, attempts: 3 },
+      { ...claim, attempts: -1 },
+      { ...claim, pinged: "yes" },
+    ]) {
+      writeSession(dataDir, {
+        ...legacyBase,
+        id: "api-3",
+        tmuxSession: "api-3",
+        authChangePing: bad,
+      } as SessionRecord);
+      expect(readSession(dataDir, "api-3")?.authChangePing).toBeUndefined();
+    }
+  });
+
   it("drops a malformed ToDo reminder fingerprint", async () => {
     const dataDir = await newDataDir();
     writeSession(dataDir, {
@@ -1286,6 +1817,97 @@ describe("session workspaceId normalization", () => {
       expect(readSession(dataDir, "api-2")?.closeoutOwner).toBe(expected);
     },
   );
+});
+
+describe("task-status persistence", () => {
+  const base: SessionRecord = {
+    id: "api-1",
+    project: "api",
+    agent: "claude",
+    prompt: "ship it",
+    branch: "feature/task-status",
+    worktree: true,
+    worktreePath: "/tmp/worktree",
+    tmuxSession: "api-1",
+    launchCommand: "claude",
+    status: "running",
+    agentLaunchId: "launch-a",
+    createdAt: "2026-11-15T00:00:00Z",
+    updatedAt: "2026-11-15T00:00:00Z",
+  };
+  it("round-trips a declaration across cache reloads and drops it on a new launch", async () => {
+    const dataDir = await newDataDir();
+    const taskStatus = {
+      state: "completed",
+      revision: 2,
+      agentLaunchId: "launch-a",
+      updatedAt: "2026-11-15T00:00:00Z",
+    } as const;
+    writeSession(dataDir, { ...base, taskStatusRevision: 2, taskStatus });
+    expect(readSession(dataDir, base.id)).toMatchObject({ taskStatusRevision: 2, taskStatus });
+    writeSession(dataDir, {
+      ...base,
+      agentLaunchId: "launch-b",
+      taskStatusRevision: 2,
+      taskStatus,
+    });
+    expect(readSession(dataDir, base.id)?.taskStatus).toBeUndefined();
+  });
+  it("accepts legacy absence and omits malformed optional values", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, base);
+    expect(readSession(dataDir, base.id)?.taskStatusRevision).toBeUndefined();
+    writeSession(dataDir, {
+      ...base,
+      taskStatusRevision: -1,
+      taskStatus: {
+        state: "completed",
+        revision: 0,
+        agentLaunchId: "launch-a",
+        updatedAt: "invalid",
+      },
+    });
+    expect(readSession(dataDir, base.id)?.taskStatus).toBeUndefined();
+    expect(readSession(dataDir, base.id)?.taskStatusRevision).toBeUndefined();
+  });
+});
+
+describe("handoff idempotency receipt", () => {
+  const base: SessionRecord = {
+    id: "api-1",
+    project: "api",
+    agent: "claude",
+    prompt: "ship it",
+    branch: "feature/handoff",
+    worktree: true,
+    worktreePath: "/tmp/worktree",
+    tmuxSession: "api-1",
+    launchCommand: "claude",
+    status: "completed",
+    createdAt: "2026-11-15T00:00:00Z",
+    updatedAt: "2026-11-15T00:00:00Z",
+  };
+  it("keeps a valid receipt and drops a malformed one", async () => {
+    const dataDir = await newDataDir();
+    const handoffIdempotency = {
+      key: "h1",
+      request: { agent: "cursor" as const },
+      successorId: "api-2",
+      movedTodoItems: 3,
+    };
+    writeSession(dataDir, { ...base, handoffIdempotency });
+    expect(readSession(dataDir, base.id)?.handoffIdempotency).toEqual(handoffIdempotency);
+    for (const broken of [
+      { ...handoffIdempotency, key: "" },
+      { ...handoffIdempotency, successorId: "" },
+      { ...handoffIdempotency, movedTodoItems: -1 },
+      { ...handoffIdempotency, movedTodoItems: 1.5 },
+      { ...handoffIdempotency, request: "cursor" },
+    ]) {
+      writeSession(dataDir, { ...base, handoffIdempotency: broken } as unknown as SessionRecord);
+      expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffIdempotency");
+    }
+  });
 });
 
 describe("staleSidecars", () => {
@@ -2105,6 +2727,35 @@ describe("session metadata PR migration", () => {
     expect(readSession(dataDir, "api-1")).toEqual(expect.objectContaining({ allowedTriggers: [] }));
   });
 
+  it("keeps blockedTriggerNotices string array and drops malformed values", async () => {
+    const dataDir = await newDataDir();
+    const session: SessionRecord = {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "own closeout",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+    };
+
+    writeSession(dataDir, { ...session, blockedTriggerNotices: ["a"] });
+    expect(readSession(dataDir, "api-1")?.blockedTriggerNotices).toEqual(["a"]);
+
+    for (const malformed of ["x", [1], ["a", 1]]) {
+      writeSession(dataDir, {
+        ...session,
+        blockedTriggerNotices: malformed as unknown as string[],
+      });
+      expect(readSession(dataDir, "api-1")?.blockedTriggerNotices).toBeUndefined();
+    }
+  });
+
   it("preserves serverErrorAt when writing and reading a session record", async () => {
     const dataDir = await newDataDir();
     const session: SessionRecord = {
@@ -2553,6 +3204,62 @@ describe("archiveSessions", () => {
   });
 });
 
+describe("listArchivedSessions", () => {
+  function archiveRecords(dataDir: string, ids: string[]): void {
+    for (const id of ids) {
+      writeSession(dataDir, { ...sessionBase, id, tmuxSession: id });
+    }
+    archiveSessions(
+      dataDir,
+      ids.map((id) => ({ id, project: "api" })),
+    );
+  }
+
+  it("skips an invalid archived record and keeps the rest", async () => {
+    const dataDir = await newDataDir();
+    archiveRecords(dataDir, ["api-1", "api-2"]);
+    writeFileSync(join(dataDir, "sessions-archive", "api", "api-2.json"), "{}", "utf-8");
+
+    const sessions = listArchivedSessions(dataDir, () => true);
+
+    expect(sessions.map((session) => session.id)).toEqual(["api-1"]);
+  });
+
+  it("skips an archived record with malformed auth metadata and keeps the rest", async () => {
+    const dataDir = await newDataDir();
+    archiveRecords(dataDir, ["api-1", "api-2"]);
+    const path = join(dataDir, "sessions-archive", "api", "api-2.json");
+    const record = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
+    writeFileSync(path, JSON.stringify({ ...record, auth: { sessionId: 7 } }), "utf-8");
+
+    const sessions = listArchivedSessions(dataDir, () => true);
+
+    expect(sessions.map((session) => session.id)).toEqual(["api-1"]);
+  });
+
+  it("runs the include predicate before parsing the file", async () => {
+    const dataDir = await newDataDir();
+    archiveRecords(dataDir, ["api-1", "api-2"]);
+    // Parsing a directory throws EISDIR, a plain Error that is not skipped as invalid metadata.
+    const excluded = join(dataDir, "sessions-archive", "api", "api-2.json");
+    await rm(excluded);
+    mkdirSync(excluded);
+    const seen: string[] = [];
+
+    const sessions = listArchivedSessions(dataDir, (project, id) => {
+      seen.push(`${project}/${id}`);
+      return id === "api-1";
+    });
+
+    expect(sessions.map((session) => session.id)).toEqual(["api-1"]);
+    expect(seen.sort()).toEqual(["api/api-1", "api/api-2"]);
+  });
+
+  it("returns nothing without an archive", async () => {
+    expect(listArchivedSessions(await newDataDir(), () => true)).toEqual([]);
+  });
+});
+
 describe("listSessions concurrency", () => {
   it("skips a record file removed mid-scan", async () => {
     const dataDir = await newDataDir();
@@ -2574,6 +3281,20 @@ describe("listSessions concurrency", () => {
     writeSession(dataDir, { ...sessionBase, id: "api-2", tmuxSession: "api-2" });
     expect(listSessions(dataDir).map((s) => s.id)).toEqual(["api-2"]);
     expect(invalidEntries(dataDir)).toHaveLength(1);
+  });
+
+  it("skips a live record with malformed auth metadata, logs it, and readSession throws", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...sessionBase, id: "api-1", tmuxSession: "api-1" });
+    writeSession(dataDir, { ...sessionBase, id: "api-2", tmuxSession: "api-2" });
+    const path = join(dataDir, "sessions", "api", "api-2.json");
+    const record = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
+    writeFileSync(path, JSON.stringify({ ...record, auth: { sessionId: 7 } }), "utf-8");
+
+    expect(listSessions(dataDir).map((s) => s.id)).toEqual(["api-1"]);
+    expect(invalidEntries(dataDir)).toHaveLength(1);
+    expect(invalidEntries(dataDir)[0]?.message).toContain("auth");
+    expect(() => readSession(dataDir, "api-2")).toThrow();
   });
 });
 
@@ -2978,5 +3699,112 @@ describe("hasPendingTelegramSend", () => {
     expect(hasPendingTelegramSend(dataDir, "api-1", { unclaimedOnly: true })).toBe(false);
     recordPendingSendBatch(dataDir, telegramRecord("api:chat:api-1", "api-1"));
     expect(hasPendingTelegramSend(dataDir, "api-1", { unclaimedOnly: true })).toBe(true);
+  });
+});
+
+describe("telegram topic gc state", () => {
+  it("lists binding owners and reply-target-only sessions", async () => {
+    const dataDir = await newDataDir();
+    writeTelegramBindings(dataDir, "api", "tg", [
+      { sessionId: "api-1", chatId: -1001, messageThreadId: 22 },
+    ]);
+    writeTelegramReplyTarget(dataDir, {
+      sessionId: "api-2",
+      projectId: "api",
+      sourceId: "tg",
+      chatId: -1001,
+      messageThreadId: 23,
+    });
+    writeTelegramReplyTarget(dataDir, {
+      sessionId: "a/b",
+      projectId: "api",
+      sourceId: "tg",
+      chatId: -1001,
+      messageThreadId: 24,
+    });
+
+    expect([...listTelegramTopicSessionIds(dataDir, ["api", "absent"])].sort()).toEqual([
+      "a/b",
+      "api-1",
+      "api-2",
+    ]);
+    expect(listTelegramTopicSessionIds(await newDataDir(), ["api"]).size).toBe(0);
+  });
+
+  it("reads an archived record and returns null when none exists", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...sessionBase, id: "api-1", tmuxSession: "api-1" });
+    archiveSessions(dataDir, [{ id: "api-1", project: "api" }]);
+
+    expect(readArchivedSession(dataDir, "api-1")?.id).toBe("api-1");
+    expect(readArchivedSession(dataDir, "api-2")).toBeNull();
+  });
+
+  it("throws on an invalid archived record", async () => {
+    const dataDir = await newDataDir();
+    await mkdir(join(dataDir, "sessions-archive", "api"), { recursive: true });
+    await writeFile(join(dataDir, "sessions-archive", "api", "api-1.json"), "{not json");
+
+    expect(() => readArchivedSession(dataDir, "api-1")).toThrow();
+  });
+
+  it("round-trips the sweep clock and treats an invalid file as absent", async () => {
+    const dataDir = await newDataDir();
+    expect(readTelegramTopicGcClock(dataDir)).toBeNull();
+    writeTelegramTopicGcClock(dataDir, 1234);
+    expect(readTelegramTopicGcClock(dataDir)).toBe(1234);
+    await writeFile(join(dataDir, "source-state", "telegram-topic-gc.json"), "{nope");
+    expect(readTelegramTopicGcClock(dataDir)).toBeNull();
+  });
+
+  it("round-trips GC failure counts and ignores invalid entries", async () => {
+    const dataDir = await newDataDir();
+    expect(readTelegramTopicGcFailures(dataDir)).toEqual({});
+    writeTelegramTopicGcFailures(dataDir, { "api-1": 2 });
+    expect(readTelegramTopicGcFailures(dataDir)).toEqual({ "api-1": 2 });
+    await writeFile(
+      join(dataDir, "source-state", "telegram-topic-gc-failures.json"),
+      JSON.stringify({ "api-1": "x", "api-2": 1.5, "api-3": 1 }),
+    );
+    expect(readTelegramTopicGcFailures(dataDir)).toEqual({ "api-3": 1 });
+  });
+});
+
+describe("pendingTriggerSendWorkIds", () => {
+  const claim = {
+    controllerId: "c",
+    routeLeaseId: "l",
+    claimId: "id",
+    claimedAt: "2026-01-01T00:00:00.000Z",
+  };
+
+  it("lists this session's non-telegram batches, claimed or not, keyed by workId or queueKey", async () => {
+    const dataDir = await newDataDir();
+    expect(pendingTriggerSendWorkIds(dataDir, "api-1")).toEqual([]);
+
+    recordPendingSendBatch(dataDir, reviewPendingBatch({ queueKey: "api:ci:api-1", workId: "w1" }));
+    recordPendingSendBatch(
+      dataDir,
+      servicePendingBatch({ queueKey: "api:notify:api-1", workId: "w2", claim }),
+    );
+    recordPendingSendBatch(dataDir, reviewPendingBatch({ queueKey: "api:legacy:api-1" }));
+    recordPendingSendBatch(
+      dataDir,
+      telegramPendingBatch({ queueKey: "api:chat:api-1", workId: "tg" }),
+    );
+    recordPendingSendBatch(
+      dataDir,
+      servicePendingBatch({
+        queueKey: "api:notify:api-2",
+        workId: "other",
+        batch: { kind: "service", sessionId: "api-2", serviceId: "web", ruleIds: ["crash"] },
+      }),
+    );
+
+    expect(pendingTriggerSendWorkIds(dataDir, "api-1").sort()).toEqual([
+      "api:legacy:api-1",
+      "w1",
+      "w2",
+    ]);
   });
 });

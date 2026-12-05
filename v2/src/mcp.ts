@@ -4,6 +4,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { describeDaemonOperations } from "./daemon-contracts.js";
 import { McpGateway } from "./mcp-gateway.js";
+import { daemonOperationIdSchema } from "./mcp-daemon-control.js";
 import { getBuildId } from "./build-identity.js";
 import { readMcpTunnelStatus } from "./mcp-tunnel.js";
 import { getVersion } from "./version.js";
@@ -11,8 +12,11 @@ import { encodeMcpResult, MCP_RESULT_BYTES } from "./mcp-results.js";
 
 const id = z.string().min(1).max(1024);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const params = z.record(z.string());
-const query = z.record(z.union([z.string(), z.number().finite(), z.boolean()]));
+const params = z.record(z.string(), z.string());
+const query = z.record(
+  z.string(),
+  z.union([z.string(), z.number().finite(), z.boolean(), z.array(z.string())]),
+);
 
 export function mcpResult(data: Record<string, unknown>): CallToolResult {
   const output = encodeMcpResult(data);
@@ -39,10 +43,13 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
     description: string,
     shape: S,
     write: boolean,
-    run: (input: z.output<z.ZodObject<S>>, signal: AbortSignal) => Promise<Record<string, unknown>>,
+    run: (
+      input: z.output<z.ZodObject<S, z.core.$strict>>,
+      signal: AbortSignal,
+    ) => Promise<Record<string, unknown>>,
     annotations?: { idempotentHint: boolean; openWorldHint: boolean },
   ) {
-    server.registerTool(
+    server.registerTool<z.ZodType, z.ZodObject<S, z.core.$strict>>(
       name,
       {
         description,
@@ -160,7 +167,7 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
   register(
     "restart_daemon",
     "Restart the backend daemon, preserving session agents. Supply a new UUID operationId once; retries reuse that ID. Returns durable accepted receipt, not completion. Resolve with get_daemon_restart after reconnect; never replay unknown effects with a new ID.",
-    { operationId: z.string().uuid() },
+    { operationId: daemonOperationIdSchema },
     true,
     ({ operationId }, signal) => gateway.restartDaemon(operationId, signal),
     { idempotentHint: true, openWorldHint: false },
@@ -168,7 +175,7 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
   register(
     "get_daemon_restart",
     "Read the durable daemon.restart operator receipt during outage or after MCP reconnect. completed requires a different ready daemon generation; accepted/unknown never authorize another restart.",
-    { operationId: z.string().uuid() },
+    { operationId: daemonOperationIdSchema },
     false,
     ({ operationId }, signal) => gateway.getDaemonRestart(operationId, signal),
   );
@@ -213,7 +220,11 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
   register(
     "list_sessions",
     "List daemon sessions with daemon filters.",
-    { view: z.enum(["full", "dashboard"]).optional(), includeCompleted: z.boolean().optional() },
+    {
+      view: z.enum(["full", "dashboard"]).optional(),
+      includeCompleted: z.boolean().optional(),
+      link: z.array(z.string()).optional(),
+    },
     false,
     (input, signal) =>
       gateway.dispatch(
@@ -224,6 +235,7 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
             ...(input.includeCompleted !== undefined
               ? { includeCompleted: input.includeCompleted ? "1" : "0" }
               : {}),
+            ...(input.link ? { link: input.link } : {}),
           },
         },
         signal,
@@ -256,7 +268,7 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
     "spawn_session",
     {
       description:
-        "Spawn a full-access agent. All SpawnSessionRequest fields accepted; background defaults true. describe_operations(spawn_session) describes fields. Agents can delete files.",
+        "Spawn a full-access agent. All SpawnSessionRequest fields accepted; background defaults true. describe_operations(spawn_session) describes fields. Pass idempotencyKey to make retries return the same session. Agents can delete files.",
       inputSchema: z.object({ project: id, background: z.boolean().optional() }).passthrough(),
       annotations: {
         readOnlyHint: false,
@@ -298,7 +310,11 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
     {
       sessionId: id,
       message: z.string(),
-      attachments: z.array(z.object({ name: z.string(), data: z.string() })).optional(),
+      attachments: z
+        .array(
+          z.object({ name: z.string(), data: z.string() }).meta({ additionalProperties: false }),
+        )
+        .optional(),
       queue: z.boolean().optional(),
       interrupt: z.boolean().optional(),
     },

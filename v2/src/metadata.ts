@@ -10,12 +10,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { dirname, join, relative, sep } from "node:path";
+import { authSessionSchema } from "./auth-proxy.js";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isCursorDeliveryId } from "./agents/cursor-submit-ack.js";
 import { appendEventLog } from "./event-log.js";
 import { parseConsent, type InterfaceConsent } from "./review-interface-consent.js";
 import {
   isSessionState,
+  isTerminalSessionStatus,
+  AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
   DELIVERY_MAX_ATTEMPTS,
   type AvailableBacklogItem,
@@ -46,8 +50,11 @@ import { normalizeSessionPrBinding, parseSessionPrBinding } from "./session-pr.j
 import { workspaceIdOf } from "./session-desk.js";
 import { aggregateTokenUsage } from "./token-usage.js";
 import { normalizePreflightTotals } from "./preflight-usage-store.js";
+import { parseArtifactRelativePath } from "./session-artifacts.js";
+import { parseSpawnOverrides } from "./spawn-overrides.js";
+import { isTaskStatusRevision, normalizeTaskStatus } from "./task-status.js";
 
-function sessionFilePath(dataDir: string, projectId: string, sessionId: string): string {
+export function sessionFilePath(dataDir: string, projectId: string, sessionId: string): string {
   return join(dataDir, "sessions", projectId, `${sessionId}.json`);
 }
 
@@ -732,7 +739,8 @@ function readWorkItemLifecycleFile(path: string): Map<string, WorkItemLifecycleR
         title: raw.title,
         repo: raw.repo,
         createdAt: raw.createdAt,
-        autoComplete: typeof raw.autoComplete === "boolean" ? raw.autoComplete : true,
+        // Either explicit false wins; absent/malformed legacy policy historically enables closing.
+        autoClose: raw.autoClose !== false && raw.autoComplete !== false,
       };
       const state = isWorkItemLifecycleState(raw.state) ? raw.state : "running";
       if (state === "pending") {
@@ -871,6 +879,13 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
     | undefined;
   const prNumber = typeof envelope?.prNumber === "number" ? envelope.prNumber : null;
   const mergeConflictClearId = envelope?.mergeConflictClearId;
+  const ownerRollbackId = envelope?.ownerRollbackId;
+  if (
+    ownerRollbackId !== undefined &&
+    (typeof ownerRollbackId !== "string" || !ownerRollbackId.trim())
+  ) {
+    throw new Error("Invalid PR alert rollback identifier");
+  }
   if (
     mergeConflictClearId !== undefined &&
     (typeof mergeConflictClearId !== "string" || !/^[0-9a-f-]{36}$/.test(mergeConflictClearId))
@@ -880,6 +895,7 @@ function parseReviewSnapshot(path: string): ReviewSnapshot {
   return {
     prNumber,
     ...(mergeConflictClearId !== undefined ? { mergeConflictClearId } : {}),
+    ...(ownerRollbackId !== undefined ? { ownerRollbackId } : {}),
     signals: new Map(
       (signalsRaw ?? []).map((signal) => [signal.key, signal] satisfies [string, ReviewSignal]),
     ),
@@ -1183,7 +1199,355 @@ function normalizePreflightTokenUsage(value: unknown): SessionRecord["preflightT
   };
 }
 
+function durableObject(
+  value: unknown,
+  keys: readonly string[],
+  label: string,
+): Record<string, unknown> {
+  if (
+    !isRecord(value) ||
+    Array.isArray(value) ||
+    Object.keys(value).some((key) => !keys.includes(key))
+  ) {
+    throw new Error(`Invalid durable spawn metadata: ${label}`);
+  }
+  return value;
+}
+
+function durableCheck(valid: boolean, label: string): asserts valid {
+  if (!valid) throw new Error(`Invalid durable spawn metadata: ${label}`);
+}
+
+function durableString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function durableStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(durableString);
+}
+
+function durableEffort(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(value)
+  );
+}
+
+function validateDurableSpawnFields(session: SessionRecord): void {
+  if (session.spawnReceipt !== undefined) {
+    const receipt = durableObject(session.spawnReceipt, ["version", "acceptedAt"], "receipt");
+    durableCheck(
+      receipt["version"] === 1 &&
+        durableString(receipt["acceptedAt"]) &&
+        Number.isFinite(Date.parse(receipt["acceptedAt"])),
+      "receipt version/time",
+    );
+  }
+  if (session.spawnIntent === undefined) return;
+  durableCheck(
+    session.spawnReceipt !== undefined && !isTerminalSessionStatus(session.status),
+    "intent ownership",
+  );
+  durableCheck(["claude", "codex", "cursor", "opencode"].includes(session.agent), "intent agent");
+  durableCheck(
+    ["spawning", "running", "stopped", "paused", "budget_limited", "errored"].includes(
+      session.status,
+    ),
+    "intent status",
+  );
+  const intent = durableObject(
+    session.spawnIntent,
+    [
+      "version",
+      "phase",
+      "request",
+      "mode",
+      "defaultBranch",
+      "preflightBatchId",
+      "startupAttachments",
+      "launchSelection",
+      "submission",
+      "pane",
+      "telegramOrigin",
+      "closeoutTakenFrom",
+    ],
+    "intent",
+  );
+  durableCheck(
+    intent["closeoutTakenFrom"] === undefined || durableStrings(intent["closeoutTakenFrom"]),
+    "intent closeoutTakenFrom",
+  );
+  durableCheck(
+    intent["version"] === 1 &&
+      typeof intent["phase"] === "string" &&
+      ["queued", "workspace_ready", "launching", "submitted"].includes(intent["phase"]),
+    "intent version/phase",
+  );
+  durableCheck(
+    durableString(intent["defaultBranch"]) && durableString(intent["preflightBatchId"]),
+    "intent branch/preflight",
+  );
+  const request = durableObject(
+    intent["request"],
+    [
+      "project",
+      "prompt",
+      "steps",
+      "agent",
+      "model",
+      "reasoningEffort",
+      "mode",
+      "planMode",
+      "restrictWrites",
+      "allowedTriggers",
+      "prAlertOwner",
+      "branch",
+      "overrides",
+      "reuseWorkspaceSessionId",
+      "originalTaskPrompt",
+      "bareSpawnMessage",
+      "preflightBatchId",
+      "slots",
+      "selfDestruct",
+      "bootstrap",
+      "claudeAccountId",
+      "subscriptions",
+    ],
+    "request",
+  );
+  durableCheck(request["project"] === session.project, "request project");
+  for (const key of [
+    "model",
+    "mode",
+    "branch",
+    "reuseWorkspaceSessionId",
+    "preflightBatchId",
+    "claudeAccountId",
+  ]) {
+    durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
+  }
+  for (const key of ["prompt", "originalTaskPrompt"]) {
+    durableCheck(request[key] === undefined || typeof request[key] === "string", `request ${key}`);
+  }
+  for (const key of [
+    "planMode",
+    "restrictWrites",
+    "bareSpawnMessage",
+    "bootstrap",
+    "prAlertOwner",
+  ]) {
+    durableCheck(request[key] === undefined || typeof request[key] === "boolean", `request ${key}`);
+  }
+  for (const key of ["steps", "allowedTriggers"]) {
+    durableCheck(request[key] === undefined || durableStrings(request[key]), `request ${key}`);
+  }
+  durableCheck(
+    request["agent"] === undefined || request["agent"] === session.agent,
+    "request agent",
+  );
+  durableCheck(
+    request["reasoningEffort"] === undefined || durableEffort(request["reasoningEffort"]),
+    "request effort",
+  );
+  if (request["overrides"] !== undefined)
+    parseSpawnOverrides(request["overrides"], "durable spawn request overrides");
+  if (request["selfDestruct"] !== undefined) {
+    const value = durableObject(request["selfDestruct"], ["enabled", "conditions"], "selfDestruct");
+    durableCheck(
+      typeof value["enabled"] === "boolean" &&
+        (value["conditions"] === undefined || typeof value["conditions"] === "string"),
+      "selfDestruct values",
+    );
+  }
+  if (request["slots"] !== undefined) {
+    const slots = durableObject(request["slots"], ["links"], "slots");
+    if (slots["links"] !== undefined) {
+      durableCheck(Array.isArray(slots["links"]), "links");
+      for (const raw of slots["links"]) {
+        const link = durableObject(raw, ["label", "url"], "link");
+        durableCheck(durableString(link["label"]) && durableString(link["url"]), "link values");
+      }
+    }
+  }
+  if (request["subscriptions"] !== undefined) {
+    durableCheck(Array.isArray(request["subscriptions"]), "subscriptions");
+    for (const raw of request["subscriptions"]) {
+      const subscription = durableObject(
+        raw,
+        ["targetSessionId", "states", "message"],
+        "subscription",
+      );
+      durableCheck(
+        durableString(subscription["targetSessionId"]) &&
+          Array.isArray(subscription["states"]) &&
+          subscription["states"].length > 0 &&
+          subscription["states"].every(isSessionState) &&
+          (subscription["message"] === undefined || typeof subscription["message"] === "string"),
+        "subscription values",
+      );
+    }
+  }
+  if (intent["mode"] !== undefined) {
+    const mode = durableObject(intent["mode"], ["name", "skill"], "mode");
+    durableCheck(durableString(mode["name"]) && durableString(mode["skill"]), "mode values");
+  }
+  durableCheck(Array.isArray(intent["startupAttachments"]), "attachments");
+  for (const raw of intent["startupAttachments"]) {
+    const attachment = durableObject(raw, ["id", "name"], "attachment");
+    durableCheck(
+      durableString(attachment["id"]) &&
+        parseArtifactRelativePath(attachment["id"]) === attachment["id"] &&
+        durableString(attachment["name"]),
+      "attachment ref",
+    );
+  }
+  const selection = durableObject(
+    intent["launchSelection"],
+    ["model", "reasoningEffort", "reasoningVariantNames"],
+    "launch selection",
+  );
+  durableCheck(
+    (selection["model"] === undefined || durableString(selection["model"])) &&
+      (selection["reasoningEffort"] === undefined || durableEffort(selection["reasoningEffort"])) &&
+      (selection["reasoningVariantNames"] === undefined ||
+        durableStrings(selection["reasoningVariantNames"])),
+    "launch selection values",
+  );
+  const submission = durableObject(
+    intent["submission"],
+    ["state", "uncertainAt", "message", "ackBaseline"],
+    "submission",
+  );
+  durableCheck(
+    typeof submission["state"] === "string" &&
+      ["pending", "uncertain", "confirmed"].includes(submission["state"]),
+    "submission state",
+  );
+  durableCheck(
+    submission["uncertainAt"] === undefined ||
+      (durableString(submission["uncertainAt"]) &&
+        Number.isFinite(Date.parse(submission["uncertainAt"]))),
+    "submission uncertainty time",
+  );
+  durableCheck(
+    submission["state"] !== "uncertain" || submission["uncertainAt"] !== undefined,
+    "submission uncertainty",
+  );
+  durableCheck(
+    submission["message"] === undefined || typeof submission["message"] === "string",
+    "submission message",
+  );
+  if (submission["ackBaseline"] !== undefined) {
+    const normalized = normalizeSubmitAckBaseline(submission["ackBaseline"]);
+    durableCheck(
+      normalized !== undefined && isDeepStrictEqual(normalized, submission["ackBaseline"]),
+      "submission ack baseline",
+    );
+    const validOffset = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
+    if (normalized.agent === "claude" || normalized.agent === "cursor") {
+      durableCheck(
+        (normalized.file === null || durableString(normalized.file)) &&
+          validOffset(normalized.size),
+        "submission transcript offset",
+      );
+      if (normalized.agent === "cursor" && normalized.rotated) {
+        durableCheck(
+          durableString(normalized.rotated.file) && validOffset(normalized.rotated.size),
+          "submission rotated offset",
+        );
+      }
+    } else if (normalized.agent === "codex") {
+      durableCheck(
+        Object.entries(normalized.offsets).every(
+          ([file, offset]) => durableString(file) && validOffset(offset),
+        ),
+        "submission rollout offsets",
+      );
+    } else {
+      durableCheck(
+        durableString(normalized.sessionId) &&
+          (normalized.after === null ||
+            (validOffset(normalized.after.createdMs) && durableString(normalized.after.id))),
+        "submission message baseline",
+      );
+    }
+  }
+  if (intent["pane"] !== undefined) {
+    const pane = durableObject(intent["pane"], ["pid", "starttime"], "pane");
+    durableCheck(
+      typeof pane["pid"] === "number" &&
+        Number.isSafeInteger(pane["pid"]) &&
+        pane["pid"] > 0 &&
+        typeof pane["starttime"] === "number" &&
+        Number.isSafeInteger(pane["starttime"]) &&
+        pane["starttime"] >= 0,
+      "pane identity",
+    );
+  }
+  if (intent["telegramOrigin"] !== undefined) {
+    const origin = durableObject(
+      intent["telegramOrigin"],
+      ["projectId", "sourceId", "chatId", "messageThreadId"],
+      "Telegram origin",
+    );
+    durableCheck(
+      durableString(origin["projectId"]) &&
+        durableString(origin["sourceId"]) &&
+        typeof origin["chatId"] === "number" &&
+        Number.isSafeInteger(origin["chatId"]) &&
+        (origin["messageThreadId"] === undefined ||
+          (typeof origin["messageThreadId"] === "number" &&
+            Number.isSafeInteger(origin["messageThreadId"]) &&
+            origin["messageThreadId"] > 0)),
+      "Telegram origin values",
+    );
+  }
+}
+
+function normalizeRateLimitClearFence(value: unknown): SessionRecord["rateLimitClearFence"] {
+  if (
+    !isRecord(value) ||
+    (value["agentLaunchId"] !== null && typeof value["agentLaunchId"] !== "string") ||
+    typeof value["paneLatched"] !== "boolean" ||
+    !isRecord(value["sourceOrdinals"])
+  )
+    return undefined;
+  const sourceOrdinals: Record<string, number> = {};
+  for (const [path, ordinal] of Object.entries(value["sourceOrdinals"])) {
+    if (!path || !Number.isSafeInteger(ordinal) || (ordinal as number) < 0) return undefined;
+    sourceOrdinals[path] = ordinal as number;
+  }
+  return {
+    agentLaunchId: value["agentLaunchId"],
+    paneLatched: value["paneLatched"],
+    sourceOrdinals,
+  };
+}
+
+function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatusOwner"] {
+  if (
+    !isRecord(value) ||
+    typeof value["agentLaunchId"] !== "string" ||
+    !value["agentLaunchId"] ||
+    typeof value["agentSessionId"] !== "string" ||
+    !value["agentSessionId"] ||
+    typeof value["pid"] !== "number" ||
+    !Number.isSafeInteger(value["pid"]) ||
+    value["pid"] <= 0
+  )
+    return undefined;
+  const procStart = value["procStart"];
+  if (procStart !== undefined && (typeof procStart !== "string" || !procStart)) return undefined;
+  return {
+    agentLaunchId: value["agentLaunchId"],
+    agentSessionId: value["agentSessionId"],
+    pid: value["pid"],
+    ...(procStart !== undefined ? { procStart } : {}),
+  };
+}
+
 function normalizeSessionRecord(session: SessionRecord): SessionRecord {
+  validateDurableSpawnFields(session);
   const normalizedSession = normalizeSessionPrBinding(session);
   // The request is an equality fingerprint, never replayed as executable input.
   const birthRequest = normalizedSession.triggerBirthRequest;
@@ -1195,7 +1559,23 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     (birthRequest.prompt === undefined || typeof birthRequest.prompt === "string")
       ? { triggerBirthKey: normalizedSession.triggerBirthKey, triggerBirthRequest: birthRequest }
       : {};
+  const receipt = normalizedSession.handoffIdempotency;
+  const handoffIdempotency =
+    isRecord(receipt) &&
+    typeof receipt.key === "string" &&
+    receipt.key.length > 0 &&
+    isRecord(receipt.request) &&
+    typeof receipt.request.agent === "string" &&
+    typeof receipt.successorId === "string" &&
+    receipt.successorId.length > 0 &&
+    Number.isSafeInteger(receipt.movedTodoItems) &&
+    receipt.movedTodoItems >= 0
+      ? { handoffIdempotency: receipt }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
+  const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
+  const taskStatus =
+    declaration?.agentLaunchId === normalizedSession.agentLaunchId ? declaration : undefined;
   const sidecarProcs = normalizeSidecarProcs(normalizedSession.sidecarProcs);
   const sidecarLaunches: Record<string, string> = {};
   if (isRecord(normalizedSession.sidecarLaunches)) {
@@ -1207,6 +1587,18 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   }
   const tokenUsage = normalizeTokenUsage(normalizedSession.tokenUsage);
   const preflightTokenUsage = normalizePreflightTokenUsage(normalizedSession.preflightTokenUsage);
+  const rateLimitClearFence = normalizeRateLimitClearFence(normalizedSession.rateLimitClearFence);
+  const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
+  const parsedAuth =
+    normalizedSession.auth === undefined
+      ? undefined
+      : authSessionSchema.safeParse(normalizedSession.auth);
+  if (parsedAuth && !parsedAuth.success) {
+    throw new InvalidSessionMetadataError(
+      `Invalid session metadata auth for ${normalizedSession.id}: ${parsedAuth.error.message}`,
+    );
+  }
+  const auth = parsedAuth?.data;
   // Records written before the rename carry the hold as launchUnconfirmedAt;
   // read it once here so an existing hold survives, and write only the new name.
   const legacyUnconfirmed = (normalizedSession as { launchUnconfirmedAt?: unknown })
@@ -1215,6 +1607,24 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.submitUnconfirmedAt ??
     (typeof legacyUnconfirmed === "string" ? legacyUnconfirmed : undefined);
   const workspaceId = workspaceIdOf(normalizedSession);
+  const rawPrAlertTransfer: unknown = normalizedSession.prAlertTransfer;
+  let prAlertTransfer: SessionRecord["prAlertTransfer"];
+  if (rawPrAlertTransfer !== undefined) {
+    if (
+      !isRecord(rawPrAlertTransfer) ||
+      (rawPrAlertTransfer["kind"] !== "owner" && rawPrAlertTransfer["kind"] !== "suppressed") ||
+      typeof rawPrAlertTransfer["predecessorWorkspaceId"] !== "string" ||
+      !rawPrAlertTransfer["predecessorWorkspaceId"].trim() ||
+      typeof rawPrAlertTransfer["predecessorSessionId"] !== "string" ||
+      !rawPrAlertTransfer["predecessorSessionId"].trim()
+    )
+      throw new Error("Invalid PR alert transfer metadata");
+    prAlertTransfer = {
+      kind: rawPrAlertTransfer["kind"],
+      predecessorWorkspaceId: rawPrAlertTransfer["predecessorWorkspaceId"],
+      predecessorSessionId: rawPrAlertTransfer["predecessorSessionId"],
+    };
+  }
   const closeoutOwner =
     typeof normalizedSession.closeoutOwner === "boolean"
       ? normalizedSession.closeoutOwner
@@ -1225,6 +1635,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     id: normalizedSession.id,
     project: normalizedSession.project,
     ...triggerBirth,
+    ...handoffIdempotency,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself
@@ -1241,14 +1652,23 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { restrictWrites: normalizedSession.restrictWrites }
       : {}),
     closeoutOwner,
+    ...(prAlertTransfer ? { prAlertTransfer } : {}),
     ...(normalizedSession.allowedTriggers !== undefined
       ? { allowedTriggers: normalizedSession.allowedTriggers }
+      : {}),
+    ...(Array.isArray(normalizedSession.blockedTriggerNotices) &&
+    normalizedSession.blockedTriggerNotices.every((id) => typeof id === "string")
+      ? { blockedTriggerNotices: normalizedSession.blockedTriggerNotices }
       : {}),
     ...(normalizedSession.selfDestruct ? { selfDestruct: normalizedSession.selfDestruct } : {}),
     ...(normalizedSession.agentSessionId
       ? { agentSessionId: normalizedSession.agentSessionId }
       : {}),
     ...(normalizedSession.agentLaunchId ? { agentLaunchId: normalizedSession.agentLaunchId } : {}),
+    ...(isTaskStatusRevision(normalizedSession.taskStatusRevision)
+      ? { taskStatusRevision: normalizedSession.taskStatusRevision }
+      : {}),
+    ...(taskStatus ? { taskStatus } : {}),
     ...(normalizedSession.cursorRestoreBoundary &&
     typeof normalizedSession.cursorRestoreBoundary.filePath === "string" &&
     Number.isSafeInteger(normalizedSession.cursorRestoreBoundary.offset) &&
@@ -1264,6 +1684,12 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       ? { restoredAt: normalizedSession.restoredAt }
       : {}),
     prompt: normalizedSession.prompt,
+    ...(normalizedSession.spawnIntent !== undefined
+      ? { spawnIntent: normalizedSession.spawnIntent }
+      : {}),
+    ...(normalizedSession.spawnReceipt !== undefined
+      ? { spawnReceipt: normalizedSession.spawnReceipt }
+      : {}),
     ...(normalizedSession.originalTaskPrompt
       ? { originalTaskPrompt: normalizedSession.originalTaskPrompt }
       : {}),
@@ -1294,6 +1720,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     // stay legible, but nothing writes a fresh one.
     ...(normalizedSession.deskId ? { deskId: normalizedSession.deskId } : {}),
     ...(normalizedSession.slots ? { slots: normalizedSession.slots } : {}),
+    ...(normalizedSession.terminalSlotsCaptured === true
+      ? { terminalSlotsCaptured: true as const }
+      : {}),
     ...(normalizedSession.sidecarNames ? { sidecarNames: normalizedSession.sidecarNames } : {}),
     ...(normalizedSession.sidecarPorts ? { sidecarPorts: normalizedSession.sidecarPorts } : {}),
     ...(sidecarProcs ? { sidecarProcs } : {}),
@@ -1329,13 +1758,32 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.scheduledWake ? { scheduledWake: normalizedSession.scheduledWake } : {}),
     ...(normalizedSession.intervalWake ? { intervalWake: normalizedSession.intervalWake } : {}),
     ...(normalizedSession.dailyWake ? { dailyWake: normalizedSession.dailyWake } : {}),
-    ...(normalizedSession.rateLimitedAt ? { rateLimitedAt: normalizedSession.rateLimitedAt } : {}),
+    ...(!isTerminalSessionStatus(normalizedSession.status) && normalizedSession.rateLimitedAt
+      ? { rateLimitedAt: normalizedSession.rateLimitedAt }
+      : {}),
+    ...(!isTerminalSessionStatus(normalizedSession.status) &&
+    normalizedSession.rateLimitedAt &&
+    typeof normalizedSession.rateLimitResetAt === "string" &&
+    Number.isFinite(Date.parse(normalizedSession.rateLimitResetAt))
+      ? { rateLimitResetAt: new Date(normalizedSession.rateLimitResetAt).toISOString() }
+      : {}),
+    ...(rateLimitClearFence ? { rateLimitClearFence } : {}),
+    ...(claudeStatusOwner ? { claudeStatusOwner } : {}),
     ...(normalizedSession.serverErrorAt ? { serverErrorAt: normalizedSession.serverErrorAt } : {}),
     ...(typeof normalizedSession.serverErrorReactivationAttempts === "number" &&
     Number.isInteger(normalizedSession.serverErrorReactivationAttempts) &&
     normalizedSession.serverErrorReactivationAttempts >= 0 &&
     normalizedSession.serverErrorReactivationAttempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { serverErrorReactivationAttempts: normalizedSession.serverErrorReactivationAttempts }
+      : {}),
+    ...(normalizedSession.authChangePing &&
+    typeof normalizedSession.authChangePing.key === "string" &&
+    normalizedSession.authChangePing.key !== "" &&
+    typeof normalizedSession.authChangePing.pinged === "boolean" &&
+    Number.isInteger(normalizedSession.authChangePing.attempts) &&
+    normalizedSession.authChangePing.attempts >= 0 &&
+    normalizedSession.authChangePing.attempts <= AUTH_CHANGE_PING_MAX_ATTEMPTS
+      ? { authChangePing: normalizedSession.authChangePing }
       : {}),
     ...(normalizedSession.todoNudge &&
     typeof normalizedSession.todoNudge.fingerprint === "string" &&
@@ -1345,9 +1793,18 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.todoNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { todoNudge: normalizedSession.todoNudge }
       : {}),
+    ...(normalizedSession.snapshotNudge &&
+    typeof normalizedSession.snapshotNudge.fingerprint === "string" &&
+    /^[a-f0-9]{64}$/.test(normalizedSession.snapshotNudge.fingerprint) &&
+    Number.isInteger(normalizedSession.snapshotNudge.attempts) &&
+    normalizedSession.snapshotNudge.attempts >= 0 &&
+    normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
+      ? { snapshotNudge: normalizedSession.snapshotNudge }
+      : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),
+    ...(auth ? { auth } : {}),
     ...(stateSubscriptions ? { stateSubscriptions } : {}),
     ...(normalizedSession.error ? { error: normalizedSession.error } : {}),
     ...(normalizedSession.error &&
@@ -1376,9 +1833,26 @@ function normalizeServiceInstanceRecord(service: ServiceInstanceRecord): Service
   };
 }
 
+type SessionWriteObserver = (session: SessionRecord) => void;
+const sessionWriteObservers = new Map<string, Set<SessionWriteObserver>>();
+
+export function observeSessionWrites(dataDir: string, observer: SessionWriteObserver): () => void {
+  const key = resolve(dataDir);
+  const observers = sessionWriteObservers.get(key) ?? new Set<SessionWriteObserver>();
+  observers.add(observer);
+  sessionWriteObservers.set(key, observers);
+  return () => {
+    observers.delete(observer);
+    if (observers.size === 0) sessionWriteObservers.delete(key);
+  };
+}
+
 export function writeSession(dataDir: string, session: SessionRecord): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
-  writeJsonFile(path, normalizeSessionRecord(session));
+  const observers = sessionWriteObservers.get(resolve(dataDir));
+  const normalized = normalizeSessionRecord(session);
+  writeJsonFile(path, normalized);
+  for (const observer of observers ?? []) observer(normalized);
   writeSessionIndexEntry(dataDir, session.id, path);
 }
 
@@ -1498,6 +1972,44 @@ export function listSessions(dataDir: string): SessionRecord[] {
 export function readSession(dataDir: string, sessionId: string): SessionRecord | null {
   const path = findSessionFilePath(dataDir, sessionId);
   return path ? readSessionFileCached(path) : null;
+}
+
+// Archived record lookup for the Telegram topic GC. Throws on an unreadable
+// or invalid file (unknown, never "missing").
+export function readArchivedSession(dataDir: string, sessionId: string): SessionRecord | null {
+  const root = join(dataDir, "sessions-archive");
+  if (!existsSync(root)) return null;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const path = join(root, entry.name, `${sessionId}.json`);
+    if (existsSync(path)) return readSessionFile(path);
+  }
+  return null;
+}
+
+// Archived records whose (project, id) pass `include`, uncached. The predicate runs before the
+// file is parsed, so callers pay only for the sessions they want. Invalid files are skipped.
+export function listArchivedSessions(
+  dataDir: string,
+  include: (projectId: string, sessionId: string) => boolean,
+): SessionRecord[] {
+  const root = join(dataDir, "sessions-archive");
+  if (!existsSync(root)) return [];
+  const sessions: SessionRecord[] = [];
+  for (const projectEntry of readdirSync(root, { withFileTypes: true })) {
+    if (!projectEntry.isDirectory()) continue;
+    const projectDir = join(root, projectEntry.name);
+    for (const fileName of readdirSync(projectDir)) {
+      if (!fileName.endsWith(".json")) continue;
+      if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
+      try {
+        sessions.push(readSessionFile(join(projectDir, fileName)));
+      } catch (error) {
+        if (!(error instanceof InvalidSessionMetadataError)) throw error;
+      }
+    }
+  }
+  return sessions;
 }
 
 // Group-atomic archival for session GC: moves every member's record (and its
@@ -1712,6 +2224,9 @@ export function writeReviewSourceSnapshot(
     signals: [...snapshot.signals.values()],
     ...(snapshot.mergeConflictClearId !== undefined
       ? { mergeConflictClearId: snapshot.mergeConflictClearId }
+      : {}),
+    ...(snapshot.ownerRollbackId !== undefined
+      ? { ownerRollbackId: snapshot.ownerRollbackId }
       : {}),
   });
 }
@@ -2220,6 +2735,19 @@ export function readWorkItemLifecycles(
   return existsSync(path) ? readWorkItemLifecycleFile(path) : new Map();
 }
 
+function writeWorkItemLifecycles(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  records: Map<string, WorkItemLifecycleRecord>,
+): void {
+  writeJsonFile(workItemLifecycleFilePath(dataDir, projectId, sourceId), {
+    records: [...records.values()]
+      .sort((left, right) => left.externalId.localeCompare(right.externalId))
+      .map(({ autoClose, ...record }) => ({ ...record, autoComplete: autoClose })),
+  });
+}
+
 export function recordWorkItemLifecycle(
   dataDir: string,
   projectId: string,
@@ -2228,11 +2756,7 @@ export function recordWorkItemLifecycle(
 ): void {
   const records = readWorkItemLifecycles(dataDir, projectId, sourceId);
   records.set(record.externalId, record);
-  writeJsonFile(workItemLifecycleFilePath(dataDir, projectId, sourceId), {
-    records: [...records.values()].sort((left, right) =>
-      left.externalId.localeCompare(right.externalId),
-    ),
-  });
+  writeWorkItemLifecycles(dataDir, projectId, sourceId, records);
 }
 
 export function deleteWorkItemLifecycle(
@@ -2243,11 +2767,7 @@ export function deleteWorkItemLifecycle(
 ): void {
   const records = readWorkItemLifecycles(dataDir, projectId, sourceId);
   if (!records.delete(externalId)) return;
-  writeJsonFile(workItemLifecycleFilePath(dataDir, projectId, sourceId), {
-    records: [...records.values()].sort((left, right) =>
-      left.externalId.localeCompare(right.externalId),
-    ),
-  });
+  writeWorkItemLifecycles(dataDir, projectId, sourceId, records);
 }
 
 export function readPendingSendBatches(dataDir: string): Map<string, PersistedPendingBatch> {
@@ -2378,6 +2898,19 @@ export function hasPendingTelegramSend(
     return true;
   }
   return false;
+}
+
+/**
+ * Work ids of this session's persisted non-Telegram send batches, claimed or
+ * not. A legacy record without a workId is identified by its queue key.
+ */
+export function pendingTriggerSendWorkIds(dataDir: string, sessionId: string): string[] {
+  const workIds: string[] = [];
+  for (const record of readPendingSendBatches(dataDir).values()) {
+    if (record.batch.kind === "telegram" || record.batch.sessionId !== sessionId) continue;
+    workIds.push(record.workId ?? record.queueKey);
+  }
+  return workIds;
 }
 
 export function recordPendingSendBatch(dataDir: string, record: PersistedPendingBatch): void {
@@ -2776,6 +3309,88 @@ export function readTelegramReplyTarget(
   } catch {
     return null;
   }
+}
+
+// Session ids that hold Telegram topic state: bindings of the given projects
+// plus every reply-target file.
+export function listTelegramTopicSessionIds(
+  dataDir: string,
+  projectIds: readonly string[],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const projectId of projectIds) {
+    const dir = join(dataDir, "source-state", "telegram", projectId);
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const sourceId = entry.name.slice(0, -".json".length);
+      for (const binding of readTelegramBindings(dataDir, projectId, sourceId).values()) {
+        ids.add(binding.sessionId);
+      }
+    }
+  }
+  const targetDir = join(dataDir, "source-state", "telegram", "reply-targets");
+  if (existsSync(targetDir)) {
+    for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      try {
+        ids.add(decodeURIComponent(entry.name.slice(0, -".json".length)));
+      } catch {
+        continue;
+      }
+    }
+  }
+  return ids;
+}
+
+function telegramTopicGcClockPath(dataDir: string): string {
+  return join(dataDir, "source-state", "telegram-topic-gc.json");
+}
+
+export function readTelegramTopicGcClock(dataDir: string): number | null {
+  const path = telegramTopicGcClockPath(dataDir);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as { lastSweepAt?: unknown } | null;
+    return typeof parsed?.lastSweepAt === "number" && Number.isFinite(parsed.lastSweepAt)
+      ? parsed.lastSweepAt
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeTelegramTopicGcClock(dataDir: string, lastSweepAt: number): void {
+  writePrivateJsonFile(telegramTopicGcClockPath(dataDir), { lastSweepAt });
+}
+
+function telegramTopicGcFailuresPath(dataDir: string): string {
+  return join(dataDir, "source-state", "telegram-topic-gc-failures.json");
+}
+
+// Failed GC sweeps per session id; restart-safe retry budget.
+export function readTelegramTopicGcFailures(dataDir: string): Record<string, number> {
+  const path = telegramTopicGcFailuresPath(dataDir);
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    return Object.fromEntries(
+      Object.entries(parsed).filter(
+        (entry): entry is [string, number] =>
+          typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
+      ),
+    );
+  } catch {
+    return {};
+  }
+}
+
+export function writeTelegramTopicGcFailures(
+  dataDir: string,
+  failures: Record<string, number>,
+): void {
+  writePrivateJsonFile(telegramTopicGcFailuresPath(dataDir), failures);
 }
 
 export function writeTelegramReplyTarget(

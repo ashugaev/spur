@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
 import { appendFileSync, existsSync } from "node:fs";
 import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -6,8 +6,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { _resetGhPathCacheForTests } from "../../src/gh.js";
 import { readGitHubSourceSnapshot } from "../../src/metadata.js";
+import { writeFileAtomic } from "../../src/session-memory.js";
 import type { RuntimeInfo, TodoProjection } from "../../src/types.js";
-import { createTempDir, execFileAsync, pollUntil, processExists } from "./common.js";
+import {
+  createTempDir,
+  execFileAsync,
+  pollUntil,
+  processExists,
+  unregisterTempDir,
+} from "./common.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const V2_DIR = resolve(__dirname, "../..");
@@ -25,7 +32,44 @@ let activeTmuxSocketName: string | null = null;
 // capture (the prior design) only ever protects the FIRST context in a file;
 // every later context got no net at all.
 const liveTmuxSockets = new Set<string>();
-let tmuxExitNetRegistered = false;
+// Daemon children spawned by startDaemon that have not emitted "exit". The
+// exit net SIGKILLs these through their own ChildProcess handle only — never
+// by raw pid — so it can never signal a process this module did not spawn.
+const ownedDaemonChildren = new Set<ChildProcess>();
+let exitNetRegistered = false;
+
+// Kills every armed tmux socket and every live fixture daemon child. Pid is
+// checked here, not at registration: a failed spawn leaves pid undefined.
+export function sweepRuntimeFixtures(): void {
+  for (const socket of liveTmuxSockets) {
+    spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
+  }
+  for (const child of ownedDaemonChildren) {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  }
+}
+
+function registerExitNet(): void {
+  if (exitNetRegistered) return;
+  exitNetRegistered = true;
+  process.once("exit", sweepRuntimeFixtures);
+  // A vitest fork-pool worker is torn down by its parent sending SIGTERM, and
+  // a cancelled CI job delivers SIGTERM/SIGINT mid-test. "exit" never fires on
+  // either path: the default disposition skips it, and vitest replaces
+  // process.exit with a throwing guard while a test file runs. So the handler
+  // sweeps synchronously, removes itself, and re-raises the same signal to
+  // die by its default disposition.
+  const onSignal = (signal: NodeJS.Signals): void => {
+    sweepRuntimeFixtures();
+    process.removeListener("SIGTERM", onSignal);
+    process.removeListener("SIGINT", onSignal);
+    process.kill(process.pid, signal);
+  };
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
+}
 
 export function setActiveTmuxSocketName(socketName: string | null): void {
   const next = socketName?.trim() || null;
@@ -36,28 +80,7 @@ export function setActiveTmuxSocketName(socketName: string | null): void {
   if (next) {
     liveTmuxSockets.add(next);
   }
-  if (!tmuxExitNetRegistered) {
-    tmuxExitNetRegistered = true;
-    const sweep = (): void => {
-      for (const socket of liveTmuxSockets) {
-        spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
-      }
-    };
-    process.once("exit", sweep);
-    // A vitest fork-pool worker is torn down by its parent sending SIGTERM,
-    // not by the worker's own event loop going idle — plain `process.once
-    // ("exit", ...)` alone never fires on that path (measured: a fixture that
-    // arms two sockets and returns normally still leaves both tmux servers
-    // alive after the whole `vitest run` invocation exits). Translating the
-    // signal into an explicit process.exit() makes the exit path uniform:
-    // the "exit" listener above still does the actual kill, this only
-    // ensures it gets invoked instead of the default signal disposition
-    // terminating the process without emitting "exit" at all. A prior
-    // listener for either signal (there is none installed in this test
-    // tree) would be overridden by design — teardown safety wins here.
-    process.once("SIGTERM", () => process.exit(0));
-    process.once("SIGINT", () => process.exit(0));
-  }
+  registerExitNet();
 }
 
 // Builds the `-L <socket> ...` argv this module always shapes tmux calls
@@ -229,6 +252,8 @@ export async function configureOwnedPushRemote(context: RuntimeTestContext): Pro
   });
 }
 
+export const FAKE_CODEX_PREFLIGHT_LOG = "codex-preflight.log";
+
 export function fakeAgentScript(
   agentName: "claude" | "codex" | "cursor",
   options?: { hupResistant?: boolean },
@@ -244,6 +269,26 @@ export function fakeAgentScript(
         ? "OpenAI Codex"
         : "Cursor Agent";
   const prompt = agentName === "claude" ? "❯" : agentName === "codex" ? "›" : "Composer 2 Fast";
+  // Real claude writes sessions/<pid>.json once its REPL is up and keeps its
+  // status current (busy / idle / waiting + waitingFor); Spur's launch
+  // readiness waits for the file and the daemon's status reader ranks it above
+  // the JSONL. Mirrors that contract, in the launch's config dir.
+  // claude_set_status <status> [waitingFor] rewrites the file atomically.
+  const registerSession =
+    agentName === "claude"
+      ? `claude_sessions_dir="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+claude_session_file="$claude_sessions_dir/$$.json"
+mkdir -p "$claude_sessions_dir"
+claude_set_status() {
+  local waiting_json=""
+  if [[ -n "\${2:-}" ]]; then
+    waiting_json=",\\"waitingFor\\":\\"$2\\""
+  fi
+  printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"%s"%s,"statusUpdatedAt":%s}\\n' "$$" "$session_uuid" "$PWD" "$1" "$waiting_json" "$(( $(date +%s) * 1000 ))" > "$claude_session_file.tmp"
+  mv "$claude_session_file.tmp" "$claude_session_file"
+}
+claude_set_status idle`
+      : "";
   const startup =
     agentName === "claude"
       ? `if [[ "\${1:-}" == "--print" ]]; then
@@ -327,7 +372,19 @@ jsonl_append() {
   if [[ "\${args[\${#args[@]}-1]:-}" == "-" ]]; then
     preflight_input="$(cat)"
   fi
-  if printf '%s' "$preflight_input" | grep -q "empty preflight output"; then
+  empty_marker=false
+  retry_marker=false
+  if [[ "$preflight_input" == *"empty preflight output"* ]]; then
+    empty_marker=true
+  fi
+  if [[ "$preflight_input" == *"Previous attempt feedback:"* ]]; then
+    retry_marker=true
+  fi
+  record_preflight_dispatch() {
+    printf '{"firstCommand":"exec","argumentCount":%s,"inputCharacters":%s,"emptyMarker":%s,"retryMarker":%s,"dispatch":"%s"}\\n' "\${#args[@]}" "\${#preflight_input}" "$empty_marker" "$retry_marker" "$1" >> "$log_dir/${FAKE_CODEX_PREFLIGHT_LOG}"
+  }
+  if [[ "$empty_marker" == true ]]; then
+    record_preflight_dispatch empty
     if [[ -n "$output_file" ]]; then
       : > "$output_file"
     fi
@@ -335,12 +392,15 @@ jsonl_append() {
   fi
   branch_hint="$(printf '%s' "$preflight_input" | sed -n 's/.*branch hint: \\([^[:space:]]*\\).*/\\1/p' | head -n 1)"
   retry_branch_hint="$(printf '%s' "$preflight_input" | sed -n 's/.*retry branch hint: \\([^[:space:]]*\\).*/\\1/p' | head -n 1)"
-  if printf '%s' "$preflight_input" | grep -q "Previous attempt feedback:" && [[ -n "$retry_branch_hint" ]]; then
+  if [[ "$retry_marker" == true && -n "$retry_branch_hint" ]]; then
     branch_hint="$retry_branch_hint"
   fi
   payload='NO_PROJECT_RULES'
   if [[ -n "$branch_hint" ]]; then
     payload="$branch_hint"
+    record_preflight_dispatch branch_hint
+  else
+    record_preflight_dispatch no_project_rules
   fi
   if [[ -n "$output_file" ]]; then
     printf '%s\n' "$payload" > "$output_file"
@@ -484,13 +544,15 @@ fi`;
   // plus structured rollout events for question/waiting metadata.
   const signalWaiting =
     agentName === "claude"
-      ? `jsonl_append '{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"end_turn"}}'`
+      ? `jsonl_append '{"type":"assistant","message":{"role":"assistant","content":[],"stop_reason":"end_turn"}}'
+      claude_set_status idle`
       : agentName === "codex"
         ? `emit_hook_event "Stop"`
         : `jsonl_append '{"role":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'`;
   const signalNeedsInput =
     agentName === "claude"
-      ? `jsonl_append '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","input":{"questions":[{"header":"Plan","question":"Which tier should I run next?","options":[{"label":"fast","description":"Run fast tests first"},{"label":"runtime","description":"Run runtime integration next"}]}]}}]}}'`
+      ? `jsonl_append '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"AskUserQuestion","input":{"questions":[{"header":"Plan","question":"Which tier should I run next?","options":[{"label":"fast","description":"Run fast tests first"},{"label":"runtime","description":"Run runtime integration next"}]}]}}]}}'
+      claude_set_status waiting "input needed"`
       : agentName === "codex"
         ? `emit_hook_needs_input
       emit_rollout_input_required`
@@ -511,7 +573,8 @@ fi`;
     encoded_text="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$full_msg")"
     timestamp="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
     printf '{"type":"user","message":{"role":"user","content":[{"type":"text","text":%s}]},"timestamp":"%s","sessionId":"%s"}\\n' "$encoded_text" "$timestamp" "$session_uuid" >> "$session_dir/$session_uuid.jsonl"
-  fi`;
+  fi
+  claude_set_status busy`;
   // Codex uses a buffering read loop that drains pasted lines before emitting
   // one event_msg entry at submit time, so scanCodexRolloutForMessage sees
   // the exact full restore/replay message even across interrupt-driven sends.
@@ -781,6 +844,7 @@ else:
 printf '%s\n' "startup:$mode:$resume_id:$*" >> "$log_file"
 printf '%s\n' "${header}"
 printf '%s\n' "${prompt}"
+${registerSession}
 # Backgrounded: a resume/wake triggered by send() holds the session's
 # workspace lock for the whole submit-ack wait, and every SPUR_TODO_COMMAND
 # call below re-enters that same lock. Run synchronously here and a
@@ -1080,7 +1144,21 @@ export async function createTmuxSession(args: {
   cwd: string;
   env?: Record<string, string | undefined>;
 }): Promise<void> {
-  const tmuxArgs = ["new-session", "-d", "-s", args.sessionName, "-x", "200", "-y", "50"];
+  // A controller CLI that outlives its test daemon must not auto-start a
+  // replacement: that daemon forks detached, untracked by teardown, and
+  // survives the run as an orphan.
+  const tmuxArgs = [
+    "new-session",
+    "-d",
+    "-s",
+    args.sessionName,
+    "-x",
+    "200",
+    "-y",
+    "50",
+    "-e",
+    "SPUR_DISABLE_AUTOSTART=1",
+  ];
   for (const [key, value] of Object.entries(args.env ?? {})) {
     if (!value) continue;
     tmuxArgs.push("-e", `${key}=${value}`);
@@ -1311,8 +1389,11 @@ ${content}`,
   ): Promise<{ stdout: string; stderr: string }> => {
     const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, ...args], {
       cwd: V2_DIR,
+      // A CLI child outliving a killed fixture daemon must not fork a detached
+      // replacement. Tests asserting autostart or restart pass "0".
       env: {
         ...env,
+        SPUR_DISABLE_AUTOSTART: "1",
         ...(options?.env ?? {}),
       },
       timeout: options?.timeoutMs ?? 60_000,
@@ -1329,6 +1410,10 @@ ${content}`,
     return JSON.parse(text) as T;
   };
 
+  const failedStarts = new Map<
+    ChildProcessByStdio<null, Readable, Readable>,
+    { hasExited(): boolean; failure: Error }
+  >();
   const startDaemon = async (configPath: string) => {
     const child = spawn(
       process.execPath,
@@ -1339,27 +1424,223 @@ ${content}`,
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
+    ownedDaemonChildren.add(child);
+    child.once("exit", () => ownedDaemonChildren.delete(child));
+    registerExitNet();
+    const tailLimit = 4096;
     let stdout = "";
+    let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: Buffer | string) => {
       stdout += chunk.toString();
+      stdoutTruncated ||= stdout.length > tailLimit;
+      stdout = stdout.slice(-tailLimit);
+    });
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      stderr += chunk.toString();
+      stderrTruncated ||= stderr.length > tailLimit;
+      stderr = stderr.slice(-tailLimit);
     });
 
-    const info = await pollUntil(
-      async () => {
-        try {
-          return await fetchJson<RuntimeInfo>("/info");
-        } catch {
-          return null;
+    // Keep fixture paths and inherited credentials out of CI failure output.
+    const privateValues = [
+      rootDir,
+      repoDir,
+      originDir,
+      V2_DIR,
+      process.env.HOME,
+      ...Object.entries(env)
+        .filter(([key]) => /token|secret|password|credential|api_?key|auth/i.test(key))
+        .map(([, value]) => value),
+    ].filter((value): value is string => Boolean(value));
+    const safe = (value: string, truncated = false): string => {
+      // A capped tail may start inside a private value; an interrupted stream
+      // may end before that value is complete. Mask both fragments, not just
+      // complete matches. Retain no extra raw stream buffer across chunks.
+      truncated ||= value.length > tailLimit;
+      value = value.slice(-tailLimit);
+      const hidden = new Uint8Array(value.length);
+      // Decoder EOF may replace an unfinished character after a private prefix.
+      const fragmentEnd = value.replace(/\uFFFD+$/u, "").length;
+      for (const privateValue of privateValues) {
+        for (
+          let index = value.indexOf(privateValue);
+          index !== -1;
+          index = value.indexOf(privateValue, index + 1)
+        ) {
+          hidden.fill(1, index, index + privateValue.length);
         }
-      },
-      {
-        timeoutMs: 20_000,
-        accept: (value): value is RuntimeInfo => value !== null,
-        label: "daemon info",
-      },
-    );
-    // pollUntil throws before returning null, so info is guaranteed non-null here.
-    return { child, stdout, info: info as RuntimeInfo };
+        if (truncated) {
+          let size = Math.min(privateValue.length, value.length);
+          while (size > 0 && !privateValue.includes(value.slice(0, size))) size--;
+          hidden.fill(1, 0, size);
+        }
+        let size = Math.min(privateValue.length - 1, fragmentEnd);
+        while (size > 0 && !privateValue.startsWith(value.slice(fragmentEnd - size, fragmentEnd))) {
+          size--;
+        }
+        if (size > 0) hidden.fill(1, fragmentEnd - size);
+      }
+      let redacted = "";
+      for (let index = 0; index < value.length; index++) {
+        if (!hidden[index]) redacted += value[index];
+        else if (index === 0 || !hidden[index - 1]) redacted += "[redacted]";
+      }
+      return redacted
+        .replace(/https?:\/\/[^\s"'<>]+/g, "[url]")
+        .replace(/\/(?:home|Users)\/[^\s"'<>:)]+/g, "[path]")
+        .replace(
+          /\b(token|secret|password|authorization|api[_-]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+          "$1=[redacted]",
+        )
+        .slice(-tailLimit);
+    };
+    const errorText = (error: unknown): string => {
+      if (!(error instanceof Error)) return safe(String(error));
+      const cause = error.cause;
+      const code =
+        typeof cause === "object" && cause !== null && "code" in cause ? String(cause.code) : "";
+      return safe(`${error.name}: ${error.message}${code ? ` (${code})` : ""}`);
+    };
+    const controller = new AbortController();
+    const readinessMs = 20_000;
+    let interruption = new Error(`daemon info readiness deadline exceeded (${readinessMs}ms)`);
+    const interrupt = (error: Error): void => {
+      if (controller.signal.aborted) return;
+      interruption = error;
+      controller.abort(error);
+    };
+    const interrupted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(interruption), { once: true });
+    });
+    let spawnError: Error | undefined;
+    let exited = false;
+    let outputClosed = false;
+    const outputClose = new Promise<void>((resolveClose) => {
+      child.once("close", () => {
+        outputClosed = true;
+        resolveClose();
+      });
+    });
+    const exit = new Promise<void>((resolveExit) => {
+      child.once("exit", (code, signal) => {
+        exited = true;
+        failedStarts.delete(child);
+        resolveExit();
+        interrupt(new Error(`daemon exited before readiness: code=${code}, signal=${signal}`));
+      });
+      child.on("error", (error) => {
+        spawnError = error;
+        if (child.pid === undefined) {
+          exited = true;
+          resolveExit();
+        }
+        interrupt(new Error(`daemon process error: ${errorText(error)}`));
+      });
+    });
+    const hasExited = (): boolean => exited || child.exitCode !== null || child.signalCode !== null;
+    const waitForExit = async (): Promise<boolean> => {
+      if (hasExited()) return true;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          exit.then(() => true),
+          new Promise<false>((resolveTimeout) => {
+            timeout = setTimeout(() => resolveTimeout(false), 1000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    let lastHttp = "no response";
+    let lastHttpError = "none";
+    const deadline = Date.now() + readinessMs;
+    const timer = setTimeout(() => interrupt(interruption), readinessMs);
+    try {
+      const info = await pollUntil(
+        async () => {
+          if (Date.now() >= deadline) interrupt(interruption);
+          try {
+            return await Promise.race([
+              (async () => {
+                const response = await fetch(`http://127.0.0.1:${port}/info`, {
+                  signal: controller.signal,
+                });
+                lastHttp = `HTTP ${response.status}`;
+                const text = await response.text();
+                if (!response.ok) throw new Error(lastHttp);
+                return JSON.parse(text) as RuntimeInfo | null;
+              })(),
+              interrupted,
+            ]);
+          } catch (error) {
+            if (controller.signal.aborted) throw interruption;
+            lastHttpError = errorText(error);
+            return null;
+          }
+        },
+        {
+          timeoutMs: readinessMs,
+          accept: (value): value is RuntimeInfo => value !== null,
+          label: "daemon info",
+          signal: controller.signal,
+        },
+      );
+      return { child, stdout, info: info as RuntimeInfo };
+    } catch (error) {
+      const diagnostics = {
+        failure: errorText(error),
+        spawnError: spawnError ? errorText(spawnError) : null,
+        exitCode: child.exitCode,
+        signal: child.signalCode,
+        lastHttp,
+        lastHttpError,
+      };
+      const cleanupErrors: string[] = [];
+      for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+        if (hasExited()) break;
+        try {
+          if (!child.kill(signal)) cleanupErrors.push(`${signal} was not delivered`);
+        } catch (cleanupError) {
+          cleanupErrors.push(`${signal}: ${errorText(cleanupError)}`);
+        }
+        if (await waitForExit()) break;
+      }
+      if (!outputClosed) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            outputClose,
+            new Promise<void>((resolveDrain) => {
+              drainTimer = setTimeout(resolveDrain, 250);
+            }),
+          ]);
+        } finally {
+          clearTimeout(drainTimer);
+        }
+      }
+      const failure = new Error(
+        `Daemon startup failed: ${JSON.stringify({
+          ...diagnostics,
+          stdout: safe(stdout, stdoutTruncated),
+          stderr: safe(stderr, stderrTruncated),
+          outputClosed,
+        })}; cleanup: ${
+          hasExited() ? "owned child exited" : "UNRESOLVED owned child has not exited"
+        }${cleanupErrors.length ? ` (${cleanupErrors.join("; ")})` : ""}`,
+      );
+      if (!hasExited()) {
+        failedStarts.set(child, { hasExited, failure });
+        for (const directory of [rootDir, repoDir, originDir]) unregisterTempDir(directory);
+      }
+      throw failure;
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const stopDaemon = async (
@@ -1375,10 +1656,19 @@ ${content}`,
   };
 
   const writeGhState = async (state: FakeGhState): Promise<void> => {
-    await writeFile(ghStateFile, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    writeFileAtomic(ghStateFile, `${JSON.stringify(state, null, 2)}\n`);
   };
 
   const cleanup = async (): Promise<void> => {
+    for (const [child, failed] of failedStarts) {
+      if (failed.hasExited()) failedStarts.delete(child);
+    }
+    if (failedStarts.size > 0) {
+      const failures = [...failedStarts.values()].map(({ failure }) => failure.message).join("\n");
+      throw new Error(
+        `Runtime fixture cleanup blocked: UNRESOLVED owned startup child\n${failures}`,
+      );
+    }
     _resetGhPathCacheForTests();
     if (useFakeTools) {
       // Tear down the isolated tmux server and re-arm the guard so the next

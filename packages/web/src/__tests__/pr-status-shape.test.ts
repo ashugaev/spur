@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isCiFailingWhileRunning,
   isPrInfoShape,
   isPrReady,
   parseReviewDecision,
@@ -22,6 +23,89 @@ function makePrInfo(overrides: Partial<PrInfo> = {}): PrInfo {
 }
 
 describe("pr-status-shape", () => {
+  it("validates optional native requirement without equating unavailable to none", () => {
+    expect(isPrInfoShape(makePrInfo())).toBe(true);
+    for (const reviewRequirement of ["required", "none", "unavailable"] as const) {
+      expect(isPrInfoShape(makePrInfo({ reviewRequirement }))).toBe(true);
+    }
+    for (const reviewRequirement of [null, false, "optional"]) {
+      expect(isPrInfoShape({ ...makePrInfo(), reviewRequirement })).toBe(false);
+    }
+    const unknown = makePrInfo({ reviewRequirement: "unavailable" });
+    expect(prInfosEqual(unknown, makePrInfo())).toBe(true);
+    expect(prInfosEqual(unknown, makePrInfo({ reviewRequirement: "none" }))).toBe(false);
+    expect(isPrReady(unknown)).toBe(isPrReady(makePrInfo({ reviewRequirement: "required" })));
+  });
+
+  it("accepts legacy or unavailable reviewers and rejects malformed lists", () => {
+    expect(isPrInfoShape(makePrInfo())).toBe(true);
+    expect(isPrInfoShape(makePrInfo({ reviewers: null }))).toBe(true);
+    expect(
+      isPrInfoShape(makePrInfo({ reviewers: { approved: ["alice"], changesRequested: [] } })),
+    ).toBe(true);
+    for (const reviewers of [
+      { approved: [1], changesRequested: [] },
+      { approved: [] },
+      { approved: [""], changesRequested: [] },
+    ]) {
+      expect(isPrInfoShape({ ...makePrInfo(), reviewers })).toBe(false);
+    }
+  });
+
+  it("validates optional pending requests and checks", () => {
+    const base = { approved: [], changesRequested: [] };
+    expect(
+      isPrInfoShape(makePrInfo({ reviewers: { ...base, pending: [{ name: "a", team: true }] } })),
+    ).toBe(true);
+    for (const pending of [[{ name: "", team: false }], [{ name: "a", team: "no" }], "x"]) {
+      expect(isPrInfoShape({ ...makePrInfo(), reviewers: { ...base, pending } })).toBe(false);
+    }
+    for (const checks of [undefined, null, [], [{ name: "a", state: "passed" }]]) {
+      expect(isPrInfoShape({ ...makePrInfo(), checks })).toBe(true);
+    }
+    for (const checks of [[{ name: "a", state: "ok" }], [{ name: "", state: "passed" }], "x"]) {
+      expect(isPrInfoShape({ ...makePrInfo(), checks })).toBe(false);
+    }
+  });
+
+  it("detects pending and check changes, treating legacy undefined as empty", () => {
+    const base = { approved: [], changesRequested: [] };
+    const a = makePrInfo({ reviewers: base });
+    expect(
+      prInfosEqual(a, { ...a, reviewers: { ...base, pending: [{ name: "x", team: false }] } }),
+    ).toBe(false);
+    expect(
+      prInfosEqual(
+        { ...a, reviewers: { ...base, pending: [{ name: "x", team: false }] } },
+        { ...a, reviewers: { ...base, pending: [{ name: "x", team: true }] } },
+      ),
+    ).toBe(false);
+    expect(prInfosEqual(a, { ...a, reviewers: { ...base, pending: [] } })).toBe(true);
+    const withCheck = (state: "passed" | "failed") =>
+      makePrInfo({ checks: [{ name: "t", state }] });
+    expect(prInfosEqual(withCheck("passed"), withCheck("failed"))).toBe(false);
+    expect(prInfosEqual(makePrInfo(), makePrInfo({ checks: [] }))).toBe(true);
+    expect(prInfosEqual(makePrInfo({ checks: [] }), withCheck("passed"))).toBe(false);
+  });
+
+  it("notifies consumers when reviewer names or decisions change without changing readiness", () => {
+    const first = makePrInfo({ reviewers: { approved: ["alice"], changesRequested: [] } });
+    expect(
+      prInfosEqual(first, { ...first, reviewers: { approved: ["alice"], changesRequested: [] } }),
+    ).toBe(true);
+    expect(
+      prInfosEqual(first, { ...first, reviewers: { approved: ["bob"], changesRequested: [] } }),
+    ).toBe(false);
+    expect(
+      prInfosEqual(first, { ...first, reviewers: { approved: [], changesRequested: ["alice"] } }),
+    ).toBe(false);
+    expect(prInfosEqual(first, { ...first, reviewers: null })).toBe(false);
+    expect(isPrReady(first)).toBe(true);
+    expect(isPrReady({ ...first, reviewers: { approved: [], changesRequested: ["bob"] } })).toBe(
+      true,
+    );
+  });
+
   it.each([
     ["success", "approved", { kind: "review", decision: "approved" }],
     ["success", "changes_requested", { kind: "review", decision: "changes_requested" }],
@@ -184,5 +268,22 @@ describe("pr-status-shape", () => {
     it("does not hide a failing optional CI check", () => {
       expect(isPrReady(makePrInfo({ ciStatus: "failure", canMerge: true }))).toBe(true);
     });
+  });
+
+  it("flags failed plus pending checks as failing while running", () => {
+    const failed = { name: "a", state: "failed" } as const;
+    const pending = { name: "b", state: "pending" } as const;
+    const passed = { name: "c", state: "passed" } as const;
+    const mk = (ciStatus: PrInfo["ciStatus"], checks?: PrInfo["checks"]) =>
+      makePrInfo({ ciStatus, checks });
+    expect(isCiFailingWhileRunning(mk("failure", [failed, pending, passed]))).toBe(true);
+    expect(isCiFailingWhileRunning(mk("pending", [failed, pending]))).toBe(true);
+    expect(isCiFailingWhileRunning(mk("failure", [failed, passed]))).toBe(false);
+    expect(isCiFailingWhileRunning(mk("pending", [pending, passed]))).toBe(false);
+    expect(isCiFailingWhileRunning(mk("failure", null))).toBe(false);
+    expect(isCiFailingWhileRunning(mk("failure", undefined))).toBe(false);
+    expect(isCiFailingWhileRunning(mk("failure", []))).toBe(false);
+    expect(isCiFailingWhileRunning(mk("success", [failed, pending]))).toBe(false);
+    expect(isCiFailingWhileRunning(mk(null, [failed, pending]))).toBe(false);
   });
 });

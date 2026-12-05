@@ -53,6 +53,7 @@ import { resolveWorktreePathCandidates } from "../../src/agents/worktree-path.js
 import { buildAgentResumePlan } from "../../src/agents/index.js";
 import {
   codexCommand,
+  codexArgsSelectProvider,
   buildCodexPlan,
   buildCodexResumePlan,
   buildCodexRestorePlan,
@@ -60,6 +61,7 @@ import {
   ensureCodexHooksConfig,
   appendCodexTrustedProjects,
   findCodexSessionId,
+  readCodexResumeProvider,
   findLatestCodexSessionFile,
   linkCodexAuth,
   captureCodexRolloutBaseline,
@@ -117,12 +119,48 @@ describe("codexHookHomePath", () => {
   });
 });
 
+const HIDE_NUDGE = "-c 'notice.hide_rate_limit_model_nudge=true'";
+const DEFAULT_FLAGS = `--enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${HIDE_NUDGE}`;
+
+describe("codex rate-limit model nudge override", () => {
+  it.each([false, true])(
+    "hides the nudge on launch and resume (restrictWrites=%s)",
+    (restrictWrites) => {
+      for (const command of [
+        buildCodexPlan("prompt", { restrictWrites }).launchCommand,
+        buildCodexPlan("prompt", { restrictWrites, startupImagePaths: ["/tmp/a.png"] })
+          .launchCommand,
+        buildCodexResumePlan("thread-1", "codex", { restrictWrites }).launchCommand,
+        buildAgentResumePlan("codex", "thread-1", "codex", { restrictWrites }).launchCommand,
+      ]) {
+        expect(command.match(/notice\.hide_rate_limit_model_nudge=true/g)).toHaveLength(1);
+        expect(command).toContain(HIDE_NUDGE);
+      }
+    },
+  );
+
+  it("places the override before user codexArgs so user config wins", () => {
+    const codexArgs = ["-c", "notice.hide_rate_limit_model_nudge=false"];
+    for (const command of [
+      buildCodexPlan("prompt", { codexArgs }).launchCommand,
+      buildCodexResumePlan("thread-1", "codex", { codexArgs }).launchCommand,
+    ]) {
+      expect(command.indexOf(HIDE_NUDGE)).toBeGreaterThan(-1);
+      expect(command.indexOf(HIDE_NUDGE)).toBeLessThan(
+        command.indexOf("'-c' 'notice.hide_rate_limit_model_nudge=false'"),
+      );
+    }
+  });
+
+  it("does not count as a provider selection", () => {
+    expect(codexArgsSelectProvider(["-c", "notice.hide_rate_limit_model_nudge=true"])).toBe(false);
+  });
+});
+
 describe("buildCodexPlan", () => {
   it("returns default plan with no options", () => {
     const plan = buildCodexPlan("do something");
-    expect(plan.launchCommand).toBe(
-      "codex --enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust",
-    );
+    expect(plan.launchCommand).toBe(`codex ${DEFAULT_FLAGS}`);
     expect(plan.initialMessage).toBe("do something");
     expect(plan.readyMarkers).toEqual(["OpenAI Codex", "›"]);
   });
@@ -186,7 +224,7 @@ describe("buildCodexPlan", () => {
       startupImagePaths: ["/tmp/one.png", "/tmp/two.webp"],
     });
     expect(plan.launchCommand).toBe(
-      "codex --enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --image '/tmp/one.png' --image '/tmp/two.webp' -- 'describe this'",
+      `codex ${DEFAULT_FLAGS} --image '/tmp/one.png' --image '/tmp/two.webp' -- 'describe this'`,
     );
     expect(plan.initialMessage).toBe("");
   });
@@ -195,7 +233,7 @@ describe("buildCodexPlan", () => {
     const prompt = "--describe, this\nimage's content";
     const plan = buildCodexPlan(prompt, { startupImagePaths: ["/tmp/one.png"] });
     expect(plan.launchCommand).toBe(
-      "codex --enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --image '/tmp/one.png' -- '--describe, this\nimage'\\''s content'",
+      `codex ${DEFAULT_FLAGS} --image '/tmp/one.png' -- '--describe, this\nimage'\\''s content'`,
     );
     expect(plan.initialMessage).toBe("");
   });
@@ -204,25 +242,21 @@ describe("buildCodexPlan", () => {
     const prompt = "\n\nMode: manager. Load the manager skill.";
     const plan = buildCodexPlan(prompt, { startupImagePaths: ["/tmp/one.png"] });
     expect(plan.launchCommand).toBe(
-      "codex --enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --image '/tmp/one.png' -- '\n\nMode: manager. Load the manager skill.'",
+      `codex ${DEFAULT_FLAGS} --image '/tmp/one.png' -- '\n\nMode: manager. Load the manager skill.'`,
     );
     expect(plan.initialMessage).toBe("");
   });
 
   it.each(["", " \n\t "])("leaves genuinely empty planner input %j image-only", (prompt) => {
     const plan = buildCodexPlan(prompt, { startupImagePaths: ["/tmp/one.png"] });
-    expect(plan.launchCommand).toBe(
-      "codex --enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --image '/tmp/one.png'",
-    );
+    expect(plan.launchCommand).toBe(`codex ${DEFAULT_FLAGS} --image '/tmp/one.png'`);
     expect(plan.initialMessage).toBe("");
   });
 
   it("preserves tmux prompt delivery when startup image paths are empty", () => {
     const prompt = "--describe, this\nimage's content";
     const plan = buildCodexPlan(prompt, { startupImagePaths: [] });
-    expect(plan.launchCommand).toBe(
-      "codex --enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust",
-    );
+    expect(plan.launchCommand).toBe(`codex ${DEFAULT_FLAGS}`);
     expect(plan.initialMessage).toBe(prompt);
   });
 
@@ -387,6 +421,18 @@ describe("parseCodexHooksDocument (via ensureCodexHooksConfig)", () => {
     mockReadFile.mockResolvedValue("");
   });
 
+  it("removes host credential links for managed authorization while retaining hooks", async () => {
+    await ensureCodexHooksConfig("/session/tool", [], { managedAuth: true });
+    expect(rm).toHaveBeenCalledWith("/session/tool/codex-home/auth.json", { force: true });
+    expect(rm).toHaveBeenCalledWith("/session/tool/codex-home/.credentials.json", { force: true });
+    expect(symlink).not.toHaveBeenCalled();
+    expect(mockWriteFile).toHaveBeenCalledWith(
+      "/session/tool/codex-home/hooks.json",
+      expect.stringContaining("UserPromptSubmit"),
+      "utf8",
+    );
+  });
+
   it("creates hooks document with all event groups when hooks.json is empty", async () => {
     mockReadFile.mockImplementation(async (filePath: unknown) => {
       if (typeof filePath === "string" && filePath.endsWith("hooks.json")) {
@@ -458,6 +504,24 @@ describe("parseCodexHooksDocument (via ensureCodexHooksConfig)", () => {
     const commands = sessionStart.flatMap((g) => g.hooks.map((h) => h.command));
     expect(commands).toContain("echo hello");
     expect(commands).toContain(SPUR_COMMAND);
+  });
+
+  it("leaves the snapshot hook out of every Codex event group", async () => {
+    mockReadFile.mockImplementation(async (filePath: unknown) => {
+      if (typeof filePath === "string" && filePath.endsWith("hooks.json")) {
+        throw new Error("ENOENT");
+      }
+      return "";
+    });
+
+    await ensureCodexHooksConfig("/session/tool");
+
+    const writeCall = mockWriteFile.mock.calls.find(
+      (c) => typeof c[0] === "string" && c[0].endsWith("hooks.json"),
+    );
+    expect(requireValue(writeCall, "expected hooks.json write")[1] as string).not.toContain(
+      "spur-snapshot-hook",
+    );
   });
 
   it("handles invalid JSON in hooks.json by returning a fresh document", async () => {
@@ -1140,6 +1204,83 @@ function mockStreamsForFiles(mapping: Record<string, string[]>) {
     return makeAsyncIterable(lines);
   });
 }
+
+describe("resume provider", () => {
+  function fixture(files: Record<string, string[]>) {
+    mockReaddir.mockImplementation(async (dir: string) =>
+      Object.keys(files)
+        .filter((path) => path.startsWith(`${dir}/`) && !path.slice(dir.length + 1).includes("/"))
+        .map((path) => path.slice(dir.length + 1)),
+    );
+    mockLstat.mockResolvedValue({ isDirectory: () => false });
+    mockStat.mockResolvedValue({ mtimeMs: 1 });
+    let activePath = "";
+    mockCreateReadStream.mockImplementation((path: string) => {
+      activePath = path;
+      return { on: vi.fn(), destroy: vi.fn() };
+    });
+    mockCreateInterface.mockImplementation(() => makeAsyncIterable(files[activePath] ?? []));
+  }
+
+  function meta(id: string, provider: unknown) {
+    return JSON.stringify({ type: "session_meta", payload: { id, model_provider: provider } });
+  }
+
+  it.each(["openai", "spur_managed"])(
+    "reads exact saved %s identity without writes",
+    async (provider) => {
+      fixture({ "/local/thread.jsonl": [meta("thread", provider)] });
+      expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBe(provider);
+      expect(mockWriteFile).not.toHaveBeenCalled();
+      expect(mockRm).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, null, 42, ""])(
+    "does not infer missing/malformed identity %s",
+    async (provider) => {
+      fixture({ "/local/thread.jsonl": [meta("thread", provider)] });
+      expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBeNull();
+    },
+  );
+
+  it("ignores newer siblings and keeps local precedence over host", async () => {
+    fixture({
+      "/local/thread.jsonl": [meta("thread", "openai")],
+      "/local/newer.jsonl": [meta("sibling", "spur_managed")],
+      "/home/testuser/.codex/sessions/thread.jsonl": [meta("thread", "spur_managed")],
+    });
+    mockStat.mockImplementation(async (path: string) => ({
+      mtimeMs: path.includes("newer") ? 9 : 1,
+    }));
+    expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBe("openai");
+  });
+
+  it("uses host fallback only when exact local thread is absent", async () => {
+    fixture({
+      "/local/sibling.jsonl": [meta("sibling", "spur_managed")],
+      "/home/testuser/.codex/sessions/thread.jsonl": [meta("thread", "openai")],
+    });
+    expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBe("openai");
+  });
+
+  it("does not hide unverifiable local metadata behind host identity", async () => {
+    fixture({
+      "/local/thread.jsonl": [meta("thread", undefined)],
+      "/home/testuser/.codex/sessions/thread.jsonl": [meta("thread", "spur_managed")],
+    });
+    expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBeNull();
+  });
+
+  it("refuses malformed or out-of-bound headers without guessing", async () => {
+    fixture({ "/local/thread.jsonl": ["{", meta("thread", "spur_managed")] });
+    expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBeNull();
+    fixture({
+      "/local/thread.jsonl": [...Array<string>(10).fill("{}"), meta("thread", "spur_managed")],
+    });
+    expect(await readCodexResumeProvider("thread", { sessionRootDir: "/local" })).toBeNull();
+  });
+});
 
 describe("captureCodexRolloutBaseline", () => {
   it("returns empty map when sessions dir is missing", async () => {

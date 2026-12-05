@@ -11,6 +11,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AttentionZone } from "@/components/AttentionZone";
+import { AuthAlertsBanner } from "@/components/AuthAlertsBanner";
 import type { SessionRowAction } from "@/components/SessionRow";
 import { useSessionActionDialogs } from "@/components/SessionActionDialogs";
 import { BusyContent } from "@/components/BusyContent";
@@ -29,6 +30,7 @@ import { TerminalModal } from "@/components/TerminalModal";
 import { ToastViewport } from "@/components/Toast";
 import { VoiceControls, VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
 import { INPUT_CLASS } from "@/design/classes";
+import { toneColor } from "@/design/tone";
 import { useFooterPopover } from "@/lib/footer-popover";
 import { useInputHistory } from "@/hooks/useInputHistory";
 import { MOBILE_BREAKPOINT, useMediaQuery } from "@/hooks/useMediaQuery";
@@ -49,6 +51,7 @@ import {
 } from "@/lib/file-attachments";
 import { JiraIcon, isReviewLinkLabel, usePrReadyUrls } from "@/lib/link-icons";
 import { matchesSessionSearch } from "@/lib/session-search";
+import { nextPollDelayMs } from "@/lib/poller";
 import { getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
 import { normalizeBranchName } from "@/lib/branch-name";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
@@ -102,6 +105,7 @@ import { useBackendConnection } from "@/lib/backend-connection-context";
 import { useVersionSwitch } from "@/lib/version-switch-context";
 import { useTagCatalog } from "@/hooks/useTagCatalog";
 import { CronJobsModal } from "@/components/CronJobsModal";
+import { UsageModal } from "@/components/UsageModal";
 
 const SESSIONS_POLL_INTERVAL_MS = 5_000;
 const LANE_ORDER_SET: ReadonlySet<string> = new Set(ATTENTION_ZONE_ORDER);
@@ -288,7 +292,7 @@ function BacklogZone({
   return (
     <Zone
       label="Backlog"
-      color="var(--color-status-attention)"
+      tone="attention"
       count={items.length}
       collapsed={collapsed}
       onToggle={onToggle}
@@ -311,12 +315,12 @@ function BacklogZone({
               >
                 {BACKLOG_PROVIDER_ICONS[item.provider]}
               </span>
-              <span className="shrink-0 font-semibold uppercase text-[var(--color-text-primary)]">
+              <span className="shrink-0 font-bold uppercase text-[var(--color-text-primary)]">
                 {item.key}
               </span>
               <span className="min-w-0 truncate">{item.title}</span>
             </a>
-            <span className="hidden w-[7rem] shrink-0 truncate text-right text-[10px] uppercase tracking-[0.12em] text-[var(--color-text-tertiary)] sm:inline">
+            <span className="hidden w-[7rem] shrink-0 truncate text-right text-label uppercase tracking-label text-[var(--color-text-tertiary)] sm:inline">
               {projectNameMap.get(item.projectId) ?? item.projectId}
             </span>
             <RowIconButton
@@ -442,7 +446,7 @@ function IconSliders() {
   return (
     <svg
       aria-hidden="true"
-      className="h-[13px] w-[13px] opacity-75"
+      className="h-[13px] w-[13px]"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -484,6 +488,7 @@ const STATUS_LANE_ICONS: Record<AttentionLevel, ReactNode> = {
   respond: <IconChat />,
   working: <IconBolt />,
   pending: <IconClock />,
+  completed: <IconCheck />,
   stopped: <IconStop />,
   done: <IconCheck />,
 };
@@ -624,7 +629,7 @@ function ProjectMenu({
         type="button"
         onClick={popover.toggle}
       >
-        <span className="inline-flex min-w-0 max-w-[230px] items-center gap-1 text-base font-bold uppercase tracking-[-0.02em]">
+        <span className="inline-flex min-w-0 max-w-[124px] items-center gap-1 text-body font-bold uppercase tracking-display md:max-w-[230px] md:text-title">
           <span className="block min-w-0 truncate">{activeProjectName}</span>
           <svg
             aria-hidden="true"
@@ -639,7 +644,7 @@ function ProjectMenu({
       </button>
       {popover.open ? (
         <div
-          className="absolute left-0 top-full z-50 mt-1 flex max-h-[calc(100dvh-4rem)] min-w-[260px] max-w-[calc(100vw-1rem)] flex-col border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-[0_4px_12px_var(--color-shadow-modal-sm)]"
+          className="absolute left-0 top-full z-50 mt-1 flex max-h-[calc(100dvh-4rem)] min-w-[260px] max-w-[calc(100vw-1rem)] flex-col border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised"
           role="menu"
         >
           <div className="mb-1 transition hover:bg-[var(--color-hover-overlay)]">
@@ -685,7 +690,7 @@ function ProjectMenu({
                       </span>
                       <span className="min-w-0 truncate">{project.name}</span>
                       {project.kind === "shepherd" ? (
-                        <span className="shrink-0 border border-[var(--color-border-default)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--color-text-tertiary)]">
+                        <span className="shrink-0 border border-[var(--color-border-default)] px-1.5 py-0.5 text-label uppercase text-[var(--color-text-tertiary)]">
                           built-in
                         </span>
                       ) : null}
@@ -696,12 +701,12 @@ function ProjectMenu({
                     </span>
                   )}
                   {project.kind === "shepherd" && !project.configured ? (
-                    <span className="border border-[var(--color-border-default)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--color-text-tertiary)]">
+                    <span className="border border-[var(--color-border-default)] px-1.5 py-0.5 text-label uppercase text-[var(--color-text-tertiary)]">
                       built-in
                     </span>
                   ) : null}
                   {!project.configured ? (
-                    <span className="border border-[var(--color-border-default)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--color-text-tertiary)]">
+                    <span className="border border-[var(--color-border-default)] px-1.5 py-0.5 text-label uppercase text-[var(--color-text-tertiary)]">
                       unconfigured
                     </span>
                   ) : null}
@@ -721,6 +726,28 @@ function ProjectMenu({
               ))}
             </ul>
           )}
+          <a
+            href={
+              selectedProjectId
+                ? `/pages?project=${encodeURIComponent(selectedProjectId)}`
+                : "/pages"
+            }
+            role="menuitem"
+            onClick={popover.dismiss}
+            className="mt-2 flex items-center gap-2 border-t border-[var(--color-border-subtle)] px-2 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:text-[var(--color-accent)]"
+          >
+            <svg
+              aria-hidden="true"
+              className="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            >
+              <path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h6" />
+            </svg>
+            Pages
+          </a>
           <button
             className="mt-2 w-full bg-[var(--color-accent)] px-2 py-1.5 text-left font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)]"
             onClick={() => {
@@ -783,7 +810,7 @@ function NewProjectModal({
       }}
     >
       <div
-        className="flex w-full max-h-[calc(100vh-1rem)] flex-col overflow-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-4 shadow-[0_20px_60px_var(--color-shadow-modal-lg)] sm:max-h-[calc(100vh-2rem)] sm:w-full sm:max-w-md sm:p-5"
+        className="flex w-full max-h-[calc(100vh-1rem)] flex-col overflow-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-4 shadow-modal sm:max-h-[calc(100vh-2rem)] sm:w-full sm:max-w-md sm:p-5"
         onKeyDown={(event) => {
           if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
@@ -792,7 +819,7 @@ function NewProjectModal({
         }}
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-sm font-bold uppercase tracking-[0.1em] text-[var(--color-text-primary)]">
+          <h2 className="text-title font-bold uppercase tracking-label text-[var(--color-text-primary)]">
             New project
           </h2>
           <button
@@ -849,7 +876,7 @@ function NewProjectModal({
           >
             <span>Folder doesn&apos;t exist. Create it?</span>
             <button
-              className="self-start bg-[var(--color-accent)] px-3 py-1 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+              className="self-start bg-[var(--color-accent)] px-3 py-1 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
               disabled={submitting}
               onClick={onCreateFolder}
               type="button"
@@ -869,7 +896,7 @@ function NewProjectModal({
           <button
             aria-busy={submitting || undefined}
             aria-label={submitting ? "Creating project" : undefined}
-            className="bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+            className="bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             disabled={submitting}
             onClick={onSubmit}
             type="button"
@@ -945,12 +972,12 @@ function EditProjectModal({
       <div
         aria-labelledby="edit-project-title"
         aria-modal="true"
-        className="flex w-full max-h-[calc(100vh-1rem)] flex-col overflow-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-4 shadow-[0_20px_60px_var(--color-shadow-modal-lg)] sm:max-h-[calc(100vh-2rem)] sm:w-full sm:max-w-md sm:p-5"
+        className="flex w-full max-h-[calc(100vh-1rem)] flex-col overflow-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-4 shadow-modal sm:max-h-[calc(100vh-2rem)] sm:w-full sm:max-w-md sm:p-5"
         role="dialog"
       >
         <div className="mb-4 flex items-center justify-between">
           <h2
-            className="text-sm font-bold uppercase tracking-[0.1em] text-[var(--color-text-primary)]"
+            className="text-title font-bold uppercase tracking-label text-[var(--color-text-primary)]"
             id="edit-project-title"
           >
             Project settings
@@ -1024,7 +1051,7 @@ function EditProjectModal({
               <button
                 aria-busy={deleting || undefined}
                 aria-label={deleting ? `${deleteLabel} in progress` : undefined}
-                className="inline-flex items-center gap-1.5 border border-[var(--color-status-error)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-bg-surface)] disabled:cursor-not-allowed disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 border border-[var(--color-status-error)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-bg-surface)] disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={deleting}
                 onClick={onDelete}
                 type="button"
@@ -1040,7 +1067,7 @@ function EditProjectModal({
         <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-2">
           {deletable ? (
             <button
-              className="inline-flex items-center gap-1.5 border border-[var(--color-status-error)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-bg-surface)] disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 border border-[var(--color-status-error)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-bg-surface)] disabled:cursor-not-allowed disabled:opacity-50"
               disabled={deleting || confirmDeleteOpen}
               onClick={() => setConfirmDeleteOpen(true)}
               type="button"
@@ -1063,7 +1090,7 @@ function EditProjectModal({
               <button
                 aria-busy={submitting || undefined}
                 aria-label={submitting ? "Saving project" : undefined}
-                className="bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+                className="bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={submitting}
                 onClick={onSubmit}
                 type="button"
@@ -1112,6 +1139,7 @@ export function Dashboard() {
   const [spawnPinnedProjectId, setSpawnPinnedProjectId] = useState<string | null>(null);
   const [spawnPrompt, setSpawnPrompt] = useState("");
   const [spawnAgent, setSpawnAgent] = useState<AgentName>("claude");
+  const [spawnAuthAccountId, setSpawnAuthAccountId] = useState<string | null>(null);
   const [spawnModel, setSpawnModel] = useState<string | null>(null);
   const [spawnReasoningIntent, setSpawnReasoningIntent] = useState<ReasoningIntent>(
     initialReasoningIntent(false),
@@ -1214,6 +1242,7 @@ export function Dashboard() {
   const [prReadyOnly, setPrReadyOnly] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [cronOpen, setCronOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   const [activeTagFilters, setActiveTagFilters] = useState<string[]>(() => {
     if (typeof window === "undefined") return [];
     const stored = window.localStorage.getItem(TAG_FILTERS_STORAGE_KEY);
@@ -1307,6 +1336,18 @@ export function Dashboard() {
   const queryClient = useQueryClient();
   const sessionsQueryKey = useMemo(() => ["sessions"] as const, []);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
+  const sessionsReadMsRef = useRef(0);
+  const sessionsErrorBaselineRef = useRef(0);
+  const sessionsFailures = (state: {
+    dataUpdatedAt: number;
+    errorUpdatedAt: number;
+    errorUpdateCount: number;
+  }) => {
+    if (state.dataUpdatedAt >= state.errorUpdatedAt) {
+      sessionsErrorBaselineRef.current = state.errorUpdateCount;
+    }
+    return state.errorUpdateCount - sessionsErrorBaselineRef.current;
+  };
   const [lifecycleVersion, setLifecycleVersion] = useState(0);
   const publishTransitions = () => setLifecycleVersion((version) => version + 1);
   const {
@@ -1316,27 +1357,43 @@ export function Dashboard() {
   } = useQuery<SpurSessionsResponse>({
     queryKey: sessionsQueryKey,
     queryFn: async ({ signal }) => {
-      const read = lifecycleRef.current.beginRead();
-      const response = await fetch("/api/sessions", { signal });
-      if (signal.aborted) throw new Error("Session read aborted");
-      if (!response.ok) throw new Error(`sessions ${response.status}`);
-      const result = (await response.json()) as SpurSessionsResponse;
-      if (signal.aborted) throw new Error("Session read aborted");
-      const accepted = lifecycleRef.current.accept(
-        result.lifecycleInstanceId ?? "",
-        result.sessions,
-        read,
-      );
-      if (!accepted) {
-        const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
-        if (current) return current;
-        throw new Error("Session read superseded");
+      const startedAt = Date.now();
+      try {
+        const read = lifecycleRef.current.beginRead();
+        const response = await fetch("/api/sessions", { signal });
+        if (signal.aborted) throw new Error("Session read aborted");
+        if (!response.ok) throw new Error(`sessions ${response.status}`);
+        const result = (await response.json()) as SpurSessionsResponse;
+        if (signal.aborted) throw new Error("Session read aborted");
+        const accepted = lifecycleRef.current.accept(
+          result.lifecycleInstanceId ?? "",
+          result.sessions,
+          read,
+        );
+        if (!accepted) {
+          const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
+          if (current) return current;
+          throw new Error("Session read superseded");
+        }
+        publishTransitions();
+        return { ...result, sessions: accepted };
+      } finally {
+        sessionsReadMsRef.current = Date.now() - startedAt;
       }
-      publishTransitions();
-      return { ...result, sessions: accepted };
     },
-    refetchInterval: SESSIONS_POLL_INTERVAL_MS,
-    refetchIntervalInBackground: true,
+    // Consecutive final failures = errorUpdateCount since the last success
+    // (it bumps once per final failure; retry attempts do not count). Backoff and
+    // slow-read spacing share nextPollDelayMs with the other pollers.
+    refetchInterval: (query) =>
+      nextPollDelayMs(
+        SESSIONS_POLL_INTERVAL_MS,
+        sessionsFailures(query.state),
+        sessionsReadMsRef.current,
+      ),
+    refetchIntervalInBackground: false,
+    // A tab returning from hidden refetches at once, except while polls are
+    // failing: then the backoff schedule decides, so focus cannot bypass it.
+    refetchOnWindowFocus: (query) => sessionsFailures(query.state) === 0,
     placeholderData: (prev) => prev,
   });
   useEffect(() => {
@@ -1369,6 +1426,16 @@ export function Dashboard() {
   const sessionsErrorToastRef = useRef<{ id: number; message: string } | null>(null);
   const { phase: versionSwitchPhase } = useVersionSwitch();
   const { phase: backendPhase } = useBackendConnection();
+
+  // Outage polls back off up to 8x; a recovered backend must not wait that
+  // out. The refetch succeeds, which also resets the failure baseline.
+  const previousBackendPhaseRef = useRef(backendPhase);
+  useEffect(() => {
+    const recovered =
+      previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
+    previousBackendPhaseRef.current = backendPhase;
+    if (recovered) void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+  }, [backendPhase, queryClient, sessionsQueryKey]);
 
   useEffect(() => {
     if (!sessionsError) {
@@ -1510,6 +1577,7 @@ export function Dashboard() {
       respond: [],
       working: [],
       pending: [],
+      completed: [],
       stopped: [],
       done: [],
     };
@@ -1528,6 +1596,7 @@ export function Dashboard() {
       respond: grouped.respond.length,
       working: grouped.working.length,
       pending: grouped.pending.length,
+      completed: grouped.completed.length,
       stopped: grouped.stopped.length,
       done: grouped.done.length,
     }),
@@ -1596,7 +1665,8 @@ export function Dashboard() {
   // Bounded by prReady.loaded (itself bounded by prReadyOnly) rather than
   // its own facet query: computing this independently of the toggle would
   // require fetching PR readiness for every session at all times, which
-  // violates "no /api/pr-status/batch request while prReadyOnly is false".
+  // violates "while prReadyOnly is false, /api/pr-status/batch bodies carry
+  // only URLs of mounted rows and badges, never unmounted sessions".
   const prReadyCount = useMemo(() => {
     if (!prReady.loaded) return 0;
     const counts = buildFacetCounts(allSessions, "prReady", facetFilters, (s) => {
@@ -1672,6 +1742,7 @@ export function Dashboard() {
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
     setSpawnAgent(draft?.agent ?? "claude");
+    setSpawnAuthAccountId(null);
     setSpawnModel(draft?.model ?? null);
     setSpawnReasoningIntent(draft?.reasoningIntent ?? initialReasoningIntent(false));
     setSpawnSessionMode(draft?.sessionMode ?? null);
@@ -2093,6 +2164,7 @@ export function Dashboard() {
         workspaceMode: spawnWorkspaceMode,
         defaultBranch: spawnDefaultBranch,
         preflightBatchId: spawnPreflightBatchIdRef.current,
+        authAccountId: spawnAuthAccountId,
       });
 
       const read = lifecycleRef.current.beginRead();
@@ -2532,6 +2604,8 @@ export function Dashboard() {
         return handleCompleteSession(session);
       case "continue":
         return handleSessionTransition(session, "restore", { overrideTokenBudget: true });
+      case "restart":
+        return handleSessionTransition(session, "restore", { restart: true });
       case "kill":
         if (!window.confirm(killConfirmText(session.id))) return false;
         return handleKillSession(session);
@@ -2544,7 +2618,6 @@ export function Dashboard() {
     session: DashboardSession,
     options?: {
       prAction?: OpenPrAction;
-      retry?: true;
       skipPrCheck?: true;
     },
   ): Promise<boolean> => {
@@ -2558,18 +2631,6 @@ export function Dashboard() {
       activeDeskSessions.some((candidate) => lifecycleRef.current.pending(candidate.id))
     )
       return false;
-    const activeSubagentCount = activeDeskSessions.filter(
-      (candidate) => candidate.id !== session.id,
-    ).length;
-    // A dialog retry is the same Done click the user already confirmed.
-    if (!options?.retry && activeSubagentCount > 0 && typeof window !== "undefined") {
-      const ok = window.confirm(
-        `Complete this desk? ${activeSubagentCount} subagent${
-          activeSubagentCount === 1 ? "" : "s"
-        } on this checkout will be ended.`,
-      );
-      if (!ok) return false;
-    }
     const activeDeskIds = new Set(activeDeskSessions.map((candidate) => candidate.id));
     const owner = reserveTransitions(
       rawSessions.filter((row) => activeDeskIds.has(row.id)),
@@ -2621,14 +2682,14 @@ export function Dashboard() {
           setPrCheckUnavailable({ action: "complete", session, payload });
           return false;
         }
-        throw new Error(responseErrorMessage(payload, "Failed to complete Spur session"));
+        throw new Error(responseErrorMessage(payload, "Failed to close Spur session"));
       }
       await reconcileAttempt(owner);
       return lifecycleRef.current.isCurrent(owner);
     } catch (completeError) {
       await reconcileAttempt(owner);
       if (!lifecycleRef.current.isCurrent(owner)) return false;
-      showErrorToast(errorMessage(completeError, "Failed to complete Spur session"));
+      showErrorToast(errorMessage(completeError, "Failed to close Spur session"));
       throw completeError;
     } finally {
       if (lifecycleRef.current.isCurrent(owner)) {
@@ -2642,17 +2703,20 @@ export function Dashboard() {
     const dialog = openPrAction;
     setOpenPrActionBusy(dialog);
     try {
-      // Clear only on a real completion: a second failure re-opens a dialog,
-      // and dismissing it here would drop the user back to a bare row.
-      const done =
+      const pending =
         dialog.action === "kill"
-          ? await handleKillSession(dialog.session, { prAction })
-          : await handleCompleteSession(dialog.session, { prAction, retry: true });
+          ? handleKillSession(dialog.session, { prAction })
+          : handleCompleteSession(dialog.session, { prAction });
+      if (prAction === "leave_open") {
+        setOpenPrAction((current) => (current === dialog ? null : current));
+        actionDialogs.closeRecover();
+      }
+      const done = await pending;
       if (done) {
         setOpenPrAction((current) => (current === dialog ? null : current));
       }
     } catch {
-      // handleCompleteSession already toasted; keep the dialog reachable.
+      // The lifecycle handler already toasted the error.
     } finally {
       setOpenPrActionBusy((current) => (current === dialog ? null : current));
     }
@@ -2666,7 +2730,7 @@ export function Dashboard() {
       const done =
         dialog.action === "kill"
           ? await handleKillSession(dialog.session, options)
-          : await handleCompleteSession(dialog.session, { ...options, retry: true });
+          : await handleCompleteSession(dialog.session, options);
       if (done) {
         setPrCheckUnavailable((current) => (current === dialog ? null : current));
       }
@@ -2807,9 +2871,9 @@ export function Dashboard() {
     <TagsContext.Provider value={tagsContextValue}>
       <div className="flex min-h-dvh flex-col">
         <header className="sticky top-0 z-40 border-b border-[var(--color-border-default)] bg-[var(--color-bg-base)]">
-          <div className="mx-auto flex min-h-10 max-w-[1500px] items-center gap-2.5 px-4 py-[7px] sm:px-5 lg:px-6">
+          <div className="mx-auto flex min-h-10 max-w-[1500px] items-center gap-2.5 px-2 py-[7px] sm:px-5 lg:px-6">
             <BrandGlyph />
-            <span className="hidden min-w-0 md:inline-flex">
+            <span className="inline-flex min-w-0">
               <ProjectMenu
                 activeProjectName={activeProjectName}
                 projects={filterProjectOptions}
@@ -2821,7 +2885,7 @@ export function Dashboard() {
             </span>
             <button
               aria-label="Filters"
-              className={`inline-flex h-7 shrink-0 items-center gap-[7px] border px-[9px] uppercase tracking-[0.08em] transition ${
+              className={`inline-flex h-7 shrink-0 items-center gap-[7px] border px-[9px] uppercase tracking-meta transition ${
                 activeFilterCount > 0
                   ? "border-[var(--color-accent)] text-[var(--color-accent)]"
                   : "border-[var(--color-border-default)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-strong)]"
@@ -2830,7 +2894,7 @@ export function Dashboard() {
               type="button"
             >
               <IconSliders />
-              <span className="hidden text-[10px] md:inline">Filters</span>
+              <span className="hidden text-label md:inline">Filters</span>
               {activeFilterCount > 0 ? (
                 <span className="min-w-4 border border-[var(--color-accent)] px-1 text-center font-bold tabular-nums">
                   {activeFilterCount}
@@ -2888,13 +2952,13 @@ export function Dashboard() {
               </div>
               {searchVoice.voiceError ? (
                 <div
-                  className="absolute left-0 top-full z-10 mt-1 w-full border border-[var(--color-chip-error-border)] bg-[var(--color-chip-error-bg)] px-2 py-1.5 text-[10px] text-[var(--color-chip-error-text)]"
+                  className="absolute left-0 top-full z-10 mt-1 w-full border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2 py-1.5 text-label text-[var(--color-status-error)]"
                   role="alert"
                 >
                   {searchVoice.voiceError}
                 </div>
               ) : searchVoice.recording || searchVoice.voiceBusy ? (
-                <div className="absolute left-0 top-full z-10 mt-1 px-2 text-[10px] text-[var(--color-text-tertiary)]">
+                <div className="absolute left-0 top-full z-10 mt-1 px-2 text-label text-[var(--color-text-tertiary)]">
                   <VoiceStatusHint voice={searchVoice} />
                 </div>
               ) : null}
@@ -2934,7 +2998,7 @@ export function Dashboard() {
         {isMobile && !spawnOpen && !terminalSession ? (
           <button
             aria-label="Spawn Session"
-            className="fixed bottom-[38px] right-3.5 z-[35] flex h-12 w-12 items-center justify-center rounded-[14px] border border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-text-inverse)] shadow-[0_6px_20px_var(--color-shadow-modal-lg)] transition hover:bg-[var(--color-accent-hover)]"
+            className="fixed bottom-[38px] right-3.5 z-[35] flex h-12 w-12 items-center justify-center border border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-text-inverse)] shadow-overlay transition hover:bg-[var(--color-accent-hover)]"
             onClick={openSpawnModal}
             type="button"
           >
@@ -2949,6 +3013,7 @@ export function Dashboard() {
             projects={filterProjectOptions}
           />
         ) : null}
+        {usageOpen ? <UsageModal onClose={() => setUsageOpen(false)} /> : null}
         {filtersOpen ? (
           <FiltersModal
             activeFilterCount={activeFilterCount}
@@ -2988,7 +3053,7 @@ export function Dashboard() {
             statusOptions={ATTENTION_ZONE_ORDER.map((level) => ({
               level,
               label: ATTENTION_LANE_META[level].label,
-              color: ATTENTION_LANE_META[level].color,
+              color: toneColor(ATTENTION_LANE_META[level].tone),
               icon: STATUS_LANE_ICONS[level],
               count: stats[level],
             }))}
@@ -3000,7 +3065,7 @@ export function Dashboard() {
           />
         ) : null}
 
-        <main className="mx-auto flex w-full max-w-[1500px] flex-1 flex-col px-4 py-4 pb-8 sm:px-5 lg:px-6">
+        <main className="mx-auto flex w-full max-w-[1500px] flex-1 flex-col px-2 py-4 pb-8 sm:px-5 lg:px-6">
           {newProjectOpen ? (
             <NewProjectModal
               displayName={newProjectDisplayName}
@@ -3104,6 +3169,7 @@ export function Dashboard() {
                       },
                     }
                   : {}),
+                auth: { value: spawnAuthAccountId, onChange: setSpawnAuthAccountId },
                 branch: {
                   value: spawnBranch,
                   onChange: (next) => {
@@ -3168,35 +3234,35 @@ export function Dashboard() {
                       </div>
                     ) : null}
                     {normalizedBranchPreview && normalizedBranchPreview !== spawnBranch ? (
-                      <p className="text-xs text-[var(--color-text-tertiary)]">
+                      <p className="text-[var(--color-text-tertiary)]">
                         will create {normalizedBranchPreview}
                       </p>
                     ) : null}
                     {branchExists && branchExists.exists && !branchExists.checkedOutAt ? (
-                      <p className="text-xs text-[var(--color-text-tertiary)]">
+                      <p className="text-[var(--color-text-tertiary)]">
                         branch already exists — will attach instead of creating new
                       </p>
                     ) : null}
                     {branchExists && branchExists.exists && branchExists.checkedOutAt ? (
-                      <div className="border border-[var(--color-chip-error-border)] bg-[var(--color-chip-error-bg)] px-2.5 py-1.5 text-xs text-[var(--color-chip-error-text)]">
+                      <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
                         already checked out in another worktree — spawn will fail; pick a different
                         name
                       </div>
                     ) : null}
                     {branchExists && !branchExists.exists && branchExists.remote ? (
-                      <p className="text-xs text-[var(--color-text-tertiary)]">
+                      <p className="text-[var(--color-text-tertiary)]">
                         exists on origin — will track it
                       </p>
                     ) : null}
                     {spawnWorkspaceModeAuto && spawnDefaults.error ? (
-                      <div className="flex flex-wrap items-center gap-2 border border-[var(--color-chip-error-border)] bg-[var(--color-chip-error-bg)] px-2.5 py-1.5 text-xs text-[var(--color-chip-error-text)]">
+                      <div className="flex flex-wrap items-center gap-2 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
                         <span>
                           couldn&apos;t resolve this project&apos;s workspace default:{" "}
                           {spawnDefaults.error}
                         </span>
                         <span className="flex gap-2">
                           <button
-                            className="border border-[var(--color-chip-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-chip-error-text)] transition hover:bg-[var(--color-chip-error-border)]/20"
+                            className="border border-[var(--color-status-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error-border)]/20"
                             onClick={() => {
                               setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
                               setSpawnWorkspaceMode("worktree");
@@ -3206,7 +3272,7 @@ export function Dashboard() {
                             Use worktree
                           </button>
                           <button
-                            className="border border-[var(--color-chip-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-chip-error-text)] transition hover:bg-[var(--color-chip-error-border)]/20"
+                            className="border border-[var(--color-status-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error-border)]/20"
                             onClick={() => {
                               setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
                               setSpawnWorkspaceMode("shared");
@@ -3219,7 +3285,7 @@ export function Dashboard() {
                       </div>
                     ) : null}
                     {spawnModelError ? (
-                      <div className="border border-[var(--color-chip-error-border)] bg-[var(--color-chip-error-bg)] px-2.5 py-1.5 text-xs text-[var(--color-chip-error-text)]">
+                      <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
                         couldn&apos;t load the model catalog: {spawnModelError}
                       </div>
                     ) : null}
@@ -3227,8 +3293,8 @@ export function Dashboard() {
                 ),
                 selfDestructSlot: spawnSelfDestruct ? (
                   <textarea
-                    aria-label="Self-destruct conditions"
-                    className={`min-h-20 w-full resize-y ${INPUT_CLASS}`}
+                    aria-label="Auto-close conditions"
+                    className={`min-h-20 w-full resize-y [--color-input-border:var(--color-text-secondary)] [--color-text-tertiary:var(--color-text-secondary)] ${INPUT_CLASS}`}
                     onChange={(event) => {
                       setSpawnSelfDestructConditions(event.target.value);
                     }}
@@ -3251,6 +3317,7 @@ export function Dashboard() {
               onAddFiles={addSpawnFiles}
               onAgentChange={(next) => {
                 setSpawnAgent(next);
+                setSpawnAuthAccountId(null);
                 setSpawnModel(null);
                 setSpawnReasoningIntent(initialReasoningIntent(false));
               }}
@@ -3296,6 +3363,8 @@ export function Dashboard() {
               voice={voice}
             />
           ) : null}
+
+          <AuthAlertsBanner />
 
           {loading ? <CenteredLoader className="flex-1" label="Loading dashboard" /> : null}
 
@@ -3367,7 +3436,7 @@ export function Dashboard() {
           ) : null}
         </main>
         <ToastViewport toasts={toasts} onDismiss={dismissToast} />
-        <StatusBar onOpenCron={() => setCronOpen(true)} />
+        <StatusBar onOpenCron={() => setCronOpen(true)} onOpenUsage={() => setUsageOpen(true)} />
       </div>
     </TagsContext.Provider>
   );

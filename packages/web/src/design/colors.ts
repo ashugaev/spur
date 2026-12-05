@@ -3,7 +3,7 @@
  * compiled at build time and the xterm terminal theme that consumes JS objects.
  *
  * Every value here mirrors a `--color-*` token declared in
- * `src/app/globals.css` under `@theme`. Keep the two files in sync.
+ * `src/design/tokens.css`. design-system.test.ts enforces the match.
  *
  * Components must not import literal colors. They reference the CSS variables
  * directly (e.g. `bg-[var(--color-bg-base)]`).
@@ -13,6 +13,8 @@ import type { ITheme } from "xterm";
 
 /** Mirrors `--color-bg-base`. Used by Next.js manifest / viewport / icon routes. */
 export const BG_BASE_HEX = "#0d0d0e";
+/** Mirrors --color-text-primary. Page icon artwork. */
+export const PAGE_ICON_FG_HEX = "#e1e1e1";
 
 /**
  * Brand spark glyph path, a 24-unit viewBox path. Shared between the header

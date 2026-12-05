@@ -1,12 +1,14 @@
+import { Buffer } from "node:buffer";
 import { createServer } from "node:http";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { platform } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { toCursorProjectPath } from "../../src/cursor-jsonl-state.js";
 import { cursorDeliveryInput, isCursorDeliveryId } from "../../src/agents/cursor-submit-ack.js";
-import { readEventLog, type SpurLogEntry } from "../../src/event-log.js";
+import { withSessionSlotInstructions } from "../../src/session-slots.js";
+import { readEventLog, sessionEventLogPath, type SpurLogEntry } from "../../src/event-log.js";
 import { readSession, writeSession } from "../../src/metadata.js";
 import { listProcesses, readProcessEnvValue } from "../../src/process-tree.js";
 import type {
@@ -21,6 +23,7 @@ import type {
 import { execFileAsync, findFreePort, pollUntil, processExists, sleep } from "../helpers/common.js";
 import {
   CLI_PATH,
+  FAKE_CODEX_PREFLIGHT_LOG,
   captureTmuxPane,
   createGitRepo,
   createRuntimeTestContext,
@@ -742,7 +745,9 @@ describe.skipIf(!tmuxOk)("Spur CLI lifecycle (runtime)", () => {
       });
       const configPath = await context.writeConfig("auto.yaml", baseConfig(context, sessionPrefix));
 
-      const { stdout } = await context.execCli(["--config", configPath, command, "--json"]);
+      const { stdout } = await context.execCli(["--config", configPath, command, "--json"], {
+        env: { SPUR_DISABLE_AUTOSTART: "0" },
+      });
       const sessions = JSON.parse(stdout) as SessionView[];
       const info = await context.fetchJson<RuntimeInfo>("/info");
       currentActiveContext().daemonPid = info.pid;
@@ -1229,7 +1234,11 @@ describe.skipIf(!tmuxOk)("Spur CLI lifecycle (runtime)", () => {
     currentActiveContext().daemonPid = daemon.info.pid;
 
     const restarted = JSON.parse(
-      (await context.execCli(["--config", configPath, "daemon", "restart", "--json"])).stdout,
+      (
+        await context.execCli(["--config", configPath, "daemon", "restart", "--json"], {
+          env: { SPUR_DISABLE_AUTOSTART: "0" },
+        })
+      ).stdout,
     ) as {
       baseUrl: string;
       previousPid?: number;
@@ -1353,8 +1362,11 @@ projects:
       expect(extraSpawn.project).toBe("web");
 
       const restarted = JSON.parse(
-        (await context.execCli(["--config", extraConfigPath, "daemon", "restart", "--json"]))
-          .stdout,
+        (
+          await context.execCli(["--config", extraConfigPath, "daemon", "restart", "--json"], {
+            env: { SPUR_DISABLE_AUTOSTART: "0" },
+          })
+        ).stdout,
       ) as {
         restarted: boolean;
         runtime?: RuntimeInfo;
@@ -1921,8 +1933,11 @@ projects:
         const deliveredPrompt = submittedText?.split("\n\nSession metadata:\n")[0];
         const deliveryId = deliveredPrompt?.match(/^\[Spur delivery: ([^\]]+)\]\n\n/)?.[1];
         if (!isCursorDeliveryId(deliveryId)) throw new Error("Missing valid Cursor delivery ID");
+        const expectedPrompt = withSessionSlotInstructions("runtime preflight prompt for cursor");
+        const metadataStart = expectedPrompt.indexOf("\n\nSession metadata:\n");
+        expect(metadataStart).toBeGreaterThan(0);
         expect(deliveredPrompt).toBe(
-          cursorDeliveryInput(deliveryId, "runtime preflight prompt for cursor"),
+          cursorDeliveryInput(deliveryId, expectedPrompt.slice(0, metadataStart)),
         );
       }
     },
@@ -2080,18 +2095,43 @@ projects:
       const daemon = await context.startDaemon(configPath);
       currentActiveContext().daemonPid = daemon.info.pid;
 
-      await expect(
-        context.execCli([
-          "--config",
-          configPath,
-          "spawn",
-          "api",
-          `runtime empty preflight prompt for ${agent}`,
-          "--agent",
-          agent,
-          "--json",
-        ]),
-      ).rejects.toThrow("Spawn preflight failed after 3 attempts");
+      try {
+        await expect(
+          context.execCli([
+            "--config",
+            configPath,
+            "spawn",
+            "api",
+            `runtime empty preflight prompt for ${agent}`,
+            "--agent",
+            agent,
+            "--json",
+          ]),
+        ).rejects.toThrow("Spawn preflight failed after 3 attempts");
+      } catch (cause) {
+        if (agent !== "codex") throw cause;
+        let diagnostic: string;
+        try {
+          const file = await open(join(context.agentLogDir, FAKE_CODEX_PREFLIGHT_LOG), "r");
+          try {
+            const buffer = Buffer.alloc(4096);
+            const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+            diagnostic = buffer.subarray(0, bytesRead).toString("utf8") || "empty";
+            if (bytesRead === buffer.length) diagnostic += "\n[limited to 4096 bytes]";
+          } finally {
+            await file.close();
+          }
+        } catch (error) {
+          diagnostic =
+            error !== null &&
+            typeof error === "object" &&
+            "code" in error &&
+            error.code === "ENOENT"
+              ? "absent"
+              : "unreadable";
+        }
+        throw new Error(`Fake Codex preflight dispatch diagnostics: ${diagnostic}`, { cause });
+      }
     },
   );
 
@@ -2134,7 +2174,9 @@ projects:
         ]),
       ).rejects.toMatchObject({
         stderr: expect.stringContaining(
-          `branch "${occupiedBranch}" is already checked out in worktree ${occupiedWorktreePath}`,
+          JSON.stringify({
+            error: `branch "${occupiedBranch}" is already checked out in worktree ${occupiedWorktreePath}`,
+          }),
         ),
       });
     } finally {
@@ -2928,8 +2970,7 @@ projects:
 
     await pollUntil(async () => captureTmuxPane(controllerSessionName), {
       timeoutMs: 15_000,
-      accept: (value) =>
-        value.includes(`Completed ${spawned.id}.`) && value.includes("No sessions."),
+      accept: (value) => value.includes(`Closed ${spawned.id}.`) && value.includes("No sessions."),
     });
 
     const listed = await pollUntil(
@@ -4439,7 +4480,7 @@ projects:
     });
 
     expect(detachedPane).toContain(
-      "Enter attach  l logs  p pause  c complete  r restore  k kill  Ctrl+G detach  Esc quit",
+      "Enter attach  l logs  p pause  c close  r restore  k kill  Ctrl+G detach  Esc quit",
     );
   });
 
@@ -4456,6 +4497,55 @@ projects:
     });
     expect(result.spawned.agent).toBe("claude");
     expect(result.pane).not.toContain("This session was restored after the agent exited.");
+  });
+
+  it("keeps a TTY list controller from forking a daemon after the test daemon stops", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-tty-orphan-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({ HOME: context.env.HOME, PATH: context.env.PATH });
+    const configPath = await context.writeConfig(
+      "tty-orphan.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+
+    const controllerSessionName = `${sessionPrefix}-ui`;
+    currentActiveContext().controllerSessionName = controllerSessionName;
+    await createTmuxSession({
+      sessionName: controllerSessionName,
+      cwd: context.rootDir,
+      command: `${process.execPath} ${CLI_PATH} --config ${configPath} list`,
+      env: { HOME: context.env.HOME, PATH: context.env.PATH },
+    });
+    await pollUntil(async () => captureTmuxPane(controllerSessionName), {
+      timeoutMs: 15_000,
+      accept: (value) => value.includes("Sessions"),
+    });
+
+    await stopDaemonByPid(daemon.info.pid);
+    delete currentActiveContext().daemonPid;
+
+    // The list refreshes every 2s; either it reports the unreachable daemon
+    // or it has forked a replacement that now answers on the port.
+    const outcome = await pollUntil(
+      async (): Promise<{ kind: "refused" } | { kind: "forked"; pid: number } | null> => {
+        if ((await captureTmuxPane(controllerSessionName)).includes("SPUR_DISABLE_AUTOSTART=1")) {
+          return { kind: "refused" };
+        }
+        try {
+          const info = await context.fetchJson<RuntimeInfo>("/info");
+          return { kind: "forked", pid: info.pid };
+        } catch {
+          return null;
+        }
+      },
+      { timeoutMs: 15_000, accept: (value) => value !== null },
+    );
+    if (outcome?.kind === "forked") currentActiveContext().daemonPid = outcome.pid;
+    expect(outcome?.kind).toBe("refused");
   });
 
   it("restores a codex session through the native resume command", async () => {
@@ -6125,10 +6215,230 @@ projects:
 
     const devSessionName = `${first.id}--dev`;
 
-    await pollUntil(() => tmuxSessionExists(devSessionName), {
-      timeoutMs: 15_000,
-      accept: (v) => v === true,
-    });
+    try {
+      await pollUntil(() => tmuxSessionExists(devSessionName), {
+        timeoutMs: 15_000,
+        accept: (v) => v === true,
+      });
+    } catch (error) {
+      try {
+        const deadline = Date.now() + 1_000;
+        const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+        const readEvents = async () => {
+          if (signal.aborted || Date.now() >= deadline) return { status: "deadline-expired" };
+          try {
+            const file = await open(
+              sessionEventLogPath(context.dataDir, first.id),
+              constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+            );
+            try {
+              if (!(await file.stat()).isFile()) return { status: "nonregular" };
+              if (signal.aborted || Date.now() >= deadline) return { status: "deadline-expired" };
+              const chunks: Buffer[] = [];
+              const stream = file.createReadStream({
+                start: 0,
+                end: 65_536,
+                autoClose: false,
+                signal,
+              });
+              const closed = new Promise<void>((resolve) => stream.once("close", () => resolve()));
+              try {
+                for await (const chunk of stream) {
+                  if (!Buffer.isBuffer(chunk)) return { status: "invalid" };
+                  chunks.push(chunk);
+                }
+              } finally {
+                try {
+                  stream.destroy();
+                } finally {
+                  await closed;
+                }
+              }
+              const raw = Buffer.concat(chunks);
+              const text = raw.subarray(0, 65_536).toString("utf8");
+              const lines = text
+                .slice(0, text.lastIndexOf("\n") + 1)
+                .split("\n")
+                .slice(0, -1);
+              let invalidLines = 0;
+              const events: Array<{
+                ordinal: number;
+                event: string;
+                sidecar?: string;
+                reason: "port_conflict" | "redacted";
+                expectedTmuxMatch?: boolean;
+              }> = [];
+              for (const [index, line] of lines.entries()) {
+                let entry: unknown;
+                try {
+                  entry = JSON.parse(line);
+                } catch {
+                  invalidLines += 1;
+                  continue;
+                }
+                if (
+                  typeof entry !== "object" ||
+                  entry === null ||
+                  !("sessionId" in entry) ||
+                  entry.sessionId !== first.id ||
+                  !("event" in entry) ||
+                  typeof entry.event !== "string" ||
+                  ![
+                    "session.sidecar.start_rejected",
+                    "session.sidecar.autostart.failed",
+                    "session.sidecar.started",
+                    "session.spawn.completed",
+                  ].includes(entry.event)
+                ) {
+                  continue;
+                }
+                const details =
+                  "details" in entry && typeof entry.details === "object" && entry.details !== null
+                    ? entry.details
+                    : undefined;
+                if (entry.event === "session.sidecar.autostart.failed") {
+                  if (
+                    !("message" in entry) ||
+                    typeof entry.message !== "string" ||
+                    !entry.message.startsWith(`Auto-start sidecar dev failed for ${first.id}: `)
+                  ) {
+                    continue;
+                  }
+                } else if (
+                  entry.event !== "session.spawn.completed" &&
+                  (!details || !("sidecarName" in details) || details.sidecarName !== "dev")
+                ) {
+                  continue;
+                }
+                events.push({
+                  ordinal: index + 1,
+                  event: entry.event,
+                  ...(entry.event === "session.spawn.completed" ? {} : { sidecar: "dev" }),
+                  reason:
+                    details && "reason" in details && details.reason === "port_conflict"
+                      ? "port_conflict"
+                      : "redacted",
+                  ...(entry.event === "session.sidecar.started" &&
+                  details &&
+                  "tmuxSession" in details &&
+                  typeof details.tmuxSession === "string"
+                    ? { expectedTmuxMatch: details.tmuxSession === devSessionName }
+                    : {}),
+                });
+                if (events.length > 16) events.shift();
+              }
+              return {
+                status: "ok",
+                bytesRead: raw.length,
+                truncated: raw.length > 65_536,
+                incomplete: text.length > 0 && !text.endsWith("\n"),
+                invalidLines,
+                events,
+              };
+            } finally {
+              await file.close();
+            }
+          } catch (readError) {
+            return {
+              status: signal.aborted
+                ? "timeout"
+                : typeof readError === "object" && readError !== null && "code" in readError
+                  ? readError.code === "ENOENT"
+                    ? "missing"
+                    : readError.code === "ELOOP"
+                      ? "symlink"
+                      : "unavailable"
+                  : "unavailable",
+            };
+          }
+        };
+        const probeTmux = async () => {
+          const remaining = deadline - Date.now();
+          if (signal.aborted || remaining <= 0) return { status: "deadline-expired" };
+          const command = execFileAsync(
+            "tmux",
+            ["-L", context.tmuxSocketName, "has-session", "-t", devSessionName],
+            { signal, timeout: remaining, killSignal: "SIGKILL", maxBuffer: 1_024 },
+          );
+          const closed = new Promise<void>((resolve) =>
+            command.child.once("close", () => resolve()),
+          );
+          let status: number | "unavailable" = 0;
+          let code = "other";
+          let killed = false;
+          let stderr = "";
+          let overflow = false;
+          try {
+            stderr = (await command).stderr;
+          } catch (probeError) {
+            status = "unavailable";
+            if (typeof probeError === "object" && probeError !== null) {
+              if ("code" in probeError) {
+                if (
+                  typeof probeError.code === "number" &&
+                  Number.isInteger(probeError.code) &&
+                  probeError.code >= 0 &&
+                  probeError.code <= 255
+                ) {
+                  status = probeError.code;
+                }
+                if (
+                  probeError.code === "ETIMEDOUT" ||
+                  probeError.code === "ABORT_ERR" ||
+                  probeError.code === "ENOENT"
+                ) {
+                  code = probeError.code;
+                }
+                overflow = probeError.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+              }
+              killed = "killed" in probeError && probeError.killed === true;
+              if ("stderr" in probeError && typeof probeError.stderr === "string") {
+                stderr = probeError.stderr;
+              }
+            }
+          } finally {
+            await closed;
+          }
+          const bytes = Buffer.byteLength(stderr);
+          return {
+            target: "first--dev",
+            status,
+            code,
+            killed,
+            stderr:
+              stderr.length === 0
+                ? "empty"
+                : stderr.startsWith("can't find session:")
+                  ? "missing-session"
+                  : stderr.startsWith("no server running on ")
+                    ? "missing-server"
+                    : stderr.startsWith("error connecting to ")
+                      ? "connect-failed"
+                      : "other-redacted",
+            stderrByteLength: Math.min(bytes, 1_024),
+            overflow: overflow || bytes > 1_024,
+          };
+        };
+        const [events, probe] = await Promise.allSettled([readEvents(), probeTmux()]);
+        const output = `[runtime-sidecar-startup] ${JSON.stringify({
+          session: "first",
+          events: events.status === "fulfilled" ? events.value : { status: "unavailable" },
+          probe: probe.status === "fulfilled" ? probe.value : { status: "unavailable" },
+        })}`;
+        console.error(
+          Buffer.byteLength(output) <= 8_192
+            ? output
+            : "[runtime-sidecar-startup] diagnostic-output-too-large",
+        );
+      } catch {
+        try {
+          console.error("[runtime-sidecar-startup] unavailable");
+        } catch {
+          // Preserve the original poll error if fallback emission also fails.
+        }
+      }
+      throw error;
+    }
 
     const paused = JSON.parse(
       (await context.execCli(["--config", configPath, "pause", first.id, "--json"])).stdout,

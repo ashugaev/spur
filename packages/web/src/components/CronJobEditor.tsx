@@ -12,7 +12,12 @@ import {
   type CronJobEditIdentity,
 } from "@/lib/cron-jobs";
 import { PROVIDER_REASONING_EFFORTS } from "@/lib/reasoning-effort";
-import type { CronJobEditBlock, CronJobEditDraft, CronJobEditUpdate } from "@/lib/types";
+import type {
+  CronJobEditBlock,
+  CronJobEditDraft,
+  CronJobEditResult,
+  CronJobEditUpdate,
+} from "@/lib/types";
 
 type EditorState =
   | { status: "loading" }
@@ -25,8 +30,22 @@ type EditorState =
       errorField?: string;
       conflict: boolean;
       saving: boolean;
-      saved: boolean;
+      activation: CronJobEditResult["activation"] | null;
     };
+
+const ACTIVATION_FEEDBACK: Record<CronJobEditResult["activation"], { text: string; tone: string }> =
+  {
+    applied: {
+      text: "Saved and applied.",
+      tone: "border-[var(--color-status-ready)] text-[var(--color-status-ready)]",
+    },
+    failed: {
+      text: "Saved to YAML. Not applied: reload failed. Restart the daemon to apply.",
+      tone: "border-[var(--color-status-error)] text-[var(--color-status-error)]",
+    },
+  };
+const ERROR_TONE = "border-[var(--color-status-error)] text-[var(--color-status-error)]";
+const CONFLICT_TONE = "border-[var(--color-status-attention)] text-[var(--color-status-attention)]";
 
 const BUTTON_CLASS =
   "border border-[var(--color-border-default)] px-2 py-1.5 font-bold uppercase text-[var(--color-text-primary)] outline-none transition hover:border-[var(--color-accent)] focus-visible:border-[var(--color-accent)] disabled:opacity-50";
@@ -58,7 +77,7 @@ export function CronJobEditor({
     JSON.stringify(state.values) !== JSON.stringify(editableValues(state.original));
   const feedback =
     state.status === "ready"
-      ? (state.error ?? (state.saved ? "Saved to YAML. Pending activation." : null))
+      ? (state.error ?? (state.activation ? ACTIVATION_FEEDBACK[state.activation].text : null))
       : null;
 
   useEffect(() => {
@@ -74,7 +93,7 @@ export function CronJobEditor({
           error: null,
           conflict: false,
           saving: false,
-          saved: false,
+          activation: null,
         });
       },
       (error: unknown) => {
@@ -117,7 +136,7 @@ export function CronJobEditor({
             values,
             error: current.conflict ? current.error : null,
             errorField: undefined,
-            saved: false,
+            activation: null,
           }
         : current,
     );
@@ -146,7 +165,7 @@ export function CronJobEditor({
         error: null,
         conflict: false,
         saving: false,
-        saved: true,
+        activation: draft.activation,
       });
       onSaved();
     } catch (error) {
@@ -189,7 +208,7 @@ export function CronJobEditor({
           className="min-w-0 flex-1 truncate font-bold text-[var(--color-text-primary)]"
           id="cron-modal-title"
         >
-          <span className="uppercase tracking-[0.1em]">Cron</span> / {identity.triggerId}
+          <span className="uppercase tracking-label">Cron</span> / {identity.triggerId}
         </h2>
         <button
           aria-label="Close cron editor"
@@ -233,9 +252,9 @@ export function CronJobEditor({
           </p>
           {feedback ? (
             <div
-              className={`flex flex-col gap-2 border p-2 ${state.conflict || state.saved ? "border-[var(--color-status-attention)] text-[var(--color-status-attention)]" : "border-[var(--color-status-error)] text-[var(--color-status-error)]"}`}
+              className={`flex flex-col gap-2 border p-2 ${state.conflict ? CONFLICT_TONE : state.error || !state.activation ? ERROR_TONE : ACTIVATION_FEEDBACK[state.activation].tone}`}
               ref={feedbackRef}
-              role={state.error ? "alert" : "status"}
+              role={state.error || state.activation === "failed" ? "alert" : "status"}
               tabIndex={-1}
             >
               <span>{feedback}</span>
@@ -258,7 +277,7 @@ export function CronJobEditor({
           ) : null}
           <fieldset className="flex min-w-0 flex-col gap-4" disabled={state.saving}>
             <label className={LABEL_CLASS}>
-              <span className="uppercase tracking-[0.1em]">Schedule</span>
+              <span className="uppercase tracking-label">Schedule</span>
               <input
                 aria-invalid={state.errorField === "schedule" || undefined}
                 className={`${INPUT_CLASS} w-full font-mono`}
@@ -277,12 +296,12 @@ export function CronJobEditor({
                 className="flex min-w-0 flex-col gap-3 border-t border-[var(--color-border-subtle)] pt-3"
                 key={index}
               >
-                <h3 className="uppercase tracking-[0.1em] text-[var(--color-text-secondary)]">
+                <h3 className="uppercase tracking-label text-[var(--color-text-secondary)]">
                   Block {index + 1}
                 </h3>
                 <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-3">
                   <label className={LABEL_CLASS}>
-                    <span className="uppercase tracking-[0.1em]">Agent</span>
+                    <span className="uppercase tracking-label">Agent</span>
                     <select
                       aria-label={`Block ${index + 1} agent`}
                       className={`${INPUT_CLASS} w-full`}
@@ -303,7 +322,7 @@ export function CronJobEditor({
                     </select>
                   </label>
                   <label className={LABEL_CLASS}>
-                    <span className="uppercase tracking-[0.1em]">Model</span>
+                    <span className="uppercase tracking-label">Model</span>
                     <input
                       aria-label={`Block ${index + 1} model`}
                       className={`${INPUT_CLASS} w-full`}
@@ -315,7 +334,7 @@ export function CronJobEditor({
                     />
                   </label>
                   <label className={LABEL_CLASS}>
-                    <span className="uppercase tracking-[0.1em]">Effort</span>
+                    <span className="uppercase tracking-label">Effort</span>
                     <select
                       aria-label={`Block ${index + 1} effort`}
                       className={`${INPUT_CLASS} w-full`}
@@ -344,7 +363,7 @@ export function CronJobEditor({
                   </p>
                 ) : null}
                 <label className={LABEL_CLASS}>
-                  <span className="uppercase tracking-[0.1em]">Prompt</span>
+                  <span className="uppercase tracking-label">Prompt</span>
                   <textarea
                     aria-label={`Block ${index + 1} prompt`}
                     aria-invalid={state.errorField === `blocks[${index}].prompt` || undefined}
@@ -358,8 +377,7 @@ export function CronJobEditor({
             ))}
           </fieldset>
           <p className="text-[var(--color-text-secondary)]">
-            Saves YAML only. Running jobs keep their loaded settings until config is reloaded or the
-            daemon restarts.
+            Saving applies the change from the next scheduled run.
           </p>
           <div className="flex justify-end gap-2">
             <button
@@ -373,7 +391,7 @@ export function CronJobEditor({
             <button
               aria-busy={state.saving || undefined}
               aria-label={state.saving ? "Saving YAML" : undefined}
-              className="bg-[var(--color-accent)] px-2 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] outline-none transition hover:bg-[var(--color-accent-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-60"
+              className="bg-[var(--color-accent)] px-2 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] outline-none transition hover:bg-[var(--color-accent-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-50"
               disabled={state.saving || state.conflict || !dirty || invalid}
               type="submit"
             >
