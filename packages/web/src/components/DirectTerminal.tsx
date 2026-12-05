@@ -15,6 +15,7 @@ import { StopSquareIcon, VoiceConfirmModal, VoiceControls } from "@/components/V
 import "xterm/css/xterm.css";
 import type { FitAddon as FitAddonType } from "@xterm/addon-fit";
 import type { Terminal as TerminalType } from "xterm";
+import { SAFE_GAP_X_CLASS } from "@/design/classes";
 import { getTerminalTheme } from "@/design/colors";
 import { cn } from "@/lib/cn";
 import { getAgentHotkeys } from "@/lib/agent-hotkeys";
@@ -1035,7 +1036,10 @@ export function DirectTerminal({
       ) : null}
 
       <div
-        className="shrink-0 border-t border-[var(--color-border-default)] bg-[var(--color-bg-base)] py-1.5 pl-[max(0.5rem,env(safe-area-inset-left),env(safe-area-inset-bottom))] pr-[max(0.5rem,env(safe-area-inset-right),env(safe-area-inset-bottom))]"
+        className={cn(
+          "shrink-0 border-t border-[var(--color-border-default)] bg-[var(--color-bg-base)] py-1.5",
+          SAFE_GAP_X_CLASS,
+        )}
         data-testid="direct-terminal-controls"
       >
         <div className="flex flex-wrap items-center gap-1 sm:flex-nowrap">

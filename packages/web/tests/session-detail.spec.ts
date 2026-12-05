@@ -201,6 +201,10 @@ async function openTitleMenu(page: Page): Promise<void> {
   await clickSessionAction(page, "Rename");
 }
 
+async function revealDetails(page: Page, name: "Task & Handoff" | "Runtime & Access") {
+  await page.getByText(name, { exact: true }).click();
+}
+
 function mockSessionDetail(page: Page, session: ReturnType<typeof makeWorkingSession>) {
   return page.route(`**/api/sessions/${session.id}`, (route) => {
     void route.fulfill({
@@ -399,15 +403,15 @@ test.describe("S1: Session detail header", () => {
       await page.setViewportSize(viewport);
       const center = await page.evaluate(() => {
         const mark = document.querySelector(".loader-centered-mark")?.getBoundingClientRect();
-        const back = document.querySelector("main > a")?.getBoundingClientRect();
+        const header = document.querySelector("main > header")?.getBoundingClientRect();
         const main = document.querySelector("main");
-        if (!mark || !back || !main) return null;
+        if (!mark || !header || !main) return null;
         const paddingBottom = Number.parseFloat(getComputedStyle(main).paddingBottom);
         return {
           actualX: mark.left + mark.width / 2,
           actualY: mark.top + mark.height / 2,
           expectedX: window.innerWidth / 2,
-          expectedY: (back.bottom + window.innerHeight - paddingBottom) / 2,
+          expectedY: (header.bottom + window.innerHeight - paddingBottom) / 2,
         };
       });
       expect(center).not.toBeNull();
@@ -417,7 +421,9 @@ test.describe("S1: Session detail header", () => {
     await page.screenshot({ path: testInfo.outputPath("session-loading.png") });
     releaseSession?.();
     await expect(loader).toHaveCount(0);
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    await expect(
+      page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link"),
+    ).toBeVisible();
   });
 
   test("missing session shows an inline error instead of hanging", async ({ page }) => {
@@ -467,14 +473,25 @@ test.describe("S1: Session detail header", () => {
 
     ready = true;
     await expect(card).toHaveCount(0, { timeout: 8000 });
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    await expect(
+      page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link"),
+    ).toBeVisible();
   });
 
-  test("back link visible", async ({ page }) => {
+  test("project navigation stays visible on desktop and phone", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s1-1" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+    await expect(breadcrumb.getByRole("link", { name: session.project })).toHaveAttribute(
+      "href",
+      "/",
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(breadcrumb.getByRole("link", { name: "Back to project" })).toHaveAttribute(
+      "href",
+      "/",
+    );
   });
 
   test("checkout group hides completed agents until ellipsis and never shows killed agents", async ({
@@ -933,6 +950,7 @@ test.describe("S1: Session detail header", () => {
     const wake = page.getByRole("banner").getByRole("button", { name: "Interval wake scheduled" });
     await expect(wake).toBeVisible();
     await expect(wake).toContainText(/in \d+m/);
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Wake interval")).toBeVisible();
     await expect(page.getByText("5m").first()).toBeVisible();
     await expect(page.getByText("Wake stop condition")).toBeVisible();
@@ -956,6 +974,7 @@ test.describe("S1: Session detail header", () => {
     const wake = page.getByRole("banner").getByRole("button", { name: "Daily wake scheduled" });
     await expect(wake).toBeVisible();
     await expect(wake).toContainText(/in \d+m/);
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Wake daily at")).toBeVisible();
     await expect(page.getByText("09:00, 17:00").first()).toBeVisible();
     await expect(page.getByText("Wake stop condition")).toBeVisible();
@@ -1084,6 +1103,7 @@ test.describe("S1: Session detail header", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Task & Handoff");
     await page.getByRole("button", { name: "Copy task" }).click();
 
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(prompt);
@@ -1172,6 +1192,7 @@ test.describe("Spur ToDo audit", () => {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);
+    await page.getByText("All tasks & history", { exact: true }).click();
     const toggle = page.getByRole("button", { name: /Implement native ToDo/ });
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await toggle.click();
@@ -1224,6 +1245,7 @@ test.describe("Spur ToDo audit", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await page.getByText("All tasks & history", { exact: true }).click();
     const toggle = page.getByRole("button", { name: new RegExp(longToken.slice(0, 30)) });
     await expect(toggle).toBeVisible();
     const textSpan = toggle.getByText(longToken, { exact: true });
@@ -1265,6 +1287,57 @@ test.describe("Spur ToDo audit", () => {
 
 // S2: Actions bar
 test.describe("S2: Actions bar", () => {
+  for (const width of [1440, 390]) {
+    test(`compact layout keeps details folded and actions reachable at ${width}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 900 });
+      const session = makeWorkingSession({
+        id: `detail-compact-${width}`,
+        prompt: "Compact layout\n\nTask details stay available on demand.",
+        error: "A visible session error",
+      });
+      await mockSessionDetail(page, session);
+      await mockSessionConversationPayload(page, session.id, {
+        messages: [{ role: "assistant", text: "Conversation stays first.", timestampMs: 1 }],
+        durationMs: 1_000,
+        state: "waiting",
+      });
+      await mockTerminalWebSocket(page);
+      await page.goto(`/sessions/${session.id}`);
+
+      await expect(page.getByText("Conversation stays first.")).toBeVisible();
+      await expect(page.getByText("A visible session error")).toBeVisible();
+      for (const name of ["Task & Handoff", "Runtime & Access"] as const) {
+        await expect(page.getByText(name, { exact: true }).locator("..")).toHaveJSProperty(
+          "open",
+          false,
+        );
+      }
+      await expect(page.getByRole("button", { name: "Copy task" })).toBeHidden();
+      const more = page.getByRole("button", { name: "More session actions" });
+      await more.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("menu", { name: "More session actions" })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Logs", exact: true })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("menu", { name: "More session actions" })).toHaveCount(0);
+      await expect(more).toBeFocused();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      ).toBe(true);
+
+      await revealDetails(page, "Task & Handoff");
+      await expect(page.getByRole("button", { name: "Copy task" })).toBeVisible();
+      await revealDetails(page, "Runtime & Access");
+      await expect(page.getByText("Worktree path")).toBeVisible();
+      await page.getByRole("button", { name: "Terminal", exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
+      await page.getByRole("button", { name: /close terminal/i }).click();
+      await expect(page).not.toHaveURL(/terminal=/);
+    });
+  }
+
   test("Terminal button visible when session is attachable", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-1" });
     await mockSessionDetail(page, session);
@@ -2191,6 +2264,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Workspace Access")).toBeVisible();
     await expect(page.getByRole("link", { name: /^open web ide$/i })).toHaveAttribute(
       "href",
@@ -4904,6 +4978,7 @@ test.describe("S5: Runtime sidebar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Created")).toBeVisible();
     await expect(page.getByText("Last activity")).toBeVisible();
   });
@@ -4916,6 +4991,7 @@ test.describe("S5: Runtime sidebar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Worktree path")).toBeVisible();
     await expect(page.getByText(/worktrees\/detail-s5-2/)).toBeVisible();
   });
@@ -4926,7 +5002,7 @@ test.describe("S5: Runtime sidebar", () => {
       const artifacts = process.env.SPUR_SESSION_ARTIFACTS_DIR;
       if (!artifacts) return;
       mkdirSync(join(artifacts, "token-count"), { recursive: true });
-      await page.getByRole("heading", { name: "Runtime" }).scrollIntoViewIfNeeded();
+      await page.getByText("Runtime & Access", { exact: true }).scrollIntoViewIfNeeded();
       const card = page.getByRole("tooltip");
       if (await card.isVisible()) {
         await expect
@@ -5052,9 +5128,11 @@ test.describe("S5: Runtime sidebar", () => {
     for (const session of sessions) await mockSessionDetail(page, session);
 
     await page.goto("/sessions/detail-s5-token-waiting");
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByLabel("Tokens: unavailable")).toHaveText("—");
     await capture("idle");
     await page.goto("/sessions/detail-s5-token-available");
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("1.2K / 2K")).toBeVisible();
     await page.getByLabel("Tokens: 1,234").focus();
     await expect(page.getByRole("tooltip")).toContainText("Cache read");
@@ -5067,11 +5145,14 @@ test.describe("S5: Runtime sidebar", () => {
     await capture("available-mobile");
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/sessions/detail-s5-cursor-measured");
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("100", { exact: true })).toBeVisible();
     await page.goto("/sessions/detail-s5-token-unavailable");
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByLabel("Tokens: unavailable")).toHaveText("—");
     await capture("unavailable");
     await page.goto("/sessions/detail-s5-token-exhausted");
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("2K / 2K")).toBeVisible();
     await page.getByLabel("Tokens: 2,000").focus();
     await capture("budget-hit");
@@ -5079,10 +5160,12 @@ test.describe("S5: Runtime sidebar", () => {
     await expect(page.getByText("Not accepting input. Restore to continue.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Restore" })).toHaveCount(0);
     await page.goto("/sessions/detail-s5-main-only-exhausted");
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("100 / 100")).toBeVisible();
     await expect(page.getByText("Not accepting input. Token budget limit hit.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Restore" })).toHaveCount(0);
     await page.goto("/sessions/detail-s5-token-warn-only");
+    await revealDetails(page, "Runtime & Access");
     const warnOnlyCount = page.getByLabel("Tokens: 100", { exact: true });
     await expect(warnOnlyCount).toHaveAttribute("style", /--color-status-error/);
     await expect(warnOnlyCount).toHaveClass(/font-bold/);
@@ -5130,7 +5213,8 @@ test.describe("S5: Runtime sidebar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    const runtime = page.getByRole("heading", { name: "Runtime" }).locator("..");
+    await revealDetails(page, "Runtime & Access");
+    const runtime = page.getByText("Runtime & Access", { exact: true }).locator("..");
     await expect(runtime.locator("dt", { hasText: /^Tokens$/ })).toHaveCount(1);
     await expect(runtime.getByText("≥100 / 100")).toBeVisible();
     await runtime.getByLabel("Tokens: at least 100").hover();
@@ -5312,6 +5396,7 @@ test.describe("S5: Runtime sidebar", () => {
       release?.();
       await expect(page.getByText(/^starting$/i)).toHaveCount(0);
       await expect(page.getByText(/^working$/i)).toBeVisible();
+      await revealDetails(page, "Runtime & Access");
       await expect(page.getByText("100 / 100")).toBeVisible();
       await expect(page.getByPlaceholder("Message...")).toBeEnabled();
       await page.getByLabel("Tokens: 100", { exact: true }).focus();
@@ -5347,6 +5432,7 @@ test.describe("S5: Runtime sidebar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Runtime & Access");
     await page.getByLabel("Tokens: at least 20").focus();
     await expect(page.getByText("Budget not enforced · earlier usage unknown")).toBeVisible();
     await expect(page.getByRole("button", { name: "Restore" })).toBeVisible();
@@ -5385,6 +5471,7 @@ test.describe("S5: Runtime sidebar", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await revealDetails(page, "Runtime & Access");
     const count = page.getByLabel("Tokens: at least 20");
     await expect(count).toHaveText("≥20 / 100");
     await count.focus();
@@ -5463,6 +5550,7 @@ test.describe("S5: Runtime sidebar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Cursor", { exact: true })).toBeVisible();
     await expect(
       page.getByText("cursor --remote ssh-remote+100.80.107.19 /tmp/worktrees/detail-s5-3"),
@@ -5484,6 +5572,7 @@ test.describe("S5: Runtime sidebar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await revealDetails(page, "Runtime & Access");
     await page.getByRole("button", { name: /^copy cursor$/i }).click();
 
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);

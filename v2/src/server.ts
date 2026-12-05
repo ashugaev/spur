@@ -2548,7 +2548,13 @@ export async function startServer(
 
       const sourceInfoSessionId = path.match(/^\/sessions\/([^/]+)\/source-info$/)?.[1];
       if (method === "GET" && sourceInfoSessionId) {
-        sendJson(response, 200, service.sourceInfo(sourceInfoSessionId));
+        sendJson(
+          response,
+          200,
+          url.searchParams.get("diagnostics") === "1"
+            ? service.sourceInfoDiagnostics(sourceInfoSessionId)
+            : service.sourceInfo(sourceInfoSessionId),
+        );
         return;
       }
 

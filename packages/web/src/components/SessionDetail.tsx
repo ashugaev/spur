@@ -60,7 +60,12 @@ import { Spinner } from "@/components/icons/Spinner";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { SessionTodo } from "@/components/SessionTodo";
-import { FOCUS_RING_CLASS, HARD_WRAP_TEXT_CLASS, INPUT_CLASS } from "@/design/classes";
+import {
+  FOCUS_RING_CLASS,
+  HARD_WRAP_TEXT_CLASS,
+  ICON_BUTTON_CLASS,
+  INPUT_CLASS,
+} from "@/design/classes";
 import { BG_BASE_HEX, SPARK_GLYPH_PATH } from "@/design/colors";
 import {
   formatAbsoluteTime,
@@ -68,7 +73,6 @@ import {
   formatRelativeTime,
   formatSidecarAge,
   getSessionTitle,
-  truncateMiddle,
 } from "@/lib/format";
 import { ARTIFACT_HTML_SANDBOX, isHtmlMimeType } from "@/lib/artifact-html";
 import { parseSessionPromptView } from "@/lib/session-prompt";
@@ -226,9 +230,9 @@ function CopyIcon({ className = "h-3.5 w-3.5" }: { className?: string }) {
   );
 }
 
-function KebabIcon({ className = "h-3.5 w-3.5" }: { className?: string }) {
+function KebabIcon() {
   return (
-    <svg aria-hidden="true" className={className} fill="currentColor" viewBox="0 0 16 16">
+    <svg aria-hidden="true" className="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 16 16">
       <circle cx="8" cy="2.5" r="1.5" />
       <circle cx="8" cy="8" r="1.5" />
       <circle cx="8" cy="13.5" r="1.5" />
@@ -249,7 +253,7 @@ function PromptSectionCopyButton({
   return (
     <button
       aria-label={`Copy ${copyLabel}`}
-      className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-secondary)] active:scale-[0.97]"
+      className={`${ICON_BUTTON_CLASS} h-6 w-6 text-[var(--color-text-secondary)] active:scale-[0.97]`}
       onClick={() => void onCopy(label, value)}
       title={`Copy ${copyLabel}`}
       type="button"
@@ -2928,76 +2932,18 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               ) : null}
             </div>
           ) : null}
-          {promptView && (promptView.task || promptView.handoff || promptView.selfDestructLabel) ? (
-            <div className="mt-3 w-full space-y-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3">
-              {promptView.task ? (
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]">
-                      Task
-                    </div>
-                    <PromptSectionCopyButton
-                      label="Task"
-                      value={promptView.task}
-                      onCopy={copyLabeledValue}
-                    />
-                  </div>
-                  <p className={`mt-1 ${HARD_WRAP_TEXT_CLASS} text-[var(--color-text-secondary)]`}>
-                    {promptView.task}
-                  </p>
-                </div>
-              ) : null}
-              {promptView.handoff ? (
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]">
-                      Handoff
-                    </div>
-                    <PromptSectionCopyButton
-                      label="Handoff"
-                      value={[
-                        `From ${promptView.handoff.sourceAgent} · ${promptView.handoff.sourceSessionId}`,
-                        promptView.handoff.notes,
-                      ]
-                        .filter(Boolean)
-                        .join("\n\n")}
-                      onCopy={copyLabeledValue}
-                    />
-                  </div>
-                  <p className="mt-1 text-[var(--color-text-secondary)]">
-                    From {promptView.handoff.sourceAgent} · {promptView.handoff.sourceSessionId}
-                  </p>
-                  {promptView.handoff.notes ? (
-                    <p className="mt-1 whitespace-pre-wrap text-[var(--color-text-secondary)]">
-                      {promptView.handoff.notes}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-              {promptView.selfDestructLabel ? (
-                <div>
-                  <div className="flex items-center justify-between gap-2 [&>button]:text-[var(--color-text-secondary)] [&>button]:opacity-100">
-                    <div className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
-                      Auto-close conditions
-                    </div>
-                    <PromptSectionCopyButton
-                      label="Auto-close conditions"
-                      value={`Close this session when ${promptView.selfDestructLabel}.`}
-                      onCopy={copyLabeledValue}
-                    />
-                  </div>
-                  <p className="mt-1 text-[var(--color-text-secondary)]">
-                    Close this session when {promptView.selfDestructLabel}.
-                  </p>
-                </div>
-              ) : null}
+          {session.error ? (
+            <div
+              role="alert"
+              className={`mt-3 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-2 text-[var(--color-status-error)] ${HARD_WRAP_TEXT_CLASS}`}
+            >
+              {session.error}
             </div>
           ) : null}
 
           {/* Content */}
-          <div className="mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1.2fr)_minmax(16rem,0.8fr)]">
-            <div className="space-y-4">
-              <SessionTodo sessionId={session.id} />
+          <div className="mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start">
+            <div className="order-2 min-w-0 space-y-4 lg:order-1">
               {/* Conversation dialog - all agents */}
               <ConversationView
                 entries={conversation?.entries ?? []}
@@ -3451,217 +3397,310 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               ) : null}
             </div>
 
-            {/* Runtime sidebar */}
-            <section>
-              <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                Runtime
-                <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-              </h2>
-              <dl className="space-y-2 text-[var(--color-text-secondary)]">
-                {(
-                  [
-                    ["Created", formatAbsoluteTime(session.createdAt)],
-                    ["Last activity", formatRelativeTime(session.lastActivityAt)],
-                    ["Worktree", session.worktree ? "isolated" : "shared"],
-                    ["Agent runtime", session.runtimeAlive ? "alive" : "offline"],
-                    ...(session.model ? [["Model", session.model]] : []),
-                    ...(branch
-                      ? [
-                          [
-                            "Branch",
-                            <button
-                              className={`${FOCUS_RING_CLASS} block max-w-full text-right hover:text-[var(--color-text-primary)]`}
-                              onClick={() => copyBranch(branch)}
-                              type="button"
-                            >
-                              <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
-                            </button>,
-                          ],
-                        ]
-                      : []),
-                    ["Workspace", session.workspaceExists ? "present" : "missing"],
-                    ["Tokens", <TokenCount session={session} sidebar />],
-                    ...(wakeSummary && wakeCountdown
-                      ? [
-                          ["Wake", wakeSummary.label],
-                          ["Next wake", wakeCountdown],
-                        ]
-                      : []),
-                    ...(wakeSummary?.intervalMs
-                      ? [["Wake interval", formatIntervalDuration(wakeSummary.intervalMs)]]
-                      : []),
-                    ...(wakeSummary?.dailyAt
-                      ? [["Wake daily at", wakeSummary.dailyAt.join(", ")]]
-                      : []),
-                  ] as Array<[string, ReactNode]>
-                ).map(([label, value]) => (
-                  <div
-                    key={label}
-                    className={`flex items-center justify-between gap-4 border-b border-[var(--color-border-subtle)] py-1.5${label === "Branch" ? " min-[75rem]:hidden" : ""}`}
-                  >
-                    <dt className="text-[var(--color-text-tertiary)]">{label}</dt>
-                    <dd className="min-w-0">{value}</dd>
-                  </div>
-                ))}
-              </dl>
-
-              <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
-                <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                  Worktree path
-                </div>
-                <div className="mt-1 font-mono text-[var(--color-text-secondary)]">
-                  {truncateMiddle(session.worktreePath, 60)}
-                </div>
+            <div className="contents lg:order-2 lg:block lg:space-y-4">
+              <div className="order-1 min-w-0">
+                <SessionTodo sessionId={session.id} />
               </div>
-
-              {wakeSummary?.stopCondition ? (
-                <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
-                  <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                    Wake stop condition
-                  </div>
-                  <div className="mt-1 text-[var(--color-text-secondary)]">
-                    {wakeSummary.stopCondition}
-                  </div>
-                </div>
-              ) : null}
-
-              {workspaceAccessItems.length > 0 ? (
-                <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
-                  <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                    Workspace Access
-                  </div>
-                  <div className="mt-2 space-y-2">
-                    {workspaceAccessItems.map((item) => (
-                      <div
-                        key={`${item.kind}:${item.label}:${item.value}`}
-                        className="border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)] px-2.5 py-2"
-                      >
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="truncate text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]">
-                              {item.label}
-                            </div>
-                          </div>
-                          {item.kind === "link" ? (
-                            <a
-                              aria-label={`Open ${item.label}`}
-                              className="border border-[var(--color-border-strong)] px-2 py-0.5 text-label font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
-                              href={item.value}
-                              rel="noreferrer"
-                              target="_blank"
-                            >
-                              Open
-                            </a>
-                          ) : (
-                            <button
-                              aria-label={`Copy ${item.label}`}
-                              type="button"
-                              className="inline-flex h-7 w-7 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:border-[var(--color-accent)] hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-accent)] active:scale-[0.97]"
-                              onClick={() => void copyLabeledValue(item.label, item.value)}
-                            >
-                              <CopyIcon />
-                            </button>
-                          )}
+              {promptView &&
+              (promptView.task || promptView.handoff || promptView.selfDestructLabel) ? (
+                <details
+                  key={`task-${session.id}`}
+                  className="order-3 min-w-0 border-t border-[var(--color-border-default)]"
+                >
+                  <summary
+                    className={`${FOCUS_RING_CLASS} cursor-pointer py-3 font-bold uppercase tracking-label text-[var(--color-text-secondary)]`}
+                  >
+                    Task &amp; Handoff
+                  </summary>
+                  <div className="space-y-3 pb-3">
+                    {promptView.task ? (
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
+                            Task
+                          </span>
+                          <PromptSectionCopyButton
+                            label="Task"
+                            value={promptView.task}
+                            onCopy={copyLabeledValue}
+                          />
                         </div>
-                        <code className="mt-2 block whitespace-pre-wrap break-all font-mono text-[var(--color-text-secondary)]">
-                          {item.value}
-                        </code>
+                        <p
+                          className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
+                        >
+                          {promptView.task}
+                        </p>
                       </div>
-                    ))}
+                    ) : null}
+                    {promptView.handoff ? (
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
+                            Handoff
+                          </span>
+                          <PromptSectionCopyButton
+                            label="Handoff"
+                            value={[
+                              `From ${promptView.handoff.sourceAgent} · ${promptView.handoff.sourceSessionId}`,
+                              promptView.handoff.notes,
+                            ]
+                              .filter(Boolean)
+                              .join("\n\n")}
+                            onCopy={copyLabeledValue}
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
+                        >
+                          From {promptView.handoff.sourceAgent} ·{" "}
+                          {promptView.handoff.sourceSessionId}
+                        </p>
+                        {promptView.handoff.notes ? (
+                          <p
+                            className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
+                          >
+                            {promptView.handoff.notes}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {promptView.selfDestructLabel ? (
+                      <div>
+                        <div className="flex items-center justify-between gap-2 [&>button]:text-[var(--color-text-secondary)] [&>button]:opacity-100">
+                          <span className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
+                            Auto-close conditions
+                          </span>
+                          <PromptSectionCopyButton
+                            label="Auto-close conditions"
+                            value={`Close this session when ${promptView.selfDestructLabel}.`}
+                            onCopy={copyLabeledValue}
+                          />
+                        </div>
+                        <p
+                          className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
+                        >
+                          Close this session when {promptView.selfDestructLabel}.
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
+              ) : null}
+
+              {/* Runtime sidebar */}
+              <details
+                key={`runtime-${session.id}`}
+                className="order-5 min-w-0 border-t border-[var(--color-border-default)]"
+              >
+                <summary
+                  className={`${FOCUS_RING_CLASS} cursor-pointer py-3 font-bold uppercase tracking-label text-[var(--color-text-secondary)]`}
+                >
+                  Runtime &amp; Access
+                </summary>
+                <dl className="space-y-2 text-[var(--color-text-secondary)]">
+                  {(
+                    [
+                      ["Created", formatAbsoluteTime(session.createdAt)],
+                      ["Last activity", formatRelativeTime(session.lastActivityAt)],
+                      ["Worktree", session.worktree ? "isolated" : "shared"],
+                      ["Agent runtime", session.runtimeAlive ? "alive" : "offline"],
+                      ...(session.model ? [["Model", session.model]] : []),
+                      ...(branch
+                        ? [
+                            [
+                              "Branch",
+                              <button
+                                className={`${FOCUS_RING_CLASS} block max-w-full text-right hover:text-[var(--color-text-primary)]`}
+                                onClick={() => copyBranch(branch)}
+                                type="button"
+                              >
+                                <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
+                              </button>,
+                            ],
+                          ]
+                        : []),
+                      ["Workspace", session.workspaceExists ? "present" : "missing"],
+                      ["Tokens", <TokenCount session={session} sidebar />],
+                      ...(wakeSummary && wakeCountdown
+                        ? [
+                            ["Wake", wakeSummary.label],
+                            ["Next wake", wakeCountdown],
+                          ]
+                        : []),
+                      ...(wakeSummary?.intervalMs
+                        ? [["Wake interval", formatIntervalDuration(wakeSummary.intervalMs)]]
+                        : []),
+                      ...(wakeSummary?.dailyAt
+                        ? [["Wake daily at", wakeSummary.dailyAt.join(", ")]]
+                        : []),
+                    ] as Array<[string, ReactNode]>
+                  ).map(([label, value]) => (
+                    <div
+                      key={label}
+                      className={`flex items-center justify-between gap-4 border-b border-[var(--color-border-subtle)] py-1.5${label === "Branch" ? " min-[75rem]:hidden" : ""}`}
+                    >
+                      <dt className="text-[var(--color-text-tertiary)]">{label}</dt>
+                      <dd className="min-w-0">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+
+                <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
+                  <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+                    Worktree path
+                  </div>
+                  <div className="mt-1 font-mono text-[var(--color-text-secondary)]">
+                    <span className="break-all">{session.worktreePath}</span>
                   </div>
                 </div>
-              ) : null}
 
-              {session.error ? (
-                <div className="mt-3 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-2 text-[var(--color-status-error)]">
-                  {session.error}
-                </div>
-              ) : null}
-            </section>
+                {wakeSummary?.stopCondition ? (
+                  <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
+                    <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+                      Wake stop condition
+                    </div>
+                    <div className="mt-1 text-[var(--color-text-secondary)]">
+                      {wakeSummary.stopCondition}
+                    </div>
+                  </div>
+                ) : null}
 
-            {/* Sidecars */}
-            {session.sidecars.length > 0 ? (
-              <section>
-                <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                  Sidecars
-                  <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-                </h2>
-                <div className="space-y-2">
-                  {session.sidecars.map((sc) => {
-                    const sidecarOpenUrl = sc.url;
-                    return (
-                      <div
-                        key={sc.name}
-                        className="border-b border-[var(--color-border-subtle)] py-1.5"
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-                            <span
-                              className={`inline-block h-2 w-2 shrink-0 rounded-dot ${sc.alive ? "bg-[var(--color-status-ready)]" : "bg-[var(--color-text-tertiary)]"}`}
-                              data-testid={`sidecar-status-${sc.name}`}
-                            />
-                            <span className="min-w-0 break-all text-[var(--color-text-secondary)]">
-                              {sc.name}
-                            </span>
-                            {sc.ports?.map((port) => (
-                              <span
-                                key={port.env}
-                                className="shrink-0 text-[var(--color-text-tertiary)]"
-                              >
-                                :{port.port}
-                              </span>
-                            ))}
-                            {sc.ageSeconds !== undefined ? (
-                              <span
-                                className={`shrink-0 ${sc.ageWarn ? "text-[var(--color-status-attention)]" : "text-[var(--color-text-tertiary)]"}`}
-                                data-testid={`sidecar-age-${sc.name}`}
-                              >
-                                {formatSidecarAge(sc.ageSeconds)}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            {(sc.alive || sc.deadPane) && canAttach ? (
-                              <button
-                                type="button"
-                                className="border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]"
-                                onClick={() => syncTerminalFilter(sc.tmuxSession)}
-                              >
-                                Terminal
-                              </button>
-                            ) : null}
-                            {sidecarOpenUrl ? (
+                {workspaceAccessItems.length > 0 ? (
+                  <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
+                    <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+                      Workspace Access
+                    </div>
+                    <div className="mt-2 space-y-2">
+                      {workspaceAccessItems.map((item) => (
+                        <div
+                          key={`${item.kind}:${item.label}:${item.value}`}
+                          className="border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)] px-2.5 py-2"
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="truncate text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]">
+                                {item.label}
+                              </div>
+                            </div>
+                            {item.kind === "link" ? (
                               <a
-                                className="border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
-                                href={sidecarOpenUrl}
+                                aria-label={`Open ${item.label}`}
+                                className="border border-[var(--color-border-strong)] px-2 py-0.5 text-label font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
+                                href={item.value}
                                 rel="noreferrer"
                                 target="_blank"
                               >
                                 Open
                               </a>
-                            ) : null}
-                            <button
-                              aria-label={`${sc.alive ? "Stop" : "Start"} sidecar ${sc.name}`}
-                              className="inline-flex h-6 w-6 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:cursor-not-allowed disabled:opacity-50"
-                              disabled={
-                                busyAction === `sidecar:start:${sc.name}` ||
-                                busyAction === `sidecar:stop:${sc.name}`
-                              }
-                              onClick={() =>
-                                void handleSidecarAction(sc.name, sc.alive ? "stop" : "start")
-                              }
-                              type="button"
-                            >
-                              {sc.alive ? <StopSquareIcon className="h-3.5 w-3.5" /> : <PlayIcon />}
-                            </button>
+                            ) : (
+                              <button
+                                aria-label={`Copy ${item.label}`}
+                                type="button"
+                                className="inline-flex h-7 w-7 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:border-[var(--color-accent)] hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-accent)] active:scale-[0.97]"
+                                onClick={() => void copyLabeledValue(item.label, item.value)}
+                              >
+                                <CopyIcon />
+                              </button>
+                            )}
+                          </div>
+                          <code className="mt-2 block whitespace-pre-wrap break-all font-mono text-[var(--color-text-secondary)]">
+                            {item.value}
+                          </code>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </details>
+
+              {/* Sidecars */}
+              {session.sidecars.length > 0 ? (
+                <section className="order-4 min-w-0">
+                  <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+                    Sidecars
+                    <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
+                  </h2>
+                  <div className="space-y-2">
+                    {session.sidecars.map((sc) => {
+                      const sidecarOpenUrl = sc.url;
+                      return (
+                        <div
+                          key={sc.name}
+                          className="border-b border-[var(--color-border-subtle)] py-1.5"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                              <span
+                                className={`inline-block h-2 w-2 shrink-0 rounded-dot ${sc.alive ? "bg-[var(--color-status-ready)]" : "bg-[var(--color-text-tertiary)]"}`}
+                                data-testid={`sidecar-status-${sc.name}`}
+                              />
+                              <span className="min-w-0 break-all text-[var(--color-text-secondary)]">
+                                {sc.name}
+                              </span>
+                              {sc.ports?.map((port) => (
+                                <span
+                                  key={port.env}
+                                  className="shrink-0 text-[var(--color-text-tertiary)]"
+                                >
+                                  :{port.port}
+                                </span>
+                              ))}
+                              {sc.ageSeconds !== undefined ? (
+                                <span
+                                  className={`shrink-0 ${sc.ageWarn ? "text-[var(--color-status-attention)]" : "text-[var(--color-text-tertiary)]"}`}
+                                  data-testid={`sidecar-age-${sc.name}`}
+                                >
+                                  {formatSidecarAge(sc.ageSeconds)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {(sc.alive || sc.deadPane) && canAttach ? (
+                                <button
+                                  type="button"
+                                  className="border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]"
+                                  onClick={() => syncTerminalFilter(sc.tmuxSession)}
+                                >
+                                  Terminal
+                                </button>
+                              ) : null}
+                              {sidecarOpenUrl ? (
+                                <a
+                                  className="border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
+                                  href={sidecarOpenUrl}
+                                  rel="noreferrer"
+                                  target="_blank"
+                                >
+                                  Open
+                                </a>
+                              ) : null}
+                              <button
+                                aria-label={`${sc.alive ? "Stop" : "Start"} sidecar ${sc.name}`}
+                                className="inline-flex h-6 w-6 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:cursor-not-allowed disabled:opacity-50"
+                                disabled={
+                                  busyAction === `sidecar:start:${sc.name}` ||
+                                  busyAction === `sidecar:stop:${sc.name}`
+                                }
+                                onClick={() =>
+                                  void handleSidecarAction(sc.name, sc.alive ? "stop" : "start")
+                                }
+                                type="button"
+                              >
+                                {sc.alive ? (
+                                  <StopSquareIcon className="h-3.5 w-3.5" />
+                                ) : (
+                                  <PlayIcon />
+                                )}
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            ) : null}
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
+            </div>
           </div>
 
           {/* Logs modal */}

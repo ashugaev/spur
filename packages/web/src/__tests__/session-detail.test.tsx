@@ -42,6 +42,10 @@ async function clickSessionAction(name: string) {
   fireEvent.click(openSessionActions().getByRole("menuitem", { name }));
 }
 
+async function revealDetails(name: string) {
+  fireEvent.click(await screen.findByText(name, { selector: "summary" }));
+}
+
 const pushMock = vi.fn();
 const replaceMock = vi.fn();
 const backMock = vi.fn();
@@ -287,6 +291,107 @@ describe("SessionDetail header", () => {
     window.history.replaceState(null, "", "/sessions/api-a1");
   });
 
+  it("folds secondary details, exposes errors and recovery, and returns menu focus on Escape", async () => {
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1") {
+        return new Response(
+          JSON.stringify(
+            sessionFixture({
+              status: "errored",
+              state: "error",
+              runtimeAlive: false,
+              error: "Agent needs recovery",
+              prompt:
+                "Task handoff from session source-a1 (codex).\n\nOriginal task (as originally requested):\nCompact title\n\nFull task details\n\nAdditional handoff notes:\nKeep the recovery controls exposed",
+            }),
+          ),
+        );
+      }
+      if (url === "/api/sessions/api-a1/conversation") {
+        return new Response(JSON.stringify(conversationFixture()));
+      }
+      if (url === "/api/runtime/voice") {
+        return new Response(JSON.stringify({ available: false, modelPath: "" }));
+      }
+      return new Response(JSON.stringify({}));
+    });
+    render(<SessionDetail sessionId="api-a1" />);
+
+    const task = await screen.findByText("Task & Handoff", { selector: "summary" });
+    const runtime = screen.getByText("Runtime & Access", { selector: "summary" });
+    expect(task.closest("details")).not.toHaveAttribute("open");
+    expect(runtime.closest("details")).not.toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: "Copy task" })).not.toBeVisible();
+    const header = screen.getByRole("banner");
+    expect(within(header).queryByText(/Full task details/)).not.toBeInTheDocument();
+    expect(
+      within(header).queryByText("Keep the recovery controls exposed"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Agent needs recovery")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    const logs = openSessionActions().getByRole("menuitem", { name: "Logs" });
+    logs.focus();
+    fireEvent.keyDown(logs, { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(sessionActionsTrigger()).toHaveFocus();
+    fireEvent.click(task);
+    expect(screen.getByRole("button", { name: "Copy task" })).toBeInTheDocument();
+    const taskDetails = task.closest("details")!;
+    expect(within(taskDetails).getByText(/Full task details/)).toBeVisible();
+    expect(within(taskDetails).getByText("Keep the recovery controls exposed")).toBeVisible();
+    expect(screen.getAllByText(/Full task details/)).toHaveLength(1);
+    expect(screen.getAllByText("Keep the recovery controls exposed")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Copy handoff" })).toHaveLength(1);
+  });
+
+  it.each(["claude", "codex"] as const)(
+    "opens the managed %s account dialog from More",
+    async (provider) => {
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(
+            JSON.stringify(
+              sessionFixture({
+                agent: provider,
+                auth: {
+                  sessionId: "api-a1",
+                  provider,
+                  mode: "auto",
+                  accountId: null,
+                  effectiveAccountId: "managed-account",
+                  generation: 1,
+                },
+              }),
+            ),
+          );
+        }
+        if (url === "/api/sessions/api-a1/conversation") {
+          return new Response(JSON.stringify(conversationFixture()));
+        }
+        if (url === "/api/auth-accounts") {
+          return new Response(JSON.stringify({ accounts: [], pools: {} }));
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }));
+        }
+        return new Response(JSON.stringify({}));
+      });
+      render(<SessionDetail sessionId="api-a1" />);
+
+      await screen.findByRole("button", { name: "More session actions" });
+      expect(screen.queryByRole("button", { name: "Switch account" })).not.toBeInTheDocument();
+      await clickSessionAction("Switch account");
+      expect(screen.queryByRole("menu", { name: "More session actions" })).not.toBeInTheDocument();
+      expect(
+        await screen.findByRole("dialog", {
+          name: provider === "claude" ? "Switch Claude account" : "Switch Codex account",
+        }),
+      ).toBeVisible();
+    },
+  );
+
   it("shows the session model in Runtime when present", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
@@ -306,6 +411,7 @@ describe("SessionDetail header", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
+    await revealDetails("Runtime & Access");
     await waitFor(() => {
       expect(screen.getByText("claude-model-id")).toBeInTheDocument();
     });
@@ -328,6 +434,7 @@ describe("SessionDetail header", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
+    await revealDetails("Runtime & Access");
     await waitFor(() => {
       expect(screen.getByRole("link", { name: /claude.*api-a1/i })).toBeInTheDocument();
     });
@@ -1972,6 +2079,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
+    await revealDetails("Runtime & Access");
     await waitFor(() => {
       expect(screen.getByText("Workspace Access")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Open Web IDE" })).toHaveAttribute(
@@ -2021,6 +2129,7 @@ describe("SessionDetail voice input", () => {
       ).toBeInTheDocument();
     });
 
+    await revealDetails("Runtime & Access");
     fireEvent.click(screen.getByRole("button", { name: /copy cursor/i }));
 
     expect(writeText).toHaveBeenCalledWith(
@@ -2052,6 +2161,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
+    await revealDetails("Task & Handoff");
     await screen.findByRole("button", { name: "Copy task" });
     fireEvent.click(screen.getByRole("button", { name: "Copy task" }));
 
@@ -2085,6 +2195,7 @@ describe("SessionDetail voice input", () => {
         throw new Error(`Unexpected fetch: ${url}`);
       });
       render(<SessionDetail sessionId="api-a1" />);
+      await revealDetails("Task & Handoff");
       const copy = await screen.findByRole("button", { name: "Copy auto-close conditions" });
       expect(screen.getByText("Auto-close conditions", { exact: true })).toBeInTheDocument();
       expect(copy).toHaveAttribute("title", "Copy auto-close conditions");
@@ -2143,6 +2254,7 @@ describe("SessionDetail voice input", () => {
       ).toBeInTheDocument();
     });
 
+    await revealDetails("Runtime & Access");
     fireEvent.click(screen.getByRole("button", { name: /copy cursor/i }));
 
     expect(execCommand).toHaveBeenCalledWith("copy");
@@ -7566,6 +7678,7 @@ describe("SessionDetail load state", () => {
   });
 
   it("retries immediately from the starting card", async () => {
+    vi.useFakeTimers();
     let sessionCalls = 0;
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
@@ -7580,13 +7693,18 @@ describe("SessionDetail load state", () => {
     });
 
     render(<SessionDetail sessionId="api-a1" />);
-    await screen.findByText("Retrying · attempt 1");
-    const before = sessionCalls;
-    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
-    await waitFor(() => {
-      expect(screen.getByText("Retrying · attempt 2")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
     });
-    expect(sessionCalls).toBe(before + 1);
+    expect(screen.getByText("Retrying · attempt 1")).toBeInTheDocument();
+    expect(sessionCalls).toBe(1);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Retrying · attempt 2")).toBeInTheDocument();
+    expect(sessionCalls).toBe(2);
   });
 
   function mockSessionStatus(status: () => number) {
@@ -7984,7 +8102,8 @@ describe("SessionDetail token usage", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    expect(await screen.findByText("Tokens")).toBeInTheDocument();
+    await revealDetails("Runtime & Access");
+    expect(screen.getByText("Tokens")).toBeInTheDocument();
     fireEvent.focus(screen.getByLabelText("Tokens: 1,234"));
     expect(screen.getByText("1.2K / 2K")).toBeInTheDocument();
     expect(screen.getByText("Cache read")).toBeInTheDocument();
@@ -8024,7 +8143,8 @@ describe("SessionDetail token usage", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.focus(await screen.findByLabelText("Tokens: at least 100"));
+    await revealDetails("Runtime & Access");
+    fireEvent.focus(screen.getByLabelText("Tokens: at least 100"));
     expect(screen.getByText("≥100 / 100")).toBeInTheDocument();
     expect(screen.getByRole("tooltip")).toHaveTextContent("Total2080");
     expect(screen.getByText("Token budget reached")).toBeInTheDocument();
@@ -8068,7 +8188,8 @@ describe("SessionDetail token usage", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.focus(await screen.findByLabelText("Tokens: at least 100"));
+    await revealDetails("Runtime & Access");
+    fireEvent.focus(screen.getByLabelText("Tokens: at least 100"));
     const row = (label: string) =>
       within(screen.getByRole("tooltip")).getByText(label).closest("tr");
     expect(row("Input")).toHaveTextContent("1560");
@@ -8108,7 +8229,8 @@ describe("SessionDetail token usage", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.focus(await screen.findByLabelText("Tokens: at least 20"));
+    await revealDetails("Runtime & Access");
+    fireEvent.focus(screen.getByLabelText("Tokens: at least 20"));
     expect(screen.getByText("≥20 / 100")).toBeInTheDocument();
     expect(screen.getByText("Budget not enforced · main usage unavailable")).toBeInTheDocument();
   });
@@ -8275,6 +8397,7 @@ describe("SessionDetail token usage", () => {
     });
     render(<SessionDetail sessionId="api-a1" />);
     expect(await screen.findByText("110 / 100")).toBeInTheDocument();
+    await revealDetails("Runtime & Access");
     fireEvent.focus(screen.getByLabelText("Tokens: 110"));
     expect(screen.getByText("110 of 100 · 110% · limit ignored")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Continue anyway" })).not.toBeInTheDocument();
@@ -8294,6 +8417,7 @@ describe("SessionDetail token usage", () => {
     });
     render(<SessionDetail sessionId="api-a1" />);
     expect(await screen.findByText("≥20 / 100")).toBeInTheDocument();
+    await revealDetails("Runtime & Access");
     fireEvent.focus(screen.getByLabelText("Tokens: at least 20"));
     expect(screen.getByText("20 of 100 · 20% · limit ignored")).toBeInTheDocument();
     expect(
