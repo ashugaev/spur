@@ -1,34 +1,54 @@
 PR EVIDENCE
 
-  Visible packages/web change only. tester captures pairs before its PASS verdict; github close-out uploads.
+  Own inventory, provenance and publication custody here; presentation: .agents/skills/github/assets/pr-body.md.
+  Visible packages/web changes require complete BEFORE / DESIGN / AFTER evidence; tester captures, designer compares, publisher uploads.
+  No visible change: replace evidence table and conformance fields with explicit N/A bullets; no images or deviation placeholders.
+
+INVENTORY
+
+  - Inventory every affected component state: union of actual used design and current source, including undrawn states and unchanged branches affected by shared styles/layout.
+  - Record state ID, semantic state, viewport, theme, input and interaction steps per row; capture-harness coverage never proves completeness.
+  - Bind BEFORE to base B, AFTER to final head H; record repository, target branch/PR and fixture/environment per run.
+  - Bind DESIGN to actual screenshot used: source receipt, immutable version, date, image SHA-256, approval message and approved scope. Publish that snapshot in DESIGN column.
+  - Preserve original reference bytes; label newly rendered projections as new, never historical designs used by earlier agents.
+  - Mark undrawn states DESIGN NOT DRAWN; bind approved behavior basis or request design/decision. Never claim pixel parity for undrawn states.
+  - Exclusions require source line, scope reason and independent reviewer confirmation; config changes or harness omissions never prove unreachable.
+  - Missing, stale, unreachable or unapproved evidence stays explicit UNVERIFIED/EVIDENCE MISSING; never infer zero differences.
 
 CAPTURE
 
-  - One harness both runs: same browser steps, viewport, fixture data; screenshot changed element located by role/name.
-  - Files: "$SPUR_SESSION_ARTIFACTS_DIR"/before/ and after/, same name per state, NN-<state>.png. One capture per state at final head; retake replaces file.
-  - Unreachable state: name it and the code line proving it cannot differ; body before cell reads `unreachable`.
-  - Branch diff touches packages/web package.json, tsconfig.json or next.config.* -> before state unreachable, no swap.
+  - Assert the intended surface and state before capture; a passing capture test alone is not state proof.
+  - Capture B and H in separate authorized isolated checkouts/sidecars; never restore, stash or delete files in operator checkout.
+  - Match browser steps, viewport, theme, input and fixture data; locate changed elements by role/name.
+  - Settle/freeze capture clock and motion; move pointer away except intentional hover.
+  - Disable development indicators through supported test configuration; never hide error overlays.
+  - Save unique per-run evidence paths under "$SPUR_SESSION_ARTIFACTS_DIR"; retain every prior screenshot, manifest and verdict. Recapture to new filenames.
+  - Bind each image path/hash to inventory row and revision; align retained captures before reuse.
+  - Mocked visual fixtures never replace required real runtime/UI-flow proof.
 
-BEFORE STATE
+DESIGN CONFORMANCE
 
-  Run from repo root on the branch isolated-ui stand. Second command prints anything -> stop. Never git stash, never commit mid-capture. target = PR base branch, main by default.
+  - Independently compare every required row against bound approved design; record every discovered difference using template's deviation bullets.
+  - Summary binds reference/version, approved scope and compared H; status: CONFORMANT | DEVIATIONS OPEN | EVIDENCE MISSING.
+  - Item status: FIX REQUIRED | APPROVAL REQUIRED | APPROVED DEVIATION | FIXED | EVIDENCE MISSING.
+  - Fix unapproved differences; intentional deviations require matching user approval, fixed items require final-H proof. Tests/reviewers grant no design approval.
+  - Claim no differences only after complete independent comparison with matched evidence for every required row.
+  - CONFORMANT requires complete evidence and zero unexplained/unapproved differences; approved intentional deviations remain listed.
+  - Preserve fixed-item history in append-only local inventory; public list accounts for every discovered difference, including resolved items. Body rewrites never erase unexplained differences.
 
-  base=$(git merge-base "origin/${target:-main}" HEAD)
-  git status --short
-  git restore --source="$base" --worktree -- packages/web
+PUBLICATION HANDOFF
 
-  Wait for Next recompile, hard reload, confirm changed element renders base state, capture.
-
-  git restore --source=HEAD --worktree -- packages/web
-  git diff -z --no-renames --name-only --diff-filter=D "$base" HEAD -- packages/web | xargs -0 -r rm -f --
-  git status --short
-
-  Last command prints nothing before any next step.
+  - Every publisher/body rewrite loads TARGET PROJECT template and this contract, independent of publisher cwd; never substitute another project's format.
+  - Prepare immutable body artifact plus SHA-256; bind repository, target branch/PR, B/H, template revision, inventory, design hashes/approvals, deviations and attachment manifest.
+  - Attachment manifest binds local path/hash, state/column and uploaded URL; keep local custody fields out of public prose.
+  - Verify target/H/template and complete attachments before upload; publish prepared body, never reconstruct a prose recap. Revalidate each rewrite.
+  - Read published body/head back; verify required blocks, rows, deviations and images survived upload unchanged. Record uploaded-body receipt beside prepared artifact.
 
 UPLOAD
 
-  - Repo public: --attach upload is public and irreversible. Fixture data only.
-  - Close-out reads every image back right before --attach; retake any frame showing host, path, username, real session or project name.
-  - --attach per image on gh pr create or gh pr edit, gh 2.103+; body refs ./before/<file> and ./after/<file>, relative to pr-body.md.
-  - gh exits nonzero -> rerun gh pr edit once with same --body-file and every --attach file; still failing -> report.
+  - Public-repository attachment uploads are public and irreversible.
+  - Read every image back before public upload, including DESIGN; reject operator names, host/path details, real sessions and unrelated project identities. Use fixture data.
+  - Retake unsafe captures or disclose privacy-filtered reference copies; preserve originals and compared UI pixels.
+  - Attach each inventory image through gh pr create/edit --attach, gh 2.103+; resolve body image refs relative to prepared body. Published images use uploaded URLs only.
+  - gh exits nonzero -> retry gh pr edit once with same --body-file and complete attachment manifest; still failing -> report.
   - Never commit images, never external image host.
