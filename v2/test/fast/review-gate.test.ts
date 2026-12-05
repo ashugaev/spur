@@ -1654,6 +1654,7 @@ test.each([
   "get-404",
   "get-401",
   "get-403",
+  "get-429",
   "get-network",
   "get-json",
   "get-malformed",
@@ -1666,6 +1667,7 @@ test.each([
   "missing-created-external",
   "abort-before-get",
   "abort-during-get",
+  "abort-during-sleep",
 ])(
   "negative publication %s requires independent candidate-bound terminal failure",
   async (mode) => {
@@ -1751,6 +1753,10 @@ test.each([
         return Response.json({ ...check, status: "in_progress", conclusion: null });
       if (mode === "confirmed-after-404" && readbackAttempts < 3)
         return Response.json({}, { status: 404 });
+      if (mode === "abort-during-sleep") {
+        setTimeout(() => controller.abort(), 10);
+        return Response.json({ ...check, status: "in_progress", conclusion: null });
+      }
       if (mode === "abort-during-get") {
         controller.abort();
         throw new Error("scope aborted");
@@ -1788,7 +1794,7 @@ test.each([
         new gate.GateGitHub("fixture", transport, controller.signal),
         policy,
         {},
-        [0, 0],
+        mode === "abort-during-sleep" ? [60_000, 60_000] : [0, 0],
       );
       if (mode.includes("confirmed-")) await result;
       else
@@ -1814,7 +1820,13 @@ test.each([
                 !(
                   mode.includes("confirmed-") ||
                   mode.endsWith("unresolved") ||
-                  ["get-401", "get-403", "abort-during-get"].includes(mode)
+                  [
+                    "get-401",
+                    "get-403",
+                    "get-429",
+                    "abort-during-get",
+                    "abort-during-sleep",
+                  ].includes(mode)
                 )
               ? 3
               : 1,
