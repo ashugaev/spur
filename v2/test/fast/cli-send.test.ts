@@ -121,7 +121,7 @@ describe("send CLI", () => {
     const text = outputText();
     expect(text).toContain("Queued message for api-1 (1 pending).");
     expect(text).toContain(
-      `Held behind an unconfirmed message typed at ${holdAt}; it moves to Retry/Dismiss in the web view after 10 min with the agent at its prompt.`,
+      `Held behind an unconfirmed message typed at ${holdAt}; press Submit prompt in the web view to submit it.`,
     );
     expect(text.indexOf("Queued message")).toBeLessThan(text.indexOf("Held behind"));
   });

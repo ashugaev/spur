@@ -103,7 +103,6 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
-  SUBMIT_HOLD_CEILING_MS,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
@@ -433,7 +432,7 @@ function submitHoldLine(session: SessionView): string | undefined {
     return undefined;
   }
   return session.queuedMessageTyped?.typedAt === heldAt
-    ? `Held behind an unconfirmed message typed at ${heldAt}; it moves to Retry/Dismiss in the web view after ${SUBMIT_HOLD_CEILING_MS / 60_000} min with the agent at its prompt.`
+    ? `Held behind an unconfirmed message typed at ${heldAt}; press Submit prompt in the web view to submit it.`
     : `Held behind the unconfirmed launch prompt sent at ${heldAt}; press Submit prompt in the web view to submit it.`;
 }
 
