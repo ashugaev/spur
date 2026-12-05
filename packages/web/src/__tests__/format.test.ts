@@ -84,6 +84,11 @@ describe("formatRelativeTime", () => {
     expect(formatRelativeTime("2024-12-31T23:59:30Z")).toBe("just now");
   });
 
+  it("counts seconds under a minute when asked, minutes after", () => {
+    expect(formatRelativeTime("2024-12-31T23:59:48Z", { seconds: true })).toBe("12s ago");
+    expect(formatRelativeTime("2024-12-31T23:55:00Z", { seconds: true })).toBe("5m ago");
+  });
+
   it("returns minutes for sub-hour ages", () => {
     expect(formatRelativeTime("2024-12-31T23:55:00Z")).toBe("5m ago");
   });

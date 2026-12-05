@@ -1,6 +1,7 @@
 import {
   test,
   expect,
+  type Page,
   mockSessions,
   mockTagCatalog,
   gotoMocked,
@@ -33,6 +34,12 @@ async function prepare(
   await mockTagCatalog(page);
   await mockSessions(page, []);
   await page.goto("/");
+}
+
+/** Theme lives in the footer ⋮ menu as a three-way radio group. */
+async function openTheme(page: Page) {
+  await page.getByRole("button", { name: /^More/ }).click();
+  return page.getByRole("radiogroup", { name: "Theme" });
 }
 
 test("served HTML runs the theme bootstrap in head before hydration", async ({ page }) => {
@@ -73,9 +80,9 @@ test("Auto follows an OS change in an open tab; fixed mode ignores later changes
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).not.toHaveAttribute("data-theme");
   await expect(page.locator("html")).toHaveCSS("color-scheme", "dark");
-  await page.getByRole("button", { name: "Theme" }).click();
-  await expect(page.getByRole("checkbox", { name: "Auto theme" })).toBeChecked();
-  await page.getByRole("radio", { name: "Light" }).click();
+  const group = await openTheme(page);
+  await expect(group.getByRole("radio", { name: "Auto" })).toHaveAttribute("aria-checked", "true");
+  await group.getByRole("radio", { name: "Light" }).click();
   await page.emulateMedia({ colorScheme: "light" });
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -89,9 +96,9 @@ test("persisted Auto resolves the changed OS before the first frame on reload", 
   await mockTagCatalog(page);
   await mockSessions(page, []);
   await page.goto("/");
-  await page.getByRole("button", { name: "Theme" }).click();
-  await page.getByRole("radio", { name: "Dark" }).click();
-  await page.getByRole("checkbox", { name: "Auto theme" }).check();
+  const group = await openTheme(page);
+  await group.getByRole("radio", { name: "Dark" }).click();
+  await group.getByRole("radio", { name: "Auto" }).click();
   expect(await page.evaluate(() => localStorage.getItem("spur:theme"))).toBe("auto");
 
   for (const os of ["dark", "light"] as const) {
@@ -124,79 +131,72 @@ for (const mode of ["auto", "light", "dark"] as const) {
   for (const os of ["light", "dark"] as const) {
     test(`${mode} menu with OS ${os} has one selection`, async ({ page }) => {
       await prepare(page, mode, os);
-      await page.getByRole("button", { name: "Theme" }).click();
-      const auto = page.getByRole("checkbox", { name: "Auto theme" });
-      const light = page.getByRole("radio", { name: "Light" });
-      const dark = page.getByRole("radio", { name: "Dark" });
-      await expect(auto).toHaveJSProperty("checked", mode === "auto");
-      await expect(light).toHaveAttribute("aria-checked", String(mode === "light"));
-      await expect(dark).toHaveAttribute("aria-checked", String(mode === "dark"));
+      const group = await openTheme(page);
+      await expect(page.getByRole("checkbox", { name: "Auto theme" })).toHaveCount(0);
+      for (const [name, value] of [
+        ["Auto", "auto"],
+        ["Light", "light"],
+        ["Dark", "dark"],
+      ] as const) {
+        await expect(group.getByRole("radio", { name })).toHaveAttribute(
+          "aria-checked",
+          String(mode === value),
+        );
+      }
       await expect(page.locator("html")).toHaveCSS("color-scheme", mode === "auto" ? os : mode);
     });
   }
 }
 
-test("menu aligns labels and marks, fits a 320px viewport, and Escape restores focus", async ({
+test("segmented theme fits the 240px menu, stores each pick, and Escape restores focus", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 320, height: 640 });
   await prepare(page, "light", "dark");
-  const trigger = page.getByRole("button", { name: "Theme" });
-  await trigger.click();
-  const panel = page.getByRole("group", { name: "Theme" });
-  const geometry = await panel.evaluate((node) => {
-    const rect = node.getBoundingClientRect();
-    const styles = getComputedStyle(node);
-    const label = node.querySelector("div > span")?.getBoundingClientRect();
-    const row = node.querySelector('[role="radio"] > span')?.getBoundingClientRect();
-    const checkbox = node.querySelector("input")?.getBoundingClientRect();
-    const mark = node.querySelector('[role="radio"] > span:nth-child(2)')?.getBoundingClientRect();
-    if (!label || !row || !checkbox || !mark)
-      throw new Error("Theme menu geometry targets missing");
-    return {
-      left: rect.left,
-      right: rect.right,
-      width: rect.width,
-      padding: styles.paddingLeft,
-      labelX: label.x,
-      rowX: row.x,
-      checkboxCenter: checkbox.x + checkbox.width / 2,
-      markCenter: mark.x + mark.width / 2,
-    };
-  });
-  expect(geometry.left).toBeGreaterThanOrEqual(0);
-  expect(geometry.right).toBeLessThanOrEqual(320);
-  expect(geometry.width).toBeGreaterThanOrEqual(180);
-  expect(geometry.padding).toBe("8px");
-  expect(Math.abs(geometry.labelX - geometry.rowX)).toBeLessThanOrEqual(1);
-  expect(Math.abs(geometry.checkboxCenter - geometry.markCenter)).toBeLessThanOrEqual(1);
-  await page.getByRole("checkbox", { name: "Auto theme" }).focus();
+  const trigger = page.getByRole("button", { name: /^More/ });
+  const group = await openTheme(page);
+  const box = (await group.boundingBox())!;
+  expect(box.width).toBe(218);
+  expect(box.height).toBe(23);
+  for (const [name, stored] of [
+    ["Dark", "dark"],
+    ["Auto", "auto"],
+    ["Light", "light"],
+  ] as const) {
+    await group.getByRole("radio", { name }).click();
+    expect(await page.evaluate(() => localStorage.getItem("spur:theme"))).toBe(stored);
+    await expect(group).toBeVisible();
+  }
+  await group.getByRole("radio", { name: "Dark" }).focus();
   await page.keyboard.press("Escape");
-  await expect(panel).toBeHidden();
+  await expect(group).toBeHidden();
   await expect(trigger).toBeFocused();
 });
 
 test("keyboard reaches Auto, Light, and Dark in order", async ({ page }) => {
   await prepare(page, "auto", "light");
-  const trigger = page.getByRole("button", { name: "Theme" });
+  const trigger = page.getByRole("button", { name: /^More/ });
   await trigger.focus();
   await page.keyboard.press("Enter");
+  const group = page.getByRole("radiogroup", { name: "Theme" });
+  // Tab order: Cron jobs (the menu's one stop), then the checked radio only.
   await page.keyboard.press("Tab");
-  await expect(page.getByRole("checkbox", { name: "Auto theme" })).toBeFocused();
+  await expect(page.getByRole("menuitem", { name: "Cron jobs" })).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(page.getByRole("radio", { name: "Light" })).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("radio", { name: "Light" })).toHaveAttribute("aria-checked", "true");
-  await page.keyboard.press("Tab");
-  await expect(page.getByRole("radio", { name: "Dark" })).toBeFocused();
-  await page.keyboard.press("Space");
-  await expect(page.getByRole("radio", { name: "Dark" })).toHaveAttribute("aria-checked", "true");
+  await expect(group.getByRole("radio", { name: "Auto" })).toBeFocused();
+  // Arrows move and select, as a radio group does.
+  await page.keyboard.press("ArrowRight");
+  await expect(group.getByRole("radio", { name: "Light" })).toBeFocused();
+  await expect(group.getByRole("radio", { name: "Light" })).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(group.getByRole("radio", { name: "Dark" })).toBeFocused();
+  await expect(group.getByRole("radio", { name: "Dark" })).toHaveAttribute("aria-checked", "true");
+  expect(await page.evaluate(() => localStorage.getItem("spur:theme"))).toBe("dark");
 });
 
 test("hover opens, click pins, and focus leaving the menu dismisses it", async ({ page }) => {
   await prepare(page, "auto", "dark");
-  const trigger = page.getByRole("button", { name: "Theme" });
-  const menu = page.getByRole("group", { name: "Theme" });
+  const trigger = page.getByRole("button", { name: /^More/ });
+  const menu = page.getByRole("menu", { name: "More" });
   await trigger.hover();
   await expect(menu).toBeVisible();
   await page.mouse.move(10, 10);
@@ -205,7 +205,7 @@ test("hover opens, click pins, and focus leaving the menu dismisses it", async (
   await trigger.click();
   await page.mouse.move(10, 10);
   await expect(menu).toBeVisible();
-  await page.getByRole("checkbox", { name: "Auto theme" }).focus();
+  await page.getByRole("radio", { name: "Auto" }).focus();
   await page.getByRole("button", { name: /^Project filter:/ }).focus();
   await expect(menu).toBeHidden();
 });
@@ -215,8 +215,8 @@ test.describe("touch theme menu", () => {
 
   test("tap outside dismisses the pinned menu", async ({ page }) => {
     await prepare(page, "auto", "dark");
-    await page.getByRole("button", { name: "Theme" }).tap();
-    const menu = page.getByRole("group", { name: "Theme" });
+    await page.getByRole("button", { name: /^More/ }).tap();
+    const menu = page.getByRole("menu", { name: "More" });
     await expect(menu).toBeVisible();
     await page.touchscreen.tap(10, 10);
     await expect(menu).toBeHidden();
