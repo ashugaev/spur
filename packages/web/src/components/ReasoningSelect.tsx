@@ -1,6 +1,7 @@
 "use client";
 
 import { Skeleton } from "@/components/Skeleton";
+import { FormError } from "@/components/FormError";
 import { INPUT_CLASS } from "@/design/classes";
 import type { ProviderReasoningEffort } from "@/lib/types";
 import type { ReasoningIntent } from "@/lib/reasoning-effort";
@@ -16,6 +17,7 @@ export function ReasoningSelect({
   projectEffort,
   onChange,
   submitting = false,
+  showError = true,
 }: {
   label: string;
   intent: ReasoningIntent;
@@ -27,6 +29,7 @@ export function ReasoningSelect({
   projectEffort?: ProviderReasoningEffort | null;
   onChange: (intent: ReasoningIntent) => void;
   submitting?: boolean;
+  showError?: boolean;
 }) {
   if (loading)
     return (
@@ -68,15 +71,15 @@ export function ReasoningSelect({
             </option>
           ))}
       </select>
-      {disabled ? (
-        <span
-          className={`text-label uppercase tracking-label ${unavailable ? "text-[var(--color-status-error)]" : "text-[var(--color-text-tertiary)]"}`}
-        >
-          {unavailable
-            ? (error ?? "Reasoning capabilities unavailable")
-            : needsModel
-              ? "OpenCode needs a model for reasoning levels"
-              : "This model has no reasoning levels"}
+      {unavailable ? (
+        showError ? (
+          <FormError>{error ?? "Reasoning capabilities unavailable"}</FormError>
+        ) : null
+      ) : disabled ? (
+        <span className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+          {needsModel
+            ? "OpenCode needs a model for reasoning levels"
+            : "This model has no reasoning levels"}
         </span>
       ) : null}
     </div>

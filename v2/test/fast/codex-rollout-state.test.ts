@@ -2078,16 +2078,29 @@ describe("readCodexRolloutState incremental chunked reads", () => {
     expect(normalizeResult(left)).toEqual(await coldRead(prefix + appended, "rollout-test.jsonl"));
   });
 
-  it("T8 never scans more rollout files at once than the gate allows", async () => {
+  it("T8 never scans more rollout files at once than the gate allows", async (context) => {
     const names = (await readdir(FIXTURE_DIR)).filter((name) => name.endsWith(".jsonl")).sort();
     const root = await mkdtemp(join(tmpdir(), "codex-rollout-gate-"));
     tempDirs.push(root);
     const dayDir = join(root, "sessions", "2026", "04", "19");
     await mkdir(dayDir, { recursive: true });
     for (const name of names) await copyFile(join(FIXTURE_DIR, name), join(dayDir, name));
-    probe.delayReads = true;
+    let resume!: () => void;
+    const release = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    probe.beforeRead = async () => {
+      if (probe.live >= CODEX_ROLLOUT_READ_MAX_CONCURRENCY) resume();
+      await release;
+    };
+    context.signal.addEventListener("abort", resume, { once: true });
 
-    await readCodexRolloutState(join(root, "sessions"));
+    try {
+      await readCodexRolloutState(join(root, "sessions"));
+    } finally {
+      resume();
+      context.signal.removeEventListener("abort", resume);
+    }
 
     expect(names).toHaveLength(12);
     expect(probe.peak).toBe(CODEX_ROLLOUT_READ_MAX_CONCURRENCY);

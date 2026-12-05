@@ -368,6 +368,7 @@ test.describe("Spawn account picker", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await page.getByRole("button", { name: /^settings\b/i }).click();
 
     const picker = page.getByRole("combobox", { name: "Spawn account" });
     await expect(
@@ -376,7 +377,7 @@ test.describe("Spawn account picker", () => {
     await expect(picker.getByRole("option", { name: "Account · home@x.com" })).toBeEnabled();
     await picker.selectOption("claude-home");
 
-    const textarea = page.locator("textarea").last();
+    const textarea = page.getByRole("textbox", { name: "Prompt...", exact: true });
     await textarea.fill("Pick an account");
     await textarea.press("Meta+Enter");
 
@@ -392,6 +393,9 @@ test.describe("Spawn account picker", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    const settings = page.getByRole("button", { name: /^settings\b/i });
+    await settings.click();
+    await expect(settings).toHaveAttribute("aria-expanded", "true");
 
     await expect(page.getByRole("combobox", { name: "Spawn account" })).toHaveCount(0);
   });
@@ -416,6 +420,10 @@ test.describe("Spawn account picker", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("codex");
+    const settings = page.getByRole("button", { name: /^settings\b/i });
+    await settings.click();
+    await expect(settings).toHaveAttribute("aria-expanded", "true");
 
     await expect(page.getByRole("combobox", { name: "Spawn account" })).toHaveCount(0);
     await expect(page.getByText("New Codex account")).toHaveCount(0);

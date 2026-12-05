@@ -5,9 +5,11 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TodoProjection } from "../../src/types.js";
 import {
   createRuntimeTestContext,
   sweepRuntimeFixtures,
+  waitForCleanTodoLedger,
   type RuntimeTestContext,
 } from "../helpers/runtime.js";
 import * as Common from "../helpers/common.js";
@@ -219,6 +221,60 @@ describe("runtime daemon startup boundary", () => {
 
   afterAll(async () => {
     await context?.cleanup();
+  });
+
+  it("waits for fixture ToDo creation and resolution before allowing completion", async () => {
+    const ledger: TodoProjection = {
+      revision: "fixture",
+      status: "active",
+      counts: { total: 0, open: 0, held: 0, completed: 0, cancelled: 0 },
+      items: [],
+      finishOverrides: [],
+    };
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify(ledger)));
+    let ready = false;
+    const waiting = waitForCleanTodoLedger(context, "fixture-session").then(() => {
+      ready = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(ready).toBe(false);
+    ledger.counts = { total: 1, open: 1, held: 0, completed: 0, cancelled: 0 };
+    await vi.advanceTimersByTimeAsync(250);
+    expect(ready).toBe(false);
+    ledger.counts = { total: 1, open: 0, held: 1, completed: 0, cancelled: 0 };
+    await vi.advanceTimersByTimeAsync(250);
+    expect(ready).toBe(false);
+    ledger.counts = { total: 1, open: 0, held: 0, completed: 1, cancelled: 0 };
+    await vi.advanceTimersByTimeAsync(250);
+
+    await waiting;
+    expect(ready).toBe(true);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:42424/sessions/fixture-session/todo",
+      undefined,
+    );
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("times out if the fixture never creates its ToDo ledger", async () => {
+    const ledger: TodoProjection = {
+      revision: "fixture",
+      status: "active",
+      counts: { total: 0, open: 0, held: 0, completed: 0, cancelled: 0 },
+      items: [],
+      finishOverrides: [],
+    };
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify(ledger)));
+    const failure = failureOf(
+      waitForCleanTodoLedger(context, "fixture-session", { timeoutMs: 500 }),
+    );
+
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect((await failure).message).toContain("clean Spur ToDo ledger for session fixture-session");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it("returns the existing success fields, drains both streams and never kills the child", async () => {

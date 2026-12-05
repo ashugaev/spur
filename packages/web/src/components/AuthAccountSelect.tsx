@@ -23,15 +23,18 @@ export function AuthAccountSelect({ agent, value, onChange }: AuthAccountSelectP
   if (!managed) return null;
   if (query.isPending || query.isError) {
     return (
-      <select
-        aria-busy={query.isPending || undefined}
-        aria-label="Spawn account"
-        className={SELECT_CLASS}
-        disabled
-        value=""
-      >
-        <option value="">{query.isError ? "Account · unavailable" : "Account"}</option>
-      </select>
+      <label className="flex min-w-0 flex-col gap-1 text-label text-[var(--color-text-secondary)]">
+        <span className="font-bold uppercase">Account</span>
+        <select
+          aria-busy={query.isPending || undefined}
+          aria-label="Spawn account"
+          className={SELECT_CLASS}
+          disabled
+          value=""
+        >
+          <option value="">{query.isError ? "Account · unavailable" : "Account"}</option>
+        </select>
+      </label>
     );
   }
   const providerAccounts = query.data.accounts.filter((account) => account.provider === agent);
@@ -40,20 +43,23 @@ export function AuthAccountSelect({ agent, value, onChange }: AuthAccountSelectP
   const auto = autoAccount(providerAccounts, query.data.pools[agent]);
 
   return (
-    <select
-      aria-label="Spawn account"
-      className={SELECT_CLASS}
-      onChange={(event) => onChange(event.target.value || null)}
-      value={value ?? ""}
-    >
-      <option value="">
-        {auto ? `Account · Auto (now ${auto.displayName})` : "Account · Auto"}
-      </option>
-      {accounts.map((account) => (
-        <option disabled={!account.authenticated} key={account.id} value={account.id}>
-          {`Account · ${account.displayName}${account.authenticated ? "" : " — signed out"}`}
+    <label className="flex min-w-0 flex-col gap-1 text-label text-[var(--color-text-secondary)]">
+      <span className="font-bold uppercase">Account</span>
+      <select
+        aria-label="Spawn account"
+        className={SELECT_CLASS}
+        onChange={(event) => onChange(event.target.value || null)}
+        value={value ?? ""}
+      >
+        <option value="">
+          {auto ? `Account · Auto (now ${auto.displayName})` : "Account · Auto"}
         </option>
-      ))}
-    </select>
+        {accounts.map((account) => (
+          <option disabled={!account.authenticated} key={account.id} value={account.id}>
+            {`Account · ${account.displayName}${account.authenticated ? "" : " — signed out"}`}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }

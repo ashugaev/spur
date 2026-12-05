@@ -7,6 +7,7 @@ import {
   type ModelSelectProps,
 } from "@/components/ModelSelect";
 import { ReasoningSelect } from "@/components/ReasoningSelect";
+import { FormError } from "@/components/FormError";
 import type { ReasoningIntent } from "@/lib/reasoning-effort";
 import type { ProviderReasoningEffort } from "@/lib/types";
 
@@ -114,6 +115,7 @@ export function ModelReasoningField({
         levels={current?.levels}
         loading={loading}
         error={current?.error ?? null}
+        showError={!modelValidity.error}
         needsModel={modelProps.agent === "opencode" && modelProps.value === null}
         lifecycle={lifecycle}
         projectEffort={projectReasoningEffort ?? modelProps.spawnDefaults.reasoningEffort}
@@ -122,6 +124,11 @@ export function ModelReasoningField({
           onReasoningChange(intent);
         }}
       />
+      {modelValidity.error ? (
+        <div className="w-full">
+          <FormError>{modelValidity.error}</FormError>
+        </div>
+      ) : null}
       {attention ? (
         <span className="w-full text-label uppercase tracking-label text-[var(--color-status-attention)]">
           {attention}

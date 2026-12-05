@@ -91,7 +91,7 @@ describe("Dashboard spawn photo preparation", () => {
         });
       }
       if (url.startsWith("/api/models"))
-        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+        return Response.json({ models: [{ id: "sonnet", label: "Sonnet", reasoningEfforts: [] }] });
       if (url.includes("spawn-defaults")) return Response.json({ model: null, worktree: false });
       if (url === "/api/projects/demo/preflight-batches") {
         batchRequests += 1;
@@ -331,26 +331,49 @@ describe("Dashboard spawn photo preparation", () => {
     await act(async () => resolve(Response.json(spawnedSession, { status: 201 })));
   });
 
-  function saveBatchDraft(batchProjectId: string) {
+  function saveBatchDraft(batchProjectId: string, advanced = false) {
     writeSpawnDraft({
       prompt: "Retry after reload",
       agent: "claude",
       model: null,
-      branch: "",
-      branchIsExplicit: false,
+      branch: advanced ? "feature/restored" : "",
+      branchIsExplicit: advanced,
       workspaceMode: "shared",
       workspaceModeConfirmedFor: null,
       defaultBranch: "",
-      planMode: false,
-      selfDestruct: false,
-      selfDestructConditions: "",
-      steps: [],
+      planMode: advanced,
+      selfDestruct: advanced,
+      selfDestructConditions: advanced ? "After verification" : "",
+      steps: advanced ? ["Verify launch"] : [],
       trackerUrl: null,
       sessionMode: null,
       preflightBatchId: "saved-batch",
       preflightBatchProjectId: batchProjectId,
     });
   }
+
+  it("opens restored advanced choices and preserves them through collapse and reopen", async () => {
+    saveBatchDraft("demo", true);
+    await mount();
+    let settings = screen.getByRole("button", { name: /Settings/ });
+    expect(settings).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("branch name")).toHaveValue("feature/restored");
+    expect(screen.getByLabelText("Plan")).toBeChecked();
+    expect(screen.getByLabelText("Auto-close conditions")).toHaveValue("After verification");
+    expect(screen.getByLabelText("step 1")).toHaveValue("Verify launch");
+    fireEvent.click(settings);
+    fireEvent.change(screen.getByLabelText("Prompt..."), {
+      target: { value: "Keep restored choices" },
+    });
+    expect(settings).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByLabelText("branch name")).toHaveValue("feature/restored");
+    fireEvent.click(screen.getByRole("button", { name: "Close", exact: true }));
+    await open();
+    settings = screen.getByRole("button", { name: /Settings/ });
+    expect(settings).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("Prompt...")).toHaveValue("Keep restored choices");
+    expect(screen.getByLabelText("step 1")).toHaveValue("Verify launch");
+  });
 
   async function openBeforeProjectsLoad(batchProjectId: string) {
     await openDraftBeforeProjectsLoad(batchProjectId);

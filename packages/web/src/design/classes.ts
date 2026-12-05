@@ -42,3 +42,7 @@ export const HARD_WRAP_TEXT_CLASS = "min-w-0 whitespace-pre-wrap [overflow-wrap:
 
 export const STATUS_CARD_CLASS =
   "border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-4 shadow-raised";
+
+/** Error notice; callers retain diagnostic text and recovery actions. */
+export const FORM_ERROR_CLASS =
+  "flex items-start gap-2 border-l-2 border-[var(--color-status-error)] bg-[var(--color-status-error-bg)] px-2.5 py-2 text-[var(--color-status-error)]";

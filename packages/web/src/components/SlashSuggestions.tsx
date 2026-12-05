@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { FavoriteIcon } from "@/components/icons/FavoriteIcon";
 import { Skeleton } from "@/components/Skeleton";
-import { INPUT_CLASS } from "@/design/classes";
+import { FormError } from "@/components/FormError";
+import { ICON_BUTTON_CLASS, INPUT_CLASS } from "@/design/classes";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { useFavorites } from "@/hooks/useFavorites";
 import { useSlashSuggestions } from "@/hooks/useSlashSuggestions";
@@ -71,10 +72,11 @@ export function SlashSuggestions({
         aria-haspopup="menu"
         ref={buttonRef}
         className={cn(
-          "border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]",
+          `${ICON_BUTTON_CLASS} h-8 w-8 font-bold text-[var(--color-text-primary)]`,
           buttonClassName,
         )}
         onClick={() => setOpen((current) => !current)}
+        title="Slash"
         type="button"
       >
         /
@@ -102,9 +104,7 @@ export function SlashSuggestions({
                 <Skeleton className="h-4 w-36" label="Loading suggestions" />
               </div>
             ) : error ? (
-              <div className="px-2 py-2 text-label uppercase tracking-label text-[var(--color-status-error)]">
-                {error}
-              </div>
+              <FormError>{error}</FormError>
             ) : sections.length === 0 ? (
               <div className="px-2 py-2 text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
                 {emptyLabel}

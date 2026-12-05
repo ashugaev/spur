@@ -173,14 +173,17 @@ test.describe("footer at 1440 mouse", () => {
     page,
   }) => {
     await mockFooter(page);
+    await page.route("**/api/runtime/info", (route) =>
+      route.fulfill(json({ version: "0.0.0", lifecycleInstanceId: "test-instance" })),
+    );
     await page.route("**/api/runtime/versions", (route) =>
       route.fulfill(
         json({
-          current: "0.0.0-test",
+          current: "0.0.0",
           autoUpdate: true,
           available: [
             { tag: "0.0.1", publishedAt: "2026-01-01T00:00:00.000Z" },
-            { tag: "0.0.0-test", publishedAt: "2025-12-01T00:00:00.000Z" },
+            { tag: "0.0.0", publishedAt: "2025-12-01T00:00:00.000Z" },
             { tag: "0.0.0-old", publishedAt: "2025-11-01T00:00:00.000Z" },
           ],
         }),
@@ -202,6 +205,10 @@ test.describe("footer at 1440 mouse", () => {
     expect(switchRect.height).toBe(25);
     await expect(switchButton).toHaveCSS("letter-spacing", "0.8px");
     expect(rects[0]!.x + rects[0]!.width - (switchRect.x + switchRect.width)).toBeCloseTo(6, 0);
+    await expect(slot(page, "version-slot").locator("[data-severity]")).toHaveAttribute(
+      "data-severity",
+      "update",
+    );
     await expect(page.getByTestId("version-alert-icon")).toHaveAttribute("fill", "none");
   });
 
