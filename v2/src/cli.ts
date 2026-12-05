@@ -435,7 +435,9 @@ function submitHoldLine(session: SessionView): string | undefined {
     session.queuedMessageTyped?.typedAt === heldAt
       ? `Held behind an unconfirmed message typed at ${heldAt}`
       : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
-  return session.runtimeAlive ? `${hold}; press Submit prompt in the web view to submit it.` : `${hold}.`;
+  return session.runtimeAlive
+    ? `${hold}; press Submit prompt in the web view to submit it.`
+    : `${hold}.`;
 }
 
 // 1-based numbered queue: real entries only (the ones remove/flush can act
