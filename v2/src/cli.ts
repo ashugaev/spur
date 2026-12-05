@@ -103,6 +103,7 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
+  SUBMIT_HOLD_CEILING_MS,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
@@ -429,11 +430,23 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
 // 1-based numbered queue: real entries only (the ones remove/flush can act
 // on); pipeline steps render separately, unnumbered, since they are not a
 // valid remove/flush target.
+function submitHoldLine(session: SessionView): string | undefined {
+  const heldAt = session.submitUnconfirmedAt;
+  if (!heldAt) {
+    return undefined;
+  }
+  return session.queuedMessageTyped?.typedAt === heldAt
+    ? `Held behind an unconfirmed message typed at ${heldAt}; it moves to Retry/Dismiss in the web view after ${SUBMIT_HOLD_CEILING_MS / 60_000} min with the agent at its prompt.`
+    : `Held behind the unconfirmed launch prompt sent at ${heldAt}; press Submit prompt in the web view to submit it.`;
+}
+
 function renderQueuedMessages(sessionId: string, session: SessionView): string {
+  const holdLine = submitHoldLine(session);
+  const withHold = (body: string): string => (holdLine ? `${holdLine}\n${body}` : body);
   const messages = session.queuedMessages?.messages ?? [];
   const pipelineMessages = session.queuedMessages?.pipelineMessages ?? [];
   if (messages.length === 0 && pipelineMessages.length === 0) {
-    return dimText(`No queued messages for ${sessionId}.`);
+    return withHold(dimText(`No queued messages for ${sessionId}.`));
   }
   const lines: string[] = [];
   messages.forEach((message, index) => {
@@ -448,7 +461,7 @@ function renderQueuedMessages(sessionId: string, session: SessionView): string {
       lines.push(dimText(`- ${stepMessage}`));
     }
   }
-  return lines.join("\n");
+  return withHold(lines.join("\n"));
 }
 
 function resolveQueuedMessageByIndex(
@@ -4070,9 +4083,15 @@ export function createProgram(cliEntrypoint: string): Command {
                     ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                     : `Delivered message to ${session.id}.`;
           const failed = session.submitFailedMessage;
-          return failed
-            ? `${line}\nAgent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
-            : line;
+          return [
+            line,
+            submitHoldLine(session),
+            failed
+              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+              : undefined,
+          ]
+            .filter((part) => part !== undefined)
+            .join("\n");
         },
         render: renderSessionCard,
       });
