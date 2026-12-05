@@ -50,8 +50,8 @@ vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
   const actual = await importOriginal<typeof Reaper>();
   return {
     ...actual,
-    snapshotProcesses: async (): Promise<Reaper.ProcSnapshot> => ({
-      ok: true,
+    snapshotProcesses: async (): ReturnType<typeof actual.snapshotProcesses> => ({
+      ok: false,
       byPid: new Map(),
       byPgid: new Map(),
     }),
@@ -61,32 +61,85 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof RuntimeTmux>();
   return {
     ...actual,
-    listTmuxSessionNames: async () => new Set<string>(),
-    readTmuxServerPid: async () => ({ status: "absent" as const }),
-    tmuxSessionExists: async () => false,
-    getTmuxSessionPresence: async () => ({ present: false, unresponsive: false }),
-    getTmuxSessionActivity: async () => null,
-    refreshTmuxFleetSnapshot: async () => {},
-    getFleetSessionRssBytes: async () => new Map<string, number>(),
-    killTmuxSession: async () => externalEffects.block("killTmuxSession"),
-    createTmuxSession: async () => externalEffects.block("createTmuxSession"),
-    createTmuxCommandSession: async () => externalEffects.block("createTmuxCommandSession"),
-    createTmuxSidecarSession: async () => externalEffects.block("createTmuxSidecarSession"),
-    sendMessageToTmux: async () => externalEffects.block("sendMessageToTmux"),
+    listTmuxSessionNames: async (): ReturnType<typeof actual.listTmuxSessionNames> => new Set(),
+    refreshTmuxFleetSnapshot: async (): ReturnType<typeof actual.refreshTmuxFleetSnapshot> =>
+      undefined,
+    readTmuxServerPid: async (): ReturnType<typeof actual.readTmuxServerPid> => ({
+      status: "absent",
+    }),
+    tmuxSessionExists: async (): ReturnType<typeof actual.tmuxSessionExists> => false,
+    sidecarTmuxAlive: async (): ReturnType<typeof actual.sidecarTmuxAlive> => false,
+    isProcessRunningInTmux: async (): ReturnType<typeof actual.isProcessRunningInTmux> => false,
+    getTmuxSessionPresence: async (): ReturnType<typeof actual.getTmuxSessionPresence> => ({
+      present: false,
+      unresponsive: false,
+    }),
+    getSidecarTmuxPresence: async (): ReturnType<typeof actual.getSidecarTmuxPresence> => ({
+      present: false,
+      unresponsive: false,
+    }),
+    getTmuxSessionActivity: async (): ReturnType<typeof actual.getTmuxSessionActivity> => null,
+    tmuxPaneDead: async (): ReturnType<typeof actual.tmuxPaneDead> => true,
+    getTmuxPanePresence: async (): ReturnType<typeof actual.getTmuxPanePresence> => ({
+      dead: true,
+      unresponsive: false,
+    }),
+    getTmuxPanePid: async (): ReturnType<typeof actual.getTmuxPanePid> => null,
+    lookupTmuxPanePid: async (): ReturnType<typeof actual.lookupTmuxPanePid> => ({
+      status: "ok",
+      panePid: null,
+      paneDead: true,
+    }),
+    lookupTmuxSessionPanePids: async (): ReturnType<typeof actual.lookupTmuxSessionPanePids> => ({
+      status: "ok",
+      panePids: [],
+    }),
+    getFleetSessionRssBytes: async (): ReturnType<typeof actual.getFleetSessionRssBytes> =>
+      new Map(),
+    probeTmuxProcessMatch: async (): ReturnType<typeof actual.probeTmuxProcessMatch> => ({
+      alive: false,
+      matchedByName: false,
+      unresponsive: false,
+    }),
+    captureTmuxPane: async (): ReturnType<typeof actual.captureTmuxPane> => "",
+    captureTmuxPaneOrEmpty: async (): ReturnType<typeof actual.captureTmuxPaneOrEmpty> => "",
+    killTmuxSession: async (): ReturnType<typeof actual.killTmuxSession> =>
+      externalEffects.block("killTmuxSession"),
+    killTmuxSessionTree: async (): ReturnType<typeof actual.killTmuxSessionTree> =>
+      externalEffects.block("killTmuxSessionTree"),
+    createTmuxSession: async (): ReturnType<typeof actual.createTmuxSession> =>
+      externalEffects.block("createTmuxSession"),
+    createTmuxCommandSession: async (): ReturnType<typeof actual.createTmuxCommandSession> =>
+      externalEffects.block("createTmuxCommandSession"),
+    createTmuxSidecarSession: async (): ReturnType<typeof actual.createTmuxSidecarSession> =>
+      externalEffects.block("createTmuxSidecarSession"),
+    sendMessageToTmux: async (): ReturnType<typeof actual.sendMessageToTmux> =>
+      externalEffects.block("sendMessageToTmux"),
   };
 });
 vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
   const actual = await importOriginal<typeof PlaywrightSidecar>();
-  return { ...actual, sweepLeakedPlaywright: async () => 0 };
+  return {
+    ...actual,
+    sweepLeakedPlaywright: async (): ReturnType<typeof actual.sweepLeakedPlaywright> => 0,
+  };
 });
 vi.mock("../../src/agent-processes.js", async (importOriginal) => {
   const actual = await importOriginal<typeof AgentProcesses>();
   return {
     ...actual,
-    listDetachedSessionOwners: async () => ({ status: "ok" as const, sessionIds: [] }),
-    terminateAgentProcesses: async () => externalEffects.block("terminateAgentProcesses"),
-    terminateDetachedSessionProcesses: async () =>
-      externalEffects.block("terminateDetachedSessionProcesses"),
+    listDetachedSessionOwners: async (): ReturnType<typeof actual.listDetachedSessionOwners> => ({
+      status: "ok",
+      sessionIds: [],
+    }),
+    findForeignAgentProcessesForSession: async (): ReturnType<
+      typeof actual.findForeignAgentProcessesForSession
+    > => externalEffects.block("findForeignAgentProcessesForSession"),
+    terminateAgentProcesses: async (): ReturnType<typeof actual.terminateAgentProcesses> =>
+      externalEffects.block("terminateAgentProcesses"),
+    terminateDetachedSessionProcesses: async (): ReturnType<
+      typeof actual.terminateDetachedSessionProcesses
+    > => externalEffects.block("terminateDetachedSessionProcesses"),
   };
 });
 vi.mock("../../src/version.js", async (importOriginal) => {
@@ -110,12 +163,13 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
       super(...args);
       // Installed before startServer starts background loops or scheduled sources.
-      vi.spyOn(
-        this as unknown as {
-          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
+          throw new Error("Router contract has no agent delivery");
         },
-        "sendWithAttempt",
-      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+        writable: false,
+        configurable: false,
+      });
     }
 
     override async recoverManagedAuthorization(): Promise<void> {}
@@ -131,10 +185,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
-  "types.ts": "0e985117d4f4fd310522de104dfcf876981f8bc4c93837f5d41c02693dd29c9a",
+  "server.ts": "89b828c06b645535e415b9d933bd9c14e1f50919bb492bfd07760480ba0a10b5",
+  "types.ts": "c0e636947aa4c6d50668969f63ee7287b76a2e3fd4e12d730c1ce459f95af7fa",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "5bf0a11bce5819e410eeecf728cedef8a54b19b8ae50ad1936883c8b07a16112",
+  "session-service.ts": "73089d5a22a5cef55b1bdcf8b12f0feb7c08b0008bd3e12812ef569bb2425cdd",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -672,6 +726,22 @@ describe("catalog examples at the real daemon router", () => {
     };
     return { server, request, configPath };
   }
+
+  it("keeps agent delivery blocked after restoring mocks", async () => {
+    const { server } = await fixture();
+    try {
+      vi.restoreAllMocks();
+      expect(Object.getOwnPropertyDescriptor(server, "sendWithAttempt")).toMatchObject({
+        writable: false,
+        configurable: false,
+      });
+      await expect(
+        server.send("test-contract", { message: "Must remain blocked", queue: false }),
+      ).rejects.toThrow("Router contract has no agent delivery");
+    } finally {
+      await server.stop();
+    }
+  });
 
   it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
     const { server, request } = await fixture();
