@@ -11,6 +11,7 @@ export default defineConfig({
     testTimeout: 30_000,
     hookTimeout: 30_000,
     pool: "forks",
+    fileParallelism: process.env.CI !== "true",
     setupFiles: ["./test/setup/temp-dirs.ts"],
   },
 });
