@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   test,
   expect,
+  type Locator,
   type Page,
   makeWorkingSession,
   makeSpawningSession,
@@ -650,6 +651,19 @@ async function openSpawnModal(
   await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
 }
 
+async function openSpawnSettings(page: Page) {
+  const settings = page.getByRole("button", { name: /^settings\b/i, expanded: false });
+  if (await settings.isVisible()) await settings.click();
+  await expect(page.getByRole("button", { name: /^settings\b/i, expanded: true })).toBeVisible();
+}
+
+function spawnError(page: Page) {
+  return page
+    .getByRole("dialog")
+    .getByRole("alert")
+    .filter({ has: page.getByRole("button", { name: "Dismiss spawn error", exact: true }) });
+}
+
 async function fillSpawnForm(
   page: Page,
   {
@@ -675,6 +689,18 @@ async function fillSpawnForm(
   },
 ) {
   await page.getByRole("combobox", { name: "Spawn project" }).selectOption(project);
+
+  if (
+    branch !== undefined ||
+    workspaceMode !== undefined ||
+    baseBranch !== undefined ||
+    planMode !== undefined ||
+    selfDestruct !== undefined ||
+    selfDestructConditions !== undefined ||
+    steps?.length
+  ) {
+    await openSpawnSettings(page);
+  }
 
   if (workspaceMode) {
     await page.getByRole("combobox", { name: "workspace mode" }).selectOption(workspaceMode);
@@ -704,8 +730,10 @@ async function fillSpawnForm(
 
   if (steps) {
     for (let index = 0; index < steps.length; index += 1) {
-      await page.getByRole("button", { name: /\+ step/i }).click();
-      await page.getByLabel(`step ${index + 1}`).fill(steps[index] ?? "");
+      await page.getByRole("button", { name: "Add step" }).click();
+      await page
+        .getByRole("textbox", { name: `step ${index + 1}`, exact: true })
+        .fill(steps[index] ?? "");
     }
   }
 
@@ -3053,7 +3081,7 @@ test.describe("D7: Spawn modal", () => {
     await expect(page.getByRole("option", { name: "codex" })).toBeAttached();
     await expect(page.getByRole("option", { name: "cursor" })).toBeAttached();
     await expect(page.getByRole("option", { name: "opencode" })).toBeAttached();
-    // Branch input
+    await openSpawnSettings(page);
     await expect(page.getByLabel("branch name")).toBeVisible();
     await expect(page.getByRole("checkbox", { name: "Plan" })).toBeVisible();
     await expect(page.getByRole("checkbox", { name: "Auto-close session" })).toBeVisible();
@@ -3070,7 +3098,7 @@ test.describe("D7: Spawn modal", () => {
 
   test("plan toggle stays hint-free for codex", async ({ page }) => {
     await openSpawnModal(page);
-
+    await openSpawnSettings(page);
     await expect(page.getByText(/codex does not enter a native plan mode/i)).toHaveCount(0);
     await page.getByRole("combobox", { name: "Spawn agent" }).selectOption("codex");
     await expect(page.getByText(/codex does not enter a native plan mode/i)).toHaveCount(0);
@@ -3354,7 +3382,7 @@ test.describe("D7: Spawn modal", () => {
 
     await expect(page.getByRole("heading", { name: /spawn session/i })).toBeVisible();
     await expect(textarea).toHaveValue("Keep me");
-    await expect(page.getByRole("dialog").getByRole("alert")).toHaveText(/Daemon down/i);
+    await expect(spawnError(page)).toHaveText(/Daemon down/i);
   });
 
   test("spawn prompt accepts image attachments and forwards them in the request body", async ({
@@ -3454,6 +3482,20 @@ test.describe("D7: Spawn modal", () => {
       });
     }
 
+    function textReceivesPointer(text: Locator) {
+      return text.evaluate((element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const box = range.getClientRects()[0];
+        return Boolean(
+          box &&
+          element.contains(
+            document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2),
+          ),
+        );
+      });
+    }
+
     async function addPhoto(page: Page, gesture: "paste" | "drop", name = "photo.png") {
       await page.getByPlaceholder("Prompt...").evaluate(
         (textarea, options) => {
@@ -3536,15 +3578,10 @@ test.describe("D7: Spawn modal", () => {
         await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep photo");
         await expect(dialog.getByRole("button", { name: "Remove ready.png" })).toBeVisible();
         release();
-        const alert = dialog.getByRole("alert");
+        const alert = spawnError(page);
         await expect(alert).toHaveText("Late spawn failure");
         expect(
-          await alert.locator("span").evaluate((element) => {
-            const box = element.getBoundingClientRect();
-            return element.contains(
-              document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2),
-            );
-          }),
+          await textReceivesPointer(alert.getByText("Late spawn failure", { exact: true })),
         ).toBe(true);
         await expect(close).toBeEnabled();
         await expect(dialog.getByRole("button", { name: /^spawn$/i })).toBeEnabled();
@@ -3628,12 +3665,11 @@ test.describe("D7: Spawn modal", () => {
       await addPhoto(page, "paste", "broken.png");
       await expect.poll(() => page.evaluate(() => (window as ReadGate).photoReadCount)).toBe(1);
       await page.evaluate(() => (window as ReadGate).finishPhotoReads(true));
-      await expect(page.getByRole("dialog").getByRole("alert")).toHaveText(/Failed to read/);
+      const alert = spawnError(page);
+      await expect(alert).toHaveText(/Failed to read/);
       await expect(page.getByRole("button", { name: "Remove ready.png" })).toBeVisible();
       await page.getByRole("button", { name: /^spawn$/i }).click();
-      await expect(page.getByRole("dialog").getByRole("alert")).toHaveText(
-        "Injected spawn failure",
-      );
+      await expect(alert).toHaveText("Injected spawn failure");
       await expect(page.getByPlaceholder("Prompt...")).toHaveValue("Keep photo");
       await page.getByRole("button", { name: /^spawn$/i }).click();
       await expect.poll(() => requests.length).toBe(2);
@@ -3694,16 +3730,9 @@ test.describe("D7: Spawn modal", () => {
         await expect.poll(() => page.evaluate(() => (window as ReadGate).photoReadCount)).toBe(1);
         await page.evaluate(() => (window as ReadGate).finishPhotoReads(true));
         const dialog = page.getByRole("dialog");
-        const alert = dialog.getByRole("alert");
+        const alert = spawnError(page);
         await expect(alert).toHaveText(/Failed to read attachment/);
-        const textReceivesPointer = () =>
-          alert.locator("span").evaluate((element) => {
-            const box = element.getBoundingClientRect();
-            return element.contains(
-              document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2),
-            );
-          });
-        expect(await textReceivesPointer()).toBe(true);
+        expect(await textReceivesPointer(alert.getByText(/Failed to read attachment/))).toBe(true);
         await dialog.getByRole("button", { name: "Dismiss spawn error" }).click();
         await expect(alert).toHaveCount(0);
         const data = await page.evaluate(() => {
@@ -3719,7 +3748,7 @@ test.describe("D7: Spawn modal", () => {
           })),
         );
         await expect(alert).toHaveText(/Too many attachments/);
-        expect(await textReceivesPointer()).toBe(true);
+        expect(await textReceivesPointer(alert.getByText(/Too many attachments/))).toBe(true);
         await dialog.getByRole("button", { name: "Dismiss spawn error" }).click();
         await expect(alert).toHaveCount(0);
         await expect(dialog.getByRole("button", { name: /^spawn$/i })).toBeEnabled();
@@ -3778,7 +3807,8 @@ test.describe("D7b: Silent branch preflight", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-    const prompt = page.locator("textarea").last();
+    await openSpawnSettings(page);
+    const prompt = page.getByRole("textbox", { name: "Prompt...", exact: true });
     await prompt.fill("First paid preview");
     await expect.poll(() => batchIds.length).toBe(1);
     await expect(
@@ -3845,7 +3875,8 @@ test.describe("D7b: Silent branch preflight", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /spawn session/i }).click();
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
-    const prompt = page.locator("textarea").last();
+    await openSpawnSettings(page);
+    const prompt = page.getByRole("textbox", { name: "Prompt...", exact: true });
     await prompt.fill("First preview");
     await expect.poll(() => batchIds.length).toBe(1);
     await expect(page.getByText("Pre-flight tokens: 1", { exact: true })).toBeVisible();
@@ -3899,7 +3930,8 @@ test.describe("D7b: Silent branch preflight", () => {
     const projectSelect = page.getByRole("combobox", { name: "Spawn project" });
     await projectSelect.selectOption("my-project");
 
-    const textarea = page.locator("textarea").last();
+    await openSpawnSettings(page);
+    const textarea = page.getByRole("textbox", { name: "Prompt...", exact: true });
     await textarea.fill("A prompt that triggers preflight");
 
     // Wait for debounce (500ms) + network
@@ -3919,6 +3951,7 @@ test.describe("D7d: Branch name normalization", () => {
     ]);
 
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await openSpawnSettings(page);
     await page.getByLabel("branch name").fill("Test 2");
 
     await expect(page.getByText("will create test-2")).toBeVisible();
@@ -3937,6 +3970,7 @@ test.describe("D7d: Branch name normalization", () => {
     ]);
 
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await openSpawnSettings(page);
     await page.getByLabel("branch name").fill("feature/existing");
 
     await expect(
@@ -3961,6 +3995,7 @@ test.describe("D7d: Branch name normalization", () => {
     ]);
 
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await openSpawnSettings(page);
     await page.getByLabel("branch name").fill("feature/busy");
 
     await expect(
@@ -3983,6 +4018,7 @@ test.describe("D7d: Branch name normalization", () => {
     ]);
 
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await openSpawnSettings(page);
     await page.getByLabel("branch name").fill("feature/remote");
 
     await expect(page.getByText("exists on origin — will track it")).toBeVisible({ timeout: 2000 });
@@ -4006,8 +4042,11 @@ test.describe("D7d: Branch name normalization", () => {
     });
     await openSpawnModal(page, sessions);
 
-    await fillSpawnForm(page, { project: "my-project", prompt: "Spawn without branch" });
-    await page.getByLabel("branch name").fill("!!!");
+    await fillSpawnForm(page, {
+      project: "my-project",
+      prompt: "Spawn without branch",
+      branch: "!!!",
+    });
     await page.getByPlaceholder("Prompt...").click();
     await expect(page.getByLabel("branch name")).toHaveValue("");
 
@@ -4026,6 +4065,7 @@ test.describe("D7d: Branch name normalization", () => {
     ]);
 
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
+    await openSpawnSettings(page);
     await page.getByLabel("branch name").fill("feature/X Y Z");
     await page.getByPlaceholder("Prompt...").click();
 
@@ -4241,12 +4281,13 @@ test.describe("D7c: Background spawn lifecycle", () => {
 
     await page.getByRole("button", { name: /spawn session/i }).click();
     await expect(page.getByPlaceholder("Prompt...")).toHaveValue("");
+    await openSpawnSettings(page);
     await expect(page.getByLabel("branch name")).toHaveValue("");
     await expect(page.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
     await expect(page.getByRole("checkbox", { name: "Plan" })).not.toBeChecked();
     await expect(page.getByRole("checkbox", { name: "Auto-close session" })).not.toBeChecked();
     await expect(page.getByLabel("Auto-close conditions")).toHaveCount(0);
-    await expect(page.getByLabel(/step 1/i)).toHaveCount(0);
+    await expect(page.getByRole("textbox", { name: "step 1", exact: true })).toHaveCount(0);
     await expect(page.getByRole("combobox", { name: "Spawn project" })).toHaveValue(
       "other-project",
     );

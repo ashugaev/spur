@@ -2054,6 +2054,7 @@ test.describe("S2: Actions bar", () => {
 
     await (await secondaryAction(page, /^desk agent$/i)).click();
     const deskDialog = page.getByRole("dialog", { name: "Desk agent" });
+    await deskDialog.getByRole("button", { name: /^settings\b/i }).click();
     await expect(deskDialog.getByRole("combobox", { name: "Spawn project" })).toHaveCount(0);
     await expect(deskDialog.getByRole("combobox", { name: "workspace mode" })).toHaveCount(0);
     await expect(deskDialog.getByRole("combobox", { name: "Desk spawn agent" })).toBeVisible();
@@ -2067,9 +2068,9 @@ test.describe("S2: Actions bar", () => {
 
     await page.getByRole("textbox", { name: "Desk agent prompt" }).fill("Spawn helper");
     await page.getByLabel("Plan").check();
-    await page.getByRole("button", { name: /^\+ step$/i }).click();
+    await deskDialog.getByRole("button", { name: "Add step" }).click();
     await page.getByRole("textbox", { name: "step 1" }).fill("Inspect failing test");
-    await page.getByRole("button", { name: /^\+ step$/i }).click();
+    await deskDialog.getByRole("button", { name: "Add step" }).click();
     await page.getByRole("textbox", { name: "step 2" }).fill("Patch focused fix");
     const spawnSubmit = deskDialog.getByRole("button", { name: /^spawn$/i });
     await expect(spawnSubmit).toBeEnabled();

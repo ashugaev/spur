@@ -33,6 +33,7 @@ STRUCTURE
   E18  arbitrary z-index                            review, #1513           layer token
   E19  inline svg duplicated across files           review, #1514           icons/ registry
   E20  hand-built tone chip or banner               review, #1515           Chip / Banner
+  E21  supplied design changed to fit local rules   review                  SKILL.md SOURCE OF TRUTH
 
 
 PROMOTING A REVIEW CHECK TO THE GUARD

@@ -11,7 +11,7 @@ PROCESS
   1  Read `task-memory.md` at the path manager passes, if present (curator handoff, not authority over code), else the user prompt. Identify only the components the task adds or changes.
   2  Load `design` (contract) + `design-system` (tokens, components, patterns).
   3  Render changed components and affected states in isolated sidecar or local HTML preview; capture proposed UI. Run `design` CONTRAST check on captured pixels.
-  4  Save screenshot + `design-spec.md` per `design`; mirror screenshot through available Telegram per agent-protocol.md. Tokens by name, no hardcoded HEX.
+  4  Save screenshot + `design-spec.md` per `design`; mirror screenshot through available Telegram per agent-protocol.md.
   5  Record matching prior approval or return `PENDING_APPROVAL`; manager owns wait and revisions.
 
 RULES

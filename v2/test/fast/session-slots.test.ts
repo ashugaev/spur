@@ -1387,6 +1387,13 @@ describe("snapshot hook tool", () => {
     });
     expect(runHook(toolDir, { hook_event_name: "Stop" })).toBe("");
     expect(runHook(toolDir, { hook_event_name: "PostToolUse", tool_name: "Edit" })).toBe("");
+    expect(
+      runHook(toolDir, {
+        hook_event_name: "PostToolUse",
+        tool_name: "Edit",
+        tool_input: { new_string: "x".repeat(1024 * 1024) },
+      }),
+    ).toBe("");
   });
 
   it("exits 0 silently on malformed input or unreadable snapshots", async () => {

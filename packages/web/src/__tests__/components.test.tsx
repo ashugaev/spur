@@ -76,6 +76,17 @@ function selectProjectFilter(name: string) {
   fireEvent.click(screen.getByRole("menuitemradio", { name }));
 }
 
+function spawnSettingsButton() {
+  return within(screen.getByRole("dialog", { name: "Spawn Session" })).getByRole("button", {
+    name: /^Settings\b/,
+  });
+}
+
+function openSpawnSettings() {
+  const settings = spawnSettingsButton();
+  if (settings.getAttribute("aria-expanded") === "false") fireEvent.click(settings);
+}
+
 vi.mock("next/font/local", () => ({
   default: () => ({ variable: "--font-jetbrains-mono" }),
 }));
@@ -407,13 +418,14 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Edited checkout instructions" },
     });
+    openSpawnSettings();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/checkout" },
     });
     fireEvent.change(screen.getByRole("combobox", { name: "workspace mode" }), {
       target: { value: "worktree" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add step" }));
     await waitFor(() => {
       expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain(
         "Edited checkout instructions",
@@ -425,6 +437,7 @@ describe("Dashboard", () => {
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
       "Edited checkout instructions",
     );
+    expect(spawnSettingsButton()).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByLabelText("branch name")).toHaveValue("feature/checkout");
     expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
     expect(screen.getByLabelText("step 1")).toBeInTheDocument();
@@ -434,6 +447,7 @@ describe("Dashboard", () => {
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
       "Work on WEB-18: Fix billing\n\nhttps://jira.example.com/browse/WEB-18",
     );
+    openSpawnSettings();
     expect(screen.getByLabelText("branch name")).toHaveValue("");
     expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
     expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
@@ -1649,6 +1663,8 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
+    expect(spawnSettingsButton()).toHaveAttribute("aria-expanded", "false");
+    openSpawnSettings();
     fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
     fireEvent.change(screen.getByLabelText("Auto-close conditions"), {
       target: { value: "  tests pass  " },
@@ -1683,6 +1699,7 @@ describe("Dashboard", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    openSpawnSettings();
     expect(screen.getByRole("checkbox", { name: "Auto-close session" })).not.toBeChecked();
     expect(screen.queryByLabelText("Auto-close conditions")).not.toBeInTheDocument();
   });
@@ -1723,6 +1740,7 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Ship it" },
     });
+    openSpawnSettings();
     fireEvent.click(screen.getByRole("checkbox", { name: "Auto-close session" }));
 
     const conditionsField = screen.getByLabelText("Auto-close conditions");
@@ -2198,9 +2216,8 @@ describe("Dashboard", () => {
       target: { value: "api" },
     });
 
-    await waitFor(() => {
-      expect(screen.getByText(/couldn't load the model catalog: network down/)).toBeInTheDocument();
-    });
+    const dialog = screen.getByRole("dialog", { name: "Spawn Session" });
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("network down");
     expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
 
     // Stays disabled — an errored catalog fetch has no manual escape hatch
@@ -2451,6 +2468,7 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
       target: { value: "Keep this draft" },
     });
+    openSpawnSettings();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/keep-draft" },
     });
@@ -2465,7 +2483,7 @@ describe("Dashboard", () => {
     fireEvent.change(screen.getByLabelText("Auto-close conditions"), {
       target: { value: "After review" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add step" }));
     fireEvent.change(screen.getByLabelText("step 1"), { target: { value: "Run tests" } });
 
     await waitFor(() => {
@@ -2496,6 +2514,7 @@ describe("Dashboard", () => {
       expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
     });
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("Keep this draft");
+    expect(spawnSettingsButton()).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByLabelText("branch name")).toHaveValue("feature/keep-draft");
     expect(screen.getByRole("combobox", { name: "workspace mode" })).toHaveValue("worktree");
     expect(screen.getByPlaceholderText("Base branch")).toHaveValue("release");
@@ -2958,11 +2977,12 @@ describe("Dashboard", () => {
     const spawnProjectSelect = screen.getByRole("combobox", { name: "Spawn project" });
     fireEvent.change(spawnProjectSelect, { target: { value: "sp" } });
     expect(window.localStorage.getItem("spur:last-spawn-project")).toBe("sp");
+    openSpawnSettings();
     fireEvent.change(screen.getByLabelText("branch name"), {
       target: { value: "feature/ship-it" },
     });
     fireEvent.click(screen.getByRole("checkbox", { name: "Plan" }));
-    fireEvent.click(screen.getByRole("button", { name: "+ Step" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add step" }));
     fireEvent.change(screen.getByLabelText("step 1"), {
       target: { value: "Ship the fix" },
     });
@@ -2989,6 +3009,7 @@ describe("Dashboard", () => {
 
     expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("sp");
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue("");
+    openSpawnSettings();
     expect(screen.getByLabelText("branch name")).toHaveValue("");
     expect(screen.getByRole("checkbox", { name: "Plan" })).not.toBeChecked();
     expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
@@ -3574,6 +3595,7 @@ describe("Dashboard", () => {
         target: { value: "moded" },
       });
 
+      openSpawnSettings();
       const modeSelect = await screen.findByRole("combobox", { name: "Spawn session mode" });
       expect(modeSelect).toHaveValue("manager");
       expect(within(modeSelect).getByRole("option", { name: "council" })).toBeInTheDocument();
@@ -3592,6 +3614,7 @@ describe("Dashboard", () => {
       fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
         target: { value: "moded" },
       });
+      openSpawnSettings();
       const modeSelect = await screen.findByRole("combobox", { name: "Spawn session mode" });
       fireEvent.change(modeSelect, { target: { value: "council" } });
 
@@ -3620,6 +3643,8 @@ describe("Dashboard", () => {
         target: { value: "api" },
       });
 
+      openSpawnSettings();
+      expect(spawnSettingsButton()).toHaveAttribute("aria-expanded", "true");
       expect(
         screen.queryByRole("combobox", { name: "Spawn session mode" }),
       ).not.toBeInTheDocument();
@@ -3690,11 +3715,13 @@ describe("Dashboard", () => {
       fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
         target: { value: "moded" },
       });
+      openSpawnSettings();
       await screen.findByRole("combobox", { name: "Spawn session mode" });
 
       fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
         target: { value: "api" },
       });
+      expect(spawnSettingsButton()).toHaveAttribute("aria-expanded", "true");
       expect(
         screen.queryByRole("combobox", { name: "Spawn session mode" }),
       ).not.toBeInTheDocument();

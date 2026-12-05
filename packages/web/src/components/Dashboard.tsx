@@ -22,6 +22,8 @@ import { Zone } from "@/components/Zone";
 import { StatusBar } from "@/components/StatusBar";
 import { EmptyState } from "@/components/EmptyState";
 import { CloseIcon } from "@/components/icons/CloseIcon";
+import { SlidersIcon } from "@/components/icons/SlidersIcon";
+import { FormError } from "@/components/FormError";
 import { FiltersModal } from "@/components/FiltersModal";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
@@ -29,7 +31,7 @@ import { SpawnModal } from "@/components/SpawnModal";
 import { TerminalModal } from "@/components/TerminalModal";
 import { ToastViewport } from "@/components/Toast";
 import { VoiceControls, VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
-import { INPUT_CLASS } from "@/design/classes";
+import { INPUT_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
 import { toneColor } from "@/design/tone";
 import { useFooterPopover } from "@/lib/footer-popover";
 import { useInputHistory } from "@/hooks/useInputHistory";
@@ -437,27 +439,6 @@ function IconStop() {
       strokeLinejoin="round"
     >
       <rect x="5" y="5" width="14" height="14" />
-    </svg>
-  );
-}
-
-function IconSliders() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-[13px] w-[13px]"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-    >
-      <line x1="4" y1="6" x2="20" y2="6" />
-      <line x1="4" y1="12" x2="20" y2="12" />
-      <line x1="4" y1="18" x2="20" y2="18" />
-      <circle cx="9" cy="6" r="2" fill="var(--color-bg-base)" />
-      <circle cx="16" cy="12" r="2" fill="var(--color-bg-base)" />
-      <circle cx="11" cy="18" r="2" fill="var(--color-bg-base)" />
     </svg>
   );
 }
@@ -1147,10 +1128,7 @@ export function Dashboard() {
   // gates on this, not on `spawnModel === null` — a settled-empty catalog
   // also has a null model but is a valid, submittable state.
   const [spawnModelResolved, setSpawnModelResolved] = useState(false);
-  // The model catalog's own fetch error (distinct from spawnDefaults.error
-  // below); ModelSelect keeps `resolved` false while this is set, same as an
-  // unresolved workspace-mode default, and this surfaces in the same banner.
-  const [spawnModelError, setSpawnModelError] = useState<string | null>(null);
+  const [spawnInitialSettingsOpen, setSpawnInitialSettingsOpen] = useState(false);
   const [spawnSessionMode, setSpawnSessionMode] = useState<string | null>(null);
   const [spawnBranch, setSpawnBranch] = useState("");
   const [spawnPreflightBatchId, setSpawnPreflightBatchId] = useState<string | null>(null);
@@ -1737,6 +1715,19 @@ export function Dashboard() {
   };
 
   const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null) => {
+    setSpawnInitialSettingsOpen(
+      Boolean(
+        draft &&
+        ((draft.branchIsExplicit && draft.branch.trim()) ||
+          draft.defaultBranch.trim() ||
+          draft.sessionMode ||
+          draft.workspaceModeConfirmedFor === nextProjectId ||
+          draft.reasoningIntent?.kind === "explicit" ||
+          draft.planMode ||
+          draft.steps.length ||
+          (draft.selfDestruct && draft.selfDestructConditions.trim())),
+      ),
+    );
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
     setSpawnAgent(draft?.agent ?? "claude");
@@ -2891,7 +2882,7 @@ export function Dashboard() {
               onClick={() => setFiltersOpen(true)}
               type="button"
             >
-              <IconSliders />
+              <SlidersIcon className="h-[13px] w-[13px]" />
               <span className="hidden text-label md:inline">Filters</span>
               {activeFilterCount > 0 ? (
                 <span className="min-w-4 border border-[var(--color-accent)] px-1 text-center font-bold tabular-nums">
@@ -3133,6 +3124,16 @@ export function Dashboard() {
               }}
               mode={{
                 kind: "spawn",
+                initialSettingsOpen: spawnInitialSettingsOpen,
+                settingsError:
+                  (spawnWorkspaceModeAuto ? spawnDefaults.error : null) ??
+                  (branchExists?.checkedOutAt
+                    ? `branch:${spawnBranch}:${branchExists.checkedOutAt}`
+                    : spawnPreflightStatus === "error"
+                      ? "branch-preview"
+                      : null),
+                branchInvalid: Boolean(branchExists?.exists && branchExists.checkedOutAt),
+                branchDescriptionId: "spawn-branch-notices",
                 project: {
                   value: spawnProjectId,
                   onChange: syncSpawnProject,
@@ -3150,10 +3151,7 @@ export function Dashboard() {
                   },
                   spawnDefaults,
                   carry: null,
-                  onResolvedChange: (resolved, error) => {
-                    setSpawnModelResolved(resolved);
-                    setSpawnModelError(error);
-                  },
+                  onResolvedChange: setSpawnModelResolved,
                 },
                 ...(spawnModeOptions.length > 0
                   ? {
@@ -3205,7 +3203,7 @@ export function Dashboard() {
                   onRemove: removeStep,
                 },
                 branchNotesSlot: (
-                  <>
+                  <div className="space-y-2" id="spawn-branch-notices">
                     {spawnPreflightUsage || spawnPreflightStatus !== "idle" ? (
                       <div aria-live="polite" className="space-y-1">
                         {spawnPreflightUsage ? (
@@ -3224,9 +3222,7 @@ export function Dashboard() {
                           </p>
                         ) : null}
                         {spawnPreflightStatus === "error" ? (
-                          <p role="alert" className="text-[var(--color-status-error)]">
-                            Branch preview failed. Token usage may still count.
-                          </p>
+                          <FormError>Branch preview failed. Token usage may still count.</FormError>
                         ) : null}
                       </div>
                     ) : null}
@@ -3241,25 +3237,25 @@ export function Dashboard() {
                       </p>
                     ) : null}
                     {branchExists && branchExists.exists && branchExists.checkedOutAt ? (
-                      <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
+                      <FormError>
                         already checked out in another worktree — spawn will fail; pick a different
                         name
-                      </div>
+                      </FormError>
                     ) : null}
                     {branchExists && !branchExists.exists && branchExists.remote ? (
                       <p className="text-[var(--color-text-tertiary)]">
                         exists on origin — will track it
                       </p>
                     ) : null}
-                    {spawnWorkspaceModeAuto && spawnDefaults.error ? (
-                      <div className="flex flex-wrap items-center gap-2 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
-                        <span>
-                          couldn&apos;t resolve this project&apos;s workspace default:{" "}
-                          {spawnDefaults.error}
-                        </span>
-                        <span className="flex gap-2">
+                  </div>
+                ),
+                workspaceNotesSlot:
+                  spawnWorkspaceModeAuto && spawnDefaults.error ? (
+                    <FormError
+                      actions={
+                        <span className="flex flex-wrap gap-2">
                           <button
-                            className="border border-[var(--color-status-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error-border)]/20"
+                            className={SECONDARY_BUTTON_CLASS}
                             onClick={() => {
                               setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
                               setSpawnWorkspaceMode("worktree");
@@ -3269,7 +3265,7 @@ export function Dashboard() {
                             Use worktree
                           </button>
                           <button
-                            className="border border-[var(--color-status-error-border)] px-2 py-1 font-bold uppercase text-[var(--color-status-error)] transition hover:bg-[var(--color-status-error-border)]/20"
+                            className={SECONDARY_BUTTON_CLASS}
                             onClick={() => {
                               setSpawnWorkspaceModeConfirmedFor(spawnProjectId);
                               setSpawnWorkspaceMode("shared");
@@ -3279,19 +3275,16 @@ export function Dashboard() {
                             Use shared
                           </button>
                         </span>
-                      </div>
-                    ) : null}
-                    {spawnModelError ? (
-                      <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
-                        couldn&apos;t load the model catalog: {spawnModelError}
-                      </div>
-                    ) : null}
-                  </>
-                ),
+                      }
+                    >
+                      couldn&apos;t resolve this project&apos;s workspace default:{" "}
+                      {spawnDefaults.error}
+                    </FormError>
+                  ) : null,
                 selfDestructSlot: spawnSelfDestruct ? (
                   <textarea
                     aria-label="Auto-close conditions"
-                    className={`min-h-20 w-full resize-y [--color-input-border:var(--color-text-secondary)] [--color-text-tertiary:var(--color-text-secondary)] ${INPUT_CLASS}`}
+                    className={`min-h-20 w-full resize-y ${INPUT_CLASS}`}
                     onChange={(event) => {
                       setSpawnSelfDestructConditions(event.target.value);
                     }}
@@ -3301,14 +3294,18 @@ export function Dashboard() {
                 ) : null,
                 baseBranchSlot:
                   spawnWorkspaceMode === "worktree" ? (
-                    <input
-                      className={`w-full ${INPUT_CLASS}`}
-                      onChange={(event) => {
-                        setSpawnDefaultBranch(event.target.value);
-                      }}
-                      placeholder="Base branch"
-                      value={spawnDefaultBranch}
-                    />
+                    <label className="flex min-w-0 flex-col gap-1 text-label text-[var(--color-text-secondary)]">
+                      <span className="font-bold uppercase">Base branch</span>
+                      <input
+                        aria-label="Base branch"
+                        className={`w-full ${INPUT_CLASS}`}
+                        onChange={(event) => {
+                          setSpawnDefaultBranch(event.target.value);
+                        }}
+                        placeholder="Base branch"
+                        value={spawnDefaultBranch}
+                      />
+                    </label>
                   ) : null,
               }}
               onAddFiles={addSpawnFiles}

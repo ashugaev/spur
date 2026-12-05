@@ -5,7 +5,13 @@ description: Spur web design system contract — tokens, recipes, primitives, pa
 
 DESIGN SYSTEM
 
-Contract for packages/web visuals. Code wins over any canvas, screenshot or spec. References name tokens and files; values live only in code.
+Contract for packages/web visuals. References name tokens and files. Values live only in code.
+
+SOURCE OF TRUTH
+
+  Follow design SUPPLIED DESIGN for visual authority.
+  Record every conflict with the repository design system in design/discrepancies.md.
+  Resolve each conflict in owning design-system tokens, components, recipes or rules. Preserve supplied design exactly.
 
 SOURCE
 
