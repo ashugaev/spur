@@ -221,8 +221,8 @@ test.describe("R1: Mobile viewport", () => {
 
         const footer = page.getByRole("contentinfo");
         await expect(footer).toBeVisible();
-        // Design: 8px from sm; 20px below sm (pending A2, design-recommended interim).
-        const floor = width >= 640 ? 8 : 20;
+        // Design: 16px from sm; 20px below sm (pending A2, design-recommended interim).
+        const floor = width >= 640 ? 16 : 20;
         await expect(footer).toHaveCSS("padding-left", `${Math.max(floor, safeBottom)}px`);
         await expect(footer).toHaveCSS("padding-right", `${Math.max(floor, safeBottom)}px`);
         await expect(footer).toHaveCSS("height", "24px");
