@@ -131,6 +131,7 @@ export async function startConfiguredSources(
       }
       for (const [sourceId, source] of Object.entries(project.sources)) {
         if (isConnectionOnlySource(source)) continue;
+        if (source.type === "cron" && source.enabled === false) continue;
         const module = SOURCE_MODULES[source.type] as SourceModule;
         const abortController = new AbortController();
         const handle = await module.start({
