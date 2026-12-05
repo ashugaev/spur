@@ -144,7 +144,8 @@ test.describe("D7c: Spawn modal model picker", () => {
     await mockSpawnDefaults(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /edit & respawn/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: "Edit & Respawn", exact: true }).click();
     await expect(page.getByRole("combobox", { name: "Respawn agent" })).toBeVisible();
     const modelButton = page.getByRole("button", { name: "Respawn model" });
     await expect(modelButton).toBeVisible();

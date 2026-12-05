@@ -205,6 +205,13 @@ async function revealDetails(page: Page, name: "Task & Handoff" | "Runtime & Acc
   await page.getByText(name, { exact: true }).click();
 }
 
+function sessionStatus(page: Page): Locator {
+  return page
+    .getByRole("banner")
+    .filter({ has: page.getByRole("navigation", { name: "Breadcrumb" }) })
+    .getByRole("status");
+}
+
 function mockSessionDetail(page: Page, session: ReturnType<typeof makeWorkingSession>) {
   return page.route(`**/api/sessions/${session.id}`, (route) => {
     void route.fulfill({
@@ -390,7 +397,7 @@ test.describe("S1: Session detail header", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    const loader = page.getByRole("status", { name: "Loading session" });
+    const loader = page.getByRole("status", { name: "Loading session", exact: true });
     await expect(loader).toBeVisible();
     await expect(loader.locator(".loader-centered-mark > span").first()).toHaveCSS(
       "animation-name",
@@ -441,7 +448,7 @@ test.describe("S1: Session detail header", () => {
     );
     await expect(page.getByText("Session not found")).toBeVisible();
     await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
-    await expect(page.getByRole("status", { name: "Loading session" })).toHaveCount(0);
+    await expect(page.getByRole("status", { name: "Loading session", exact: true })).toHaveCount(0);
     await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
   });
@@ -1460,25 +1467,24 @@ test.describe("S2: Actions bar", () => {
         await route.fulfill({ json: session });
       });
       await page.goto(`/sessions/${session.id}`);
+      const status = sessionStatus(page);
       await page.getByRole("button", { name: new RegExp(`^${action}$`, "i") }).click();
-      await expect(page.getByText("starting", { exact: true })).toBeVisible();
-      await expect(page.getByText("working", { exact: true })).toHaveCount(0);
+      await expect(status).toContainText("starting");
+      await expect(status).not.toContainText("working");
       await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "More session actions" })).toBeDisabled();
       await expect(page.getByRole("button", { name: /^send now/i })).toHaveCount(0);
       await expect(page.getByPlaceholder(/^Message\.\.\./)).toHaveCount(0);
       await page.reload();
-      await expect(page.getByText("starting", { exact: true })).toBeVisible();
+      await expect(status).toContainText("starting");
       const actions = await openSessionActions(page);
       await expect(
         actions.getByRole("menuitem", { name: "Handoff to another agent" }),
       ).toBeDisabled();
       await expect(actions.getByRole("menuitem", { name: "Logs" })).toBeEnabled();
       settle();
-      await expect(page.getByText("starting", { exact: true })).toHaveCount(0);
-      await expect(
-        page.getByText(action === "restore" ? "waiting" : "error", { exact: true }),
-      ).toBeVisible();
+      await expect(status).toContainText(action === "restore" ? "waiting" : "error");
+      await expect(status).not.toContainText("starting");
       if (action === "restore") {
         await expect(page.getByRole("button", { name: /^terminal$/i })).toBeEnabled();
         await expect(actions.getByRole("menuitem", { name: "Pause", exact: true })).toBeEnabled();
@@ -4884,60 +4890,60 @@ test.describe("S4b: Artifacts section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByRole("table")).toBeVisible();
+    const table = page.getByRole("table");
+    await expect(table).toBeVisible();
 
     const rowName = (index: number) =>
-      page
-        .locator("tbody tr td")
-        .nth(index * 5)
-        .innerText();
+      table.locator("tbody").getByRole("row").nth(index).getByRole("cell").first().innerText();
+    const sortBy = (name: string) =>
+      table.getByRole("columnheader", { name, exact: true }).getByRole("button").click();
 
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Name" }).click();
+    await sortBy("Name");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "beta.txt", "gamma.png"]);
 
-    await page.getByRole("button", { name: "Name" }).click();
+    await sortBy("Name");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["gamma.png", "beta.txt", "alpha.txt"]);
 
-    await page.getByRole("button", { name: "Size" }).click();
+    await sortBy("Size");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["beta.txt", "gamma.png", "alpha.txt"]);
 
-    await page.getByRole("button", { name: "Size" }).click();
+    await sortBy("Size");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Type" }).click();
+    await sortBy("Type");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Type" }).click();
+    await sortBy("Type");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["beta.txt", "gamma.png", "alpha.txt"]);
 
-    await page.getByRole("button", { name: "Updated" }).click();
+    await sortBy("Updated");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Updated" }).click();
+    await sortBy("Updated");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["beta.txt", "gamma.png", "alpha.txt"]);
 
     await page.reload();
-    await expect(page.getByRole("table")).toBeVisible();
+    await expect(table).toBeVisible();
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
@@ -5340,7 +5346,8 @@ test.describe("S5: Runtime sidebar", () => {
         });
       };
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("BUDGET LIMITED", { exact: true })).toBeVisible();
+      const status = sessionStatus(page);
+      await expect(status).toContainText("BUDGET LIMITED");
       await expect(page.getByText("Not accepting input. Token budget limit hit.")).toBeVisible();
       await capture("limited");
       const pendingRead = page.waitForResponse(async (response) => {
@@ -5361,8 +5368,8 @@ test.describe("S5: Runtime sidebar", () => {
       expect(pendingSession.lifecycle).toEqual(
         lifecycleReceipt(restoreBodies[0].operationId, session.id, "restore", "pending", 1),
       );
-      await expect(page.getByText(/^starting$/i)).toBeVisible();
-      await expect(page.getByText(/^working$/i)).toHaveCount(0);
+      await expect(status).toContainText("starting");
+      await expect(status).not.toContainText("working");
       await expect(page.getByRole("button", { name: "More session actions" })).toBeDisabled();
       for (const name of ["Continue anyway", "Restore"]) {
         await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
@@ -5394,8 +5401,8 @@ test.describe("S5: Runtime sidebar", () => {
       await page.getByRole("button", { name: "Continue anyway" }).click();
       await expect.poll(() => Boolean(release)).toBe(true);
       release?.();
-      await expect(page.getByText(/^starting$/i)).toHaveCount(0);
-      await expect(page.getByText(/^working$/i)).toBeVisible();
+      await expect(status).toHaveText("working");
+      await expect(status).not.toContainText("starting");
       await revealDetails(page, "Runtime & Access");
       await expect(page.getByText("100 / 100")).toBeVisible();
       await expect(page.getByPlaceholder("Message...")).toBeEnabled();
@@ -5519,7 +5526,7 @@ test.describe("S5: Runtime sidebar", () => {
         await route.fulfill({ status: 200, json: session });
       });
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("BUDGET LIMITED", { exact: true })).toBeVisible();
+      await expect(sessionStatus(page)).toContainText("BUDGET LIMITED");
       await expect(page.getByRole("button", { name: "Continue anyway" })).toHaveCount(0);
       const artifacts = process.env.SPUR_SESSION_ARTIFACTS_DIR;
       if (artifacts) {
@@ -6094,9 +6101,9 @@ test.describe("S7: Display state override", () => {
     await mockSessionConversation(page, session.id, "working");
     await page.goto(`/sessions/${session.id}`);
 
-    const header = page.locator("header").first();
-    await expect(header.getByText("error", { exact: true }).first()).toBeVisible();
-    await expect(header.getByText("working", { exact: true })).toHaveCount(0);
+    const status = sessionStatus(page);
+    await expect(status).toContainText("error");
+    await expect(status).not.toContainText("working");
   });
 
   test("completed session shows closed label, not working", async ({ page }) => {

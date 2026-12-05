@@ -188,7 +188,8 @@ test.describe("spawn modal capture", () => {
     });
     await mockSessionDetail(page, respawnSession);
     await page.goto(`/sessions/${respawnSession.id}`);
-    await page.getByRole("button", { name: /edit & respawn/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: "Edit & Respawn", exact: true }).click();
     await expect(page.getByRole("combobox", { name: "Respawn agent" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Respawn model" })).toBeVisible();
     await modalShot(page, "Edit & Respawn", "spawn-modal-03-respawn-layout.png");
@@ -440,7 +441,8 @@ test.describe("spawn modal capture", () => {
     await mockSessionDetail(page, session);
     await page.setViewportSize({ width: 375, height: 340 });
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /edit & respawn/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: "Edit & Respawn", exact: true }).click();
     const modal = modalForHeading(page, "Edit & Respawn");
     const textarea = modal.getByPlaceholder("Initial message...");
     await textarea.evaluate((element) => {
