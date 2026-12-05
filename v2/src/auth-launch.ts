@@ -204,6 +204,20 @@ export function scrubManagedClaudeHome(sessionToolDir: string): void {
   if (lstatOrUndefined(settings)?.isFile()) unlinkSync(settings);
 }
 
+export function withoutParentManagedAuth(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const inherited = { ...env };
+  delete inherited.SPUR_AUTH_PROXY_TOKEN;
+  if (
+    env.SPUR_SESSION_TOOL_DIR &&
+    env.CLAUDE_CONFIG_DIR === join(env.SPUR_SESSION_TOOL_DIR, MANAGED_CLAUDE_HOME)
+  ) {
+    delete inherited.CLAUDE_CONFIG_DIR;
+    delete inherited.ANTHROPIC_BASE_URL;
+    delete inherited.ANTHROPIC_AUTH_TOKEN;
+  }
+  return inherited;
+}
+
 export async function managedAuthLaunch(
   registration: AuthRegistration | undefined,
   sessionToolDir: string,

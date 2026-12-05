@@ -709,7 +709,7 @@ describe("OpenCode adapter", () => {
         expect(await spawnCountFor(countPath, "ses_silent")).toBe(1);
 
         for (let step = 1; step <= 10; step += 1) {
-          const at = anchor + step * 6_000;
+          const at = Date.now() + 6_000;
           vi.setSystemTime(at);
           await readOpenCodeState("ses_active", at);
           await readOpenCodeState("ses_silent", silent);
