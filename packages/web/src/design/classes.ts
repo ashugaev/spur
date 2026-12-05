@@ -23,8 +23,12 @@ export const DANGER_BUTTON_CLASS = `${BUTTON_BASE_CLASS} border-[var(--color-sta
 
 export const ATTENTION_BUTTON_CLASS = `${BUTTON_BASE_CLASS} border-[var(--color-status-attention)] text-[var(--color-status-attention)] hover:bg-[var(--color-status-attention)] hover:text-[var(--color-bg-elevated)] focus-visible:bg-[var(--color-status-attention)] focus-visible:text-[var(--color-bg-elevated)]`;
 
+/**
+ * Native checkbox drawn as the DS square: 12px edge, checked fills the 8px
+ * content box (padding 1px inside the 1px edge) with accent.
+ */
 export const CHECKBOX_CLASS =
-  "accent-[var(--color-accent)] outline-hidden focus-visible:outline-1 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)]";
+  "m-0 h-3 w-3 shrink-0 cursor-pointer appearance-none border border-[var(--color-text-tertiary)] bg-transparent bg-clip-content p-px transition-colors checked:border-[var(--color-accent)] checked:bg-[var(--color-accent)] enabled:hover:border-[var(--color-text-primary)] checked:enabled:hover:border-[var(--color-accent-hover)] outline-hidden focus-visible:outline-1 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-50";
 
 /**
  * Side padding that clears rounded bottom corners and side notches: per side the

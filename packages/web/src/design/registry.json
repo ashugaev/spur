@@ -1,5 +1,5 @@
 {
-  "version": "2.4.0",
+  "version": "2.5.0",
   "surfaces": ["--color-bg-base", "--color-bg-surface", "--color-bg-elevated"],
   "overlays": ["--color-hover-overlay"],
   "tokens": {
@@ -385,7 +385,7 @@
       "since": "1.0.0"
     },
     "FORM_ERROR_CLASS": {
-      "since": "2.4.0"
+      "since": "2.5.0"
     }
   },
   "banned": [

@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { StatusBar } from "@/components/StatusBar";
 import { SAFE_GAP_X_CLASS } from "@/design/classes";
+import { ThemeProvider } from "@/lib/theme-context";
 import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
@@ -3747,19 +3748,52 @@ describe("StatusBar", () => {
     vi.useRealTimers();
   });
 
+  const STATUS_TRIGGER = /^Show aggregated system status/;
+
   function mockStatusBarFetch({
     resources,
     github,
     gitlab,
+    usage,
+    accounts,
   }: {
     resources: Record<string, unknown>;
     github?: Record<string, unknown>;
     gitlab?: Record<string, unknown>;
+    usage?: Record<string, unknown> | "fail";
+    accounts?: Record<string, unknown>;
   }) {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources") {
         return new Response(JSON.stringify(resources));
+      }
+      if (url === "/api/usage") {
+        if (usage === "fail") return new Response("{}", { status: 502 });
+        return new Response(
+          JSON.stringify(
+            usage ?? { generatedAt: "2026-04-28T10:00:00.000Z", quotas: [], tokens: [] },
+          ),
+        );
+      }
+      if (url === "/api/auth-accounts") {
+        return new Response(
+          JSON.stringify(
+            accounts ?? {
+              accounts: [],
+              pools: {
+                claude: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+                codex: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+              },
+            },
+          ),
+        );
+      }
+      if (url === "/api/runtime/info") {
+        return new Response(JSON.stringify({ version: "0.42.1" }));
+      }
+      if (url === "/api/runtime/versions") {
+        return new Response(JSON.stringify({ current: "0.42.1", available: [] }));
       }
       if (url === "/api/github-status") {
         return new Response(
@@ -3779,45 +3813,358 @@ describe("StatusBar", () => {
     });
   }
 
-  function renderStatusBar(
-    onOpenCron: () => void = () => undefined,
-    onOpenUsage: () => void = () => undefined,
-  ) {
+  function renderStatusBar(onOpenCron: () => void = () => undefined) {
     const client = createTestQueryClient();
     client.setQueryData(["sessions"], { sessions: [], projects: [], daemonAlive: true });
     const Wrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      <QueryClientProvider client={client}>
+        <ThemeProvider>{children}</ThemeProvider>
+      </QueryClientProvider>
     );
-    return rtlRender(<StatusBar onOpenCron={onOpenCron} onOpenUsage={onOpenUsage} />, {
-      wrapper: Wrapper,
-    });
+    return rtlRender(<StatusBar onOpenCron={onOpenCron} />, { wrapper: Wrapper });
   }
 
-  it("opens cron jobs from the first button of the right cluster", () => {
-    const onOpenCron = vi.fn();
-    renderStatusBar(onOpenCron);
-    const button = screen.getByRole("button", { name: "Cron jobs" });
-    expect(screen.getByTestId("status-bar-right-cluster").firstElementChild).toBe(button);
-    fireEvent.click(button);
-    expect(onOpenCron).toHaveBeenCalledTimes(1);
+  /** Opens the status popover; platform rows live inside it. */
+  async function openStatus() {
+    fireEvent.click(await screen.findByRole("button", { name: STATUS_TRIGGER }));
+  }
+
+  const okUsageSource = (source: string, ...used: number[]) => ({
+    provider: "claude",
+    source,
+    label: source,
+    fetchedAt: "2026-04-28T10:00:00.000Z",
+    status: "ok",
+    plan: null,
+    windows: used.map((usedPercent, index) => ({
+      label: `w${index}`,
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      resetsAt: null,
+    })),
   });
 
-  it("opens usage from the second button of the right cluster", () => {
-    const fetchSpy = vi.spyOn(global, "fetch");
-    const onOpenUsage = vi.fn();
-    renderStatusBar(undefined, onOpenUsage);
-    const button = screen.getByRole("button", { name: "Usage" });
-    const cluster = screen.getByTestId("status-bar-right-cluster");
-    expect(cluster.children[0]).toBe(screen.getByRole("button", { name: "Cron jobs" }));
-    expect(cluster.children[1]).toBe(button);
-    fireEvent.click(button);
-    expect(onOpenUsage).toHaveBeenCalledTimes(1);
-    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes("/api/usage"))).toBe(false);
+  it("StatusBar renders four slots: status, quota, version, more", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    const footer = screen.getByRole("contentinfo");
+    const row = footer.querySelector(":scope > div")!;
+    const buttons = within(row as HTMLElement).getAllByRole("button");
+    expect(buttons.map((button) => button.getAttribute("data-testid"))).toEqual([
+      "status-slot",
+      "quota-slot",
+      "version-slot",
+      "more-slot",
+    ]);
+    expect(row.className).toContain("relative");
+    expect(row.children[2]?.className).toBe("flex-1");
+    for (const name of [/^Cron jobs$/, /^Usage$/, /^Theme$/, /Manage agent accounts/]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(screen.queryByLabelText(/GitHub connection/)).toBeNull();
+  });
+
+  it("keeps the bar one 24px row with no wrap and no filter on the footer", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    const footer = screen.getByRole("contentinfo");
+    const classes = footer.className.split(" ");
+    expect(classes).toEqual(expect.arrayContaining(["h-6", "fixed", "z-40"]));
+    expect(footer.className).not.toMatch(
+      /flex-wrap|min-h-|py-1|backdrop|blur|filter|transform|contain/,
+    );
+    const row = footer.querySelector(":scope > div")!;
+    expect(row.className.split(" ")).toEqual(
+      expect.arrayContaining(["flex", "h-full", "items-start", "gap-0.5", "sm:gap-1"]),
+    );
+    expect(row.className).not.toContain("flex-wrap");
+    // The blur rides a childless fill layer, so it never contains the fixed sheets.
+    const fill = screen.getByTestId("status-bar-fill");
+    expect(fill.className).toContain("backdrop-blur-[8px]");
+    expect(fill.className).toContain("absolute");
+    expect(fill.childElementCount).toBe(0);
+  });
+
+  it("opens cron jobs from the more menu and closes the menu", async () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    const onOpenCron = vi.fn();
+    renderStatusBar(onOpenCron);
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const menu = screen.getByRole("menu", { name: "More" });
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Cron jobs", "Accounts"]);
+    expect(within(menu).getByRole("menuitem", { name: "Cron jobs" }).textContent).not.toMatch(/\d/);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Cron jobs" }));
+    expect(onOpenCron).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("more menu holds only menuitems; separator and theme radiogroup sit beside it", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const menu = screen.getByRole("menu", { name: "More" });
+    expect([...menu.children].map((child) => child.getAttribute("role"))).toEqual([
+      "menuitem",
+      "menuitem",
+    ]);
+    const shell = menu.parentElement!;
+    expect(within(shell).getByRole("separator")).toBeInTheDocument();
+    expect(menu).not.toContainElement(screen.getByRole("radiogroup", { name: "Theme" }));
+    expect(shell).toContainElement(screen.getByRole("radiogroup", { name: "Theme" }));
+  });
+
+  it("more menu: one tab stop, arrows wrap, Home and End jump", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const menu = screen.getByRole("menu", { name: "More" });
+    const [cron, accounts] = within(menu).getAllByRole("menuitem");
+    expect([cron!.tabIndex, accounts!.tabIndex]).toEqual([0, -1]);
+    cron!.focus();
+    fireEvent.keyDown(cron!, { key: "ArrowDown" });
+    expect(accounts).toHaveFocus();
+    fireEvent.keyDown(accounts!, { key: "ArrowDown" });
+    expect(cron).toHaveFocus();
+    fireEvent.keyDown(cron!, { key: "ArrowUp" });
+    expect(accounts).toHaveFocus();
+    fireEvent.keyDown(accounts!, { key: "Home" });
+    expect(cron).toHaveFocus();
+    fireEvent.keyDown(cron!, { key: "End" });
+    expect(accounts).toHaveFocus();
+  });
+
+  it("usage tabs control the usage tabpanel", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    fireEvent.click(screen.getByTestId("quota-slot"));
+    const quota = screen.getByRole("tab", { name: "Quota" });
+    const panel = screen.getByRole("tabpanel");
+    expect(quota).toHaveAttribute("aria-controls", panel.id);
+    expect(panel).toHaveAttribute("aria-labelledby", quota.id);
+    fireEvent.click(screen.getByRole("tab", { name: "Stats" }));
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      screen.getByRole("tab", { name: "Stats" }).id,
+    );
+  });
+
+  it("at phone width a mouseenter on a slot does not open it", () => {
+    setMobileViewport(true);
+    vi.useFakeTimers();
+    try {
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      for (const id of ["status-slot", "quota-slot", "version-slot", "more-slot"]) {
+        fireEvent.mouseEnter(screen.getByTestId(id).parentElement!);
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+        expect(screen.queryByRole("dialog")).toBeNull();
+      }
+    } finally {
+      setMobileViewport(false);
+    }
+  });
+
+  it.each([
+    { id: "quota-slot", name: "Usage" },
+    { id: "more-slot", name: "More" },
+  ])("keeps $name open while the pointer crosses into its separated panel", ({ id, name }) => {
+    vi.useFakeTimers();
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    const container = screen.getByTestId(id).parentElement!;
+    fireEvent.mouseEnter(container);
+    act(() => vi.advanceTimersByTime(100));
+    expect(screen.getByRole("dialog", { name })).toBeInTheDocument();
+    fireEvent.mouseLeave(container);
+    act(() => vi.advanceTimersByTime(100));
+    expect(screen.getByRole("dialog", { name })).toBeInTheDocument();
+    fireEvent.mouseEnter(container);
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.getByRole("dialog", { name })).toBeInTheDocument();
+    fireEvent.mouseLeave(container);
+    act(() => vi.advanceTimersByTime(150));
+    expect(screen.queryByRole("dialog", { name })).toBeNull();
+  });
+
+  it("theme radios: one checked, a click sets the mode and keeps the menu open", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    window.localStorage.removeItem("spur:theme");
+    renderStatusBar();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    const checked = () =>
+      within(group)
+        .getAllByRole("radio")
+        .filter((radio) => radio.getAttribute("aria-checked") === "true")
+        .map((radio) => radio.textContent);
+    expect(checked()).toEqual(["Auto"]);
+    fireEvent.click(within(group).getByRole("radio", { name: "Light" }));
+    expect(checked()).toEqual(["Light"]);
+    expect(window.localStorage.getItem("spur:theme")).toBe("light");
+    fireEvent.click(within(group).getByRole("radio", { name: "Auto" }));
+    expect(window.localStorage.getItem("spur:theme")).toBe("auto");
+    expect(screen.getByRole("menu", { name: "More" })).toBeInTheDocument();
+  });
+
+  it("more dot and Accounts count mark accounts needing sign in", async () => {
+    mockStatusBarFetch({
+      resources: { available: false },
+      accounts: {
+        accounts: [
+          {
+            id: "a1",
+            provider: "claude",
+            displayName: "a@x.com",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            authenticated: false,
+            status: "sign_in_required",
+            limited: false,
+            credential: "oauth",
+          },
+        ],
+        pools: {
+          claude: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+          codex: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+        },
+      },
+    });
+    renderStatusBar();
+    expect(await screen.findByTestId("more-attention-dot")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    expect(screen.getByRole("menuitem", { name: /Accounts/ })).toHaveTextContent("1 sign in");
+  });
+
+  it("more dot stays hidden when every account is ready", async () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    const fetchSpy = vi.mocked(global.fetch);
+    renderStatusBar();
+    await waitFor(() =>
+      expect(fetchSpy.mock.calls.some(([input]) => String(input) === "/api/auth-accounts")).toBe(
+        true,
+      ),
+    );
+    expect(screen.queryByTestId("more-attention-dot")).toBeNull();
+  });
+
+  it("phone sheets render inside the footer, below the z-60 dialogs of its own context", async () => {
+    setMobileViewport(true);
+    try {
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
+      const sheet = screen.getByRole("dialog", { name: "System status" });
+      expect(sheet).toHaveAttribute("aria-modal", "true");
+      const footer = screen.getByRole("contentinfo");
+      expect(footer).toContainElement(sheet);
+      expect(footer).toContainElement(screen.getByTestId("sheet-scrim"));
+      expect(sheet.className).toContain("z-50");
+      expect(sheet.className).toContain("fixed");
+    } finally {
+      setMobileViewport(false);
+    }
+  });
+
+  describe("accounts panel ownership", () => {
+    async function openAccounts() {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      const more = screen.getByRole("button", { name: /^More/ });
+      const container = more.parentElement!;
+      fireEvent.mouseEnter(container);
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Accounts" }));
+      expect(await screen.findByRole("dialog", { name: "Accounts" })).toBeInTheDocument();
+      return { more, container };
+    }
+
+    it("Accounts from a click-opened menu opens, not closes, the panel", async () => {
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Accounts" }));
+      expect(await screen.findByRole("dialog", { name: "Accounts" })).toBeInTheDocument();
+    });
+
+    it("stays open after mouseleave once Accounts is chosen", async () => {
+      const { container } = await openAccounts();
+      fireEvent.mouseLeave(container);
+      expect(screen.getByRole("dialog", { name: "Accounts" })).toBeInTheDocument();
+    });
+
+    it("Escape closes Accounts, focuses more, and reopening shows the menu", async () => {
+      const { more } = await openAccounts();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Accounts" })).toBeNull();
+      expect(document.activeElement).toBe(more);
+      fireEvent.click(more);
+      expect(screen.getByRole("menu", { name: "More" })).toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Accounts" })).toBeNull();
+    });
+
+    it("focus leaving the slot closes Accounts and reopening shows the menu", async () => {
+      const { more, container } = await openAccounts();
+      fireEvent.blur(container, { relatedTarget: document.body });
+      expect(screen.queryByRole("dialog", { name: "Accounts" })).toBeNull();
+      fireEvent.click(more);
+      expect(screen.getByRole("menu", { name: "More" })).toBeInTheDocument();
+    });
+  });
+
+  describe("quota slot states", () => {
+    it.each([
+      ["value", { quotas: [okUsageSource("a", 71, 12), okUsageSource("b", 25)] }, "48%", "normal"],
+      ["attention", { quotas: [okUsageSource("a", 80)] }, "80%", "attention"],
+      ["error", { quotas: [okUsageSource("a", 95)] }, "95%", "error"],
+      ["no sources", { quotas: [] }, "—", "none"],
+    ] as const)("%s", async (_label, report, text, tone) => {
+      mockStatusBarFetch({
+        resources: { available: false },
+        usage: { generatedAt: "2026-04-28T10:00:00.000Z", tokens: [], ...report },
+      });
+      renderStatusBar();
+      const slot = screen.getByTestId("quota-slot");
+      await waitFor(() => expect(slot).toHaveTextContent(text));
+      await waitFor(() => expect(slot).toHaveAttribute("data-tone", tone));
+      expect(screen.getByTestId("quota-battery")).toHaveAttribute("data-tone", tone);
+      if (tone !== "none") {
+        expect(slot).toHaveAccessibleName(`Usage: quota ${text}`);
+      }
+    });
+
+    it("request failure shows a bold error dash", async () => {
+      mockStatusBarFetch({ resources: { available: false }, usage: "fail" });
+      renderStatusBar();
+      const slot = screen.getByTestId("quota-slot");
+      await waitFor(() => expect(slot).toHaveAttribute("data-tone", "fail"));
+      expect(slot).toHaveTextContent("—");
+      expect(slot.querySelector("span.tabular-nums")!.className).toContain("font-bold");
+      expect(slot.querySelector("span.tabular-nums")!.className).toContain(
+        "text-[var(--color-status-error)]",
+      );
+    });
+
+    it("loads usage with the page, before the slot opens", async () => {
+      mockStatusBarFetch({ resources: { available: false } });
+      const fetchSpy = vi.mocked(global.fetch);
+      renderStatusBar();
+      await waitFor(() =>
+        expect(fetchSpy.mock.calls.some(([input]) => String(input) === "/api/usage")).toBe(true),
+      );
+    });
   });
 
   function expectAggregatedStatusButtonHasIcon(): void {
     expect(
-      screen.getByRole("button", { name: "Show aggregated system status" }).querySelector("svg"),
+      screen.getByRole("button", { name: STATUS_TRIGGER }).querySelector("svg"),
     ).not.toBeNull();
   }
 
@@ -3825,34 +4172,55 @@ describe("StatusBar", () => {
     const client = createTestQueryClient();
     const html = renderToString(
       <QueryClientProvider client={client}>
-        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} />
       </QueryClientProvider>,
     );
     expect(html).toContain("Show Spur version information");
   });
 
   it("insets the footer with safe-area padding for rounded/notched screens", () => {
+    mockStatusBarFetch({ resources: { available: false } });
     renderStatusBar();
     const footer = screen.getByRole("contentinfo");
-    expect(footer.className).toContain("py-1");
     expect(footer.className).not.toContain("pb-[");
     expect(footer.className.split(" ")).toEqual(
-      expect.arrayContaining([...SAFE_GAP_X_CLASS.split(" "), "sm:[--safe-gap-min:1rem]"]),
+      expect.arrayContaining([
+        ...SAFE_GAP_X_CLASS.split(" "),
+        "max-sm:[--safe-gap-min:20px]",
+        "sm:[--safe-gap-min:1rem]",
+      ]),
     );
     expect(footer.className).not.toContain("safe-area-inset");
   });
 
-  it("hides the version control below sm and keeps it mounted", () => {
+  it("shows the version slot at every width, shrinking before the other slots", () => {
+    mockStatusBarFetch({ resources: { available: false } });
     renderStatusBar();
     const version = screen.getByTestId("status-bar-version");
-    expect(version.className.split(" ")).toEqual(["hidden", "sm:block"]);
-    expect(screen.getByTestId("status-bar-right-cluster").lastElementChild).toBe(version);
-    expect(
-      within(version).getByRole("button", {
-        name: /Show Spur version information/,
-        hidden: true,
-      }),
-    ).toBeTruthy();
+    expect(version.className).toBe("min-w-0");
+    expect(version.className).not.toContain("hidden");
+    const trigger = within(version).getByRole("button", { name: /Show Spur version information/ });
+    expect(trigger.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "max-w-full"]));
+    for (const id of ["status-slot", "quota-slot", "more-slot"]) {
+      expect(screen.getByTestId(id).parentElement!.className).toContain("shrink-0");
+    }
+  });
+
+  it("slot buttons carry the 44px phone and 40px touch hit areas", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    for (const id of ["status-slot", "quota-slot", "version-slot", "more-slot"]) {
+      const classes = screen.getByTestId(id).className.split(" ");
+      expect(classes).toEqual(
+        expect.arrayContaining([
+          "h-6",
+          "max-sm:after:h-11",
+          "max-sm:after:w-[max(100%,44px)]",
+          "sm:touch:after:h-10",
+          "sm:touch:after:w-[max(100%,40px)]",
+        ]),
+      );
+    }
   });
 
   it("renders resource metrics when runtime resources are available", async () => {
@@ -3868,7 +4236,7 @@ describe("StatusBar", () => {
     renderStatusBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "ready",
       );
@@ -3876,10 +4244,10 @@ describe("StatusBar", () => {
 
     expectAggregatedStatusButtonHasIcon();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
-    expect(screen.getByText("System")).toBeInTheDocument();
-    expect(screen.getByText("Healthy")).toBeInTheDocument();
+    const header = screen.getByText("System").parentElement!;
+    expect(within(header).getByText("Healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("Daemon online healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU 12% healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("RAM 34% healthy")).toBeInTheDocument();
@@ -3899,7 +4267,7 @@ describe("StatusBar", () => {
       expect(screen.queryByText(/DISK \d+%/)).not.toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
     expect(screen.getByLabelText("Daemon online healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU unavailable unavailable")).toBeInTheDocument();
@@ -3920,7 +4288,7 @@ describe("StatusBar", () => {
     renderStatusBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "error",
       );
@@ -3928,7 +4296,7 @@ describe("StatusBar", () => {
 
     expectAggregatedStatusButtonHasIcon();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
     expect(screen.getByText("Critical")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU 88% warning")).toBeInTheDocument();
@@ -3949,7 +4317,7 @@ describe("StatusBar", () => {
     renderStatusBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "attention",
       );
@@ -3957,7 +4325,7 @@ describe("StatusBar", () => {
 
     expectAggregatedStatusButtonHasIcon();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
     const tooltipHeader = screen.getByText("System").closest("div");
     expect(tooltipHeader).not.toBeNull();
@@ -3978,7 +4346,7 @@ describe("StatusBar", () => {
       });
       renderStatusBar();
       const trigger = await screen.findByRole("button", {
-        name: "Show aggregated system status",
+        name: STATUS_TRIGGER,
       });
       await waitFor(() => expect(trigger).toHaveAttribute("data-status", "attention"));
       const container = trigger.parentElement!;
@@ -4011,69 +4379,101 @@ describe("StatusBar", () => {
     });
   });
 
-  it("shows a healthy GitHub footer tooltip with the last request timestamp", async () => {
-    mockStatusBarFetch({
-      resources: { available: false },
-      github: { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true },
-    });
-
+  it.each([
+    { id: "status-slot", name: "System status" },
+    { id: "version-slot", name: "Spur version" },
+    { id: "more-slot", name: "More" },
+    { id: "quota-slot", name: "Usage" },
+  ])("uses the opaque surface for the $name footer popup", ({ id, name }) => {
+    mockStatusBarFetch({ resources: { available: false } });
     renderStatusBar();
-
-    const githubStatus = await screen.findByLabelText("GitHub connection healthy");
-    fireEvent.mouseEnter(githubStatus);
-
-    expect(await screen.findByText("GitHub")).toBeInTheDocument();
-    expect(screen.getByText("Healthy")).toBeInTheDocument();
-    expect(screen.getByText(/Last request:/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId(id));
+    const popup = screen.getByRole("dialog", { name });
+    const classes = popup.className.split(" ");
+    expect(classes).toContain("bg-[var(--color-bg-base)]");
+    expect(classes).not.toContain("bg-[var(--color-bg-elevated)]");
+    if (id !== "quota-slot") {
+      expect(classes).toEqual(
+        expect.arrayContaining([
+          "z-50",
+          "shadow-raised",
+          "before:-z-10",
+          "before:pointer-events-none",
+          "before:bg-[var(--color-bg-elevated)]",
+        ]),
+      );
+    }
   });
 
-  it("shows a healthy GitLab footer tooltip with the last request timestamp", async () => {
+  it("status popover rows: verdict, resources, divider, platform rows, no last request", async () => {
     mockStatusBarFetch({
-      resources: { available: false },
-      gitlab: { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true },
+      resources: { available: true, cpuPercent: 23, memoryPercent: 41, diskPercent: 62 },
     });
-
     renderStatusBar();
-
-    const gitlabStatus = await screen.findByLabelText("GitLab connection healthy");
-    fireEvent.mouseEnter(gitlabStatus);
-
-    expect(await screen.findByText("GitLab")).toBeInTheDocument();
-    expect(screen.getByText(/Last request:/)).toBeInTheDocument();
+    await openStatus();
+    const popover = screen.getByRole("dialog", { name: "System status" });
+    expect(popover.className).toContain("w-[256px]");
+    expect(await within(popover).findByLabelText("GitHub connection healthy")).toBeInTheDocument();
+    expect(within(popover).getByLabelText("GitLab connection healthy")).toBeInTheDocument();
+    const rows = popover.querySelectorAll(":scope > div > div");
+    expect([...rows].map((row) => row.textContent)).toEqual([
+      "SystemHealthy",
+      "Daemononline",
+      "CPU23%",
+      "RAM41%",
+      "HDD62%",
+      "",
+      "GitHubHealthy",
+      "GitLabHealthy",
+    ]);
+    expect(popover).not.toHaveTextContent(/Last request/);
   });
 
-  it("keeps the healthy GitHub tooltip open when the icon is clicked and closes it on the next click", async () => {
-    mockStatusBarFetch({
-      resources: { available: false },
-      github: { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true },
-    });
-
-    renderStatusBar();
-
-    const githubStatus = await screen.findByLabelText("GitHub connection healthy");
-    fireEvent.click(githubStatus);
-    fireEvent.mouseLeave(githubStatus);
-
-    expect(screen.getByText("GitHub")).toBeInTheDocument();
-    expect(screen.getByText(/Last request:/)).toBeInTheDocument();
-
-    fireEvent.click(githubStatus);
-
-    expect(screen.queryByText("GitHub")).not.toBeInTheDocument();
-  });
-
-  it("keeps provider statuses icon-only on the footer bar", async () => {
-    mockStatusBarFetch({
-      resources: { available: false },
-    });
-
-    renderStatusBar();
-
-    const githubStatus = await screen.findByLabelText("GitHub connection healthy");
-    const gitlabStatus = await screen.findByLabelText("GitLab connection healthy");
-    expect(githubStatus).not.toHaveTextContent(/healthy|warning|critical|checking|error/i);
-    expect(gitlabStatus).not.toHaveTextContent(/healthy|warning|critical|checking|error/i);
-  });
+  it.each([
+    ["daemon unknown stays grey", undefined, null, "unknown"],
+    ["platform error raises to error", true, { ok: false, error: "GitHub auth failed" }, "error"],
+    ["platform checking never raises", true, "pending", "ready"],
+  ] as const)(
+    "StatusBar level folds platform errors and ignores checking: %s",
+    async (_label, daemonAlive, github, level) => {
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/github-status") {
+          if (github === "pending") return new Promise<Response>(() => {});
+          return new Response(
+            JSON.stringify({
+              ...(github ?? { ok: true }),
+              requestedAt: null,
+              configured: true,
+            }),
+          );
+        }
+        if (url === "/api/gitlab-status") {
+          return new Response(JSON.stringify({ ok: true, requestedAt: null, configured: true }));
+        }
+        if (url === "/api/runtime/resources") {
+          return new Response(JSON.stringify({ available: false }));
+        }
+        return new Response("{}", { status: 404 });
+      });
+      const client = createTestQueryClient();
+      if (daemonAlive !== undefined) {
+        client.setQueryData(["sessions"], { sessions: [], projects: [], daemonAlive });
+      }
+      rtlRender(
+        <QueryClientProvider client={client}>
+          <StatusBar onOpenCron={() => undefined} />
+        </QueryClientProvider>,
+      );
+      const trigger = screen.getByRole("button", { name: STATUS_TRIGGER });
+      await waitFor(() => expect(trigger).toHaveAttribute("data-status", level));
+      if (level === "error") {
+        fireEvent.click(trigger);
+        expect(screen.getByRole("alert")).toHaveTextContent("GitHub auth failed");
+        expect(screen.getByLabelText("GitHub connection error")).toBeInTheDocument();
+      }
+    },
+  );
 
   it("shows the temporary checking state inside the GitHub tooltip before the request resolves", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
@@ -4098,9 +4498,10 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
     const githubStatus = screen.getByLabelText("GitHub connection checking");
-    fireEvent.mouseEnter(githubStatus);
-    expect(await screen.findByText("Checking")).toBeInTheDocument();
+    expect(githubStatus).toHaveTextContent("Checking");
+    expect(githubStatus).toHaveStyle({ color: "var(--color-text-tertiary)" });
   });
 
   it("shows the GitHub error text in the tooltip when the health check fails", async () => {
@@ -4116,9 +4517,9 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
-    const githubStatus = await screen.findByLabelText("GitHub connection error");
-    fireEvent.click(githubStatus);
-    expect(screen.getByText("GitHub API 503")).toBeInTheDocument();
+    await openStatus();
+    expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("GitHub API 503");
   });
 
   it("shows a synthesized GitHub error in the tooltip when the endpoint returns a non-200 response", async () => {
@@ -4144,8 +4545,8 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
-    const githubStatus = await screen.findByLabelText("GitHub connection error");
-    fireEvent.click(githubStatus);
+    await openStatus();
+    expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
     expect(screen.getByText("GitHub status unavailable (503)")).toBeInTheDocument();
   });
 
@@ -4190,8 +4591,8 @@ describe("StatusBar", () => {
 
     rtlRender(
       <>
-        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
-        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} />
       </>,
       { wrapper: Wrapper },
     );
@@ -4265,18 +4666,18 @@ describe("StatusBar", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "error",
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
     expect(screen.getByLabelText("Daemon offline critical")).toBeInTheDocument();
   });
 
@@ -4290,11 +4691,11 @@ describe("StatusBar", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
 
-    expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
       "data-status",
       "unknown",
     );
@@ -4313,7 +4714,7 @@ describe("StatusBar", () => {
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    return rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    return rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
   }
@@ -4337,10 +4738,16 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
+    expect(screen.getByLabelText("Daemon online healthy")).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.queryByLabelText(/GitHub connection/)).not.toBeInTheDocument();
       expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
     });
+    expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
+      "data-status",
+      "ready",
+    );
   });
 
   it("shows the GitHub badge when unconfigured but a session links to a github.com PR", async () => {
@@ -4364,6 +4771,7 @@ describe("StatusBar", () => {
       { label: "github-pr", url: "https://github.com/acme/repo/pull/12" },
     ]);
 
+    await openStatus();
     expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
     expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
   });
@@ -4387,8 +4795,11 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
     expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
-    expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument(),
+    );
   });
 
   it("shows the GitHub badge in healthy state when configured and ok", async () => {
@@ -4405,8 +4816,11 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
     expect(await screen.findByLabelText("GitHub connection healthy")).toBeInTheDocument();
-    expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument(),
+    );
   });
 
   it("renders both badges during initial loading even when sessions are unseeded", () => {
@@ -4425,10 +4839,11 @@ describe("StatusBar", () => {
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
 
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
     expect(screen.getByLabelText("GitHub connection checking")).toBeInTheDocument();
     expect(screen.getByLabelText("GitLab connection checking")).toBeInTheDocument();
   });
@@ -4454,7 +4869,10 @@ describe("StatusBar", () => {
       { label: "gitlab-pr", url: "https://gitlab.com/acme/repo/-/merge_requests/5" },
     ]);
 
+    await openStatus();
     expect(await screen.findByLabelText("GitLab connection error")).toBeInTheDocument();
-    expect(screen.queryByLabelText(/GitHub connection/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/GitHub connection/)).not.toBeInTheDocument(),
+    );
   });
 });

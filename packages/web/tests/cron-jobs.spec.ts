@@ -80,14 +80,22 @@ async function mockCron(
   return urls;
 }
 
+/** Cron jobs lives in the footer ⋮ menu. */
+async function openCron(page: Page) {
+  await page.getByRole("button", { name: /^More/ }).click();
+  const item = page.getByRole("menuitem", { name: "Cron jobs" });
+  await expect(item).not.toContainText(/\d/);
+  await item.click();
+}
+
 test.describe("Cron jobs modal", () => {
-  test("footer clock opens the cron list, expands a row and closes on Escape", async ({ page }) => {
+  test("⋮ Cron jobs opens the cron list, expands a row and closes on Escape", async ({ page }) => {
     await mockSessions(page, [], PROJECTS);
     await mockCron(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/");
 
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     const dialog = page.getByRole("dialog", { name: "Cron" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText("audit")).toBeVisible();
@@ -107,7 +115,7 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     await mockCron(page);
     await page.goto("/");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     const toggle = page.getByRole("button", { name: /audit/ });
     await toggle.focus();
     await page.keyboard.press("Enter");
@@ -120,7 +128,7 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     const urls = await mockCron(page);
     await page.goto("/?project=my-project");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     await expect(page.getByRole("dialog", { name: "Cron" }).getByText("audit")).toBeVisible();
     expect(new URL(urls[0] ?? "http://x").searchParams.get("project")).toBe("my-project");
   });
@@ -129,7 +137,7 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     await mockCron(page, { status: 502, body: { error: "down" } });
     await page.goto("/");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     await expect(page.getByText("Could not load cron jobs")).toBeVisible();
   });
 
@@ -138,7 +146,7 @@ test.describe("Cron jobs modal", () => {
     await mockCron(page);
     await page.setViewportSize({ width: 390, height: 800 });
     await page.goto("/");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     const dialog = page.getByRole("dialog", { name: "Cron" });
     await expect(dialog.getByText("audit")).toBeVisible();
     await expect(dialog.getByText(/^0 3 \* \* \* · /)).toBeVisible();
@@ -149,7 +157,8 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     const urls = await mockCron(page);
     await page.goto("/");
-    await expect(page.getByRole("button", { name: "Cron jobs" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^More/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cron jobs", exact: true })).toHaveCount(0);
     expect(urls).toEqual([]);
   });
 });
@@ -170,7 +179,7 @@ const EDIT_DRAFT: CronJobEditDraft = {
 
 async function openEditor(page: Page) {
   await page.goto("/");
-  await page.getByRole("button", { name: "Cron jobs" }).click();
+  await openCron(page);
   await page.getByRole("button", { name: /audit/ }).click();
   await page.getByRole("button", { name: "Edit YAML" }).click();
   await expect(page.getByLabel("Block 1 prompt")).toBeVisible();

@@ -38,12 +38,14 @@ CONTRAST: every action and label, both themes.
 
 HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
 
-  proposed-ui.png   changed components/states at phone, iPad mini and desktop widths (design-system patterns.md TARGET SIZES)
+  screenshots      changed components and affected states at design-system patterns.md TARGET SIZES; retain prior versions
   design-spec.md    before/after; screenshots; components/states; acceptance;
                     Approval status: pending or approved by user @ <ISO>;
                     approval message/scope; Telegram delivery evidence or unavailable
   *.html           preview
   discrepancies.md maintain gap register: ID, evidence, status; retain closed entries
+
+  Bind actual used screenshots and source approval per .agents/skills/github/references/pr-evidence.md; preserve historical bytes, distinguish new projections.
 
 APPROVAL
 
