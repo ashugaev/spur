@@ -110,12 +110,12 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
       super(...args);
       // Installed before startServer starts background loops or scheduled sources.
-      vi.spyOn(
-        this as unknown as {
-          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
-        },
-        "sendWithAttempt",
-      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+      const deliveryBoundary = this as unknown as {
+        sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
+      };
+      deliveryBoundary.sendWithAttempt = async () => {
+        return externalEffects.block("sendWithAttempt:startup");
+      };
     }
 
     override async recoverManagedAuthorization(): Promise<void> {}
@@ -123,7 +123,7 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     override async spawn(
       ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
     ): Promise<SessionView> {
-      throw new Error("Router contract has no agent launches");
+      return externalEffects.block("spawn");
     }
   }
   return { ...actual, SessionService: ContractSessionService };
@@ -131,10 +131,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
+  "server.ts": "6b3807f1080769182a48808955a8afb5e42c3b69bb442fb794c9779718232246",
   "types.ts": "0e985117d4f4fd310522de104dfcf876981f8bc4c93837f5d41c02693dd29c9a",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "5bf0a11bce5819e410eeecf728cedef8a54b19b8ae50ad1936883c8b07a16112",
+  "session-service.ts": "c77cda48af59bea32dbebff4533d98ed4ac1aa7bfe352d9c12e499d0d00fb4c3",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -648,6 +648,16 @@ describe("catalog examples at the real daemon router", () => {
       slots: { links: [{ label: "pr", url: "https://example.com/pull/42" }] },
     });
     const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    let deliveryAttempts = 0;
+    const deliveryBoundary = server as unknown as { sendWithAttempt(): Promise<never> };
+    deliveryBoundary.sendWithAttempt = async () => {
+      deliveryAttempts += 1;
+      throw new Error("MCP contract fixture cannot deliver agent messages");
+    };
+    const stop = async () => {
+      await server.stop();
+      expect(deliveryAttempts).toBe(0);
+    };
     const request = (
       operationId: string,
       requestBody?: unknown,
@@ -670,11 +680,11 @@ describe("catalog examples at the real daemon router", () => {
         ...(requestBody !== undefined ? { body: JSON.stringify(requestBody) } : {}),
       });
     };
-    return { server, request, configPath };
+    return { server, request, configPath, stop };
   }
 
   it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
-    const { server, request } = await fixture();
+    const { server, request, stop } = await fixture();
     try {
       const normal = await request("get_source_info");
       expect(normal.status).toBe(200);
@@ -705,12 +715,12 @@ describe("catalog examples at the real daemon router", () => {
       expect(missing.status).toBe(404);
       expect(await missing.json()).toEqual({ error: "Session not found" });
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 
   it("reads task status through catalog routing but retains the agent-only mutation guard", async () => {
-    const { server, request } = await fixture();
+    const { request, stop } = await fixture();
     try {
       const read = await request("get_task_status");
       expect(read.status).toBe(200);
@@ -728,12 +738,12 @@ describe("catalog examples at the real daemon router", () => {
       }
       expect(await (await request("get_task_status")).json()).toEqual({ revision: 0 });
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 
   it("writes and reads work snapshots through MCP operator rights", async () => {
-    const { server, request } = await fixture();
+    const { request, stop } = await fixture();
     try {
       const written = await request("write_snapshot", { content: "# Now\nMCP" });
       expect(written.status).toBe(200);
@@ -766,12 +776,12 @@ describe("catalog examples at the real daemon router", () => {
       ]);
       expect((await request("get_latest_snapshots_by_link")).status).toBe(400);
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 
   it("denies a force clear sent through the MCP operation catalog", async () => {
-    const { server, request } = await fixture();
+    const { request, stop } = await fixture();
     try {
       const response = await request("clear_session_rate_limit", { force: true });
       expect(response.status).toBe(403);
@@ -779,14 +789,14 @@ describe("catalog examples at the real daemon router", () => {
         error: "Agent session cannot clear a rate limit",
       });
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 
   it("binds and detaches source through catalog requests and rejects malformed bodies without mutation", async () => {
     // Test owns the page-source cadence: start() is inert, checks fire via sync.reconcile().
     const start = vi.spyOn(PageSourceSync.prototype, "start").mockImplementation(() => undefined);
-    const { server, request } = await fixture();
+    const { server, request, stop } = await fixture();
     expect(start).toHaveBeenCalledTimes(1);
     const sync = start.mock.contexts[0] as PageSourceSync;
     const pageId = "mcp-page";
@@ -869,12 +879,12 @@ describe("catalog examples at the real daemon router", () => {
     } finally {
       sourceGate.path = undefined;
       release();
-      await server.stop();
+      await stop();
     }
   });
 
   it("executes scoped Cron draft/save catalog requests and applies loaded settings without changing sessions", async () => {
-    const { server, request, configPath } = await fixture(true);
+    const { server, request, configPath, stop } = await fixture(true);
     const query = { project: "test", source: "nightly", trigger: "audit" };
     try {
       const sessionsBefore = await (await request("list_sessions")).json();
@@ -919,12 +929,12 @@ describe("catalog examples at the real daemon router", () => {
       });
       expect(await (await request("list_sessions")).json()).toEqual(sessionsBefore);
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 
   it("executes every ToDo variant and session/shared-memory writes through MCP operator rights", async () => {
-    const { server, request } = await fixture();
+    const { request, stop } = await fixture();
     try {
       const add = async () => {
         const response = await request("mutate_todo", {
@@ -1044,12 +1054,12 @@ describe("catalog examples at the real daemon router", () => {
         ).status,
       ).toBe(400);
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 
   it("runs discriminator examples through actual router parsers before the service boundary", async () => {
-    const { server, request } = await fixture();
+    const { server, request, stop } = await fixture();
     const accepted = new Error("accepted contract at service boundary");
     try {
       const cases = [
@@ -1236,7 +1246,7 @@ describe("catalog examples at the real daemon router", () => {
       for (const example of invalid)
         expect((await request(example.id, example.body)).status, example.id).toBe(400);
     } finally {
-      await server.stop();
+      await stop();
     }
   });
 });

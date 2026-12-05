@@ -703,7 +703,10 @@ describe("OpenCode adapter", () => {
         const anchor = Date.now();
         const silent = anchor - 60_000;
 
-        await readOpenCodeState("ses_active", anchor);
+        const activeRead = readOpenCodeState("ses_active", anchor);
+        // Move the clock while export is in flight: the TTL starts at completion.
+        vi.setSystemTime(anchor + 1_500);
+        await activeRead;
         await readOpenCodeState("ses_silent", silent);
         expect(await spawnCountFor(countPath, "ses_active")).toBe(1);
         expect(await spawnCountFor(countPath, "ses_silent")).toBe(1);
