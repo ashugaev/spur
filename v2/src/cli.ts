@@ -427,9 +427,6 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
   return lines.join("\n");
 }
 
-// 1-based numbered queue: real entries only (the ones remove/flush can act
-// on); pipeline steps render separately, unnumbered, since they are not a
-// valid remove/flush target.
 function submitHoldLine(session: SessionView): string | undefined {
   const heldAt = session.submitUnconfirmedAt;
   if (!heldAt) {
@@ -440,6 +437,9 @@ function submitHoldLine(session: SessionView): string | undefined {
     : `Held behind the unconfirmed launch prompt sent at ${heldAt}; press Submit prompt in the web view to submit it.`;
 }
 
+// 1-based numbered queue: real entries only (the ones remove/flush can act
+// on); pipeline steps render separately, unnumbered, since they are not a
+// valid remove/flush target.
 function renderQueuedMessages(sessionId: string, session: SessionView): string {
   const holdLine = submitHoldLine(session);
   const withHold = (body: string): string => (holdLine ? `${holdLine}\n${body}` : body);
