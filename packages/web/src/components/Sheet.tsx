@@ -24,7 +24,7 @@ export function Sheet({
   /** Focus returns here when the sheet closes with focus inside it. */
   triggerRef: RefObject<HTMLElement | null>;
   tabs?: ReactNode;
-  /** Off while a dialog opened from the sheet owns Escape. */
+  /** Off while a dialog opened from the sheet owns keyboard focus. */
   closeOnEscape?: boolean;
   /** Type scale and case of the sheet body. */
   className: string;
@@ -47,9 +47,30 @@ export function Sheet({
   useEffect(() => {
     if (!closeOnEscape) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      onClose();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const focusables = Array.from(
+        panel.querySelectorAll<HTMLElement>("button, [href], input, select, textarea, [tabindex]"),
+      ).filter((element) => !element.hasAttribute("disabled") && element.tabIndex >= 0);
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!first || !last) return;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !panel.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !panel.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

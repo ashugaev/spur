@@ -397,7 +397,9 @@ describe("Usage popover from the quota slot", () => {
     const dialog = screen.getByRole("dialog", { name: "Usage" });
     expect(dialog).not.toHaveAttribute("aria-modal");
     expect(dialog.className).toContain("w-[400px]");
-    expect(dialog.className).toContain("max-h-[640px]");
+    expect(dialog.className).toContain(
+      "max-h-[min(640px,calc(100dvh_-_1.5rem_-_var(--footer-popover-margin)))]",
+    );
     expect(screen.getByRole("tab", { name: "Quota" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByRole("tab", { name: "Stats" }));
     expect(screen.getByRole("dialog", { name: "Usage" }).className).toContain("w-[640px]");

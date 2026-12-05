@@ -132,7 +132,13 @@ describe("source info diagnostics", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it.each([
+  it.each<{
+    source: Parameters<typeof projectSourceInfoDiagnostics>[0]["source"];
+    type: ReturnType<typeof projectSourceInfoDiagnostics>["sourceType"];
+    present: boolean;
+    configured: boolean;
+    forum: boolean;
+  }>([
     { source, type: "telegram", present: true, configured: true, forum: true },
     {
       source: { ...source, chatId: 42 },

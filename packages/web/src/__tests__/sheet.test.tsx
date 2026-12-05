@@ -2,15 +2,19 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Sheet } from "@/components/Sheet";
+import { SwitchVersionDialog } from "@/components/SwitchVersionDialog";
 
 function Harness({
   onClose,
   closeOnEscape = true,
+  nestedDialog = false,
 }: {
   onClose?: () => void;
   closeOnEscape?: boolean;
+  nestedDialog?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [nestedOpen, setNestedOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const close = () => {
     onClose?.();
@@ -24,14 +28,36 @@ function Harness({
       {open ? (
         <Sheet
           className="text-meta"
-          closeOnEscape={closeOnEscape}
+          closeOnEscape={closeOnEscape && !nestedOpen}
           label="More options"
           title="More"
           triggerRef={triggerRef}
           onClose={close}
         >
           <button type="button">Item</button>
+          <button disabled type="button">
+            Disabled item
+          </button>
+          <button tabIndex={-1} type="button">
+            Untabbable item
+          </button>
+          {nestedDialog ? (
+            <button type="button" onClick={() => setNestedOpen(true)}>
+              Open nested dialog
+            </button>
+          ) : null}
         </Sheet>
+      ) : null}
+      {nestedOpen ? (
+        <SwitchVersionDialog
+          autoUpdate={false}
+          current="current"
+          errorMessage={null}
+          pending="next"
+          status="idle"
+          onCancel={() => setNestedOpen(false)}
+          onConfirm={() => undefined}
+        />
       ) : null}
     </div>
   );
@@ -102,5 +128,51 @@ describe("Sheet", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog", { name: "More options" })).toBeInTheDocument();
+  });
+
+  it("wraps Tab and ShiftTab inside the sheet, excluding disabled and untabbable controls", () => {
+    openSheet();
+    const first = screen.getByRole("button", { name: "Close more" });
+    const last = screen.getByRole("button", { name: "Item" });
+    expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(last);
+    expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(first);
+    expect(fireEvent.keyDown(first, { key: "Tab" })).toBe(true);
+  });
+
+  it("returns keyboard focus to the sheet when Tab starts outside it", () => {
+    const trigger = openSheet();
+    trigger.focus();
+    expect(fireEvent.keyDown(trigger, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close more" }));
+    trigger.focus();
+    expect(fireEvent.keyDown(trigger, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Item" }));
+  });
+
+  it("yields Tab and Escape to a nested version dialog and resumes trapping after it closes", () => {
+    const onClose = vi.fn();
+    render(<Harness nestedDialog onClose={onClose} />);
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const opener = screen.getByRole("button", { name: "Open nested dialog" });
+    fireEvent.click(opener);
+    const nested = screen.getByRole("dialog", { name: "Switch Spur version" });
+    const buttons = nested.querySelectorAll("button");
+    const first = buttons[0]!;
+    const last = buttons[buttons.length - 1]!;
+    first.focus();
+    expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(last);
+    expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Switch Spur version" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "More options" })).toBeInTheDocument();
+    const close = screen.getByRole("button", { name: "Close more" });
+    close.focus();
+    expect(fireEvent.keyDown(close, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(opener);
   });
 });
