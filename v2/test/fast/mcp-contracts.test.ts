@@ -110,12 +110,14 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
       super(...args);
       // Installed before startServer starts background loops or scheduled sources.
-      vi.spyOn(
-        this as unknown as {
-          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
+      const deliveryError = new Error("Router contract has no agent delivery");
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
+          throw deliveryError;
         },
-        "sendWithAttempt",
-      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+        writable: false,
+        configurable: false,
+      });
     }
 
     override async recoverManagedAuthorization(): Promise<void> {}
@@ -131,12 +133,12 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
+  "server.ts": "c0652d7380dcce700a7a47781553bb8c96bfd1c8bba0e026aba452c61d2695e8",
   "types.ts": "0e985117d4f4fd310522de104dfcf876981f8bc4c93837f5d41c02693dd29c9a",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "5bf0a11bce5819e410eeecf728cedef8a54b19b8ae50ad1936883c8b07a16112",
+  "session-service.ts": "e4a6dfa3e62b2c4cc4b5880f97b3eadc609560fb3cc7b9297f527196fef986fd",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
-  "session-slots.ts": "cb766d6b58c70f34775a18edf6afa77312acdc766a017770b30102462535ed73",
+  "session-slots.ts": "6f763995a8d459d5351090c167549cb1aa3f611d7fd43ab85eecc00d61d8eb05",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
   "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
   "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
@@ -704,6 +706,24 @@ describe("catalog examples at the real daemon router", () => {
       );
       expect(missing.status).toBe(404);
       expect(await missing.json()).toEqual({ error: "Session not found" });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("keeps direct delivery rejected after restoring spies", async () => {
+    const { server, request } = await fixture();
+    try {
+      const guard = Object.getOwnPropertyDescriptor(server, "sendWithAttempt");
+      expect(guard).toMatchObject({ writable: false, configurable: false });
+      vi.restoreAllMocks();
+      const response = await request("send_message", {
+        message: "Guard remains after spy teardown",
+        queue: false,
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "Router contract has no agent delivery" });
+      expect(Object.getOwnPropertyDescriptor(server, "sendWithAttempt")?.value).toBe(guard?.value);
     } finally {
       await server.stop();
     }
