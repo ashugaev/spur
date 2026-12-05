@@ -97,71 +97,89 @@ async function mockUsage(page: Page, respond: () => MockResponse): Promise<strin
 
 const ok = (body: unknown = REPORT): MockResponse => ({ status: 200, body });
 
-test.describe("Usage modal", () => {
-  test("footer Usage opens the modal, loads only on open, closes on Escape", async ({ page }) => {
-    await mockSessions(page, [], PROJECTS);
-    const finished = await mockUsage(page, () => ok());
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto("/");
-    await expect(page.getByRole("button", { name: "Usage" })).toBeVisible();
-    expect(finished).toHaveLength(0);
+// Error sources are skipped in the mean: only OK_SOURCE (max window 96) counts.
+const SLOT_NAME = "Usage: quota 96%";
 
-    await page.getByRole("button", { name: "Usage" }).click();
-    const dialog = page.getByRole("dialog", { name: "Usage" });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("96% used")).toBeVisible();
-    await expect(dialog.getByRole("table")).toBeVisible();
-    await expect.poll(() => finished.length).toBe(1);
-    await expect(dialog.getByRole("table")).toBeVisible();
-    expect(finished).toHaveLength(1);
-
-    await page.keyboard.press("Escape");
-    await expect(dialog).toBeHidden();
-  });
-
-  test("keyboard open traps Tab inside the dialog and restores focus on close", async ({
-    page,
-  }) => {
+test.describe("Usage popover", () => {
+  test("quota slot opens Usage, Escape closes", async ({ page }) => {
     await mockSessions(page, [], PROJECTS);
     await mockUsage(page, () => ok());
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/");
-    const trigger = page.getByRole("button", { name: "Usage" });
-    await trigger.focus();
-    await page.keyboard.press("Enter");
-    const dialog = page.getByRole("dialog", { name: "Usage" });
-    await expect(dialog.getByRole("table")).toBeVisible();
+    const slot = page.getByRole("button", { name: SLOT_NAME });
+    await expect(slot).toBeVisible();
+    await expect(slot).toHaveText("96%");
 
-    for (let i = 0; i < 8; i++) {
-      await page.keyboard.press("Tab");
-      await expect(dialog.locator(":focus")).toHaveCount(1);
-    }
+    await slot.click();
+    const dialog = page.getByRole("dialog", { name: "Usage" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).not.toHaveAttribute("aria-modal", "true");
+    await expect(dialog.getByText("96%", { exact: true })).toBeVisible();
+    await expect(dialog.getByRole("tab", { name: "Quota" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect((await dialog.boundingBox())!.width).toBe(400);
+
+    await dialog.getByRole("tab", { name: "Stats" }).click();
+    await expect(dialog.getByRole("table")).toBeVisible();
+    expect((await dialog.boundingBox())!.width).toBe(640);
 
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
-    await expect(trigger).toBeFocused();
+    await expect(slot).toBeFocused();
+    await expect(page.locator("[aria-modal='true']")).toHaveCount(0);
   });
 
-  test("renders error sources with chips and no meter", async ({ page }) => {
+  test("usage loads with the page and polls while visible", async ({ page }) => {
+    await page.clock.install();
+    await mockSessions(page, [], PROJECTS);
+    const finished = await mockUsage(page, () => ok());
+    await page.goto("/");
+    await expect(page.getByRole("button", { name: SLOT_NAME })).toBeVisible();
+    await expect.poll(() => finished.length).toBeGreaterThanOrEqual(1);
+    const onLoad = finished.length;
+
+    await page.clock.fastForward(60_000);
+    await expect.poll(() => finished.length).toBe(onLoad + 1);
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.clock.fastForward(180_000);
+    await page.waitForTimeout(300);
+    expect(finished).toHaveLength(onLoad + 1);
+  });
+
+  test("source error rows: Sign in only for sign-in kinds, kind word and Retry otherwise", async ({
+    page,
+  }) => {
     await mockSessions(page, [], PROJECTS);
     await mockUsage(page, () => ok({ ...REPORT, quotas: ERROR_SOURCES }));
     await page.goto("/");
-    await page.getByRole("button", { name: "Usage" }).click();
+    await page.getByRole("button", { name: /^Usage: quota/ }).click();
     const dialog = page.getByRole("dialog", { name: "Usage" });
-    await expect(dialog.getByText("unauthorized")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Sign in work" })).toBeVisible();
+    await expect(dialog.getByText("unauthorized")).toHaveCount(0);
     await expect(dialog.getByText("rate limited", { exact: true })).toBeVisible();
-    await expect(dialog.getByText("HTTP 401")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Retry" })).toBeVisible();
+    await expect(dialog.getByText("HTTP 429")).toHaveCount(0);
     await expect(dialog.getByRole("meter")).toHaveCount(0);
   });
 
-  test("shows empty windows", async ({ page }) => {
+  test("shows empty windows and the empty token window", async ({ page }) => {
     await mockSessions(page, [], PROJECTS);
     await mockUsage(page, () => ok({ ...REPORT, quotas: [{ ...OK_SOURCE, windows: [] }] }));
     await page.goto("/");
-    await page.getByRole("button", { name: "Usage" }).click();
+    await page.getByRole("button", { name: /^Usage: quota/ }).click();
     const dialog = page.getByRole("dialog", { name: "Usage" });
     await expect(dialog.getByText("no windows reported")).toBeVisible();
-    await dialog.getByRole("button", { name: "7D" }).click();
+    await dialog.getByRole("tab", { name: "Stats" }).click();
+    await dialog.getByRole("radio", { name: "7D" }).click();
     await expect(dialog.getByText("No sessions in this window")).toBeVisible();
   });
 
@@ -170,25 +188,31 @@ test.describe("Usage modal", () => {
     let recovered = false;
     await mockUsage(page, () => (recovered ? ok() : { status: 502, body: { error: "down" } }));
     await page.goto("/");
-    await page.getByRole("button", { name: "Usage" }).click();
-    await expect(page.getByText("Could not load usage")).toBeVisible();
+    const slot = page.getByRole("button", { name: "Usage: quota failed to load" });
+    await expect(slot).toHaveText("—");
+    await slot.click();
+    const alert = page.getByRole("dialog", { name: "Usage" }).getByRole("alert");
+    await expect(alert).toContainText("Could not load usage");
     recovered = true;
-    await page.getByRole("button", { name: "Retry" }).click();
-    await expect(page.getByText("96% used")).toBeVisible();
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByRole("button", { name: SLOT_NAME })).toBeVisible();
   });
 
-  test("hides optional token columns and stays inside the viewport on mobile", async ({ page }) => {
+  test("hides optional token columns in the phone sheet", async ({ page }) => {
     await mockSessions(page, [], PROJECTS);
     await mockUsage(page, () => ok());
     await page.setViewportSize({ width: 390, height: 800 });
     await page.goto("/");
-    await page.getByRole("button", { name: "Usage" }).click();
-    const dialog = page.getByRole("dialog", { name: "Usage" });
-    await expect(dialog.getByRole("columnheader", { name: "Total" })).toBeVisible();
-    await expect(dialog.getByRole("columnheader", { name: "Cache read" })).toBeHidden();
-    const box = await dialog.locator("> div").boundingBox();
+    await page.getByRole("button", { name: SLOT_NAME }).click();
+    const sheet = page.getByRole("dialog", { name: "Usage" });
+    await expect(sheet).toHaveAttribute("aria-modal", "true");
+    await sheet.getByRole("tab", { name: "Stats" }).click();
+    await expect(sheet.getByRole("columnheader", { name: "Total" })).toBeVisible();
+    await expect(sheet.getByRole("columnheader", { name: "Cache read" })).toBeHidden();
+    const box = await sheet.boundingBox();
     expect(box).not.toBeNull();
-    expect(box!.x).toBeGreaterThanOrEqual(0);
-    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+    expect(box!.x).toBe(0);
+    expect(box!.width).toBe(390);
+    expect(box!.y + box!.height).toBe(800);
   });
 });

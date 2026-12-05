@@ -28,12 +28,14 @@ USER DESIGN: design the user supplies (Figma, Claude Design export, HTML, screen
 
 HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
 
-  proposed-ui.png   screenshot of changed components and affected states, at phone, iPad mini and desktop widths (design-system patterns.md TARGET SIZES)
+  screenshots       changed components and affected states at design-system patterns.md TARGET SIZES; retain prior versions
   design-spec.md    current -> proposed behavior; screenshot paths;
                     components/states; acceptance criteria;
                     Approval status: pending | approved by user @ <ISO>;
                     approval message and scope; Telegram delivery evidence or unavailable
   *.html           local preview when used
+
+  Bind actual used screenshots and source approval per .agents/skills/github/references/pr-evidence.md; preserve historical bytes, distinguish new projections.
 
 APPROVAL
 

@@ -32,6 +32,8 @@ Preview `landing/` with live reload: `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --na
 
 Set the published origin with `node scripts/landing-set-origin.mjs https://<host>`; updates canonical, Open Graph, JSON-LD, `robots.txt` and `sitemap.xml` together.
 
+Manual footer screenshots: set `FOOTER_CAPTURE=1` and `SPUR_SESSION_ARTIFACTS_DIR` with `renderer.json` per [capture spec](packages/web/tests/footer.capture.spec.ts). Normal discovery skips captures; explicit capture rejects missing or invalid receipts.
+
 ## PR Checks
 
 Before opening or updating a PR, build touched packages and run targeted quick local checks when needed.

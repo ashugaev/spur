@@ -496,8 +496,14 @@ const APP_SHELL_ROUTES: {
   { pattern: "**/api/runtime/voice", body: { available: false } },
   { pattern: "**/api/runtime/resources", body: { available: false, daemonAlive: true } },
   { pattern: "**/api/tags", body: { tags: [] } },
-  // Footer AuthAccountsMenu loads the managed account list on mount.
+  // Footer ⋮ dot and Accounts panel load the managed account list on mount.
   { pattern: "**/api/auth-accounts", method: "GET", body: { accounts: [], pools: {} } },
+  // Footer quota slot loads usage on mount.
+  {
+    pattern: "**/api/usage",
+    method: "GET",
+    body: { generatedAt: "2026-01-01T00:00:00.000Z", quotas: [], tokens: [] },
+  },
   // Dashboard AuthAlertsBanner polls sign-in alerts on mount.
   { pattern: "**/api/auth-alerts", method: "GET", body: { alerts: [] } },
   { pattern: "**/api/github-status", body: DEFAULT_GITHUB_STATUS },
