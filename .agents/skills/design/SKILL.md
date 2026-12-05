@@ -41,7 +41,7 @@ HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
   proposed-ui.png   changed components/states at phone, iPad mini and desktop widths (design-system patterns.md TARGET SIZES)
   design-spec.md    before/after; screenshots; components/states; acceptance;
                     Approval status: pending or approved by user @ <ISO>;
-                    approval message/scope; Telegram evidence or none: no channel
+                    approval message/scope; Telegram delivery evidence or unavailable
   *.html           preview
   discrepancies.md maintain gap register: ID, evidence, status; retain closed entries
 
@@ -49,7 +49,8 @@ APPROVAL
 
   Count supplied Claude Design plus implementation request as approval for matching scope/design system/behavior; never re-ask.
   Without matching approval, ask in session chat: screenshot plus one line, no before/after restatement; typed reply counts.
-  Mirror through `telegram` to authorized recipient when connected: attach screenshot, never substitute link; follow agent-protocol.md.
-  Missing channel never blocks; matching prior approval counts, screenshot capture/delivery still required.
+  Mirror request and screenshot through available `telegram` to one authorized recipient; attach screenshot, never substitute link; follow agent-protocol.md.
+  Absent or failed Telegram: continue approval in current chat only.
+  Save screenshot proof even with matching prior approval.
   Return APPROVED or PENDING_APPROVAL; manager owns wait/revisions.
   Downstream agents read design-spec.md; scope changes require matching approval.

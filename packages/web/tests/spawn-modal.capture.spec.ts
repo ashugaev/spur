@@ -209,7 +209,8 @@ test.describe("spawn modal capture", () => {
         });
         await mockSessionDetail(page, desk);
         await page.goto(`/sessions/${desk.id}`);
-        await page.getByRole("button", { name: /^desk agent$/i }).click();
+        await page.getByRole("button", { name: "More session actions" }).click();
+        await page.getByRole("menuitem", { name: /^desk agent$/i }).click();
         modal = modalForHeading(page, "Desk agent");
         await expect(modal.getByRole("combobox", { name: "Spawn project" })).toHaveCount(0);
         await modal.getByRole("button", { name: /Settings/ }).click();
@@ -269,7 +270,8 @@ test.describe("spawn modal capture", () => {
     });
     await mockSessionDetail(page, deskSession);
     await page.goto(`/sessions/${deskSession.id}`);
-    await page.getByRole("button", { name: /^desk agent$/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: /^desk agent$/i }).click();
     const deskModal = page
       .getByRole("heading", { name: "Desk agent" })
       .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
@@ -543,7 +545,8 @@ test.describe("spawn modal capture", () => {
     await mockSessionDetail(page, session);
     await page.setViewportSize({ width: 375, height: 340 });
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^desk agent$/i }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: /^desk agent$/i }).click();
     const modal = modalForHeading(page, "Desk agent");
     await modal.getByRole("button", { name: /Settings/ }).click();
     const addStep = modal.getByRole("button", { name: "Add step" });
