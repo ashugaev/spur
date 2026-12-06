@@ -41802,6 +41802,67 @@ describe("SessionService", () => {
     });
   });
 
+  describe("complete trims the tool dir after confirmed teardown", () => {
+    async function completeAnchor(memberStatus: "running" | "killed") {
+      createSessionStore(
+        sessionRecord({ id: "api-1", status: "running" }),
+        sessionRecord({ id: "api-2", status: memberStatus, workspaceId: "api-1" }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      await service.complete("api-1");
+      service.dispose();
+    }
+
+    const anchorTrims = () =>
+      removeSessionSlotToolMock.mock.calls.filter(
+        ([, id, keep]) => id === "api-1" && (keep as string[])[0] === "codex-home/sessions",
+      );
+
+    it("keeps an anchor's tool dir whole while a desk member runs", async () => {
+      await completeAnchor("running");
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    it("trims an anchor's tool dir when only terminal members remain", async () => {
+      await completeAnchor("killed");
+      expect(anchorTrims()).toHaveLength(1);
+    });
+
+    it("completes and cleans up when the trim throws", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running" }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      removeSessionSlotToolMock.mockImplementation((_dir, _id, keep: string[]) => {
+        if (keep[0] === "codex-home/sessions") throw new Error("EACCES");
+      });
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+
+      const result = await service.complete("api-1");
+
+      expect(result.status).toBe("completed");
+      // Later teardown steps still ran.
+      expect(deleteTelegramSourceStateForSessionMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "api",
+        "api-1",
+      );
+      expect(
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => (entry as { event: string }).event === "session.tools.trim_failed",
+        ),
+      ).toHaveLength(1);
+      service.dispose();
+    });
+  });
+
   describe("closeout archive", () => {
     const LINK_URL = "https://example.test/pr/1";
     const closeoutJson = (id: string) =>

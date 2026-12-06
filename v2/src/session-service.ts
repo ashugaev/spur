@@ -23840,7 +23840,16 @@ export class SessionService {
     if (targetStatus === "completed") {
       const detached = await this.terminateDetachedSessionProcesses(record);
       if (trimToolsAfterTeardown && detached?.status === "clear") {
-        removeSessionSlotTool(this.config.dataDir, sessionId, CODEX_RESUME_KEEP);
+        // Best-effort: the record is already written, and the sweep retries.
+        try {
+          removeSessionSlotTool(this.config.dataDir, sessionId, CODEX_RESUME_KEEP);
+        } catch (error) {
+          this.logEvent("session.tools.trim_failed", {
+            level: "warn",
+            sessionId,
+            message: `Session ${sessionId}: could not trim tool dir to its rollouts: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
       }
     }
     if (targetStatus === "completed") await this.cleanupTerminalTelegram(record);
