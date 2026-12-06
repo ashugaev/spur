@@ -25,6 +25,7 @@ const READY: CronJobsResponse = {
         {
           sourceId: "nightly",
           schedule: "0 3 * * *",
+          enabled: true,
           runOnStart: false,
           disk: "changed",
           recentTicks: ["2026-10-27T03:00:00.000Z"],
@@ -59,6 +60,7 @@ const READY: CronJobsResponse = {
         {
           sourceId: "lonely",
           schedule: "0 8 1 * *",
+          enabled: true,
           runOnStart: true,
           disk: "same",
           recentTicks: [],
@@ -255,6 +257,7 @@ const DRAFT: CronJobEditDraft = {
   ownerPath: "/repo/api/spur.yaml",
   revision: "a".repeat(64),
   schedule: "0 5 * * *",
+  enabled: true,
   sourceTriggerIds: ["audit", "sibling"],
   blocks: [
     {
@@ -302,7 +305,7 @@ describe("CronJob editor", () => {
     expect(screen.getByLabelText("Block 1 prompt")).toHaveValue("  Disk prompt  ");
     expect(screen.getByLabelText("Block 1 model")).toHaveValue("custom-unlisted");
     expect(screen.getByLabelText("Block 2 agent")).toHaveValue("");
-    expect(screen.getByText(/schedule affects: audit, sibling/)).toBeVisible();
+    expect(screen.getByText(/schedule and state affect: audit, sibling/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Save YAML" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText("Schedule"), { target: { value: "0 6 * * *" } });
     fireEvent.change(screen.getByLabelText("Block 2 prompt"), {
@@ -316,6 +319,7 @@ describe("CronJob editor", () => {
       revision: DRAFT.revision,
       schedule: "0 6 * * *",
       blocks: [DRAFT.blocks[0], { ...DRAFT.blocks[1], prompt: "Changed second block" }],
+      enabled: true,
     });
     fireEvent.click(screen.getByRole("button", { name: "Back to cron jobs" }));
     expect(await screen.findByText("Audit errored sessions")).toBeVisible();
@@ -443,16 +447,14 @@ describe("CronJob editor", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveFocus());
   });
 
-  it("states that saving applies from the next scheduled run", async () => {
+  it("states that saving reloads the schedule", async () => {
     stubEditor();
     renderModal();
     await openEditor();
-    expect(
-      screen.getByText("Saving applies the change from the next scheduled run."),
-    ).toBeVisible();
+    expect(screen.getByText("Saving reloads the schedule.")).toBeVisible();
   });
 
-  it("shows loading, actionable load errors and read-only source rows", async () => {
+  it("shows loading and actionable load errors for source settings", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
       String(input).startsWith("/api/cron/edit")
         ? jsonResponse({ error: "Only Cron spawn triggers can be edited." }, 422)
@@ -461,8 +463,6 @@ describe("CronJob editor", () => {
     vi.stubGlobal("fetch", fetchMock);
     renderModal();
     fireEvent.click(await screen.findByText("lonely"));
-    expect(screen.getByText("No spawn trigger to edit")).toBeVisible();
-    fireEvent.click(screen.getByText("audit"));
     fireEvent.click(screen.getByRole("button", { name: "Edit YAML" }));
     expect(screen.getByRole("status", { name: "Loading disk settings" })).toBeVisible();
     expect(screen.getByRole("status", { name: "Loading disk settings" })).toHaveAttribute(
@@ -474,6 +474,71 @@ describe("CronJob editor", () => {
       "Only Cron spawn triggers can be edited.",
     );
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/cron/edit?project=api&source=lonely",
+      expect.objectContaining({ cache: "no-store" }),
+    );
+  });
+
+  it("edits a shared source from its send row and displays loaded pause state on both rows", async () => {
+    const data = structuredClone(READY);
+    const source = data.projects[0]!.sources[0]!;
+    source.triggers.push({
+      triggerId: "sibling",
+      event: "cron:tick",
+      disk: "same",
+      action: { kind: "send", prompt: "Send the report" },
+      recentActions: [],
+    });
+    const diskOnly = data.projects[0]!.sources[1]!;
+    diskOnly.disk = "added";
+    diskOnly.enabled = false;
+    const { triggerId: _trigger, ...spawnDraft } = DRAFT;
+    const sourceDraft = { ...spawnDraft, enabled: false, blocks: [] };
+    const editUrl = "/api/cron/edit?project=api&source=nightly";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== editUrl) return jsonResponse(data);
+      if (init?.method !== "PATCH") return jsonResponse(sourceDraft);
+      const body = (await new Response(init.body).json()) as CronJobEditUpdate;
+      source.enabled = body.enabled === true;
+      sourceDraft.enabled = source.enabled;
+      return jsonResponse({ ...sourceDraft, saved: true, activation: "applied" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderModal();
+    const row = await screen.findByRole("button", { name: /sibling/ });
+    expect(screen.queryByText("Paused")).toBeNull();
+    fireEvent.click(row);
+    expect(screen.getByText("Send the report")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Edit YAML" }));
+    const checkbox = await screen.findByRole("checkbox", { name: "Schedule enabled" });
+    const save = screen.getByRole("button", { name: "Save YAML" });
+    expect(checkbox).not.toBeChecked();
+    expect(save).toBeDisabled();
+    expect(screen.queryByLabelText("Block 1 prompt")).toBeNull();
+    fireEvent.click(checkbox);
+    fireEvent.click(save);
+    expect(await screen.findByText("Saved and applied.")).toBeVisible();
+    fireEvent.click(checkbox);
+    fireEvent.click(save);
+    expect(await screen.findByText("Saved and applied.")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(
+      editUrl,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({
+          revision: sourceDraft.revision,
+          schedule: sourceDraft.schedule,
+          blocks: [],
+          enabled: false,
+        }),
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Back to cron jobs" }));
+    expect(await screen.findByRole("button", { name: /audit.*Paused/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /sibling.*Paused/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /lonely/ })).not.toHaveTextContent("Paused");
+    expect(screen.getByText("Cron tick")).toBeVisible();
   });
 });
 
@@ -568,6 +633,7 @@ describe("CronJobsModal owner states", () => {
               {
                 sourceId: "digest",
                 schedule: "0 * * * *",
+                enabled: true,
                 runOnStart: false,
                 disk: "same",
                 recentTicks: [],

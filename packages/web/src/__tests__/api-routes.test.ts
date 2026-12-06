@@ -5284,6 +5284,21 @@ describe("Spur web API routes", () => {
       expect(await result.json()).toEqual({ saved: true });
     });
 
+    it.each(["", "&trigger="])(
+      "GET /api/cron/edit forwards the source settings identity%s",
+      async (suffix) => {
+        mockedSpurRequestJson.mockResolvedValue({ enabled: false });
+        const query = `?project=api&source=nightly${suffix}`;
+        const result = await getCronDraft(
+          new NextRequest(`http://localhost:3000/api/cron/edit${query}`),
+        );
+        expect(mockedSpurRequestJson).toHaveBeenCalledWith(`/projects/cron/edit${query}`, {
+          timeoutMs: 10_000,
+        });
+        expect(await result.json()).toEqual({ enabled: false });
+      },
+    );
+
     it.each([409, 422])(
       "PATCH /api/cron/edit preserves %s and validation fields",
       async (status) => {
