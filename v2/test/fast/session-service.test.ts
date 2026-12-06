@@ -18431,6 +18431,72 @@ describe("SessionService", () => {
       }
     });
 
+    // Every row starts with a head clock set for head "m1" on a queue of
+    // ["m1", "m2"], then applies one mutation and reads the clock back.
+    it.each([
+      ["enqueue behind the head", "kept"],
+      ["remove a non-head message", "kept"],
+      ["remove the head", "cleared"],
+      ["flush the head", "cleared"],
+      ["flush the head, ack probe fails after the removal persists", "cleared"],
+      ["queue dropped by a record write, next loop pass", "cleared"],
+      ["retire through pruneSessionScopedState", "cleared"],
+      ["drain delivers the head", "cleared"],
+    ] as const)("head clock after queue mutation: %s -> %s", async (mutation, outcome) => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions } = seedQueue([]);
+      pendingTriggerSendWorkIdsMock.mockReturnValue(["w1"]);
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      // Queued after construction: the service starts no delivery runner for it.
+      const seeded = sessions.get("api-1");
+      if (!seeded) throw new Error("missing session");
+      sessions.set("api-1", {
+        ...seeded,
+        queuedMessages: { messages: ["m1", "m2"], awaitingPrompt: false },
+      });
+      const since = Date.now() - (mutation === "drain delivers the head" ? 120_000 : 0);
+      internals.triggerBatchHeadYield.set("api-1", { head: "m1", since });
+      // An aged batch holds nothing, so the drain case reaches its delivery.
+      internals.triggerBatchYieldSince.set("api-1", new Map([["w1", since]]));
+      try {
+        if (mutation === "enqueue behind the head") {
+          await service.send("api-1", { message: "m3", queue: true });
+        } else if (mutation === "remove a non-head message") {
+          await service.removeQueuedMessage("api-1", "m2");
+        } else if (mutation === "remove the head") {
+          await service.removeQueuedMessage("api-1", "m1");
+        } else if (mutation === "flush the head") {
+          await service.flushQueuedMessage("api-1", "m1");
+        } else if (mutation.startsWith("flush the head, ack probe")) {
+          const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+          vi.spyOn(internals, "waitForSubmitAck").mockRejectedValueOnce(
+            new TmuxProbeUnknownError("ack probe failed"),
+          );
+          await expect(service.flushQueuedMessage("api-1", "m1")).rejects.toBeInstanceOf(
+            TmuxProbeUnknownError,
+          );
+        } else if (mutation.startsWith("queue dropped")) {
+          // Reopen drops the whole queue by record write, with no queue API call.
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          const { queuedMessages: _dropped, ...emptied } = record;
+          sessions.set("api-1", emptied);
+          expect(internals.triggerBatchHeadYield.has("api-1")).toBe(true);
+          await internals.runDeliveryLoop("api-1");
+        } else if (mutation.startsWith("retire")) {
+          internals.pruneSessionScopedState(new Set());
+        } else {
+          await internals.tryDeliverQueuedMessage("api-1");
+        }
+        expect(internals.triggerBatchHeadYield.get("api-1")).toEqual(
+          outcome === "kept" ? { head: "m1", since } : undefined,
+        );
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
       const service = await createDisposedSessionService();
       const internals = sessionServiceInternals(service);
