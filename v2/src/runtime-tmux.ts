@@ -1842,6 +1842,7 @@ export async function waitForTmuxReady(
     agent?: AgentName;
     operation?: RestoreOperationContext;
     claudeRegistration?: ClaudeLaunchRegistration;
+    readOnly?: boolean;
   },
 ): Promise<void> {
   const wait = <T>(promise: Promise<T>): Promise<T> => options?.operation?.wait(promise) ?? promise;
@@ -1934,6 +1935,7 @@ export async function waitForTmuxReady(
     }
     if (
       options?.agent === "cursor" &&
+      !options.readOnly &&
       cursorShowsWorkspaceTrustPrompt(capture) &&
       cursorTrustConfirmAttempts < CURSOR_TRUST_CONFIRM_MAX_ATTEMPTS &&
       Date.now() - lastCursorTrustConfirmAt >= CURSOR_TRUST_CONFIRM_DELAY_MS

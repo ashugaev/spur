@@ -102,6 +102,7 @@ import {
   killTmuxSessionMock,
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunchMock,
   terminateAgentProcessesMock,
   terminateDetachedSessionProcessesMock,
   listDetachedSessionOwnersMock,
@@ -29994,13 +29995,7 @@ describe("SessionService", () => {
         const { readProcessStarttime } = await import("../../src/sidecars/reap.js");
         const starttime = await readProcessStarttime(process.pid);
         if (starttime === null) throw new Error("Missing test process generation");
-        const processRef = { pid: process.pid, identity: String(starttime) };
-        captureAgentProcessesForLaunchMock.mockResolvedValue({
-          status: "ok",
-          processes: [processRef],
-          complete: true,
-        });
-        capturePaneAgentProcessesMock.mockResolvedValue({ status: "ok", processes: [processRef] });
+        verifyPaneAgentLaunchMock.mockResolvedValue(true);
         const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
         const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
           deferBackgroundLoops: true,
@@ -30379,7 +30374,11 @@ describe("SessionService", () => {
         const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
         const internals = restored as unknown as DurableService;
         await internals.runMemoryShedTick();
-        await vi.waitFor(() => expect(captureAgentProcessesForLaunchMock).toHaveBeenCalled());
+        if (evidence === "pane unavailable") {
+          expect(captureAgentProcessesForLaunchMock).not.toHaveBeenCalled();
+        } else {
+          await vi.waitFor(() => expect(captureAgentProcessesForLaunchMock).toHaveBeenCalled());
+        }
         await vi.waitFor(() =>
           expect(sessions.get(accepted.id)?.error).toMatch(
             /probe unavailable|ownership remains uncertain/,
@@ -30469,6 +30468,94 @@ describe("SessionService", () => {
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
     });
 
+    it("retries a pre-input Codex liveness failure on the same launch, after readiness, once", async () => {
+      const config = durableConfig();
+      config.projects.api.path = process.cwd();
+      config.projects.api.worktree = false;
+      setRecoveryMemory(20_000_000_000);
+      const sessions = createSessionStore();
+      const baseline = { agent: "codex", offsets: { "/rollouts/launch.jsonl": 42 } } as const;
+      const probeFailure = {
+        alive: false,
+        matchedByName: false,
+        unresponsive: true,
+        diagnostic: "ps failed: The operation was aborted",
+      };
+      agentWaitsForSubmitAckMock.mockReturnValue(true);
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
+      });
+      lookupTmuxPanePidMock.mockResolvedValue({
+        status: "ok",
+        panePid: process.pid,
+        paneDead: false,
+      });
+      verifyPaneAgentLaunchMock.mockResolvedValue(true);
+      waitForTmuxReadyMock.mockImplementationOnce(async () => {
+        probeTmuxProcessMatchMock.mockResolvedValue(probeFailure);
+      });
+      const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
+      const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      const accepted = await first.spawnInBackground({
+        project: "api",
+        agent: "codex",
+        prompt: "startup",
+      });
+      await first.settleBackgroundSpawns();
+      const checkpoint = clone(sessions.get(accepted.id));
+      expect(checkpoint).toMatchObject({
+        error: probeFailure.diagnostic,
+        status: "spawning",
+        spawnIntent: { phase: "launching", submission: { state: "pending" } },
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      first.dispose();
+
+      const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      const internals = restored as unknown as DurableService;
+      waitForTmuxReadyMock.mockRejectedValueOnce(new Error("Composer not ready"));
+      await internals.runMemoryShedTick();
+      await vi.waitFor(() => expect(sessions.get(accepted.id)?.error).toBe("Composer not ready"));
+      expect(sessions.get(accepted.id)?.spawnIntent).toEqual(checkpoint?.spawnIntent);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        expect(sessions.get(accepted.id)?.spawnIntent?.submission).toMatchObject({
+          state: "uncertain",
+          ackBaseline: baseline,
+        });
+        verifyPaneAgentLaunchMock.mockResolvedValueOnce(false);
+      });
+      await internals.runMemoryShedTick();
+      expect(sessions.get(accepted.id)).toMatchObject({
+        status: "spawning",
+        error: expect.stringContaining("Launch generation changed"),
+        spawnIntent: { phase: "submitted", submission: { state: "confirmed" } },
+      });
+      await internals.runMemoryShedTick();
+      await vi.waitFor(() => expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined());
+      expect(sessions.get(accepted.id)).toMatchObject({
+        status: "running",
+        agentLaunchId: checkpoint?.agentLaunchId,
+        spawnReceipt: checkpoint?.spawnReceipt,
+      });
+      expect(sessions.get(accepted.id)?.error).toBeUndefined();
+      expect(waitForTmuxReadyMock).toHaveBeenLastCalledWith(
+        accepted.id,
+        expect.any(Array),
+        expect.any(Number),
+        expect.objectContaining({ agent: "codex", readOnly: true }),
+      );
+      await internals.runMemoryShedTick();
+      expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
     it.each([
       { name: "adopts explicit send", delivery: "explicit send", deadPane: false },
       { name: "adopts launch command", delivery: "launch command", deadPane: false },
@@ -30513,13 +30600,8 @@ describe("SessionService", () => {
         const { readProcessStarttime } = await import("../../src/sidecars/reap.js");
         const starttime = await readProcessStarttime(process.pid);
         if (starttime === null) throw new Error("Missing test process generation");
-        const processRef = { pid: process.pid, identity: String(starttime) };
-        captureAgentProcessesForLaunchMock.mockResolvedValue({
-          status: "ok",
-          processes: [processRef],
-          complete: true,
-        });
-        capturePaneAgentProcessesMock.mockResolvedValue({ status: "ok", processes: [processRef] });
+        captureAgentProcessesForLaunchMock.mockResolvedValue({ status: "unavailable" });
+        verifyPaneAgentLaunchMock.mockResolvedValue(true);
         const { SessionService } = await loadSessionServiceModule({ realPaneGeneration: true });
         const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
         const accepted = await first.spawnInBackground({
@@ -30537,12 +30619,15 @@ describe("SessionService", () => {
         if (!checkpoint) throw new Error("Missing startup submission checkpoint");
         first.dispose();
         await first.settleBackgroundSpawns();
-        sessions.set(accepted.id, clone(checkpoint));
+        sessions.set(accepted.id, {
+          ...clone(checkpoint),
+          submitUnconfirmedAt: "2026-03-18T10:01:00.000Z",
+        });
         createTmuxSessionMock.mockClear();
         sendMessageToTmuxMock.mockClear();
         killTmuxSessionMock.mockClear();
         removeWorktreeMock.mockClear();
-        capturePaneAgentProcessesMock.mockClear();
+        verifyPaneAgentLaunchMock.mockClear();
         logSpurEventMock.mockClear();
         lookupTmuxPanePidMock.mockResolvedValue({
           status: "ok",
@@ -30564,7 +30649,7 @@ describe("SessionService", () => {
             spawnIntent: checkpoint.spawnIntent,
             spawnReceipt: checkpoint.spawnReceipt,
           });
-          expect(capturePaneAgentProcessesMock).not.toHaveBeenCalled();
+          expect(verifyPaneAgentLaunchMock).not.toHaveBeenCalled();
           expect(scan).not.toHaveBeenCalled();
           expect(createTmuxSessionMock).not.toHaveBeenCalled();
           expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
@@ -30578,11 +30663,13 @@ describe("SessionService", () => {
           return;
         }
         await vi.waitFor(() => expect(scan).toHaveBeenCalled());
-        expect(capturePaneAgentProcessesMock).toHaveBeenCalledWith({
+        expect(verifyPaneAgentLaunchMock).toHaveBeenCalledWith({
           sessionId: accepted.id,
           agentLaunchId: checkpoint.agentLaunchId,
+          sessionToolDir: join(TEST_DATA_DIR, "session-tools", accepted.id),
           panePid: process.pid,
-          paneDead: false,
+          paneIdentity: String(starttime),
+          cwd: process.cwd(),
           processMatchers: expect.any(Array),
         });
         expect(sessions.get(accepted.id)?.spawnIntent).toBeDefined();
@@ -30593,6 +30680,10 @@ describe("SessionService", () => {
         await restored.settleBackgroundSpawns();
         await vi.waitFor(() => expect(sessions.get(accepted.id)?.spawnIntent).toBeUndefined());
         expect(sessions.get(accepted.id)?.status).toBe("running");
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
+        expect(sessions.get(accepted.id)?.errorSource).toBeUndefined();
+        expect(sessions.get(accepted.id)?.submitUnconfirmedAt).toBeUndefined();
+        expect(captureAgentProcessesForLaunchMock).not.toHaveBeenCalled();
         expect(createTmuxSessionMock).not.toHaveBeenCalled();
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
@@ -30941,13 +31032,7 @@ describe("SessionService", () => {
       const { readProcessStarttime } = await import("../../src/sidecars/reap.js");
       const starttime = await readProcessStarttime(process.pid);
       if (starttime === null) throw new Error("Missing test process generation");
-      const processRef = { pid: process.pid, identity: String(starttime) };
-      captureAgentProcessesForLaunchMock.mockResolvedValue({
-        status: "ok",
-        processes: [processRef],
-        complete: true,
-      });
-      capturePaneAgentProcessesMock.mockResolvedValue({ status: "ok", processes: [processRef] });
+      verifyPaneAgentLaunchMock.mockResolvedValue(true);
       let releaseReady: (() => void) | undefined;
       let releaseLaunchMessage: ((confirmed: boolean) => void) | undefined;
       if (trustedNativeId) {

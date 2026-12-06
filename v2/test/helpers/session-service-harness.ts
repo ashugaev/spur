@@ -15,6 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
   capturePaneAgentProcesses,
+  verifyPaneAgentLaunch,
   AgentProcessRef,
   AgentTerminationOutcome,
   DetachedSweepOutcome,
@@ -253,6 +254,7 @@ const capturePaneAgentProcessesMock = vi.fn<typeof capturePaneAgentProcesses>(
       processes: [],
     }),
 );
+const verifyPaneAgentLaunchMock = vi.fn<typeof verifyPaneAgentLaunch>(async () => false);
 const terminateAgentProcessesMock = vi.fn<
   (processes: readonly AgentProcessRef[]) => Promise<AgentTerminationOutcome>
 >(() => Promise.resolve({ status: "clear" }));
@@ -520,7 +522,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
+const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
 let TEST_HOME = join(TEST_DATA_DIR, "home");
@@ -1051,6 +1053,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
 vi.mock("../../src/agent-processes.js", () => ({
   captureAgentProcessesForLaunch: captureAgentProcessesForLaunchMock,
   capturePaneAgentProcesses: capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunch: verifyPaneAgentLaunchMock,
   terminateAgentProcesses: terminateAgentProcessesMock,
   terminateDetachedSessionProcesses: terminateDetachedSessionProcessesMock,
   listDetachedSessionOwners: listDetachedSessionOwnersMock,
@@ -1604,6 +1607,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   const timersPromises = await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
   timerPromisesSleepMock.mockReset().mockImplementation((ms) => timersPromises.setTimeout(ms));
   rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
+  mkdirSync(TEST_ARTIFACTS_ROOT);
   resetAccountStoreMocks(accounts);
   readCodexUserConfigMock.mockReset().mockResolvedValue("");
 
@@ -1978,6 +1982,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   killTmuxSessionMock.mockReset().mockResolvedValue(undefined);
   captureAgentProcessesForLaunchMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   capturePaneAgentProcessesMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
+  verifyPaneAgentLaunchMock.mockReset().mockResolvedValue(false);
   terminateAgentProcessesMock.mockReset().mockResolvedValue({ status: "clear" });
   terminateDetachedSessionProcessesMock
     .mockReset()
@@ -2343,6 +2348,7 @@ export {
   killTmuxSessionMock,
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunchMock,
   terminateAgentProcessesMock,
   terminateDetachedSessionProcessesMock,
   listDetachedSessionOwnersMock,
