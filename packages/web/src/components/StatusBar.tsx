@@ -10,7 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIcon,
   GithubIcon,
@@ -19,14 +19,24 @@ import {
   reviewProviderFromUrl,
 } from "@/lib/link-icons";
 import { useFooterPopover } from "@/lib/footer-popover";
-import { useAuthAccounts } from "@/lib/auth-accounts";
+import {
+  AUTH_ACCOUNTS_QUERY_KEY,
+  authProviderName,
+  postAuthJson,
+  useAuthAccounts,
+} from "@/lib/auth-accounts";
 import { quotaSummary, useUsageReport, type QuotaSummary } from "@/lib/usage";
 import { useTheme, type ThemeMode } from "@/lib/theme-context";
 import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
-import { AuthAccountsPanel } from "@/components/AuthAccountsMenu";
+import {
+  AuthAccountsPanel,
+  type PoolMutation,
+  type SetDefaultRequest,
+} from "@/components/AuthAccountsMenu";
 import { AuthSignInFlow, type SignInTarget } from "@/components/AuthSignInFlow";
 import { ALERT_BOX_CLASS, FOOTER_SLOT_CLASS, FooterPanel } from "@/components/FooterPanel";
 import { Segmented } from "@/components/Segmented";
+import { SetDefaultDialog } from "@/components/SetDefaultDialog";
 import { UsagePanel, type UsageTab } from "@/components/UsagePanel";
 import { VersionMenu } from "@/components/VersionMenu";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
@@ -532,17 +542,41 @@ function moveMenuFocus(event: KeyboardEvent<HTMLDivElement>) {
 }
 
 function MoreSlot({ onOpenCron }: { onOpenCron: () => void }) {
+  const queryClient = useQueryClient();
   const phone = useMediaQuery(PHONE_QUERY);
   const popover = useFooterPopover({ hover: !phone, closeDelayMs: FOOTER_CLOSE_GRACE_MS });
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const focusHandoff: MutableRefObject<boolean> = useRef(false);
   const [view, setView] = useState<"menu" | "accounts">("menu");
   const [signIn, setSignIn] = useState<SignInTarget | null>(null);
+  const [setDefault, setSetDefault] = useState<SetDefaultRequest | null>(null);
   const { mode, setMode } = useTheme();
   const accounts = useAuthAccounts(true, { poll: true });
   const signInCount = (accounts.data?.accounts ?? []).filter(
     (account) => account.status !== "ready",
   ).length;
+  const closeSetDefault = () => {
+    focusHandoff.current = false;
+    setSetDefault(null);
+  };
+  // The request and dialog survive dismissal of the Accounts panel.
+  const poolMutation: PoolMutation = useMutation({
+    mutationFn: ({ provider, update }) =>
+      postAuthJson(
+        `/api/auth-pools/${provider}`,
+        "PATCH",
+        update,
+        `Failed to update ${authProviderName(provider)} rotation`,
+      ),
+    onError: () => {
+      setView("accounts");
+      popover.pin();
+    },
+    onSettled: () => {
+      closeSetDefault();
+      void queryClient.invalidateQueries({ queryKey: AUTH_ACCOUNTS_QUERY_KEY });
+    },
+  });
 
   // Every close path (dismiss, blur, outside tap, Escape) reopens on the menu.
   useEffect(() => {
@@ -550,112 +584,136 @@ function MoreSlot({ onOpenCron }: { onOpenCron: () => void }) {
   }, [popover.open]);
 
   return (
-    <div
-      ref={popover.containerRef}
-      className="shrink-0"
-      onBlur={(event) => {
-        if (!focusHandoff.current) popover.onBlur(event);
-      }}
-      onMouseEnter={popover.onMouseEnter}
-      onMouseLeave={popover.onMouseLeave}
-    >
-      <button
-        ref={triggerRef}
-        aria-expanded={popover.open}
-        aria-haspopup="menu"
-        aria-label={`More: cron jobs, accounts, theme${
-          signInCount > 0 ? `, ${signInCount} sign in` : ""
-        }`}
-        className={`${FOOTER_SLOT_CLASS} w-6`}
-        data-testid="more-slot"
-        type="button"
-        onClick={popover.toggle}
+    <>
+      <div
+        ref={popover.containerRef}
+        className="shrink-0"
+        onBlur={(event) => {
+          if (!focusHandoff.current) popover.onBlur(event);
+        }}
+        onMouseEnter={popover.onMouseEnter}
+        onMouseLeave={popover.onMouseLeave}
       >
-        <KebabIcon className="h-3 w-3" />
-        {signInCount > 0 ? (
-          <span
-            aria-hidden="true"
-            className="absolute right-[3px] top-1 h-[5px] w-[5px] rounded-dot bg-[var(--color-status-attention)]"
-            data-testid="more-attention-dot"
-          />
-        ) : null}
-      </button>
-      <FooterPanel
-        align="right"
-        open={popover.open && view === "menu"}
-        title="More"
-        triggerRef={triggerRef}
-        variant="menu"
-        widthClass="w-[240px]"
-        onClose={popover.dismiss}
-      >
-        {/* role="menu" holds only menuitems; the theme radiogroup sits beside it. */}
-        <div aria-label="More" className="flex flex-col" role="menu" onKeyDown={moveMenuFocus}>
-          <MenuItem
-            first
-            icon={<CronIcon />}
-            onSelect={() => {
-              popover.dismiss();
-              onOpenCron();
-            }}
-          >
-            Cron jobs
-          </MenuItem>
-          <MenuItem
-            first={false}
-            detail={
-              signInCount > 0 ? (
-                <span className="ml-auto inline-flex items-center gap-1.5 text-[var(--color-status-attention)]">
-                  <span
-                    aria-hidden="true"
-                    className="h-1.5 w-1.5 rounded-dot bg-[var(--color-status-attention)]"
-                  />
-                  {signInCount} sign in
-                </span>
-              ) : null
-            }
-            icon={<AccountsIcon className="h-3.5 w-3.5 shrink-0" />}
-            onSelect={() => {
-              setView("accounts");
-              popover.pin();
-            }}
-          >
-            Accounts
-          </MenuItem>
-        </div>
-        <div className="my-1 border-t border-[var(--color-border-subtle)]" role="separator" />
-        <div
-          aria-hidden="true"
-          className="px-2.5 pt-0.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]"
+        <button
+          ref={triggerRef}
+          aria-expanded={popover.open}
+          aria-haspopup="menu"
+          aria-label={`More: cron jobs, accounts, theme${
+            signInCount > 0 ? `, ${signInCount} sign in` : ""
+          }`}
+          className={`${FOOTER_SLOT_CLASS} w-6`}
+          data-testid="more-slot"
+          type="button"
+          onClick={popover.toggle}
         >
-          Theme
-        </div>
-        <Segmented
-          className={phone ? "mx-4 my-2" : "mx-2.5 my-1.5"}
-          label="Theme"
-          options={THEME_OPTIONS}
-          role="radio"
-          size={phone ? "sheet" : "menu"}
-          value={mode}
-          onChange={(next) => {
-            if (next !== mode) setMode(next);
-          }}
+          <KebabIcon className="h-3 w-3" />
+          {signInCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className="absolute right-[3px] top-1 h-[5px] w-[5px] rounded-dot bg-[var(--color-status-attention)]"
+              data-testid="more-attention-dot"
+            />
+          ) : null}
+        </button>
+        <FooterPanel
+          align="right"
+          open={popover.open && view === "menu"}
+          title="More"
+          triggerRef={triggerRef}
+          variant="menu"
+          widthClass="w-[240px]"
+          onClose={popover.dismiss}
+        >
+          {/* role="menu" holds only menuitems; the theme radiogroup sits beside it. */}
+          <div aria-label="More" className="flex flex-col" role="menu" onKeyDown={moveMenuFocus}>
+            <MenuItem
+              first
+              icon={<CronIcon />}
+              onSelect={() => {
+                popover.dismiss();
+                onOpenCron();
+              }}
+            >
+              Cron jobs
+            </MenuItem>
+            <MenuItem
+              first={false}
+              detail={
+                signInCount > 0 ? (
+                  <span className="ml-auto inline-flex items-center gap-1.5 text-[var(--color-status-attention)]">
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-dot bg-[var(--color-status-attention)]"
+                    />
+                    {signInCount} sign in
+                  </span>
+                ) : null
+              }
+              icon={<AccountsIcon className="h-3.5 w-3.5 shrink-0" />}
+              onSelect={() => {
+                setView("accounts");
+                popover.pin();
+              }}
+            >
+              Accounts
+            </MenuItem>
+          </div>
+          <div className="my-1 border-t border-[var(--color-border-subtle)]" role="separator" />
+          <div
+            aria-hidden="true"
+            className="px-2.5 pt-0.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]"
+          >
+            Theme
+          </div>
+          <Segmented
+            className={phone ? "mx-4 my-2" : "mx-2.5 my-1.5"}
+            label="Theme"
+            options={THEME_OPTIONS}
+            role="radio"
+            size={phone ? "sheet" : "menu"}
+            value={mode}
+            onChange={(next) => {
+              if (next !== mode) setMode(next);
+            }}
+          />
+        </FooterPanel>
+        <FooterPanel
+          align="right"
+          closeOnEscape={signIn === null && setDefault === null}
+          open={popover.open && view === "accounts"}
+          testId="auth-accounts-popover"
+          title="Accounts"
+          triggerRef={triggerRef}
+          variant="panel"
+          onClose={popover.dismiss}
+        >
+          <AuthAccountsPanel
+            focusHandoff={focusHandoff}
+            poolMutation={poolMutation}
+            onSetDefault={setSetDefault}
+            onSignIn={setSignIn}
+          />
+        </FooterPanel>
+        {signIn ? <AuthSignInFlow target={signIn} onClose={() => setSignIn(null)} /> : null}
+      </div>
+      {setDefault ? (
+        <SetDefaultDialog
+          account={setDefault.account}
+          active={setDefault.active}
+          pending={poolMutation.isPending}
+          pinned={setDefault.pinned}
+          provider={setDefault.account.provider}
+          replaces={setDefault.replaces}
+          onCancel={closeSetDefault}
+          onConfirm={(applyToActive) =>
+            poolMutation.mutate({
+              provider: setDefault.account.provider,
+              update: { defaultAccountId: setDefault.account.id, applyToActive },
+            })
+          }
         />
-      </FooterPanel>
-      <FooterPanel
-        align="right"
-        closeOnEscape={signIn === null}
-        open={popover.open && view === "accounts"}
-        testId="auth-accounts-popover"
-        title="Accounts"
-        triggerRef={triggerRef}
-        variant="panel"
-        onClose={popover.dismiss}
-      >
-        <AuthAccountsPanel focusHandoff={focusHandoff} onSignIn={setSignIn} />
-      </FooterPanel>
-      {signIn ? <AuthSignInFlow target={signIn} onClose={() => setSignIn(null)} /> : null}
-    </div>
+      ) : null}
+    </>
   );
 }
 

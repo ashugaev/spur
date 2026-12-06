@@ -10,9 +10,9 @@ import type * as timersPromisesModule from "node:timers/promises";
 // Mock<Procedure> names a vitest-internal type that declaration checking
 // rejects (TS2742) on an exported binding.
 import { type Mock, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { type Stats, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type {
   capturePaneAgentProcesses,
   AgentProcessRef,
@@ -520,11 +520,63 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
-const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
+let TEST_ARTIFACTS_ROOT = join(TEST_DATA_DIR, "artifacts");
 let TEST_HOME = join(TEST_DATA_DIR, "home");
 let hostHome: string | undefined;
+
+type OwnedTestDirectory = { path: string; identity: Stats };
+let ownedTestDirectories: { data: OwnedTestDirectory; artifacts: OwnedTestDirectory } | undefined;
+
+function captureOwnedTestDirectory(path: string): OwnedTestDirectory {
+  const identity = lstatSync(path);
+  if (!identity.isDirectory() || identity.isSymbolicLink()) {
+    throw new Error("Test fixture directory is not a physical directory");
+  }
+  return { path: realpathSync(path), identity };
+}
+
+function assertOwnedTestDirectories() {
+  const owned = ownedTestDirectories;
+  if (!owned || owned.data.path !== TEST_DATA_DIR || owned.artifacts.path !== TEST_ARTIFACTS_ROOT) {
+    throw new Error("Test fixture directories are not allocated");
+  }
+  for (const directory of [owned.data, owned.artifacts]) {
+    const current = lstatSync(directory.path);
+    if (
+      !current.isDirectory() ||
+      current.isSymbolicLink() ||
+      (["dev", "ino", "uid", "gid", "mode"] as const).some(
+        (field) => current[field] !== directory.identity[field],
+      )
+    ) {
+      throw new Error("Test fixture directory ownership changed");
+    }
+    if (realpathSync(directory.path) !== directory.path) {
+      throw new Error("Test fixture directory path changed");
+    }
+  }
+  if (dirname(owned.artifacts.path) !== owned.data.path) {
+    throw new Error("Test artifact directory escaped its fixture");
+  }
+  return owned;
+}
+
+function removeOwnedTestDirectories(): void {
+  if (!ownedTestDirectories) return;
+  const owned = assertOwnedTestDirectories();
+  rmSync(owned.data.path, { recursive: true, force: true });
+  ownedTestDirectories = undefined;
+}
+
+function artifactDirForSession(sessionId: string): string {
+  const owned = assertOwnedTestDirectories();
+  const dir = resolve(owned.artifacts.path, sessionId);
+  if (dirname(dir) !== owned.artifacts.path) {
+    throw new Error("Session artifact directory escaped its fixture");
+  }
+  return dir;
+}
 
 const writeTelegramOfferMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
@@ -1118,7 +1170,15 @@ vi.mock("../../src/session-artifacts.js", () => ({
   deleteSessionArtifactById: deleteSessionArtifactByIdMock,
   deleteSessionArtifactsExcept: deleteSessionArtifactsExceptMock,
   deleteSessionArtifactsDir: vi.fn((_dataDir: string, sessionId: string) => {
-    rmSync(artifactDirForSession(sessionId), { recursive: true, force: true });
+    const dir = artifactDirForSession(sessionId);
+    const current = lstatSync(dir, { throwIfNoEntry: false });
+    if (current && (!current.isDirectory() || current.isSymbolicLink())) {
+      throw new Error("Session artifact directory is not a physical directory");
+    }
+    if (current && realpathSync(dir) !== dir) {
+      throw new Error("Session artifact directory path changed");
+    }
+    rmSync(dir, { recursive: true, force: true });
   }),
   listSessionArtifacts: listSessionArtifactsMock,
   readSessionArtifact: readSessionArtifactMock,
@@ -1582,7 +1642,14 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   // `claudeCommand()` is unmocked here, so an ambient override would leak into
   // launch-command assertions. Same reason agents-claude.test.ts clears it.
   delete process.env["SPUR_CLAUDE_BIN"];
+  removeOwnedTestDirectories();
   TEST_DATA_DIR = mkdtempSync(join(tmpdir(), "spur-session-service-"));
+  const data = captureOwnedTestDirectory(TEST_DATA_DIR);
+  TEST_DATA_DIR = data.path;
+  TEST_ARTIFACTS_ROOT = mkdtempSync(join(TEST_DATA_DIR, "artifacts-"));
+  const artifacts = captureOwnedTestDirectory(TEST_ARTIFACTS_ROOT);
+  TEST_ARTIFACTS_ROOT = artifacts.path;
+  ownedTestDirectories = { data, artifacts };
   // Managed Claude homes link from ~/.claude; never let a test reach the real host home.
   hostHome ??= process.env["HOME"];
   TEST_HOME = join(TEST_DATA_DIR, "home");
@@ -1603,7 +1670,6 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     });
   const timersPromises = await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
   timerPromisesSleepMock.mockReset().mockImplementation((ms) => timersPromises.setTimeout(ms));
-  rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
   resetAccountStoreMocks(accounts);
   readCodexUserConfigMock.mockReset().mockResolvedValue("");
 
@@ -2229,19 +2295,21 @@ export function isolateSessionSlotTool(): void {
 
 // afterEach body: drain and dispose every SessionService the test built.
 export async function disposeSessionServiceHarness(): Promise<void> {
-  for (const service of activeSessionServices.splice(0)) {
-    // Drain fire-and-forget background spawns so their trailing writeSession calls
-    // cannot bleed into the next test's re-pointed session store (shared "api-1" id).
-    service.dispose();
-    await service.settleBackgroundSpawns();
+  try {
+    for (const service of activeSessionServices.splice(0)) {
+      // Drain fire-and-forget background spawns so their trailing writeSession calls
+      // cannot bleed into the next test's re-pointed session store (shared "api-1" id).
+      service.dispose();
+      await service.settleBackgroundSpawns();
+    }
+    vi.clearAllTimers();
+    removeOwnedTestDirectories();
+  } finally {
+    if (hostHome === undefined) delete process.env["HOME"];
+    else process.env["HOME"] = hostHome;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   }
-  vi.clearAllTimers();
-  rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
-  rmSync(TEST_DATA_DIR, { recursive: true, force: true });
-  if (hostHome === undefined) delete process.env["HOME"];
-  else process.env["HOME"] = hostHome;
-  vi.useRealTimers();
-  vi.restoreAllMocks();
 }
 
 export type { SessionServiceInternals, TestAccount };

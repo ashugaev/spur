@@ -1,7 +1,7 @@
 "use client";
 
 import { type MutableRefObject, useEffect, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { type UseMutationResult, useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon } from "@/components/icons/CheckIcon";
 import { AgentLogoIcon } from "@/components/icons/AgentLogoIcon";
 import { Spinner } from "@/components/icons/Spinner";
@@ -27,16 +27,37 @@ import {
   AUTH_PROVIDERS,
   accountLines,
   authProviderName,
+  countRunningAuthSessions,
   postAuthJson,
   useAuthAccounts,
 } from "@/lib/auth-accounts";
-import type { AuthAccountSummary, AuthPool, AuthProvider } from "@/lib/types";
+import {
+  SESSIONS_QUERY_KEY,
+  type AuthAccountSummary,
+  type AuthPool,
+  type AuthProvider,
+  type SpurSessionsResponse,
+} from "@/lib/types";
 
 const INDENT_CLASS = "pl-[35px] pr-[13px]";
 // Board 05 draws every Accounts button at weight 400.
 const TOUCH_BUTTON = `${PANEL_BUTTON_WEIGHT_CLASS} ${TOUCH_BUTTON_CLASS}`;
 
 type SignInRequest = Extract<SignInTarget, { kind: "account" }>;
+type PoolUpdate =
+  | { defaultAccountId: string | null; applyToActive?: boolean }
+  | { autoRotate: boolean };
+export type PoolMutation = UseMutationResult<
+  unknown,
+  Error,
+  { provider: AuthProvider; update: PoolUpdate }
+>;
+export type SetDefaultRequest = {
+  account: AuthAccountSummary;
+  active: number;
+  pinned: number;
+  replaces: string | null;
+};
 
 const SECTION_DOT: Record<"attention" | "ready" | "neutral", string> = {
   attention: "var(--color-status-attention)",
@@ -48,13 +69,17 @@ function ProviderSection({
   provider,
   accounts,
   pool,
+  poolMutation,
   onSignIn,
+  onSetDefault,
   focusHandoff,
 }: {
   provider: AuthProvider;
   accounts: AuthAccountSummary[];
   pool: AuthPool | undefined;
+  poolMutation: PoolMutation;
   onSignIn: (request: SignInRequest) => void;
+  onSetDefault: (request: SetDefaultRequest) => void;
   /** Set while this section moves focus itself, so the unmounting element's blur never closes the popover. */
   focusHandoff: MutableRefObject<boolean>;
 }) {
@@ -96,25 +121,16 @@ function ProviderSection({
   const name = authProviderName(provider);
   const refresh = () => queryClient.invalidateQueries({ queryKey: AUTH_ACCOUNTS_QUERY_KEY });
   const errorHandlers = {
-    onMutate: () => setLastError(null),
+    onMutate: () => {
+      setLastError(null);
+      poolMutation.reset();
+    },
     onError: (error: Error) => setLastError(error.message),
   };
-
-  const poolMutation = useMutation<
-    unknown,
-    Error,
-    { defaultAccountId: string | null } | { autoRotate: boolean }
-  >({
-    mutationFn: (update) =>
-      postAuthJson(
-        `/api/auth-pools/${provider}`,
-        "PATCH",
-        update,
-        `Failed to update ${name} rotation`,
-      ),
-    ...errorHandlers,
-    onSettled: () => void refresh(),
-  });
+  const updatePool = (update: PoolUpdate) => {
+    setLastError(null);
+    poolMutation.mutate({ provider, update });
+  };
 
   const removeMutation = useMutation<unknown, Error, string>({
     mutationFn: (id) =>
@@ -169,8 +185,34 @@ function ProviderSection({
     onSettled: () => void refresh(),
   });
 
+  // A change that would reach running Auto sessions asks which scope; otherwise it applies at once.
+  const requestDefault = (account: AuthAccountSummary) => {
+    setLastError(null);
+    poolMutation.reset();
+    const counts = countRunningAuthSessions(
+      queryClient.getQueryData<SpurSessionsResponse>(SESSIONS_QUERY_KEY),
+      provider,
+      account.id,
+    );
+    if (counts.active === 0) {
+      updatePool({ defaultAccountId: account.id });
+      return;
+    }
+    // The dialog takes focus out of the popover; hold the blur guard so the popover stays open.
+    focusHandoff.current = true;
+    onSetDefault({
+      account,
+      ...counts,
+      replaces: defaultAccount ? accountLines(defaultAccount).primary : null,
+    });
+  };
+
   const defaultId = pool?.defaultAccountId ?? null;
-  const rotating = poolMutation.isPending && "autoRotate" in (poolMutation.variables ?? {});
+  const defaultAccount = accounts.find((account) => account.id === defaultId);
+  const poolUpdate =
+    poolMutation.variables?.provider === provider ? poolMutation.variables.update : undefined;
+  const rotating = poolMutation.isPending && "autoRotate" in (poolUpdate ?? {});
+  const error = lastError ?? (poolUpdate ? poolMutation.error?.message : null);
   const busy = poolMutation.isPending || removeMutation.isPending || addMutation.isPending;
   const dot =
     accounts.length === 0
@@ -208,7 +250,7 @@ function ProviderSection({
             className={CHECKBOX_CLASS}
             disabled={busy}
             type="checkbox"
-            onChange={(event) => poolMutation.mutate({ autoRotate: event.target.checked })}
+            onChange={(event) => updatePool({ autoRotate: event.target.checked })}
           />
           Auto-rotate
           {rotating ? <Spinner className="h-3 w-3" strokeWidth={1.5} /> : null}
@@ -323,7 +365,7 @@ function ProviderSection({
                       className={`${SECONDARY_BUTTON_CLASS} ${TOUCH_BUTTON}`}
                       disabled={busy}
                       type="button"
-                      onClick={() => poolMutation.mutate({ defaultAccountId: account.id })}
+                      onClick={() => requestDefault(account)}
                     >
                       Switch
                     </button>
@@ -348,9 +390,9 @@ function ProviderSection({
           })}
         </ul>
       )}
-      {lastError ? (
+      {error ? (
         <div className={`${ALERT_BOX_CLASS} py-1.5 ${INDENT_CLASS}`} role="alert">
-          {lastError}
+          {error}
         </div>
       ) : null}
       <button
@@ -370,13 +412,17 @@ function ProviderSection({
 
 /**
  * Accounts panel content: every managed provider account and its global pool.
- * The owner renders the sign-in flow outside the panel and guards its blur with focusHandoff.
+ * The owner keeps sign-in and default confirmation outside the panel's lifetime.
  */
 export function AuthAccountsPanel({
   onSignIn,
+  onSetDefault,
+  poolMutation,
   focusHandoff,
 }: {
   onSignIn: (request: SignInRequest) => void;
+  onSetDefault: (request: SetDefaultRequest) => void;
+  poolMutation: PoolMutation;
   /** Set while a section moves focus itself, so the unmounting element's blur never closes the panel. */
   focusHandoff: MutableRefObject<boolean>;
 }) {
@@ -418,7 +464,9 @@ export function AuthAccountsPanel({
           focusHandoff={focusHandoff}
           accounts={accountsQuery.data.accounts.filter((account) => account.provider === provider)}
           pool={accountsQuery.data.pools[provider]}
+          poolMutation={poolMutation}
           provider={provider}
+          onSetDefault={onSetDefault}
           onSignIn={onSignIn}
         />
       ))}
