@@ -41833,6 +41833,46 @@ describe("SessionService", () => {
       expect(anchorTrims()).toHaveLength(1);
     });
 
+    async function completeAgent(agent: "claude" | "codex") {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      const arrange = (lookup: Awaited<ReturnType<typeof lookupTmuxSessionPanePidsMock>>) =>
+        lookupTmuxSessionPanePidsMock.mockResolvedValue(lookup);
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      return {
+        arrange,
+        run: async () => {
+          await service.complete("api-1");
+          service.dispose();
+        },
+      };
+    }
+
+    it("keeps the whole codex-home when a Codex all-pane lookup is unavailable", async () => {
+      const { arrange, run } = await completeAgent("codex");
+      arrange({ status: "unavailable" });
+      await run();
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    it("keeps the whole codex-home when tmux still reports a live pane after the kill", async () => {
+      const { arrange, run } = await completeAgent("claude");
+      arrange({ status: "ok", panePids: [321] });
+      await run();
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    it("keeps the whole codex-home when the post-kill pane lookup is unavailable", async () => {
+      const { arrange, run } = await completeAgent("claude");
+      arrange({ status: "unavailable" });
+      await run();
+      expect(anchorTrims()).toEqual([]);
+    });
+
     it("completes and cleans up when the trim throws", async () => {
       createSessionStore(sessionRecord({ id: "api-1", status: "running" }));
       tmuxSessionExistsMock.mockResolvedValue(false);
@@ -88030,6 +88070,23 @@ describe("SessionService", () => {
       createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
       seedToolDir("api-1", HOUR_MS);
       listDetachedSessionOwnersMock.mockResolvedValue({ status: "ok", sessionIds: ["api-1"] });
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("touches no tool dir when owner discovery is partial", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      listDetachedSessionOwnersMock.mockResolvedValue({
+        status: "ok",
+        sessionIds: [],
+        partial: true,
+      });
       const { service, internals } = await sweepService();
 
       await internals.runSessionToolsSweep("boot");

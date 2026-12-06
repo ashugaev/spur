@@ -23080,6 +23080,8 @@ export class SessionService {
     >,
     options: {
       failOnSurvivors: boolean;
+      // Only the caller that acts on `exitConfirmed` pays for the extra tmux read.
+      confirmExit?: true;
       operation?: RestoreOperationContext;
       assertCurrent?: () => void;
     },
@@ -23182,9 +23184,21 @@ export class SessionService {
     const outcome = await terminateAgentProcesses(capture.status === "ok" ? capture.processes : []);
     assertActive();
     if (outcome.status === "clear") {
-      // Exit is confirmed only when both the pane lookup and the process
-      // capture could actually see the agent.
-      return { exitConfirmed: paneLookup.status === "ok" && capture.status === "ok" };
+      // Exit is confirmed only when the pane lookup and process capture could
+      // see the agent and tmux now reports no live pane for the session
+      // (killTmuxSession hides kill failures).
+      if (!options.confirmExit) return { exitConfirmed: false };
+      const remaining = await wait(
+        this.lookupSessionPanePidsQuietly(session.tmuxSession, { fresh: true }),
+      );
+      assertActive();
+      return {
+        exitConfirmed:
+          paneLookup.status === "ok" &&
+          capture.status === "ok" &&
+          remaining.status === "ok" &&
+          remaining.panePids.length === 0,
+      };
     }
     this.logEvent("session.agent_process.survivors", {
       level: "error",
@@ -23330,8 +23344,9 @@ export class SessionService {
     try {
       const owners = await this.discoverSessionOwners(signal);
       if (isAborted() || !owners) return;
-      // Owners unreadable: nothing proves a tool dir is unused, so touch none.
-      if (owners.status !== "ok") return;
+      // Owners unreadable, or a live process of ours with an unreadable
+      // environment: nothing proves a tool dir is unused, so touch none.
+      if (owners.status !== "ok" || owners.partial) return;
       const ownerIds = new Set(owners.sessionIds);
       const records = listSessions(this.config.dataDir);
       const hasLiveMember = (id: string, current: readonly SessionRecord[]) =>
@@ -23773,6 +23788,7 @@ export class SessionService {
       if (!request.skipRuntimeTeardown) {
         ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
+          confirmExit: true,
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
         }));
         await this.cleanupSessionServices(session);

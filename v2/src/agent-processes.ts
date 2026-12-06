@@ -12,6 +12,7 @@ import { listSessions } from "./metadata.js";
 import {
   canReadProcessEnv,
   collectDescendants,
+  isLiveProcessOfCurrentUser,
   listProcesses,
   listSessionMemberPids,
   readProcessCwd,
@@ -534,11 +535,14 @@ function sweepExclusions(
 // non-empty SPUR_AGENT_LAUNCH_ID and SPUR_SESSION_TOOL_DIR === toolDirFor(id).
 // Discovery only; signalling stays in terminateDetachedSessionProcesses, which
 // re-snapshots and re-checks identity. Shares its exclusion set.
+// `partial` is set when a live process of this uid had an unreadable
+// environment, so it may own a session the list lacks. Only callers that
+// delete state on absence need to honour it.
 export async function listDetachedSessionOwners(input: {
   toolDirFor: (sessionId: string) => string;
   tmuxServerPid: number | null;
   signal?: AbortSignal;
-}): Promise<{ status: "unavailable" } | { status: "ok"; sessionIds: string[] }> {
+}): Promise<{ status: "unavailable" } | { status: "ok"; sessionIds: string[]; partial?: true }> {
   input.signal?.throwIfAborted();
   const envReadable = await canReadProcessEnv();
   input.signal?.throwIfAborted();
@@ -548,10 +552,14 @@ export async function listDetachedSessionOwners(input: {
   if (snapshot.status === "unavailable") return { status: "unavailable" };
   const excluded = sweepExclusions(snapshot.processes, input.tmuxServerPid);
   const sessionIds = new Set<string>();
+  let partial = false;
   for (const proc of snapshot.processes) {
     if (excluded.has(proc.pid)) continue;
     const markers = await readSessionMarkers(proc.pid);
     input.signal?.throwIfAborted();
+    if (markers.sessionEnv.status !== "ok" && (await isLiveProcessOfCurrentUser(proc.pid))) {
+      partial = true;
+    }
     const id = markers.sessionEnv.status === "ok" ? markers.sessionEnv.value : undefined;
     if (!id) continue;
     const expectation: MarkerExpectation = {
@@ -561,7 +569,11 @@ export async function listDetachedSessionOwners(input: {
     };
     if (markersMatch(markers, expectation)) sessionIds.add(id);
   }
-  return { status: "ok", sessionIds: [...sessionIds] };
+  return {
+    status: "ok",
+    sessionIds: [...sessionIds],
+    ...(partial ? { partial: true as const } : {}),
+  };
 }
 
 // pids only: this scan is a launch-guard verdict, never a signalling target,

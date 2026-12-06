@@ -66,8 +66,13 @@ const readProcessEnvValueMock = vi.fn(async (pid: number, key: string) => {
   if (!proc) return { status: "unreadable" as const };
   return { status: "ok" as const, value: proc.env?.[key] };
 });
+// Pids whose environ read fails although the process exists, and the subset
+// owned by the current uid.
+let envUnreadablePids = new Set<number>();
+let currentUserPids = new Set<number>();
+const isLiveProcessOfCurrentUserMock = vi.fn(async (pid: number) => currentUserPids.has(pid));
 const readProcessEnvValuesMock = vi.fn(async (pid: number, keys: readonly string[]) => {
-  if (!envReadable) return { status: "unreadable" as const };
+  if (!envReadable || envUnreadablePids.has(pid)) return { status: "unreadable" as const };
   const proc = fakeTable.find((entry) => entry.pid === pid);
   if (!proc) return { status: "unreadable" as const };
   const values: Record<string, string> = {};
@@ -99,6 +104,7 @@ vi.mock("../../src/process-tree.js", async (importOriginal) => {
     snapshotProcesses: snapshotProcessesMock,
     readProcessEnvValue: readProcessEnvValueMock,
     readProcessEnvValues: readProcessEnvValuesMock,
+    isLiveProcessOfCurrentUser: isLiveProcessOfCurrentUserMock,
     readProcessIdentity: readProcessIdentityMock,
     listSessionMemberPids: listSessionMemberPidsMock,
     readProcessStat: readProcessStatMock,
@@ -165,6 +171,8 @@ beforeEach(() => {
   snapshotUnavailable = false;
   processSnapshotUnavailable = false;
   identities = new Map();
+  envUnreadablePids = new Set();
+  currentUserPids = new Set();
   cwdByPid = new Map();
   resolveRegisteredDataDirsResult = [];
   listProcessesMock.mockClear();
@@ -1717,6 +1725,15 @@ describe("listDetachedSessionOwners", () => {
   it("does not list an owner whose only marked pid is an ancestor or the tmux server", async () => {
     fakeTable = rows([7001, 1, owned("anc")], [process.pid, 7001, {}], [4844, 1201, owned("tmux")]);
     expect(await list(4844)).toEqual({ status: "ok", sessionIds: [] });
+  });
+
+  it("flags partial only for an unreadable live process of the current user", async () => {
+    fakeTable = rows([5001, 1201, owned("a")], [5002, 1201, {}], [5003, 1201, {}]);
+    envUnreadablePids = new Set([5002, 5003]);
+    // Another user's process, or one that exited: not a possible owner.
+    expect(await list()).toEqual({ status: "ok", sessionIds: ["a"] });
+    currentUserPids = new Set([5003]);
+    expect(await list()).toEqual({ status: "ok", sessionIds: ["a"], partial: true });
   });
 
   it("is unavailable when env or the process table is unreadable", async () => {
