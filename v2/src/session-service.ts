@@ -14693,16 +14693,23 @@ export class SessionService {
         currentLifecycle.operation?.phase !== "pending"
       );
     };
+    // A strict hold no scan can settle (no agent ids, or the scan threw) still
+    // reaches the ceiling. Read, fence, and release in one synchronous span.
+    const releaseUnscannedAtCeiling = (): SessionRecord => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (!latest || !ceilingReached || !matchesObservation(latest)) return latest ?? session;
+      return this.releaseUnconfirmedSubmit(latest, originalTyped.message, "ceiling");
+    };
     if (
       qualifiedObservation &&
       (session.agent !== "codex" ||
-        !session.agentSessionId?.trim() ||
-        !session.agentLaunchId?.trim() ||
         originalTyped.typedAt !== holdAt ||
         originalTyped.ackBaseline.agent !== "codex" ||
         !matchesObservation(readSession(this.config.dataDir, session.id)))
     )
       return session;
+    if (qualifiedObservation && (!session.agentSessionId?.trim() || !session.agentLaunchId?.trim()))
+      return releaseUnscannedAtCeiling();
     if (this.submitHoldScans.has(session.id)) {
       return session;
     }
@@ -14726,6 +14733,14 @@ export class SessionService {
       qualifiedNoMatch = scan?.qualifiedNoMatch === true;
     } catch (error) {
       if (!qualifiedObservation) throw error;
+      // A throw gives no ack evidence: release only on a fresh, unchanged waiting hook.
+      const hook = readAgentHookState(this.config.dataDir, session.id);
+      if (
+        hook?.state === "waiting" &&
+        agentActivityAt &&
+        Date.parse(hook.updatedAt) <= agentActivityAt.getTime()
+      )
+        return releaseUnscannedAtCeiling();
       return readSession(this.config.dataDir, session.id) ?? session;
     } finally {
       this.submitHoldScans.delete(session.id);
