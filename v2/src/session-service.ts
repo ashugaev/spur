@@ -60,6 +60,7 @@ import {
   agentBusyQueuedSendAwaitsPrompt,
   agentHasLaunchSubmitAck,
   agentInterruptKeys,
+  agentLaunchArguments,
   agentLaunchUsesForeignBinary,
   agentProcessMatchers,
   agentQueuedSendPromptGraceMs,
@@ -179,6 +180,7 @@ import {
   detectClaudeUsageLimitMenu,
   detectCodexMcpPermissionDialog,
   rateLimitExpired,
+  scanLatestTmuxRateLimit,
   scanTmuxRateLimit,
   type RateLimitDetection,
 } from "./rate-limit-detect.js";
@@ -4137,7 +4139,10 @@ export class SessionService {
   // scanPane:false dashboard tick apply the same needs_input demotion without
   // forking a capture-pane (the tick's whole reason for existing).
   private readonly codexMcpDialogOverrides = new Map<string, number>();
-  private readonly codexPaneLimitObservedAt = new Map<string, number>();
+  private readonly codexPaneLimitObservedAt = new Map<
+    string,
+    { launch: string; banner: { text: string; occurrences: number; at: number } | null }
+  >();
   private readonly codexRateLimitPoller = new CodexRateLimitPoller();
   // Same pattern for an active claude compaction spinner. Compaction never
   // reaches the persisted claude status (it stays idle throughout, which the
@@ -20361,26 +20366,19 @@ export class SessionService {
               const paneText = await captureTmuxPane(current.tmuxSession, 200, { fresh: true });
               if (paneText === null) throw new Error(uncertainInput);
               const nativeLimit = this.fencedStructuredRateLimit(current, native.rateLimit);
-              const permission =
-                native.state === "waiting" && nativeLimit?.limited
-                  ? this.codexRateLimitPoller.permission(
-                      sessionId,
-                      codexHookHomePath(join(this.config.dataDir, "session-tools", sessionId)),
-                      native.rateLimitObservedAtMs ?? 0,
-                    )
-                  : null;
-              if (
-                (permission !== true && rateLimitActive(nativeLimit, Date.now())) ||
-                rateLimitActive(
-                  this.codexPaneRateLimit(
-                    sessionId,
-                    paneText,
-                    permission === true ? { limited: false, reason: "" } : nativeLimit,
-                    native.activityMs,
-                  ),
-                  Date.now(),
-                )
-              ) {
+              const paneLimit = this.codexPaneRateLimit(
+                current,
+                paneText,
+                nativeLimit,
+                native.activityMs,
+              );
+              const limit = this.resolveCodexRateLimit(
+                current,
+                native.state,
+                paneLimit ?? nativeLimit,
+                native.rateLimitObservedAtMs,
+              );
+              if (rateLimitActive(limit, Date.now())) {
                 throw new SessionRateLimitedError(`Session ${sessionId} is rate limited`);
               }
               state = native.state;
@@ -28544,25 +28542,80 @@ export class SessionService {
   }
 
   private codexPaneRateLimit(
-    sessionId: string,
+    session: SessionRecord,
     paneText: string,
     structured: RateLimitDetection | null,
     activityMs: number,
   ): RateLimitDetection | null {
-    const hit = scanTmuxRateLimit(paneText, { tailLines: CODEX_RATE_LIMIT_PANE_TAIL_LINES });
-    const session = readSession(this.config.dataDir, sessionId);
-    if (session && this.paneRateLimitFenced(session, paneText, hit)) return null;
-    if (!hit) {
-      this.codexPaneLimitObservedAt.delete(sessionId);
+    const banner = scanLatestTmuxRateLimit(paneText, CODEX_RATE_LIMIT_PANE_TAIL_LINES);
+    if (this.paneRateLimitFenced(session, paneText, banner?.detection ?? null)) return null;
+    const launch = session.agentLaunchId ?? session.tmuxSession;
+    if (!banner || structured?.limited === false) {
+      if (
+        paneText.trim() !== "" &&
+        (session.rateLimitedAt || this.codexPaneLimitObservedAt.has(session.id))
+      ) {
+        this.codexPaneLimitObservedAt.set(session.id, { launch, banner: null });
+      }
       return null;
     }
-    if (structured !== null) {
-      if (!structured.limited) this.codexPaneLimitObservedAt.delete(sessionId);
-      return rateLimitActive(structured, Date.now()) ? structured : null;
+    const previous = this.codexPaneLimitObservedAt.get(session.id);
+    const previousBanner = previous?.launch === launch ? previous.banner : null;
+    const retainedAt = Date.parse(session.rateLimitedAt ?? "");
+    let observedAt = Date.now();
+    if (previous === undefined && Number.isFinite(retainedAt)) {
+      observedAt = retainedAt;
+    } else if (
+      previousBanner?.text === banner.text &&
+      previousBanner.occurrences >= banner.occurrences
+    ) {
+      observedAt = previousBanner.at;
     }
-    const observedAt = this.codexPaneLimitObservedAt.get(sessionId) ?? Date.now();
-    this.codexPaneLimitObservedAt.set(sessionId, observedAt);
-    return activityMs > observedAt ? null : hit;
+    this.codexPaneLimitObservedAt.set(session.id, {
+      launch,
+      banner: { text: banner.text, occurrences: banner.occurrences, at: observedAt },
+    });
+    if (structured) return rateLimitActive(structured, Date.now()) ? structured : null;
+    return activityMs > observedAt ? { limited: false, reason: "" } : banner.detection;
+  }
+
+  private resolveCodexRateLimit(
+    session: SessionRecord,
+    state: SessionState,
+    detection: RateLimitDetection | null,
+    structuredObservedAtMs = 0,
+  ): RateLimitDetection | null {
+    if (state !== "waiting" || detection?.limited === false) return detection;
+    const persistedAtMs = Date.parse(session.rateLimitedAt ?? "");
+    const limit =
+      detection ??
+      (Number.isFinite(persistedAtMs) ? { limited: true, reason: "retained codex limit" } : null);
+    if (
+      !limit ||
+      session.auth ||
+      codexArgsSelectProvider(agentLaunchArguments(session.launchCommand))
+    ) {
+      return limit;
+    }
+    const codexHome = codexHookHomePath(slotToolDir(this.config.dataDir, session.id));
+    try {
+      if (codexUsesCustomProvider(readFileSync(join(codexHome, "config.toml"), "utf8")))
+        return limit;
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") return limit;
+    }
+    const paneObservation = this.codexPaneLimitObservedAt.get(session.id);
+    const paneObserved = paneObservation?.launch === (session.agentLaunchId ?? session.tmuxSession);
+    const observedAtMs = Math.max(
+      structuredObservedAtMs,
+      paneObserved ? (paneObservation.banner?.at ?? 0) : 0,
+      Number.isFinite(persistedAtMs) ? persistedAtMs : 0,
+    );
+    const permission = this.codexRateLimitPoller.permission(session.id, codexHome, observedAtMs);
+    // Wait for the first live sample before releasing a retained pane-only
+    // limit. Otherwise the next scan could misdate its still-visible banner.
+    if (detection === null && !paneObserved) return limit;
+    return permission === true ? { limited: false, reason: "" } : limit;
   }
 
   // `fresh` busts the fleet caches before each read so the whole snapshot is
@@ -30214,8 +30267,7 @@ export class SessionService {
     }
 
     let rateLimit: RateLimitDetection | null = null;
-    let codexLimitObservedAtMs = 0;
-    let codexPermission: boolean | null | undefined;
+    let codexLimitObservedAtMs: number | undefined;
     let hasServerErrorRecord = false;
     let hasAuthenticationFailure = false;
     let serverErrorEvidence: "error" | "recovered" | undefined;
@@ -30524,15 +30576,7 @@ export class SessionService {
         state = codexState.state;
         stateSource = codexState.source;
         rateLimit = this.fencedStructuredRateLimit(session, codexState.rateLimit);
-        codexLimitObservedAtMs = codexState.rateLimitObservedAtMs ?? 0;
-        if (codexState.state === "waiting" && rateLimit?.limited) {
-          codexPermission = this.codexRateLimitPoller.permission(
-            session.id,
-            codexHookHomePath(join(this.config.dataDir, "session-tools", session.id)),
-            codexLimitObservedAtMs,
-          );
-          if (codexPermission === true) rateLimit = { limited: false, reason: "" };
-        }
+        codexLimitObservedAtMs = codexState.rateLimitObservedAtMs;
         agentActivityAt = activityAtFromMs(codexState.activityMs);
         liveModel = codexState.model;
         tokenUsage = codexState.tokenUsage;
@@ -30750,63 +30794,44 @@ export class SessionService {
           compactingApplied = true;
           classifiedDetail = "State: working (claude compacting)";
         }
-      } else if (scanPane && strategy === "hook") {
-        // Codex-specific: a hard rate-limit banner always wins. Otherwise,
-        // whenever the pane shows a live MCP tool-permission dialog (whether or
-        // not a soft rate-limit signal is also present) the session is
-        // promoted to needs_input.
-        const paneText = await captureTmuxPane(session.tmuxSession);
+      } else if (strategy === "hook") {
+        const paneText = scanPane ? await captureTmuxPane(session.tmuxSession) : null;
+        const paneLimit =
+          paneText === null
+            ? null
+            : this.codexPaneRateLimit(
+                session,
+                paneText,
+                rateLimit,
+                agentActivityAt?.getTime() ?? 0,
+              );
+        rateLimit = this.resolveCodexRateLimit(
+          session,
+          state,
+          paneLimit ?? rateLimit,
+          codexLimitObservedAtMs,
+        );
         if (paneText === null) {
-          // A failed fork never mutates codexMcpDialogOverrides (no hard-hit
-          // promotion, no delete) — only reapply the stored entry if
-          // unexpired, the same read the scanPane:false branch below does.
-          // Reapplying does NOT refresh the expiry: only the live "detected
-          // dialog" branch below writes it.
+          // No pane observation: reuse the last verified dialog without extending its lifetime.
           const expiresAt = this.codexMcpDialogOverrides.get(session.id);
           if (expiresAt !== undefined && expiresAt > Date.now()) {
             state = "needs_input";
             rateLimit = null;
             classifiedDetail = "State: needs_input (codex MCP permission dialog)";
           }
-        } else {
-          const hardHit = this.codexPaneRateLimit(
-            session.id,
-            paneText,
-            rateLimit,
-            agentActivityAt?.getTime() ?? 0,
-          );
-          if (hardHit?.limited) {
-            rateLimit = hardHit;
-            this.codexMcpDialogOverrides.delete(session.id);
-          } else if (detectCodexMcpPermissionDialog(paneText)) {
-            state = "needs_input";
-            rateLimit = null;
-            this.codexMcpDialogOverrides.set(
-              session.id,
-              Date.now() + CODEX_MCP_DIALOG_OVERRIDE_TTL_MS,
-            );
-            classifiedDetail = "State: needs_input (codex MCP permission dialog)";
-          } else {
-            this.codexMcpDialogOverrides.delete(session.id);
-          }
-        }
-      } else if (!scanPane && strategy === "hook") {
-        // The scanPane:false dashboard tick can't afford its own capture-pane
-        // fork (see enrichDashboard), but it can still reuse the last live
-        // pane-scan's dialog confirmation while it's fresh, so the dashboard
-        // doesn't keep showing rate_limited (or working) for a session the 5s
-        // attention monitor already knows is parked on a live MCP permission
-        // dialog. The override can be live with no rate-limit signal at all
-        // (the pane-scan branch above sets it independent of rateLimit), so
-        // this reuse branch must not require rateLimit?.limited either, or it
-        // misses that case on 2s ticks. The override-presence + expiry check
-        // below is the real gate; this branch is just a cheap Map.get when
-        // there's nothing to reuse.
-        const expiresAt = this.codexMcpDialogOverrides.get(session.id);
-        if (expiresAt !== undefined && expiresAt > Date.now()) {
+        } else if (
+          !(paneLimit?.limited && rateLimit?.limited) &&
+          detectCodexMcpPermissionDialog(paneText)
+        ) {
           state = "needs_input";
           rateLimit = null;
+          this.codexMcpDialogOverrides.set(
+            session.id,
+            Date.now() + CODEX_MCP_DIALOG_OVERRIDE_TTL_MS,
+          );
           classifiedDetail = "State: needs_input (codex MCP permission dialog)";
+        } else {
+          this.codexMcpDialogOverrides.delete(session.id);
         }
       } else if (scanPane && strategy === "cursor_jsonl") {
         const paneText = await captureTmuxPane(session.tmuxSession);
@@ -30871,19 +30896,6 @@ export class SessionService {
         ) {
           rateLimit = tmuxHit;
         }
-      }
-      if (
-        session.agent === "codex" &&
-        state === "waiting" &&
-        codexPermission === undefined &&
-        (rateLimit?.limited || (rateLimit === null && session.rateLimitedAt))
-      ) {
-        codexPermission = this.codexRateLimitPoller.permission(
-          session.id,
-          codexHookHomePath(join(this.config.dataDir, "session-tools", session.id)),
-          Math.max(codexLimitObservedAtMs, this.codexPaneLimitObservedAt.get(session.id) ?? 0),
-        );
-        if (codexPermission === true) rateLimit = { limited: false, reason: "" };
       }
       // Defined only when the detection is flagged and its parsed reset has
       // passed (rateLimit?.limited && resetAtMs === undefined would make

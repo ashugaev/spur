@@ -1,6 +1,6 @@
 import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { type ReactNode, StrictMode } from "react";
+import { type ReactNode, StrictMode, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthTerminalDialog } from "@/components/AuthTerminalDialog";
 import type { SignInAccount } from "@/components/AuthLoginDialog";
@@ -17,16 +17,21 @@ vi.mock("@/components/DirectTerminal", () => ({
     agentInputEnabled?: boolean;
     hideHeader?: boolean;
     keyBar?: boolean;
-  }) => (
-    <div
-      data-hide-header={String(hideHeader)}
-      data-key-bar={String(keyBar)}
-      data-input={String(agentInputEnabled)}
-      data-testid="direct-terminal"
-    >
-      {sessionId}
-    </div>
-  ),
+  }) => {
+    useLayoutEffect(() => {
+      onTerminalLayout?.();
+    }, []);
+    return (
+      <div
+        data-hide-header={String(hideHeader)}
+        data-key-bar={String(keyBar)}
+        data-input={String(agentInputEnabled)}
+        data-testid="direct-terminal"
+      >
+        {sessionId}
+      </div>
+    );
+  },
 }));
 
 const ID = "auth-login-claude-work";
@@ -40,6 +45,7 @@ interface Call {
 let calls: Call[];
 // Holds every POST response until resolved; null answers immediately.
 let postGate: Promise<void> | null;
+let onTerminalLayout: (() => void) | undefined;
 let responses: Record<string, () => { status?: number; payload: unknown }>;
 const onClose = vi.fn();
 
@@ -109,6 +115,7 @@ beforeEach(() => {
   calls = [];
   responses = {};
   postGate = null;
+  onTerminalLayout = undefined;
   onClose.mockReset();
   vi.stubGlobal(
     "fetch",
@@ -366,13 +373,14 @@ describe("AuthTerminalDialog", () => {
   it("stops the terminal on Close, then closes", async () => {
     reply("POST /api/auth-terminal-logins", "running");
     responses[`DELETE /api/auth-terminal-logins/${ID}`] = () => ({ payload: { stopped: ID } });
+    // Click when the terminal is committed, before the mutation's passive effect.
+    onTerminalLayout = () => screen.getByRole("button", { name: "Close" }).click();
     render();
-    await screen.findByTestId("direct-terminal");
-
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(calls.some((call) => call.method === "DELETE" && call.url.endsWith(ID))).toBe(true);
+    expect(calls.filter((call) => call.method === "DELETE")).toEqual([
+      { method: "DELETE", url: `/api/auth-terminal-logins/${ID}`, body: undefined },
+    ]);
   });
 
   it("closes even when the stop request fails", async () => {

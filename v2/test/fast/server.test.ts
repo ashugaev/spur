@@ -5784,24 +5784,34 @@ describe("GET /sessions abort", () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-abort-"));
     const repoDir = join(root, "repo");
     const dataDir = join(root, "data");
-    await mkdir(repoDir);
-    const port = await findFreePort();
-    const configPath = join(root, "spur.yaml");
-    await writeFile(
-      configPath,
-      [
-        "server:",
-        "  host: 127.0.0.1",
-        `  port: ${port}`,
-        `dataDir: ${dataDir}`,
-        `worktreeDir: ${join(root, "worktrees")}`,
-        "projects:",
-        "  demo:",
-        `    path: ${repoDir}`,
-      ].join("\n"),
-    );
-    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
-    return { server, port, dataDir, root };
+    try {
+      await mkdir(repoDir);
+      const { server, port } = await startOnFreePort(
+        (_port, configPath) =>
+          startServer(configPath, { info: () => undefined, warn: () => undefined }),
+        async (port) => {
+          const configPath = join(root, "spur.yaml");
+          await writeFile(
+            configPath,
+            [
+              "server:",
+              "  host: 127.0.0.1",
+              `  port: ${port}`,
+              `dataDir: ${dataDir}`,
+              `worktreeDir: ${join(root, "worktrees")}`,
+              "projects:",
+              "  demo:",
+              `    path: ${repoDir}`,
+            ].join("\n"),
+          );
+          return configPath;
+        },
+      );
+      return { server, port, dataDir, root };
+    } catch (error) {
+      await rm(root, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   const macrotask = () => new Promise<void>((resolve) => setTimeout(resolve, 25));

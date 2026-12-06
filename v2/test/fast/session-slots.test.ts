@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1132,15 +1132,23 @@ describe("snapshot hook tool", () => {
   }
 
   function runHook(toolDir: string, payload: Record<string, unknown>): string {
-    return execFileSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
-      env: {
-        ...process.env,
-        // The fixture and hook must share a clock across claim-window boundaries.
-        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript,Date.now=()=>${Date.now()}`,
-      },
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-    });
+    // The disabled hook exits without reading stdin, which races a pipe write.
+    const inputPath = join(dirname(toolDir), "snapshot-hook-test-input.json");
+    writeFileSync(inputPath, JSON.stringify(payload));
+    const input = openSync(inputPath, "r");
+    try {
+      return execFileSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
+        env: {
+          ...process.env,
+          // The fixture and hook must share a clock across claim-window boundaries.
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript,Date.now=()=>${Date.now()}`,
+        },
+        stdio: [input, "pipe", "pipe"],
+        encoding: "utf8",
+      });
+    } finally {
+      closeSync(input);
+    }
   }
 
   const stale = FRESHNESS_MS + 60_000;
