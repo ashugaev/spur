@@ -87863,6 +87863,24 @@ describe("SessionService", () => {
       await internals.runSessionToolsSweep("boot");
 
       expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      // Skipped, not counted as an error.
+      expect(sweptEvents()).toEqual([]);
+      service.dispose();
+    });
+
+    it("skips a record-less dir that vanished before its stat without counting an error", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      readSessionMock.mockImplementation(() => {
+        rmSync(toolDirOf("api-9"), { recursive: true, force: true });
+        return null;
+      });
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      expect(sweptEvents()).toEqual([]);
       service.dispose();
     });
 

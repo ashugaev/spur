@@ -23326,9 +23326,11 @@ export class SessionService {
     let deleted = 0;
     let trimmed = 0;
     let errors = 0;
+    // A function, not `signal.aborted`: dispose() flips it across awaits.
+    const isAborted = (): boolean => signal.aborted;
     try {
       const owners = await this.discoverSessionOwners(signal);
-      if (signal.aborted || !owners) return;
+      if (isAborted() || !owners) return;
       // Owners unavailable: fail closed for trims, record-less dirs still go.
       const trimAllowed = owners.status === "ok";
       const ownerIds = new Set(owners.status === "ok" ? owners.sessionIds : []);
@@ -23337,7 +23339,7 @@ export class SessionService {
         current.some((r) => workspaceIdOf(r) === id && !isTerminalSessionStatus(r.status));
       for (const id of listSessionSlotToolDirs(this.config.dataDir)) {
         await yieldToEventLoop();
-        if (this.sessionToolsSweepAbort.signal.aborted) return;
+        if (isAborted()) return;
         if (ownerIds.has(id)) continue;
         try {
           let record: SessionRecord | null;
@@ -23348,15 +23350,18 @@ export class SessionService {
           }
           if (hasLiveMember(id, records)) continue;
           if (!record) {
-            if (
-              records.some((r) => workspaceIdOf(r) === id) ||
-              Date.now() - statSync(slotToolDir(this.config.dataDir, id)).mtimeMs <=
-                SESSION_TOOLS_ORPHAN_GRACE_MS
-            ) {
-              continue;
+            if (records.some((r) => workspaceIdOf(r) === id)) continue;
+            let mtimeMs: number;
+            try {
+              mtimeMs = statSync(slotToolDir(this.config.dataDir, id)).mtimeMs;
+            } catch (error) {
+              // Dir vanished since listing: nothing to delete.
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+              throw error;
             }
+            if (Date.now() - mtimeMs <= SESSION_TOOLS_ORPHAN_GRACE_MS) continue;
             await this.withWorkspaceLifecycleLocks(id, async () => {
-              if (signal.aborted || readSession(this.config.dataDir, id)) return;
+              if (isAborted() || readSession(this.config.dataDir, id)) return;
               removeSessionSlotTool(this.config.dataDir, id, []);
               deleted += 1;
             });
@@ -23366,7 +23371,7 @@ export class SessionService {
             sessionSlotToolPrunable(this.config.dataDir, id, CODEX_RESUME_KEEP)
           ) {
             await this.withWorkspaceLifecycleLocks(id, async () => {
-              if (signal.aborted) return;
+              if (isAborted()) return;
               if (
                 readSession(this.config.dataDir, id)?.status !== "completed" ||
                 this.reopensInFlight.has(id) ||
