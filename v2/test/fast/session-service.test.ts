@@ -41715,6 +41715,7 @@ describe("SessionService", () => {
       updatedAt: "2026-03-18T10:01:00.000Z",
     });
     tmuxSessionExistsMock.mockResolvedValue(false);
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
     workspaceExistsMock.mockReturnValueOnce(true).mockReturnValue(false);
 
     const { SessionService } = await loadSessionServiceModule();
@@ -41727,8 +41728,10 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
     expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
-    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", [
-      "codex-home/sessions",
+    // Whole codex-home during cleanup; trimmed to the rollouts once teardown ends clean.
+    expect(removeSessionSlotToolMock.mock.calls).toEqual([
+      [TEST_DATA_DIR, "api-1", ["codex-home"]],
+      [TEST_DATA_DIR, "api-1", ["codex-home/sessions"]],
     ]);
     expect(deleteTelegramSourceStateForSessionMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
@@ -41752,6 +41755,51 @@ describe("SessionService", () => {
         sessionId: "api-1",
       }),
     );
+  });
+
+  describe.each([
+    [
+      "an agent process survives the pane kill",
+      () => terminateAgentProcessesMock.mockResolvedValue({ status: "survivors", pids: [999] }),
+    ],
+    [
+      "the pane process capture is unavailable",
+      () => capturePaneAgentProcessesMock.mockResolvedValue({ status: "unavailable" }),
+    ],
+    [
+      "a detached process survives teardown",
+      () =>
+        terminateDetachedSessionProcessesMock.mockResolvedValue({
+          status: "survivors",
+          pids: [998],
+        }),
+    ],
+    [
+      "the detached process sweep is unavailable",
+      () => terminateDetachedSessionProcessesMock.mockResolvedValue({ status: "unavailable" }),
+    ],
+    [
+      "the pane lookup is unreadable",
+      () => lookupTmuxPanePidMock.mockResolvedValue({ status: "unavailable" }),
+    ],
+  ])("complete keeps the whole codex-home when %s", (_name, arrange) => {
+    it("does not trim to the rollouts", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running" }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      arrange();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+
+      await service.complete("api-1");
+
+      expect(removeSessionSlotToolMock.mock.calls).toEqual([
+        [TEST_DATA_DIR, "api-1", ["codex-home"]],
+      ]);
+      service.dispose();
+    });
   });
 
   describe("closeout archive", () => {
@@ -42973,6 +43021,7 @@ describe("SessionService", () => {
     store.set("api-1", { ...base, id: "api-1", tmuxSession: "api-1" });
     store.set("api-2", { ...base, id: "api-2", tmuxSession: "api-2" });
     tmuxSessionExistsMock.mockResolvedValue(false);
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
     workspaceExistsMock.mockReturnValue(true);
     mkdirSync(artifactDirForSession("api-1"), { recursive: true });
     writeFileSync(`${artifactDirForSession("api-1")}/note.txt`, "shared note", "utf8");
@@ -42984,9 +43033,10 @@ describe("SessionService", () => {
 
     expect(existsSync(artifactDirForSession("api-1"))).toBe(true);
     expect(removeSessionSlotToolMock.mock.calls.filter(([, id]) => id === "api-1")).toEqual([]);
-    // The closing sibling's own tool dir is per-session; its codex-home survives completion.
-    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-2", [
-      "codex-home/sessions",
+    // The closing sibling's own tool dir is per-session; only its rollouts survive completion.
+    expect(removeSessionSlotToolMock.mock.calls).toEqual([
+      [TEST_DATA_DIR, "api-2", ["codex-home"]],
+      [TEST_DATA_DIR, "api-2", ["codex-home/sessions"]],
     ]);
   });
 
@@ -87927,7 +87977,7 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("skips every trim when owner discovery is unavailable but still deletes record-less dirs", async () => {
+    it("touches no tool dir when owner discovery is unavailable", async () => {
       createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
       seedToolDir("api-1", HOUR_MS);
       seedToolDir("api-9", 25 * HOUR_MS);
@@ -87936,7 +87986,25 @@ describe("SessionService", () => {
 
       await internals.runSessionToolsSweep("boot");
 
-      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-9", []);
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("logs one event when enumeration fails and does not throw", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      listSessionsMock.mockImplementation(() => {
+        throw new Error("sessions dir unreadable");
+      });
+
+      await expect(internals.runSessionToolsSweep("boot")).resolves.toBeUndefined();
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      const failed = logSpurEventMock.mock.calls.filter(
+        ([, entry]) => (entry as { event: string }).event === "session.tools.sweep_failed",
+      );
+      expect(failed).toHaveLength(1);
       service.dispose();
     });
 

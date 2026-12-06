@@ -22945,7 +22945,7 @@ export class SessionService {
       SessionRecord,
       "id" | "project" | "workspaceId" | "deskId" | "startupAttachmentIds"
     >,
-    options?: { preserveStartup?: boolean; preserveAgentHistory?: "rollouts" | "home" },
+    options?: { preserveStartup?: boolean; preserveAgentHistory?: boolean },
   ): { ranCleanup: boolean } {
     const sessionId = session.id;
     // Per-session cleanup: unconditional, regardless of desk membership.
@@ -22965,15 +22965,11 @@ export class SessionService {
     // The anchor's doubles as the tool dir of the desk's shared sidecars, so
     // it is treated as shared state below.
     // Completion keeps the native agent history (Codex rollouts live under
-    // the tool dir's codex-home) so reopen can resume the same thread. A
-    // handoff leaves the source's agent process alive, so it keeps the whole
-    // codex-home; the daemon's session tools sweep trims it once the process is gone.
-    const ownKeep: readonly string[] =
-      options?.preserveAgentHistory === "home"
-        ? [CODEX_HOME_DIR]
-        : options?.preserveAgentHistory === "rollouts"
-          ? CODEX_RESUME_KEEP
-          : [];
+    // the tool dir's codex-home) so reopen can resume the same thread. The
+    // whole codex-home stays here: applyManualStatusLocked trims it to the
+    // rollouts only once the agent's exit is confirmed, else the daemon's
+    // session tools sweep does.
+    const ownKeep = options?.preserveAgentHistory ? [CODEX_HOME_DIR] : [];
     if (sessionId !== anchorId) {
       removeSessionSlotTool(this.config.dataDir, sessionId, ownKeep);
     }
@@ -23087,7 +23083,7 @@ export class SessionService {
       operation?: RestoreOperationContext;
       assertCurrent?: () => void;
     },
-  ): Promise<void> {
+  ): Promise<{ exitConfirmed: boolean }> {
     const operation = options.operation;
     const assertActive = () => {
       operation?.assertActive();
@@ -23186,7 +23182,9 @@ export class SessionService {
     const outcome = await terminateAgentProcesses(capture.status === "ok" ? capture.processes : []);
     assertActive();
     if (outcome.status === "clear") {
-      return;
+      // Exit is confirmed only when both the pane lookup and the process
+      // capture could actually see the agent.
+      return { exitConfirmed: paneLookup.status === "ok" && capture.status === "ok" };
     }
     this.logEvent("session.agent_process.survivors", {
       level: "error",
@@ -23199,6 +23197,7 @@ export class SessionService {
         `Session ${session.id}: agent process(es) ${outcome.pids.join(", ")} survived SIGKILL; refusing to launch a replacement`,
       );
     }
+    return { exitConfirmed: false };
   }
 
   // Terminal teardown only: reaps processes of this session that left the pane
@@ -23331,9 +23330,9 @@ export class SessionService {
     try {
       const owners = await this.discoverSessionOwners(signal);
       if (isAborted() || !owners) return;
-      // Owners unavailable: fail closed for trims, record-less dirs still go.
-      const trimAllowed = owners.status === "ok";
-      const ownerIds = new Set(owners.status === "ok" ? owners.sessionIds : []);
+      // Owners unreadable: nothing proves a tool dir is unused, so touch none.
+      if (owners.status !== "ok") return;
+      const ownerIds = new Set(owners.sessionIds);
       const records = listSessions(this.config.dataDir);
       const hasLiveMember = (id: string, current: readonly SessionRecord[]) =>
         current.some((r) => workspaceIdOf(r) === id && !isTerminalSessionStatus(r.status));
@@ -23366,7 +23365,6 @@ export class SessionService {
               deleted += 1;
             });
           } else if (
-            trimAllowed &&
             record.status === "completed" &&
             sessionSlotToolPrunable(this.config.dataDir, id, CODEX_RESUME_KEEP)
           ) {
@@ -23388,6 +23386,12 @@ export class SessionService {
           errors += 1;
         }
       }
+    } catch (error) {
+      // Enumeration failed (listing sessions or tool dirs): log once, never throw out of the tick.
+      this.logEvent("session.tools.sweep_failed", {
+        level: "error",
+        message: `Session tools sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
     } finally {
       this.sessionToolsSweepRunning = false;
       if (deleted > 0 || trimmed > 0 || errors > 0) {
@@ -23719,6 +23723,8 @@ export class SessionService {
       options?.eventAction ?? (targetStatus === "stopped" ? "pause" : "complete");
     let startupAttachmentsCleaned = false;
     let terminalSlots: SessionSlots | undefined;
+    // Own tool dir is safe to trim to the Codex rollouts once teardown ends clean.
+    let trimToolsAfterTeardown = false;
 
     try {
       if (targetStatus === "completed" && eventAction !== "handoff") {
@@ -23763,11 +23769,12 @@ export class SessionService {
           if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
         }
       }
+      let paneExitConfirmed = false;
       if (!request.skipRuntimeTeardown) {
-        await this.killAgentPaneAndConfirmExit(session, {
+        ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
-        });
+        }));
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
           await this.revokeManagedAuthorization(session.id);
@@ -23782,8 +23789,11 @@ export class SessionService {
         );
         if (options?.closeoutReport) options.closeoutReport.unverified += unverified;
         const { ranCleanup } = this.removeSessionArtifacts(session, {
-          preserveAgentHistory: request.skipRuntimeTeardown ? "home" : "rollouts",
+          preserveAgentHistory: true,
         });
+        // A live desk member keeps the anchor's shared tool dir whole.
+        trimToolsAfterTeardown =
+          paneExitConfirmed && (ranCleanup || workspaceIdOf(session) !== sessionId);
         // removeSessionArtifacts never preserves this session's own startup
         // ids when preserveStartup is unset (as here) — a live desk sibling
         // can only keep ITS OWN ids, not this session's. So whenever it ran
@@ -23827,7 +23837,12 @@ export class SessionService {
     }
     if (options?.handoffReceipt) record.handoffIdempotency = options.handoffReceipt;
     writeSession(this.config.dataDir, record);
-    if (targetStatus === "completed") await this.terminateDetachedSessionProcesses(record);
+    if (targetStatus === "completed") {
+      const detached = await this.terminateDetachedSessionProcesses(record);
+      if (trimToolsAfterTeardown && detached?.status === "clear") {
+        removeSessionSlotTool(this.config.dataDir, sessionId, CODEX_RESUME_KEEP);
+      }
+    }
     if (targetStatus === "completed") await this.cleanupTerminalTelegram(record);
     if (targetStatus === "completed" && this.shouldRemoveWorktreeOnTerminal(record)) {
       const cleanup = await this.resolveCleanupContext(record);
