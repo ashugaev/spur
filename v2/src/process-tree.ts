@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
@@ -375,19 +375,6 @@ export async function readProcessEnvValue(pid: number, key: string): Promise<Pro
 // that as "cannot tell", never as "no processes found".
 export async function canReadProcessEnv(): Promise<boolean> {
   return (await readProcessEnvValue(process.pid, "PATH")).status === "ok";
-}
-
-// True when /proc/<pid> exists and is owned by this process' uid. Linux only;
-// false for a dead pid, another user's process, or no procfs. Lets a caller
-// tell an unreadable environment of a possible own process from a foreign or
-// exited one.
-export async function isLiveProcessOfCurrentUser(pid: number): Promise<boolean> {
-  if (process.getuid === undefined) return false;
-  try {
-    return (await stat(`/proc/${pid}`)).uid === process.getuid();
-  } catch {
-    return false;
-  }
 }
 
 // Realpath of /proc/<pid>/cwd, or null on any error (dead pid, permission,

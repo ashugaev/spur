@@ -88080,23 +88080,6 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("touches no tool dir when owner discovery is partial", async () => {
-      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
-      seedToolDir("api-1", HOUR_MS);
-      seedToolDir("api-9", 25 * HOUR_MS);
-      listDetachedSessionOwnersMock.mockResolvedValue({
-        status: "ok",
-        sessionIds: [],
-        partial: true,
-      });
-      const { service, internals } = await sweepService();
-
-      await internals.runSessionToolsSweep("boot");
-
-      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
-      service.dispose();
-    });
-
     it("touches no tool dir when owner discovery is unavailable", async () => {
       createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
       seedToolDir("api-1", HOUR_MS);

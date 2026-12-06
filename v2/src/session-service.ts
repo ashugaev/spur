@@ -23344,9 +23344,8 @@ export class SessionService {
     try {
       const owners = await this.discoverSessionOwners(signal);
       if (isAborted() || !owners) return;
-      // Owners unreadable, or a live process of ours with an unreadable
-      // environment: nothing proves a tool dir is unused, so touch none.
-      if (owners.status !== "ok" || owners.partial) return;
+      // Owners unreadable: nothing proves a tool dir is unused, so touch none.
+      if (owners.status !== "ok") return;
       const ownerIds = new Set(owners.sessionIds);
       const records = listSessions(this.config.dataDir);
       const hasLiveMember = (id: string, current: readonly SessionRecord[]) =>
