@@ -41772,6 +41772,7 @@ describe("SessionService", () => {
         terminateDetachedSessionProcessesMock.mockResolvedValue({
           status: "survivors",
           pids: [998],
+          matched: 1,
         }),
     ],
     [
