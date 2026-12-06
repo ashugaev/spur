@@ -22,6 +22,7 @@ import {
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
   DELIVERY_MAX_ATTEMPTS,
+  SELF_DESTRUCT_NUDGE_MAX_ATTEMPTS,
   type AvailableBacklogItem,
   type PersistedPendingBatch,
   type PersistedSpawnWork,
@@ -236,6 +237,21 @@ function hasLegacyPrSlotAlias(session: SessionRecord): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function validNudgeSlot(
+  value: unknown,
+  maxAttempts: number,
+): value is { fingerprint: string; attempts: number } {
+  return (
+    isRecord(value) &&
+    typeof value.fingerprint === "string" &&
+    /^[a-f0-9]{64}$/.test(value.fingerprint) &&
+    typeof value.attempts === "number" &&
+    Number.isInteger(value.attempts) &&
+    value.attempts >= 0 &&
+    value.attempts <= maxAttempts
+  );
 }
 
 // Shallow guard only: the queue metadata (queueKey/projectId/triggerId/sourceId)
@@ -1785,21 +1801,14 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.authChangePing.attempts <= AUTH_CHANGE_PING_MAX_ATTEMPTS
       ? { authChangePing: normalizedSession.authChangePing }
       : {}),
-    ...(normalizedSession.todoNudge &&
-    typeof normalizedSession.todoNudge.fingerprint === "string" &&
-    /^[a-f0-9]{64}$/.test(normalizedSession.todoNudge.fingerprint) &&
-    Number.isInteger(normalizedSession.todoNudge.attempts) &&
-    normalizedSession.todoNudge.attempts >= 0 &&
-    normalizedSession.todoNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
+    ...(validNudgeSlot(normalizedSession.todoNudge, AUTOMATIC_REMINDER_MAX_ATTEMPTS)
       ? { todoNudge: normalizedSession.todoNudge }
       : {}),
-    ...(normalizedSession.snapshotNudge &&
-    typeof normalizedSession.snapshotNudge.fingerprint === "string" &&
-    /^[a-f0-9]{64}$/.test(normalizedSession.snapshotNudge.fingerprint) &&
-    Number.isInteger(normalizedSession.snapshotNudge.attempts) &&
-    normalizedSession.snapshotNudge.attempts >= 0 &&
-    normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
+    ...(validNudgeSlot(normalizedSession.snapshotNudge, AUTOMATIC_REMINDER_MAX_ATTEMPTS)
       ? { snapshotNudge: normalizedSession.snapshotNudge }
+      : {}),
+    ...(validNudgeSlot(normalizedSession.selfDestructNudge, SELF_DESTRUCT_NUDGE_MAX_ATTEMPTS)
+      ? { selfDestructNudge: normalizedSession.selfDestructNudge }
       : {}),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }

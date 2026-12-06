@@ -5,6 +5,7 @@ import type { AuthSession } from "./auth-proxy.js";
 export type AgentName = "claude" | "codex" | "cursor" | "opencode";
 export const SPUR_DAEMON_API_VERSION = 3;
 export const AUTOMATIC_REMINDER_MAX_ATTEMPTS = 3;
+export const SELF_DESTRUCT_NUDGE_MAX_ATTEMPTS = 1;
 export const AUTH_CHANGE_PING_MAX_ATTEMPTS = 2;
 
 export const SESSION_STATUSES = [
@@ -1460,6 +1461,8 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** One auto-close reminder per arm, written before the send; a human message deletes it. */
+  selfDestructNudge?: { fingerprint: string; attempts: number };
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1597,6 +1600,7 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "selfDestructNudge"
 > {
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
   lifecycle: SessionLifecycleSnapshot;
@@ -1667,7 +1671,8 @@ export type DashboardOmittedField =
   | "preflightTokenUsage"
   | "errorSource"
   | "terminalSlotsCaptured"
-  | "snapshotNudge";
+  | "snapshotNudge"
+  | "selfDestructNudge";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
   spawnIntent?: SessionView["spawnIntent"];

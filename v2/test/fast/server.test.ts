@@ -113,6 +113,45 @@ describe("startServer", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  it("forwards a human actor on send only for ui/cli/mcp without a caller session", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-send-actor-server-"));
+    const port = await findFreePort();
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${join(root, "data")}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const send = vi
+      .spyOn(SessionService.prototype, "send")
+      .mockResolvedValue({ id: "api-1" } as SessionView);
+    const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    try {
+      const post = (headers: Record<string, string>) =>
+        fetch(`http://127.0.0.1:${port}/sessions/api-1/send`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ message: "hi" }),
+        });
+      for (const origin of ["ui", "cli", "mcp"] as const) {
+        expect((await post({ "x-spur-origin": origin })).status).toBe(200);
+        expect(send).toHaveBeenLastCalledWith(
+          "api-1",
+          { message: "hi" },
+          { todoActor: { kind: "human", origin } },
+        );
+      }
+      expect(
+        (await post({ "x-spur-origin": "cli", "x-spur-caller-session": "agent-1" })).status,
+      ).toBe(200);
+      expect(send.mock.lastCall?.[2]).toBeUndefined();
+      expect((await post({})).status).toBe(200);
+      expect(send.mock.lastCall?.[2]).toBeUndefined();
+    } finally {
+      await server.stop();
+      send.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   it.each([
     { method: "spawn", path: "/sessions", kind: "invalid", status: 400 },
     { method: "spawnInBackground", path: "/sessions/background", kind: "conflict", status: 409 },

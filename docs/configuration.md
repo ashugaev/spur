@@ -42,7 +42,7 @@ Full field-by-field shape: [spur.yaml.reference](../v2/spur.yaml.reference).
 
 ## selfDestruct, steps
 
-`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`.
+`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. On `completed` (`spur task-status`) while idle: one reminder to run `spur-self-destruct` if the condition holds; re-armed only by a human message (UI, CLI, MCP, Telegram); persists across restart. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`.
 
 ## Desk groups
 
