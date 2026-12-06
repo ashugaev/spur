@@ -41883,15 +41883,18 @@ describe("SessionService", () => {
       expect(anchorTrims()).toEqual([]);
     });
 
+    // The pre-kill lookup reads empty; only the post-kill probe differs.
     it("keeps the whole codex-home when tmux still reports a live pane after the kill", async () => {
-      const { arrange, run } = await completeAgent("claude");
+      const { arrange, run } = await completeAgent("codex");
+      lookupTmuxSessionPanePidsMock.mockResolvedValueOnce({ status: "ok", panePids: [] });
       arrange({ status: "ok", panePids: [321] });
       await run();
       expect(anchorTrims()).toEqual([]);
     });
 
     it("keeps the whole codex-home when the post-kill pane lookup is unavailable", async () => {
-      const { arrange, run } = await completeAgent("claude");
+      const { arrange, run } = await completeAgent("codex");
+      lookupTmuxSessionPanePidsMock.mockResolvedValueOnce({ status: "ok", panePids: [] });
       arrange({ status: "unavailable" });
       await run();
       expect(anchorTrims()).toEqual([]);
