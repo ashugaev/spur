@@ -151,6 +151,7 @@ import {
 import { extractGithubErrorText, isGitHubRateLimitError, runGhPollCycle } from "./gh.js";
 import {
   CODEX_HOME_DIR,
+  CODEX_RESUME_KEEP,
   codexArgsSelectProvider,
   codexCommand,
   codexHookHomePath,
@@ -403,8 +404,10 @@ import {
   normalizeSlotLabel,
   normalizeSlotUrl,
   matchesSessionLinks,
+  listSessionSlotToolDirs,
   normalizeSlotsUpdate,
   removeSessionSlotTool,
+  sessionSlotToolPrunable,
   slotToolDir,
   type AppliedSlotsUpdate,
   withSessionSlotInstructions,
@@ -1010,6 +1013,8 @@ const REAP_INTERVAL_MS = 5 * 60 * 1000;
 // daemon restart).
 const SESSION_GC_TICK_MS = 5 * 60_000;
 const CLOSEOUT_RETENTION_INTERVAL_MS = 60 * 60_000;
+const SESSION_TOOLS_SWEEP_INTERVAL_MS = 60 * 60_000;
+const SESSION_TOOLS_ORPHAN_GRACE_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_INTERVAL_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
@@ -4254,6 +4259,9 @@ export class SessionService {
   private sessionGcRunning = false;
   private detachedOrphanSweepRunning = false;
   private readonly detachedOrphanSweepAbort = new AbortController();
+  private sessionToolsSweepRunning = false;
+  private readonly sessionToolsSweepAbort = new AbortController();
+  private lastSessionToolsSweepAt = Date.now();
   private detachedOrphanScanUnavailable = false;
   // "<sessionId>:<kind>" owner failures already logged by the periodic sweep.
   private readonly detachedOrphanLogged = new Set<string>();
@@ -4726,6 +4734,7 @@ export class SessionService {
     cancelPendingPrLookups();
     this.deliveryStopped = true;
     this.detachedOrphanSweepAbort.abort();
+    this.sessionToolsSweepAbort.abort();
     this.codexPaneLimitObservedAt.clear();
     this.codexRateLimitPoller.dispose();
     this.scheduledWakeClaims.clear();
@@ -9523,6 +9532,7 @@ export class SessionService {
     this.sessionGcTimer = setInterval(() => {
       void this.runSessionGcSweep();
       void this.trackBackgroundLoop(this.sweepDetachedOrphans("tick"));
+      void this.trackBackgroundLoop(this.runSessionToolsSweep("tick"));
       void this.runDiskBudgetSweep();
       this.runArtifactRetentionSweep();
       this.runCloseoutRetentionSweep();
@@ -14113,6 +14123,7 @@ export class SessionService {
 
     await this.sweepLeakedBuiltinSidecars("boot");
     void this.trackBackgroundLoop(this.sweepDetachedOrphans("boot"));
+    void this.trackBackgroundLoop(this.runSessionToolsSweep("boot"));
     // Run the same project-sidecar reap pass the SIDECAR_REAPER_INTERVAL_MS
     // tick runs, once at boot: a host that stays up for weeks between
     // restarts would
@@ -22934,7 +22945,7 @@ export class SessionService {
       SessionRecord,
       "id" | "project" | "workspaceId" | "deskId" | "startupAttachmentIds"
     >,
-    options?: { preserveStartup?: boolean; preserveAgentHistory?: boolean },
+    options?: { preserveStartup?: boolean; preserveAgentHistory?: "rollouts" | "home" },
   ): { ranCleanup: boolean } {
     const sessionId = session.id;
     // Per-session cleanup: unconditional, regardless of desk membership.
@@ -22954,8 +22965,15 @@ export class SessionService {
     // The anchor's doubles as the tool dir of the desk's shared sidecars, so
     // it is treated as shared state below.
     // Completion keeps the native agent history (Codex rollouts live under
-    // the tool dir's codex-home) so reopen can resume the same thread.
-    const ownKeep = options?.preserveAgentHistory ? [CODEX_HOME_DIR] : [];
+    // the tool dir's codex-home) so reopen can resume the same thread. A
+    // handoff leaves the source's agent process alive, so it keeps the whole
+    // codex-home; the daemon's session tools sweep trims it once the process is gone.
+    const ownKeep: readonly string[] =
+      options?.preserveAgentHistory === "home"
+        ? [CODEX_HOME_DIR]
+        : options?.preserveAgentHistory === "rollouts"
+          ? CODEX_RESUME_KEEP
+          : [];
     if (sessionId !== anchorId) {
       removeSessionSlotTool(this.config.dataDir, sessionId, ownKeep);
     }
@@ -23259,6 +23277,124 @@ export class SessionService {
     }
   }
 
+  // Sessions that own a live agent process. Only discovery may detach from a
+  // tracked sweep: its late completion stays read-only. Abort resolves null.
+  private discoverSessionOwners(
+    signal: AbortSignal,
+  ): Promise<Awaited<ReturnType<typeof listDetachedSessionOwners>> | null> {
+    return new Promise((resolve) => {
+      const finish = (result: Awaited<ReturnType<typeof listDetachedSessionOwners>> | null) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = () => finish(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      const discover = async () => {
+        const tmuxServer = await readTmuxServerPid();
+        signal.throwIfAborted();
+        return tmuxServer.status === "unavailable"
+          ? ({ status: "unavailable" } as const)
+          : listDetachedSessionOwners({
+              toolDirFor: (id) => slotToolDir(this.config.dataDir, id),
+              tmuxServerPid: tmuxServer.status === "running" ? tmuxServer.pid : null,
+              signal,
+            });
+      };
+      void discover().then(finish, () => finish({ status: "unavailable" }));
+    });
+  }
+
+  // Hourly + boot reclaim of session-tools dirs: deletes dirs with no session
+  // record (older than the grace window) and trims completed sessions' dirs to
+  // their Codex rollouts. Live sessions, desks with a live member, reopens in
+  // flight and sessions owning a live agent process are never touched.
+  private async runSessionToolsSweep(trigger: "boot" | "tick"): Promise<void> {
+    if (this.sessionToolsSweepRunning || this.isDeliveryStopped()) return;
+    if (
+      trigger === "tick" &&
+      Date.now() - this.lastSessionToolsSweepAt < SESSION_TOOLS_SWEEP_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.lastSessionToolsSweepAt = Date.now();
+    this.sessionToolsSweepRunning = true;
+    const signal = this.sessionToolsSweepAbort.signal;
+    let deleted = 0;
+    let trimmed = 0;
+    let errors = 0;
+    try {
+      const owners = await this.discoverSessionOwners(signal);
+      if (signal.aborted || !owners) return;
+      // Owners unavailable: fail closed for trims, record-less dirs still go.
+      const trimAllowed = owners.status === "ok";
+      const ownerIds = new Set(owners.status === "ok" ? owners.sessionIds : []);
+      const records = listSessions(this.config.dataDir);
+      const hasLiveMember = (id: string, current: readonly SessionRecord[]) =>
+        current.some((r) => workspaceIdOf(r) === id && !isTerminalSessionStatus(r.status));
+      for (const id of listSessionSlotToolDirs(this.config.dataDir)) {
+        await yieldToEventLoop();
+        if (this.sessionToolsSweepAbort.signal.aborted) return;
+        if (ownerIds.has(id)) continue;
+        try {
+          let record: SessionRecord | null;
+          try {
+            record = readSession(this.config.dataDir, id);
+          } catch {
+            continue;
+          }
+          if (hasLiveMember(id, records)) continue;
+          if (!record) {
+            if (
+              records.some((r) => workspaceIdOf(r) === id) ||
+              Date.now() - statSync(slotToolDir(this.config.dataDir, id)).mtimeMs <=
+                SESSION_TOOLS_ORPHAN_GRACE_MS
+            ) {
+              continue;
+            }
+            await this.withWorkspaceLifecycleLocks(id, async () => {
+              if (signal.aborted || readSession(this.config.dataDir, id)) return;
+              removeSessionSlotTool(this.config.dataDir, id, []);
+              deleted += 1;
+            });
+          } else if (
+            trimAllowed &&
+            record.status === "completed" &&
+            sessionSlotToolPrunable(this.config.dataDir, id, CODEX_RESUME_KEEP)
+          ) {
+            await this.withWorkspaceLifecycleLocks(id, async () => {
+              if (signal.aborted) return;
+              if (
+                readSession(this.config.dataDir, id)?.status !== "completed" ||
+                this.reopensInFlight.has(id) ||
+                this.launchesInFlight.has(id) ||
+                hasLiveMember(id, listSessions(this.config.dataDir))
+              ) {
+                return;
+              }
+              removeSessionSlotTool(this.config.dataDir, id, CODEX_RESUME_KEEP);
+              trimmed += 1;
+            });
+          }
+        } catch {
+          errors += 1;
+        }
+      }
+    } finally {
+      this.sessionToolsSweepRunning = false;
+      if (deleted > 0 || trimmed > 0 || errors > 0) {
+        this.logEvent("session.tools.swept", {
+          level: "info",
+          message: `Session tools sweep deleted ${deleted}, trimmed ${trimmed}, ${errors} error(s)`,
+          details: { deleted, trimmed, errors },
+        });
+      }
+    }
+  }
+
   // Boot + periodic reap of detached launch processes whose owner session is
   // completed or killed (teardown sweep missed them: pre-upgrade leak, or the
   // one-shot sweep saw an unreadable process table). Absent, unreadable and
@@ -23268,34 +23404,7 @@ export class SessionService {
     this.detachedOrphanSweepRunning = true;
     const signal = this.detachedOrphanSweepAbort.signal;
     try {
-      // Only discovery may detach from the tracked sweep. Its late completion
-      // stays read-only; owner termination below always remains awaited.
-      const owners = await new Promise<Awaited<
-        ReturnType<typeof listDetachedSessionOwners>
-      > | null>((resolve) => {
-        const finish = (result: Awaited<ReturnType<typeof listDetachedSessionOwners>> | null) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(result);
-        };
-        const onAbort = () => finish(null);
-        signal.addEventListener("abort", onAbort, { once: true });
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        const discover = async () => {
-          const tmuxServer = await readTmuxServerPid();
-          signal.throwIfAborted();
-          return tmuxServer.status === "unavailable"
-            ? ({ status: "unavailable" } as const)
-            : listDetachedSessionOwners({
-                toolDirFor: (id) => slotToolDir(this.config.dataDir, id),
-                tmuxServerPid: tmuxServer.status === "running" ? tmuxServer.pid : null,
-                signal,
-              });
-        };
-        void discover().then(finish, () => finish({ status: "unavailable" }));
-      });
+      const owners = await this.discoverSessionOwners(signal);
       if (signal.aborted || !owners) return;
       if (owners.status === "unavailable") {
         this.noteDetachedOrphanScanUnavailable();
@@ -23668,7 +23777,7 @@ export class SessionService {
         );
         if (options?.closeoutReport) options.closeoutReport.unverified += unverified;
         const { ranCleanup } = this.removeSessionArtifacts(session, {
-          preserveAgentHistory: true,
+          preserveAgentHistory: request.skipRuntimeTeardown ? "home" : "rollouts",
         });
         // removeSessionArtifacts never preserves this session's own startup
         // ids when preserveStartup is unset (as here) — a live desk sibling

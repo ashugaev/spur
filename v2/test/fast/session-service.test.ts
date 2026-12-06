@@ -3982,6 +3982,32 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it("handoff keeps a live Codex source's codex-home", async () => {
+        mockClaudeJsonlState("waiting");
+        const source = sessionRecord({
+          id: "api-2",
+          status: "running",
+          workspaceId: "api-1",
+          worktreePath: "/tmp/spur-worktrees/api/api-1",
+        });
+        const { sessions, service } = await gatedService(true, source);
+        sessions.set("api-1", sessionRecord({ id: "api-1", status: "running" }));
+        workspaceExistsMock.mockReturnValue(true);
+        reserveNextSessionIdMock.mockResolvedValue("api-3");
+
+        await service.handoff(
+          "api-2",
+          { agent: "cursor" },
+          { todoActor: { kind: "human", origin: "cli" } },
+        );
+
+        expect(sessions.get("api-2")?.status).toBe("completed");
+        expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-2", [
+          "codex-home",
+        ]);
+        service.dispose();
+      });
+
       describe("handoff idempotency key", () => {
         const human = { todoActor: { kind: "human", origin: "cli" } } as const;
 
@@ -41701,7 +41727,9 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
     expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
-    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", ["codex-home"]);
+    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", [
+      "codex-home/sessions",
+    ]);
     expect(deleteTelegramSourceStateForSessionMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
       "api",
@@ -42957,7 +42985,9 @@ describe("SessionService", () => {
     expect(existsSync(artifactDirForSession("api-1"))).toBe(true);
     expect(removeSessionSlotToolMock.mock.calls.filter(([, id]) => id === "api-1")).toEqual([]);
     // The closing sibling's own tool dir is per-session; its codex-home survives completion.
-    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-2", ["codex-home"]);
+    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-2", [
+      "codex-home/sessions",
+    ]);
   });
 
   it("keeps the workspace state file while completing a desk member with a live sibling", async () => {
@@ -87695,6 +87725,240 @@ describe("SessionService", () => {
       } finally {
         service.dispose();
       }
+    });
+  });
+
+  describe("session tools sweep", () => {
+    const HOUR_MS = 60 * 60_000;
+    const KEEP = ["codex-home/sessions"];
+
+    type SweepInternals = {
+      runSessionToolsSweep: (trigger: "boot" | "tick") => Promise<void>;
+      lastSessionToolsSweepAt: number;
+      reopensInFlight: Map<string, unknown>;
+      launchesInFlight: Set<string>;
+      withWorkspaceLifecycleLocks: (id: string, task: () => Promise<unknown>) => Promise<unknown>;
+    };
+
+    function toolDirOf(id: string): string {
+      return join(TEST_DATA_DIR, "session-tools", id);
+    }
+
+    function seedToolDir(id: string, ageMs: number, trimmed = false): void {
+      const dir = toolDirOf(id);
+      mkdirSync(join(dir, "codex-home", "sessions"), { recursive: true });
+      writeFileSync(join(dir, "codex-home", "sessions", "rollout.jsonl"), "{}\n");
+      if (!trimmed) {
+        writeFileSync(join(dir, "codex-home", "config.toml"), "");
+        writeFileSync(join(dir, "spur"), "#!/bin/sh\n");
+      }
+      const at = new Date(Date.now() - ageMs);
+      utimesSync(dir, at, at);
+    }
+
+    async function sweepService() {
+      const service = await createDisposedSessionService();
+      return { service, internals: service as unknown as SweepInternals };
+    }
+
+    const sweptEvents = () =>
+      logSpurEventMock.mock.calls.filter(
+        ([, entry]) => (entry as { event: string }).event === "session.tools.swept",
+      );
+
+    it("deletes a record-less tool dir older than 24h", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-9", []);
+      expect(sweptEvents()).toHaveLength(1);
+      service.dispose();
+    });
+
+    it("skips a record-less tool dir younger than 24h", async () => {
+      createSessionStore();
+      seedToolDir("api-9", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      expect(sweptEvents()).toEqual([]);
+      service.dispose();
+    });
+
+    it("trims an untrimmed completed session's tool dir to its rollouts", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(
+        TEST_DATA_DIR,
+        "api-1",
+        KEEP,
+      );
+      expect(sweptEvents()).toHaveLength(1);
+      service.dispose();
+    });
+
+    it("skips a completed session while a reopen or launch is in flight", async () => {
+      createSessionStore(
+        sessionRecord({ id: "api-1", status: "completed" }),
+        sessionRecord({ id: "api-2", status: "completed" }),
+      );
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-2", HOUR_MS);
+      const { service, internals } = await sweepService();
+      internals.reopensInFlight.set("api-1", {});
+      internals.launchesInFlight.add("api-2");
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips running, stopped, errored and killed sessions", async () => {
+      const statuses = ["running", "stopped", "errored", "killed"] as const;
+      createSessionStore(
+        ...statuses.map((status) => sessionRecord({ id: `api-${status}`, status })),
+      );
+      for (const status of statuses) seedToolDir(`api-${status}`, 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips a completed anchor that has a running desk member", async () => {
+      createSessionStore(
+        sessionRecord({ id: "api-1", status: "completed" }),
+        sessionRecord({ id: "api-2", status: "running", workspaceId: "api-1" }),
+      );
+      seedToolDir("api-1", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips an id whose record cannot be read", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      readSessionMock.mockImplementation(() => {
+        throw new Error("invalid record");
+      });
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("throttles the tick to hourly while boot runs immediately", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("tick");
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      await internals.runSessionToolsSweep("boot");
+      expect(removeSessionSlotToolMock).toHaveBeenCalledTimes(1);
+      removeSessionSlotToolMock.mockClear();
+      await internals.runSessionToolsSweep("tick");
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      internals.lastSessionToolsSweepAt = Date.now() - 61 * 60_000;
+      await internals.runSessionToolsSweep("tick");
+      expect(removeSessionSlotToolMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+    });
+
+    it("skips an already-trimmed completed dir without taking the lock", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS, true);
+      const { service, internals } = await sweepService();
+      const lock = vi.spyOn(internals, "withWorkspaceLifecycleLocks");
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(lock).not.toHaveBeenCalled();
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips a completed session that owns a live agent process", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      listDetachedSessionOwnersMock.mockResolvedValue({ status: "ok", sessionIds: ["api-1"] });
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips every trim when owner discovery is unavailable but still deletes record-less dirs", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      listDetachedSessionOwnersMock.mockResolvedValue({ status: "unavailable" });
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-9", []);
+      service.dispose();
+    });
+
+    it("stops between ids after dispose", async () => {
+      createSessionStore();
+      seedToolDir("api-8", 25 * HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      removeSessionSlotToolMock.mockImplementation(() => service.dispose());
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("removes nothing when aborted during owner discovery", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      listDetachedSessionOwnersMock.mockReturnValue(new Promise(() => {}));
+      const { service, internals } = await sweepService();
+
+      const sweep = internals.runSessionToolsSweep("boot");
+      await vi.waitFor(() => expect(listDetachedSessionOwnersMock).toHaveBeenCalled());
+      service.dispose();
+      await expect(sweep).resolves.toBeUndefined();
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+    });
+
+    it("deletes the tool dir of an archived record and keeps a still-anchored one", async () => {
+      // Archived = id missing from the live store (archiveSessions moved it away).
+      createSessionStore(sessionRecord({ id: "api-2", status: "completed", workspaceId: "api-1" }));
+      seedToolDir("api-5", 25 * HOUR_MS);
+      seedToolDir("api-1", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-5", []);
+      service.dispose();
     });
   });
 });
