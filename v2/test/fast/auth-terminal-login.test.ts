@@ -528,7 +528,12 @@ describe("auth terminal logins", () => {
       const s = await hostSetup();
       s.deps.tmuxPaneDead.mockResolvedValue(true);
       const started = await s.terminals.start({ host: "claude" });
+      // The tick stats the credential on the real filesystem before finishing.
+      const cleanup = new Promise<void>((resolve) => {
+        s.deps.killTmuxSession.mockImplementationOnce(async () => resolve());
+      });
       await s.advance();
+      await cleanup;
       expect(s.terminals.get(started.id)).toMatchObject({
         status: "not_signed_in",
         reason: "exited",
