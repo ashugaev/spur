@@ -18437,6 +18437,7 @@ describe("SessionService", () => {
       ["enqueue behind the head", "kept"],
       ["remove a non-head message", "kept"],
       ["remove the head", "cleared"],
+      ["flush a non-head message", "kept"],
       ["flush the head", "cleared"],
       ["flush the head, ack probe fails after the removal persists", "cleared"],
       ["queue dropped by a record write, next loop pass", "cleared"],
@@ -18466,6 +18467,8 @@ describe("SessionService", () => {
           await service.removeQueuedMessage("api-1", "m2");
         } else if (mutation === "remove the head") {
           await service.removeQueuedMessage("api-1", "m1");
+        } else if (mutation === "flush a non-head message") {
+          await service.flushQueuedMessage("api-1", "m2");
         } else if (mutation === "flush the head") {
           await service.flushQueuedMessage("api-1", "m1");
         } else if (mutation.startsWith("flush the head, ack probe")) {
