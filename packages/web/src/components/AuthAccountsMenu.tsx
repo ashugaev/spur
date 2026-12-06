@@ -1,16 +1,27 @@
 "use client";
 
-import { type MutableRefObject, useCallback, useEffect, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useRef, useState } from "react";
 import { type UseMutationResult, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useFooterPopover } from "@/lib/footer-popover";
-import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { CheckIcon } from "@/components/icons/CheckIcon";
+import { AgentLogoIcon } from "@/components/icons/AgentLogoIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { TrashIcon } from "@/components/icons/TrashIcon";
-import { AuthSignInFlow, type SignInTarget } from "@/components/AuthSignInFlow";
+import type { SignInTarget } from "@/components/AuthSignInFlow";
 import { BusyContent } from "@/components/BusyContent";
-import { SetDefaultDialog } from "@/components/SetDefaultDialog";
-import { CHECKBOX_CLASS, DANGER_BUTTON_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
+import { CenteredLoader } from "@/components/CenteredLoader";
+import {
+  ALERT_BOX_CLASS,
+  ALERT_RETRY_CLASS,
+  PANEL_BUTTON_WEIGHT_CLASS,
+  TOUCH_BUTTON_CLASS,
+} from "@/components/FooterPanel";
+import {
+  CHECKBOX_CLASS,
+  DANGER_BUTTON_CLASS,
+  FOCUS_RING_CLASS,
+  PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
+} from "@/design/classes";
 import {
   AUTH_ACCOUNTS_QUERY_KEY,
   AUTH_PROVIDERS,
@@ -18,7 +29,6 @@ import {
   authProviderName,
   countRunningAuthSessions,
   postAuthJson,
-  quotaText,
   useAuthAccounts,
 } from "@/lib/auth-accounts";
 import {
@@ -29,24 +39,30 @@ import {
   type SpurSessionsResponse,
 } from "@/lib/types";
 
-const NOTE_CLASS = "normal-case tracking-normal";
-const ROW_CLASS = `grid grid-cols-[minmax(0,1fr)_auto_5rem_1.75rem] items-center gap-x-2 border-b border-[var(--color-border-subtle)] py-1.5 last:border-b-0 ${NOTE_CLASS}`;
-const SIGN_IN_BUTTON_CLASS = `${SECONDARY_BUTTON_CLASS} border-[var(--color-status-attention)]! text-[var(--color-status-attention)]!`;
+const INDENT_CLASS = "pl-[35px] pr-[13px]";
+// Board 05 draws every Accounts button at weight 400.
+const TOUCH_BUTTON = `${PANEL_BUTTON_WEIGHT_CLASS} ${TOUCH_BUTTON_CLASS}`;
 
 type SignInRequest = Extract<SignInTarget, { kind: "account" }>;
 type PoolUpdate =
   | { defaultAccountId: string | null; applyToActive?: boolean }
   | { autoRotate: boolean };
-type PoolMutation = UseMutationResult<
+export type PoolMutation = UseMutationResult<
   unknown,
   Error,
   { provider: AuthProvider; update: PoolUpdate }
 >;
-type SetDefaultRequest = {
+export type SetDefaultRequest = {
   account: AuthAccountSummary;
   active: number;
   pinned: number;
   replaces: string | null;
+};
+
+const SECTION_DOT: Record<"attention" | "ready" | "neutral", string> = {
+  attention: "var(--color-status-attention)",
+  ready: "var(--color-status-ready)",
+  neutral: "var(--color-text-tertiary)",
 };
 
 function ProviderSection({
@@ -198,13 +214,33 @@ function ProviderSection({
   const rotating = poolMutation.isPending && "autoRotate" in (poolUpdate ?? {});
   const error = lastError ?? (poolUpdate ? poolMutation.error?.message : null);
   const busy = poolMutation.isPending || removeMutation.isPending || addMutation.isPending;
+  const dot =
+    accounts.length === 0
+      ? "neutral"
+      : accounts.some((account) => account.status !== "ready")
+        ? "attention"
+        : "ready";
 
   return (
-    <section className="flex flex-col gap-1" data-testid={`auth-section-${provider}`}>
-      <div className="flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] pb-1">
-        <span className="font-bold uppercase text-[var(--color-text-primary)]">{name}</span>
+    <section className="flex flex-col" data-testid={`auth-section-${provider}`}>
+      <div className="flex items-center gap-2 px-[13px] pb-1.5 pt-3">
+        <span
+          aria-hidden="true"
+          className="h-1.5 w-1.5 shrink-0"
+          data-level={dot}
+          data-testid={`auth-section-dot-${provider}`}
+          style={{ background: SECTION_DOT[dot] }}
+        />
+        <AgentLogoIcon
+          className="h-3.5 w-3.5 text-[var(--color-text-primary)]"
+          provider={provider}
+        />
+        <span className="font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
+          {name}
+        </span>
+        <span className="flex-1 border-t border-[var(--color-border-default)]" />
         <label
-          className={`flex items-center gap-2 ${NOTE_CLASS} text-[var(--color-text-secondary)]`}
+          className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--color-text-secondary)]"
           title="Switch to the next account when this one hits its limit"
         >
           <input
@@ -221,12 +257,13 @@ function ProviderSection({
         </label>
       </div>
       {accounts.length === 0 ? (
-        <div className={`${NOTE_CLASS} text-[var(--color-text-tertiary)]`}>No {name} accounts.</div>
+        <div className={`py-1.5 ${INDENT_CLASS} text-[var(--color-text-tertiary)]`}>
+          No {name} accounts.
+        </div>
       ) : (
         <ul className="flex flex-col">
           {accounts.map((account) => {
             const lines = accountLines(account);
-            const quota = quotaText(account);
             const inUse = account.id === defaultId && account.status === "ready";
             const confirming = confirmRemoveId === account.id;
             const removing = removeMutation.isPending && removeMutation.variables === account.id;
@@ -234,7 +271,7 @@ function ProviderSection({
               return (
                 <li
                   key={account.id}
-                  className={`flex items-center justify-between gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-hover-overlay)] px-1 py-1.5 last:border-b-0 ${NOTE_CLASS}`}
+                  className={`flex items-center justify-between gap-2 bg-[var(--color-hover-overlay)] py-1.5 ${INDENT_CLASS}`}
                   data-testid={`auth-account-${account.id}`}
                 >
                   <span aria-label="Confirm remove" className="flex min-w-0 flex-col" role="group">
@@ -251,7 +288,7 @@ function ProviderSection({
                   <span className="flex shrink-0 items-center gap-1.5">
                     <button
                       ref={cancelRef}
-                      className={SECONDARY_BUTTON_CLASS}
+                      className={`${SECONDARY_BUTTON_CLASS} ${TOUCH_BUTTON}`}
                       disabled={removing}
                       type="button"
                       onClick={() => {
@@ -264,7 +301,7 @@ function ProviderSection({
                     <button
                       aria-busy={removing || undefined}
                       aria-label={removing ? "Removing account" : undefined}
-                      className={DANGER_BUTTON_CLASS}
+                      className={`${DANGER_BUTTON_CLASS} ${TOUCH_BUTTON}`}
                       disabled={busy}
                       type="button"
                       onClick={() => removeMutation.mutate(account.id)}
@@ -276,7 +313,11 @@ function ProviderSection({
               );
             }
             return (
-              <li key={account.id} className={ROW_CLASS} data-testid={`auth-account-${account.id}`}>
+              <li
+                key={account.id}
+                className={`grid grid-cols-[minmax(0,1fr)_auto_28px] items-start gap-x-2 pb-2 pt-1.5 ${INDENT_CLASS}`}
+                data-testid={`auth-account-${account.id}`}
+              >
                 <span className="flex min-w-0 flex-col">
                   <span
                     className={`truncate ${
@@ -297,18 +338,11 @@ function ProviderSection({
                     </span>
                   ) : null}
                 </span>
-                <span
-                  className="flex flex-col items-end text-[var(--color-text-secondary)]"
-                  title={quota?.title || undefined}
-                >
-                  {quota ? <span>{quota.left}</span> : null}
-                  {quota?.resets ? <span>{quota.resets}</span> : null}
-                </span>
-                <span className="flex justify-center">
+                <span className="flex min-h-6 items-center justify-end">
                   {account.status !== "ready" ? (
                     <button
                       aria-label={`Sign in ${account.displayName}`}
-                      className={SIGN_IN_BUTTON_CLASS}
+                      className={`${PRIMARY_BUTTON_CLASS} ${TOUCH_BUTTON}`}
                       disabled={busy}
                       type="button"
                       onClick={() => onSignIn({ kind: "account", account })}
@@ -318,16 +352,17 @@ function ProviderSection({
                   ) : inUse ? (
                     <span
                       aria-label="In use"
-                      className="text-[var(--color-text-primary)]"
+                      className="inline-flex items-center gap-1.5 text-label font-bold uppercase tracking-meta text-[var(--color-text-primary)]"
                       role="img"
                       title="In use: new and Auto sessions run on this account"
                     >
                       <CheckIcon className="h-3 w-3" />
+                      In use
                     </span>
                   ) : (
                     <button
                       aria-label={`Switch ${name} to ${account.displayName}`}
-                      className={SECONDARY_BUTTON_CLASS}
+                      className={`${SECONDARY_BUTTON_CLASS} ${TOUCH_BUTTON}`}
                       disabled={busy}
                       type="button"
                       onClick={() => requestDefault(account)}
@@ -342,13 +377,13 @@ function ProviderSection({
                     else trashRefs.current.delete(account.id);
                   }}
                   aria-label={`Remove ${account.displayName}`}
-                  className={`flex h-7 w-7 items-center justify-center text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50 ${CHECKBOX_CLASS}`}
+                  className={`inline-flex h-6 w-7 items-center justify-center text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING_CLASS}`}
                   disabled={busy}
                   title="Remove"
                   type="button"
                   onClick={() => swapRow(account.id)}
                 >
-                  <TrashIcon className="h-3.5 w-3.5" />
+                  <TrashIcon className="h-3 w-3" />
                 </button>
               </li>
             );
@@ -356,14 +391,14 @@ function ProviderSection({
         </ul>
       )}
       {error ? (
-        <div className={`${NOTE_CLASS} text-[var(--color-status-error)]`} role="alert">
+        <div className={`${ALERT_BOX_CLASS} py-1.5 ${INDENT_CLASS}`} role="alert">
           {error}
         </div>
       ) : null}
       <button
         ref={addRef}
         aria-busy={addMutation.isPending || undefined}
-        className={`self-start py-1 uppercase tracking-meta text-[var(--color-text-secondary)] outline-hidden transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)] focus-visible:outline-1 focus-visible:outline-solid focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-50`}
+        className={`self-start pb-1 pt-1.5 ${INDENT_CLASS} uppercase text-[var(--color-text-secondary)] transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)] ${FOCUS_RING_CLASS} disabled:cursor-not-allowed disabled:opacity-50`}
         data-testid={`add-account-${provider}`}
         disabled={busy}
         type="button"
@@ -375,130 +410,66 @@ function ProviderSection({
   );
 }
 
-/** Footer menu over every managed provider account and its global pool. */
-export function AuthAccountsMenu() {
-  const queryClient = useQueryClient();
-  const popover = useFooterPopover();
-  const [signIn, setSignIn] = useState<SignInRequest | null>(null);
-  const [setDefault, setSetDefault] = useState<SetDefaultRequest | null>(null);
-  const accountsQuery = useAuthAccounts(popover.open || signIn !== null || setDefault !== null, {
-    poll: popover.open,
-  });
-  const closeSignIn = useCallback(() => setSignIn(null), []);
-  const focusHandoff = useRef(false);
-  const closeSetDefault = () => {
-    focusHandoff.current = false;
-    setSetDefault(null);
-  };
-  // Dialog confirmation must finish even when touch or hover dismisses the footer menu.
-  const poolMutation: PoolMutation = useMutation({
-    mutationFn: ({ provider, update }) =>
-      postAuthJson(
-        `/api/auth-pools/${provider}`,
-        "PATCH",
-        update,
-        `Failed to update ${authProviderName(provider)} rotation`,
-      ),
-    onError: () => {
-      if (!popover.open) popover.toggle();
-    },
-    onSettled: () => {
-      closeSetDefault();
-      void queryClient.invalidateQueries({ queryKey: AUTH_ACCOUNTS_QUERY_KEY });
-    },
-  });
+/**
+ * Accounts panel content: every managed provider account and its global pool.
+ * The owner keeps sign-in and default confirmation outside the panel's lifetime.
+ */
+export function AuthAccountsPanel({
+  onSignIn,
+  onSetDefault,
+  poolMutation,
+  focusHandoff,
+}: {
+  onSignIn: (request: SignInRequest) => void;
+  onSetDefault: (request: SetDefaultRequest) => void;
+  poolMutation: PoolMutation;
+  /** Set while a section moves focus itself, so the unmounting element's blur never closes the panel. */
+  focusHandoff: MutableRefObject<boolean>;
+}) {
+  const accountsQuery = useAuthAccounts();
 
-  return (
-    <>
-      <div
-        ref={popover.containerRef}
-        // Below sm the wrapper stays static, so the popover anchors to the
-        // full-width footer instead of this trigger and stays on screen.
-        className="sm:relative"
-        onBlur={(event) => {
-          if (!focusHandoff.current) popover.onBlur(event);
-        }}
-        onMouseEnter={popover.onMouseEnter}
-        onMouseLeave={popover.onMouseLeave}
-      >
-        <button
-          aria-expanded={popover.open}
-          aria-haspopup="true"
-          aria-label="Manage agent accounts"
-          className="-m-1.5 flex items-center gap-1.5 p-1.5 text-[var(--color-text-secondary)] outline-hidden transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)] focus-visible:outline-1 focus-visible:outline-solid focus-visible:outline-[var(--color-accent)]"
-          data-testid="auth-accounts-trigger"
-          title="Manage agent accounts"
-          type="button"
-          onClick={popover.toggle}
-        >
-          <AccountsIcon className="h-4 w-4" />
-        </button>
-        {popover.open ? (
-          <div
-            className="absolute inset-x-2 bottom-full z-50 mb-1.5 flex max-h-[70vh] flex-col gap-3 overflow-y-auto border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-raised sm:inset-x-auto sm:right-0 sm:w-[min(26rem,calc(100vw-1rem))]"
-            data-testid="auth-accounts-popover"
-          >
-            {accountsQuery.isPending ? (
-              <div
-                aria-label="Loading accounts"
-                className="flex items-center justify-center py-2 text-[var(--color-text-tertiary)]"
-                data-testid="auth-accounts-loading"
-                role="status"
-              >
-                <Spinner className="h-4 w-4" strokeWidth={1.5} />
-              </div>
-            ) : accountsQuery.isError ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className={`${NOTE_CLASS} text-[var(--color-status-error)]`} role="alert">
-                  {accountsQuery.error.message}
-                </span>
-                <button
-                  aria-busy={accountsQuery.isFetching || undefined}
-                  className={SECONDARY_BUTTON_CLASS}
-                  disabled={accountsQuery.isFetching}
-                  type="button"
-                  onClick={() => void accountsQuery.refetch()}
-                >
-                  <BusyContent busy={accountsQuery.isFetching}>Retry</BusyContent>
-                </button>
-              </div>
-            ) : (
-              AUTH_PROVIDERS.map((provider) => (
-                <ProviderSection
-                  key={provider}
-                  focusHandoff={focusHandoff}
-                  accounts={accountsQuery.data.accounts.filter(
-                    (account) => account.provider === provider,
-                  )}
-                  pool={accountsQuery.data.pools[provider]}
-                  poolMutation={poolMutation}
-                  provider={provider}
-                  onSetDefault={setSetDefault}
-                  onSignIn={setSignIn}
-                />
-              ))
-            )}
-          </div>
-        ) : null}
-        {signIn ? <AuthSignInFlow target={signIn} onClose={closeSignIn} /> : null}
+  if (accountsQuery.isPending) {
+    return (
+      <div data-testid="auth-accounts-loading">
+        <CenteredLoader className="py-6" label="Loading accounts" />
       </div>
-      {setDefault ? (
-        <SetDefaultDialog
-          account={setDefault.account}
-          active={setDefault.active}
-          pending={poolMutation.isPending}
-          pinned={setDefault.pinned}
-          provider={setDefault.account.provider}
-          replaces={setDefault.replaces}
-          onCancel={closeSetDefault}
-          onConfirm={(applyToActive) =>
-            poolMutation.mutate({
-              provider: setDefault.account.provider,
-              update: { defaultAccountId: setDefault.account.id, applyToActive },
-            })
-          }
+    );
+  }
+  if (accountsQuery.isError) {
+    return (
+      <div className="px-[13px] py-4">
+        <div
+          className={`${ALERT_BOX_CLASS} flex items-center justify-between gap-3 py-2 pl-2.5 pr-2`}
+          role="alert"
+        >
+          <b className="min-w-0 font-bold">{accountsQuery.error.message}</b>
+          <button
+            aria-busy={accountsQuery.isFetching || undefined}
+            className={`${ALERT_RETRY_CLASS} ${TOUCH_BUTTON}`}
+            disabled={accountsQuery.isFetching}
+            type="button"
+            onClick={() => void accountsQuery.refetch()}
+          >
+            <BusyContent busy={accountsQuery.isFetching}>Retry</BusyContent>
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col pb-2">
+      {AUTH_PROVIDERS.map((provider) => (
+        <ProviderSection
+          key={provider}
+          focusHandoff={focusHandoff}
+          accounts={accountsQuery.data.accounts.filter((account) => account.provider === provider)}
+          pool={accountsQuery.data.pools[provider]}
+          poolMutation={poolMutation}
+          provider={provider}
+          onSetDefault={onSetDefault}
+          onSignIn={onSignIn}
         />
-      ) : null}
-    </>
+      ))}
+    </div>
   );
 }
