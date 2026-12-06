@@ -18379,6 +18379,58 @@ describe("SessionService", () => {
       }
     });
 
+    it("restarts the hold for the same text queued again after a flush persists its removal then fails the ack probe", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["ok"]);
+      const t0 = Date.now();
+      let requeuedAt = 0;
+      let flush: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { flushQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (flush === undefined && elapsed >= 10_000) {
+          flush = serviceRef.current?.flushQueuedMessage("api-1", "ok").catch(() => {
+            // The unconfirmed-submit path persisted the removal before rethrowing.
+            const record = sessions.get("api-1");
+            if (!record) throw new Error("missing session");
+            const {
+              queuedMessageTyped: _typed,
+              submitUnconfirmedAt: _unconfirmed,
+              ...rest
+            } = record;
+            requeuedAt = Date.now();
+            sessions.set("api-1", {
+              ...rest,
+              queuedMessages: { messages: ["ok"], awaitingPrompt: false },
+            });
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockRejectedValueOnce(
+        new TmuxProbeUnknownError("ack probe failed"),
+      );
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await flush;
+        expect(requeuedAt).toBeGreaterThan(0);
+        await sessionServiceInternals(service).runDeliveryLoop("api-1");
+        expect(sentAt).toHaveLength(2);
+        // 30 s settle after the flush's pane write, then a fresh 60 s hold.
+        expect(sentAt[1]! - requeuedAt).toBeGreaterThanOrEqual(85_000);
+        expect(sentAt[1]! - requeuedAt).toBeLessThanOrEqual(93_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
       const service = await createDisposedSessionService();
       const internals = sessionServiceInternals(service);

@@ -19956,7 +19956,6 @@ export class SessionService {
     if (this.paneWriteLocks.has(session.tmuxSession) || this.queueDeliveryInFlight.has(sessionId)) {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
-    const flushesHead = queuedMessages(session)[0] === message;
     this.queueDeliveryInFlight.add(sessionId);
     let persisted: SessionRecord;
     try {
@@ -19996,8 +19995,6 @@ export class SessionService {
     } finally {
       this.queueDeliveryInFlight.delete(sessionId);
     }
-    // A flushed head leaves the queue: the next head gets its own hold clock.
-    if (flushesHead) this.triggerBatchHeadYield.delete(sessionId);
     this.scheduleDeliveryRunner(sessionId);
     return this.enrich(persisted);
   }
@@ -20106,7 +20103,7 @@ export class SessionService {
 
       const remaining =
         prepared.intent.kind === "queued-flush"
-          ? removeFirstOccurrence(queuedMessages(latest), message)
+          ? this.queueWithoutFlushed(latest, message)
           : queuedMessages(latest);
       const { queuedMessageTyped: persistedTyped, ...withoutTyped } = latest;
       const ownsTyped =
@@ -20142,6 +20139,15 @@ export class SessionService {
       this.stateCache.delete(prepared.session.id);
       return updated;
     });
+  }
+
+  // The queue a flush persists. A flushed head ends its trigger-batch hold
+  // clock here, at the one subtraction both the success commit and the
+  // unconfirmed-submit path write, so the same text queued again starts anew.
+  private queueWithoutFlushed(session: SessionRecord, message: string): string[] {
+    const queue = queuedMessages(session);
+    if (queue[0] === message) this.triggerBatchHeadYield.delete(session.id);
+    return removeFirstOccurrence(queue, message);
   }
 
   private async runDeliveryTransaction(
@@ -20561,7 +20567,7 @@ export class SessionService {
               }
               const remaining =
                 intent.kind === "queued-flush"
-                  ? removeFirstOccurrence(queuedMessages(latest), message)
+                  ? this.queueWithoutFlushed(latest, message)
                   : queuedMessages(latest);
               writeSession(
                 this.config.dataDir,
