@@ -25,7 +25,9 @@ import {
   applyNormalizedSlotsUpdate,
   MANUAL_TITLE_LOCK_MESSAGE,
   normalizeSlotsUpdate,
+  listSessionSlotToolDirs,
   removeSessionSlotTool,
+  sessionSlotToolPrunable,
   withSessionSlotInstructions,
   SNAPSHOT_TOOL_NAME,
   TODO_TOOL_NAME,
@@ -1073,6 +1075,62 @@ describe("removeSessionSlotTool", () => {
     tempDirs.push(dataDir);
 
     expect(() => removeSessionSlotTool(dataDir, "api-1", ["codex-home"])).not.toThrow();
+  });
+
+  function seedFullCodexHome(dataDir: string): string {
+    const toolDir = seedToolDir(dataDir, true);
+    const home = join(toolDir, "codex-home");
+    mkdirSync(join(home, "plugins"), { recursive: true });
+    writeFileSync(join(home, "plugins", "x"), "x", "utf8");
+    writeFileSync(join(home, "config.toml"), "", "utf8");
+    writeFileSync(join(home, "state_5.sqlite"), "", "utf8");
+    mkdirSync(join(home, "sessions", "2026", "01"), { recursive: true });
+    writeFileSync(join(home, "sessions", "2026", "01", "rollout-1.jsonl"), "{}\n", "utf8");
+    return toolDir;
+  }
+
+  it("keeps only codex-home/sessions under a nested keep path", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    const toolDir = seedFullCodexHome(dataDir);
+
+    removeSessionSlotTool(dataDir, "api-1", ["codex-home/sessions"]);
+
+    expect(readdirSync(toolDir)).toEqual(["codex-home"]);
+    expect(readdirSync(join(toolDir, "codex-home"))).toEqual(["sessions"]);
+    expect(
+      existsSync(join(toolDir, "codex-home", "sessions", "2026", "01", "rollout-1.jsonl")),
+    ).toBe(true);
+  });
+
+  it("removes the whole dir when the nested keep path is absent", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    const toolDir = seedToolDir(dataDir, false);
+    mkdirSync(join(toolDir, "codex-home", "plugins"), { recursive: true });
+
+    removeSessionSlotTool(dataDir, "api-1", ["codex-home/sessions"]);
+
+    expect(existsSync(toolDir)).toBe(false);
+  });
+
+  it("sessionSlotToolPrunable is false for a trimmed dir and true for an untrimmed one", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    const keep = ["codex-home/sessions"];
+    expect(sessionSlotToolPrunable(dataDir, "api-1", keep)).toBe(false);
+    seedFullCodexHome(dataDir);
+    expect(sessionSlotToolPrunable(dataDir, "api-1", keep)).toBe(true);
+    removeSessionSlotTool(dataDir, "api-1", keep);
+    expect(sessionSlotToolPrunable(dataDir, "api-1", keep)).toBe(false);
+  });
+
+  it("listSessionSlotToolDirs lists tool dir ids", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    expect(listSessionSlotToolDirs(dataDir)).toEqual([]);
+    seedToolDir(dataDir, false);
+    expect(listSessionSlotToolDirs(dataDir)).toEqual(["api-1"]);
   });
 });
 
