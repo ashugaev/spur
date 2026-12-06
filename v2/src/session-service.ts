@@ -4104,6 +4104,9 @@ export class SessionService {
   // Epoch ms of the first drain-ready poll that yielded to each pending
   // send-trigger batch (session -> workId); bounds yieldsToTriggerBatch.
   private readonly triggerBatchYieldSince = new Map<string, Map<string, number>>();
+  // First yield epoch ms of the current queue head (session -> head text);
+  // caps the hold per queued message however many batches keep arriving.
+  private readonly triggerBatchHeadYield = new Map<string, { head: string; since: number }>();
   // Epoch ms at which the latest pane write to the session started
   // (recordPaneWrite); queuedDeliveryState's fence.
   private readonly paneWriteFenceAt = new Map<string, number>();
@@ -4728,6 +4731,7 @@ export class SessionService {
     this.scheduledWakeClaims.clear();
     this.scheduledWakeLastFailure.clear();
     this.triggerBatchYieldSince.clear();
+    this.triggerBatchHeadYield.clear();
     this.sidecarEndpoints.clear();
     this.sidecarObservation = undefined;
     this.sidecarObservationRevision += 1;
@@ -27597,24 +27601,34 @@ export class SessionService {
   /**
    * Whether a drain-ready queued message should wait for a pending send-trigger
    * batch, which only delivers into a waiting agent after the idle window and
-   * would otherwise lose every window to the drain. Each batch workId holds the
-   * drain for at most twice the send window from its first drain-ready poll;
-   * Telegram batches never hold. A memory hold blocks trigger delivery, so it
-   * releases the drain.
+   * would otherwise lose every window to the drain. Holds while some batch
+   * workId is younger than twice the send window (from its first drain-ready
+   * poll) AND the current queue head first yielded less than twice the send
+   * window ago, so one message waits at most that long however many batches
+   * arrive. The head clock restarts on a head text change, a drain delivery,
+   * an empty queue, or no pending batch. Telegram batches never hold. A memory
+   * hold blocks trigger delivery, so it releases the drain.
    */
-  private yieldsToTriggerBatch(sessionId: string): boolean {
+  private yieldsToTriggerBatch(sessionId: string, head: string): boolean {
     const capMs = 2 * getIdleWaitBeforeFlushMs();
     if (capMs === 0 || this.memoryHold.engaged) return false;
     const workIds = pendingTriggerSendWorkIds(this.config.dataDir, sessionId);
     const previous = this.triggerBatchYieldSince.get(sessionId);
     if (workIds.length === 0) {
       this.triggerBatchYieldSince.delete(sessionId);
+      this.triggerBatchHeadYield.delete(sessionId);
       return false;
     }
     const now = Date.now();
     const current = new Map(workIds.map((workId) => [workId, previous?.get(workId) ?? now]));
     this.triggerBatchYieldSince.set(sessionId, current);
-    return [...current.values()].some((firstSeenMs) => now - firstSeenMs < capMs);
+    if (![...current.values()].some((firstSeenMs) => now - firstSeenMs < capMs)) return false;
+    let headYield = this.triggerBatchHeadYield.get(sessionId);
+    if (headYield?.head !== head) {
+      headYield = { head, since: now };
+      this.triggerBatchHeadYield.set(sessionId, headYield);
+    }
+    return now - headYield.since < capMs;
   }
 
   private async tryDeliverQueuedMessage(sessionId: string): Promise<boolean> {
@@ -27708,11 +27722,6 @@ export class SessionService {
           }
         }
 
-        // Before the claim: nothing is typed and remove/flush never 409 here.
-        if (settle.holdable && this.yieldsToTriggerBatch(sessionId)) {
-          return false;
-        }
-
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !this.shouldRunDelivery(latest) ||
@@ -27727,6 +27736,12 @@ export class SessionService {
           return false;
         }
 
+        // Before the claim: nothing is typed and remove/flush never 409 here.
+        // Synchronous check on the re-read head, no await before the claim.
+        if (settle.holdable && this.yieldsToTriggerBatch(sessionId, nextMessage)) {
+          return false;
+        }
+
         // Same synchronous span as the re-read above: a removal that landed
         // before it is already gone from `latest`; one after it sees the claim.
         this.queueDeliveryInFlight.add(sessionId);
@@ -27736,6 +27751,7 @@ export class SessionService {
         // A delivery that actually landed clears any dedup so a LATER
         // failure (a new problem, not a repeat) logs fresh.
         this.queuedMessageDeliveryLastFailure.delete(sessionId);
+        this.triggerBatchHeadYield.delete(sessionId);
         return true;
       } catch (error) {
         // Wraps the whole attempt, not just the pane write: ensureSessionReadyForSend
@@ -27909,6 +27925,11 @@ export class SessionService {
           return;
         }
         const session = readSession(this.config.dataDir, sessionId);
+        // An emptied queue ends the head's trigger-batch hold clock, so the
+        // same text queued again starts its own.
+        if (!session || !hasQueuedMessages(session)) {
+          this.triggerBatchHeadYield.delete(sessionId);
+        }
         if (!this.shouldRunDelivery(session)) {
           return;
         }
