@@ -18343,6 +18343,42 @@ describe("SessionService", () => {
       }
     });
 
+    it("restarts the hold for an equal-text next message after a flush sends the head", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["ok", "ok"]);
+      const t0 = Date.now();
+      let flushedAt = 0;
+      let flush: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { flushQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (flush === undefined && elapsed >= 10_000) {
+          flush = serviceRef.current?.flushQueuedMessage("api-1", "ok").then(() => {
+            flushedAt = Date.now();
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await flush;
+        expect(flushedAt).toBeGreaterThan(0);
+        expect(sentAt).toHaveLength(2);
+        // 30 s settle after the flush's pane write, then a fresh 60 s hold.
+        // The stale head clock would release it about 50 s after the flush.
+        expect(sentAt[1]! - flushedAt).toBeGreaterThanOrEqual(85_000);
+        expect(sentAt[1]! - flushedAt).toBeLessThanOrEqual(93_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
       const service = await createDisposedSessionService();
       const internals = sessionServiceInternals(service);
