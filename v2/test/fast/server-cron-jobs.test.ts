@@ -6,7 +6,12 @@ import { SessionService } from "../../src/session-service.js";
 import { startServer } from "../../src/server.js";
 import type { CronJobEditDraft, CronJobsResponse, SessionView } from "../../src/types.js";
 import * as hostMemory from "../../src/host-memory.js";
-import { cleanupTrackedTempDirs, createTempDir, findFreePort } from "../helpers/common.js";
+import {
+  cleanupTrackedTempDirs,
+  createTempDir,
+  findFreePort,
+  startOnFreePort,
+} from "../helpers/common.js";
 
 beforeEach(() => {
   // Cron editor assertions must not depend on the runner's memory pressure.
@@ -36,41 +41,7 @@ async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {
   const dataDir = join(root, "data");
   await mkdir(repoDir, { recursive: true });
   await mkdir(dataDir, { recursive: true });
-  const port = await findFreePort();
-  const webhookPort = await findFreePort();
   const configPath = join(root, "spur.yaml");
-  await writeFile(
-    configPath,
-    [
-      "server:",
-      "  host: 127.0.0.1",
-      `  port: ${port}`,
-      `dataDir: ${dataDir}`,
-      `worktreeDir: ${join(root, "worktrees")}`,
-      "projects:",
-      "  demo:",
-      `    path: ${repoDir}`,
-      "    sources:",
-      `      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: ${options.runOnStart === true}}`,
-      "      hook:",
-      "        type: webhook",
-      "        host: 127.0.0.1",
-      `        port: ${webhookPort}`,
-      "        path: /hook",
-      "        secret: webhook-secret-x",
-      "    triggers:",
-      "      audit:",
-      "        source: nightly",
-      "        event: cron:tick",
-      "        spawn:",
-      `          prompt: ${options.prompt ?? "audit sessions"}`,
-      "          overrides: {worktree: true}",
-      "  plain:",
-      `    path: ${repoDir}`,
-      "    sessionPrefix: plain",
-    ].join("\n"),
-    "utf8",
-  );
   await writeFile(
     join(dataDir, "events.jsonl"),
     [
@@ -97,7 +68,47 @@ async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {
       .concat("\n"),
     "utf8",
   );
-  const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+  // Both the daemon port and the webhook port are released before the bind, so
+  // each retry re-picks both.
+  const { server, port } = await startOnFreePort(
+    (_port, path) => startServer(path, { info: () => undefined, warn: () => undefined }),
+    async (port) => {
+      const webhookPort = await findFreePort();
+      await writeFile(
+        configPath,
+        [
+          "server:",
+          "  host: 127.0.0.1",
+          `  port: ${port}`,
+          `dataDir: ${dataDir}`,
+          `worktreeDir: ${join(root, "worktrees")}`,
+          "projects:",
+          "  demo:",
+          `    path: ${repoDir}`,
+          "    sources:",
+          `      nightly: {type: cron, schedule: '0 3 * * *', runOnStart: ${options.runOnStart === true}}`,
+          "      hook:",
+          "        type: webhook",
+          "        host: 127.0.0.1",
+          `        port: ${webhookPort}`,
+          "        path: /hook",
+          "        secret: webhook-secret-x",
+          "    triggers:",
+          "      audit:",
+          "        source: nightly",
+          "        event: cron:tick",
+          "        spawn:",
+          `          prompt: ${options.prompt ?? "audit sessions"}`,
+          "          overrides: {worktree: true}",
+          "  plain:",
+          `    path: ${repoDir}`,
+          "    sessionPrefix: plain",
+        ].join("\n"),
+        "utf8",
+      );
+      return configPath;
+    },
+  );
   return { port, configPath, dataDir, stop: () => server.stop() };
 }
 
