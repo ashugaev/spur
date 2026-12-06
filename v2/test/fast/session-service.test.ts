@@ -41728,10 +41728,9 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
     expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
-    // Whole codex-home during cleanup; trimmed to the rollouts once teardown ends clean.
+    // A Claude session has no Codex rollouts to trim to.
     expect(removeSessionSlotToolMock.mock.calls).toEqual([
       [TEST_DATA_DIR, "api-1", ["codex-home"]],
-      [TEST_DATA_DIR, "api-1", ["codex-home/sessions"]],
     ]);
     expect(deleteTelegramSourceStateForSessionMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
@@ -41806,7 +41805,7 @@ describe("SessionService", () => {
   describe("complete trims the tool dir after confirmed teardown", () => {
     async function completeAnchor(memberStatus: "running" | "killed") {
       createSessionStore(
-        sessionRecord({ id: "api-1", status: "running" }),
+        sessionRecord({ id: "api-1", status: "running", agent: "codex" }),
         sessionRecord({ id: "api-2", status: memberStatus, workspaceId: "api-1" }),
       );
       tmuxSessionExistsMock.mockResolvedValue(false);
@@ -41853,11 +41852,14 @@ describe("SessionService", () => {
       };
     }
 
+    // Codex's pre-kill lookup is all-pane too, so its counts are one above the probe count.
     it.each([
-      ["pause", 0],
-      ["complete", 1],
-    ] as const)("%s runs the post-kill pane probe %i time(s)", async (action, probes) => {
-      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent: "claude" }));
+      ["pause", "claude", 0],
+      ["complete", "claude", 0],
+      ["pause", "codex", 1],
+      ["complete", "codex", 2],
+    ] as const)("%s of %s makes %i all-pane lookup(s)", async (action, agent, lookups) => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent }));
       tmuxSessionExistsMock.mockResolvedValue(false);
       lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
       lookupTmuxSessionPanePidsMock.mockClear();
@@ -41868,8 +41870,7 @@ describe("SessionService", () => {
 
       await service[action]("api-1");
 
-      // Claude's pre-kill lookup is single-pane, so every all-pane call is the confirm probe.
-      expect(lookupTmuxSessionPanePidsMock).toHaveBeenCalledTimes(probes);
+      expect(lookupTmuxSessionPanePidsMock).toHaveBeenCalledTimes(lookups);
       service.dispose();
     });
 
@@ -41897,7 +41898,7 @@ describe("SessionService", () => {
     });
 
     it("completes and cleans up when the trim throws", async () => {
-      createSessionStore(sessionRecord({ id: "api-1", status: "running" }));
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent: "codex" }));
       tmuxSessionExistsMock.mockResolvedValue(false);
       lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
       removeSessionSlotToolMock.mockImplementation((_dir, _id, keep: string[]) => {
@@ -43157,10 +43158,9 @@ describe("SessionService", () => {
 
     expect(existsSync(artifactDirForSession("api-1"))).toBe(true);
     expect(removeSessionSlotToolMock.mock.calls.filter(([, id]) => id === "api-1")).toEqual([]);
-    // The closing sibling's own tool dir is per-session; only its rollouts survive completion.
+    // The closing sibling's own tool dir is per-session.
     expect(removeSessionSlotToolMock.mock.calls).toEqual([
       [TEST_DATA_DIR, "api-2", ["codex-home"]],
-      [TEST_DATA_DIR, "api-2", ["codex-home/sessions"]],
     ]);
   });
 

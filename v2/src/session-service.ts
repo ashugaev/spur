@@ -23787,7 +23787,10 @@ export class SessionService {
       if (!request.skipRuntimeTeardown) {
         ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
-          ...(targetStatus === "completed" ? { confirmExit: true as const } : {}),
+          // Only a Codex tool dir has state left to trim.
+          ...(targetStatus === "completed" && session.agent === "codex"
+            ? { confirmExit: true as const }
+            : {}),
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
         }));
         await this.cleanupSessionServices(session);
