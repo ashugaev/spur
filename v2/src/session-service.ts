@@ -23787,7 +23787,7 @@ export class SessionService {
       if (!request.skipRuntimeTeardown) {
         ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
-          confirmExit: true,
+          ...(targetStatus === "completed" ? { confirmExit: true as const } : {}),
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
         }));
         await this.cleanupSessionServices(session);

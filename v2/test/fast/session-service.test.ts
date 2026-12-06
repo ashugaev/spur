@@ -41852,6 +41852,26 @@ describe("SessionService", () => {
       };
     }
 
+    it.each([
+      ["pause", 0],
+      ["complete", 1],
+    ] as const)("%s runs the post-kill pane probe %i time(s)", async (action, probes) => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent: "claude" }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      lookupTmuxSessionPanePidsMock.mockClear();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+
+      await service[action]("api-1");
+
+      // Claude's pre-kill lookup is single-pane, so every all-pane call is the confirm probe.
+      expect(lookupTmuxSessionPanePidsMock).toHaveBeenCalledTimes(probes);
+      service.dispose();
+    });
+
     it("keeps the whole codex-home when a Codex all-pane lookup is unavailable", async () => {
       const { arrange, run } = await completeAgent("codex");
       // Only the pre-kill capture lookup fails; the post-kill one reads empty.
