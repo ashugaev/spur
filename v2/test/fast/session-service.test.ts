@@ -41854,7 +41854,9 @@ describe("SessionService", () => {
 
     it("keeps the whole codex-home when a Codex all-pane lookup is unavailable", async () => {
       const { arrange, run } = await completeAgent("codex");
-      arrange({ status: "unavailable" });
+      // Only the pre-kill capture lookup fails; the post-kill one reads empty.
+      lookupTmuxSessionPanePidsMock.mockResolvedValueOnce({ status: "unavailable" });
+      arrange({ status: "ok", panePids: [] });
       await run();
       expect(anchorTrims()).toEqual([]);
     });
