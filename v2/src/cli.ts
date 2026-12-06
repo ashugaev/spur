@@ -1982,14 +1982,14 @@ function helpNotes(command: Command): string[] {
     return [
       "Dry run by default: prints every group with its age, size, and the action it would take. Nothing is touched without `--execute`.",
       "Never collects a group with uncommitted changes, unpushed commits, an open PR, or any non-terminal member; blocked groups list their reason.",
-      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick.",
-      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo.",
+      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick; the daemon deletes their `session-tools/<id>` within 25h.",
+      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo (Codex: only before its tool dir is deleted).",
     ];
   }
   if (command.name() === "disk") {
     return [
       "Read-only: reports every Spur-attributable store plus host caches and worktree build caches, and writes `<dataDir>/disk-budget.json` for the daemon's warn sweep.",
-      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `none` is never reclaimed by this host.",
+      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `daemon` owns `session-tools` (deleted when the session has no record for 24h, or within 25h of archive; completed sessions keep only Codex conversation files), `none` is never reclaimed by this host.",
     ];
   }
   if (command.name() === "disk-gc") {
