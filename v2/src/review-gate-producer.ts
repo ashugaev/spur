@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { parse } from "yaml";
 import { integer, object, string, ReviewAppError } from "./github-app.js";
 import { requiredCiJobNames } from "./ci-job-definitions.js";
@@ -56,6 +57,7 @@ export async function produceGates(
   api: GateGitHub,
   policy: GatePolicy,
   target: WakeTarget = {},
+  readbackDelaysMs: readonly number[] = [3_000, 10_000],
 ): Promise<void> {
   const started = Date.now();
   const active = () => {
@@ -211,22 +213,39 @@ export async function produceGates(
           active();
           if (canConfirmFailure && failureCheck) {
             phase = "failure-readback";
-            progress();
-            const readback = object(await api.request(`${path}/${checkId}`));
-            active();
-            const writer = object(readback.app);
-            const output = object(readback.output);
-            failureConfirmed =
-              readback.id === checkId &&
-              readback.name === "Spur Approval Gate" &&
-              readback.head_sha === failureCheck.head &&
-              readback.external_id === failureCheck.externalId &&
-              writer.id === failureCheck.appId &&
-              writer.slug === "github-actions" &&
-              readback.status === "completed" &&
-              readback.conclusion === "failure" &&
-              output.title === "Approval blocked" &&
-              output.summary === "Candidate evidence unavailable";
+            // A failure PATCH acknowledged after a check-run 404 can read back stale; re-read before giving up.
+            for (const delay of [0, ...readbackDelaysMs]) {
+              if (delay > 0) await sleep(delay, undefined, { signal: api.scopeSignal });
+              active();
+              progress();
+              try {
+                const readback = object(await api.request(`${path}/${checkId}`));
+                active();
+                const writer = object(readback.app);
+                const output = object(readback.output);
+                failureConfirmed =
+                  readback.id === checkId &&
+                  readback.name === "Spur Approval Gate" &&
+                  readback.head_sha === failureCheck.head &&
+                  readback.external_id === failureCheck.externalId &&
+                  writer.id === failureCheck.appId &&
+                  writer.slug === "github-actions" &&
+                  readback.status === "completed" &&
+                  readback.conclusion === "failure" &&
+                  output.title === "Approval blocked" &&
+                  output.summary === "Candidate evidence unavailable";
+                if (failureConfirmed) break;
+                progress("failure-readback-mismatch");
+              } catch (error) {
+                if (
+                  api.scopeSignal?.aborted ||
+                  !(error instanceof ReviewAppError) ||
+                  /^gate-http-(401|403|429)$/.test(error.category)
+                )
+                  throw error;
+                progress(error.category);
+              }
+            }
             if (failureConfirmed) {
               phase = "failure-confirmed";
               progress();

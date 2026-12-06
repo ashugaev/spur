@@ -18169,10 +18169,370 @@ describe("SessionService", () => {
         expect(sentAt).toHaveLength(2);
         expect(sentAt[0]! - t0).toBeGreaterThanOrEqual(60_000);
         expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
-        // w2 is a new batch: its own cap holds m2 again.
+        // w2 is new and m2 is a new queue head: both caps hold m2 again.
         expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(60_000);
         expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["m1", "m2"]);
         expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("bounds the hold per queued message while new trigger batches keep arriving", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["queued follow up"]);
+      const t0 = Date.now();
+      const streamMs = 30 * 60_000;
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        return elapsed < streamMs ? [`w${Math.floor(elapsed / 50_000)}`] : [];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(sentAt).toHaveLength(1);
+        // 2x idle window (60 s) plus one poll tick, not the whole stream.
+        expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("does not hold the next queued message behind a batch already held for twice the send window", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1", "m2"]);
+      const t0 = Date.now();
+      pendingTriggerSendWorkIdsMock.mockReturnValue(["w1"]);
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(sentAt).toHaveLength(2);
+        expect(sentAt[0]! - t0).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
+        // The 30 s gap is the settle after m1's pane write, not a hold; a
+        // fresh hold on m2 would add 60 s.
+        expect(sentAt[1]! - sentAt[0]!).toBeLessThan(60_000);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["m1", "m2"]);
+        expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold when the queue head changes by removal", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["m1", "m2"]);
+      const t0 = Date.now();
+      let removedAt = 0;
+      let removal: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { removeQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      // The removal runs inside the mock so it lands between two polls, not
+      // inside a sleep that auto-advances the fake clock.
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (removedAt === 0 && elapsed >= 10_000) {
+          removedAt = Date.now();
+          removal = serviceRef.current?.removeQueuedMessage("api-1", "m1");
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await removal;
+        expect(removedAt).toBeGreaterThan(0);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["m2"]);
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - removedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - removedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for the same text queued again after the queue emptied", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1"]);
+      const t0 = Date.now();
+      let removed = false;
+      // The queue is emptied by a store write, as a pause that drops the queue
+      // does, so only the loop's empty-queue clear can end the head clock.
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (!removed && elapsed >= 10_000) {
+          removed = true;
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          const { queuedMessages: _dropped, ...emptied } = record;
+          sessions.set("api-1", emptied);
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(removed).toBe(true);
+        expect(sentAt).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(70_000);
+
+        const record = sessions.get("api-1");
+        if (!record) throw new Error("missing session");
+        sessions.set("api-1", {
+          ...record,
+          queuedMessages: { messages: ["m1"], awaitingPrompt: false },
+        });
+        listSessionsMock.mockReturnValue([sessions.get("api-1")]);
+        const queuedAt = Date.now();
+        await sessionServiceInternals(service).runDeliveryLoop("api-1");
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - queuedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - queuedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for the same text queued again right after its removal", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1"]);
+      const t0 = Date.now();
+      let requeuedAt = 0;
+      const serviceRef: {
+        current?: { removeQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      let removal: Promise<unknown> | undefined;
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (requeuedAt === 0 && elapsed >= 10_000) {
+          requeuedAt = Date.now();
+          removal = serviceRef.current?.removeQueuedMessage("api-1", "m1");
+          // Same synchronous span: no poll sees the queue empty in between.
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          sessions.set("api-1", {
+            ...record,
+            queuedMessages: { messages: ["m1"], awaitingPrompt: false },
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await removal;
+        expect(requeuedAt).toBeGreaterThan(0);
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - requeuedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - requeuedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for an equal-text next message after a flush sends the head", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["ok", "ok"]);
+      const t0 = Date.now();
+      let flushedAt = 0;
+      let flush: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { flushQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (flush === undefined && elapsed >= 10_000) {
+          flush = serviceRef.current?.flushQueuedMessage("api-1", "ok").then(() => {
+            flushedAt = Date.now();
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await flush;
+        expect(flushedAt).toBeGreaterThan(0);
+        expect(sentAt).toHaveLength(2);
+        // 30 s settle after the flush's pane write, then a fresh 60 s hold.
+        // The stale head clock would release it about 50 s after the flush.
+        expect(sentAt[1]! - flushedAt).toBeGreaterThanOrEqual(85_000);
+        expect(sentAt[1]! - flushedAt).toBeLessThanOrEqual(93_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for the same text queued again after a flush persists its removal then fails the ack probe", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["ok"]);
+      const t0 = Date.now();
+      let requeuedAt = 0;
+      let flush: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { flushQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (flush === undefined && elapsed >= 10_000) {
+          flush = serviceRef.current?.flushQueuedMessage("api-1", "ok").catch(() => {
+            // The unconfirmed-submit path persisted the removal before rethrowing.
+            const record = sessions.get("api-1");
+            if (!record) throw new Error("missing session");
+            const {
+              queuedMessageTyped: _typed,
+              submitUnconfirmedAt: _unconfirmed,
+              ...rest
+            } = record;
+            requeuedAt = Date.now();
+            sessions.set("api-1", {
+              ...rest,
+              queuedMessages: { messages: ["ok"], awaitingPrompt: false },
+            });
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockRejectedValueOnce(
+        new TmuxProbeUnknownError("ack probe failed"),
+      );
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await flush;
+        expect(requeuedAt).toBeGreaterThan(0);
+        await sessionServiceInternals(service).runDeliveryLoop("api-1");
+        expect(sentAt).toHaveLength(2);
+        // 30 s settle after the flush's pane write, then a fresh 60 s hold.
+        expect(sentAt[1]! - requeuedAt).toBeGreaterThanOrEqual(85_000);
+        expect(sentAt[1]! - requeuedAt).toBeLessThanOrEqual(93_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    // Every row starts with a head clock set for head "m1" on a queue of
+    // ["m1", "m2"], then applies one mutation and reads the clock back.
+    it.each([
+      ["enqueue behind the head", "kept"],
+      ["remove a non-head message", "kept"],
+      ["remove the head", "cleared"],
+      ["flush a non-head message", "kept"],
+      ["flush the head", "cleared"],
+      ["flush the head, ack probe fails after the removal persists", "cleared"],
+      ["queue dropped by a record write, next loop pass", "cleared"],
+      ["retire through pruneSessionScopedState", "cleared"],
+      ["drain delivers the head", "cleared"],
+    ] as const)("head clock after queue mutation: %s -> %s", async (mutation, outcome) => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions } = seedQueue([]);
+      pendingTriggerSendWorkIdsMock.mockReturnValue(["w1"]);
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      // Queued after construction: the service starts no delivery runner for it.
+      const seeded = sessions.get("api-1");
+      if (!seeded) throw new Error("missing session");
+      sessions.set("api-1", {
+        ...seeded,
+        queuedMessages: { messages: ["m1", "m2"], awaitingPrompt: false },
+      });
+      const since = Date.now() - (mutation === "drain delivers the head" ? 120_000 : 0);
+      internals.triggerBatchHeadYield.set("api-1", { head: "m1", since });
+      // An aged batch holds nothing, so the drain case reaches its delivery.
+      internals.triggerBatchYieldSince.set("api-1", new Map([["w1", since]]));
+      try {
+        if (mutation === "enqueue behind the head") {
+          await service.send("api-1", { message: "m3", queue: true });
+        } else if (mutation === "remove a non-head message") {
+          await service.removeQueuedMessage("api-1", "m2");
+        } else if (mutation === "remove the head") {
+          await service.removeQueuedMessage("api-1", "m1");
+        } else if (mutation === "flush a non-head message") {
+          await service.flushQueuedMessage("api-1", "m2");
+        } else if (mutation === "flush the head") {
+          await service.flushQueuedMessage("api-1", "m1");
+        } else if (mutation.startsWith("flush the head, ack probe")) {
+          const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+          vi.spyOn(internals, "waitForSubmitAck").mockRejectedValueOnce(
+            new TmuxProbeUnknownError("ack probe failed"),
+          );
+          await expect(service.flushQueuedMessage("api-1", "m1")).rejects.toBeInstanceOf(
+            TmuxProbeUnknownError,
+          );
+        } else if (mutation.startsWith("queue dropped")) {
+          // Reopen drops the whole queue by record write, with no queue API call.
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          const { queuedMessages: _dropped, ...emptied } = record;
+          sessions.set("api-1", emptied);
+          expect(internals.triggerBatchHeadYield.has("api-1")).toBe(true);
+          await internals.runDeliveryLoop("api-1");
+        } else if (mutation.startsWith("retire")) {
+          internals.pruneSessionScopedState(new Set());
+        } else {
+          await internals.tryDeliverQueuedMessage("api-1");
+        }
+        expect(internals.triggerBatchHeadYield.get("api-1")).toEqual(
+          outcome === "kept" ? { head: "m1", since } : undefined,
+        );
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      for (const id of ["api-1", "api-2"]) {
+        internals.triggerBatchYieldSince.set(id, new Map([["w1", 1]]));
+        internals.triggerBatchHeadYield.set(id, { head: "m1", since: 1 });
+      }
+
+      internals.pruneSessionScopedState(new Set(["api-2"]));
+
+      expect(internals.triggerBatchYieldSince.has("api-1")).toBe(false);
+      expect(internals.triggerBatchHeadYield.has("api-1")).toBe(false);
+      expect(internals.triggerBatchYieldSince.has("api-2")).toBe(true);
+      expect(internals.triggerBatchHeadYield.has("api-2")).toBe(true);
+      service.dispose();
+    });
+
+    it("restarts the hold for an equal-text next message after a drain delivers", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["ok", "ok"]);
+      const t0 = Date.now();
+      pendingTriggerSendWorkIdsMock.mockImplementation(() =>
+        sentAt.length === 0 ? ["w1"] : ["w1", "w2"],
+      );
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(sentAt).toHaveLength(2);
+        expect(sentAt[0]! - t0).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
+        expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(60_000);
       } finally {
         service.dispose();
       }

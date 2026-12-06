@@ -1444,6 +1444,8 @@ type SessionServiceInternals = {
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
   lastHumanHeldNudgeRevisions: Map<string, string>;
+  triggerBatchYieldSince: Map<string, Map<string, number>>;
+  triggerBatchHeadYield: Map<string, { head: string; since: number }>;
   pruneSessionScopedState(liveIds: ReadonlySet<string>): void;
   waitForSubmitAck(
     binding: { scan(text: string): Promise<{ found: boolean; lastScannedFile: string | null }> },
