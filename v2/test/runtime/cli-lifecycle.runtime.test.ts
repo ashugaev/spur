@@ -4609,6 +4609,61 @@ projects:
     expect(result.spawned.agent).toBe("codex");
   });
 
+  it("trims a completed codex session's tools to its rollouts and reopens the same thread", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-codex-trim-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+      SPUR_FAKE_GH_STATE_FILE: context.ghStateFile,
+    });
+    const configPath = await context.writeConfig(
+      "codex-trim.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          configPath,
+          "spawn",
+          "api",
+          "trim me",
+          "--agent",
+          "codex",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    await waitForCleanTodoLedger(context, spawned.id);
+    await context.execCli(["--config", configPath, "complete", spawned.id, "--json"]);
+
+    const toolDir = join(context.dataDir, "session-tools", spawned.id);
+    expect(await readdir(toolDir)).toEqual(["codex-home"]);
+    expect(await readdir(join(toolDir, "codex-home"))).toEqual(["sessions"]);
+
+    const reopened = JSON.parse(
+      (await context.execCli(["--config", configPath, "reopen", spawned.id, "--json"])).stdout,
+    ) as SessionView;
+    expect(reopened.launchCommand).toContain("resume");
+    expect(reopened.launchCommand).toContain(`thread-${spawned.id}`);
+    await pollUntil(
+      async () =>
+        (
+          JSON.parse(
+            (await context.execCli(["--config", configPath, "list", "--json"])).stdout,
+          ) as SessionView[]
+        ).find((session) => session.id === spawned.id)?.state,
+      { timeoutMs: 45_000, accept: (state) => state === "waiting" },
+    );
+  });
+
   it("restores a cursor session through the native resume command", async () => {
     const result = await runRestoreScenario({
       agent: "cursor",
