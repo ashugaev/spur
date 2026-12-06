@@ -364,9 +364,9 @@ test.describe("Version menu Auto checkbox", () => {
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
     const notice = page.getByTestId("version-update-failure");
     await expect(notice).toHaveRole("alert");
-    await expect(notice.locator("> b")).toHaveText("Update to 1.5.0 failed");
+    await expect(notice.locator("> b")).toHaveText("Update to v1.5.0 failed");
     await expect(notice.locator("> span")).toHaveText(
-      "an automatic rollback happened, auto-update is suspended",
+      "An automatic rollback happened. Auto-update paused.",
     );
     await expect(notice).toHaveCSS(
       "background-color",
@@ -420,10 +420,10 @@ test.describe("Version menu Auto checkbox", () => {
       })
       .click();
     const notice = page.getByTestId("version-update-failure");
-    await expect(notice.locator("> b")).toHaveText(
-      "Update to 1.5.0 installed but the services were not restarted",
+    await expect(notice.locator("> b")).toHaveText("v1.5.0 installed, restart required");
+    await expect(notice.locator("> span")).toHaveText(
+      "Services were not restarted. Restart Spur to finish.",
     );
-    await expect(notice.locator("> span")).toHaveText("restart Spur to finish");
     await expect(notice).toHaveClass(/bg-\[var\(--color-status-attention-bg\)\]/);
     await expect(page.getByRole("checkbox", { name: "Auto update" })).toBeChecked();
     const installedRow = page.locator("li", { has: page.getByText("v1.5.0", { exact: true }) });
@@ -467,8 +467,8 @@ test.describe("Version menu Auto checkbox", () => {
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
 
     const notice = page.getByTestId("version-update-failure");
-    await expect(notice.locator("> b")).toHaveText("Update to 1.5.0 failed");
-    await expect(notice.locator("> span")).toHaveText("an automatic rollback happened");
+    await expect(notice.locator("> b")).toHaveText("Update to v1.5.0 failed");
+    await expect(notice.locator("> span")).toHaveText("An automatic rollback happened.");
     await expect(page.getByTestId("version-auto-word")).toHaveText("off");
   });
 

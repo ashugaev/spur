@@ -104,9 +104,9 @@ async function open(
       : surface === "Respawn"
         ? /edit & respawn/i
         : surface === "Desk spawn"
-          ? /^desk agent$/i
-          : /^handoff$/i;
-  if (surface === "Desk spawn" || surface === "Handoff") {
+          ? /^add agent to desk$/i
+          : /^handoff to another agent$/i;
+  if (surface !== "Spawn") {
     await page.getByRole("button", { name: "More session actions" }).click();
     await page.getByRole("menuitem", { name: opener }).click();
   } else {

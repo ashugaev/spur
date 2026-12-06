@@ -27,16 +27,19 @@ function render(ui: ReactElement) {
   return rtlRender(ui, { wrapper: TestProviders });
 }
 
-function secondaryAction(name: string | RegExp) {
-  if (!screen.queryByRole("menu", { name: "Session actions" })) {
-    fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
-  }
-  return screen.getByRole("menuitem", { name });
+function sessionActionsTrigger() {
+  return screen.getByRole("button", { name: "More session actions" });
 }
 
-async function findSecondaryAction(name: string | RegExp) {
+function openSessionActions() {
+  const trigger = sessionActionsTrigger();
+  if (trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger);
+  return within(screen.getByRole("menu", { name: "More session actions" }));
+}
+
+async function clickSessionAction(name: string) {
   await screen.findByRole("button", { name: "More session actions" });
-  return secondaryAction(name);
+  fireEvent.click(openSessionActions().getByRole("menuitem", { name }));
 }
 
 async function revealDetails(name: string) {
@@ -228,7 +231,7 @@ function firePreviewPointerEvent(
 }
 
 describe("SessionDetail reasoning validity", () => {
-  it.each(["Desk agent", "Handoff"])(
+  it.each(["Add agent to desk", "Handoff to another agent"])(
     "settles %s choices with no stored model and survives a repeated agent choice",
     async (opener) => {
       vi.spyOn(global, "fetch").mockImplementation(async (input) => {
@@ -251,13 +254,14 @@ describe("SessionDetail reasoning validity", () => {
         return new Response(JSON.stringify({}));
       });
       render(<SessionDetail sessionId="api-a1" />);
-      fireEvent.click(await findSecondaryAction(opener));
-      const surface = opener === "Desk agent" ? "Desk spawn" : "Handoff";
+      await clickSessionAction(opener);
+      const desk = opener === "Add agent to desk";
+      const surface = desk ? "Desk spawn" : "Handoff";
       expect(screen.getByRole("dialog")).toHaveAttribute("aria-modal", "true");
       const submit = screen
-        .getAllByRole("button", { name: opener === "Desk agent" ? /^spawn$/i : /^handoff$/i })
+        .getAllByRole("button", { name: desk ? /^spawn$/i : /^handoff$/i })
         .at(-1)!;
-      if (opener === "Desk agent")
+      if (desk)
         fireEvent.change(screen.getByRole("textbox", { name: "Desk agent prompt" }), {
           target: { value: "Verify reasoning" },
         });
@@ -319,20 +323,18 @@ describe("SessionDetail header", () => {
     expect(task.closest("details")).not.toHaveAttribute("open");
     expect(runtime.closest("details")).not.toHaveAttribute("open");
     expect(screen.getByRole("button", { name: "Copy task" })).not.toBeVisible();
-    const header = screen.getByRole("heading", { level: 1 }).closest("header")!;
+    const header = screen.getByRole("banner");
     expect(within(header).queryByText(/Full task details/)).not.toBeInTheDocument();
     expect(
       within(header).queryByText("Keep the recovery controls exposed"),
     ).not.toBeInTheDocument();
     expect(screen.getByText("Agent needs recovery")).toBeVisible();
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
-    const more = screen.getByRole("button", { name: "More session actions" });
-    fireEvent.click(more);
-    const logs = screen.getByRole("menuitem", { name: "Logs" });
+    const logs = openSessionActions().getByRole("menuitem", { name: "Logs" });
     logs.focus();
     fireEvent.keyDown(logs, { key: "Escape" });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    expect(more).toHaveFocus();
+    expect(sessionActionsTrigger()).toHaveFocus();
     fireEvent.click(task);
     expect(screen.getByRole("button", { name: "Copy task" })).toBeInTheDocument();
     const taskDetails = task.closest("details")!;
@@ -380,8 +382,8 @@ describe("SessionDetail header", () => {
 
       await screen.findByRole("button", { name: "More session actions" });
       expect(screen.queryByRole("button", { name: "Switch account" })).not.toBeInTheDocument();
-      fireEvent.click(secondaryAction("Switch account"));
-      expect(screen.queryByRole("menu", { name: "Session actions" })).not.toBeInTheDocument();
+      await clickSessionAction("Switch account");
+      expect(screen.queryByRole("menu", { name: "More session actions" })).not.toBeInTheDocument();
       expect(
         await screen.findByRole("dialog", {
           name: provider === "claude" ? "Switch Claude account" : "Switch Codex account",
@@ -390,7 +392,7 @@ describe("SessionDetail header", () => {
     },
   );
 
-  it("shows the session model in the header meta row when present", async () => {
+  it("shows the session model in Runtime when present", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
 
@@ -409,12 +411,13 @@ describe("SessionDetail header", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
+    await revealDetails("Runtime & Access");
     await waitFor(() => {
       expect(screen.getByText("claude-model-id")).toBeInTheDocument();
     });
   });
 
-  it("omits the model segment from the header meta row when absent", async () => {
+  it("omits the model from Runtime when absent", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
 
@@ -431,8 +434,9 @@ describe("SessionDetail header", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
+    await revealDetails("Runtime & Access");
     await waitFor(() => {
-      expect(screen.getByText("api-a1")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /claude.*api-a1/i })).toBeInTheDocument();
     });
     expect(screen.queryByText("undefined")).not.toBeInTheDocument();
   });
@@ -478,10 +482,11 @@ describe("SessionDetail wake markers", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
-      expect(screen.getByText("interval wake")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /interval wake scheduled/i })).toBeInTheDocument();
     });
     expect(screen.getAllByText(/in \d+m/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText("every 5m").length).toBeGreaterThan(0);
+    expect(screen.getByText("Wake interval")).toBeInTheDocument();
+    expect(screen.getByText("5m")).toBeInTheDocument();
     expect(screen.getByText("Next wake")).toBeInTheDocument();
     expect(screen.getByText("Wake stop condition")).toBeInTheDocument();
     expect(screen.getByText("CI is green")).toBeInTheDocument();
@@ -517,11 +522,11 @@ describe("SessionDetail wake markers", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
-      expect(screen.getByText("daily wake")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /daily wake scheduled/i })).toBeInTheDocument();
     });
     expect(screen.getAllByText(/in \d+m/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText("daily 09:00, 17:00").length).toBeGreaterThan(0);
     expect(screen.getByText("Wake daily at")).toBeInTheDocument();
+    expect(screen.getByText("09:00, 17:00")).toBeInTheDocument();
     expect(screen.getByText("Wake stop condition")).toBeInTheDocument();
     expect(screen.getByText("Daily checks done")).toBeInTheDocument();
   });
@@ -753,12 +758,13 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    const nav = await screen.findByRole("navigation", { name: "Checkout group" });
+    const nav = await screen.findByRole("navigation", { name: "Desk" });
     expect(within(nav).getByRole("link", { name: /claude.*api-a1/i })).toBeInTheDocument();
     expect(within(nav).queryByRole("link", { name: /codex.*api-b2/i })).not.toBeInTheDocument();
     expect(within(nav).queryByRole("link", { name: /cursor.*api-c3/i })).not.toBeInTheDocument();
 
-    fireEvent.click(within(nav).getByRole("button", { name: "Show closed desk agents" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Desk actions" }));
+    fireEvent.click(within(nav).getByRole("menuitem", { name: /show closed/i }));
 
     expect(within(nav).getByRole("link", { name: /codex.*api-b2/i })).toBeInTheDocument();
     expect(within(nav).queryByRole("link", { name: /cursor.*api-c3/i })).not.toBeInTheDocument();
@@ -1212,8 +1218,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    const respawnButton = await screen.findByRole("button", { name: "Edit & Respawn" });
-    fireEvent.click(respawnButton);
+    await clickSessionAction("Edit & Respawn");
     expect(screen.getByDisplayValue("Fix auth")).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText("Initial message..."), {
@@ -1269,7 +1274,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     const respawnButton = screen.getByRole("button", { name: "Respawn" });
     await waitFor(() => expect(respawnButton).not.toBeDisabled());
     fireEvent.click(respawnButton);
@@ -1322,7 +1327,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     await waitFor(() => expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
 
@@ -1359,7 +1364,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     const select = screen.getByRole("combobox", { name: "Respawn agent" }) as HTMLSelectElement;
     expect(select.value).toBe("codex");
   });
@@ -1401,7 +1406,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     // Opens with the session's own model resolved through the carry rung,
     // once the catalog settles (not seeded directly ahead of that check).
     await waitFor(() => {
@@ -1454,7 +1459,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     expect(screen.getByRole("button", { name: "Respawn" })).toBeDisabled();
 
     await waitFor(() => {
@@ -1497,7 +1502,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
       target: { value: "cursor" },
     });
@@ -1547,7 +1552,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     // Carried from session.model, but not yet confirmed against the catalog:
     // must stay disabled until that fetch settles, not enable immediately.
     expect(screen.getByRole("button", { name: "Respawn" })).toBeDisabled();
@@ -1612,7 +1617,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     fireEvent.change(screen.getByRole("combobox", { name: "Respawn agent" }), {
       target: { value: "cursor" },
     });
@@ -1658,7 +1663,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     await waitFor(() => expect(screen.getByRole("button", { name: "Respawn" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "Respawn" }));
 
@@ -1693,7 +1698,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await findSecondaryAction("Handoff"));
+    await clickSessionAction("Handoff to another agent");
     const submitButton = screen.getAllByRole("button", { name: /^handoff$/i }).at(-1)!;
     expect(submitButton).toBeDisabled();
 
@@ -1731,7 +1736,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await findSecondaryAction("Handoff"));
+    await clickSessionAction("Handoff to another agent");
     const submitButton = screen.getAllByRole("button", { name: /^handoff$/i }).at(-1)!;
     await waitFor(() => {
       expect(submitButton).not.toBeDisabled();
@@ -1761,7 +1766,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     expect(screen.getByRole("button", { name: "Slash" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "History" })).toBeInTheDocument();
   });
@@ -1790,7 +1795,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     fireEvent.change(screen.getByPlaceholderText(/^Initial message\.\.\./), {
       target: { value: "Retry with new plan" },
     });
@@ -1828,7 +1833,7 @@ describe("SessionDetail voice input", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit & Respawn" }));
+    await clickSessionAction("Edit & Respawn");
     await waitFor(() => {
       expect(
         screen.getAllByRole("button", { name: "Start voice recording" }).length,
@@ -4734,7 +4739,7 @@ describe("SessionDetail logs", () => {
     ]);
 
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
 
     const dialog = screen.getByRole("dialog", { name: "Logs api-a1" });
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
@@ -4753,7 +4758,7 @@ describe("SessionDetail logs", () => {
       }),
     ]);
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     const alert = await within(screen.getByRole("dialog", { name: "Logs api-a1" })).findByRole(
       "alert",
     );
@@ -4779,10 +4784,10 @@ describe("SessionDetail logs", () => {
       }),
     ]);
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     expect(await screen.findByText("OLD_LOG_ROW")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close logs" }));
-    fireEvent.click(secondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     const dialog = screen.getByRole("dialog", { name: "Logs api-a1" });
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "No retained pane for runtime svc-1",
@@ -4803,7 +4808,7 @@ describe("SessionDetail logs", () => {
       retryResponse,
     ]);
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     const dialog = screen.getByRole("dialog", { name: "Logs api-a1" });
     fireEvent.click(await within(dialog).findByRole("button", { name: /^retry$/i }));
     expect(within(dialog).getByRole("button", { name: "Retrying…" })).toBeDisabled();
@@ -4825,9 +4830,9 @@ describe("SessionDetail logs", () => {
       }),
     ]);
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     fireEvent.click(screen.getByRole("button", { name: "Close logs" }));
-    fireEvent.click(secondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     const dialog = screen.getByRole("dialog", { name: "Logs api-a1" });
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "No retained pane for runtime svc-1",
@@ -4871,9 +4876,9 @@ describe("SessionDetail logs", () => {
       ),
     ]);
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     fireEvent.click(screen.getByRole("button", { name: "Close logs" }));
-    fireEvent.click(secondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
     const dialog = screen.getByRole("dialog", { name: "Logs api-a1" });
     expect(await within(dialog).findByText("NEW_ROW")).toBeInTheDocument();
     await act(async () =>
@@ -4956,7 +4961,7 @@ describe("SessionDetail logs", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
 
     expect(await screen.findByText("waiting")).toBeInTheDocument();
     expect(screen.getByText("needs input")).toBeInTheDocument();
@@ -5043,7 +5048,7 @@ describe("SessionDetail logs", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "System (1)" }));
-    fireEvent.click(secondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
 
     expect(await screen.findByText("waiting")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /history snapshot/i })).toHaveAttribute(
@@ -5128,7 +5133,7 @@ describe("SessionDetail logs", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Attached (1)" }));
-    fireEvent.click(secondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
 
     expect(await screen.findByText("waiting")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /history snapshot/i })).not.toBeInTheDocument();
@@ -7932,7 +7937,7 @@ describe("SessionDetail load state", () => {
 
     // Pause's follow-up read lands now, ahead of the backed-off poll and the 8s
     // toast auto-dismiss, so only the successful reload can clear the toast.
-    const pause = secondaryAction("Pause");
+    const pause = openSessionActions().getByRole("menuitem", { name: "Pause" });
     await act(async () => {
       fireEvent.click(pause);
       await vi.advanceTimersByTimeAsync(0);
@@ -8012,7 +8017,7 @@ describe("SessionDetail display state", () => {
     );
     render(<SessionDetail sessionId="api-a1" />);
     await expectStateBadge("completed");
-    expect(secondaryAction("Close Session")).toHaveAttribute(
+    expect(openSessionActions().getByRole("menuitem", { name: "Close Session" })).toHaveAttribute(
       "title",
       "Stop the agent and services, delete artifacts, remove the worktree",
     );
@@ -9299,11 +9304,8 @@ describe("SessionDetail pending leave-open action", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(
-      path === "recover"
-        ? await screen.findByRole("button", { name: "Recover" })
-        : await findSecondaryAction("Close Session"),
-    );
+    if (path === "recover") fireEvent.click(await screen.findByRole("button", { name: "Recover" }));
+    else await clickSessionAction("Close Session");
     if (path === "recover") fireEvent.click(screen.getByRole("button", { name: "Force Kill" }));
     await screen.findByRole("dialog", { name: "Open Pull Request" });
     fireEvent.click(screen.getByRole("button", { name: "Leave Pull Request Open" }));
@@ -9338,7 +9340,7 @@ describe("SessionDetail pending leave-open action", () => {
         fireEvent.click(screen.getByRole("button", { name: "Recover" }));
         expect(screen.getByRole("button", { name: "Force Kill" })).toBeEnabled();
       } else {
-        expect(secondaryAction("Close Session")).toBeEnabled();
+        expect(openSessionActions().getByRole("menuitem", { name: "Close Session" })).toBeEnabled();
       }
     } else if (path === "complete") {
       expect(screen.getByRole("button", { name: "Reopen" })).toBeInTheDocument();
@@ -9398,7 +9400,7 @@ describe("SessionDetail GitHub PR check unavailable", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await findSecondaryAction("Close Session"));
+    await clickSessionAction("Close Session");
 
     await waitFor(() => {
       expect(
@@ -9510,7 +9512,9 @@ describe("SessionDetail lifecycle operation", () => {
       await advance();
       expect(screen.getByText("Invalid session lifecycle snapshot")).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Fix auth" })).not.toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Close Session" })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "More session actions" }),
+      ).not.toBeInTheDocument();
       current = sessionFixture();
       // The rejected read is a failed poll: the next one backs off to 2x the 4s base.
       await advance(8_000);
@@ -9583,7 +9587,10 @@ describe("SessionDetail lifecycle operation", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Restart session" }));
     await advance();
     expect(bodies).toEqual([{ restart: true, operationId: expect.any(String) }]);
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Restarting session" })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
     expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
     current = sessionFixture({
       status: "stopped",
@@ -9622,7 +9629,7 @@ describe("SessionDetail lifecycle operation", () => {
     expect(screen.getByText("starting")).toBeInTheDocument();
     expect(screen.queryByText("working")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
+    expect(sessionActionsTrigger()).toBeDisabled();
     expect(screen.queryByRole("button", { name: /Send now/ })).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/^Message\.\.\./)).not.toBeInTheDocument();
     current = sessionFixture({ state: "waiting", lifecycle: receipt(operationId, "succeeded", 2) });
@@ -9634,7 +9641,7 @@ describe("SessionDetail lifecycle operation", () => {
       target: { value: "Ready" },
     });
     expect(screen.getByRole("button", { name: /Send now/ })).toBeEnabled();
-    expect(secondaryAction("Pause")).toBeEnabled();
+    expect(openSessionActions().getByRole("menuitem", { name: "Pause" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument();
     current = sessionFixture({
       status: "stopped",
@@ -9668,12 +9675,18 @@ describe("SessionDetail lifecycle operation", () => {
     );
     const mounted = render(<SessionDetail sessionId="api-a1" />);
     await advance();
-    expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
+    expect(
+      openSessionActions().getByRole("menuitem", { name: "Handoff to another agent" }),
+    ).toBeDisabled();
     expect(screen.getByText("starting")).toBeInTheDocument();
     mounted.unmount();
     render(<SessionDetail sessionId="api-a1" />);
     await advance();
-    expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
+    const pendingActions = openSessionActions();
+    expect(
+      pendingActions.getByRole("menuitem", { name: "Handoff to another agent" }),
+    ).toBeDisabled();
+    expect(pendingActions.getByRole("menuitem", { name: "Logs" })).toBeEnabled();
     expect(screen.getByText("starting")).toBeInTheDocument();
     expect(screen.queryByText("working")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
@@ -9711,14 +9724,17 @@ describe("SessionDetail lifecycle operation", () => {
       await advance();
       const button =
         action === "complete"
-          ? secondaryAction("Close Session")
+          ? openSessionActions().getByRole("menuitem", { name: "Close Session" })
           : screen.getByRole("button", { name: "Reopen" });
       fireEvent.click(button);
       fireEvent.click(button);
       await advance();
       expect(posts).toBe(1);
       if (action === "complete") {
-        expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
+        expect(screen.getByRole("menuitem", { name: "Closing session" })).toHaveAttribute(
+          "aria-busy",
+          "true",
+        );
       }
       current = { ...current, lifecycle: receipt(operationId, "pending", 1, action) };
       await advance(12_000);
@@ -9727,7 +9743,7 @@ describe("SessionDetail lifecycle operation", () => {
         expect(screen.getByText("starting")).toBeInTheDocument();
         expect(screen.queryByText("working")).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
-        expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
+        expect(sessionActionsTrigger()).toBeDisabled();
         expect(screen.queryByRole("button", { name: /Send now/ })).not.toBeInTheDocument();
       } else {
         expect(screen.queryByText("starting")).not.toBeInTheDocument();
@@ -9737,16 +9753,16 @@ describe("SessionDetail lifecycle operation", () => {
         lifecycle: receipt(operationId, "succeeded", 2, action),
       });
       await advance(4_000);
-      expect(secondaryAction("Pause")).toBeEnabled();
+      expect(openSessionActions().getByRole("menuitem", { name: "Pause" })).toBeEnabled();
       expect(screen.queryByText("starting")).not.toBeInTheDocument();
       expect(screen.getByText("waiting")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Terminal" })).toBeEnabled();
       current = sessionFixture({ lifecycle: receipt(operationId, "pending", 1, action) });
       await advance(4_000);
-      expect(secondaryAction("Pause")).toBeEnabled();
+      expect(openSessionActions().getByRole("menuitem", { name: "Pause" })).toBeEnabled();
       delivery.resolve(new Response(JSON.stringify(current)));
       await advance();
-      expect(secondaryAction("Pause")).toBeEnabled();
+      expect(openSessionActions().getByRole("menuitem", { name: "Pause" })).toBeEnabled();
     },
   );
 
@@ -9784,7 +9800,7 @@ describe("SessionDetail lifecycle operation", () => {
           ),
         );
       await advance();
-      expect(secondaryAction("Pause")).toBeEnabled();
+      expect(openSessionActions().getByRole("menuitem", { name: "Pause" })).toBeEnabled();
       expect(
         fetchMock.mock.calls.filter(([input]) => input === "/api/sessions/api-a1/restore"),
       ).toHaveLength(1);
@@ -9807,7 +9823,7 @@ describe("SessionDetail lifecycle operation", () => {
     delivery.resolve(new Response(JSON.stringify({ error: "Old action error" }), { status: 409 }));
     await advance();
     expect(screen.queryByText("Old action error")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "More session actions" })).toBeDisabled();
+    expect(openSessionActions().getByRole("menuitem", { name: "Pause" })).toBeDisabled();
     current = sessionFixture({
       status: "stopped",
       state: "stopped",
@@ -9832,7 +9848,7 @@ describe("SessionDetail header wrap", () => {
     window.history.replaceState(null, "", "/sessions/api-a1");
   });
 
-  it("hard-wraps a long unbroken token in the title heading and the task summary", async () => {
+  it("keeps the full title available and hard-wraps the task summary", async () => {
     const longToken = "supercalifragilisticexpialidocious".repeat(8);
 
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
@@ -9856,7 +9872,14 @@ describe("SessionDetail header wrap", () => {
 
     const heading = await screen.findByRole("heading", { name: longToken });
     expect(heading.tagName).toBe("H1");
-    expect(heading).toHaveClass("[overflow-wrap:anywhere]");
+    const title = within(heading).getByRole("button", { name: `Rename: ${longToken}` });
+    expect(title).toHaveAttribute("title", longToken);
+    Object.defineProperties(title, {
+      clientWidth: { value: 200 },
+      scrollWidth: { value: 800 },
+    });
+    fireEvent.mouseEnter(title);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(longToken);
 
     const taskLabel = await screen.findByText("Task");
     const taskSection = taskLabel.parentElement?.parentElement as HTMLElement;
