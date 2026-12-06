@@ -116,7 +116,7 @@ export function readCodexOrdinaryUsageAllowed(
 interface ProbeBucket {
   home: string;
   key: string;
-  result: boolean | null;
+  result: { allowed: boolean | null; startedAt: number } | null;
   startedAt: number;
 }
 
@@ -139,7 +139,9 @@ export class CodexRateLimitPoller {
       bucket = { home, key, result: null, startedAt: -Infinity };
       this.buckets.set(key, bucket);
     }
-    if (bucket.result === true && bucket.startedAt > limitObservedAtMs) return true;
+    const result =
+      bucket.result && bucket.result.startedAt > limitObservedAtMs ? bucket.result.allowed : null;
+    if (result === true) return true;
     if (
       !this.pending.includes(key) &&
       (bucket.startedAt <= limitObservedAtMs || Date.now() - bucket.startedAt >= PROBE_INTERVAL_MS)
@@ -147,7 +149,7 @@ export class CodexRateLimitPoller {
       this.pending.push(key);
     }
     this.schedule();
-    return bucket.result === false && bucket.startedAt > limitObservedAtMs ? false : null;
+    return result;
   }
 
   prune(liveIds: ReadonlySet<string>): void {
@@ -194,7 +196,7 @@ export class CodexRateLimitPoller {
     void readCodexOrdinaryUsageAllowed(bucket.home, this.controller.signal).then((result) => {
       this.active = false;
       if (!this.controller.signal.aborted && codexCredentialSource(bucket.home) === key) {
-        bucket.result = result;
+        bucket.result = { allowed: result, startedAt: now };
       }
       this.schedule();
     });

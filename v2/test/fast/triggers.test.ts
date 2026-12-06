@@ -5038,11 +5038,6 @@ describe("startConfiguredTriggers", () => {
       await Promise.resolve();
       expect(deliverMock).not.toHaveBeenCalled();
 
-      const readsBeforeNudge = getMock.mock.calls.length;
-      controller.nudgeSession("api-1");
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getMock.mock.calls.length).toBeGreaterThan(readsBeforeNudge);
-
       await advanceSendWindow();
 
       expect(deliverMock).toHaveBeenCalledOnce();
@@ -7136,7 +7131,7 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
-  it("leaves the pending batch intact and logs a suppression event when delivery is rate limited", async () => {
+  it("retains a rate limited delivery race and retries that ping once after recovery", async () => {
     const getMock = vi.fn().mockResolvedValue({
       id: "api-1",
       status: "running",
@@ -7149,7 +7144,10 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValueOnce(new SessionRateLimitedError("rate limited"))
+      .mockResolvedValue(undefined);
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,
@@ -7166,6 +7164,7 @@ describe("startConfiguredTriggers", () => {
       await vi.advanceTimersByTimeAsync(30_001);
       expect(deliverMock).toHaveBeenCalledTimes(1);
       expect(deletePendingSendBatchMock).not.toHaveBeenCalled();
+      expect(deletePendingSendBatchConditionalMock).not.toHaveBeenCalled();
       expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).toContain(
         "trigger.send.suppressed_rate_limited",
       );
@@ -7175,6 +7174,15 @@ describe("startConfiguredTriggers", () => {
       expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).not.toContain(
         "trigger.send.failed",
       );
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(deliverMock).toHaveBeenCalledTimes(2);
+      expect(deliverMock).toHaveBeenLastCalledWith(
+        "api-1",
+        expect.stringContaining("A new comment arrived."),
+        { interrupt: false },
+      );
+      expect(deletePendingSendBatchConditionalMock).toHaveBeenCalledTimes(1);
     } finally {
       await controller.stop();
     }

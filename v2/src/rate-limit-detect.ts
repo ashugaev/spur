@@ -523,10 +523,10 @@ export function detectCodexMcpPermissionDialog(paneText: string): boolean {
 // banner — a ■-prefixed banner or a line-leading status banner — rejecting
 // diff/quote gutters and quoted code tokens. This keeps an agent whose pane
 // merely contains rate-limit vocabulary from being misclassified rate_limited.
-export function scanTmuxRateLimit(
+function* tmuxRateLimitBanners(
   paneText: string,
   options?: { tailLines?: number },
-): RateLimitDetection | null {
+): Generator<{ text: string; detection: RateLimitDetection }> {
   const allLines = paneText.split("\n");
   let end = allLines.length;
   while (end > 0 && allLines[end - 1]?.trim() === "") end -= 1;
@@ -566,8 +566,29 @@ export function scanTmuxRateLimit(
     // lines with "⏺"/"●"/"✻"/"✢", so a line like "⏺ Updated the usage limit
     // reached marker handling" would otherwise flag a healthy session.
     if (content.startsWith("■") || lower.startsWith(marker)) {
-      return { limited: true, reason: `tmux ${marker}` };
+      yield { text: content.trimEnd(), detection: { limited: true, reason: `tmux ${marker}` } };
     }
   }
+}
+
+export function scanTmuxRateLimit(
+  paneText: string,
+  options?: { tailLines?: number },
+): RateLimitDetection | null {
+  for (const banner of tmuxRateLimitBanners(paneText, options)) return banner.detection;
   return null;
+}
+
+export function scanLatestTmuxRateLimit(
+  paneText: string,
+  tailLines: number,
+): { text: string; occurrences: number; detection: RateLimitDetection } | null {
+  const banners = [...tmuxRateLimitBanners(paneText, { tailLines })];
+  const latest = banners.at(-1);
+  return latest
+    ? {
+        ...latest,
+        occurrences: banners.filter((banner) => banner.text === latest.text).length,
+      }
+    : null;
 }
