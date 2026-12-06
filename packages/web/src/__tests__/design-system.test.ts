@@ -183,6 +183,30 @@ describe("design system: sync", () => {
       .sort((a, b) => (atLeast(a, b) ? (a === b ? 0 : 1) : -1));
     expect(versions.at(-1)).toBe(registry.version);
   });
+
+  it("CHECKBOX_CLASS draws the DS square", () => {
+    const classes = new Set(recipes.CHECKBOX_CLASS.split(/\s+/));
+    for (const name of [
+      "appearance-none",
+      "h-3",
+      "w-3",
+      "border",
+      "p-px",
+      "bg-clip-content",
+      "border-[var(--color-text-tertiary)]",
+      "checked:border-[var(--color-accent)]",
+      "checked:bg-[var(--color-accent)]",
+      "enabled:hover:border-[var(--color-text-primary)]",
+      "checked:enabled:hover:border-[var(--color-accent-hover)]",
+      "focus-visible:outline-1",
+      "focus-visible:outline-offset-2",
+      "focus-visible:outline-[var(--color-accent)]",
+      "disabled:opacity-50",
+    ]) {
+      expect(classes, name).toContain(name);
+    }
+    expect([...classes].some((name) => name.startsWith("accent-"))).toBe(false);
+  });
 });
 
 describe("design system: literals and deprecations", () => {

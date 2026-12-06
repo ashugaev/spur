@@ -23,16 +23,22 @@
   +<Exact added source line>
   ```
 
-**BEFORE / AFTER**
+**BEFORE / DESIGN / AFTER**
 
 <details>
-<summary>Changed states</summary>
+<summary>All affected states</summary>
 
-| State | Before <base sha> | After <head sha> |
-|---|---|---|
-| <state> | ![<state> before](<uploaded-before-url>) | ![<state> after](<uploaded-after-url>) |
+| State / viewport / theme / input / interaction | BEFORE <base sha> | DESIGN <used reference version> | AFTER <head sha> |
+|---|---|---|---|
+| <state ID and conditions> | ![<state> before](<uploaded-before-url>) | ![<state> actual used design](<uploaded-design-url>) | ![<state> after](<uploaded-after-url>) |
 
 </details>
+
+**DESIGN CONFORMANCE**
+
+- Reference/version: <actual used design>; approved scope: <matching user approval>.
+- Compared head: <head sha>; status: <summary status per evidence contract>.
+- <Deviation ID>; state: <state ID>; expected: <design>; actual: <implementation>; disposition: <fix or intentional change>; approval/proof: <matching user approval or final-head fixed evidence>; status: <item status>.
 
 **DECISIONS**
 

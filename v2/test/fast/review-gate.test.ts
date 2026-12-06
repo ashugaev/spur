@@ -1630,6 +1630,8 @@ test.each([
   "confirmed-first",
   "confirmed-last",
   "built-confirmed-first",
+  "confirmed-after-stale",
+  "confirmed-after-404",
   "prior-unresolved",
   "later-unresolved",
   "id",
@@ -1652,6 +1654,7 @@ test.each([
   "get-404",
   "get-401",
   "get-403",
+  "get-429",
   "get-network",
   "get-json",
   "get-malformed",
@@ -1664,6 +1667,7 @@ test.each([
   "missing-created-external",
   "abort-before-get",
   "abort-during-get",
+  "abort-during-sleep",
 ])(
   "negative publication %s requires independent candidate-bound terminal failure",
   async (mode) => {
@@ -1685,6 +1689,7 @@ test.each([
     const checks = new Map<number, Record<string, unknown>>();
     const patches = new Map<number, number>();
     let afterAbort = 0;
+    let readbackAttempts = 0;
     const order = mode === "confirmed-last" || mode === "prior-unresolved" ? [6, 5] : [5, 6];
     const transport: typeof fetch = async (url, options) => {
       if (controller.signal.aborted) afterAbort++;
@@ -1743,6 +1748,15 @@ test.each([
       }
       expect(method).toBe("GET");
       expect(id).toBe(95);
+      readbackAttempts++;
+      if (mode === "confirmed-after-stale" && readbackAttempts === 1)
+        return Response.json({ ...check, status: "in_progress", conclusion: null });
+      if (mode === "confirmed-after-404" && readbackAttempts < 3)
+        return Response.json({}, { status: 404 });
+      if (mode === "abort-during-sleep") {
+        setTimeout(() => controller.abort(), 10);
+        return Response.json({ ...check, status: "in_progress", conclusion: null });
+      }
       if (mode === "abort-during-get") {
         controller.abort();
         throw new Error("scope aborted");
@@ -1776,7 +1790,12 @@ test.each([
       return Response.json(changed);
     };
     try {
-      const result = producer(new gate.GateGitHub("fixture", transport, controller.signal), policy);
+      const result = producer(
+        new gate.GateGitHub("fixture", transport, controller.signal),
+        policy,
+        {},
+        mode === "abort-during-sleep" ? [60_000, 60_000] : [0, 0],
+      );
       if (mode.includes("confirmed-")) await result;
       else
         await expect(result).rejects.toThrow(
@@ -1795,7 +1814,22 @@ test.each([
           mode.startsWith("missing-created-") ||
           mode === "abort-before-get"
           ? 0
-          : 1,
+          : mode === "confirmed-after-stale"
+            ? 2
+            : mode === "confirmed-after-404" ||
+                !(
+                  mode.includes("confirmed-") ||
+                  mode.endsWith("unresolved") ||
+                  [
+                    "get-401",
+                    "get-403",
+                    "get-429",
+                    "abort-during-get",
+                    "abort-during-sleep",
+                  ].includes(mode)
+                )
+              ? 3
+              : 1,
       );
       expect(afterAbort).toBe(0);
       if (!mode.startsWith("abort-"))

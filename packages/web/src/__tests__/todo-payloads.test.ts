@@ -127,3 +127,89 @@ describe("isSpurTodoProjection handoff refs", () => {
     );
   });
 });
+
+describe("isSpurTodoProjection actors", () => {
+  function projection(actor: unknown, position: string) {
+    const at = "2026-11-01T00:00:00.000Z";
+    const actorAt = (name: string) =>
+      position === name ? actor : { kind: "system", source: "spawn" };
+    return {
+      revision: "r1",
+      status: "active",
+      counts: { total: 1, open: 1, held: 0, completed: 0, cancelled: 0 },
+      items: [
+        {
+          id: "item-1",
+          text: "Wire CLI",
+          status: "open",
+          added: { reason: "Why", actor: actorAt("added"), at },
+          latestTransition: { type: "resumed", actor: actorAt("latestTransition"), at },
+          history: [{ eventId: "event-1", type: "item_added", actor: actorAt("history"), at }],
+        },
+      ],
+      finishOverrides: [
+        {
+          eventId: "override-1",
+          type: "finish_override_recorded",
+          reason: "Approved",
+          unfinishedItemIds: ["item-1"],
+          actor: actorAt("finishOverrides"),
+          at,
+        },
+      ],
+    };
+  }
+
+  describe.each(["added", "history", "latestTransition", "finishOverrides"])("%s", (position) => {
+    it.each(["cli", "ui", "mcp", "telegram"])("accepts human origin %s", (origin) => {
+      expect(isSpurTodoProjection(projection({ kind: "human", origin }, position))).toBe(true);
+    });
+
+    it("rejects invalid human origins", () => {
+      for (const origin of [undefined, null, "", "CLI", "api", 1, {}, []]) {
+        expect(isSpurTodoProjection(projection({ kind: "human", origin }, position))).toBe(false);
+      }
+    });
+
+    it("preserves agent and system actor validation", () => {
+      for (const agent of ["claude", "codex", "cursor", "opencode"]) {
+        expect(
+          isSpurTodoProjection(projection({ kind: "agent", agent, sessionId: "api-1" }, position)),
+        ).toBe(true);
+      }
+      for (const source of ["spawn", "legacy_migration", "handoff"]) {
+        expect(isSpurTodoProjection(projection({ kind: "system", source }, position))).toBe(true);
+      }
+      for (const actor of [
+        null,
+        [],
+        {},
+        { kind: "unknown" },
+        { kind: "agent", agent: "unknown", sessionId: "api-1" },
+        { kind: "agent", agent: "codex" },
+        { kind: "agent", agent: "codex", sessionId: 1 },
+        { kind: "system", source: "unknown" },
+        { kind: "system" },
+      ]) {
+        expect(isSpurTodoProjection(projection(actor, position))).toBe(false);
+      }
+    });
+  });
+
+  it("preserves non-actor projection validation", () => {
+    const payload = projection({ kind: "human", origin: "cli" }, "added");
+    expect(isSpurTodoProjection({ ...payload, counts: { ...payload.counts, total: -1 } })).toBe(
+      false,
+    );
+    expect(isSpurTodoProjection({ ...payload, status: "unknown" })).toBe(false);
+    expect(isSpurTodoProjection({ ...payload, items: [{ ...payload.items[0], text: 1 }] })).toBe(
+      false,
+    );
+    expect(
+      isSpurTodoProjection({
+        ...payload,
+        finishOverrides: [{ ...payload.finishOverrides[0], reason: 1 }],
+      }),
+    ).toBe(false);
+  });
+});
