@@ -18264,25 +18264,24 @@ describe("SessionService", () => {
       const { sessions, sentAt } = seedQueue(["m1"]);
       const t0 = Date.now();
       let removed = false;
-      let removal: Promise<unknown> | undefined;
-      const serviceRef: {
-        current?: { removeQueuedMessage(id: string, text: string): Promise<unknown> };
-      } = {};
+      // The queue is emptied by a store write, as a pause that drops the queue
+      // does, so only the loop's empty-queue clear can end the head clock.
       pendingTriggerSendWorkIdsMock.mockImplementation(() => {
         const elapsed = Date.now() - t0;
         if (!removed && elapsed >= 10_000) {
           removed = true;
-          removal = serviceRef.current?.removeQueuedMessage("api-1", "m1");
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          const { queuedMessages: _dropped, ...emptied } = record;
+          sessions.set("api-1", emptied);
         }
         return [`w${Math.floor(elapsed / 50_000)}`];
       });
 
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      serviceRef.current = service;
       try {
         await sessionServiceInternals(service).deliveryRuns.get("api-1");
-        await removal;
         expect(removed).toBe(true);
         expect(sentAt).toHaveLength(0);
         await vi.advanceTimersByTimeAsync(70_000);
@@ -18302,6 +18301,63 @@ describe("SessionService", () => {
       } finally {
         service.dispose();
       }
+    });
+
+    it("restarts the hold for the same text queued again right after its removal", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1"]);
+      const t0 = Date.now();
+      let requeuedAt = 0;
+      const serviceRef: {
+        current?: { removeQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      let removal: Promise<unknown> | undefined;
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (requeuedAt === 0 && elapsed >= 10_000) {
+          requeuedAt = Date.now();
+          removal = serviceRef.current?.removeQueuedMessage("api-1", "m1");
+          // Same synchronous span: no poll sees the queue empty in between.
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          sessions.set("api-1", {
+            ...record,
+            queuedMessages: { messages: ["m1"], awaitingPrompt: false },
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await removal;
+        expect(requeuedAt).toBeGreaterThan(0);
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - requeuedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - requeuedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      for (const id of ["api-1", "api-2"]) {
+        internals.triggerBatchYieldSince.set(id, new Map([["w1", 1]]));
+        internals.triggerBatchHeadYield.set(id, { head: "m1", since: 1 });
+      }
+
+      internals.pruneSessionScopedState(new Set(["api-2"]));
+
+      expect(internals.triggerBatchYieldSince.has("api-1")).toBe(false);
+      expect(internals.triggerBatchHeadYield.has("api-1")).toBe(false);
+      expect(internals.triggerBatchYieldSince.has("api-2")).toBe(true);
+      expect(internals.triggerBatchHeadYield.has("api-2")).toBe(true);
+      service.dispose();
     });
 
     it("restarts the hold for an equal-text next message after a drain delivers", async () => {

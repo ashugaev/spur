@@ -9041,6 +9041,12 @@ export class SessionService {
         this.lastHumanHeldNudgeRevisions.delete(sessionId);
       }
     }
+    for (const sessionId of this.triggerBatchYieldSince.keys()) {
+      if (!liveIds.has(sessionId)) this.triggerBatchYieldSince.delete(sessionId);
+    }
+    for (const sessionId of this.triggerBatchHeadYield.keys()) {
+      if (!liveIds.has(sessionId)) this.triggerBatchHeadYield.delete(sessionId);
+    }
   }
 
   private startDashboardCacheLoop(): void {
@@ -19919,6 +19925,9 @@ export class SessionService {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
     const updated = this.writeQueueWithout(session, message);
+    // A removed head ends its trigger-batch hold clock: the same text queued
+    // again before the next poll is a new head.
+    if (isHead) this.triggerBatchHeadYield.delete(sessionId);
     this.logEvent("session.message.queue_removed", {
       level: "info",
       sessionId,
@@ -19947,6 +19956,7 @@ export class SessionService {
     if (this.paneWriteLocks.has(session.tmuxSession) || this.queueDeliveryInFlight.has(sessionId)) {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
+    const flushesHead = queuedMessages(session)[0] === message;
     this.queueDeliveryInFlight.add(sessionId);
     let persisted: SessionRecord;
     try {
@@ -19986,6 +19996,8 @@ export class SessionService {
     } finally {
       this.queueDeliveryInFlight.delete(sessionId);
     }
+    // A flushed head leaves the queue: the next head gets its own hold clock.
+    if (flushesHead) this.triggerBatchHeadYield.delete(sessionId);
     this.scheduleDeliveryRunner(sessionId);
     return this.enrich(persisted);
   }
