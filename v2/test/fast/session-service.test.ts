@@ -76020,7 +76020,6 @@ describe("SessionService", () => {
       const { PasteNotInComposerError } = await import("../../src/runtime-tmux.js");
       return new PasteNotInComposerError({
         sessionName: "api-1",
-        paneTail: "Select Model and Effort",
         fingerprint: "f1",
         signalAtMiss: false,
       });
@@ -76120,6 +76119,7 @@ describe("SessionService", () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline();
       sendMessageToTmuxMock.mockRejectedValueOnce(await swallowedPaste());
+      inspectMissedPasteMock.mockResolvedValue("changed");
       advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length >= 2);
       const startedAt = Date.now();
 
@@ -76139,6 +76139,7 @@ describe("SessionService", () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline();
       sendMessageToTmuxMock.mockRejectedValue(await swallowedPaste());
+      inspectMissedPasteMock.mockResolvedValue("changed");
       advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length > 12);
 
       await internals.runDeliveryLoop("api-1");
@@ -76327,6 +76328,68 @@ describe("SessionService", () => {
         error: "Pipeline step 2/2 timed out waiting for the agent prompt",
       });
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("logs miss attempt metadata without raw pane text (#1000)", async () => {
+      const { service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValueOnce(await swallowedPaste());
+      timerPromisesSleepMock.mockImplementation(async () => service.dispose());
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      const details = pipelineEvents("session.pipeline.step_not_landed")[0]?.details;
+      expect(details).toEqual({
+        stepIndex: 2,
+        totalSteps: 2,
+        attempt: 1,
+        limit: 10,
+        skipped: false,
+      });
+    });
+
+    it("sends no Enter when the late paste is gone by the time the lock is held (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      // Pass 1 inspection says landed, the recheck under the lock says changed.
+      inspectMissedPasteMock
+        .mockResolvedValueOnce("landed")
+        .mockResolvedValueOnce("changed")
+        .mockResolvedValue("changed");
+      advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length >= 1);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      // The next pass saw "changed" and fell back to the full verified send.
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[2]).toEqual({
+        agent: "claude",
+        verifyPlacement: true,
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(0);
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({ status: "running" });
+    });
+
+    it("waits without sending or counting while the pane capture fails (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(null);
+      let sleeps = 0;
+      timerPromisesSleepMock.mockImplementation(async () => {
+        sleeps += 1;
+        if (sleeps >= 3) service.dispose();
+      });
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(inspectMissedPasteMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toEqual(MISSED);
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(0);
     });
 
     it("sends only Enter when a missed step paste rendered late (#1000)", async () => {

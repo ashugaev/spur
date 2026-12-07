@@ -624,20 +624,17 @@ export class SensitiveTmuxCleanupError extends Error {
  */
 export class PasteNotInComposerError extends Error {
   readonly sessionName: string;
-  readonly paneTail: string;
   readonly fingerprint: string;
   readonly signalAtMiss: boolean;
 
   constructor(args: {
     sessionName: string;
-    paneTail: string;
     fingerprint: string;
     signalAtMiss: boolean;
   }) {
     super(`Pasted text did not reach the agent composer in ${args.sessionName}; Enter not sent`);
     this.name = "PasteNotInComposerError";
     this.sessionName = args.sessionName;
-    this.paneTail = args.paneTail;
     this.fingerprint = args.fingerprint;
     this.signalAtMiss = args.signalAtMiss;
   }
@@ -1765,7 +1762,6 @@ const PLACEMENT_POLL_INTERVAL_MS = 100;
 const PLACEMENT_POLL_ATTEMPTS = 10;
 const PLACEMENT_TAIL_ROWS = 8;
 const PLACEMENT_NEEDLE_CHARS = 32;
-const PLACEMENT_PANE_TAIL_CHARS = 400;
 
 // TUIs wrap and indent the composer text themselves, so compare with all
 // whitespace and the box-drawing border removed.
@@ -1828,7 +1824,6 @@ async function assertPasteLanded(
   if (sawChange) return;
   throw new PasteNotInComposerError({
     sessionName,
-    paneTail: paneTailRows(lastScreen).join("\n").slice(-PLACEMENT_PANE_TAIL_CHARS),
     fingerprint: paneTailFingerprint(lastScreen),
     signalAtMiss: tailShowsPaste(paneTailText(lastScreen), payload, placeholder),
   });

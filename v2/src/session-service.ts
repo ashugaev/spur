@@ -1544,8 +1544,12 @@ interface AgentMessageWriteOptions {
   interactive?: boolean;
   /** Pipeline step to a paste-placement agent: send no Enter if the paste is not in the composer. */
   verifyPlacement?: true;
-  /** The text already sits in the composer: send only the submit key, then wait for the ack. */
-  submitOnly?: true;
+  /**
+   * The text already sits in the composer: send only the submit key, then wait
+   * for the ack. `stillLanded` runs under the pane write lock right before the
+   * key; false throws SubmitOnlyNotLandedError and sends nothing.
+   */
+  submitOnly?: { stillLanded: () => Promise<boolean> };
   /**
    * Runs once the message and its submit key are in the pane, before the ack
    * wait; gets the ack scan's baseline, null when the send waits on no ack,
@@ -2079,6 +2083,13 @@ type PipelineWaitOutcome = "ready" | "stopped" | "exited" | "timeout";
 // errored (pipeline already errored), wait (retry next pass), landed (the paste
 // rendered late, send only Enter), send (full verified send).
 type PipelineRetryOutcome = "errored" | "wait" | "landed" | "send";
+
+class SubmitOnlyNotLandedError extends Error {
+  constructor() {
+    super("Pasted text is no longer in the agent composer; Enter not sent");
+    this.name = "SubmitOnlyNotLandedError";
+  }
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -21319,6 +21330,9 @@ export class SessionService {
           agent: session.agent,
         });
       } else if (options?.submitOnly) {
+        if (!(await options.submitOnly.stillLanded())) {
+          throw new SubmitOnlyNotLandedError();
+        }
         await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
         await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
@@ -28508,24 +28522,39 @@ export class SessionService {
           }
         }
         const lateLanding = retryOutcome === "landed";
+        const missed = session.pipeline.stepNotLanded;
         try {
           await this.sendAgentMessage(
             session,
             stepText,
-            lateLanding
-              ? { submitOnly: true }
+            lateLanding && missed !== undefined
+              ? {
+                  // Re-read the pane under the pane write lock, right before Enter.
+                  submitOnly: {
+                    stillLanded: async () =>
+                      (await inspectMissedPaste(
+                        session.tmuxSession,
+                        session.agent,
+                        stepText,
+                        missed.fingerprint,
+                        missed.signalAtMiss,
+                      )) === "landed",
+                  },
+                }
               : agentPastePlacement(session.agent) !== undefined
                 ? { verifyPlacement: true }
                 : undefined,
           );
         } catch (error) {
+          if (error instanceof SubmitOnlyNotLandedError) {
+            // The pane moved on before Enter: nothing was sent, inspect again.
+            await sleep(PIPELINE_POLL_INTERVAL_MS);
+            continue;
+          }
           if (!(error instanceof PasteNotInComposerError)) {
             throw error;
           }
-          this.recordPipelineStepNotLanded(sessionId, stepIndex, error, {
-            skipped: false,
-            paneTail: error.paneTail,
-          });
+          this.recordPipelineStepNotLanded(sessionId, stepIndex, error, false);
           continue;
         }
 
@@ -28741,7 +28770,12 @@ export class SessionService {
     );
     if (pane === "unchanged") {
       // The dialog is still as the miss left it: send nothing, count the miss.
-      this.recordPipelineStepNotLanded(session.id, stepIndex, missed, { skipped: true });
+      this.recordPipelineStepNotLanded(session.id, stepIndex, missed, true);
+      return "wait";
+    }
+    if (pane === null) {
+      // No observation: send nothing and count nothing until a capture works.
+      await sleep(PIPELINE_POLL_INTERVAL_MS);
       return "wait";
     }
     // A keystroke can wipe an operator draft: hold until the agent is idle.
@@ -28760,7 +28794,7 @@ export class SessionService {
     sessionId: string,
     stepIndex: number,
     miss: Pick<SessionPipelineStepNotLanded, "fingerprint" | "signalAtMiss">,
-    detail: { skipped: true } | { skipped: false; paneTail: string },
+    skipped: boolean,
   ): void {
     const session = readSession(this.config.dataDir, sessionId);
     if (
@@ -28782,7 +28816,7 @@ export class SessionService {
         totalSteps,
         attempt: attempts,
         limit: PIPELINE_STEP_NOT_LANDED_LIMIT,
-        ...detail,
+        skipped,
       },
     });
     if (attempts >= PIPELINE_STEP_NOT_LANDED_LIMIT) {
