@@ -63,9 +63,9 @@
   "devDependencies": {
     "@types/node": "^25.2.3",
     "@types/ws": "8.18.1",
-    "tar": "8.0.2",
+    "tar": "8.0.3",
     "typescript": "^5.7.0",
     "vitest": "^5.0.0",
-    "ws": "^8.21.0"
+    "ws": "^8.23.0"
   }
 }
