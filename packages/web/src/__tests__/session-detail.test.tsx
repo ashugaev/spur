@@ -4014,6 +4014,143 @@ describe("SessionDetail voice input", () => {
     expect(await screen.findByText("Sent, agent hasn't confirmed yet")).toBeInTheDocument();
   });
 
+  describe("needs input request", () => {
+    const question = {
+      kind: "question" as const,
+      id: "q-1",
+      question: "Which timezone should invoice export use?",
+      options: [
+        { text: "Account timezone", value: "account" },
+        { text: "UTC", value: "utc" },
+      ],
+      images: [],
+    };
+
+    function mockRequestFetch(answerStatus: number) {
+      const posts: Array<{ url: string; body: unknown }> = [];
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(
+            JSON.stringify(sessionFixture({ state: "needs_input", request: question })),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/sessions/api-a1/conversation") {
+          return new Response(JSON.stringify(conversationFixture()), { status: 200 });
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }), {
+            status: 200,
+          });
+        }
+        if (url === "/api/sessions/api-a1/answer" && init?.method === "POST") {
+          posts.push({ url, body: JSON.parse(String(init.body)) });
+          return new Response(
+            JSON.stringify(
+              answerStatus === 200 ? { ok: true } : { error: "Question already answered" },
+            ),
+            { status: answerStatus },
+          );
+        }
+        if (url === "/api/sessions/api-a1/send" && init?.method === "POST") {
+          posts.push({ url, body: JSON.parse(String(init.body)) });
+          return new Response(JSON.stringify(sessionFixture()), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      return posts;
+    }
+
+    it("shows the question card above Message with its options and no reply box", async () => {
+      mockRequestFetch(200);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const card = await screen.findByRole("region", { name: "Agent question" });
+      expect(within(card).getByText(question.question)).toBeInTheDocument();
+      expect(within(card).getByRole("button", { name: "UTC" })).toHaveAttribute("title", "utc");
+      expect(within(card).getByText("Send in Message answers this question")).toBeInTheDocument();
+      expect(within(card).queryByRole("textbox")).not.toBeInTheDocument();
+      const message = screen.getByRole("heading", { name: "Message" });
+      expect(card.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("option click posts the option value through the answer route", async () => {
+      const posts = mockRequestFetch(200);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const card = await screen.findByRole("region", { name: "Agent question" });
+      fireEvent.click(within(card).getByRole("button", { name: "UTC" }));
+
+      await waitFor(() =>
+        expect(posts).toEqual([
+          { url: "/api/sessions/api-a1/answer", body: { requestId: "q-1", value: "utc" } },
+        ]),
+      );
+    });
+
+    it("composer Send now answers the pending question", async () => {
+      const posts = mockRequestFetch(200);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(textarea, { target: { value: "Use the account zone" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+
+      await waitFor(() =>
+        expect(posts).toEqual([
+          {
+            url: "/api/sessions/api-a1/answer",
+            body: { requestId: "q-1", text: "Use the account zone" },
+          },
+        ]),
+      );
+      await waitFor(() => expect(textarea).toHaveValue(""));
+    });
+
+    it("composer falls back to send when the question was answered meanwhile", async () => {
+      const posts = mockRequestFetch(409);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(textarea, { target: { value: "Use UTC" } });
+      fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+
+      await waitFor(() =>
+        expect(posts.map((post) => post.url)).toEqual([
+          "/api/sessions/api-a1/answer",
+          "/api/sessions/api-a1/send",
+        ]),
+      );
+      expect(posts[1]?.body).toMatchObject({ message: "Use UTC", queue: true });
+    });
+
+    it("detected needs input without a request shows the terminal hint only", async () => {
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(JSON.stringify(sessionFixture({ state: "needs_input" })), {
+            status: 200,
+          });
+        }
+        if (url === "/api/sessions/api-a1/conversation") {
+          return new Response(JSON.stringify(conversationFixture()), { status: 200 });
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }), {
+            status: 200,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const card = await screen.findByRole("region", { name: "Agent question" });
+      expect(within(card).getByText("Needs input in terminal")).toBeInTheDocument();
+      expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    });
+  });
+
   it.each(["retry", "dismiss"] as const)(
     "shows a prompt the agent never confirmed and %s posts to the daemon",
     async (action) => {

@@ -6,24 +6,22 @@ interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-interface AnswerBody {
-  optionIndex?: unknown;
-}
-
+/** Forwards one answer body; the daemon owns the shape check (one of its five answer shapes). */
 export async function POST(request: NextRequest, context: RouteContext) {
   const { id } = await context.params;
+  let body: unknown;
   try {
-    const body = (await request.json()) as AnswerBody;
-    const optionIndex = body.optionIndex;
-    if (typeof optionIndex !== "number" || !Number.isInteger(optionIndex) || optionIndex < 0) {
-      return NextResponse.json(
-        { error: "optionIndex must be a non-negative integer" },
-        { status: 400 },
-      );
-    }
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Expected a JSON answer object" }, { status: 400 });
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return NextResponse.json({ error: "Expected a JSON answer object" }, { status: 400 });
+  }
+  try {
     const response = await spurRequest(
       `/sessions/${encodeURIComponent(id)}/answer`,
-      spurJsonInit("POST", { optionIndex }),
+      spurJsonInit("POST", body),
     );
     return NextResponse.json(await readResponsePayload(response), { status: response.status });
   } catch (error) {

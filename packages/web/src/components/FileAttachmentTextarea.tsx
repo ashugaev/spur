@@ -29,9 +29,10 @@ export function FileAttachmentTextarea({
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
-  attachments: FileAttachment[];
-  onAddFiles: (files: FileList | File[] | null) => void;
-  onRemoveAttachment: (index: number) => void;
+  /** Absent: text only, no file picker, paste or drop. */
+  attachments?: FileAttachment[];
+  onAddFiles?: (files: FileList | File[] | null) => void;
+  onRemoveAttachment?: (index: number) => void;
   onKeyDown?: React.KeyboardEventHandler<HTMLTextAreaElement>;
   voice?: UseVoiceInput;
   minHeightClass?: string;
@@ -51,6 +52,7 @@ export function FileAttachmentTextarea({
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={onKeyDown}
         onPaste={(event) => {
+          if (!onAddFiles) return;
           const files = filesFromDataTransfer(event.clipboardData);
           if (files.length > 0) {
             event.preventDefault();
@@ -58,10 +60,13 @@ export function FileAttachmentTextarea({
           }
         }}
         onDrop={(event) => {
+          if (!onAddFiles) return;
           event.preventDefault();
           onAddFiles(filesFromDataTransfer(event.dataTransfer));
         }}
-        onDragOver={(event) => event.preventDefault()}
+        onDragOver={(event) => {
+          if (onAddFiles) event.preventDefault();
+        }}
         placeholder={placeholder}
         ref={textareaRef}
         value={value}
@@ -83,14 +88,16 @@ export function FileAttachmentTextarea({
 
       <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-end justify-between gap-2">
         <div className="pointer-events-auto flex min-w-0 max-w-[calc(100%-6rem)] gap-1.5 overflow-x-auto">
-          <FileAttachmentPreviewStrip
-            attachments={attachments}
-            onRemoveAttachment={onRemoveAttachment}
-          />
+          {attachments && onRemoveAttachment ? (
+            <FileAttachmentPreviewStrip
+              attachments={attachments}
+              onRemoveAttachment={onRemoveAttachment}
+            />
+          ) : null}
         </div>
 
         <div className="pointer-events-auto flex items-center gap-1.5">
-          <FilePickerButton onAddFiles={onAddFiles} />
+          {onAddFiles ? <FilePickerButton onAddFiles={onAddFiles} /> : null}
           {voice ? (
             <VoiceControls
               className={COMPOSER_TOOL_BUTTON_CLASS}

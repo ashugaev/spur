@@ -62,6 +62,7 @@ import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
+import { NeedsInputPanel, postRequestAnswer } from "@/components/NeedsInputPanel";
 import { SessionMutes } from "@/components/SessionMutes";
 import { SessionTodo } from "@/components/SessionTodo";
 import {
@@ -425,7 +426,7 @@ interface LogEntry {
   details?: Record<string, unknown>;
 }
 
-type ArtifactPreviewState = "loading" | "ready" | "error";
+export type ArtifactPreviewState = "loading" | "ready" | "error";
 type ArtifactCategory = "agent" | "attached" | "system";
 type TextArtifactPreviewState = ArtifactPreviewState | "oversize";
 type ArtifactSwipeStart = {
@@ -1011,7 +1012,7 @@ function ArtifactImageViewer({
   );
 }
 
-function ArtifactLightbox({
+export function ArtifactLightbox({
   artifact,
   artifactHref,
   previewState,
@@ -2479,6 +2480,27 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (sendingRef.current) return;
     sendingRef.current = true;
     try {
+      // A pending question takes the text as its answer; 409 (answered or
+      // changed meanwhile) falls through to a plain send.
+      const request = session?.request;
+      if (request?.kind === "question" && attachments.length === 0) {
+        setBusyAction("send");
+        let response: Response;
+        try {
+          response = await postRequestAnswer(sessionId, { requestId: request.id, text: trimmed });
+        } finally {
+          setBusyAction(null);
+        }
+        if (response.ok) {
+          messageHistory.saveEntry(trimmed);
+          setMessage("");
+          await loadSession();
+          return;
+        }
+        if (response.status !== 409) {
+          throw new Error(await readApiErrorMessage(response, "Failed to send answer"));
+        }
+      }
       const encoded = encodeFileAttachments(attachments);
       assertAttachmentsWithinLimit(encoded);
       const body: Record<string, unknown> = { message: trimmed };
@@ -3346,6 +3368,28 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       </ol>
                     </div>
                   ) : null}
+                </section>
+              ) : null}
+
+              {session.state === "needs_input" ? (
+                <section>
+                  <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+                    Needs input
+                    <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
+                  </h2>
+                  <div
+                    aria-label={
+                      session.request?.kind === "consent" ? "Interface consent" : "Agent question"
+                    }
+                    className="border border-[var(--color-status-error-border)] bg-[var(--color-bg-elevated)] p-3"
+                    role="region"
+                  >
+                    <NeedsInputPanel
+                      session={session}
+                      surface="card"
+                      onAnswered={() => void loadSession()}
+                    />
+                  </div>
                 </section>
               ) : null}
 

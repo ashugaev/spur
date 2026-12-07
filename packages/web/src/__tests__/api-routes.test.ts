@@ -1087,46 +1087,30 @@ describe("Spur web API routes", () => {
 
   // ── POST /api/sessions/:id/answer ──────────────────────────────────────
 
-  it("POST /api/sessions/:id/answer rejects a non-integer optionIndex", async () => {
-    const response = await answerQuestion(
-      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
-        method: "POST",
-        body: JSON.stringify({ optionIndex: 1.5 }),
-      }),
-      { params: Promise.resolve({ id: "api-a1" }) },
-    );
+  it.each([["not json"], [JSON.stringify([1])], [JSON.stringify("text")], ["null"]])(
+    "POST /api/sessions/:id/answer rejects the non-object body %s",
+    async (body) => {
+      const response = await answerQuestion(
+        new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
+          method: "POST",
+          body,
+        }),
+        { params: Promise.resolve({ id: "api-a1" }) },
+      );
 
-    expect(response.status).toBe(400);
-    expect(mockedSpurRequest).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(400);
+      expect(mockedSpurRequest).not.toHaveBeenCalled();
+    },
+  );
 
-  it("POST /api/sessions/:id/answer rejects a negative optionIndex", async () => {
-    const response = await answerQuestion(
-      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
-        method: "POST",
-        body: JSON.stringify({ optionIndex: -1 }),
-      }),
-      { params: Promise.resolve({ id: "api-a1" }) },
-    );
-
-    expect(response.status).toBe(400);
-    expect(mockedSpurRequest).not.toHaveBeenCalled();
-  });
-
-  it("POST /api/sessions/:id/answer rejects a missing optionIndex", async () => {
-    const response = await answerQuestion(
-      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
-        method: "POST",
-        body: JSON.stringify({}),
-      }),
-      { params: Promise.resolve({ id: "api-a1" }) },
-    );
-
-    expect(response.status).toBe(400);
-    expect(mockedSpurRequest).not.toHaveBeenCalled();
-  });
-
-  it("POST /api/sessions/:id/answer proxies a valid optionIndex to the daemon", async () => {
+  it.each([
+    [{ optionIndex: 2 }],
+    [{ menuId: "toolu_1", optionIndex: 1 }],
+    [{ requestId: "q-1", value: "utc" }],
+    [{ requestId: "q-1", text: "Use UTC" }],
+    [{ challenge: "c-1", decision: "approved" }],
+    [{ challenge: "c-1", decision: "rejected" }],
+  ])("POST /api/sessions/:id/answer proxies %j to the daemon verbatim", async (answer) => {
     mockedSpurRequest.mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), {
         status: 200,
@@ -1137,7 +1121,7 @@ describe("Spur web API routes", () => {
     const response = await answerQuestion(
       new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
         method: "POST",
-        body: JSON.stringify({ optionIndex: 2 }),
+        body: JSON.stringify(answer),
       }),
       { params: Promise.resolve({ id: "api-a1" }) },
     );
@@ -1147,9 +1131,30 @@ describe("Spur web API routes", () => {
       "/sessions/api-a1/answer",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ optionIndex: 2 }),
+        body: JSON.stringify(answer),
       }),
     );
+  });
+
+  it("answer forwards a daemon 409 for a superseded request", async () => {
+    const conflict = { error: "Question already answered or changed", code: "request_superseded" };
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify(conflict), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const response = await answerQuestion(
+      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
+        method: "POST",
+        body: JSON.stringify({ requestId: "q-old", value: "utc" }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(conflict);
   });
 
   it("answer forwards a non-2xx status and body verbatim", async () => {

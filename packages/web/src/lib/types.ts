@@ -386,6 +386,34 @@ export interface SpurSessionAuth {
   generation: number;
 }
 
+/** The one pending request a needs_input session shows; mirrors daemon SessionRequestView. */
+export type SessionRequest =
+  | {
+      kind: "question";
+      id: string;
+      question: string;
+      options: { text: string; value: string }[];
+      /** Artifact-relative ids. */
+      images: string[];
+    }
+  | { kind: "menu"; id: string; question: string; options: { text: string; index: number }[] }
+  | {
+      kind: "consent";
+      /** The consent challenge. */
+      id: string;
+      summary: string;
+      surfaces: string[];
+      manifestArtifact: string;
+      images: string[];
+    };
+
+/** POST /api/sessions/:id/answer bodies for a request. */
+export type SessionRequestAnswer =
+  | { menuId: string; optionIndex: number }
+  | { requestId: string; value: string }
+  | { requestId: string; text: string }
+  | { challenge: string; decision: "approved" | "rejected" };
+
 export interface SpurSessionArtifact {
   id: string;
   name: string;
@@ -728,6 +756,7 @@ export interface SpurSessionView {
   status: SpurSessionStatus;
   state: SpurSessionState;
   hasUnseenAttention?: boolean;
+  request?: SessionRequest;
   createdAt: string;
   updatedAt: string;
   lastOpenedAt?: string;
@@ -1186,6 +1215,7 @@ export interface DashboardSession {
   status: SpurSessionStatus;
   state: SpurSessionState;
   hasUnseenAttention?: boolean;
+  request?: SessionRequest;
   createdAt: string;
   updatedAt: string;
   lastOpenedAt?: string;
@@ -1282,6 +1312,7 @@ export function toDashboardSession(
     status: session.status,
     state: session.state,
     hasUnseenAttention: session.hasUnseenAttention,
+    ...(session.request ? { request: session.request } : {}),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     lastOpenedAt: session.lastOpenedAt,

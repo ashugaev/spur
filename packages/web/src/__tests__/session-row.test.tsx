@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionRow } from "@/components/SessionRow.js";
+import { PHONE_QUERY } from "@/hooks/useMediaQuery.js";
 import type { DashboardSession, SpurSessionLink } from "@/lib/types.js";
 
 const useSessionLinkPrInfoMock = vi.fn();
@@ -972,5 +973,117 @@ describe("SessionRow", () => {
       expect(onCompleteSession).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }));
       expect(doneButton).not.toBeDisabled();
     });
+  });
+});
+
+describe("SessionRow needs input button", () => {
+  const question = {
+    kind: "question" as const,
+    id: "q-1",
+    question: "Which timezone should invoice export use?",
+    options: [{ text: "UTC", value: "utc" }],
+    images: [],
+  };
+
+  function renderRow(overrides?: Partial<DashboardSession>) {
+    useSessionLinkPrInfoMock.mockReturnValue({ state: "none" });
+    return render(
+      <SessionRow
+        session={makeSession(overrides)}
+        onCompleteSession={onCompleteSession}
+        onRestoreSession={onRestoreSession}
+        onSessionAction={onSessionAction}
+      />,
+    );
+  }
+
+  it.each([
+    [{ request: question }, "Answer agent question"],
+    [
+      {
+        request: {
+          kind: "consent" as const,
+          id: "c-1",
+          summary: "Adds --project",
+          surfaces: ["cli: spur spawn --project"],
+          manifestArtifact: "interface-manifest.md",
+          images: [],
+        },
+      },
+      "Review interface consent",
+    ],
+    [{}, "Needs input in terminal"],
+  ])("labels the button per request and keeps question text out of the row", (overrides, label) => {
+    renderRow(overrides);
+    expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(question.question)).not.toBeInTheDocument();
+  });
+
+  it("shows no button outside needs_input", () => {
+    renderRow({ state: "working", request: question });
+    expect(screen.queryByRole("button", { name: "Answer agent question" })).not.toBeInTheDocument();
+  });
+
+  it("opens the question popover and Escape closes it with focus back on the button", () => {
+    renderRow({ request: question });
+    const button = screen.getByRole("button", { name: "Answer agent question" });
+    fireEvent.click(button);
+
+    const popover = screen.getByRole("dialog", { name: "Answer agent question" });
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(popover).toHaveTextContent(question.question);
+    expect(screen.getByRole("button", { name: "UTC" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Reply" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open session" })).toHaveAttribute(
+      "href",
+      "/sessions/api-a1",
+    );
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
+  });
+
+  it("posts the option and closes the popover once answered", async () => {
+    const fetchMock = vi
+      .spyOn(global, "fetch")
+      .mockImplementation(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    renderRow({ request: question });
+    fireEvent.click(screen.getByRole("button", { name: "Answer agent question" }));
+    fireEvent.click(screen.getByRole("button", { name: "UTC" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/sessions/api-a1/answer",
+      expect.objectContaining({ body: JSON.stringify({ requestId: "q-1", value: "utc" }) }),
+    );
+    fetchMock.mockRestore();
+  });
+
+  it("opens a Sheet below sm", () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: (query: string) => ({
+        matches: query === PHONE_QUERY,
+        media: query,
+        onchange: null,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => false,
+      }),
+    });
+    try {
+      renderRow({ request: question });
+      fireEvent.click(screen.getByRole("button", { name: "Answer agent question" }));
+      const sheet = screen.getByRole("dialog", { name: "Answer agent question" });
+      expect(sheet).toHaveAttribute("aria-modal", "true");
+      expect(within(sheet).getByRole("heading", { name: "Needs input" })).toBeInTheDocument();
+      expect(within(sheet).getByRole("button", { name: "UTC" })).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "matchMedia", { writable: true, value: originalMatchMedia });
+    }
   });
 });
