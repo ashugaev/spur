@@ -670,6 +670,8 @@ export interface ReviewSignal {
   changeKey?: string;
   /** Occurrence identity: joins the snapshot diff and the retry fingerprint. */
   revision?: string;
+  /** Review comment in a resolved thread: a root never fires, a reply only when new to the snapshot. */
+  resolvedThread?: "root" | "reply";
   /** Head commit and failing check names of a ci_failed signal. */
   ciRun?: { head: string; checks: string[] };
 }
