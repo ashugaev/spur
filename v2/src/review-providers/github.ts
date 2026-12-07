@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   extractGithubErrorText,
@@ -270,6 +271,7 @@ type PullRequestReviewComment = {
   id: number;
   body: string;
   reviewThreadId?: string;
+  threadResolved?: true;
   path?: string | null;
   line?: number | null;
   user?: { login?: string | null } | null;
@@ -620,6 +622,7 @@ function reviewCommentsFromPrNode(value: Record<string, unknown>): PullRequestRe
   for (const rawThread of connectionNodes(value.reviewThreads)) {
     if (!isRecord(rawThread)) continue;
     const reviewThreadId = readString(rawThread.id);
+    const threadResolved = rawThread.isResolved === true;
     for (const raw of connectionNodes(rawThread.comments)) {
       if (!isRecord(raw)) continue;
       const id = readNumber(raw.databaseId);
@@ -630,6 +633,7 @@ function reviewCommentsFromPrNode(value: Record<string, unknown>): PullRequestRe
         id,
         body,
         ...(reviewThreadId ? { reviewThreadId } : {}),
+        ...(threadResolved ? { threadResolved: true as const } : {}),
         path: readString(raw.path),
         line: readNumber(raw.line),
         user: { login: author },
@@ -852,6 +856,9 @@ function reviewSignalsFromComments(
       key: reviewCommentSeenKey(comment.id),
       kind: "comment",
       text: `New review comment from ${author}${location}: "${shortText(comment.body)}"`,
+      // The line moves with every push; only a body edit is a new occurrence.
+      revision: createHash("sha256").update(comment.body).digest("hex"),
+      ...(comment.threadResolved ? { threadResolved: true } : {}),
       ...(comment.reviewThreadId
         ? {
             providerThreadTarget: {

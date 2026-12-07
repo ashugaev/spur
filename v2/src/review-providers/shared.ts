@@ -38,11 +38,18 @@ export function summarizeFailingCi(checks: ReviewCheck[]): string | null {
 }
 
 // A signal is new when it was absent, its text moved, or its occurrence
-// revision moved. A prior without a revision (legacy snapshot) with the same
-// text is unchanged: the next snapshot adopts the revision without an emit.
+// revision moved. When both carry a revision, the revision alone decides: the
+// text is display and may hold volatile detail (a review comment's line). A
+// prior without a revision (legacy snapshot) with the same text is unchanged:
+// the next snapshot adopts the revision without an emit. A comment in a
+// resolved thread is new only when absent.
 export function reviewSignalChanged(prior: ReviewSignal | undefined, next: ReviewSignal): boolean {
-  if (!prior || prior.text !== next.text) return true;
-  return prior.revision !== undefined && prior.revision !== next.revision;
+  if (!prior) return true;
+  if (next.threadResolved) return false;
+  if (prior.revision !== undefined && next.revision !== undefined) {
+    return prior.revision !== next.revision;
+  }
+  return prior.text !== next.text || prior.revision !== undefined;
 }
 
 export function hasMergeConflict(review: ReviewRequestSummary): boolean {
