@@ -243,6 +243,12 @@ interface AgentAdapter {
    * the agent has no interrupt key safe to send (cursor).
    */
   interruptKeys: readonly string[];
+  /**
+   * How the TUI renders pasted text, matched against whitespace-stripped pane
+   * rows. Set only for agents whose composer was probed live; the placement
+   * check of a verified send needs it.
+   */
+  pastePlacement?: { placeholder: RegExp };
   waitsForSubmitAck: boolean;
   submitAckWindowMs: number;
   submitAckMaxResends: number;
@@ -511,6 +517,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     stateStrategy: "claude_jsonl",
     sendMode: "default",
     interruptKeys: ["C-c"],
+    // Rendered `[Pasted text #1 +22 lines]`.
+    pastePlacement: { placeholder: /\[Pastedtext#\d+(?:\+\d+lines)?\]/u },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
     submitAckMaxResends: DEFAULT_SUBMIT_MAX_RESENDS,
@@ -593,6 +601,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     stateStrategy: "hook",
     sendMode: "bracketed_paste",
     interruptKeys: ["C-c"],
+    // Rendered `[Pasted Content 2793 chars]`.
+    pastePlacement: { placeholder: /\[PastedContent\d+chars\]/u },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
     submitAckMaxResends: DEFAULT_SUBMIT_MAX_RESENDS,
@@ -990,6 +1000,10 @@ export function agentStateStrategy(agent: AgentName): AgentStateStrategy {
 
 export function agentSendMode(agent: AgentName): AgentSendMode {
   return agentAdapter(agent).sendMode;
+}
+
+export function agentPastePlacement(agent: AgentName): { placeholder: RegExp } | undefined {
+  return agentAdapter(agent).pastePlacement;
 }
 
 export function agentInterruptKeys(agent: AgentName): readonly string[] {

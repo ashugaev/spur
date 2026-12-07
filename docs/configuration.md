@@ -42,7 +42,7 @@ Full field-by-field shape: [spur.yaml.reference](../v2/spur.yaml.reference).
 
 ## selfDestruct, steps
 
-`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`.
+`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`, `.step_not_landed` (claude/codex step paste missed the input box: no Enter, step retried, pipeline errors after repeated misses; `v2/src/session-service.ts`).
 
 ## Desk groups
 

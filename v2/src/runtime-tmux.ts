@@ -1,12 +1,12 @@
 import { execFile, spawn } from "node:child_process";
 import type { RestoreOperationContext } from "./session-lifecycle.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agentInterruptKeys, agentSendMode } from "./agents/index.js";
+import { agentInterruptKeys, agentPastePlacement, agentSendMode } from "./agents/index.js";
 import { claudeStartupDialog } from "./agents/claude.js";
 import type { ClaudeLaunchRegistration } from "./agents/types.js";
 import { readClaudeLaunchRegistration } from "./claude-session-status.js";
@@ -615,6 +615,31 @@ export class SensitiveTmuxCleanupError extends Error {
     this.sessionName = args.sessionName;
     this.primaryCode = args.primaryCode;
     this.cleanupCode = args.cleanupCode;
+  }
+}
+
+/**
+ * A verified send pasted text and the pane's bottom rows never changed, so the
+ * paste went nowhere visible (an open dialog swallowed it). Enter was not sent.
+ */
+export class PasteNotInComposerError extends Error {
+  readonly sessionName: string;
+  readonly paneTail: string;
+  readonly fingerprint: string;
+  readonly signalAtMiss: boolean;
+
+  constructor(args: {
+    sessionName: string;
+    paneTail: string;
+    fingerprint: string;
+    signalAtMiss: boolean;
+  }) {
+    super(`Pasted text did not reach the agent composer in ${args.sessionName}; Enter not sent`);
+    this.name = "PasteNotInComposerError";
+    this.sessionName = args.sessionName;
+    this.paneTail = args.paneTail;
+    this.fingerprint = args.fingerprint;
+    this.signalAtMiss = args.signalAtMiss;
   }
 }
 
@@ -1736,10 +1761,119 @@ export async function sendInterruptKeysToTmux(
   return true;
 }
 
+const PLACEMENT_POLL_INTERVAL_MS = 100;
+const PLACEMENT_POLL_ATTEMPTS = 10;
+const PLACEMENT_TAIL_ROWS = 8;
+const PLACEMENT_NEEDLE_CHARS = 32;
+const PLACEMENT_PANE_TAIL_CHARS = 400;
+
+// TUIs wrap and indent the composer text themselves, so compare with all
+// whitespace and the box-drawing border removed.
+function stripPaneText(text: string): string {
+  return text.replace(/[\s│]/gu, "");
+}
+
+function paneTailRows(screen: string): string[] {
+  return screen
+    .split("\n")
+    .filter((row) => row.trim() !== "")
+    .slice(-PLACEMENT_TAIL_ROWS);
+}
+
+function paneTailText(screen: string): string {
+  return stripPaneText(paneTailRows(screen).join(""));
+}
+
+export function paneTailFingerprint(screen: string): string {
+  return createHash("sha256").update(paneTailText(screen)).digest("hex");
+}
+
+function tailShowsPaste(tail: string, payload: string, placeholder: RegExp): boolean {
+  return (
+    tail.includes(stripPaneText(payload).slice(-PLACEMENT_NEEDLE_CHARS)) || placeholder.test(tail)
+  );
+}
+
+async function waitMs(ms: number, operation: RestoreOperationContext | undefined): Promise<void> {
+  const pending = sleep(ms);
+  if (operation) await operation.wait(pending);
+  else await pending;
+}
+
+// Throws PasteNotInComposerError only when the pane's bottom rows stay
+// byte-identical to `before` (taken after C-u) for every poll: a paste that
+// reaches the composer always alters them. Rows that change without showing
+// the text or a placeholder are a shape Spur cannot read; those send Enter as
+// before. A failed capture sends Enter too.
+async function assertPasteLanded(
+  sessionName: string,
+  payload: string,
+  placeholder: RegExp,
+  before: string,
+  operation: RestoreOperationContext | undefined,
+): Promise<void> {
+  const beforeTail = paneTailText(before);
+  let sawChange = false;
+  let lastScreen = before;
+  for (let poll = 0; poll < PLACEMENT_POLL_ATTEMPTS; poll += 1) {
+    await waitMs(PLACEMENT_POLL_INTERVAL_MS, operation);
+    const after = await captureTmuxPane(sessionName, 0, { fresh: true });
+    if (after === null) return;
+    lastScreen = after;
+    const tail = paneTailText(after);
+    if (tail === beforeTail) continue;
+    if (tailShowsPaste(tail, payload, placeholder)) return;
+    sawChange = true;
+  }
+  if (sawChange) return;
+  throw new PasteNotInComposerError({
+    sessionName,
+    paneTail: paneTailRows(lastScreen).join("\n").slice(-PLACEMENT_PANE_TAIL_CHARS),
+    fingerprint: paneTailFingerprint(lastScreen),
+    signalAtMiss: tailShowsPaste(paneTailText(lastScreen), payload, placeholder),
+  });
+}
+
+export type MissedPasteState = "unchanged" | "landed" | "changed";
+
+/**
+ * Re-reads the pane after a missed paste. "unchanged": bottom rows still match
+ * the miss fingerprint. "landed": the step text or placeholder is newly in the
+ * bottom rows (a late render), so only Enter is missing. "changed": anything
+ * else. Null when the capture failed.
+ */
+export async function inspectMissedPaste(
+  sessionName: string,
+  agent: AgentName,
+  payload: string,
+  fingerprint: string,
+  signalAtMiss: boolean,
+): Promise<MissedPasteState | null> {
+  const screen = await captureTmuxPane(sessionName, 0, { fresh: true });
+  if (screen === null) return null;
+  if (paneTailFingerprint(screen) === fingerprint) return "unchanged";
+  const placement = agentPastePlacement(agent);
+  if (
+    placement !== undefined &&
+    !signalAtMiss &&
+    tailShowsPaste(paneTailText(screen), payload, placement.placeholder)
+  ) {
+    return "landed";
+  }
+  return "changed";
+}
+
 export async function sendMessageToTmux(
   sessionName: string,
   message: string,
-  options?: { agent?: AgentName; interrupt?: false; operation?: RestoreOperationContext },
+  options?: {
+    agent?: AgentName;
+    interrupt?: false;
+    operation?: RestoreOperationContext;
+    // Pipeline steps only: look at the pane after the paste and send no Enter
+    // when the text did not reach the composer.
+    verifyPlacement?: true;
+  },
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   const useBracketedPaste =
@@ -1747,8 +1881,18 @@ export async function sendMessageToTmux(
     agentSendMode(options.agent) === "bracketed_paste" &&
     !process.env["SPUR_SKIP_CODEX_SUBMIT_ACK"];
   const operation = options?.operation;
+  const placeholder =
+    options?.verifyPlacement && options.agent !== undefined
+      ? agentPastePlacement(options.agent)?.placeholder
+      : undefined;
   await cancelCopyMode(target, operation);
   await mutateTmux(operation, "send-keys", "-t", target, "C-u");
+  let before: string | null = null;
+  if (placeholder !== undefined) {
+    // Let the C-u side effects render before the baseline capture.
+    await waitMs(PLACEMENT_POLL_INTERVAL_MS, operation);
+    before = await captureTmuxPane(sessionName, 0, { fresh: true });
+  }
   if (useBracketedPaste) {
     // Codex TUI enables bracketed paste and handles it as a distinct paste event.
     // The bash-based fake Codex runtime used in tests does not, so keep those
@@ -1756,13 +1900,17 @@ export async function sendMessageToTmux(
     // Submit with a real Enter key so delivery does not depend on newline characters
     // inside the pasted payload or on Codex's paste-burst heuristics.
     await pasteLiteral(sessionName, message, true, operation);
+    if (placeholder !== undefined && before !== null) {
+      await assertPasteLanded(sessionName, message, placeholder, before, operation);
+    }
     await mutateTmux(operation, "send-keys", "-t", target, "Enter");
     return;
   }
   await sendLiteral(sessionName, message, operation);
-  const settle = sleep(DEFAULT_SUBMIT_DELAY_MS);
-  if (operation) await operation.wait(settle);
-  else await settle;
+  await waitMs(DEFAULT_SUBMIT_DELAY_MS, operation);
+  if (placeholder !== undefined && before !== null) {
+    await assertPasteLanded(sessionName, message, placeholder, before, operation);
+  }
   await mutateTmux(operation, "send-keys", "-t", target, "Enter");
 }
 

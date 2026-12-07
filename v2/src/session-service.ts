@@ -61,6 +61,7 @@ import {
   agentHasLaunchSubmitAck,
   agentInterruptKeys,
   agentLaunchUsesForeignBinary,
+  agentPastePlacement,
   agentProcessMatchers,
   agentQueuedSendPromptGraceMs,
   agentSessionConfig,
@@ -378,6 +379,8 @@ import {
   tmuxPaneDead,
   tmuxSessionExists,
   waitForTmuxReady,
+  inspectMissedPaste,
+  PasteNotInComposerError,
   PromptReadyTimeoutError,
   TmuxProbeUnknownError,
   isHistoricalPsProbeDiagnostic,
@@ -634,6 +637,7 @@ import {
   type SessionSlots,
   type SessionStatus,
   type LifecycleOperation,
+  type SessionPipelineStepNotLanded,
   type SessionQueuedMessagesView,
   type SessionState,
   type SessionTokenUsageView,
@@ -856,6 +860,9 @@ const MEMORY_HOLD_CLEAR_TICKS = 10;
 const MEMORY_SHED_SESSION_GRACE_MS = 12_000;
 const MEMORY_SHED_EMERGENCY_CAP_BYTES = 2 * 1024 * 1024 * 1024;
 const PIPELINE_STEP_DELAY_MS = 30_000;
+// Consecutive pipeline step sends that did not reach the agent composer before
+// the pipeline errors.
+const PIPELINE_STEP_NOT_LANDED_LIMIT = 10;
 const MESSAGE_READY_GRACE_MS = 15_000;
 // classifySessionRecord (called from inside both waitForQueuedMessage and
 // waitForPipelineStep) runs reconcileUnexpectedStop and
@@ -1535,6 +1542,10 @@ interface AgentMessageWriteOptions {
   freshLaunch?: boolean;
   /** Target is idle or just interrupted: INTERACTIVE_SUBMIT_ACK_PACING. */
   interactive?: boolean;
+  /** Pipeline step to a paste-placement agent: send no Enter if the paste is not in the composer. */
+  verifyPlacement?: true;
+  /** The text already sits in the composer: send only the submit key, then wait for the ack. */
+  submitOnly?: true;
   /**
    * Runs once the message and its submit key are in the pane, before the ack
    * wait; gets the ack scan's baseline, null when the send waits on no ack,
@@ -2063,6 +2074,11 @@ async function pageConversationTail(
 }
 
 type PipelineWaitOutcome = "ready" | "stopped" | "exited" | "timeout";
+
+// What the delivery loop does with a pipeline step whose earlier paste missed:
+// errored (pipeline already errored), wait (retry next pass), landed (the paste
+// rendered late, send only Enter), send (full verified send).
+type PipelineRetryOutcome = "errored" | "wait" | "landed" | "send";
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -21302,10 +21318,13 @@ export class SessionService {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
         });
+      } else if (options?.submitOnly) {
+        await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
         await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
           ...(options?.operation ? { operation: options.operation } : {}),
+          ...(options?.verifyPlacement ? { verifyPlacement: true as const } : {}),
           ...(session.agent === "codex" && options?.interrupt === false
             ? { interrupt: false as const }
             : {}),
@@ -28467,10 +28486,48 @@ export class SessionService {
         if (this.tokenBudgetActivationError(session)) {
           return;
         }
-        await this.sendAgentMessage(
-          session,
-          formatPipelineStepMessage(session.prompt, step, stepIndex, session.pipeline.steps.length),
+        const stepText = formatPipelineStepMessage(
+          session.prompt,
+          step,
+          stepIndex,
+          session.pipeline.steps.length,
         );
+        let retryOutcome: PipelineRetryOutcome = "send";
+        if (session.pipeline.stepNotLanded !== undefined) {
+          retryOutcome = await this.pipelineRetryAfterMiss(
+            session,
+            stepIndex,
+            stepText,
+            session.pipeline.stepNotLanded,
+          );
+          if (retryOutcome === "errored") {
+            return;
+          }
+          if (retryOutcome === "wait") {
+            continue;
+          }
+        }
+        const lateLanding = retryOutcome === "landed";
+        try {
+          await this.sendAgentMessage(
+            session,
+            stepText,
+            lateLanding
+              ? { submitOnly: true }
+              : agentPastePlacement(session.agent) !== undefined
+                ? { verifyPlacement: true }
+                : undefined,
+          );
+        } catch (error) {
+          if (!(error instanceof PasteNotInComposerError)) {
+            throw error;
+          }
+          this.recordPipelineStepNotLanded(sessionId, stepIndex, error, {
+            skipped: false,
+            paneTail: error.paneTail,
+          });
+          continue;
+        }
 
         const latest = readSession(this.config.dataDir, sessionId);
         if (
@@ -28484,6 +28541,7 @@ export class SessionService {
         const {
           error: _pipelineError,
           nextStepNotBefore: _nextStepNotBefore,
+          stepNotLanded: _stepNotLanded,
           ...pipelineBase
         } = latest.pipeline;
         writeSession(this.config.dataDir, {
@@ -28503,6 +28561,7 @@ export class SessionService {
           details: {
             stepIndex: stepIndex + 1,
             totalSteps: session.pipeline.steps.length,
+            ...(lateLanding ? { lateLanding: true } : {}),
           },
         });
         await sleep(PIPELINE_POLL_INTERVAL_MS);
@@ -28653,6 +28712,100 @@ export class SessionService {
       return false;
     }
     return true;
+  }
+
+  private async pipelineRetryAfterMiss(
+    session: SessionRecord,
+    stepIndex: number,
+    stepText: string,
+    missed: SessionPipelineStepNotLanded,
+  ): Promise<PipelineRetryOutcome> {
+    const stepLabel = `Pipeline step ${stepIndex + 1}/${session.pipeline?.steps.length ?? 0}`;
+    if (await this.confirmAgentExited(session)) {
+      this.markPipelineErrored(
+        session.id,
+        `${stepLabel} ended before the agent returned to a prompt`,
+      );
+      return "errored";
+    }
+    if (Date.now() >= Date.parse(missed.since) + PIPELINE_STEP_TIMEOUT_MS) {
+      this.markPipelineErrored(session.id, `${stepLabel} timed out waiting for the agent prompt`);
+      return "errored";
+    }
+    const pane = await inspectMissedPaste(
+      session.tmuxSession,
+      session.agent,
+      stepText,
+      missed.fingerprint,
+      missed.signalAtMiss,
+    );
+    if (pane === "unchanged") {
+      // The dialog is still as the miss left it: send nothing, count the miss.
+      this.recordPipelineStepNotLanded(session.id, stepIndex, missed, { skipped: true });
+      return "wait";
+    }
+    // A keystroke can wipe an operator draft: hold until the agent is idle.
+    const state = await this.classifySessionState(session);
+    if (
+      state !== "waiting" ||
+      submitPending(readSession(this.config.dataDir, session.id) ?? session)
+    ) {
+      await sleep(PIPELINE_POLL_INTERVAL_MS);
+      return "wait";
+    }
+    return pane === "landed" ? "landed" : "send";
+  }
+
+  private recordPipelineStepNotLanded(
+    sessionId: string,
+    stepIndex: number,
+    miss: Pick<SessionPipelineStepNotLanded, "fingerprint" | "signalAtMiss">,
+    detail: { skipped: true } | { skipped: false; paneTail: string },
+  ): void {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (
+      !session?.pipeline ||
+      session.status !== "running" ||
+      session.pipeline.status !== "running"
+    ) {
+      return;
+    }
+    const totalSteps = session.pipeline.steps.length;
+    const attempts = (session.pipeline.stepNotLanded?.attempts ?? 0) + 1;
+    this.logEvent("session.pipeline.step_not_landed", {
+      level: "warn",
+      sessionId,
+      projectId: session.project,
+      message: `Pipeline step ${stepIndex + 1}/${totalSteps} did not reach the agent composer for ${sessionId} (attempt ${attempts}/${PIPELINE_STEP_NOT_LANDED_LIMIT})`,
+      details: {
+        stepIndex: stepIndex + 1,
+        totalSteps,
+        attempt: attempts,
+        limit: PIPELINE_STEP_NOT_LANDED_LIMIT,
+        ...detail,
+      },
+    });
+    if (attempts >= PIPELINE_STEP_NOT_LANDED_LIMIT) {
+      this.markPipelineErrored(
+        sessionId,
+        `Pipeline step ${stepIndex + 1}/${totalSteps} did not reach the agent composer after ${PIPELINE_STEP_NOT_LANDED_LIMIT} attempts`,
+      );
+      return;
+    }
+    writeSession(this.config.dataDir, {
+      ...session,
+      updatedAt: nowIso(),
+      pipeline: {
+        ...session.pipeline,
+        stepNotLanded: {
+          attempts,
+          since: session.pipeline.stepNotLanded?.since ?? nowIso(),
+          fingerprint: miss.fingerprint,
+          signalAtMiss: miss.signalAtMiss,
+        },
+        nextStepNotBefore: new Date(Date.now() + PIPELINE_STEP_DELAY_MS).toISOString(),
+      },
+    });
   }
 
   private markPipelineErrored(sessionId: string, message: string): void {
