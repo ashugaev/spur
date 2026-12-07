@@ -24,6 +24,7 @@ import type {
   SessionState,
   WorkItemLifecycleRecord,
 } from "../../src/types.js";
+import { DELIVERY_MAX_ATTEMPTS } from "../../src/types.js";
 
 // Builds the on-disk/in-memory envelope shape `readGitHubSourceSnapshotMock`
 // now returns. `prNumber` defaults to 42 to match the fixture events' `prNumber`
@@ -8055,6 +8056,26 @@ describe("startConfiguredTriggers", () => {
           expect(deliverMock).not.toHaveBeenCalled();
           expect(readPendingSendBatchesMock().size).toBe(1);
         }
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("bounds Codex dialog cancel attempts by the delivery retry budget", async () => {
+      const getMock = vi.fn().mockResolvedValue({
+        ...waitingSession(staleActivity(), "needs_input"),
+        stateSource: "pane",
+        nativePrompt: "codex_mcp_permission",
+      });
+      const { bus, controller, deliverMock } = await startTelegram(getMock);
+      // Each deliver presses Cancel once, then throws: the dialog stays up.
+      deliverMock.mockRejectedValue(new Error("native permission prompt still shown"));
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+        expect(deliverMock.mock.calls.length).toBeGreaterThan(0);
+        expect(deliverMock.mock.calls.length).toBeLessThanOrEqual(DELIVERY_MAX_ATTEMPTS);
+        expect(readPendingSendBatchesMock().size).toBe(0);
       } finally {
         await controller.stop();
       }

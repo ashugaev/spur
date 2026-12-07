@@ -29578,7 +29578,6 @@ export class SessionService {
     const consent = readInterfaceConsent(this.config.dataDir, session.id);
     if (
       consent?.decision === "pending" &&
-      consent.delivery === "sent" &&
       Date.parse(consent.expiresAt) > Date.now() &&
       consent.summary !== undefined &&
       consent.manifestArtifact !== undefined

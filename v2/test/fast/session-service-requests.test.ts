@@ -1,19 +1,38 @@
 // First import: registers the harness's vi.mock()s before any src module below loads.
 import {
   type TestAccount,
+  TEST_DATA_DIR,
+  artifactDirForSession,
+  baseConfig,
   captureTmuxPaneOrEmptyMock,
+  consentPolicyMock,
+  consentRepositoryMock,
   createSessionStore,
   disposeSessionServiceHarness,
+  loadConfigMock,
   loadSessionServiceModule,
+  logSpurEventMock,
   mockClaudeJsonlState,
   mockTimerPromisesSleepWithFakeTimers,
+  readClaudeJsonlStateMock,
+  readCurrentBranchMock,
+  readInterfaceConsentMock,
+  readSessionArtifactMock,
+  readTelegramReplyTargetMock,
   resetSessionServiceHarness,
   runningSession,
   sendMenuSelectionKeysMock,
   sendMessageToTmuxMock,
+  sendTelegramReplyMock,
+  writeInterfaceConsentMock,
 } from "../helpers/session-service-harness.js";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
+import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
+import type { TelegramPhoto } from "../../src/telegram-source-state.js";
 import type { SessionView } from "../../src/types.js";
 
 const CODEX_DIALOG = [
@@ -41,6 +60,64 @@ const declaration = {
     { text: "Later", value: "wait" },
   ],
 };
+
+function png(width: number, height: number): Buffer {
+  const bytes = Buffer.alloc(33);
+  bytes.write("\x89PNG\r\n\x1a\n", 0, "latin1");
+  bytes.writeUInt32BE(13, 8);
+  bytes.write("IHDR", 12, "latin1");
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(height, 20);
+  return bytes;
+}
+
+// Real artifact reads (realpath containment) under the service data dir.
+async function useRealArtifacts(): Promise<string> {
+  const actual = await vi.importActual<typeof sessionArtifactsModule>(
+    "../../src/session-artifacts.js",
+  );
+  readSessionArtifactMock.mockImplementation(actual.readSessionArtifact);
+  const dir = actual.sessionArtifactsDir(TEST_DATA_DIR, "api-1");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+const telegramSource = {
+  type: "telegram" as const,
+  runOnStart: false,
+  token: "token-123",
+  chatId: -1001,
+  allowedUsers: [123],
+};
+
+// Monitor-driven service bound to a forum topic; the first tick is the baseline.
+async function telegramService() {
+  const config = baseConfig();
+  config.projects.api.sources = { agentChat: telegramSource };
+  loadConfigMock.mockReturnValue(config);
+  readTelegramReplyTargetMock.mockReturnValue({
+    sessionId: "api-1",
+    projectId: "api",
+    sourceId: "agentChat",
+    chatId: -1001,
+    messageThreadId: 22,
+    updatedAt: "2026-03-18T10:02:00.000Z",
+  });
+  createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+  const { SessionService } = await loadSessionServiceModule();
+  const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+  await vi.advanceTimersByTimeAsync(0);
+  return service;
+}
+
+async function advanceTicks(ticks: number): Promise<void> {
+  for (let tick = 0; tick < ticks; tick += 1) await vi.advanceTimersByTimeAsync(5_000);
+}
+
+function noticeImages(call = 0): string[] {
+  const options = sendTelegramReplyMock.mock.calls[call]?.[3] as { images?: TelegramPhoto[] };
+  return (options.images ?? []).map((image) => image.name);
+}
 
 describe("SessionService requests", () => {
   let testAccounts: TestAccount[] = [];
@@ -111,6 +188,167 @@ describe("SessionService requests", () => {
         );
         expect(events).toEqual([{ kind: "request_answered", sessionId: "api-1", requestId }]);
         expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("Claude menu", () => {
+    it("rejects a stale menu id with 409 and presses no key", async () => {
+      createSessionStore(runningSession());
+      readClaudeJsonlStateMock.mockResolvedValue({
+        state: "needs_input",
+        reader: {
+          filePath: "test.jsonl",
+          lastOffset: 0,
+          lastMtimeMs: 0,
+          tailRecords: [
+            {
+              type: "assistant",
+              requestsUserInput: true,
+              pendingMenu: {
+                id: "toolu_2",
+                question: "Pick one",
+                options: [
+                  { text: "A", index: 0 },
+                  { text: "B", index: 1 },
+                ],
+              },
+            },
+          ],
+        },
+      });
+      const service = await createService();
+      try {
+        expect((await service.get("api-1")).request).toMatchObject({ kind: "menu", id: "toolu_2" });
+        await expect(
+          service.answerRequest("api-1", { kind: "menu", menuId: "toolu_1", optionIndex: 1 }),
+        ).rejects.toMatchObject({ statusCode: 409, code: "request_superseded" });
+        expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
+
+        await service.answerRequest("api-1", { kind: "menu", menuId: "toolu_2", optionIndex: 1 });
+        await expect(
+          service.answerRequest("api-1", { kind: "menu", menuId: "toolu_2", optionIndex: 0 }),
+        ).rejects.toMatchObject({ statusCode: 409 });
+        expect(sendMenuSelectionKeysMock).toHaveBeenCalledExactlyOnceWith("api-1", 1);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("interface consent", () => {
+    it("requests consent through task-status and keeps the challenge on re-declare", async () => {
+      const session = runningSession({ agentLaunchId: "launch-a" });
+      createSessionStore(session);
+      let current: InterfaceConsent | null = null;
+      readInterfaceConsentMock.mockImplementation(() => current);
+      writeInterfaceConsentMock.mockImplementation((_dir: string, record: InterfaceConsent) => {
+        current = record;
+      });
+      consentPolicyMock.mockResolvedValue({ repositories: ["owner/repo"] });
+      consentRepositoryMock.mockResolvedValue("owner/repo");
+      readCurrentBranchMock.mockResolvedValue(session.branch);
+      const consentDeclaration = {
+        state: "needs_input" as const,
+        revision: 0,
+        agentLaunchId: "launch-a",
+        question: "Approve run --dry-run?",
+        interfaceManifest: {
+          version: 1,
+          repository: "owner/repo",
+          baseBranch: "main",
+          surfaces: [
+            {
+              kind: "CLI",
+              id: "run",
+              before: ["old"],
+              after: ["--dry-run"],
+              constraints: ["no process created"],
+            },
+          ],
+        },
+      };
+      const service = await createService();
+      try {
+        const first = await service.writeTaskStatus("api-1", consentDeclaration);
+        const request = (await service.get("api-1")).request;
+        expect(request).toMatchObject({
+          kind: "consent",
+          summary: "Approve run --dry-run?",
+          surfaces: ["CLI run"],
+          manifestArtifact: expect.stringMatching(/^interface-manifest-g\d+\.md$/),
+        });
+        if (request?.kind !== "consent") throw new Error("expected a consent request");
+        expect(
+          readFileSync(join(artifactDirForSession("api-1"), request.manifestArtifact), "utf8"),
+        ).toContain("--dry-run");
+
+        await service.writeTaskStatus("api-1", { ...consentDeclaration, revision: first.revision });
+        expect((await service.get("api-1")).request).toMatchObject({
+          kind: "consent",
+          id: request.id,
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("Telegram request notice", () => {
+    it("posts photos in declared order once and never resends after a partial failure", async () => {
+      const dir = await useRealArtifacts();
+      writeFileSync(join(dir, "a.png"), png(10, 10));
+      writeFileSync(join(dir, "b.png"), png(20, 10));
+      const service = await telegramService();
+      try {
+        sendTelegramReplyMock.mockRejectedValueOnce(
+          new Error("Telegram reply failed after 2 photo(s) were sent; resend the text"),
+        );
+        await service.writeTaskStatus("api-1", { ...declaration, images: ["b.png", "a.png"] });
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        expect(noticeImages()).toEqual(["b.png", "a.png"]);
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toContain("Deploy now?");
+
+        await advanceTicks(3);
+        expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
+        expect(
+          logSpurEventMock.mock.calls.filter(
+            ([, entry]) => (entry as { event?: string }).event === "source.telegram.notify_failed",
+          ),
+        ).toHaveLength(1);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("drops an image swapped for an outside symlink and keeps text and buttons", async () => {
+      const dir = await useRealArtifacts();
+      writeFileSync(join(dir, "a.png"), png(10, 10));
+      const service = await telegramService();
+      try {
+        await service.writeTaskStatus("api-1", { ...declaration, images: ["a.png"] });
+        const outside = join(TEST_DATA_DIR, "outside.png");
+        writeFileSync(outside, png(10, 10));
+        rmSync(join(dir, "a.png"));
+        symlinkSync(outside, join(dir, "a.png"));
+
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        expect(noticeImages()).toEqual([]);
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toContain("Deploy now?");
+        expect(sendTelegramReplyMock.mock.calls[0]?.[3]).toMatchObject({
+          buttons: [
+            expect.objectContaining({ text: "Yes" }),
+            expect.objectContaining({ text: "Later" }),
+          ],
+        });
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          TEST_DATA_DIR,
+          expect.objectContaining({ event: "source.telegram.request_images_skipped" }),
+        );
       } finally {
         service.dispose();
       }

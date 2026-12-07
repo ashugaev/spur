@@ -134,7 +134,7 @@ const reviewedFingerprints = {
   "server.ts": "e56e7a4351df2b5aad2cfeffe4636bb5f879efde0c9948f46ab6709a67ac593e",
   "types.ts": "d910939e4bb3066d7c00f01b3b0ef26cac6bcaf3547aeb7e19459e915315c627",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "e3295643a4e2b37eb5b316f55b72283b429a9e68c2af3030d489c76567c94f11",
+  "session-service.ts": "98bb72e30128cfa378753ec6e025a587bef6d64e8243ea0e2864fd112dbe1f9c",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "04afa80db496e0be5e113d6956bc55942c57b38143ce9d5f7596da2b21cf2335",
   "task-status.ts": "77c22f42e16def9fe435f4bebdb31717568209e21019d3496000b833fd88f355",
