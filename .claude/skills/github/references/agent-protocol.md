@@ -12,7 +12,7 @@ INTERFACE
   Ground before in bound base B; after covers the full proposed PR.
   Obtain matching user authorization before dependent coding; prior explicit approval covering proposed scope counts.
   Ask required approval in current session chat; user's typed reply there counts as approval. Show full canonical manifest or its path.
-  Request interface consent with `"$SPUR_STATUS_COMMAND" needs_input --question "<summary>" --request-interface-approval <manifest-file> [--image <screenshot>]...`; web UI, `spur answer` and Telegram all approve through one route. No source configured: the request still stands, never report it as a blocker.
+  Request interface consent with `"$SPUR_STATUS_COMMAND" needs_input --question "<summary>" --request-interface-approval <manifest-file> [--image <screenshot>]...`; every source approves through one route. No source configured: request stands, never report a blocker.
   Never use ordinary buttons as consent or rewrite/re-hash manifest.
   Treat typed/button reply as human prompt approval, never authenticated CI consent.
   Require spec-critic to independently check classification and matching authorization; implementer cannot self-exempt scope.

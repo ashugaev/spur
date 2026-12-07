@@ -39,7 +39,7 @@ HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
 
 APPROVAL
 
-  Ask approval in current session chat; typed reply there is approval. Also declare it: `"$SPUR_STATUS_COMMAND" needs_input --question "<request>" --image <screenshot>` per agent-protocol.md; web UI, `spur answer` and Telegram answer it.
+  Ask approval in current session chat; typed reply there is approval. Declare it: `"$SPUR_STATUS_COMMAND" needs_input --question "<request>" --image <screenshot>` per agent-protocol.md; any source answers.
   Request is screenshot plus one-line request, never prose current -> proposed restatement.
   Reuse prior approval matching scope; still save screenshot proof.
   Return APPROVED or PENDING_APPROVAL; manager owns wait and revisions.
