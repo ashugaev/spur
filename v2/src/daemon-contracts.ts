@@ -1203,7 +1203,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {

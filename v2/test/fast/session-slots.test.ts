@@ -302,6 +302,10 @@ describe("session slots", () => {
     expect(prompt).toContain("spur agent-issue log");
     expect(prompt).toContain("SPUR_STATUS_COMMAND");
     expect(prompt).toContain("--revision <retained-revision>");
+    expect(prompt).toContain(
+      '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deploy now?" --option "Yes=deploy"',
+    );
+    expect(prompt).toContain("--request-interface-approval <manifest.json>");
     expect(withSessionSlotInstructions(prompt)).toBe(prompt);
   });
 

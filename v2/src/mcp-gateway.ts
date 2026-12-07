@@ -587,6 +587,8 @@ export class McpGateway {
                   operationId: "answer_question",
                   pathParams: { sessionId: input.sessionId },
                   contract: "describe_operations",
+                  // Its id goes into the answer body: requestId, menuId or challenge.
+                  ...(session.request !== undefined ? { request: session.request } : {}),
                 },
               }
             : {}),

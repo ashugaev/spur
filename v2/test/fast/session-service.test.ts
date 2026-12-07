@@ -345,7 +345,7 @@ const TELEGRAM_PROMPT = [
   '- Send them a message: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"`.',
   '- Offer choices: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me"`. Each `--button <label>` or `--button <label>=<value>` renders one inline button.',
   "- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value.",
-  "- Ask this way when you need a decision from the user; do not wait silently.",
+  "- Need a decision that blocks the task: declare `needs_input --question` (Task status); it reaches Telegram with its options as buttons. Do not wait silently.",
   "- Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.",
   '- When the user asks to be notified or sent something in Telegram, send it with `"$SPUR_SESSION_TOOL_DIR/spur" source reply`.',
 ].join("\n");
@@ -9666,7 +9666,7 @@ describe("SessionService", () => {
       expect(prompt).toContain("Telegram: send when the user requests a Telegram message.");
       expect(prompt).not.toContain("the user reads this session in Telegram");
       expect(prompt).not.toContain("Your terminal output is invisible");
-      expect(prompt).not.toContain("Ask this way when you need a decision");
+      expect(prompt).not.toContain("Need a decision that blocks the task");
       expect(prompt).toContain('"$SPUR_SESSION_TOOL_DIR/spur" source reply');
     }
   });
