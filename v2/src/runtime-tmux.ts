@@ -1495,9 +1495,10 @@ async function sendLiteral(
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   if (message.includes("\n") || message.length > 200) {
-    // Bracketed (-p): a pane that enabled bracketed paste gets one paste event,
-    // so an embedded newline never submits a partial turn; tmux sends plain
-    // text to panes that did not enable it.
+    // Multiline and single-line over 200 chars both paste bracketed (-p): a pane
+    // that enabled bracketed paste gets one paste event, so an embedded newline
+    // never submits a partial turn; tmux sends plain text to panes that did not
+    // enable it.
     await pasteLiteral(sessionName, message, true, operation);
     return;
   }
