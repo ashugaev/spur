@@ -1259,7 +1259,11 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           field("requestId", "string", "request.id of kind question; stale id returns 409."),
           field("value", "string", "One of request.options values."),
           field("text", "string", "Free-text answer, trimmed 1..4000 characters."),
-          field("challenge", "string", "request.id of kind consent; stale challenge returns 409."),
+          field(
+            "challenge",
+            "string",
+            "request.id of kind consent; stale challenge returns 409, unreadable consent policy returns retryable 503.",
+          ),
           field("decision", '"approved"|"rejected"', "Interface consent decision."),
         ],
         [

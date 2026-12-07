@@ -37,6 +37,7 @@ import {
   SessionService,
 } from "../../src/session-service.js";
 import { RequestSupersededError, type RequestAnswer } from "../../src/session-request.js";
+import { ConsentRejectedError } from "../../src/review-interface-consent.js";
 import type {
   SessionRecord,
   SessionView,
@@ -2345,6 +2346,10 @@ describe("startServer", () => {
     ) {
       answers.push(answer);
       if (answer.kind === "text") throw new RequestSupersededError("Question already answered");
+      if (answer.kind === "consent_decision")
+        throw answer.challenge === "c-policy"
+          ? new ConsentRejectedError("policy-unavailable", "policy read failed")
+          : new ConsentRejectedError("decided", "Interface approval already decided");
     };
     const { server, port } = await startOnFreePort(
       (_port, configPath) =>
@@ -2384,10 +2389,31 @@ describe("startServer", () => {
       await expect(stale.json()).resolves.toMatchObject({ code: "request_superseded" });
       const mixed = await post("/sessions/demo-1/answer", { requestId: "r1", optionIndex: 0 });
       expect(mixed.status).toBe(400);
+      const decided = await post("/sessions/demo-1/answer", {
+        challenge: "c-decided",
+        decision: "approved",
+      });
+      expect(decided.status).toBe(409);
+      await expect(decided.json()).resolves.toMatchObject({
+        code: "request_superseded",
+        reason: "decided",
+      });
+      const unavailable = await post("/sessions/demo-1/answer", {
+        challenge: "c-policy",
+        decision: "approved",
+      });
+      expect(unavailable.status).toBe(503);
+      await expect(unavailable.json()).resolves.toMatchObject({
+        code: "consent_policy_unavailable",
+        reason: "policy-unavailable",
+        error: expect.stringMatching(/retry/i),
+      });
       expect(answers).toEqual([
         { native: 1 },
         { kind: "option", requestId: "r1", value: "deploy" },
         { kind: "text", requestId: "r1", text: "late" },
+        { kind: "consent_decision", challenge: "c-decided", decision: "approved" },
+        { kind: "consent_decision", challenge: "c-policy", decision: "approved" },
       ]);
 
       const human = await post(

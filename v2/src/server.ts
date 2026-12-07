@@ -3509,6 +3509,18 @@ export async function startServer(
         });
         return;
       }
+      if (error instanceof ConsentRejectedError && error.reason === "policy-unavailable") {
+        failRequest(response, 503, message, {
+          method,
+          path,
+          payload: {
+            code: "consent_policy_unavailable",
+            reason: error.reason,
+            error: `Interface approval policy unavailable: ${error.message}. Retry the answer.`,
+          },
+        });
+        return;
+      }
       if (error instanceof ConsentRejectedError) {
         failRequest(response, 409, message, {
           method,
