@@ -323,6 +323,35 @@ describe("SessionService requests", () => {
         service.dispose();
       }
     });
+
+    it.each([
+      ["cleared", { state: "clear" as const, agentLaunchId: "launch-a" }],
+      ["replaced by a question", declaration],
+    ])("rejects an answer to a consent whose declaration was %s", async (_label, next) => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      allowConsent();
+      const service = await createService();
+      try {
+        const first = await service.writeTaskStatus("api-1", consentDeclaration);
+        const request = (await service.get("api-1")).request;
+        if (request?.kind !== "consent") throw new Error("expected a consent request");
+        await service.writeTaskStatus("api-1", { ...next, revision: first.revision });
+        const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        const writes = writeInterfaceConsentMock.mock.calls.length;
+
+        await expect(
+          service.answerRequest("api-1", {
+            kind: "consent_decision",
+            challenge: request.id,
+            decision: "approved",
+          }),
+        ).rejects.toMatchObject({ name: "ConsentRejectedError", reason: "superseded" });
+        expect(writeInterfaceConsentMock.mock.calls.length).toBe(writes);
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
   });
 
   describe("Telegram request notice", () => {

@@ -112,21 +112,34 @@ type TaskStatusRecord = Pick<
   "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus"
 >;
 
-export function readTaskStatus(session: TaskStatusRecord): TaskStatusView {
-  const revision = session.taskStatusRevision ?? 0;
+/** The declaration while it binds the running launch at the current revision. */
+function currentDeclaration(session: TaskStatusRecord): TaskStatusDeclaration | undefined {
   const declaration = session.taskStatus;
-  return {
-    revision,
-    ...(session.status === "running" &&
+  return session.status === "running" &&
     declaration &&
     declaration.agentLaunchId === session.agentLaunchId &&
-    declaration.revision === revision
+    declaration.revision === (session.taskStatusRevision ?? 0)
+    ? declaration
+    : undefined;
+}
+
+export function readTaskStatus(session: TaskStatusRecord): TaskStatusView {
+  const declaration = currentDeclaration(session);
+  return {
+    revision: session.taskStatusRevision ?? 0,
+    ...(declaration
       ? {
           state: declaration.state,
           ...(declaration.request ? { request: declaration.request } : {}),
         }
       : {}),
   };
+}
+
+/** Challenge of the interface consent the current needs_input declaration requested. */
+export function currentConsentChallenge(session: TaskStatusRecord): string | undefined {
+  const declaration = currentDeclaration(session);
+  return declaration?.state === "needs_input" ? declaration.consentChallenge : undefined;
 }
 
 export function clearTaskStatus(session: SessionRecord, advanceRevision = false): SessionRecord {

@@ -707,6 +707,7 @@ import {
 } from "./types.js";
 import {
   clearTaskStatus,
+  currentConsentChallenge,
   projectTaskStatus,
   readTaskStatus as taskStatusView,
   TaskStatusError,
@@ -19972,6 +19973,9 @@ export class SessionService {
       assertSendableStatus(session);
       if (answer.kind === "consent_decision") {
         const current = readInterfaceConsent(this.config.dataDir, sessionId);
+        // Only the current needs_input declaration that requested it accepts an answer.
+        if (currentConsentChallenge(session) !== answer.challenge)
+          throw new ConsentRejectedError("superseded", "Interface approval request retired");
         if (
           !current ||
           !validated ||
@@ -29587,7 +29591,7 @@ export class SessionService {
       return session.agent === "claude" && pendingMenu
         ? { kind: "menu", ...pendingMenu }
         : undefined;
-    const challenge = session.taskStatus?.consentChallenge;
+    const challenge = currentConsentChallenge(session);
     // Only the declaration that requested the consent shows it.
     const consent = challenge ? readInterfaceConsent(this.config.dataDir, session.id) : null;
     if (
