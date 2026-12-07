@@ -120,6 +120,7 @@ import {
   getSidecarTmuxPresenceMock,
   waitForTmuxReadyMock,
   createWorktreeMock,
+  branchStatusMock,
   findWorktreePathForBranchMock,
   hasUncommittedChangesMock,
   isGitWorktreeMock,
@@ -154,6 +155,7 @@ import {
   withSharedMemoryInstructionsMock,
   runSpawnPreflightMock,
   MockPreflightBranchValidationError,
+  MockPreflightQuotaError,
   logSpurEventMock,
   flushEventLogCollapseMock,
   tryRotateMock,
@@ -46079,6 +46081,104 @@ describe("SessionService", () => {
           branch: "feature/runtime-preflight",
         }),
       }),
+    );
+  });
+
+  describe("spawn preflight quota fallback", () => {
+    const branchRule = "^feature/[a-z]+(-[a-z]+){0,3}$";
+    const expectedBranch = /^feature\/session-[a-p]+$/;
+    const request = { project: "api", prompt: "Fix runtime regression" };
+
+    function configureQuotaFailure(regex = branchRule) {
+      createSessionStore();
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          api: {
+            ...config.projects.api,
+            branchNaming: { regex },
+            preflight: { prompt: "Suggest a branch name from the task context." },
+          },
+        },
+      });
+      runSpawnPreflightMock.mockRejectedValue(new MockPreflightQuotaError("Usage limit reached"));
+      branchRefsExistMock.mockResolvedValue({ exists: false, remote: false });
+    }
+
+    it("starts two foreground spawns with distinct branches after one attempt each", async () => {
+      configureQuotaFailure();
+      reserveNextSessionIdMock.mockResolvedValueOnce("api-1").mockResolvedValueOnce("api-2");
+      createWorktreeMock.mockImplementation(
+        async ({ sessionId }: { sessionId: string }) => `/tmp/spur-worktrees/api/${sessionId}`,
+      );
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      const [first, second] = await Promise.all([service.spawn(request), service.spawn(request)]);
+
+      expect(first.branch).not.toBe(second.branch);
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(2);
+      for (const session of [first, second]) {
+        expect(session.branch).toMatch(expectedBranch);
+        expect(createWorktreeMock).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: session.id, branch: session.branch }),
+        );
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          TEST_DATA_DIR,
+          expect.objectContaining({
+            event: "session.preflight.completed",
+            sessionId: session.id,
+            level: "warn",
+            details: { outcome: "quota-fallback", branch: session.branch },
+          }),
+        );
+      }
+    });
+
+    it("starts a background spawn with a derived branch and no preflight retry", async () => {
+      configureQuotaFailure();
+      mockClaudeJsonlState("waiting");
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      await service.spawnInBackground(request);
+
+      await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalledTimes(1));
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+      expect(createWorktreeMock).toHaveBeenCalledWith(
+        expect.objectContaining({ branch: expect.stringMatching(expectedBranch) }),
+      );
+    });
+
+    it.each(["local", "remote", "checked out", "late checkout", "namespace", "length", "regex"])(
+      "uses the session ID when the derived quota branch fails the %s check",
+      async (constraint) => {
+        configureQuotaFailure(constraint === "regex" ? "^only-this-branch$" : branchRule);
+        const sessionId = constraint === "length" ? `api-${"a".repeat(126)}` : "api-1";
+        reserveNextSessionIdMock.mockResolvedValue(sessionId);
+        branchStatusMock.mockResolvedValue({
+          exists: constraint === "local",
+          remote: constraint === "remote",
+          checkedOutAt: constraint === "checked out" ? "/tmp/occupied" : null,
+        });
+        if (constraint === "late checkout")
+          findWorktreePathForBranchMock.mockResolvedValue("/tmp/occupied");
+        if (constraint === "namespace")
+          branchRefsExistMock.mockResolvedValue({ exists: true, remote: false });
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+        await expect(service.spawn(request)).resolves.toMatchObject({ branch: sessionId });
+
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+        expect(createWorktreeMock).toHaveBeenCalledWith(
+          expect.objectContaining({ branch: sessionId }),
+        );
+        if (constraint === "length" || constraint === "regex") {
+          expect(branchStatusMock).not.toHaveBeenCalled();
+        }
+      },
     );
   });
 

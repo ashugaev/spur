@@ -48,6 +48,7 @@ import {
   AuthQuota,
   GATE_MIN_INTERVAL_MS,
   QUOTA_RELEASE_DISPUTE_MS,
+  quotaWindowExhausted,
   type AuthQuotaAccount,
 } from "./auth-quota.js";
 import {
@@ -342,7 +343,7 @@ import {
   observeSessionWrites,
   listArchivedSessions,
 } from "./metadata.js";
-import { runSpawnPreflight, type SpawnPreflightResult } from "./preflight.js";
+import { PreflightQuotaError, runSpawnPreflight, type SpawnPreflightResult } from "./preflight.js";
 import { parseSpawnOverrides } from "./spawn-overrides.js";
 import { PIPELINE_STEP_TIMEOUT_MS, formatPipelineStepMessage } from "./pipeline.js";
 import {
@@ -3669,7 +3670,7 @@ type SpawnPreflightSelection =
       attempts: number;
     }
   | {
-      outcome: "no-project-branch-requirements";
+      outcome: "no-project-branch-requirements" | "quota-fallback";
       attempts: number;
     };
 
@@ -3896,6 +3897,31 @@ function resolveExplicitBranch(
   return normalizeBranchName(trimmed) || undefined;
 }
 
+async function resolveQuotaFallbackBranch(
+  repoPath: string,
+  sessionId: string,
+  branchNaming: ProjectBranchNamingConfig | undefined,
+): Promise<ResolvedSpawnBranch> {
+  const fallback = { branch: sessionId };
+  if (matchesBranchNaming(sessionId, branchNaming)) return fallback;
+
+  // Encode the reserved ID with a letters-only alphabet for feature branch rules.
+  const encodedId = Buffer.from(sessionId)
+    .toString("hex")
+    .replace(/\d/g, (digit) => "ghijklmnop".charAt(Number(digit)));
+  const leaf = `session-${encodedId}`;
+  const branch = `feature/${leaf}`;
+  if (leaf.length > 255 || !matchesBranchNaming(branch, branchNaming)) return fallback;
+
+  const [status, namespace] = await Promise.all([
+    branchStatus(repoPath, branch),
+    branchRefsExist(repoPath, "feature"),
+  ]);
+  return status.exists || status.remote || status.checkedOutAt || namespace.exists
+    ? fallback
+    : { branch };
+}
+
 async function resolveSpawnBranch(args: {
   repoPath: string;
   requestBranch: string | undefined;
@@ -3903,10 +3929,11 @@ async function resolveSpawnBranch(args: {
   worktree: boolean;
   fallbackBranch: string;
   project: ProjectConfig;
-  skipBranchNamingValidation?: boolean;
+  preflightOutcome?: SpawnPreflightSelection["outcome"] | undefined;
 }): Promise<ResolvedSpawnBranch> {
+  const skipBranchNamingValidation = args.preflightOutcome === "no-project-branch-requirements";
   const fallback = (): ResolvedSpawnBranch => {
-    if (args.skipBranchNamingValidation !== true) {
+    if (!skipBranchNamingValidation) {
       assertBranchNameMatches(args.fallbackBranch, args.project.branchNaming, "fallback branch");
     }
     return { branch: args.fallbackBranch };
@@ -3925,14 +3952,20 @@ async function resolveSpawnBranch(args: {
   if (args.worktree) {
     if (requestedBranch) {
       const label = args.requestBranchSource === "preflight" ? "preflight branch" : "branch";
-      const skipValidation =
-        args.skipBranchNamingValidation === true && args.requestBranchSource === "preflight";
+      const skipValidation = skipBranchNamingValidation && args.requestBranchSource === "preflight";
       if (!skipValidation) {
         assertBranchNameMatches(requestedBranch, args.project.branchNaming, label);
       }
       return args.requestBranchSource
         ? { branch: requestedBranch, branchSource: args.requestBranchSource }
         : { branch: requestedBranch };
+    }
+    if (args.preflightOutcome === "quota-fallback") {
+      return resolveQuotaFallbackBranch(
+        args.repoPath,
+        args.fallbackBranch,
+        args.project.branchNaming,
+      );
     }
     return fallback();
   }
@@ -3992,6 +4025,9 @@ async function runSpawnPreflightForSpawn(args: {
       preflight = args.runAttempt ? await args.runAttempt(execute) : await execute();
     } catch (error) {
       args.assertActive?.();
+      if (error instanceof PreflightQuotaError) {
+        return { outcome: "quota-fallback", attempts: attempt };
+      }
       const message = error instanceof Error ? error.message : String(error);
       lastError = error instanceof Error ? error : new Error(message);
       feedback = `${message}.${ruleHint} Return a corrected preflight result.`;
@@ -4662,7 +4698,8 @@ export class SessionService {
           level: "warn",
           message: `Account quota cache failed: ${error instanceof Error ? error.message : String(error)}`,
         }),
-      onHeadroom: (account, readStartedAt) => this.onQuotaHeadroom(account, readStartedAt),
+      onHeadroom: (account, readStartedAt, resetObservedAt) =>
+        this.onQuotaHeadroom(account, readStartedAt, resetObservedAt),
       onHeadroomError: (error) =>
         this.logEvent("auth.cooldown.release_failed", {
           level: "warn",
@@ -7452,6 +7489,20 @@ export class SessionService {
     logSpurEvent(this.config.dataDir, { event, ...entry });
   }
 
+  private logSpawnPreflightQuotaFallback(
+    projectId: string,
+    sessionId: string,
+    branch: string,
+  ): void {
+    this.logEvent("session.preflight.completed", {
+      level: "warn",
+      projectId,
+      sessionId,
+      message: `Spawn preflight hit its usage limit; using branch ${branch}`,
+      details: { outcome: "quota-fallback", branch },
+    });
+  }
+
   private static readonly HOST_DISK_PROBE_TTL_MS = 60_000;
 
   // Report-only: never throws, never blocks or fails a spawn. `readFreeKb`
@@ -7727,7 +7778,8 @@ export class SessionService {
       const quota = await this.freshQuotaForClear(initial);
       if (!quota || quota.status !== "ok" || quota.windows.length === 0)
         throw new RateLimitClearError(`Quota unavailable for session ${sessionId}; use --force`);
-      const exhausted = quota.windows.filter((window) => window.usedPercent >= 100);
+      const now = Date.now();
+      const exhausted = quota.windows.filter((window) => quotaWindowExhausted(window, now));
       if (exhausted.length > 0) {
         const resets = exhausted
           .map((window) => window.resetsAt)
@@ -8237,60 +8289,81 @@ export class SessionService {
 
   /**
    * Binds through the companion. A cooldown refusal reads usage of the cooled candidates once
-   * (headroom clears their cooldown) and retries; forceQuota then clears one cooldown.
+   * (headroom clears their cooldown) and retries.
    */
   private async withQuotaGate(
     provider: AuthProvider,
     accountId: string | null,
-    forceQuota: boolean,
-    bind: (force: boolean) => Promise<AuthRegistration>,
+    bind: () => Promise<AuthRegistration>,
   ): Promise<AuthRegistration> {
     try {
-      return await bind(false);
+      return await bind();
     } catch (error) {
       if (!(error instanceof AuthorizationCooldownError)) throw error;
     }
     const cooled = await this.cooledAuthorizationAccounts(provider, accountId);
     if (cooled.length > 0) {
-      await this.authQuota.check(
-        cooled.slice(0, 4).map((account) => this.quotaAccount(account, true)),
-      );
+      await this.authQuota.check(cooled.map((account) => this.quotaAccount(account, true)));
       this.authSnapshot = undefined;
     }
     try {
-      return await bind(false);
+      return await bind();
     } catch (error) {
       if (!(error instanceof AuthorizationCooldownError)) throw error;
-      if (!forceQuota) {
-        const remaining = await this.cooledAuthorizationAccounts(provider, accountId);
-        throw new AuthorizationCooldownError(
-          error.message,
-          provider,
-          remaining[0]?.cooldownUntil ?? null,
-        );
-      }
+      const remaining = await this.cooledAuthorizationAccounts(provider, accountId);
+      throw new AuthorizationCooldownError(
+        error.message,
+        provider,
+        remaining[0]?.cooldownUntil ?? null,
+      );
     }
-    const registration = await bind(true);
-    this.authSnapshot = undefined;
-    this.authQuota.dropRelease(registration.effectiveAccountId);
-    this.logEvent("auth.cooldown.cleared", {
-      level: "info",
-      sessionId: registration.sessionId,
-      message: `Usage limit of ${registration.effectiveAccountId} cleared by override`,
-      details: { accountId: registration.effectiveAccountId, actor: "force" },
-    });
-    return registration;
   }
 
-  private registerWithQuotaGate(
+  private recordForcedQuotaBypass(sessionId: string, accountId: string): void {
+    this.authSnapshot = undefined;
+    this.authQuota.dropRelease(accountId);
+    this.logEvent("auth.cooldown.cleared", {
+      level: "warn",
+      sessionId,
+      message: `Quota validation bypassed for ${accountId}`,
+      details: { accountId, actor: "force" },
+    });
+  }
+
+  private async registerWithQuotaGate(
     selection: AuthorizationSelection,
     forceQuota: boolean,
   ): Promise<AuthRegistration> {
-    return this.withQuotaGate(selection.provider, selection.accountId, forceQuota, (force) =>
-      force
-        ? this.authProxy.registerSession(selection, true)
-        : this.authProxy.registerSession(selection),
-    );
+    if (forceQuota) {
+      const registration = await this.authProxy.registerSession(selection, true);
+      this.recordForcedQuotaBypass(registration.sessionId, registration.effectiveAccountId);
+      return registration;
+    }
+    return this.withQuotaGate(selection.provider, selection.accountId, () => {
+      const quotaPreference = this.autoQuotaPreference(selection);
+      return this.authProxy.registerSession(
+        quotaPreference ? { ...selection, quotaPreference } : selection,
+      );
+    });
+  }
+
+  private autoQuotaPreference(
+    selection: AuthorizationSelection,
+  ): AuthorizationSelection["quotaPreference"] {
+    if (selection.accountId !== null) return undefined;
+    const { accounts, pools } = this.authAccounts.read();
+    const pool = pools[selection.provider];
+    if (!pool?.autoRotate || !pool.defaultAccountId) return undefined;
+    if (this.authQuota.peek(pool.defaultAccountId)?.leftPercent !== 0) return undefined;
+    const eligibleAccountIds = accounts
+      .filter(
+        (account) =>
+          account.provider === selection.provider &&
+          (this.authQuota.peek(account.id)?.leftPercent ?? 0) > 0,
+      )
+      .map((account) => account.id);
+    if (eligibleAccountIds.length === 0) return undefined;
+    return { exhaustedDefaultId: pool.defaultAccountId, eligibleAccountIds };
   }
 
   /** Companion refused a request on an active cooldown: one gate read, bounded per account. */
@@ -8319,13 +8392,19 @@ export class SessionService {
    * account cooldown unless a refusal after an earlier automatic clear holds it, then dispatches
    * session latch releases when no cooldown stays active.
    */
-  private async onQuotaHeadroom(account: AuthQuotaAccount, readStartedAt: number): Promise<void> {
+  private async onQuotaHeadroom(
+    account: AuthQuotaAccount,
+    readStartedAt: number,
+    resetObservedAt?: number,
+  ): Promise<void> {
     const entry = (await this.authProxy.getState()).accounts.find(
       (candidate) => candidate.id === account.id,
     );
     if (!entry) return;
     if (entry.cooldownUntil !== undefined) {
-      if (this.authQuota.releaseHeld(entry.id, entry)) {
+      const cooledAt = Date.parse(entry.cooldownSince ?? "");
+      const resetDuringCooldown = resetObservedAt !== undefined && resetObservedAt >= cooledAt;
+      if (this.authQuota.releaseHeld(entry.id, entry) && !resetDuringCooldown) {
         this.logEvent("auth.cooldown.held", {
           level: "info",
           message: `Usage limit of ${entry.id} held: refused again after an automatic clear`,
@@ -8348,7 +8427,7 @@ export class SessionService {
       }
       if (result.active) return;
     }
-    void this.releaseQuotaLatches(entry.id, readStartedAt);
+    void this.releaseQuotaLatches(entry.id, readStartedAt, resetObservedAt);
   }
 
   /**
@@ -8356,7 +8435,11 @@ export class SessionService {
    * completed episodes cannot; none while an account-change ping is owed, none for a latch within
    * QUOTA_RELEASE_DISPUTE_MS after the last release.
    */
-  private quotaLatchReleasable(session: SessionRecord, retryPendingClear = false): boolean {
+  private quotaLatchReleasable(
+    session: SessionRecord,
+    retryPendingClear = false,
+    resetDuringLatch = false,
+  ): boolean {
     const latchedAt = session.rateLimitedAt;
     if (!latchedAt) return false;
     const claim = session.authChangePing;
@@ -8367,11 +8450,15 @@ export class SessionService {
     if (claimLatch === latchedAt)
       return retryPendingClear && claim.clearPending === true && !claim.pinged;
     const gap = Date.parse(latchedAt) - Date.parse(releasedIso ?? "");
-    return !(gap >= 0 && gap <= QUOTA_RELEASE_DISPUTE_MS);
+    return resetDuringLatch || !(gap >= 0 && gap <= QUOTA_RELEASE_DISPUTE_MS);
   }
 
   /** Releases latches of running sessions on the account that latched before the usage read. */
-  private async releaseQuotaLatches(accountId: string, readStartedAt: number): Promise<void> {
+  private async releaseQuotaLatches(
+    accountId: string,
+    readStartedAt: number,
+    resetObservedAt?: number,
+  ): Promise<void> {
     for (const session of listSessions(this.config.dataDir)) {
       const latchedAt = session.rateLimitedAt;
       if (
@@ -8382,7 +8469,11 @@ export class SessionService {
         !this.isLiveStateRateLimited(session)
       )
         continue;
-      await this.releaseQuotaLatch(session.id, latchedAt).catch((error: unknown) =>
+      await this.releaseQuotaLatch(session.id, latchedAt, {
+        accountId,
+        readStartedAt,
+        resetObservedAt,
+      }).catch((error: unknown) =>
         this.logEvent("session.rate_limit.release_failed", {
           level: "warn",
           sessionId: session.id,
@@ -8394,16 +8485,26 @@ export class SessionService {
   }
 
   /** Claims the latch episode under the lifecycle lock, then clears it and pings the agent once. */
-  private async releaseQuotaLatch(sessionId: string, latchedAt: string): Promise<void> {
+  private async releaseQuotaLatch(
+    sessionId: string,
+    latchedAt: string,
+    observation?: { accountId: string; readStartedAt: number; resetObservedAt: number | undefined },
+  ): Promise<void> {
     const key = await this.withSessionLifecycleLock(sessionId, async () => {
       const current = readSession(this.config.dataDir, sessionId);
+      const latchTime = Date.parse(latchedAt);
+      const resetDuringLatch =
+        observation?.resetObservedAt !== undefined && observation.resetObservedAt >= latchTime;
       if (
         !current ||
         current.status !== "running" ||
         current.rateLimitedAt !== latchedAt ||
+        (observation &&
+          (current.auth?.effectiveAccountId !== observation.accountId ||
+            !(observation.readStartedAt > latchTime))) ||
         this.latchReleaseOwners.has(sessionId) ||
         !this.isLiveStateRateLimited(current) ||
-        !this.quotaLatchReleasable(current, true)
+        !this.quotaLatchReleasable(current, true, resetDuringLatch)
       )
         return null;
       if (
@@ -8443,8 +8544,24 @@ export class SessionService {
    * The latch episode is then spent without a continue ping. A refused clear leaves the latch.
    */
   private async releaseLatchForSend(sessionId: string, forceQuota: boolean): Promise<void> {
-    const session = readSession(this.config.dataDir, sessionId);
-    if (!session || session.status !== "running" || !this.isLiveStateRateLimited(session)) return;
+    let session = readSession(this.config.dataDir, sessionId);
+    if (!session || session.status !== "running") return;
+    if (forceQuota && session.auth) {
+      await this.registerWithQuotaGate(
+        { sessionId, provider: session.auth.provider, accountId: session.auth.accountId },
+        true,
+      );
+      const current = readSession(this.config.dataDir, sessionId);
+      if (
+        !current ||
+        current.status !== "running" ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(current, session)
+      )
+        return;
+      session = current;
+    }
+    if (!this.isLiveStateRateLimited(session)) return;
     const latchedAt = session.rateLimitedAt;
     if (!forceQuota) {
       if (!this.quotaLatchReleasable(session)) return;
@@ -8454,19 +8571,6 @@ export class SessionService {
     }
     this.latchReleaseOwners.add(sessionId);
     try {
-      if (forceQuota && session.auth) {
-        const accountId = session.auth.effectiveAccountId;
-        if ((await this.authProxy.clearCooldown(accountId, null)).cleared) {
-          this.authSnapshot = undefined;
-          this.authQuota.dropRelease(accountId);
-          this.logEvent("auth.cooldown.cleared", {
-            level: "info",
-            sessionId,
-            message: `Usage limit of ${accountId} cleared by override`,
-            details: { accountId, actor: "force" },
-          });
-        }
-      }
       const cleared = await this.clearRateLimit(
         sessionId,
         forceQuota,
@@ -8489,7 +8593,8 @@ export class SessionService {
         if (
           !current ||
           current.status !== "running" ||
-          current.authChangePing?.key !== session.authChangePing?.key
+          current.authChangePing?.key !== session.authChangePing?.key ||
+          current.auth?.effectiveAccountId !== session.auth?.effectiveAccountId
         )
           return;
         writeSession(this.config.dataDir, {
@@ -8545,10 +8650,11 @@ export class SessionService {
         if (now - (this.latchGateAt.get(session.id) ?? 0) < GATE_MIN_INTERVAL_MS) continue;
         this.latchGateAt.set(session.id, now);
         const quota = await this.freshQuotaForClear(session);
+        const observedAt = Date.now();
         if (
           quota?.status === "ok" &&
           quota.windows.length > 0 &&
-          quota.windows.every((window) => window.usedPercent < 100)
+          quota.windows.every((window) => !quotaWindowExhausted(window, observedAt))
         )
           await this.releaseQuotaLatch(session.id, latchedAt);
       }
@@ -14859,6 +14965,7 @@ export class SessionService {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (
+          !(error instanceof PreflightQuotaError) &&
           !message.startsWith("preflight branch ") &&
           !message.startsWith("Spawn preflight must return exactly one branch name")
         )
@@ -15482,7 +15589,6 @@ export class SessionService {
     let selfDestruct: SelfDestructConfig | undefined;
     let preflightOutcome: SpawnPreflightSelection["outcome"] | undefined;
     let preflightBranch: string | undefined;
-    let preflightNoProjectBranchRequirements = false;
     let preflightAttempts: number | undefined;
     let preflightBatchId: string | undefined;
     let preflightTokenUsage = aggregatePreflightAttempts([]);
@@ -15585,8 +15691,6 @@ export class SessionService {
           preflightBranch = preflight.branch;
           effectiveBranch = preflight.branch;
           effectiveBranchSource = "preflight";
-        } else {
-          preflightNoProjectBranchRequirements = true;
         }
       }
       // Preflight phase is done. Reserve/branch resolution below is the same
@@ -15614,7 +15718,7 @@ export class SessionService {
       if (options?.replacingSessionId) {
         this.handoffSuccessors.set(sessionId, options.replacingSessionId);
       }
-      if (!reuseCtx && preflightOutcome) {
+      if (!reuseCtx && preflightOutcome && preflightOutcome !== "quota-fallback") {
         this.logEvent("session.preflight.completed", {
           level: "info",
           sessionId,
@@ -15632,7 +15736,6 @@ export class SessionService {
         });
       }
       if (!reuseCtx) {
-        const skipBranchNamingValidation = preflightNoProjectBranchRequirements;
         resolvedBranch = await resolveSpawnBranch({
           repoPath: project.path,
           requestBranch: effectiveBranch,
@@ -15640,7 +15743,7 @@ export class SessionService {
           worktree,
           fallbackBranch: sessionId,
           project,
-          ...(skipBranchNamingValidation ? { skipBranchNamingValidation: true } : {}),
+          preflightOutcome,
         });
         if (worktree && resolvedBranch.branch !== sessionId) {
           const branchConflictPath = await findWorktreePathForBranch(
@@ -15665,9 +15768,14 @@ export class SessionService {
                 branchSource: resolvedBranch.branchSource ?? null,
               },
             });
-            assertBranchNameMatches(sessionId, project.branchNaming, "fallback branch");
+            if (preflightOutcome !== "quota-fallback") {
+              assertBranchNameMatches(sessionId, project.branchNaming, "fallback branch");
+            }
             resolvedBranch = { branch: sessionId };
           }
+        }
+        if (preflightOutcome === "quota-fallback") {
+          this.logSpawnPreflightQuotaFallback(request.project, sessionId, resolvedBranch.branch);
         }
       } else {
         resolvedBranch = reuseCtx.resolvedBranch;
@@ -17477,7 +17585,6 @@ export class SessionService {
       let resolvedBranch = prepared.resolvedBranch;
       let preflightOutcome: SpawnPreflightSelection["outcome"] | undefined;
       let preflightBranch: string | undefined;
-      let preflightNoProjectBranchRequirements = false;
       let preflightAttempts: number | undefined;
       if (!resolvedBranch) {
         let effectiveBranch = request.branch;
@@ -17529,11 +17636,9 @@ export class SessionService {
             preflightBranch = preflight.branch;
             effectiveBranch = preflight.branch;
             effectiveBranchSource = "preflight";
-          } else {
-            preflightNoProjectBranchRequirements = true;
           }
         }
-        if (preflightOutcome) {
+        if (preflightOutcome && preflightOutcome !== "quota-fallback") {
           this.logEvent("session.preflight.completed", {
             level: "info",
             sessionId,
@@ -17555,7 +17660,6 @@ export class SessionService {
         // resolveSpawnBranch failure is not mislabeled as a preflight failure.
         // Mirror: foreground spawn() ~3238.
         stage = attempt > 1 ? `retry.${attempt}.branch.resolve` : "branch.resolve";
-        const skipBranchNamingValidation = preflightNoProjectBranchRequirements;
         resolvedBranch = await resolveSpawnBranch({
           repoPath: project.path,
           requestBranch: effectiveBranch,
@@ -17563,7 +17667,7 @@ export class SessionService {
           worktree: prepared.worktree,
           fallbackBranch: sessionId,
           project,
-          ...(skipBranchNamingValidation ? { skipBranchNamingValidation: true } : {}),
+          preflightOutcome,
         });
         if (prepared.worktree && resolvedBranch.branch !== sessionId) {
           const branchConflictPath = await findWorktreePathForBranch(
@@ -17589,9 +17693,14 @@ export class SessionService {
                 attempt,
               },
             });
-            assertBranchNameMatches(sessionId, project.branchNaming, "fallback branch");
+            if (preflightOutcome !== "quota-fallback") {
+              assertBranchNameMatches(sessionId, project.branchNaming, "fallback branch");
+            }
             resolvedBranch = { branch: sessionId };
           }
+        }
+        if (preflightOutcome === "quota-fallback") {
+          this.logSpawnPreflightQuotaFallback(request.project, sessionId, resolvedBranch.branch);
         }
         prepared.resolvedBranch = resolvedBranch;
       }
@@ -17714,7 +17823,7 @@ export class SessionService {
           ? prepared.placeholder.auth.accountId
           : requestedAuthAccount(request, agent),
         prepared.placeholder.auth !== undefined,
-        false,
+        request.forceQuota === true,
       );
       const managedLaunch = await managedAuthLaunch(
         authRegistration,
@@ -19824,10 +19933,10 @@ export class SessionService {
     );
   }
 
-  /** HTTP send: a usage-limited running session is released first when quota allows or forceQuota. */
+  /** HTTP send releases a usage-limited session or explicitly bypasses quota. */
   async sendFromRequest(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
     const target = readSession(this.config.dataDir, sessionId);
-    if (target?.status === "running" && this.isLiveStateRateLimited(target))
+    if (target?.status === "running" && (request.forceQuota || this.isLiveStateRateLimited(target)))
       await this.releaseLatchForSend(sessionId, request.forceQuota === true);
     return this.send(sessionId, request);
   }
@@ -20518,7 +20627,7 @@ export class SessionService {
         );
       }
     }
-    if (this.isLiveStateRateLimited(current)) {
+    if ((intent.kind !== "direct" || !intent.forceQuota) && this.isLiveStateRateLimited(current)) {
       if (intent.kind !== "queued-drain") {
         throw new SessionRateLimitedError(
           `Session ${sessionId} is rate limited`,
@@ -20657,6 +20766,7 @@ export class SessionService {
     if (options?.sensitive && (options.interactive || intent.kind !== "direct")) {
       throw new Error("Sensitive messages are delivered directly, never queued");
     }
+    const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
@@ -20719,7 +20829,7 @@ export class SessionService {
             throw error;
           }
           this.assertTokenBudgetAllowsActivation(current);
-          if (this.isLiveStateRateLimited(current)) {
+          if (!forceQuota && this.isLiveStateRateLimited(current)) {
             throw new SessionRateLimitedError(
               `Session ${sessionId} is rate limited`,
               sessionId,
@@ -20879,16 +20989,17 @@ export class SessionService {
                     )
                   : null;
               if (
-                (permission !== true && rateLimitActive(nativeLimit, Date.now())) ||
-                rateLimitActive(
-                  this.codexPaneRateLimit(
-                    sessionId,
-                    paneText,
-                    permission === true ? { limited: false, reason: "" } : nativeLimit,
-                    native.activityMs,
-                  ),
-                  Date.now(),
-                )
+                !forceQuota &&
+                ((permission !== true && rateLimitActive(nativeLimit, Date.now())) ||
+                  rateLimitActive(
+                    this.codexPaneRateLimit(
+                      sessionId,
+                      paneText,
+                      permission === true ? { limited: false, reason: "" } : nativeLimit,
+                      native.activityMs,
+                    ),
+                    Date.now(),
+                  ))
               ) {
                 throw new SessionRateLimitedError(
                   `Session ${sessionId} is rate limited`,
@@ -21186,7 +21297,7 @@ export class SessionService {
     try {
       if (!initialSession)
         throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-      if (this.isLiveStateRateLimited(initialSession)) {
+      if (!options.forceQuota && this.isLiveStateRateLimited(initialSession)) {
         this.logEvent("session.message.suppressed_rate_limited", {
           level: "info",
           sessionId,
@@ -26643,7 +26754,7 @@ export class SessionService {
         if (!current || !this.lifecycleStampMatches(current, claim)) {
           throw new Error(`Session ${sessionId} changed during auth selection`);
         }
-        const registration = await this.withQuotaGate(provider, accountId, false, () =>
+        const registration = await this.withQuotaGate(provider, accountId, () =>
           this.authProxy.switchSession(sessionId, accountId),
         );
         this.authSnapshot = undefined;

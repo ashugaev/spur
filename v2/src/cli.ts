@@ -3713,6 +3713,7 @@ export function createProgram(cliEntrypoint: string): Command {
       "--idempotency-key <key>",
       "Retry-safe key: a repeat with the same key and request returns the existing session",
     )
+    .option("--force", FORCE_QUOTA_HELP)
     .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (project: string, promptParts: string[] | undefined, options, command) => {
@@ -3812,7 +3813,7 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(subscriptions ? { subscriptions } : {}),
         ...(links.length > 0 ? { slots: { links } } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-        ...(options.forceQuota ? { forceQuota: true } : {}),
+        ...(options.force || options.forceQuota ? { forceQuota: true } : {}),
       };
       await outputResult({
         json: Boolean(options.json),

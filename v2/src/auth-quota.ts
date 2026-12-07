@@ -94,16 +94,29 @@ const entrySchema = z.object({
 const fileSchema = z.object({ schema: z.literal(1), entries: z.record(z.string(), entrySchema) });
 type Entry = z.infer<typeof entrySchema>;
 
+export function quotaWindowExhausted(window: QuotaWindow, now: number): boolean {
+  const reset = Date.parse(window.resetsAt ?? "");
+  return window.usedPercent >= 100 && !(reset <= now);
+}
+
 /** The quota of the window with the least remaining, or undefined when there are no windows. */
 export function quotaFromWindows(
   windows: QuotaWindow[],
+  now: number,
 ): Pick<AuthQuotaSummary, "leftPercent" | "resetsAt" | "windows"> | undefined {
+  if (windows.length === 0) return undefined;
   let tightest: QuotaWindow | undefined;
-  for (const window of windows) {
+  const current = windows.map((window) => {
+    if (Date.parse(window.resetsAt ?? "") <= now)
+      return { ...window, usedPercent: 0, remainingPercent: 100 };
     if (!tightest || window.remainingPercent < tightest.remainingPercent) tightest = window;
-  }
-  if (!tightest) return undefined;
-  return { leftPercent: tightest.remainingPercent, resetsAt: tightest.resetsAt, windows };
+    return window;
+  });
+  return {
+    leftPercent: tightest?.remainingPercent ?? 100,
+    resetsAt: tightest?.resetsAt ?? null,
+    windows: current,
+  };
 }
 
 function parseBody(provider: "claude" | "codex", body: string): QuotaWindow[] | null {
@@ -146,7 +159,11 @@ export class AuthQuota {
        * Awaited inside the read chain for a limited account whose fresh read shows every window under
        * 100%. It must not wait on session locks. A rejection is reported through onHeadroomError.
        */
-      onHeadroom?: (account: AuthQuotaAccount, readStartedAt: number) => Promise<void>;
+      onHeadroom?: (
+        account: AuthQuotaAccount,
+        readStartedAt: number,
+        resetObservedAt?: number,
+      ) => Promise<void>;
       onHeadroomError?: (error: unknown) => void;
     },
   ) {}
@@ -233,8 +250,22 @@ export class AuthQuota {
 
   private served(entry: Entry | undefined, now: number): AuthQuotaSummary | undefined {
     if (!entry?.quota || !entry.fetchedAt) return undefined;
-    if (now - Date.parse(entry.fetchedAt) > MAX_SERVED_AGE_MS) return undefined;
-    return { ...entry.quota, fetchedAt: entry.fetchedAt };
+    if (!(now - Date.parse(entry.fetchedAt) <= MAX_SERVED_AGE_MS)) return undefined;
+    const quota = quotaFromWindows(entry.quota.windows, now);
+    return quota ? { ...quota, fetchedAt: entry.fetchedAt } : undefined;
+  }
+
+  /** Successful, current usage from the cache without triggering a refresh. */
+  peek(id: string): AuthQuotaSummary | undefined {
+    const now = this.options.now();
+    const entry = this.load()[id];
+    if (
+      !entry?.fetchedAt ||
+      entry.failures > 0 ||
+      !(now - Date.parse(entry.fetchedAt) <= CACHE_TTL_MS)
+    )
+      return undefined;
+    return this.served(entry, now);
   }
 
   /**
@@ -381,21 +412,50 @@ export class AuthQuota {
       } catch {
         // A rejected call counts as one error for every requested id.
       }
-      const headroom: AuthQuotaAccount[] = [];
+      const appliedAt = this.options.now();
+      const headroom: { account: AuthQuotaAccount; resetObservedAt?: number }[] = [];
       for (const account of chunk) {
+        const previous = this.load()[account.id];
         const outcome = this.apply(
           account,
           answers?.find((answer) => answer.accountId === account.id),
+          appliedAt,
         );
         if (outcome === "failed") continue;
         this.successStarts.set(account.id, readStartedAt);
-        if (outcome === "headroom") headroom.push(account);
+        if (outcome !== "headroom") continue;
+        const windows = this.load()[account.id]?.quota?.windows ?? [];
+        let resetObservedAt = -Infinity;
+        for (const window of windows) {
+          const reset = Date.parse(window.resetsAt ?? "");
+          if (reset <= appliedAt) resetObservedAt = Math.max(resetObservedAt, reset);
+          const old = previous?.quota?.windows.find(
+            (candidate) => candidate.label === window.label,
+          );
+          if (old) {
+            const oldFetchedAt = Date.parse(previous?.fetchedAt ?? "");
+            const oldReset = Date.parse(old.resetsAt ?? "");
+            if (oldFetchedAt < oldReset && oldReset <= appliedAt && oldReset < reset) {
+              resetObservedAt = Math.max(resetObservedAt, oldReset);
+            } else if (
+              !(reset <= appliedAt) &&
+              !(oldReset <= appliedAt) &&
+              quotaWindowExhausted(old, oldFetchedAt)
+            ) {
+              resetObservedAt = Math.max(resetObservedAt, readStartedAt);
+            }
+          }
+        }
+        headroom.push({
+          account,
+          ...(Number.isFinite(resetObservedAt) ? { resetObservedAt } : {}),
+        });
       }
       this.save();
-      for (const account of headroom) {
+      for (const { account, resetObservedAt } of headroom) {
         if (!account.limited || !this.options.onHeadroom) continue;
         try {
-          await this.options.onHeadroom(account, readStartedAt);
+          await this.options.onHeadroom(account, readStartedAt, resetObservedAt);
         } catch (error) {
           this.options.onHeadroomError?.(error);
         }
@@ -407,15 +467,15 @@ export class AuthQuota {
   private apply(
     account: AuthQuotaAccount,
     answer: UsageEntry | undefined,
+    now: number,
   ): "headroom" | "ok" | "failed" {
     const entries = this.load();
-    const now = this.options.now();
     const previous = entries[account.id];
     const release = previous?.release ? { release: previous.release } : {};
     if (answer?.status === "ok" && answer.body !== undefined) {
       const windows = parseBody(account.provider, answer.body);
       if (windows) {
-        const quota = quotaFromWindows(windows);
+        const quota = quotaFromWindows(windows, now);
         entries[account.id] = {
           fetchedAt: new Date(now).toISOString(),
           ...(quota ? { quota } : {}),
@@ -423,9 +483,7 @@ export class AuthQuota {
           failures: 0,
           ...release,
         };
-        return windows.length > 0 && windows.every((window) => window.usedPercent < 100)
-          ? "headroom"
-          : "ok";
+        return quota && quota.leftPercent > 0 ? "headroom" : "ok";
       }
     }
     const failures = (previous?.failures ?? 0) + 1;

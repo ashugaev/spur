@@ -22,6 +22,7 @@ import {
 import { resolveCursorLaunchModel } from "./agents/models.js";
 import { compileBranchNamingRegex, isPlausibleGitRef } from "./branch-name.js";
 import { PREFLIGHT_DEFER_SENTINEL } from "./preflight-contract.js";
+import { RATE_LIMIT_MARKERS } from "./rate-limit-detect.js";
 import { resolveTempDir } from "./temp-dir.js";
 import type { AgentName, ProjectConfig, TokenUsageTotals } from "./types.js";
 
@@ -45,6 +46,52 @@ class PreflightExecError extends Error {
     options: ErrorOptions,
   ) {
     super(message, options);
+  }
+}
+
+export class PreflightQuotaError extends PreflightExecError {}
+
+function isQuotaDiagnostic(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const diagnostic = value.toLowerCase();
+  return (
+    /\b(?:usage_limit_exceeded|rate_limit_error)\b/.test(diagnostic) ||
+    RATE_LIMIT_MARKERS.some((marker) => marker !== "increase limits" && diagnostic.includes(marker))
+  );
+}
+
+function isQuotaErrorValue(value: unknown): boolean {
+  const error = record(value);
+  return error
+    ? ["message", "code", "type", "codex_error_info"].some((key) => isQuotaDiagnostic(error[key]))
+    : isQuotaDiagnostic(value);
+}
+
+function isQuotaOutput(output: string, allowPlainDiagnostics: boolean): boolean {
+  const isQuotaEvent = (value: unknown): boolean => {
+    const event = record(value);
+    if (!event) return false;
+    if (event["type"] === "error") {
+      return isQuotaErrorValue(event) || isQuotaErrorValue(event["error"]);
+    }
+    if (event["type"] === "turn.failed") return isQuotaErrorValue(event["error"]);
+    if (event["type"] !== "result" || event["is_error"] !== true) return false;
+    const errors = event["errors"];
+    return (
+      isQuotaErrorValue(event["result"]) ||
+      (Array.isArray(errors) && errors.some(isQuotaErrorValue))
+    );
+  };
+  try {
+    return isQuotaEvent(JSON.parse(output) as unknown);
+  } catch {
+    return output.split("\n").some((line) => {
+      try {
+        return isQuotaEvent(JSON.parse(line) as unknown);
+      } catch {
+        return allowPlainDiagnostics && !/^\s*[[{]/.test(line) && isQuotaDiagnostic(line);
+      }
+    });
   }
 }
 
@@ -84,13 +131,20 @@ async function runPreflightExec(
       throw new Error(`${label} preflight failed: ${String(error)}`, { cause: error });
     }
     const e = error as ExecError;
-    const output = describeExecOutput(e.stderr) || describeExecOutput(e.stdout) || "no output";
+    const stderr = describeExecOutput(e.stderr);
+    const stdout = describeExecOutput(e.stdout);
+    const output = stderr || stdout || "no output";
     const cause = describeExecFailure(e, command);
-    throw new PreflightExecError(
-      `${label} preflight failed (${cause}): ${output}`,
-      describeExecOutput(e.stdout),
-      { cause: error },
-    );
+    const reason = `${label} preflight failed (${cause}): ${output}`;
+    if (
+      typeof e.code === "number" &&
+      !e.killed &&
+      !e.signal &&
+      (isQuotaOutput(stderr, true) || isQuotaOutput(stdout, false))
+    ) {
+      throw new PreflightQuotaError(reason, stdout, { cause: error });
+    }
+    throw new PreflightExecError(reason, stdout, { cause: error });
   }
 }
 

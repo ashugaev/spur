@@ -159,6 +159,7 @@ type AuthControlRequest =
         sessionId: string;
         provider: "claude" | "codex";
         accountId: string | null;
+        quotaPreference?: { exhaustedDefaultId: string; eligibleAccountIds: string[] };
         force?: true;
       };
     }
@@ -391,7 +392,7 @@ export class AuthProxy {
     return usage;
   }
 
-  /** force true clears one account cooldown when cooldown alone refuses the binding. */
+  /** Force binds the selected account past quota validation. */
   registerSession(
     params: Omit<Extract<AuthControlRequest, { method: "registerSession" }>["params"], "force">,
     force = false,
