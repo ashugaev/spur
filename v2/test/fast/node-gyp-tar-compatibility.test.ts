@@ -85,6 +85,7 @@ test("node-gyp-owned tar preserves its writable header-download extraction bound
     expect(warnings).toEqual([]);
     expect(await readdir(cwd)).toEqual([]);
 
+    // @ts-expect-error omit input and file to verify tar 8 rejects the tar 7 streaming options
     const incompatible = tar8.extract(options);
     expect(incompatible).toBeInstanceOf(Promise);
     await expect(incompatible).rejects.toThrow("extract needs input or file");
