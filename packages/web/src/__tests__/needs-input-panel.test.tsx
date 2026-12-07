@@ -240,4 +240,31 @@ describe("NeedsInputPanel", () => {
     expect(screen.getByText("Needs input in terminal")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
+
+  it.each(["sheet", "card"] as const)("consent %s has no reply box", (surface) => {
+    render(
+      <NeedsInputPanel session={makeSession(consent)} surface={surface} onAnswered={vi.fn()} />,
+    );
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+  });
+
+  it("consent popover reply sends the text as a normal message", async () => {
+    const { bodies, release } = mockAnswer(200);
+    release();
+    render(
+      <NeedsInputPanel session={makeSession(consent)} surface="popover" onAnswered={vi.fn()} />,
+    );
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), {
+      target: { value: "Rename the flag" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() =>
+      expect(bodies).toEqual([
+        { url: "/api/sessions/api-a1/send", body: { message: "Rename the flag" } },
+      ]),
+    );
+  });
 });

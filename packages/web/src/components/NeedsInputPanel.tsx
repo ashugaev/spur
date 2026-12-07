@@ -53,6 +53,7 @@ export function postRequestAnswer(
 }
 
 const OPTION_CLASS = "max-sm:min-h-11 max-sm:w-full";
+const LINK_CLASS = `text-label font-bold uppercase hover:no-underline ${FOCUS_RING_CLASS}`;
 
 interface RequestImage {
   artifact: SpurSessionArtifact;
@@ -241,7 +242,8 @@ export function NeedsInputPanel({
   const [reply, setReply] = useState("");
   const busy = busyKey !== null;
   const withReply =
-    surface !== "card" && (request?.kind === "question" || request?.kind === "consent");
+    (request?.kind === "question" && surface !== "card") ||
+    (request?.kind === "consent" && surface === "popover");
 
   const submit = async (key: string, send: () => Promise<Response>) => {
     if (busy) return;
@@ -299,10 +301,7 @@ export function NeedsInputPanel({
   const images = request && request.kind !== "menu" ? requestImages(session, request.images) : [];
   const openLink = (className: string) =>
     openSessionHref ? (
-      <Link
-        className={`${className} text-label font-bold uppercase hover:no-underline`}
-        href={openSessionHref}
-      >
+      <Link className={`${className} ${LINK_CLASS}`} href={openSessionHref}>
         Open session
       </Link>
     ) : null;
@@ -335,7 +334,7 @@ export function NeedsInputPanel({
           <ul aria-label="Surfaces" className="flex flex-wrap gap-1.5">
             {request.surfaces.map((name) => (
               <li
-                className="border border-[var(--color-border-default)] px-2 py-0.5 font-mono text-[var(--color-text-secondary)]"
+                className="border border-[var(--color-border-default)] px-2 py-0.5 font-mono text-label text-[var(--color-text-secondary)]"
                 key={name}
               >
                 {name}
@@ -391,7 +390,7 @@ export function NeedsInputPanel({
       {request?.kind === "consent" ? (
         <div className="flex flex-wrap items-center gap-2 max-sm:flex-col max-sm:items-stretch">
           <a
-            className="mr-auto max-sm:mr-0"
+            className={`mr-auto max-sm:mr-0 ${LINK_CLASS}`}
             href={artifactUrl(session.id, request.manifestArtifact)}
             rel="noreferrer"
             target="_blank"

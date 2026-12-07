@@ -74,6 +74,15 @@ function NeedsInputIndicator({
   const label = needsInputLabel(session.request);
   const panelId = `needs-input-${session.id}`;
   const popover = open && !phone;
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  // Non-modal popover: focus lands on its first control; Esc and answer return it to the button.
+  useEffect(() => {
+    if (!popover) return;
+    popoverRef.current
+      ?.querySelector<HTMLElement>("button:not([disabled]), [href], textarea")
+      ?.focus();
+  }, [popover]);
 
   useEffect(() => {
     if (!popover) return undefined;
@@ -128,7 +137,8 @@ function NeedsInputIndicator({
           aria-label={label}
           className="absolute left-0 top-6 z-30 max-h-[70vh] w-[26rem] overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] p-3 shadow-overlay"
           id={panelId}
-          role="dialog"
+          ref={popoverRef}
+          role="group"
         >
           {panel("popover")}
         </div>

@@ -1029,10 +1029,12 @@ describe("SessionRow needs input button", () => {
     const button = screen.getByRole("button", { name: "Answer agent question" });
     fireEvent.click(button);
 
-    const popover = screen.getByRole("dialog", { name: "Answer agent question" });
+    const popover = screen.getByRole("group", { name: "Answer agent question" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(button).toHaveAttribute("aria-controls", popover.id);
     expect(popover).toHaveTextContent(question.question);
-    expect(screen.getByRole("button", { name: "UTC" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "UTC" })).toHaveFocus();
     expect(screen.getByRole("textbox", { name: "Reply" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open session" })).toHaveAttribute(
       "href",
@@ -1040,7 +1042,7 @@ describe("SessionRow needs input button", () => {
     );
 
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Answer agent question" })).not.toBeInTheDocument();
     expect(button).toHaveFocus();
   });
 
@@ -1052,7 +1054,11 @@ describe("SessionRow needs input button", () => {
     fireEvent.click(screen.getByRole("button", { name: "Answer agent question" }));
     fireEvent.click(screen.getByRole("button", { name: "UTC" }));
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("group", { name: "Answer agent question" }),
+      ).not.toBeInTheDocument(),
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/sessions/api-a1/answer",
       expect.objectContaining({ body: JSON.stringify({ requestId: "q-1", value: "utc" }) }),
