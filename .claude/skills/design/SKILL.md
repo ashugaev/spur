@@ -32,17 +32,15 @@ HANDOFF: $SPUR_SESSION_ARTIFACTS_DIR/design/, never committed.
   design-spec.md    current -> proposed behavior; screenshot paths;
                     components/states; acceptance criteria;
                     Approval status: pending | approved by user @ <ISO>;
-                    approval message and scope; Telegram delivery evidence or unavailable
+                    approval message and scope; declared request id
   *.html           local preview when used
 
   Bind actual used screenshots and source approval per .agents/skills/github/references/pr-evidence.md; preserve historical bytes, distinguish new projections.
 
 APPROVAL
 
-  Ask approval in current session chat; typed reply there is approval. Mirror through available Telegram per agent-protocol.md.
+  Ask approval in current session chat; typed reply there is approval. Also declare it: `"$SPUR_STATUS_COMMAND" needs_input --question "<request>" --image <screenshot>` per agent-protocol.md; web UI, `spur answer` and Telegram answer it.
   Request is screenshot plus one-line request, never prose current -> proposed restatement.
-  Telegram mirror: attach screenshot through `telegram` skill, never substitute a link; route request and screenshot to one authorized recipient.
-  Absent or failed Telegram: continue approval in current chat only.
   Reuse prior approval matching scope; still save screenshot proof.
   Return APPROVED or PENDING_APPROVAL; manager owns wait and revisions.
   Downstream agents read design-spec.md; changed scope needs matching approval.

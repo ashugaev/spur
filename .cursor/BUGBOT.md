@@ -20,6 +20,7 @@ REVIEW FOCUS
   ESM compliance: .js extension on local imports, node: prefix on builtins.
   State detection order: session state and rate-limit detection reads structured agent sources first (transcript/rollout JSONL, status files); tmux pane scan is fallback only. Flag tmux-first detection.
   Config docs: flag config or interface changes that skip docs/configuration.md, docs/commands.md, docs/daemon-api.md, or the spur SKILL.md mirrors.
+  Source-gated decisions: flag an ask, answer or approve flow that needs one source (Telegram, Slack, web UI, CLI) or answers with source-specific semantics; every source goes through one daemon path.
   Hardcoded model versions: flag a pinned model version literal in source. A per-agent default must be a version-free alias in the one per-agent default map; pins live in config.
   Docs drift (docs skill rules): new user-facing functionality shipped undocumented, content duplicated instead of linked, or docs over-explaining what a mid dev or agent already knows.
   Operator environment leak: flag an IP address, operator or internal hostname, VM or machine name, OS username, internal URL or port, token, absolute home path, personal skill or agent name, or an unrelated project or repo name in committed files, PR text, or review comments. Public hostnames already in docs (github.com and the like) are fine.
