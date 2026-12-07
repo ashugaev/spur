@@ -627,11 +627,7 @@ export class PasteNotInComposerError extends Error {
   readonly fingerprint: string;
   readonly signalAtMiss: boolean;
 
-  constructor(args: {
-    sessionName: string;
-    fingerprint: string;
-    signalAtMiss: boolean;
-  }) {
+  constructor(args: { sessionName: string; fingerprint: string; signalAtMiss: boolean }) {
     super(`Pasted text did not reach the agent composer in ${args.sessionName}; Enter not sent`);
     this.name = "PasteNotInComposerError";
     this.sessionName = args.sessionName;
