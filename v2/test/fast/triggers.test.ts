@@ -13,18 +13,18 @@ import type {
 import { EventBus } from "../../src/event-bus.js";
 import { normalizeSlotLinks } from "../../src/session-slots.js";
 import { projectTaskStatus } from "../../src/task-status.js";
-import type {
-  AutoPingRouteDescriptor,
-  PersistedPendingBatch,
-  PersistedSpawnWork,
-  ReviewSignal,
-  ReviewSnapshot,
-  SendBatchRetryEntry,
-  SessionRecord,
-  SessionState,
-  WorkItemLifecycleRecord,
+import {
+  DELIVERY_MAX_ATTEMPTS,
+  type AutoPingRouteDescriptor,
+  type PersistedPendingBatch,
+  type PersistedSpawnWork,
+  type ReviewSignal,
+  type ReviewSnapshot,
+  type SendBatchRetryEntry,
+  type SessionRecord,
+  type SessionState,
+  type WorkItemLifecycleRecord,
 } from "../../src/types.js";
-import { DELIVERY_MAX_ATTEMPTS } from "../../src/types.js";
 
 // Builds the on-disk/in-memory envelope shape `readGitHubSourceSnapshotMock`
 // now returns. `prNumber` defaults to 42 to match the fixture events' `prNumber`
