@@ -239,9 +239,29 @@ describe("SessionService requests", () => {
   });
 
   describe("interface consent", () => {
-    it("requests consent through task-status and keeps the challenge on re-declare", async () => {
-      const session = runningSession({ agentLaunchId: "launch-a" });
-      createSessionStore(session);
+    const consentDeclaration = {
+      state: "needs_input" as const,
+      revision: 0,
+      agentLaunchId: "launch-a",
+      question: "Approve run --dry-run?",
+      interfaceManifest: {
+        version: 1,
+        repository: "owner/repo",
+        baseBranch: "main",
+        surfaces: [
+          {
+            kind: "CLI",
+            id: "run",
+            before: ["old"],
+            after: ["--dry-run"],
+            constraints: ["no process created"],
+          },
+        ],
+      },
+    };
+
+    // In-memory consent store plus a policy that admits the session's repo and branch.
+    function allowConsent(): void {
       let current: InterfaceConsent | null = null;
       readInterfaceConsentMock.mockImplementation(() => current);
       writeInterfaceConsentMock.mockImplementation((_dir: string, record: InterfaceConsent) => {
@@ -249,27 +269,36 @@ describe("SessionService requests", () => {
       });
       consentPolicyMock.mockResolvedValue({ repositories: ["owner/repo"] });
       consentRepositoryMock.mockResolvedValue("owner/repo");
-      readCurrentBranchMock.mockResolvedValue(session.branch);
-      const consentDeclaration = {
-        state: "needs_input" as const,
-        revision: 0,
-        agentLaunchId: "launch-a",
-        question: "Approve run --dry-run?",
-        interfaceManifest: {
-          version: 1,
-          repository: "owner/repo",
-          baseBranch: "main",
-          surfaces: [
-            {
-              kind: "CLI",
-              id: "run",
-              before: ["old"],
-              after: ["--dry-run"],
-              constraints: ["no process created"],
-            },
-          ],
-        },
-      };
+      readCurrentBranchMock.mockResolvedValue(runningSession().branch);
+    }
+
+    it("shows the next question after delivery retires the consent declaration", async () => {
+      allowConsent();
+      const service = await telegramService();
+      try {
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toContain("Surfaces:");
+
+        await service.send("api-1", { message: "keep going", queue: false });
+        await advanceTicks(1);
+        const { revision } = await service.readTaskStatus("api-1");
+        await service.writeTaskStatus("api-1", { ...declaration, revision });
+        expect((await service.get("api-1")).request).toMatchObject({ kind: "question" });
+        await advanceTicks(3);
+
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2));
+        expect(sendTelegramReplyMock.mock.calls[1]?.[2]).toContain("Deploy now?");
+        expect(sendTelegramReplyMock.mock.calls[1]?.[2]).not.toContain("Surfaces:");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("requests consent through task-status and keeps the challenge on re-declare", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      allowConsent();
       const service = await createService();
       try {
         const first = await service.writeTaskStatus("api-1", consentDeclaration);

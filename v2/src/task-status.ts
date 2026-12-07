@@ -92,12 +92,20 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
     return undefined;
   const request =
     value.state === "needs_input" ? normalizeQuestionRequest(value.request) : undefined;
+  const consentChallenge =
+    value.state === "needs_input" &&
+    !request &&
+    typeof value.consentChallenge === "string" &&
+    value.consentChallenge
+      ? value.consentChallenge
+      : undefined;
   return {
     state: value.state,
     revision: value.revision,
     agentLaunchId: value.agentLaunchId,
     updatedAt: value.updatedAt,
     ...(request ? { request } : {}),
+    ...(consentChallenge ? { consentChallenge } : {}),
   };
 }
 

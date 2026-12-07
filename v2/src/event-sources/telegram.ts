@@ -2224,20 +2224,30 @@ async function deliverRoutedPrompt(
     answerText &&
     answerText.length <= MAX_REQUEST_ANSWER_TEXT
   ) {
+    let answered = false;
     try {
       await deps.answerRequest(session.id, {
         kind: "text",
         requestId: session.requestId,
         text: answerText,
       });
-      if (current()) await editOrReply(ctx, message.chat.id, ackMessageId, "Answer sent.");
-      return;
+      answered = true;
     } catch (error) {
       if (!(error instanceof RequestSupersededError)) {
         if (current())
           await ctx.reply(`Answer failed: ${redactedErrorText(deps, error)}. Send it again.`);
         return;
       }
+    }
+    // Delivered: a failed ack must never ask the user to resend.
+    if (answered) {
+      if (current())
+        await editOrReply(ctx, message.chat.id, ackMessageId, "Answer sent.").catch((error) =>
+          deps.logger.warn?.(
+            `[source:${deps.projectId}/${deps.sourceId}] telegram answer ack failed: ${redactedErrorText(deps, error)}`,
+          ),
+        );
+      return;
     }
   }
   let statusMessageId: number | undefined;

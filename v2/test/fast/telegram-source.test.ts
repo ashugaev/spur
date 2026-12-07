@@ -4070,6 +4070,33 @@ describe("telegramSourceModule", () => {
     expect(readTelegramReplyTarget(dataDir, "api-1")?.lastInboundAt).toBeUndefined();
   });
 
+  it("never asks for a resend when the ack fails after a delivered typed answer", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const listSessions = vi
+      .fn()
+      .mockResolvedValue([
+        { id: "api-1", project: "api", agent: "codex", state: "needs_input", requestId: "req-1" },
+      ]);
+    const answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {});
+    const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      listSessions,
+      answerRequest,
+    });
+    await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+    const textCtx = telegramContext({ text: "ship it" });
+    textCtx.reply
+      .mockResolvedValueOnce({ message_id: 77 })
+      .mockRejectedValue(new Error("Telegram 500"));
+    textCtx.api.editMessageText.mockRejectedValue(new Error("Telegram 500"));
+
+    await expect(required(bot).emitText(textCtx)).resolves.toBeUndefined();
+
+    expect(answerRequest).toHaveBeenCalledOnce();
+    expect(textCtx.reply).not.toHaveBeenCalledWith(expect.stringMatching(/^Answer failed/));
+    expect(emit).not.toHaveBeenCalled();
+  });
+
   it("delivers a typed reply as a message when the question was answered elsewhere", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);

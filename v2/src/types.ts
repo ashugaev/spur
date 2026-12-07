@@ -55,6 +55,8 @@ export interface TaskStatusDeclaration {
   updatedAt: string;
   /** Present only with state needs_input. */
   request?: QuestionRequest;
+  /** Challenge of the interface consent this needs_input declaration requested. */
+  consentChallenge?: string;
 }
 
 export interface TaskStatusView {

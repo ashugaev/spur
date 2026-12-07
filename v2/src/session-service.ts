@@ -20015,20 +20015,14 @@ export class SessionService {
         }),
       };
     });
-    if (answer.kind === "consent_decision")
-      await reconcileInterfaceConsent(this.config.dataDir, sessionId).catch(() => {
-        this.logEvent("source.interface-consent.blocked", {
-          level: "warn",
-          sessionId,
-          message: "Interface consent publication blocked; decision retained locally",
-        });
-      });
     this.attentionEvents.emit({
       kind: "request_answered",
       sessionId,
       requestId: settled.requestId,
     });
     await this.send(sessionId, { message: settled.message });
+    // Publication calls GitHub: the answerer's ack never waits on it.
+    if (answer.kind === "consent_decision") void this.reconcileConsentBestEffort(sessionId);
   }
 
   /** Repository policy and task binding of a consent answer, read before the lock. */
@@ -22009,6 +22003,26 @@ export class SessionService {
   }
 
   async writeTaskStatus(sessionId: string, request: TaskStatusRequest): Promise<TaskStatusView> {
+    const view = await this.writeTaskStatusLocked(sessionId, request);
+    // Publication calls GitHub: never under the session lock.
+    if (request.interfaceManifest !== undefined) await this.reconcileConsentBestEffort(sessionId);
+    return view;
+  }
+
+  private async reconcileConsentBestEffort(sessionId: string): Promise<void> {
+    await reconcileInterfaceConsent(this.config.dataDir, sessionId).catch(() => {
+      this.logEvent("source.interface-consent.blocked", {
+        level: "warn",
+        sessionId,
+        message: "Interface consent publication blocked; decision retained locally",
+      });
+    });
+  }
+
+  private writeTaskStatusLocked(
+    sessionId: string,
+    request: TaskStatusRequest,
+  ): Promise<TaskStatusView> {
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
       let session = readSession(this.config.dataDir, sessionId);
       if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -22040,14 +22054,17 @@ export class SessionService {
         readRequestImages(this.config.dataDir, sessionId, question.images, (message) => {
           throw new TaskStatusError(message, 400, "invalid_task_status");
         });
-      if (question && request.interfaceManifest !== undefined)
-        await this.requestInterfaceConsent(session, {
-          summary: question.question,
-          images: question.images,
-          manifest: request.interfaceManifest,
-        });
+      const consentChallenge =
+        question && request.interfaceManifest !== undefined
+          ? await this.requestInterfaceConsent(session, {
+              summary: question.question,
+              images: question.images,
+              manifest: request.interfaceManifest,
+            })
+          : undefined;
       // An identical re-declare keeps the request id, so sources never notify twice.
-      else if (
+      if (
+        !consentChallenge &&
         question &&
         previous.state === "needs_input" &&
         previous.request &&
@@ -22069,6 +22086,7 @@ export class SessionService {
                 agentLaunchId: request.agentLaunchId,
                 updatedAt: nowIso(),
                 ...(questionRequest ? { request: questionRequest } : {}),
+                ...(consentChallenge ? { consentChallenge } : {}),
               },
             };
       writeSession(this.config.dataDir, record);
@@ -22082,11 +22100,12 @@ export class SessionService {
    * Interface consent on the universal ask path: needs no source. A still-pending
    * request for the same manifest on the same branch keeps its challenge, so no
    * source renders it twice. The full manifest goes to a session artifact.
+   * Resolves the challenge the declaration binds to.
    */
   private async requestInterfaceConsent(
     session: SessionRecord,
     input: { summary: string; images: string[]; manifest: unknown },
-  ): Promise<void> {
+  ): Promise<string> {
     const fail = (error: unknown): never => {
       throw new TaskStatusError(
         error instanceof Error ? error.message : String(error),
@@ -22094,14 +22113,6 @@ export class SessionService {
         "invalid_task_status",
       );
     };
-    await reconcileInterfaceConsent(this.config.dataDir, session.id).catch(() => {
-      this.logEvent("source.interface-consent.blocked", {
-        level: "warn",
-        sessionId: session.id,
-        projectId: session.project,
-        message: "Interface consent publication blocked; decision retained locally",
-      });
-    });
     const project = this.config.projects[session.project];
     if (!project) return fail("Interface approval needs a configured project");
     const policy = await consentPolicy().catch(fail);
@@ -22136,6 +22147,7 @@ export class SessionService {
       manifestArtifact,
       images: input.images,
     });
+    return base.challenge;
   }
 
   async mutateTodo(
@@ -29575,9 +29587,13 @@ export class SessionService {
       return session.agent === "claude" && pendingMenu
         ? { kind: "menu", ...pendingMenu }
         : undefined;
-    const consent = readInterfaceConsent(this.config.dataDir, session.id);
+    const challenge = session.taskStatus?.consentChallenge;
+    // Only the declaration that requested the consent shows it.
+    const consent = challenge ? readInterfaceConsent(this.config.dataDir, session.id) : null;
     if (
-      consent?.decision === "pending" &&
+      consent &&
+      consent.challenge === challenge &&
+      consent.decision === "pending" &&
       Date.parse(consent.expiresAt) > Date.now() &&
       consent.summary !== undefined &&
       consent.manifestArtifact !== undefined
