@@ -76243,6 +76243,27 @@ describe("SessionService", () => {
       });
     });
 
+    it("keeps stepNotLanded out of list and detail responses while it stays on disk (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, session, service } = await seedPipeline({ stepNotLanded: MISSED });
+      listSessionsMock.mockReturnValue([session]);
+
+      const detail = await service.get("api-1");
+      const listed = (await service.list({ view: "full" })).find((item) => item.id === "api-1") as
+        | SessionView
+        | undefined;
+      service.dispose();
+
+      for (const view of [detail, listed]) {
+        expect(view?.pipeline).toEqual({
+          steps: ["research", "test"],
+          nextStepIndex: 1,
+          status: "running",
+        });
+      }
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toEqual(MISSED);
+    });
+
     it("counts a collapsed placeholder as a miss without keys and refreshes the fingerprint (#1000)", async () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });

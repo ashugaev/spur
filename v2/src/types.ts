@@ -1611,8 +1611,11 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "pipeline"
 > {
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
+  pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;

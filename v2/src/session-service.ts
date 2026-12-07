@@ -637,6 +637,7 @@ import {
   type SessionSlots,
   type SessionStatus,
   type LifecycleOperation,
+  type SessionPipelineState,
   type SessionPipelineStepNotLanded,
   type SessionQueuedMessagesView,
   type SessionState,
@@ -4025,6 +4026,11 @@ const TELEGRAM_TYPING_MAX_MS = 10 * 60_000;
 
 function publicSpawnIntent(intent: DurableSpawnIntent): NonNullable<SessionView["spawnIntent"]> {
   const { closeoutTakenFrom: _closeoutTakenFrom, ...view } = intent;
+  return view;
+}
+
+function publicPipeline(pipeline: SessionPipelineState): NonNullable<SessionView["pipeline"]> {
+  const { stepNotLanded: _stepNotLanded, ...view } = pipeline;
   return view;
 }
 
@@ -32040,12 +32046,14 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      pipeline: _pipeline,
       ...sessionWithoutDetailFields
     } = session;
 
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
       ...(session.spawnIntent ? { spawnIntent: publicSpawnIntent(session.spawnIntent) } : {}),
+      ...(session.pipeline ? { pipeline: publicPipeline(session.pipeline) } : {}),
       // See enrichDashboard: always resolved, with `deskId` as a compat alias
       // for a browser tab still running the previous bundle.
       workspaceId: workspaceIdOf(session),
