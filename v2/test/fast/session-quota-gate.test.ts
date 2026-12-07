@@ -782,13 +782,20 @@ describe("usage limit gates and automatic release", () => {
         created.sendFromRequest("api-1", { message: "go", queue: false }),
       ).rejects.toMatchObject({ code: "session_rate_limited" });
       expect(transact).not.toHaveBeenCalled();
-      await created.sendFromRequest("api-1", { message: "go", queue: false, forceQuota: true });
+      await created.sendFromRequest("api-1", { message: "go", forceQuota: true });
       expect(transact).toHaveBeenCalledExactlyOnceWith(
         "api-1",
         "go",
         { kind: "direct", forceQuota: true },
         expect.any(Object),
       );
+      const queue = vi.spyOn(created, "send").mockResolvedValue({} as never);
+      await created.sendFromRequest("api-1", { message: "hold", queue: true, forceQuota: true });
+      expect(queue).toHaveBeenCalledExactlyOnceWith("api-1", {
+        message: "hold",
+        queue: true,
+        forceQuota: true,
+      });
       created.dispose();
     });
   });

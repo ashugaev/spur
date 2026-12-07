@@ -787,6 +787,10 @@ function agentForcesQuota(
   return isAgentCaller(origin, callerHeader) && isRecord(body) && body["forceQuota"] === true;
 }
 
+function hasInvalidForceQuota(body: unknown): boolean {
+  return isRecord(body) && body.forceQuota !== undefined && typeof body.forceQuota !== "boolean";
+}
+
 function isAgentCaller(
   origin: UserActionOrigin,
   callerHeader: string | string[] | undefined,
@@ -2534,6 +2538,10 @@ export async function startServer(
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
         const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
         if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;
@@ -2994,6 +3002,10 @@ export async function startServer(
       const respawnSessionId = path.match(/^\/sessions\/([^/]+)\/respawn$/)?.[1];
       if (method === "POST" && respawnSessionId) {
         const body = await readJsonBody<RespawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
         if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;

@@ -19936,8 +19936,14 @@ export class SessionService {
   /** HTTP send releases a usage-limited session or explicitly bypasses quota. */
   async sendFromRequest(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
     const target = readSession(this.config.dataDir, sessionId);
-    if (target?.status === "running" && (request.forceQuota || this.isLiveStateRateLimited(target)))
-      await this.releaseLatchForSend(sessionId, request.forceQuota === true);
+    const forceQuota = request.forceQuota === true;
+    if (target?.status === "running" && (forceQuota || this.isLiveStateRateLimited(target)))
+      await this.releaseLatchForSend(sessionId, forceQuota);
+    if (forceQuota && request.queue === undefined) {
+      const current = readSession(this.config.dataDir, sessionId);
+      if (current?.status === "running" && this.isLiveStateRateLimited(current))
+        return this.send(sessionId, { ...request, queue: false });
+    }
     return this.send(sessionId, request);
   }
 
@@ -20026,7 +20032,7 @@ export class SessionService {
       const view = await this.deliverPrepared(sessionId, finalMessage, {
         interrupt: request.interrupt === true,
         ...(interruptRequestedAt !== undefined ? { interruptRequestedAt } : {}),
-        ...(request.forceQuota ? { forceQuota: true } : {}),
+        ...(request.forceQuota === true ? { forceQuota: true } : {}),
         entryPoint: "send",
         hasAttachments: (request.attachments?.length ?? 0) > 0,
         ...(wakeClaim
@@ -20049,7 +20055,7 @@ export class SessionService {
       await this.ensureReadyForQueuedSend(sessionId, activationStamp, {
         ...(operation ? { operation } : {}),
         ...(wakeClaim ? { wakeClaim } : {}),
-        ...(request.forceQuota ? { forceQuota: true } : {}),
+        ...(request.forceQuota === true ? { forceQuota: true } : {}),
       });
     } finally {
       operation?.dispose();
@@ -27330,7 +27336,7 @@ export class SessionService {
             ? { reasoningEffort: request.reasoningEffort }
             : {}),
         }),
-        ...(request.forceQuota ? { forceQuota: true } : {}),
+        ...(request.forceQuota === true ? { forceQuota: true } : {}),
       },
       {
         modeResolution: "carried",
