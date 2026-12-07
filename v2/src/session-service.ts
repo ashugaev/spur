@@ -28532,13 +28532,15 @@ export class SessionService {
                   // Re-read the pane under the pane write lock, right before Enter.
                   submitOnly: {
                     stillLanded: async () =>
-                      (await inspectMissedPaste(
-                        session.tmuxSession,
-                        session.agent,
-                        stepText,
-                        missed.fingerprint,
-                        missed.signalAtMiss,
-                      )) === "landed",
+                      (
+                        await inspectMissedPaste(
+                          session.tmuxSession,
+                          session.agent,
+                          stepText,
+                          missed.fingerprint,
+                          missed.signalAtMiss,
+                        )
+                      )?.state === "landed",
                   },
                 }
               : agentPastePlacement(session.agent) !== undefined
@@ -28768,14 +28770,21 @@ export class SessionService {
       missed.fingerprint,
       missed.signalAtMiss,
     );
-    if (pane === "unchanged") {
-      // The dialog is still as the miss left it: send nothing, count the miss.
-      this.recordPipelineStepNotLanded(session.id, stepIndex, missed, true);
-      return "wait";
-    }
     if (pane === null) {
       // No observation: send nothing and count nothing until a capture works.
       await sleep(PIPELINE_POLL_INTERVAL_MS);
+      return "wait";
+    }
+    if (pane.state === "unchanged" || pane.state === "collapsed") {
+      // Unchanged: the dialog is as the miss left it. Collapsed: a marker that
+      // an operator draft could also produce. Send nothing, count the miss; the
+      // stored fingerprint follows the pane so a later change re-evaluates.
+      this.recordPipelineStepNotLanded(
+        session.id,
+        stepIndex,
+        { fingerprint: pane.fingerprint, signalAtMiss: missed.signalAtMiss },
+        true,
+      );
       return "wait";
     }
     // A keystroke can wipe an operator draft: hold until the agent is idle.
@@ -28787,7 +28796,7 @@ export class SessionService {
       await sleep(PIPELINE_POLL_INTERVAL_MS);
       return "wait";
     }
-    return pane === "landed" ? "landed" : "send";
+    return pane.state === "landed" ? "landed" : "send";
   }
 
   private recordPipelineStepNotLanded(

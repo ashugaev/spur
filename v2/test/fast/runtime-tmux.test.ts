@@ -2070,7 +2070,10 @@ describe("runtime-tmux", () => {
 
       await expect(
         inspectMissedPaste("api-1", "codex", STEP_TEXT, paneTailFingerprint(PICKER_SCREEN), false),
-      ).resolves.toBe("unchanged");
+      ).resolves.toMatchObject({
+        state: "unchanged",
+        fingerprint: paneTailFingerprint(PICKER_SCREEN),
+      });
     });
 
     it("returns landed when the fresh tail differs and shows the message tail or placeholder (#1000)", async () => {
@@ -2083,7 +2086,7 @@ describe("runtime-tmux", () => {
       });
       await expect(
         inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
-      ).resolves.toBe("landed");
+      ).resolves.toMatchObject({ state: "landed" });
 
       execFileAsyncMock.mockResolvedValue({
         stdout: `› ${CODEX_PLACEHOLDER}\n  footer`,
@@ -2091,7 +2094,44 @@ describe("runtime-tmux", () => {
       });
       await expect(
         inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
-      ).resolves.toBe("landed");
+      ).resolves.toMatchObject({ state: "landed" });
+    });
+
+    it("counts codex placeholder chars the way codex normalizes the paste (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const fingerprint = paneTailFingerprint(PICKER_SCREEN);
+      // codex 0.172 apply_paste: tmux sends LF as CR, codex folds CR to LF, then
+      // sanitize_user_text drops ESC, CSI sequences and control chars except tab
+      // and newline; N counts the remaining Unicode scalar values.
+      const payload = "a\tb\r\nc\u0007d\u001b[31me😀\n";
+      const expectedChars = [..."a\tb\n\ncde😀\n"].length;
+      execFileAsyncMock.mockResolvedValue({
+        stdout: `› [Pasted Content ${expectedChars} chars]\n  footer`,
+        stderr: "",
+      });
+
+      await expect(
+        inspectMissedPaste("api-1", "codex", payload, fingerprint, false),
+      ).resolves.toMatchObject({ state: "landed" });
+
+      execFileAsyncMock.mockResolvedValue({
+        stdout: `› [Pasted Content ${[...payload].length} chars]\n  footer`,
+        stderr: "",
+      });
+      await expect(
+        inspectMissedPaste("api-1", "codex", payload, fingerprint, false),
+      ).resolves.toMatchObject({ state: "changed" });
+    });
+
+    it("returns collapsed for a claude placeholder that appeared after the miss (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const fingerprint = paneTailFingerprint(PICKER_SCREEN);
+      const screen = `❯ ${CLAUDE_PLACEHOLDER}\n  footer`;
+      execFileAsyncMock.mockResolvedValue({ stdout: screen, stderr: "" });
+
+      await expect(
+        inspectMissedPaste("api-1", "claude", STEP_TEXT, fingerprint, false),
+      ).resolves.toEqual({ state: "collapsed", fingerprint: paneTailFingerprint(screen) });
     });
 
     it("returns changed for an operator draft's placeholder with another size (#1000)", async () => {
@@ -2104,7 +2144,7 @@ describe("runtime-tmux", () => {
       });
       await expect(
         inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
-      ).resolves.toBe("changed");
+      ).resolves.toMatchObject({ state: "changed" });
 
       execFileAsyncMock.mockResolvedValue({
         stdout: "❯ [Pasted text #2 +22 lines]\n  footer",
@@ -2112,15 +2152,7 @@ describe("runtime-tmux", () => {
       });
       await expect(
         inspectMissedPaste("api-1", "claude", STEP_TEXT, fingerprint, false),
-      ).resolves.toBe("changed");
-
-      execFileAsyncMock.mockResolvedValue({
-        stdout: `❯ ${CLAUDE_PLACEHOLDER}\n  footer`,
-        stderr: "",
-      });
-      await expect(
-        inspectMissedPaste("api-1", "claude", STEP_TEXT, fingerprint, false),
-      ).resolves.toBe("landed");
+      ).resolves.toMatchObject({ state: "changed" });
     });
 
     it("returns changed for a different tail without signal and null for a failed capture (#1000)", async () => {
@@ -2130,7 +2162,7 @@ describe("runtime-tmux", () => {
       execFileAsyncMock.mockResolvedValue({ stdout: IDLE_CODEX_SCREEN, stderr: "" });
       await expect(
         inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
-      ).resolves.toBe("changed");
+      ).resolves.toMatchObject({ state: "changed" });
 
       execFileAsyncMock.mockRejectedValue(new Error("capture failed"));
       await expect(
@@ -2147,7 +2179,7 @@ describe("runtime-tmux", () => {
 
       await expect(
         inspectMissedPaste("api-1", "claude", STEP_TEXT, paneTailFingerprint(atMiss), true),
-      ).resolves.toBe("changed");
+      ).resolves.toMatchObject({ state: "changed" });
     });
 
     it("exposes the after-paste tail fingerprint on a swallowed paste (#1000)", async () => {

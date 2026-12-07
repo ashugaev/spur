@@ -76059,6 +76059,13 @@ describe("SessionService", () => {
       return logSpurEventMock.mock.calls.map(([, entry]) => entry).filter((e) => e.event === event);
     }
 
+    function missedPane(
+      state: "unchanged" | "landed" | "collapsed" | "changed",
+      fingerprint = "f2",
+    ) {
+      return { state, fingerprint };
+    }
+
     const MISSED = {
       attempts: 1,
       since: "2026-03-18T10:05:00.000Z",
@@ -76119,7 +76126,7 @@ describe("SessionService", () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline();
       sendMessageToTmuxMock.mockRejectedValueOnce(await swallowedPaste());
-      inspectMissedPasteMock.mockResolvedValue("changed");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
       advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length >= 2);
       const startedAt = Date.now();
 
@@ -76139,7 +76146,7 @@ describe("SessionService", () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline();
       sendMessageToTmuxMock.mockRejectedValue(await swallowedPaste());
-      inspectMissedPasteMock.mockResolvedValue("changed");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
       advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length > 12);
 
       await internals.runDeliveryLoop("api-1");
@@ -76210,7 +76217,7 @@ describe("SessionService", () => {
     it("skips the paste on a retry while the dialog fingerprint is unchanged (#1000)", async () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
-      inspectMissedPasteMock.mockResolvedValue("unchanged");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("unchanged", "f1"));
       advanceClockOnSleep(service, () => true);
 
       await internals.runDeliveryLoop("api-1");
@@ -76236,10 +76243,32 @@ describe("SessionService", () => {
       });
     });
 
+    it("counts a collapsed placeholder as a miss without keys and refreshes the fingerprint (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("collapsed", "f9"));
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toEqual({
+        ...MISSED,
+        attempts: 2,
+        fingerprint: "f9",
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")[0]?.details).toMatchObject({
+        skipped: true,
+        attempt: 2,
+      });
+    });
+
     it("re-pastes on a retry once the pane fingerprint differs (#1000)", async () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
-      inspectMissedPasteMock.mockResolvedValue("changed");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
       advanceClockOnSleep(service, () => true);
 
       await internals.runDeliveryLoop("api-1");
@@ -76257,7 +76286,7 @@ describe("SessionService", () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline();
       sendMessageToTmuxMock.mockRejectedValue(await swallowedPaste());
-      inspectMissedPasteMock.mockResolvedValue("unchanged");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("unchanged", "f1"));
       advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length > 12);
       const start = Date.now();
 
@@ -76276,7 +76305,7 @@ describe("SessionService", () => {
     it("holds a swallowed-step retry until the agent classifies as waiting (#1000)", async () => {
       mockClaudeJsonlState("working");
       const { service, internals } = await seedPipeline({ stepNotLanded: MISSED });
-      inspectMissedPasteMock.mockResolvedValue("changed");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
       const sendsAtSleep: number[] = [];
       timerPromisesSleepMock.mockImplementation(async () => {
         sendsAtSleep.push(sendMessageToTmuxMock.mock.calls.length);
@@ -76353,9 +76382,9 @@ describe("SessionService", () => {
       const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
       // Pass 1 inspection says landed, the recheck under the lock says changed.
       inspectMissedPasteMock
-        .mockResolvedValueOnce("landed")
-        .mockResolvedValueOnce("changed")
-        .mockResolvedValue("changed");
+        .mockResolvedValueOnce(missedPane("landed"))
+        .mockResolvedValueOnce(missedPane("changed"))
+        .mockResolvedValue(missedPane("changed"));
       advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length >= 1);
 
       await internals.runDeliveryLoop("api-1");
@@ -76395,7 +76424,7 @@ describe("SessionService", () => {
     it("sends only Enter when a missed step paste rendered late (#1000)", async () => {
       mockClaudeJsonlState("waiting");
       const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
-      inspectMissedPasteMock.mockResolvedValue("landed");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("landed"));
       advanceClockOnSleep(service, () => true);
 
       await internals.runDeliveryLoop("api-1");
@@ -76415,7 +76444,7 @@ describe("SessionService", () => {
     it("holds a late-landing Enter until the agent classifies as waiting (#1000)", async () => {
       mockClaudeJsonlState("working");
       const { service, internals } = await seedPipeline({ stepNotLanded: MISSED });
-      inspectMissedPasteMock.mockResolvedValue("landed");
+      inspectMissedPasteMock.mockResolvedValue(missedPane("landed"));
       const entersAtSleep: number[] = [];
       timerPromisesSleepMock.mockImplementation(async () => {
         entersAtSleep.push(sendSubmitKeyToTmuxMock.mock.calls.length);

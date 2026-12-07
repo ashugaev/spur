@@ -1780,10 +1780,12 @@ export function paneTailFingerprint(screen: string): string {
   return createHash("sha256").update(paneTailText(screen)).digest("hex");
 }
 
+function tailShowsPayloadText(tail: string, payload: string): boolean {
+  return tail.includes(stripPaneText(payload).slice(-PLACEMENT_NEEDLE_CHARS));
+}
+
 function tailShowsPaste(tail: string, payload: string, placeholder: RegExp): boolean {
-  return (
-    tail.includes(stripPaneText(payload).slice(-PLACEMENT_NEEDLE_CHARS)) || placeholder.test(tail)
-  );
+  return tailShowsPayloadText(tail, payload) || placeholder.test(tail);
 }
 
 async function waitMs(ms: number, operation: RestoreOperationContext | undefined): Promise<void> {
@@ -1825,13 +1827,16 @@ async function assertPasteLanded(
   });
 }
 
-export type MissedPasteState = "unchanged" | "landed" | "changed";
+export type MissedPasteState = "unchanged" | "landed" | "collapsed" | "changed";
 
 /**
- * Re-reads the pane after a missed paste. "unchanged": bottom rows still match
- * the miss fingerprint. "landed": the step text or placeholder is newly in the
- * bottom rows (a late render), so only Enter is missing. "changed": anything
- * else. Null when the capture failed.
+ * Re-reads the pane after a missed paste; `fingerprint` is the current bottom
+ * rows. "unchanged": rows still match the miss fingerprint. "landed": the step
+ * text, or a placeholder that only this payload can produce, is newly in the
+ * bottom rows (a late render), so only Enter is missing. "collapsed": only a
+ * placeholder another paste could also produce is newly there; it may be the
+ * step or an operator draft, so neither Enter nor a re-paste is safe.
+ * "changed": anything else. Null when the capture failed.
  */
 export async function inspectMissedPaste(
   sessionName: string,
@@ -1839,19 +1844,22 @@ export async function inspectMissedPaste(
   payload: string,
   fingerprint: string,
   signalAtMiss: boolean,
-): Promise<MissedPasteState | null> {
+): Promise<{ state: MissedPasteState; fingerprint: string } | null> {
   const screen = await captureTmuxPane(sessionName, 0, { fresh: true });
   if (screen === null) return null;
-  if (paneTailFingerprint(screen) === fingerprint) return "unchanged";
+  const current = paneTailFingerprint(screen);
+  if (current === fingerprint) return { state: "unchanged", fingerprint: current };
   const placement = agentPastePlacement(agent);
-  if (
-    placement !== undefined &&
-    !signalAtMiss &&
-    tailShowsPaste(paneTailText(screen), payload, placement.placeholder(payload))
-  ) {
-    return "landed";
+  if (placement === undefined || signalAtMiss) return { state: "changed", fingerprint: current };
+  const tail = paneTailText(screen);
+  if (tailShowsPayloadText(tail, payload)) return { state: "landed", fingerprint: current };
+  if (placement.placeholder(payload).test(tail)) {
+    return {
+      state: placement.placeholderBindsPayload ? "landed" : "collapsed",
+      fingerprint: current,
+    };
   }
-  return "changed";
+  return { state: "changed", fingerprint: current };
 }
 
 export async function sendMessageToTmux(

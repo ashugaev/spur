@@ -104,6 +104,39 @@ export type AgentSendMode = "default" | "bracketed_paste";
 
 export interface PastePlacement {
   placeholder(payload: string): RegExp;
+  /**
+   * The marker's size is unique enough to attribute it to this payload. False
+   * when another paste of equal size (an operator draft) renders the same marker.
+   */
+  placeholderBindsPayload: boolean;
+}
+
+// Mirrors codex 0.172 apply_paste: tmux paste-buffer sends LF as CR, codex folds
+// CR to LF, drops ESC and CSI sequences and every control character except tab
+// and newline (sanitize_user_text), then counts Unicode scalar values.
+function codexPasteChars(payload: string): number {
+  const chars = [...payload.replaceAll("\n", "\r").replaceAll("\r", "\n")];
+  let count = 0;
+  for (let index = 0; index < chars.length; index += 1) {
+    const char = chars[index];
+    if (char === undefined) break;
+    if (char === "\x1b") {
+      if (chars[index + 1] === "[") {
+        index += 2;
+        while (
+          index < chars.length &&
+          !((chars[index] ?? "") >= "@" && (chars[index] ?? "") <= "~")
+        ) {
+          index += 1;
+        }
+      }
+      continue;
+    }
+    const code = char.codePointAt(0) ?? 0;
+    if ((code < 0x20 && char !== "\n" && char !== "\t") || (code >= 0x7f && code <= 0x9f)) continue;
+    count += 1;
+  }
+  return count;
 }
 
 // Submit-ack pacing. claude/codex submit reliably, so the ack window is long
@@ -528,6 +561,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
         const newlines = payload.split("\n").length - 1;
         return new RegExp(`\\[Pastedtext#\\d+${newlines > 0 ? `\\+${newlines}lines` : ""}\\]`, "u");
       },
+      // Any paste with the same newline count renders the same marker.
+      placeholderBindsPayload: false,
     },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
@@ -613,7 +648,9 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     interruptKeys: ["C-c"],
     // Rendered `[Pasted Content 2793 chars]`; the count is the payload's character count.
     pastePlacement: {
-      placeholder: (payload) => new RegExp(`\\[PastedContent${[...payload].length}chars\\]`, "u"),
+      placeholder: (payload) =>
+        new RegExp(`\\[PastedContent${codexPasteChars(payload)}chars\\]`, "u"),
+      placeholderBindsPayload: true,
     },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
