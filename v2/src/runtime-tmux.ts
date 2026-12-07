@@ -1832,10 +1832,9 @@ export type MissedPasteState = "unchanged" | "landed" | "collapsed" | "changed";
 /**
  * Re-reads the pane after a missed paste; `fingerprint` is the current bottom
  * rows. "unchanged": rows still match the miss fingerprint. "landed": the step
- * text, or a placeholder that only this payload can produce, is newly in the
- * bottom rows (a late render), so only Enter is missing. "collapsed": only a
- * placeholder another paste could also produce is newly there; it may be the
- * step or an operator draft, so neither Enter nor a re-paste is safe.
+ * text is newly in the bottom rows (a late render), so only Enter is missing.
+ * "collapsed": only a paste placeholder is newly there; it may be the step or
+ * an operator draft, so neither Enter nor a re-paste is safe.
  * "changed": anything else. Null when the capture failed.
  */
 export async function inspectMissedPaste(
@@ -1853,12 +1852,7 @@ export async function inspectMissedPaste(
   if (placement === undefined || signalAtMiss) return { state: "changed", fingerprint: current };
   const tail = paneTailText(screen);
   if (tailShowsPayloadText(tail, payload)) return { state: "landed", fingerprint: current };
-  if (placement.placeholder(payload).test(tail)) {
-    return {
-      state: placement.placeholderBindsPayload ? "landed" : "collapsed",
-      fingerprint: current,
-    };
-  }
+  if (placement.placeholder.test(tail)) return { state: "collapsed", fingerprint: current };
   return { state: "changed", fingerprint: current };
 }
 
@@ -1882,7 +1876,7 @@ export async function sendMessageToTmux(
   const operation = options?.operation;
   const placeholder =
     options?.verifyPlacement && options.agent !== undefined
-      ? agentPastePlacement(options.agent)?.placeholder(message)
+      ? agentPastePlacement(options.agent)?.placeholder
       : undefined;
   await cancelCopyMode(target, operation);
   await mutateTmux(operation, "send-keys", "-t", target, "C-u");

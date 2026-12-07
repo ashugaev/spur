@@ -103,40 +103,7 @@ export type AgentStateStrategy = "claude_jsonl" | "hook" | "cursor_jsonl" | "ope
 export type AgentSendMode = "default" | "bracketed_paste";
 
 export interface PastePlacement {
-  placeholder(payload: string): RegExp;
-  /**
-   * The marker's size is unique enough to attribute it to this payload. False
-   * when another paste of equal size (an operator draft) renders the same marker.
-   */
-  placeholderBindsPayload: boolean;
-}
-
-// Mirrors codex 0.172 apply_paste: tmux paste-buffer sends LF as CR, codex folds
-// CR to LF, drops ESC and CSI sequences and every control character except tab
-// and newline (sanitize_user_text), then counts Unicode scalar values.
-function codexPasteChars(payload: string): number {
-  const chars = [...payload.replaceAll("\n", "\r").replaceAll("\r", "\n")];
-  let count = 0;
-  for (let index = 0; index < chars.length; index += 1) {
-    const char = chars[index];
-    if (char === undefined) break;
-    if (char === "\x1b") {
-      if (chars[index + 1] === "[") {
-        index += 2;
-        while (
-          index < chars.length &&
-          !((chars[index] ?? "") >= "@" && (chars[index] ?? "") <= "~")
-        ) {
-          index += 1;
-        }
-      }
-      continue;
-    }
-    const code = char.codePointAt(0) ?? 0;
-    if ((code < 0x20 && char !== "\n" && char !== "\t") || (code >= 0x7f && code <= 0x9f)) continue;
-    count += 1;
-  }
-  return count;
+  placeholder: RegExp;
 }
 
 // Submit-ack pacing. claude/codex submit reliably, so the ack window is long
@@ -283,8 +250,7 @@ interface AgentAdapter {
   /**
    * How the TUI renders pasted text, matched against whitespace-stripped pane
    * rows. Set only for agents whose composer was probed live; the placement
-   * check of a verified send needs it. `placeholder` matches only the marker
-   * the TUI renders for this exact payload, never another paste's marker.
+   * check of a verified send needs it.
    */
   pastePlacement?: PastePlacement;
   waitsForSubmitAck: boolean;
@@ -555,15 +521,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     stateStrategy: "claude_jsonl",
     sendMode: "default",
     interruptKeys: ["C-c"],
-    // Rendered `[Pasted text #1 +22 lines]`; the count is the payload's newline count.
-    pastePlacement: {
-      placeholder: (payload) => {
-        const newlines = payload.split("\n").length - 1;
-        return new RegExp(`\\[Pastedtext#\\d+${newlines > 0 ? `\\+${newlines}lines` : ""}\\]`, "u");
-      },
-      // Any paste with the same newline count renders the same marker.
-      placeholderBindsPayload: false,
-    },
+    // Rendered `[Pasted text #1 +22 lines]`.
+    pastePlacement: { placeholder: /\[Pastedtext#\d+(?:\+\d+lines)?\]/u },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
     submitAckMaxResends: DEFAULT_SUBMIT_MAX_RESENDS,
@@ -646,12 +605,8 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     stateStrategy: "hook",
     sendMode: "bracketed_paste",
     interruptKeys: ["C-c"],
-    // Rendered `[Pasted Content 2793 chars]`; the count is the payload's character count.
-    pastePlacement: {
-      placeholder: (payload) =>
-        new RegExp(`\\[PastedContent${codexPasteChars(payload)}chars\\]`, "u"),
-      placeholderBindsPayload: true,
-    },
+    // Rendered `[Pasted Content 2793 chars]`.
+    pastePlacement: { placeholder: /\[PastedContent\d+chars\]/u },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
     submitAckMaxResends: DEFAULT_SUBMIT_MAX_RESENDS,
