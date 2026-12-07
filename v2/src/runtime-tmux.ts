@@ -1856,7 +1856,7 @@ export async function inspectMissedPaste(
   if (
     placement !== undefined &&
     !signalAtMiss &&
-    tailShowsPaste(paneTailText(screen), payload, placement.placeholder)
+    tailShowsPaste(paneTailText(screen), payload, placement.placeholder(payload))
   ) {
     return "landed";
   }
@@ -1883,7 +1883,7 @@ export async function sendMessageToTmux(
   const operation = options?.operation;
   const placeholder =
     options?.verifyPlacement && options.agent !== undefined
-      ? agentPastePlacement(options.agent)?.placeholder
+      ? agentPastePlacement(options.agent)?.placeholder(message)
       : undefined;
   await cancelCopyMode(target, operation);
   await mutateTmux(operation, "send-keys", "-t", target, "C-u");

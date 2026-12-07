@@ -1800,6 +1800,9 @@ describe("runtime-tmux", () => {
   describe("sendMessageToTmux placement verification (#1000)", () => {
     const STEP_TEXT =
       "[Spur step 2/2: review]\nCheck the change.\nTask:\nFinal line marker: zebra-quartz-omega-7NN end of task text here.";
+    // codex counts payload characters, claude counts payload newlines.
+    const CODEX_PLACEHOLDER = `[Pasted Content ${STEP_TEXT.length} chars]`;
+    const CLAUDE_PLACEHOLDER = "[Pasted text #1 +3 lines]";
     const PICKER_SCREEN = [
       "  Select Model and Effort",
       "",
@@ -1887,13 +1890,33 @@ describe("runtime-tmux", () => {
     it("accepts the codex Pasted Content placeholder as a landed paste (#1000)", async () => {
       mockPaneScreens({
         before: IDLE_CODEX_SCREEN,
-        after: ["› [Pasted Content 2793 chars]", "", "  GPT-6.2-Sol medium"].join("\n"),
+        after: [`› ${CODEX_PLACEHOLDER}`, "", "  GPT-6.2-Sol medium"].join("\n"),
       });
 
       const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
       await sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true });
 
       expect(enterCount()).toBe(1);
+      expect(captureCount()).toBe(2);
+    });
+
+    it("does not read another paste's placeholder as the landed signal (#1000)", async () => {
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      for (const [agent, marker] of [
+        ["codex", "[Pasted Content 2793 chars]"],
+        ["claude", "[Pasted text #1 +22 lines]"],
+      ] as const) {
+        execFileAsyncMock.mockReset();
+        mockPaneScreens({
+          before: IDLE_CODEX_SCREEN,
+          after: [`› ${marker}`, "", "  GPT-6.2-Sol medium"].join("\n"),
+        });
+
+        await sendMessageToTmux("api-1", STEP_TEXT, { agent, verifyPlacement: true });
+
+        // No early landing: every poll ran before the unreadable-shape Enter.
+        expect(captureCount()).toBe(11);
+      }
     });
 
     it("accepts the claude Pasted text placeholder after the default paste settle (#1000)", async () => {
@@ -1901,7 +1924,7 @@ describe("runtime-tmux", () => {
         before: ["────────", "❯", "────────", "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n"),
         after: [
           "────────",
-          "❯ [Pasted text #1 +22 lines]",
+          `❯ ${CLAUDE_PLACEHOLDER}`,
           "────────",
           "  ⏵⏵ auto mode on (shift+tab to cycle)",
           "  paste again to expand",
@@ -2008,7 +2031,7 @@ describe("runtime-tmux", () => {
     it("captures the before screen after C-u and before paste-buffer (#1000)", async () => {
       mockPaneScreens({
         before: IDLE_CODEX_SCREEN,
-        after: ["› [Pasted Content 2793 chars]", "", "  GPT-6.2-Sol medium"].join("\n"),
+        after: [`› ${CODEX_PLACEHOLDER}`, "", "  GPT-6.2-Sol medium"].join("\n"),
       });
 
       const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
@@ -2063,11 +2086,40 @@ describe("runtime-tmux", () => {
       ).resolves.toBe("landed");
 
       execFileAsyncMock.mockResolvedValue({
+        stdout: `› ${CODEX_PLACEHOLDER}\n  footer`,
+        stderr: "",
+      });
+      await expect(
+        inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
+      ).resolves.toBe("landed");
+    });
+
+    it("returns changed for an operator draft's placeholder with another size (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const fingerprint = paneTailFingerprint(PICKER_SCREEN);
+
+      execFileAsyncMock.mockResolvedValue({
         stdout: "› [Pasted Content 2793 chars]\n  footer",
         stderr: "",
       });
       await expect(
         inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
+      ).resolves.toBe("changed");
+
+      execFileAsyncMock.mockResolvedValue({
+        stdout: "❯ [Pasted text #2 +22 lines]\n  footer",
+        stderr: "",
+      });
+      await expect(
+        inspectMissedPaste("api-1", "claude", STEP_TEXT, fingerprint, false),
+      ).resolves.toBe("changed");
+
+      execFileAsyncMock.mockResolvedValue({
+        stdout: `❯ ${CLAUDE_PLACEHOLDER}\n  footer`,
+        stderr: "",
+      });
+      await expect(
+        inspectMissedPaste("api-1", "claude", STEP_TEXT, fingerprint, false),
       ).resolves.toBe("landed");
     });
 

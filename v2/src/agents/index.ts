@@ -102,6 +102,10 @@ interface AgentSessionConfig {
 export type AgentStateStrategy = "claude_jsonl" | "hook" | "cursor_jsonl" | "opencode";
 export type AgentSendMode = "default" | "bracketed_paste";
 
+export interface PastePlacement {
+  placeholder(payload: string): RegExp;
+}
+
 // Submit-ack pacing. claude/codex submit reliably, so the ack window is long
 // and Enter is resent at most twice as a safety net. Cursor can drop the Enter
 // that should submit a queued message, leaving it stuck in the input, so it
@@ -246,9 +250,10 @@ interface AgentAdapter {
   /**
    * How the TUI renders pasted text, matched against whitespace-stripped pane
    * rows. Set only for agents whose composer was probed live; the placement
-   * check of a verified send needs it.
+   * check of a verified send needs it. `placeholder` matches only the marker
+   * the TUI renders for this exact payload, never another paste's marker.
    */
-  pastePlacement?: { placeholder: RegExp };
+  pastePlacement?: PastePlacement;
   waitsForSubmitAck: boolean;
   submitAckWindowMs: number;
   submitAckMaxResends: number;
@@ -517,8 +522,13 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     stateStrategy: "claude_jsonl",
     sendMode: "default",
     interruptKeys: ["C-c"],
-    // Rendered `[Pasted text #1 +22 lines]`.
-    pastePlacement: { placeholder: /\[Pastedtext#\d+(?:\+\d+lines)?\]/u },
+    // Rendered `[Pasted text #1 +22 lines]`; the count is the payload's newline count.
+    pastePlacement: {
+      placeholder: (payload) => {
+        const newlines = payload.split("\n").length - 1;
+        return new RegExp(`\\[Pastedtext#\\d+${newlines > 0 ? `\\+${newlines}lines` : ""}\\]`, "u");
+      },
+    },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
     submitAckMaxResends: DEFAULT_SUBMIT_MAX_RESENDS,
@@ -601,8 +611,10 @@ const AGENT_ADAPTERS: Record<AgentName, AgentAdapter> = {
     stateStrategy: "hook",
     sendMode: "bracketed_paste",
     interruptKeys: ["C-c"],
-    // Rendered `[Pasted Content 2793 chars]`.
-    pastePlacement: { placeholder: /\[PastedContent\d+chars\]/u },
+    // Rendered `[Pasted Content 2793 chars]`; the count is the payload's character count.
+    pastePlacement: {
+      placeholder: (payload) => new RegExp(`\\[PastedContent${[...payload].length}chars\\]`, "u"),
+    },
     waitsForSubmitAck: true,
     submitAckWindowMs: DEFAULT_SUBMIT_ACK_WINDOW_MS,
     submitAckMaxResends: DEFAULT_SUBMIT_MAX_RESENDS,
@@ -1002,7 +1014,7 @@ export function agentSendMode(agent: AgentName): AgentSendMode {
   return agentAdapter(agent).sendMode;
 }
 
-export function agentPastePlacement(agent: AgentName): { placeholder: RegExp } | undefined {
+export function agentPastePlacement(agent: AgentName): PastePlacement | undefined {
   return agentAdapter(agent).pastePlacement;
 }
 
