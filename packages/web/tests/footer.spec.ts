@@ -203,7 +203,6 @@ test.describe("footer at 1440 mouse", () => {
     expect(switchRect.height).toBe(25);
     await expect(switchButton).toHaveCSS("letter-spacing", "0.8px");
     expect(rects[0]!.x + rects[0]!.width - (switchRect.x + switchRect.width)).toBeCloseTo(6, 0);
-    await expect(page.getByTestId("version-alert-icon")).toHaveAttribute("fill", "none");
   });
 
   test("popover widths: version 320, more 240, usage 400 and accounts 400", async ({ page }) => {

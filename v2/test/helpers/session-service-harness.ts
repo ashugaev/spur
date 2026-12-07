@@ -46,6 +46,7 @@ import type * as sessionMemoryModule from "../../src/session-memory.js";
 import type * as sharedMemoryModule from "../../src/shared-memory.js";
 import type * as todoModule from "../../src/todo.js";
 import type * as reapModule from "../../src/sidecars/reap.js";
+import type * as startupModule from "../../src/sidecars/startup.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
 import type { ProcSnapshot } from "../../src/sidecars/reap.js";
 import type { ListenerSnapshot } from "../../src/port-probe.js";
@@ -1007,6 +1008,26 @@ vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
   return { ...actual, snapshotProcesses: snapshotProcessesMock };
 });
 
+// The startup window runs on a per-call virtual clock: every poll advances it
+// by its sleep, so a healthy start finishes its 20 polls instantly while the
+// pane/listener probes still come from the tmux and port-probe mocks.
+vi.mock("../../src/sidecars/startup.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof startupModule>();
+  return {
+    ...actual,
+    awaitSidecarStartup: (probe: Parameters<typeof actual.awaitSidecarStartup>[0]) => {
+      let virtualNow = 0;
+      return actual.awaitSidecarStartup({
+        ...probe,
+        now: () => virtualNow,
+        sleep: async (ms) => {
+          virtualNow += ms;
+        },
+      });
+    },
+  };
+});
+
 vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof runtimeTmuxModule>();
   return {
@@ -1444,6 +1465,8 @@ type SessionServiceInternals = {
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
   lastHumanHeldNudgeRevisions: Map<string, string>;
+  triggerBatchYieldSince: Map<string, Map<string, number>>;
+  triggerBatchHeadYield: Map<string, { head: string; since: number }>;
   pruneSessionScopedState(liveIds: ReadonlySet<string>): void;
   waitForSubmitAck(
     binding: { scan(text: string): Promise<{ found: boolean; lastScannedFile: string | null }> },
