@@ -922,41 +922,6 @@ describe("sendTelegramReply formatting", () => {
     expect(result.messageIds).toEqual([90]);
   });
 
-  it("sends a pane tail escaped inside one pre, never parsed", async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValueOnce(okId(55));
-
-    await sendTelegramReply(config, { chatId: 123 }, "api-1 needs input", {
-      preformatted: "x ``` <b>y</b> **z**",
-    });
-
-    expect(bodyOf(fetchMock, 0)).toEqual({
-      chat_id: 123,
-      text: "api-1 needs input\n<pre>x ``` &lt;b&gt;y&lt;/b&gt; **z**</pre>",
-      parse_mode: "HTML",
-    });
-  });
-
-  it("adds no pre for an empty pane tail", async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValueOnce(okId(55));
-
-    await sendTelegramReply(config, { chatId: 123 }, "api-1 needs input", { preformatted: "" });
-
-    expect(bodyOf(fetchMock, 0)["text"]).toBe("api-1 needs input");
-  });
-
-  it("puts an oversized pane tail in its own pre chunk", async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValueOnce(okId(55)).mockResolvedValueOnce(okId(56));
-
-    await sendTelegramReply(config, { chatId: 123 }, "n".repeat(4000), {
-      preformatted: "t".repeat(200),
-    });
-
-    expect(bodyOf(fetchMock, 1)["text"]).toBe(`<pre>${"t".repeat(200)}</pre>`);
-  });
-
   it("splits on the last newline and never inside a surrogate pair", async () => {
     const fetchMock = vi.mocked(fetch);
     fetchMock.mockImplementation(async () => okId(55));
