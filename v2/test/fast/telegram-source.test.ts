@@ -12,8 +12,8 @@ import type {
 import { flushEventLogCollapse, readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
 import * as metadataModule from "../../src/metadata.js";
 import * as consentModule from "../../src/review-interface-consent.js";
-import * as workspaceModule from "../../src/workspace.js";
-import { MAX_ATTACHMENT_BYTES, type SessionRecord } from "../../src/types.js";
+import { RequestSupersededError } from "../../src/session-request.js";
+import { MAX_ATTACHMENT_BYTES, type TelegramChoice } from "../../src/types.js";
 import {
   findTelegramChoice,
   findTelegramMessageSession,
@@ -231,6 +231,7 @@ async function startSource(
     spawnSession?: null;
     telegramConversations?: SourceStartDeps["telegramConversations"] | null;
     prepareSessionMessage?: SourceStartDeps["prepareSessionMessage"] | null;
+    answerRequest?: SourceStartDeps["answerRequest"];
   } = {},
 ) {
   const listSessions =
@@ -374,6 +375,7 @@ async function startSource(
             ),
         }),
     ...(overrides.workbench ? { workbench: overrides.workbench } : {}),
+    ...(overrides.answerRequest ? { answerRequest: overrides.answerRequest } : {}),
     resolveWebBaseUrl:
       overrides.resolveWebBaseUrl ??
       (() =>
@@ -983,259 +985,7 @@ describe("telegramSourceModule", () => {
   afterEach(async () => {
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
-  it.each([
-    "renewal",
-    "buttonless",
-    "revocation",
-    "compatible-relocation",
-    "wrong-branch",
-    "wrong-repo",
-    "second-relocation",
-    "workspace-changed",
-    "project-changed",
-    "stored-branch-changed",
-  ])(
-    "mixed workbench/choice callbacks cannot overwrite consent after %s while branch lookup awaits",
-    async (replacement) => {
-      const dataDir = await createTempDir("spur-consent-race-");
-      tempDirs.push(dataDir);
-      const record = {
-        ...consentModule.proposeConsent(
-          {
-            session: "api-1",
-            repository: "owner/repo",
-            branch: "feature/example",
-            baseBranch: "main",
-            projectId: "api",
-            sourceId: "telegram",
-            chatId: -1001,
-            approverUserId: 123,
-            manifest: {
-              version: 1,
-              repository: "owner/repo",
-              baseBranch: "main",
-              surfaces: [
-                { kind: "CLI", id: "run", before: ["old"], after: ["new"], constraints: [] },
-              ],
-            },
-          },
-          null,
-        ),
-        delivery: "sent" as const,
-      };
-      metadataModule.writeInterfaceConsent(dataDir, record);
-      metadataModule.writeSession(dataDir, {
-        id: "api-1",
-        project: "api",
-        branch: "feature/example",
-        worktreePath: "/fixture",
-        agent: "codex",
-        prompt: "fixture",
-        worktree: true,
-        tmuxSession: "fixture",
-        launchCommand: "fixture",
-        status: "running",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      } satisfies SessionRecord);
-      const choice = {
-        token: "old",
-        offerId: "old",
-        sessionId: "api-1",
-        chatId: -1001,
-        messageThreadId: 22,
-        text: "Approve",
-        value: "approved",
-        expiresAt: new Date(Date.now() + 60000).toISOString(),
-        interfaceConsent: { challenge: record.challenge, decision: "approved" as const },
-      };
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: -1001,
-        choices: [choice],
-        keepInterfaceConsent: false,
-      });
-      assignTopic(dataDir);
-      vi.spyOn(consentModule, "consentPolicy").mockResolvedValue({
-        repositories: ["owner/repo"],
-        approverUserId: 123,
-      });
-      const reconcile = vi
-        .spyOn(consentModule, "reconcileInterfaceConsent")
-        .mockResolvedValue(undefined);
-      let entered!: () => void, release!: (branch: string) => void;
-      const waiting = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      vi.spyOn(consentModule, "repositoryOf").mockResolvedValue(
-        replacement === "wrong-repo" ? "other/repo" : "owner/repo",
-      );
-      vi.spyOn(workspaceModule, "readCurrentBranch").mockImplementation(async (path) => {
-        if (path !== "/fixture") {
-          if (replacement === "second-relocation") {
-            const latest = metadataModule.readSession(dataDir, "api-1");
-            if (!latest) throw new Error("missing fixture session");
-            metadataModule.writeSession(dataDir, { ...latest, worktreePath: "/third" });
-          }
-          return replacement === "wrong-branch" ? "feature/wrong" : "feature/example";
-        }
-        entered();
-        return new Promise<string>((resolve) => {
-          release = resolve;
-        });
-      });
-      try {
-        const { capability } = workbenchFixture();
-        const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
-          workbench: capability,
-        });
-        if (!bot) throw new Error("missing bot");
-        const ordinary = { ...choice, token: "ordinary", offerId: "ordinary" };
-        delete (ordinary as { interfaceConsent?: unknown }).interfaceConsent;
-        writeTelegramOffer(dataDir, "api", "telegram", {
-          sessionId: "api-1",
-          chatId: -1001,
-          choices: [ordinary],
-          keepInterfaceConsent: true,
-        });
-        await bot.emitCallback(cardCallback("spur_choice:ordinary"));
-        expect(metadataModule.readInterfaceConsent(dataDir, "api-1")).toEqual(record);
-        expect(reconcile).not.toHaveBeenCalled();
-        emit.mockClear();
-        writeTelegramOffer(dataDir, "api", "telegram", {
-          sessionId: "api-1",
-          chatId: -1001,
-          choices: [choice],
-          keepInterfaceConsent: false,
-        });
-        const inbox = await openWorkbench(bot, "/work");
-        const detail = cardCallback(cardButton(inbox.reply, "api · api-1 · needs_input"));
-        await bot.emitCallback(detail);
-        await bot.emitCallback(cardCallback(cardButton(detail.editMessageText, "Continue here")));
-        await bot.emitCallback(cardCallback("spur_wb:old"));
-        expect(findTelegramChoice(dataDir, "api", "telegram", "old", -1001)).not.toBeNull();
-        expect(metadataModule.readInterfaceConsent(dataDir, "api-1")).toEqual(record);
-        expect(reconcile).not.toHaveBeenCalled();
-        const consentMarkup = {
-          inline_keyboard: [
-            [{ text: "Approve", callback_data: "spur_choice:old" }],
-            [{ text: "Reject", callback_data: "spur_choice:old-reject" }],
-            [{ text: "Revoke", callback_data: "spur_choice:old-revoke" }],
-          ],
-        };
-        const consentClick = {
-          callbackQuery: {
-            data: "spur_choice:old",
-            from: { id: 123 },
-            message: {
-              message_id: 7,
-              message_thread_id: 22,
-              is_topic_message: true,
-              chat: { id: -1001 },
-              reply_markup: consentMarkup,
-            },
-          },
-          answerCallbackQuery: vi.fn().mockResolvedValue(undefined),
-          editMessageReplyMarkup: vi.fn().mockResolvedValue(undefined),
-        };
-        const callback = bot.emitCallback(consentClick);
-        await waiting;
-        if (
-          [
-            "compatible-relocation",
-            "wrong-branch",
-            "wrong-repo",
-            "second-relocation",
-            "workspace-changed",
-            "project-changed",
-            "stored-branch-changed",
-          ].includes(replacement)
-        ) {
-          const latest = metadataModule.readSession(dataDir, "api-1");
-          if (!latest) throw new Error("missing fixture session");
-          metadataModule.writeSession(dataDir, {
-            ...latest,
-            worktreePath: "/replacement",
-            ...(replacement === "workspace-changed" ? { workspaceId: "other" } : {}),
-            ...(replacement === "project-changed" ? { project: "other" } : {}),
-            ...(replacement === "stored-branch-changed" ? { branch: "feature/other" } : {}),
-          });
-        }
-        const renewed =
-          replacement === "renewal"
-            ? { ...consentModule.proposeConsent(record, record), delivery: "sent" as const }
-            : replacement === "revocation"
-              ? consentModule.decideConsent(record, {
-                  session: "api-1",
-                  sourceId: "telegram",
-                  projectId: "api",
-                  chatId: -1001,
-                  actor: 123,
-                  challenge: record.challenge,
-                  decision: "revoked",
-                })
-              : record;
-        if (["renewal", "revocation"].includes(replacement))
-          metadataModule.writeInterfaceConsent(dataDir, renewed);
-        writeTelegramOffer(dataDir, "api", "telegram", {
-          sessionId: "api-1",
-          chatId: -1001,
-          choices:
-            replacement === "renewal"
-              ? [
-                  {
-                    ...choice,
-                    token: "new",
-                    offerId: "new",
-                    interfaceConsent: { challenge: renewed.challenge, decision: "approved" },
-                  },
-                ]
-              : replacement === "buttonless"
-                ? []
-                : [choice],
-          // A buttonless reply models replyToSource, which spares the approval.
-          keepInterfaceConsent: replacement === "buttonless",
-        });
-        release("feature/example");
-        await callback;
-        expect(consentClick.editMessageReplyMarkup.mock.calls[0]?.[0]).toEqual({
-          reply_markup: {
-            inline_keyboard: [[{ text: "Sending: Approve…", callback_data: "spur_choice:old" }]],
-          },
-        });
-        expect(consentClick.answerCallbackQuery).toHaveBeenCalledOnce();
-        if (["compatible-relocation", "buttonless"].includes(replacement)) {
-          expect(metadataModule.readInterfaceConsent(dataDir, "api-1")?.decision).toBe("approved");
-          expect(reconcile).toHaveBeenCalledOnce();
-          expect(emit).toHaveBeenCalledOnce();
-          expect(findTelegramChoice(dataDir, "api", "telegram", "old", -1001)).toBeNull();
-          expect(consentClick.answerCallbackQuery).toHaveBeenCalledWith("Sent: Approve");
-          return;
-        }
-        if (replacement === "workspace-changed")
-          expect(metadataModule.readInterfaceConsent(dataDir, "api-1")).toBeNull();
-        else expect(metadataModule.readInterfaceConsent(dataDir, "api-1")).toEqual(renewed);
-        expect(reconcile).not.toHaveBeenCalled();
-        expect(emit).not.toHaveBeenCalled();
-        // A superseded offer is gone, so its keyboard goes; a live one comes back.
-        expect(consentClick.editMessageReplyMarkup).toHaveBeenLastCalledWith({
-          reply_markup: replacement === "renewal" ? { inline_keyboard: [] } : consentMarkup,
-        });
-        expect(consentClick.answerCallbackQuery).toHaveBeenCalledWith({
-          text: ["renewal", "second-relocation"].includes(replacement)
-            ? "A newer interface approval replaced this one."
-            : replacement === "revocation"
-              ? "This interface approval is already decided."
-              : "The session branch or workspace changed since approval was requested.",
-          show_alert: true,
-        });
-      } finally {
-        vi.restoreAllMocks();
-      }
-    },
-  );
-
-  describe("interface approval clicks", () => {
+  describe("request clicks", () => {
     afterEach(() => {
       vi.restoreAllMocks();
     });
@@ -1244,99 +994,48 @@ describe("telegramSourceModule", () => {
       reply_markup: { inline_keyboard: [[{ text, callback_data: `spur_choice:${token}` }]] },
     });
 
-    async function approvalFixture(allowedUsers = [123]) {
-      const dataDir = await createTempDir("spur-consent-click-");
+    type Binding = Pick<TelegramChoice, "interfaceConsent" | "requestId" | "menu">;
+
+    /** One request-bound offer in topic 370; answerRequest is the daemon's answer path. */
+    async function requestFixture(
+      answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {}),
+    ) {
+      const dataDir = await createTempDir("spur-request-click-");
       tempDirs.push(dataDir);
-      const record = {
-        ...consentModule.proposeConsent(
-          {
-            session: "api-1",
-            repository: "owner/repo",
-            branch: "feature/example",
-            baseBranch: "main",
-            projectId: "api",
-            sourceId: "telegram",
-            chatId: -1001,
-            approverUserId: 123,
-            manifest: {
-              version: 1,
-              repository: "owner/repo",
-              baseBranch: "main",
-              surfaces: [
-                { kind: "CLI", id: "run", before: ["old"], after: ["new"], constraints: [] },
-              ],
-            },
-          },
-          null,
-        ),
-        delivery: "sent" as const,
-      };
-      metadataModule.writeInterfaceConsent(dataDir, record);
-      metadataModule.writeSession(dataDir, {
-        id: "api-1",
-        project: "api",
-        branch: "feature/example",
-        worktreePath: "/fixture",
-        agent: "codex",
-        prompt: "fixture",
-        worktree: true,
-        tmuxSession: "fixture",
-        launchCommand: "fixture",
-        status: "running",
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      } satisfies SessionRecord);
-      const labels = {
-        approved: "Approve interface",
-        rejected: "Reject interface",
-        revoked: "Revoke interface approval",
-      };
-      const choices = (["approved", "rejected", "revoked"] as const).map((decision) => ({
-        token: `tok-${decision}`,
-        offerId: "consent",
-        sessionId: "api-1",
-        chatId: -1001,
-        messageThreadId: 370,
-        text: labels[decision],
-        value: decision,
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        interfaceConsent: { challenge: record.challenge, decision },
-      }));
       writeTelegramBindings(dataDir, "api", "telegram", [
         { chatId: -1001, messageThreadId: 370, sessionId: "api-1" },
       ]);
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: -1001,
-        choices,
-        keepInterfaceConsent: false,
-      });
-      const policy = vi
-        .spyOn(consentModule, "consentPolicy")
-        .mockResolvedValue({ repositories: ["owner/repo"], approverUserId: 123 });
-      const branch = vi
-        .spyOn(workspaceModule, "readCurrentBranch")
-        .mockResolvedValue("feature/example");
-      const reconcile = vi
-        .spyOn(consentModule, "reconcileInterfaceConsent")
-        .mockResolvedValue(undefined);
-      const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
-        config: { allowedUsers },
-      });
-      const markup = {
-        inline_keyboard: choices.map((choice) => [
-          { text: choice.text, callback_data: `spur_choice:${choice.token}` },
-        ]),
+      const offer = (entries: (Binding & { token: string; text: string; value: string })[]) => {
+        const choices = entries.map((entry) => ({
+          offerId: "offer",
+          sessionId: "api-1",
+          chatId: -1001,
+          messageThreadId: 370,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          ...entry,
+        }));
+        writeTelegramOffer(dataDir, "api", "telegram", {
+          sessionId: "api-1",
+          chatId: -1001,
+          choices,
+          keepInterfaceConsent: false,
+        });
+        return {
+          inline_keyboard: choices.map((choice) => [
+            { text: choice.text, callback_data: `spur_choice:${choice.token}` },
+          ]),
+        };
       };
-      const click = (userId: number) => ({
+      const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), { answerRequest });
+      const click = (token: string, markup: ReturnType<typeof offer>) => ({
         callbackQuery: {
-          data: "spur_choice:tok-approved",
-          from: { id: userId },
+          data: `spur_choice:${token}`,
+          from: { id: 123 },
           message: {
             message_id: 90,
             message_thread_id: 370,
             is_topic_message: true as const,
-            text: "Approve?\n\nInterface approval · owner/repo",
+            text: "needs input",
             chat: { id: -1001 },
             reply_markup: markup,
           },
@@ -1347,156 +1046,120 @@ describe("telegramSourceModule", () => {
       });
       const rejections = () =>
         readEventLog(dataDir).filter((entry) => entry.event === "source.telegram.choice_rejected");
-      return {
-        dataDir,
-        record,
-        bot: required(bot),
-        emit,
-        policy,
-        branch,
-        reconcile,
-        markup,
-        click,
-        rejections,
-      };
+      return { dataDir, bot: required(bot), emit, answerRequest, offer, click, rejections };
     }
 
-    it("approves a forum-topic click with Sending before any lookup, then Selected", async () => {
-      const { dataDir, bot, emit, policy, branch, reconcile, click } = await approvalFixture();
-      const ctx = click(123);
+    const consentOffer = (challenge: string) =>
+      (["approved", "rejected", "revoked"] as const).map((decision) => ({
+        token: `tok-${decision}`,
+        text: decision,
+        value: decision,
+        interfaceConsent: { challenge, decision },
+      }));
+
+    it("answers interface consent through the daemon answer path, no agent message", async () => {
+      const { dataDir, bot, emit, answerRequest, offer, click } = await requestFixture();
+      const ctx = click("tok-approved", offer(consentOffer("chal-1")));
 
       await bot.emitCallback(ctx);
 
       expect(ctx.editMessageReplyMarkup.mock.calls).toEqual([
-        [sendingRow("Sending: Approve interface…", "tok-approved")],
-        [sendingRow("Selected: Approve interface", "tok-approved")],
+        [sendingRow("Sending: approved…", "tok-approved")],
+        [sendingRow("Selected: approved", "tok-approved")],
       ]);
-      expect(ctx.editMessageText).not.toHaveBeenCalled();
       expect(ctx.answerCallbackQuery).toHaveBeenCalledOnce();
-      expect(ctx.answerCallbackQuery).toHaveBeenCalledWith("Sent: Approve interface");
-      const sendingAt = ctx.editMessageReplyMarkup.mock.invocationCallOrder[0] ?? Infinity;
-      expect(sendingAt).toBeLessThan(policy.mock.invocationCallOrder[0] ?? 0);
-      expect(sendingAt).toBeLessThan(branch.mock.invocationCallOrder[0] ?? 0);
-      expect(ctx.answerCallbackQuery.mock.invocationCallOrder[0]).toBeLessThan(
-        reconcile.mock.invocationCallOrder[0] ?? 0,
-      );
-      expect(metadataModule.readInterfaceConsent(dataDir, "api-1")?.decision).toBe("approved");
-      expect(emit).toHaveBeenCalledOnce();
-      expect(emit).toHaveBeenCalledWith(
-        "telegram:message",
-        expect.objectContaining({ sessionId: "api-1", messageThreadId: 370, text: "approved" }),
-      );
-      expect(findTelegramChoice(dataDir, "api", "telegram", "tok-approved", -1001)).toBeNull();
+      expect(ctx.answerCallbackQuery).toHaveBeenCalledWith("Sent: approved");
+      expect(answerRequest).toHaveBeenCalledWith("api-1", {
+        kind: "consent_decision",
+        challenge: "chal-1",
+        decision: "approved",
+      });
+      expect(emit).not.toHaveBeenCalled();
+      expect(readTelegramReplyTarget(dataDir, "api-1")?.lastInboundAt).toBeUndefined();
+      expect(findTelegramChoice(dataDir, "api", "telegram", "tok-rejected", -1001)).toBeNull();
 
       // Replaying the spent button changes nothing.
-      const replay = click(123);
+      const replay = click("tok-approved", offer([]));
       await bot.emitCallback(replay);
       expect(replay.answerCallbackQuery).toHaveBeenCalledWith({
         text: "This choice is no longer active.",
         show_alert: true,
       });
-      expect(replay.editMessageReplyMarkup).not.toHaveBeenCalled();
-      expect(emit).toHaveBeenCalledOnce();
-      expect(reconcile).toHaveBeenCalledOnce();
-      expect(metadataModule.readInterfaceConsent(dataDir, "api-1")?.decision).toBe("approved");
+      expect(answerRequest).toHaveBeenCalledOnce();
     });
 
-    it("restores the keyboard and names the approver for a non-approver click", async () => {
-      const { dataDir, record, bot, emit, markup, click, rejections } = await approvalFixture([
-        123, 456,
+    it("answers a declared question option and a Claude menu option", async () => {
+      const { bot, emit, answerRequest, offer, click } = await requestFixture();
+      await bot.emitCallback(
+        click(
+          "tok-yes",
+          offer([{ token: "tok-yes", text: "Yes", value: "yes", requestId: "req-1" }]),
+        ),
+      );
+      await bot.emitCallback(
+        click(
+          "tok-menu",
+          offer([
+            {
+              token: "tok-menu",
+              text: "Later",
+              value: "Later",
+              menu: { id: "tu_1", optionIndex: 1 },
+            },
+          ]),
+        ),
+      );
+
+      expect(answerRequest.mock.calls).toEqual([
+        ["api-1", { kind: "option", requestId: "req-1", value: "yes" }],
+        ["api-1", { kind: "menu", menuId: "tu_1", optionIndex: 1 }],
       ]);
-      const ctx = click(456);
+      expect(emit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [new RequestSupersededError("gone"), "Question already answered.", "answered"],
+      [
+        new consentModule.ConsentRejectedError("decided", "decided"),
+        "This interface approval is already decided.",
+        "decided",
+      ],
+      [new Error("pane gone"), "Delivery failed, send it as a message.", "delivery-failed"],
+    ] as const)(
+      "clears the spent keyboard and alerts when the answer fails: %s",
+      async (error, alert, reason) => {
+        const { bot, emit, offer, click, rejections } = await requestFixture(
+          vi.fn(async () => {
+            throw error;
+          }),
+        );
+        const ctx = click(
+          "tok-yes",
+          offer([{ token: "tok-yes", text: "Yes", value: "yes", requestId: "req-1" }]),
+        );
+
+        await bot.emitCallback(ctx);
+
+        expect(ctx.editMessageReplyMarkup).toHaveBeenLastCalledWith({
+          reply_markup: { inline_keyboard: [] },
+        });
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: alert, show_alert: true });
+        expect(emit).not.toHaveBeenCalled();
+        expect(rejections().map((entry) => entry.details?.reason)).toEqual([reason]);
+      },
+    );
+
+    it("retires a Revoke button of an older consent offer without answering", async () => {
+      const { bot, answerRequest, offer, click } = await requestFixture();
+      const ctx = click("tok-revoked", offer(consentOffer("chal-1")));
 
       await bot.emitCallback(ctx);
 
-      expect(ctx.editMessageReplyMarkup.mock.calls).toEqual([
-        [sendingRow("Sending: Approve interface…", "tok-approved")],
-        [{ reply_markup: markup }],
-      ]);
-      expect(ctx.answerCallbackQuery).toHaveBeenCalledOnce();
+      expect(answerRequest).not.toHaveBeenCalled();
       expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
-        text: "Only the designated approver can decide this interface approval.",
+        text: "This choice is no longer active.",
         show_alert: true,
       });
-      expect(metadataModule.readInterfaceConsent(dataDir, "api-1")?.decision).toBe("pending");
-      expect(findTelegramChoice(dataDir, "api", "telegram", "tok-approved", -1001)).not.toBeNull();
-      expect(emit).not.toHaveBeenCalled();
-      const logged = rejections();
-      expect(logged.map((entry) => entry.details)).toEqual([
-        { reason: "not-approver", chatId: -1001, userId: 456, consent: true },
-      ]);
-      const serialized = JSON.stringify(logged);
-      for (const secret of ["Approve", "tok-approved", record.challenge])
-        expect(serialized).not.toContain(secret);
-    });
-
-    it("approves after a buttonless follow-up reply of the same session", async () => {
-      const { dataDir, bot, emit, click } = await approvalFixture();
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: -1001,
-        choices: [],
-        keepInterfaceConsent: true,
-      });
-
-      await bot.emitCallback(click(123));
-
-      expect(metadataModule.readInterfaceConsent(dataDir, "api-1")?.decision).toBe("approved");
-      expect(emit).toHaveBeenCalledOnce();
-    });
-
-    it("empties the spent keyboard when recording the decision fails after the take", async () => {
-      const { dataDir, bot, emit, markup, click, rejections } = await approvalFixture();
-      vi.spyOn(metadataModule, "writeInterfaceConsent").mockImplementationOnce(() => {
-        throw new Error("disk full");
-      });
-      const ctx = click(123);
-
-      await bot.emitCallback(ctx);
-
-      expect(ctx.editMessageReplyMarkup).toHaveBeenLastCalledWith({
-        reply_markup: { inline_keyboard: [] },
-      });
-      expect(ctx.editMessageReplyMarkup).not.toHaveBeenCalledWith({ reply_markup: markup });
-      expect(ctx.answerCallbackQuery).toHaveBeenCalledOnce();
-      expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
-        text: "Choice failed. Try again.",
-        show_alert: true,
-      });
-      expect(emit).not.toHaveBeenCalled();
-      expect(findTelegramChoice(dataDir, "api", "telegram", "tok-approved", -1001)).toBeNull();
-      expect(rejections().map((entry) => entry.details?.reason)).toEqual(["internal"]);
-    });
-
-    it("leaves the keyboard alone on rejection when the Sending edit failed", async () => {
-      const { bot, click, rejections } = await approvalFixture([123, 456]);
-      const ctx = click(456);
-      ctx.editMessageReplyMarkup.mockRejectedValueOnce(new Error("message is not modified"));
-
-      await bot.emitCallback(ctx);
-
-      expect(ctx.editMessageReplyMarkup).toHaveBeenCalledOnce();
-      expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
-        text: "Only the designated approver can decide this interface approval.",
-        show_alert: true,
-      });
-      expect(rejections().map((entry) => entry.details?.reason)).toEqual(["not-approver"]);
-    });
-
-    it("aborts consent approval if the session becomes terminal while reading current branch", async () => {
-      const { dataDir, bot, emit, reconcile, click } = await approvalFixture();
-      vi.spyOn(workspaceModule, "readCurrentBranch").mockImplementation(async () => {
-        writeTelegramBindings(dataDir, "api", "telegram", []);
-        return "feature/example";
-      });
-      const ctx = click(123);
-
-      await bot.emitCallback(ctx);
-
-      expect(metadataModule.readInterfaceConsent(dataDir, "api-1")?.decision).toBe("pending");
-      expect(reconcile).not.toHaveBeenCalled();
-      expect(emit).not.toHaveBeenCalled();
-      expect(findTelegramChoice(dataDir, "api", "telegram", "tok-approved", -1001)).not.toBeNull();
     });
   });
 
@@ -4376,6 +4039,61 @@ describe("telegramSourceModule", () => {
     expect(textCtx.reply).toHaveBeenCalledTimes(1);
     expect(textCtx.reply).toHaveBeenCalledWith("Received. Delivering to api-1...");
     expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, expected);
+  });
+
+  it("answers a pending question with a typed reply and posts no placeholder", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const listSessions = vi
+      .fn()
+      .mockResolvedValue([
+        { id: "api-1", project: "api", agent: "codex", state: "needs_input", requestId: "req-1" },
+      ]);
+    const answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {});
+    const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      listSessions,
+      answerRequest,
+    });
+    await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+    const textCtx = telegramContext({ text: " ship it " });
+    textCtx.reply.mockResolvedValueOnce({ message_id: 77 });
+
+    await required(bot).emitText(textCtx);
+
+    expect(answerRequest).toHaveBeenCalledWith("api-1", {
+      kind: "text",
+      requestId: "req-1",
+      text: "ship it",
+    });
+    expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, "Answer sent.");
+    expect(emit).not.toHaveBeenCalled();
+    expect(readTelegramReplyTarget(dataDir, "api-1")?.lastInboundAt).toBeUndefined();
+  });
+
+  it("delivers a typed reply as a message when the question was answered elsewhere", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const listSessions = vi
+      .fn()
+      .mockResolvedValue([
+        { id: "api-1", project: "api", agent: "codex", state: "waiting", requestId: "req-1" },
+      ]);
+    const answerRequest = vi.fn(async () => {
+      throw new RequestSupersededError("gone");
+    });
+    const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      listSessions,
+      answerRequest,
+    });
+    await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+
+    await required(bot).emitText(telegramContext({ text: "ship it" }));
+
+    expect(answerRequest).toHaveBeenCalledOnce();
+    expect(emit).toHaveBeenCalledWith(
+      "telegram:message",
+      expect.objectContaining({ sessionId: "api-1", text: "ship it" }),
+    );
   });
 
   it("keeps the canonical placeholder when a foreign-chat reply is redirected", async () => {

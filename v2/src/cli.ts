@@ -24,7 +24,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readJson } from "./github-app.js";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface as createPromptInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -556,17 +556,28 @@ function renderSourceReplyResponse(response: SourceReplyResponse): string {
 }
 
 /** `<label>` or `<label>=<value>`; the value defaults to the label. */
-function parseButtonOption(
-  raw: string,
-  previous: SourceReplyButton[] | undefined,
-): SourceReplyButton[] {
-  const separator = raw.indexOf("=");
-  const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
-  const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
-  if (!text || !value) {
-    throw new Error("--button takes <label> or <label>=<value>");
-  }
-  return [...(previous ?? []), { text, value }];
+function choiceFlag(
+  flag: "--button" | "--option",
+): (raw: string, previous: SourceReplyButton[] | undefined) => SourceReplyButton[] {
+  return (raw, previous) => {
+    const separator = raw.indexOf("=");
+    const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
+    const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
+    if (!text || !value) {
+      throw new Error(`${flag} takes <label> or <label>=<value>`);
+    }
+    return [...(previous ?? []), { text, value }];
+  };
+}
+
+/** An image path under $SPUR_SESSION_ARTIFACTS_DIR as an artifact-relative id. */
+function requestImageId(path: string): string {
+  const root = process.env["SPUR_SESSION_ARTIFACTS_DIR"]?.trim();
+  if (!root) throw new Error("--image requires SPUR_SESSION_ARTIFACTS_DIR");
+  const id = relative(resolve(root), resolve(path));
+  if (!id || id.startsWith("..") || isAbsolute(id))
+    throw new Error(`--image must be under $SPUR_SESSION_ARTIFACTS_DIR: ${path}`);
+  return id.split(sep).join("/");
 }
 
 function renderSourcePollEnableResponse(response: SourcePollEnableResponse): string {
@@ -4241,10 +4252,29 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("[state]", "Task outcome: completed, needs_input, or clear")
     .requiredOption("--session <id>", "Session id")
     .option("--revision <integer>", "Revision retained at task start")
+    .option("--question <text>", "needs_input only: question a human answers")
+    .option(
+      "--option <label[=value]>",
+      "Answer button for --question; repeatable. The value defaults to the label.",
+      choiceFlag("--option"),
+    )
+    .option(
+      "--image <path>",
+      "Image under $SPUR_SESSION_ARTIFACTS_DIR shown with --question; repeatable",
+      (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
+    )
+    .option(
+      "--request-interface-approval <manifest-file>",
+      "With --question as summary: ask for Approve/Reject of an interface manifest",
+    )
     .option("--json", "Print raw JSON")
     .action(async (state: string | undefined, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const path = `/sessions/${encodeURIComponent(options.session as string)}/task-status`;
+      const images = (options.image as string[] | undefined)?.map(requestImageId);
+      const manifestFile = options.requestInterfaceApproval as string | undefined;
+      const interfaceManifest =
+        manifestFile === undefined ? undefined : await readJson(manifestFile);
       const view =
         state === undefined
           ? await getJson<TaskStatusView>(cliEntrypoint, path, configPath)
@@ -4255,12 +4285,73 @@ export function createProgram(cliEntrypoint: string): Command {
                 state,
                 revision: options.revision === undefined ? undefined : Number(options.revision),
                 agentLaunchId: process.env["SPUR_AGENT_LAUNCH_ID"],
+                ...(options.question !== undefined ? { question: options.question } : {}),
+                ...(options.option ? { options: options.option } : {}),
+                ...(images ? { images } : {}),
+                ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
               }),
               configPath,
             );
       if (options.json) printJson(view);
-      else writeStdout(`revision ${view.revision}${view.state ? ` ${view.state}` : ""}\n`);
+      else
+        writeStdout(
+          `revision ${view.revision}${view.state ? ` ${view.state}` : ""}${view.request ? ` request ${view.request.id}` : ""}\n`,
+        );
     });
+
+  program
+    .command("answer")
+    .description("Answer the session's pending question, Claude menu or interface approval.")
+    .argument("[text...]", "Free-text answer to a question")
+    .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option(
+      "--option <value>",
+      "Question option value, menu option label, or approved/rejected for interface approval",
+    )
+    .option("--json", "Print raw JSON")
+    .action(
+      async (
+        words: string[],
+        options: { session?: string; option?: string; json?: boolean },
+        command: Command,
+      ) => {
+        const configPath = prepareInstanceConfig(command.parent as Command).configPath;
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("answer requires --session or SPUR_SESSION");
+        const text = words.join(" ").trim();
+        if ((options.option === undefined) === !text)
+          throw new Error("answer takes either text or --option <value>");
+        const path = `/sessions/${encodeURIComponent(sessionId)}`;
+        const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+        if (!request) throw new Error(`No pending question for ${sessionId}`);
+        const option = options.option;
+        let body: Record<string, string | number>;
+        if (request.kind === "question") {
+          body =
+            option !== undefined
+              ? { requestId: request.id, value: option }
+              : { requestId: request.id, text };
+        } else if (option === undefined) {
+          throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
+        } else if (request.kind === "menu") {
+          const match = request.options.find((entry) => entry.text === option);
+          if (!match) throw new Error(`No menu option labeled ${option}`);
+          body = { menuId: request.id, optionIndex: match.index };
+        } else {
+          if (option !== "approved" && option !== "rejected")
+            throw new Error("Interface approval takes --option approved or --option rejected");
+          body = { challenge: request.id, decision: option };
+        }
+        const result = await postJson<{ ok: true }>(
+          cliEntrypoint,
+          `${path}/answer`,
+          body,
+          configPath,
+        );
+        if (options.json) printJson(result);
+        else writeStdout(`Answered ${request.kind} for ${sessionId}\n`);
+      },
+    );
 
   const todoCommand = program
     .command("todo")
@@ -5865,13 +5956,9 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<message...>", "Message to send")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .option(
-      "--request-interface-approval <manifest-file>",
-      "Request designated human approval of a semantic interface manifest",
-    )
-    .option(
       "--button <label[=value]>",
       "Inline choice button; repeatable. A click arrives as a user message carrying the value.",
-      parseButtonOption,
+      choiceFlag("--button"),
     )
     .option(
       "--image <path>",
@@ -5887,7 +5974,6 @@ export function createProgram(cliEntrypoint: string): Command {
           json?: boolean;
           button?: SourceReplyButton[];
           image?: string[];
-          requestInterfaceApproval?: string;
         },
         command: Command,
       ) => {
@@ -5908,9 +5994,6 @@ export function createProgram(cliEntrypoint: string): Command {
         const payload: SourceReplyRequest = {
           message: messageParts.join(" "),
           ...(buttons.length > 0 ? { buttons } : {}),
-          ...(options.requestInterfaceApproval
-            ? { requestInterfaceApproval: await readJson(options.requestInterfaceApproval) }
-            : {}),
           ...(images.length > 0 ? { images } : {}),
         };
         await outputResult({

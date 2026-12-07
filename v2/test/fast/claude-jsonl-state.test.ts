@@ -20,6 +20,7 @@ import {
   MAX_RETAINED_CONVERSATION_ENTRIES,
   parseConversationBatch,
   parseJsonlRecord,
+  pendingClaudeMenu,
   readClaudeConversationTail,
   readClaudeJsonlState,
   readClaudeTranscriptEntries,
@@ -563,6 +564,60 @@ describe("Claude authentication", () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("pendingClaudeMenu", () => {
+  const TS = 1_700_000_000_000;
+  const ask = (question: Record<string, unknown>, questions = [question]) =>
+    parseJsonlRecord(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "toolu_menu", name: "AskUserQuestion", input: { questions } },
+          ],
+        },
+      }),
+      TS,
+    ) as ParsedRecord;
+  const single = {
+    header: "Deploy",
+    question: "Deploy now?",
+    options: [{ label: "Yes" }, { label: "Later" }],
+  };
+
+  it("returns the single-select menu the trailing record waits on", () => {
+    expect(pendingClaudeMenu([ask(single)])).toEqual({
+      id: "toolu_menu",
+      question: "Deploy now?",
+      options: [
+        { text: "Yes", index: 0 },
+        { text: "Later", index: 1 },
+      ],
+    });
+  });
+
+  it("offers no menu for multi-select, two questions, or nine options", () => {
+    expect(pendingClaudeMenu([ask({ ...single, multiSelect: true })])).toBeUndefined();
+    expect(pendingClaudeMenu([ask(single, [single, single])])).toBeUndefined();
+    const nine = Array.from({ length: 9 }, (_, index) => ({ label: `o${index}` }));
+    expect(pendingClaudeMenu([ask({ ...single, options: nine })])).toBeUndefined();
+  });
+
+  it("offers no menu once a later record follows", () => {
+    const answered = parseJsonlRecord(
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_menu", content: "Yes" }],
+        },
+      }),
+      TS,
+    ) as ParsedRecord;
+    expect(pendingClaudeMenu([ask(single), answered])).toBeUndefined();
   });
 });
 

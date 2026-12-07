@@ -783,6 +783,7 @@ async function loadTriggersModule() {
       sessionService.deliver = async (sessionId, message, options) =>
         deps.sessionService.deliver(sessionId, message, {
           ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
+          ...(options?.dismissNativePrompt ? { dismissNativePrompt: true } : {}),
         });
       const controller = module.startConfiguredTriggers({
         ...deps,
@@ -4823,6 +4824,8 @@ describe("startConfiguredTriggers", () => {
         status: "running",
         state: "needs_input",
         stateSource,
+        // A non-interactive batch never dismisses a native prompt.
+        nativePrompt: "codex_mcp_permission",
         lastActivityAt: staleActivity(),
         workspaceExists: true,
       });
@@ -8017,6 +8020,41 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledWith("api-1", expect.stringContaining("hello there"), {
           interrupt: false,
         });
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it.each([
+      {
+        name: "cancels a codex MCP dialog before delivering",
+        session: { stateSource: "pane", nativePrompt: "codex_mcp_permission" },
+        options: { interrupt: false, dismissNativePrompt: true },
+      },
+      {
+        name: "delivers on a declared needs_input without dismissing",
+        session: { stateSource: "task_status" },
+        options: { interrupt: false },
+      },
+      { name: "holds on a detected claude needs_input", session: { stateSource: "jsonl" } },
+    ])("telegram on needs_input: $name", async ({ session, options }) => {
+      const getMock = vi
+        .fn()
+        .mockResolvedValue({ ...waitingSession(staleActivity(), "needs_input"), ...session });
+      const { bus, controller, deliverMock } = await startTelegram(getMock);
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(12_000);
+        if (options) {
+          expect(deliverMock).toHaveBeenCalledExactlyOnceWith(
+            "api-1",
+            expect.stringContaining("hello there"),
+            options,
+          );
+        } else {
+          expect(deliverMock).not.toHaveBeenCalled();
+          expect(readPendingSendBatchesMock().size).toBe(1);
+        }
       } finally {
         await controller.stop();
       }

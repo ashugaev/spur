@@ -560,7 +560,19 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   if (!value || typeof value !== "object") return false;
   const choice = value as Partial<TelegramChoice>;
   const purpose = (value as Record<string, unknown>).interfaceConsent;
+  const menu = (value as Record<string, unknown>).menu;
+  const bindings = [purpose, choice.requestId, menu].filter((entry) => entry !== undefined);
   return (
+    bindings.length <= 1 &&
+    (choice.requestId === undefined ||
+      (typeof choice.requestId === "string" && choice.requestId.length > 0)) &&
+    (menu === undefined ||
+      (isRecord(menu) &&
+        typeof menu.id === "string" &&
+        menu.id.length > 0 &&
+        typeof menu.optionIndex === "number" &&
+        Number.isSafeInteger(menu.optionIndex) &&
+        menu.optionIndex >= 0)) &&
     typeof choice.token === "string" &&
     choice.token.length > 0 &&
     typeof choice.offerId === "string" &&
@@ -3213,8 +3225,9 @@ function writeTelegramChoices(
  * Records one offer for a session in a chat, retiring that session's previous
  * offer there. Empty `choices` retires without recording: two live questions
  * would let a click answer the wrong one, since the reply carries the value
- * alone. `keepInterfaceConsent` spares interface-approval choices: their click
- * is bound to a challenge, not to the latest question.
+ * alone. `keepInterfaceConsent` spares request-bound choices (interface approval,
+ * declared question, Claude menu): their click is bound to that request, not to
+ * the latest question.
  */
 export function writeTelegramOffer(
   dataDir: string,
@@ -3231,9 +3244,31 @@ export function writeTelegramOffer(
     (choice) =>
       choice.sessionId !== offer.sessionId ||
       choice.chatId !== offer.chatId ||
-      (offer.keepInterfaceConsent && choice.interfaceConsent !== undefined),
+      (offer.keepInterfaceConsent &&
+        (choice.interfaceConsent !== undefined ||
+          choice.requestId !== undefined ||
+          choice.menu !== undefined)),
   );
   writeTelegramChoices(dataDir, projectId, sourceId, [...kept, ...offer.choices]);
+}
+
+/** Retires only the choices bound to one answered request (question id or menu id). */
+export function retireTelegramRequestChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  requestId: string,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) =>
+      choice.sessionId !== sessionId ||
+      (choice.requestId !== requestId &&
+        choice.menu?.id !== requestId &&
+        choice.interfaceConsent?.challenge !== requestId),
+  );
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }
 
 /** Looks up one pending choice without consuming it. */

@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as RuntimeTmuxModule from "../../src/runtime-tmux.js";
 
@@ -86,6 +89,92 @@ describe("task-status CLI", () => {
   ])("rejects a missing/invalid revision before sending $options", async ({ options }) => {
     vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
     await expect(run("needs_input", ...options)).rejects.toThrow("revision");
+    expect(postJsonMock).not.toHaveBeenCalled();
+  });
+
+  it("posts a question with options and artifact-relative images", async () => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    vi.stubEnv("SPUR_SESSION_ARTIFACTS_DIR", "/tmp/artifacts/api-1");
+    postJsonMock.mockResolvedValue({ revision: 3, state: "needs_input" });
+    await run(
+      "needs_input",
+      "--revision",
+      "3",
+      "--question",
+      "Ship it?",
+      "--option",
+      "Yes=yes",
+      "--option",
+      "Later",
+      "--image",
+      "/tmp/artifacts/api-1/shots/a.png",
+    );
+    expect(postJsonMock).toHaveBeenCalledWith(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/task-status",
+      {
+        state: "needs_input",
+        revision: 3,
+        agentLaunchId: "launch-a",
+        question: "Ship it?",
+        options: [
+          { text: "Yes", value: "yes" },
+          { text: "Later", value: "Later" },
+        ],
+        images: ["shots/a.png"],
+      },
+      "/tmp/task-status.yaml",
+    );
+  });
+
+  it("rejects an image outside the artifacts dir before sending", async () => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    vi.stubEnv("SPUR_SESSION_ARTIFACTS_DIR", "/tmp/artifacts/api-1");
+    await expect(
+      run("needs_input", "--revision", "3", "--question", "Q", "--image", "/tmp/elsewhere.png"),
+    ).rejects.toThrow("SPUR_SESSION_ARTIFACTS_DIR");
+    expect(postJsonMock).not.toHaveBeenCalled();
+  });
+
+  it("posts an interface approval request with its summary", async () => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    const directory = await mkdtemp(join(tmpdir(), "spur-interface-cli-"));
+    const path = join(directory, "manifest.json");
+    const manifest = { version: 1, repository: "owner/repo", baseBranch: "main", surfaces: [] };
+    postJsonMock.mockResolvedValue({ revision: 3, state: "needs_input" });
+    try {
+      await writeFile(path, JSON.stringify(manifest));
+      await run(
+        "needs_input",
+        "--revision",
+        "3",
+        "--question",
+        "Adds spur answer",
+        "--request-interface-approval",
+        path,
+      );
+      expect(postJsonMock).toHaveBeenCalledWith(
+        "/tmp/dist/cli.js",
+        "/sessions/api-1/task-status",
+        {
+          state: "needs_input",
+          revision: 3,
+          agentLaunchId: "launch-a",
+          question: "Adds spur answer",
+          interfaceManifest: manifest,
+        },
+        "/tmp/task-status.yaml",
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a question on a completed declaration", async () => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    await expect(run("completed", "--revision", "3", "--question", "Q")).rejects.toThrow(
+      "needs_input",
+    );
     expect(postJsonMock).not.toHaveBeenCalled();
   });
 });

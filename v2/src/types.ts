@@ -71,6 +71,8 @@ export interface TaskStatusRequest {
   options?: SourceReplyButton[];
   /** Artifact-relative image ids. */
   images?: string[];
+  /** Interface manifest: the question becomes an Approve/Reject interface consent request. */
+  interfaceManifest?: unknown;
 }
 
 export interface SessionStateTransition {
@@ -509,7 +511,12 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
+  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
+  /** Declared question id; a click answers it with `value`. */
+  requestId?: string;
+  /** Claude menu; a click selects `optionIndex`. */
+  menu?: { id: string; optionIndex: number };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */
@@ -1612,6 +1619,10 @@ export interface SessionView extends Omit<
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  /** Pending question, Claude menu or interface consent the session waits on. */
+  request?: SessionRequestView;
+  /** Detected native dialog a human message cancels before delivery. */
+  nativePrompt?: "codex_mcp_permission";
   stateHistory?: SessionStateTransition[];
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
@@ -1684,6 +1695,8 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  request?: SessionRequestView;
+  nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
   slots?: SessionSlots;
@@ -1900,7 +1913,6 @@ export interface SourceReplyButton {
 export interface SourceReplyRequest {
   message: string;
   buttons?: SourceReplyButton[];
-  requestInterfaceApproval?: unknown;
   images?: SendMessageAttachment[];
 }
 

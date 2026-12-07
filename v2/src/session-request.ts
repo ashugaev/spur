@@ -32,10 +32,8 @@ export type HttpRequestAnswer =
   | { kind: "text"; requestId: string; text: string }
   | { kind: "consent_decision"; challenge: string; decision: "approved" | "rejected" };
 
-/** One service answer path. `consent` is in-process only: Telegram already recorded it. */
-export type RequestAnswer =
-  | Exclude<HttpRequestAnswer, { kind: "native" } | { kind: "consent_decision" }>
-  | { kind: "consent"; challenge: string; decision: ConsentDecision };
+/** One service answer path for every source (Telegram, web UI, CLI, MCP). */
+export type RequestAnswer = Exclude<HttpRequestAnswer, { kind: "native" }>;
 
 export type AttentionKind = "needs_input" | "error" | "rate_limited";
 
@@ -62,7 +60,6 @@ export class InvalidRequestAnswerError extends Error {
   readonly statusCode = 400;
   readonly code = "invalid_answer";
 }
-
 export const MAX_REQUEST_QUESTION = 500;
 export const MAX_REQUEST_ANSWER_TEXT = 4000;
 export const MAX_CHOICE_OPTIONS = 8;
@@ -212,14 +209,23 @@ export function parseImages<T>(
 export function parseRequestDeclaration(
   value: Record<string, unknown>,
   fail: Fail,
-): { question: string; options: SourceReplyButton[]; images: string[] } | undefined {
-  const { question, options, images } = value;
+):
+  | {
+      question: string;
+      options: SourceReplyButton[];
+      images: string[];
+      interfaceManifest?: unknown;
+    }
+  | undefined {
+  const { question, options, images, interfaceManifest } = value;
   if (question === undefined) {
-    if (options !== undefined || images !== undefined)
-      return fail("options and images require a question");
+    if (options !== undefined || images !== undefined || interfaceManifest !== undefined)
+      return fail("options, images and interfaceManifest require a question");
     return undefined;
   }
   if (value.state !== "needs_input") return fail("question requires state needs_input");
+  if (interfaceManifest !== undefined && options !== undefined)
+    return fail("interface approval owns its options");
   const text = typeof question === "string" ? question.trim() : "";
   if (!text || text.length > MAX_REQUEST_QUESTION)
     return fail(`question must be 1-${MAX_REQUEST_QUESTION} characters`);
@@ -229,7 +235,12 @@ export function parseRequestDeclaration(
     return fail(`images must hold at most ${MAX_REQUEST_IMAGES} entries`);
   if (!ids.every((id): id is string => typeof id === "string" && id.length > 0))
     return fail("images must be artifact ids");
-  return { question: text, options: parseChoiceOptions(options, fail), images: ids };
+  return {
+    question: text,
+    options: parseChoiceOptions(options, fail),
+    images: ids,
+    ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
+  };
 }
 
 /** Exactly one answer body shape, else InvalidRequestAnswerError. */

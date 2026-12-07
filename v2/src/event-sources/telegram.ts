@@ -2,8 +2,6 @@ import { run, type RunnerHandle } from "@grammyjs/runner";
 import { Bot, type Context } from "grammy";
 import { logSpurEvent } from "../event-log.js";
 import {
-  readInterfaceConsent,
-  writeInterfaceConsent,
   readSession,
   readTelegramBindings,
   readTelegramLastUpdateId,
@@ -40,17 +38,12 @@ import type {
 } from "./types.js";
 import { formatTelegramSessionLabel, telegramTopicIsDeleting } from "../telegram-source-state.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
+import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
-  ConsentRejectedError,
-  consentPolicy,
-  decideConsent,
-  reconcileInterfaceConsent,
-  repositoryOf,
-  type ConsentRejectReason,
-  type InterfaceConsent,
-} from "../review-interface-consent.js";
-import { workspaceIdOf } from "../session-desk.js";
-import { readCurrentBranch } from "../workspace.js";
+  MAX_REQUEST_ANSWER_TEXT,
+  RequestSupersededError,
+  type RequestAnswer,
+} from "../session-request.js";
 import {
   TelegramWorkbench,
   WORKBENCH_CALLBACK_PREFIX,
@@ -1515,6 +1508,8 @@ type ChoiceRejectReason =
   | "inactive"
   | "session-missing"
   | "session-inactive"
+  | "answered"
+  | "delivery-failed"
   | "internal";
 
 /** Alert per rejected click; every text stays under Telegram's 200-char answer limit. */
@@ -1522,12 +1517,12 @@ const CHOICE_REJECT_TEXT: Record<Exclude<ChoiceRejectReason, "session-inactive">
   inactive: "This choice is no longer active.",
   retired: "This choice is no longer active.",
   "session-missing": "Session is no longer active.",
-  "not-approver": "Only the designated approver can decide this interface approval.",
+  answered: "Question already answered.",
+  "delivery-failed": "Delivery failed, send it as a message.",
   expired: "This interface approval expired. Ask the agent to request it again.",
   decided: "This interface approval is already decided.",
   superseded: "A newer interface approval replaced this one.",
-  "not-delivered": "This interface approval was not delivered.",
-  "binding-mismatch": "This interface approval belongs to another chat or source.",
+  "binding-mismatch": "This interface approval belongs to another session.",
   "policy-unavailable": "Interface approval policy is unavailable or changed.",
   "policy-changed": "Interface approval policy is unavailable or changed.",
   "task-changed": "The session branch or workspace changed since approval was requested.",
@@ -1684,11 +1679,37 @@ async function handleAgentChoiceCallback(
     );
     return;
   }
-  const outcome = await claimAgentChoice(deps, pending, token, chatId, from.id, conversation).catch(
-    (error: unknown) =>
-      error instanceof ConsentRejectedError
-        ? choiceRejection(error.reason)
-        : choiceRejection("internal", error),
+  const answer = requestAnswerOf(pending);
+  if (answer !== undefined) {
+    // A request-bound click answers through the daemon's one answer path: no
+    // Telegram message reaches the agent, so no reply target is recorded.
+    const choice =
+      answer && deps.answerRequest
+        ? takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId)
+        : null;
+    if (!answer || !choice) {
+      await reject(choiceRejection("retired"), pending);
+      return;
+    }
+    try {
+      await deps.answerRequest?.(choice.sessionId, answer);
+    } catch (error) {
+      await reject(
+        error instanceof ConsentRejectedError
+          ? choiceRejection(error.reason)
+          : error instanceof RequestSupersededError
+            ? choiceRejection("answered")
+            : choiceRejection("delivery-failed", error),
+        pending,
+      );
+      return;
+    }
+    await answerChoice(ctx, deps, `Sent: ${choice.text}`);
+    await editChoiceMarkup(ctx, deps, singleChoiceButton(`Selected: ${choice.text}`, callbackData));
+    return;
+  }
+  const outcome = await claimAgentChoice(deps, pending, token, chatId).catch((error: unknown) =>
+    choiceRejection("internal", error),
   );
   if ("reason" in outcome) {
     await reject(outcome, pending);
@@ -1698,11 +1719,6 @@ async function handleAgentChoiceCallback(
   await answerChoice(ctx, deps, `Sent: ${choice.text}`);
   // Text and formatting stay; the spent keyboard shows the pick.
   await editChoiceMarkup(ctx, deps, singleChoiceButton(`Selected: ${choice.text}`, callbackData));
-  // Failed external publication keeps the durable outbox for the next lifecycle call.
-  if (choice.interfaceConsent)
-    await reconcileInterfaceConsent(deps.dataDir, choice.sessionId).catch(() => {
-      deps.logger.warn?.("Interface consent publication blocked; decision retained locally.");
-    });
   // The clicked message is the truth about the thread: an offer sent before a
   // forum topic existed carries none, and a stale one would strand the reply.
   const messageThreadId =
@@ -1731,8 +1747,6 @@ async function claimAgentChoice(
   pending: TelegramChoice,
   token: string,
   chatId: number,
-  actor: number,
-  conversation: TelegramConversation,
 ): Promise<TelegramChoice | ChoiceRejection> {
   const session = await findSession(deps, pending.sessionId);
   if (!session) return choiceRejection("session-missing");
@@ -1741,87 +1755,25 @@ async function claimAgentChoice(
       reason: "session-inactive",
       alert: `${formatTelegramSessionLabel(session.id, session.title?.trim() || undefined)} is not active.`,
     };
-  const decision = pending.interfaceConsent
-    ? await decideConsentClick(deps, pending.sessionId, token, chatId, actor, conversation)
-    : undefined;
   const choice = takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
   // Lost the race with a sibling click or a superseding reply.
   if (!choice) return choiceRejection("retired");
-  if (decision) writeInterfaceConsent(deps.dataDir, decision);
   return choice;
 }
 
-/** Re-validates policy and task binding of an approval click; throws a named rejection. */
-async function decideConsentClick(
-  deps: SourceStartDeps<TelegramSourceConfig>,
-  sessionId: string,
-  token: string,
-  chatId: number,
-  actor: number,
-  conversation: TelegramConversation,
-): Promise<InterfaceConsent> {
-  const policy = await consentPolicy(deps.config.allowedUsers).catch((error: unknown) => {
-    throw new ConsentRejectedError("policy-unavailable", errorText(error));
-  });
-  const record = readInterfaceConsent(deps.dataDir, sessionId);
-  if (
-    !record ||
-    policy.approverUserId !== record.approverUserId ||
-    !policy.repositories.includes(record.repository)
-  )
-    throw new ConsentRejectedError("policy-changed", "Interface approval policy changed");
-  const actualSession = readSession(deps.dataDir, sessionId);
-  if (
-    !actualSession ||
-    actualSession.project !== record.projectId ||
-    actualSession.branch !== record.branch ||
-    workspaceIdOf(actualSession) !== record.authority ||
-    (await readCurrentBranch(actualSession.worktreePath)) !== record.branch
-  )
-    throw new ConsentRejectedError("task-changed", "Interface approval task changed");
-  const relocated = readSession(deps.dataDir, sessionId);
-  if (
-    !relocated ||
-    relocated.project !== record.projectId ||
-    relocated.branch !== record.branch ||
-    workspaceIdOf(relocated) !== record.authority
-  )
-    throw new ConsentRejectedError("task-changed", "Interface approval task changed");
-  const validatedPath = relocated.worktreePath;
-  if (validatedPath !== actualSession.worktreePath) {
-    const [branch, repository] = await Promise.all([
-      readCurrentBranch(validatedPath),
-      repositoryOf(validatedPath),
-    ]);
-    if (branch !== record.branch || repository !== record.repository)
-      throw new ConsentRejectedError("task-changed", "Interface approval task changed");
+/**
+ * The daemon answer a request-bound choice gives, undefined for a plain
+ * `--button` choice, null for a retired Revoke button of an older offer.
+ */
+function requestAnswerOf(choice: TelegramChoice): RequestAnswer | null | undefined {
+  if (choice.interfaceConsent) {
+    const { challenge, decision } = choice.interfaceConsent;
+    return decision === "revoked" ? null : { kind: "consent_decision", challenge, decision };
   }
-  const active = findTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
-  const current = readInterfaceConsent(deps.dataDir, sessionId);
-  const currentSession = readSession(deps.dataDir, sessionId);
-  if (
-    !conversationIsCurrent(deps, sessionId, conversation) ||
-    !active?.interfaceConsent ||
-    !current ||
-    current.generation !== record.generation ||
-    current.challenge !== record.challenge ||
-    current.authority !== record.authority ||
-    !currentSession ||
-    currentSession.project !== record.projectId ||
-    currentSession.branch !== record.branch ||
-    currentSession.worktreePath !== validatedPath ||
-    workspaceIdOf(currentSession) !== record.authority
-  )
-    throw new ConsentRejectedError("superseded", "Interface approval superseded");
-  return decideConsent(current, {
-    session: sessionId,
-    sourceId: deps.sourceId,
-    projectId: deps.projectId,
-    chatId,
-    actor,
-    challenge: active.interfaceConsent.challenge,
-    decision: active.interfaceConsent.decision,
-  });
+  if (choice.requestId) return { kind: "option", requestId: choice.requestId, value: choice.value };
+  if (choice.menu)
+    return { kind: "menu", menuId: choice.menu.id, optionIndex: choice.menu.optionIndex };
+  return undefined;
 }
 
 async function handleTelegramText(
@@ -2261,6 +2213,31 @@ async function deliverRoutedPrompt(
     if (!preparedTarget || preparedTarget.inactive) {
       await ctx.reply("Agent is not active. Message not delivered.");
       return;
+    }
+  }
+  // A typed reply to a pending question is its answer, through the daemon's one
+  // answer path; answered elsewhere meanwhile, it falls through as a message.
+  const answerText = text.trim();
+  if (
+    session.requestId &&
+    deps.answerRequest &&
+    answerText &&
+    answerText.length <= MAX_REQUEST_ANSWER_TEXT
+  ) {
+    try {
+      await deps.answerRequest(session.id, {
+        kind: "text",
+        requestId: session.requestId,
+        text: answerText,
+      });
+      if (current()) await editOrReply(ctx, message.chat.id, ackMessageId, "Answer sent.");
+      return;
+    } catch (error) {
+      if (!(error instanceof RequestSupersededError)) {
+        if (current())
+          await ctx.reply(`Answer failed: ${redactedErrorText(deps, error)}. Send it again.`);
+        return;
+      }
     }
   }
   let statusMessageId: number | undefined;

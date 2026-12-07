@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import type { RequestAnswer } from "../session-request.js";
 import {
   isStaleParked,
   type AgentName,
@@ -37,6 +38,8 @@ export interface SourceSessionListItem {
   title?: string;
   /** Present when a message sent to this session would be dropped (stopped, error, killed). */
   inactive?: true;
+  /** Pending declared question; a typed reply answers it. */
+  requestId?: string;
 }
 
 export interface SourceSpawnSessionRequest {
@@ -109,6 +112,8 @@ export interface SourceStartDeps<TConfig extends SourceConfig = SourceConfig> {
     sessionId: string,
     request: Pick<SendMessageRequest, "message" | "attachments">,
   ): Promise<string>;
+  /** The daemon's one answer path; every source answers through it. */
+  answerRequest?(sessionId: string, answer: RequestAnswer): Promise<void>;
   /**
    * Every configured, non-shepherd project this daemon knows about — the
    * spawnable-project list for a source's own project picker. Filtered at

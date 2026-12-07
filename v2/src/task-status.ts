@@ -51,6 +51,9 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
           question: request.question,
           ...(request.options.length > 0 ? { options: request.options } : {}),
           ...(request.images.length > 0 ? { images: request.images } : {}),
+          ...(request.interfaceManifest !== undefined
+            ? { interfaceManifest: request.interfaceManifest }
+            : {}),
         }
       : {}),
   };
@@ -62,7 +65,15 @@ function normalizeQuestionRequest(value: unknown): QuestionRequest | undefined {
     const parsed = parseRequestDeclaration({ state: "needs_input", ...value }, (message): never => {
       throw new Error(message);
     });
-    return parsed && { id: value.id, ...parsed };
+    return (
+      parsed &&
+      parsed.interfaceManifest === undefined && {
+        id: value.id,
+        question: parsed.question,
+        options: parsed.options,
+        images: parsed.images,
+      }
+    );
   } catch {
     return undefined;
   }
