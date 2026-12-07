@@ -44,8 +44,13 @@ type registerParams struct {
 	SessionID string   `json:"sessionId"`
 	Provider  provider `json:"provider"`
 	AccountID *string  `json:"accountId"`
-	// Force clears one account cooldown when cooldown alone refuses the binding.
-	Force bool `json:"force"`
+	// Force clears the chosen account's cooldown before normal rotation.
+	Force           bool             `json:"force"`
+	QuotaPreference *quotaPreference `json:"quotaPreference,omitempty"`
+}
+type quotaPreference struct {
+	ExhaustedDefaultID string   `json:"exhaustedDefaultId"`
+	EligibleAccountIDs []string `json:"eligibleAccountIds"`
 }
 type clearCooldownParams struct {
 	AccountID string `json:"accountId"`
@@ -281,7 +286,7 @@ func (c *control) handle(ctx context.Context, req controlRequest) {
 		err := decode(req.Params, &p)
 		var result registration
 		if err == nil {
-			result, err = r.bind(p.SessionID, p.Provider, p.AccountID, false, p.Force)
+			result, err = r.bind(p.SessionID, p.Provider, p.AccountID, false, p.Force, p.QuotaPreference)
 		}
 		reply(c, req.ID, result, err)
 	case "clearCooldown":
