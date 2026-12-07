@@ -2697,6 +2697,27 @@ describe("github source", () => {
       ]);
     });
 
+    it("keeps the root of a thread resolved between polls silent but delivers its new reply", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      mockCommentPoll(threadsView());
+      mockCommentPoll(
+        threadsView(
+          thread(
+            "T2",
+            true,
+            { id: 7201, body: "drop this", line: 8, login: "alice" },
+            { id: 7202, body: "and this too", line: 8, login: "bob" },
+          ),
+        ),
+      );
+
+      expect(await deliveredPerPoll(2)).toEqual([
+        [],
+        ['New review comment from bob on src/a.ts:8: "and this too"'],
+      ]);
+    });
+
     it("delivers only a new reply in a resolved thread, not its drifted or edited comments", async () => {
       readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
       listSessionsMock.mockReturnValue([makeSession()]);

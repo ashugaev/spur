@@ -271,7 +271,7 @@ type PullRequestReviewComment = {
   id: number;
   body: string;
   reviewThreadId?: string;
-  threadResolved?: true;
+  resolvedThread?: "root" | "reply";
   path?: string | null;
   line?: number | null;
   user?: { login?: string | null } | null;
@@ -623,17 +623,25 @@ function reviewCommentsFromPrNode(value: Record<string, unknown>): PullRequestRe
     if (!isRecord(rawThread)) continue;
     const reviewThreadId = readString(rawThread.id);
     const threadResolved = rawThread.isResolved === true;
-    for (const raw of connectionNodes(rawThread.comments)) {
+    const commentConnection = isRecord(rawThread.comments) ? rawThread.comments : null;
+    // The oldest fetched comment is the root only once no older page remains.
+    const rootFetched = !(
+      commentConnection &&
+      isRecord(commentConnection.pageInfo) &&
+      commentConnection.pageInfo.hasPreviousPage === true
+    );
+    for (const [index, raw] of connectionNodes(rawThread.comments).entries()) {
       if (!isRecord(raw)) continue;
       const id = readNumber(raw.databaseId);
       const body = readString(raw.body);
       if (id === null || body === null) continue;
       const author = isRecord(raw.author) ? readString(raw.author.login) : null;
+      const resolvedThread = rootFetched && index === 0 ? "root" : "reply";
       comments.push({
         id,
         body,
         ...(reviewThreadId ? { reviewThreadId } : {}),
-        ...(threadResolved ? { threadResolved: true as const } : {}),
+        ...(threadResolved ? { resolvedThread } : {}),
         path: readString(raw.path),
         line: readNumber(raw.line),
         user: { login: author },
@@ -858,7 +866,7 @@ function reviewSignalsFromComments(
       text: `New review comment from ${author}${location}: "${shortText(comment.body)}"`,
       // The line moves with every push; only a body edit is a new occurrence.
       revision: createHash("sha256").update(comment.body).digest("hex"),
-      ...(comment.threadResolved ? { threadResolved: true } : {}),
+      ...(comment.resolvedThread ? { resolvedThread: comment.resolvedThread } : {}),
       ...(comment.reviewThreadId
         ? {
             providerThreadTarget: {
@@ -1721,7 +1729,7 @@ async function paginateReviewThreadComments(
     for (const [index, page] of pages.entries()) {
       declarations.push(`$id${index}:ID!`, `$before${index}:String!`);
       fields.push(
-        `t${index}:node(id:$id${index}){... on PullRequestReviewThread{comments(last:100,before:$before${index}){nodes{databaseId body path line author{login}} pageInfo{hasPreviousPage startCursor}}}}`,
+        `t${index}:node(id:$id${index}){... on PullRequestReviewThread{isResolved comments(last:100,before:$before${index}){nodes{databaseId body path line author{login}} pageInfo{hasPreviousPage startCursor}}}}`,
       );
       args.push("-f", `id${index}=${page.id}`, "-f", `before${index}=${page.before}`);
     }
@@ -1743,6 +1751,10 @@ async function paginateReviewThreadComments(
         }
         currentComments.nodes = [...connectionNodes(comments), ...connectionNodes(currentComments)];
         currentComments.pageInfo = comments.pageInfo;
+        // A thread resumed from a cursor outside the newest 100 has no resolution of its own.
+        if (isRecord(value) && typeof value.isResolved === "boolean") {
+          page.thread.isResolved = value.isResolved;
+        }
         const nextPage = threadPageToFetch({ id: page.id, comments }, seen, page.pullRequestId);
         const next = nextPage ? { ...nextPage, thread: page.thread } : null;
         const cursorKey = reviewThreadCursorKey(page.pullRequestId, page.id);
