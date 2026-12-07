@@ -852,7 +852,11 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
             );
             lifecycleBaselined.add(session.id);
           }
-          const candidates = previous ? changed : emitInitial ? [...next.values()] : [];
+          const candidates = previous
+            ? changed
+            : emitInitial
+              ? [...next.values()].filter((signal) => !signal.resolvedThread)
+              : [];
           if (recheckRollback) {
             for (const key of PR_ALERT_KINDS) {
               const active = next.get(key);
