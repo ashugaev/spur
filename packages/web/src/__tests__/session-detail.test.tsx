@@ -4108,21 +4108,24 @@ describe("SessionDetail voice input", () => {
       await waitFor(() => expect(textarea).toHaveValue(""));
     });
 
-    it("composer falls back to send when the question was answered meanwhile", async () => {
+    it("composer keeps the text and sends nothing when the question was answered meanwhile", async () => {
       const posts = mockRequestFetch(409);
       render(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      const sessionLoads = () =>
+        vi.mocked(global.fetch).mock.calls.filter(([input]) => input === "/api/sessions/api-a1")
+          .length;
+      const loadsBefore = sessionLoads();
       fireEvent.change(textarea, { target: { value: "Use UTC" } });
       fireEvent.click(screen.getByRole("button", { name: "Queue" }));
 
-      await waitFor(() =>
-        expect(posts.map((post) => post.url)).toEqual([
-          "/api/sessions/api-a1/answer",
-          "/api/sessions/api-a1/send",
-        ]),
-      );
-      expect(posts[1]?.body).toMatchObject({ message: "Use UTC", queue: true });
+      expect(
+        await screen.findByText("Question already answered from another source"),
+      ).toHaveAttribute("role", "alert");
+      await waitFor(() => expect(sessionLoads()).toBeGreaterThan(loadsBefore));
+      expect(posts.map((post) => post.url)).toEqual(["/api/sessions/api-a1/answer"]);
+      expect(textarea).toHaveValue("Use UTC");
     });
 
     it("detected needs input without a request shows the terminal hint only", async () => {

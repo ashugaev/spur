@@ -1751,6 +1751,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [titleSaving, setTitleSaving] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sendingRef = useRef(false);
+  const [answerConflict, setAnswerConflict] = useState(false);
   const [sidecarPortConflict, setSidecarPortConflict] = useState<SpurSidecarPortConflict | null>(
     null,
   );
@@ -2479,9 +2480,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (busyAction !== null || (!trimmed && attachments.length === 0)) return;
     if (sendingRef.current) return;
     sendingRef.current = true;
+    setAnswerConflict(false);
     try {
-      // A pending question takes the text as its answer; 409 (answered or
-      // changed meanwhile) falls through to a plain send.
+      // A pending question takes the text as its answer. On 409 (answered or
+      // changed meanwhile) the text stays in the composer and nothing is sent.
       const request = session?.request;
       if (request?.kind === "question" && attachments.length === 0) {
         setBusyAction("send");
@@ -2497,9 +2499,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           await loadSession();
           return;
         }
-        if (response.status !== 409) {
-          throw new Error(await readApiErrorMessage(response, "Failed to send answer"));
+        if (response.status === 409) {
+          setAnswerConflict(true);
+          await loadSession();
+          return;
         }
+        throw new Error(await readApiErrorMessage(response, "Failed to send answer"));
       }
       const encoded = encodeFileAttachments(attachments);
       assertAttachmentsWithinLimit(encoded);
@@ -3443,6 +3448,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     {voice.voiceError ? (
                       <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
                         {voice.voiceError}
+                      </div>
+                    ) : null}
+                    {answerConflict ? (
+                      <div
+                        className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]"
+                        role="alert"
+                      >
+                        Question already answered from another source
                       </div>
                     ) : null}
                     <div className="flex flex-wrap items-start justify-between gap-2">
