@@ -65,15 +65,13 @@ function normalizeQuestionRequest(value: unknown): QuestionRequest | undefined {
     const parsed = parseRequestDeclaration({ state: "needs_input", ...value }, (message): never => {
       throw new Error(message);
     });
-    return (
-      parsed &&
-      parsed.interfaceManifest === undefined && {
-        id: value.id,
-        question: parsed.question,
-        options: parsed.options,
-        images: parsed.images,
-      }
-    );
+    if (!parsed || parsed.interfaceManifest !== undefined) return undefined;
+    return {
+      id: value.id,
+      question: parsed.question,
+      options: parsed.options,
+      images: parsed.images,
+    };
   } catch {
     return undefined;
   }

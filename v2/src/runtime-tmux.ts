@@ -1495,7 +1495,10 @@ async function sendLiteral(
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   if (message.includes("\n") || message.length > 200) {
-    await pasteLiteral(sessionName, message, false, operation);
+    // Bracketed (-p): a pane that enabled bracketed paste gets one paste event,
+    // so an embedded newline never submits a partial turn; tmux sends plain
+    // text to panes that did not enable it.
+    await pasteLiteral(sessionName, message, true, operation);
     return;
   }
 
@@ -1664,7 +1667,8 @@ export async function sendSensitiveMessageToTmux(
       operation: "load-buffer",
     });
     const args = ["paste-buffer", "-b", bufferName, "-t", target, "-d"];
-    if (useBracketedPaste) {
+    // Multiline always bracketed, as in sendLiteral: a newline never submits early.
+    if (useBracketedPaste || message.includes("\n")) {
       args.splice(1, 0, "-p");
     }
     try {
