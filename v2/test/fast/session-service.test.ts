@@ -55778,7 +55778,7 @@ describe("SessionService", () => {
     // remain-on-exit leaves a pane_dead=1 pane that still reports the tmux
     // session as existing — must be treated as not-alive, not as "already
     // running". Only the FIRST check (the stale pane) is dead; the freshly
-    // launched pane afterward (verifySidecarStartup's own check) is alive.
+    // launched pane afterward (the startup window's polls) is alive.
     sidecarTmuxAliveMock.mockResolvedValue(true);
     tmuxPaneDeadMock.mockResolvedValueOnce(true).mockResolvedValue(false);
 
@@ -58154,16 +58154,176 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1--dev");
   });
 
-  // AC-d: the identity capture is hoisted above verifySidecarStartup so the
+  it("startSidecar fails when the sidecar pane dies after the first startup poll", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            dev: {
+              command: "bash -c 'sleep 2; echo boom; exit 1'",
+              autoStart: false,
+              ports: { http: { env: "SPUR_RESERVED_PORT_DEV", start: 3000, end: 3010 } },
+            },
+          },
+        },
+      },
+    });
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+      sidecarNames: ["dev"],
+    });
+    // Alive for the first 3 polls after launch, dead from the 4th.
+    let postLaunchPolls = 0;
+    tmuxPaneDeadMock.mockImplementation(async (sessionName: string) => {
+      if (sessionName !== "api-1--dev" || createTmuxSidecarSessionMock.mock.calls.length === 0) {
+        return false;
+      }
+      postLaunchPolls += 1;
+      return postLaunchPolls > 3;
+    });
+    captureTmuxPaneOrEmptyMock.mockResolvedValue("boom\n");
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    await expect(service.startSidecar("api-1", "dev")).rejects.toThrow(
+      /Sidecar "dev" exited immediately after launch\.\nLast output:\nboom/,
+    );
+    expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1--dev");
+    expect(sessions.get("api-1")?.sidecarPorts).toBeUndefined();
+    expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).not.toContain(
+      "session.sidecar.started",
+    );
+    const paneCalls = tmuxPaneDeadMock.mock.calls.filter(([name]) => name === "api-1--dev");
+    expect(paneCalls.length).toBeGreaterThanOrEqual(4);
+    for (const [, options] of paneCalls) {
+      expect(options).toEqual({ fresh: true });
+    }
+  });
+
+  it("startSidecar returns once a reserved port listens", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            dev: {
+              command: "pnpm dev",
+              autoStart: false,
+              ports: { http: { env: "SPUR_RESERVED_PORT_DEV", start: 3000, end: 3000 } },
+            },
+          },
+        },
+      },
+    });
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+      sidecarNames: ["dev"],
+    });
+    snapshotListenersMock.mockResolvedValue({ ok: true, byPort: new Map([[3000, new Set([1])]]) });
+    tmuxPaneDeadMock.mockResolvedValue(false);
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    await service.startSidecar("api-1", "dev");
+
+    expect(tmuxPaneDeadMock.mock.calls.filter(([name]) => name === "api-1--dev")).toHaveLength(1);
+    expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).toContain(
+      "session.sidecar.started",
+    );
+  });
+
+  it("startup failure leaves a newer live sidecar launch untouched", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            dev: {
+              command: "pnpm dev",
+              autoStart: false,
+              ports: { http: { env: "SPUR_RESERVED_PORT_DEV", start: 3000, end: 3010 } },
+            },
+          },
+        },
+      },
+    });
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+      sidecarNames: ["dev"],
+    });
+    // Dead on the 2nd startup poll, then alive again: a newer start has
+    // relaunched the pane by the time the launcher re-checks under the lock.
+    let postLaunchPolls = 0;
+    tmuxPaneDeadMock.mockImplementation(async (sessionName: string) => {
+      if (sessionName !== "api-1--dev" || createTmuxSidecarSessionMock.mock.calls.length === 0) {
+        return false;
+      }
+      postLaunchPolls += 1;
+      return postLaunchPolls === 2;
+    });
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    await expect(service.startSidecar("api-1", "dev")).rejects.toThrow(
+      /Sidecar "dev" exited immediately after launch/,
+    );
+    expect(killTmuxSessionMock).not.toHaveBeenCalled();
+    expect(sessions.get("api-1")?.sidecarPorts?.dev).toBeDefined();
+  });
+
+  // AC-d: the identity capture runs before the startup window opens so the
   // failed-start catch's reapSidecarByName can read the identity off disk
   // before clearSidecarProcEntry drops it. Ordering discriminator (not a
   // presence assertion, per the spec): wrap readSessionMock to record what
   // `owner.sidecarProcs?.dev` looked like on EVERY read of "api-1", then
   // assert a read saw the {pid,pgid,starttime} identity BEFORE the final
   // read (after clearSidecarProcEntry) sees it gone. Moving the write back
-  // below verifySidecarStartup makes every read in this failed-start chain
+  // below the startup window makes every read in this failed-start chain
   // see `undefined` — the assertion never finds the identity at all.
-  it("AC-d: persists the sidecar identity before verifySidecarStartup, so the failed-start catch reads it before it is cleared", async () => {
+  it("AC-d: persists the sidecar identity before the startup window, so the failed-start catch reads it before it is cleared", async () => {
     loadConfigMock.mockReturnValue({
       ...baseConfig(),
       projects: {

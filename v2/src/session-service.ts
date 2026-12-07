@@ -102,6 +102,7 @@ import {
   type DetachedSweepOutcome,
 } from "./agent-processes.js";
 import { BUILTIN_SIDECARS } from "./sidecars/builtins.js";
+import { awaitSidecarStartup } from "./sidecars/startup.js";
 import {
   collectMcpBindings,
   manualSidecarNames,
@@ -3222,8 +3223,22 @@ function buildSidecarRuntimeEnv(
   };
 }
 
-const SIDECAR_STARTUP_VERIFY_MS = 600;
 const SIDECAR_STARTUP_TAIL_LINES = 40;
+
+type SidecarStartupVerdict = { result: "alive" | "listening" } | { result: "dead"; tail: string };
+
+type SidecarStartOutcome =
+  | {
+      kind: "launched";
+      session: SessionRecord;
+      launch: { reservedSession: SessionRecord; launchId: string | undefined; tmuxName: string };
+    }
+  | { kind: "noop"; session: SessionRecord; pending?: Promise<SidecarStartupVerdict> };
+
+function sidecarStartupError(sidecarName: string, tail: string): Error {
+  const detail = tail ? `\nLast output:\n${tail}` : "";
+  return new Error(`Sidecar "${sidecarName}" exited immediately after launch.${detail}`);
+}
 const ATTENTION_PANE_TAIL_LINES = 15;
 
 /**
@@ -3276,30 +3291,6 @@ export async function detectOrphanedSidecarTrees(
     });
   }
   return worktreeTrees;
-}
-
-async function verifySidecarStartup(
-  sessionId: string,
-  sidecarName: string,
-  operation?: RestoreOperationContext,
-): Promise<void> {
-  operation?.assertActive();
-  const tmuxSession = sidecarTmuxSession(sessionId, sidecarName);
-  await sleep(SIDECAR_STARTUP_VERIFY_MS);
-  operation?.assertActive();
-  if (!(await tmuxPaneDead(tmuxSession))) return;
-  const output = (await captureTmuxPaneOrEmpty(tmuxSession, SIDECAR_STARTUP_TAIL_LINES)).trim();
-  // Signal the pane's process tree before tearing down tmux, same as every
-  // other sidecar-kill site — a bare killTmuxSession here would blind-kill
-  // whatever the failed launch already forked. This is a free function with
-  // no record access, so it carries no identity fallback of its own; the
-  // caller's catch block (session-service.ts ~6540) supplies that via
-  // reapSidecarByName against the identity already persisted before this
-  // call runs.
-  operation?.assertActive();
-  await signalSidecarPane(tmuxSession, undefined, operation);
-  const detail = output ? `\nLast output:\n${output}` : "";
-  throw new Error(`Sidecar "${sidecarName}" exited immediately after launch.${detail}`);
 }
 
 // Exported for unit testing. Names come solely from project config, filtered
@@ -4452,6 +4443,9 @@ export class SessionService {
   /** Git wall clock spent by the current sweep resolving PR discovery targets. */
   private prCheckGitSpentMs = 0;
   private sidecarPortLock: Promise<void> = Promise.resolve();
+  // One in-flight startup verdict per owner+sidecar, registered while the port
+  // lock is held and removed by identity on settle.
+  private readonly sidecarStartupVerdicts = new Map<string, Promise<SidecarStartupVerdict>>();
   private readonly sidecarEndpoints = new Map<string, SidecarEndpointEntry>();
   private readonly sidecarViewClaims = new WeakMap<
     SessionSidecarView,
@@ -12022,7 +12016,10 @@ export class SessionService {
     onStarted?: () => void;
     operation?: RestoreOperationContext;
   }): Promise<SessionRecord> {
-    return this.withSidecarPortLock(async () => {
+    const operation = args.operation;
+    const wait = <T>(promise: Promise<T>): Promise<T> =>
+      operation ? operation.wait(promise) : promise;
+    const outcome = await this.withSidecarPortLock(async () => {
       // Mutated only while the lock is held: the only racer is
       // startMcpSidecars during spawn, and a lost increment there only
       // delays the terminal event, never a false refusal.
@@ -12030,7 +12027,22 @@ export class SessionService {
         this.clearSidecarStartConflict(args.session.id, args.sidecarName);
       }
       try {
-        return await this.startSidecarInternalBody(args);
+        const started = await this.startSidecarInternalBody(args);
+        if (started.kind === "noop") return started;
+        // Registered while the lock is held, so any later body sees it. The
+        // wait itself runs outside the lock: it would otherwise serialize
+        // every sidecar start and MCP pre-launch daemon-wide.
+        const { reservedSession, tmuxName } = started.launch;
+        const key = this.sidecarConflictKey(args.session.id, args.sidecarName);
+        const verdict = this.watchSidecarStartup(reservedSession, args.sidecarName, tmuxName);
+        this.sidecarStartupVerdicts.set(key, verdict);
+        const settle = (): void => {
+          if (this.sidecarStartupVerdicts.get(key) === verdict) {
+            this.sidecarStartupVerdicts.delete(key);
+          }
+        };
+        void verdict.then(settle, settle);
+        return { ...started, verdict };
       } catch (error) {
         args.operation?.assertActive();
         if (error instanceof SidecarPortConflictError) {
@@ -12042,7 +12054,39 @@ export class SessionService {
         }
         throw error;
       }
-    }, args.operation);
+    }, operation);
+
+    if (outcome.kind === "noop") {
+      if (!outcome.pending) return outcome.session;
+      const verdict = await wait(outcome.pending);
+      if (verdict.result === "dead") throw sidecarStartupError(args.sidecarName, verdict.tail);
+      this.allowSidecarEndpoint(args.session.id, args.sidecarName);
+      return outcome.session;
+    }
+
+    const { reservedSession, launchId, tmuxName } = outcome.launch;
+    const verdict = await wait(outcome.verdict);
+    if (verdict.result === "dead") {
+      await this.withSidecarPortLock(async () => {
+        // A live pane here means a newer start relaunched it and owns the
+        // pane and reservation; an unreadable probe never justifies a reap.
+        const presence = await wait(getTmuxPanePresence(tmuxName, { fresh: true }));
+        if (presence.unresponsive || presence.diagnostic || !presence.dead) return;
+        await this.rollbackSidecarLaunch(
+          args.session,
+          reservedSession,
+          args.sidecarName,
+          launchId,
+          true,
+          operation,
+        );
+      }, operation);
+      throw sidecarStartupError(args.sidecarName, verdict.tail);
+    }
+    this.allowSidecarEndpoint(reservedSession.id, args.sidecarName);
+    operation?.assertActive();
+    args.onStarted?.();
+    return readSession(this.config.dataDir, reservedSession.id) ?? outcome.session;
   }
 
   private async startSidecarInternalBody(args: {
@@ -12054,7 +12098,7 @@ export class SessionService {
     clearPort?: number;
     onStarted?: () => void;
     operation?: RestoreOperationContext;
-  }): Promise<SessionRecord> {
+  }): Promise<SidecarStartOutcome> {
     const operation = args.operation;
     const wait = <T>(promise: Promise<T>): Promise<T> =>
       operation ? operation.wait(promise) : promise;
@@ -12093,8 +12137,7 @@ export class SessionService {
           `Sidecar "${args.sidecarName}" has an incomplete launch; stop the sidecar before retrying`,
         );
       }
-      this.allowSidecarEndpoint(args.session.id, args.sidecarName);
-      return args.session;
+      return this.sidecarNoopOutcome(args.session, args.sidecarName);
     }
     if (paneDead) {
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
@@ -12169,8 +12212,7 @@ export class SessionService {
                 details: { sidecarName: args.sidecarName },
               });
             }
-            this.allowSidecarEndpoint(args.session.id, args.sidecarName);
-            return args.session;
+            return this.sidecarNoopOutcome(args.session, args.sidecarName);
           }
         }
       }
@@ -12251,7 +12293,6 @@ export class SessionService {
         sidecarLaunches: { ...current.sidecarLaunches, [args.sidecarName]: launchId },
       });
     }
-    let startedSession: SessionRecord;
     try {
       await createTmuxSidecarSession({
         ...(operation ? { operation } : {}),
@@ -12286,11 +12327,9 @@ export class SessionService {
       // tmux supervisor is still identifiable and reapable later — see
       // SidecarProcessIdentity. Best-effort: a pid/starttime read failing
       // (race, no procfs) leaves sidecarProcs unset for this name rather
-      // than blocking the start. Recorded BEFORE verifySidecarStartup —
-      // hoisted above it deliberately, so a failed-start catch below has
-      // an identity on disk to reap by even once the pane itself is dead;
-      // recording it only after a successful verify would leave that catch
-      // with nothing to signal (Finding B3).
+      // than blocking the start. Recorded BEFORE the startup window opens,
+      // so a failed start has an identity on disk to reap by even once the
+      // pane itself is dead (Finding B3).
       const freshPanePid = await wait(
         getTmuxPanePid(sidecarTmuxSession(reservedSession.id, args.sidecarName), { fresh: true }),
       );
@@ -12337,72 +12376,128 @@ export class SessionService {
       operation?.assertActive();
       writeSession(this.config.dataDir, updated);
 
-      await wait(verifySidecarStartup(reservedSession.id, args.sidecarName, operation));
-
       this.clearSidecarStartConflict(args.session.id, args.sidecarName);
-      this.allowSidecarEndpoint(reservedSession.id, args.sidecarName);
-      startedSession = readSession(this.config.dataDir, updated.id) ?? updated;
+      return {
+        kind: "launched",
+        session: updated,
+        launch: { reservedSession, launchId, tmuxName },
+      };
     } catch (error) {
       // A revoked launch has uncertain runtime occupancy. Keep its reservation
       // and identity evidence; a later owner must probe before reclaiming it.
       // The launch adapter has already terminated/reaped its client process.
       operation?.assertActive();
       if (error instanceof SidecarLaunchIncompleteError) throw error;
-      // Keyed on whether `new-session` actually created the session, never on
-      // the pre-launch probe. The only thing that ever justified skipping is
-      // ownership: a launch that created nothing may have failed on a tmux
-      // name already held by a live sidecar an unreadable probe could not
-      // see, and reaping by name would kill it. Once `new-session` succeeds
-      // there is no such occupant — whatever carries that name is ours — so
-      // every later failure reaps, exactly as on a readable probe. That case
-      // is NOT a mere leak: `new-session` carries no timeout while the
-      // `set-option`/`respawn-pane` after it do, so a slow tmux can leave a
-      // respawned sidecar listening on a port the rollback below just
-      // released, and the next start's alive-and-not-dead early return
-      // returns before it can reserve or relink anything.
-      // clearSidecarProcEntry is a no-op on the skip path anyway (the
-      // pre-launch branches already cleared any recorded identity), so both
-      // are skipped as one branch; the port rollback still runs.
-      if (!launch.paneCreated) {
-        this.logEvent("session.sidecar.launch_reap_skipped", {
-          level: "warn",
-          sessionId: args.session.id,
-          message: `Sidecar ${args.sidecarName} launch created no tmux session; skipping the reap so an instance the probe could not see is not destroyed.`,
-          details: { sidecarName: args.sidecarName },
-        });
-      } else {
-        await this.reapSidecarByName(reservedSession.id, args.sidecarName, operation);
-        operation?.assertActive();
-        this.clearSidecarProcEntry(reservedSession.id, args.sidecarName);
-        if (launchId) this.clearSidecarLaunch(reservedSession.id, args.sidecarName, launchId);
-      }
-      if (reservedSession !== args.session) {
-        const current = readSession(this.config.dataDir, args.session.id);
-        // Roll back only this attempt's reservation, never another sidecar or
-        // an updated reservation written by a newer owner.
-        if (
-          current &&
-          JSON.stringify(current.sidecarPorts?.[args.sidecarName]) ===
-            JSON.stringify(reservedSession.sidecarPorts?.[args.sidecarName])
-        ) {
-          const sidecarPorts = Object.fromEntries(
-            Object.entries(current.sidecarPorts ?? {}).filter(
-              ([name]) => name !== args.sidecarName,
-            ),
-          );
-          const previous = args.session.sidecarPorts?.[args.sidecarName];
-          if (previous) sidecarPorts[args.sidecarName] = previous;
-          const updated = { ...current, updatedAt: nowIso() };
-          if (Object.keys(sidecarPorts).length > 0) updated.sidecarPorts = sidecarPorts;
-          else delete updated.sidecarPorts;
-          writeSession(this.config.dataDir, updated);
-        }
-      }
+      await this.rollbackSidecarLaunch(
+        args.session,
+        reservedSession,
+        args.sidecarName,
+        launchId,
+        launch.paneCreated,
+        operation,
+      );
       throw error;
     }
-    operation?.assertActive();
-    args.onStarted?.();
-    return startedSession;
+  }
+
+  // Undoes one failed launch attempt: reaps its pane (when it created one) and
+  // rolls back its port reservation. Shared by the launch catch and the
+  // startup-window dead verdict.
+  private async rollbackSidecarLaunch(
+    original: SessionRecord,
+    reservedSession: SessionRecord,
+    sidecarName: string,
+    launchId: string | undefined,
+    paneCreated: boolean,
+    operation?: RestoreOperationContext,
+  ): Promise<void> {
+    // Keyed on whether `new-session` actually created the session, never on
+    // the pre-launch probe. The only thing that ever justified skipping is
+    // ownership: a launch that created nothing may have failed on a tmux
+    // name already held by a live sidecar an unreadable probe could not
+    // see, and reaping by name would kill it. Once `new-session` succeeds
+    // there is no such occupant — whatever carries that name is ours — so
+    // every later failure reaps, exactly as on a readable probe. That case
+    // is NOT a mere leak: `new-session` carries no timeout while the
+    // `set-option`/`respawn-pane` after it do, so a slow tmux can leave a
+    // respawned sidecar listening on a port the rollback below just
+    // released, and the next start's alive-and-not-dead early return
+    // returns before it can reserve or relink anything.
+    // clearSidecarProcEntry is a no-op on the skip path anyway (the
+    // pre-launch branches already cleared any recorded identity), so both
+    // are skipped as one branch; the port rollback still runs.
+    if (!paneCreated) {
+      this.logEvent("session.sidecar.launch_reap_skipped", {
+        level: "warn",
+        sessionId: original.id,
+        message: `Sidecar ${sidecarName} launch created no tmux session; skipping the reap so an instance the probe could not see is not destroyed.`,
+        details: { sidecarName },
+      });
+    } else {
+      await this.reapSidecarByName(reservedSession.id, sidecarName, operation);
+      operation?.assertActive();
+      this.clearSidecarProcEntry(reservedSession.id, sidecarName);
+      if (launchId) this.clearSidecarLaunch(reservedSession.id, sidecarName, launchId);
+    }
+    if (reservedSession === original) return;
+    const current = readSession(this.config.dataDir, original.id);
+    // Roll back only this attempt's reservation, never another sidecar or
+    // an updated reservation written by a newer owner.
+    if (
+      current &&
+      JSON.stringify(current.sidecarPorts?.[sidecarName]) ===
+        JSON.stringify(reservedSession.sidecarPorts?.[sidecarName])
+    ) {
+      const sidecarPorts = Object.fromEntries(
+        Object.entries(current.sidecarPorts ?? {}).filter(([name]) => name !== sidecarName),
+      );
+      const previous = original.sidecarPorts?.[sidecarName];
+      if (previous) sidecarPorts[sidecarName] = previous;
+      const updated = { ...current, updatedAt: nowIso() };
+      if (Object.keys(sidecarPorts).length > 0) updated.sidecarPorts = sidecarPorts;
+      else delete updated.sidecarPorts;
+      writeSession(this.config.dataDir, updated);
+    }
+  }
+
+  // Watches a launched sidecar through its startup window. Detached from the
+  // launcher's operation so a cancelled launcher still leaves the verdict to
+  // concurrent starts; every leg is time-bounded by its own probe timeout.
+  private watchSidecarStartup(
+    reservedSession: SessionRecord,
+    sidecarName: string,
+    tmuxName: string,
+  ): Promise<SidecarStartupVerdict> {
+    const ports = Object.values(reservedSession.sidecarPorts?.[sidecarName] ?? {});
+    return (async (): Promise<SidecarStartupVerdict> => {
+      const result = await awaitSidecarStartup({
+        now: () => Date.now(),
+        sleep: (ms) => sleep(ms),
+        paneState: async () => {
+          const presence = await getTmuxPanePresence(tmuxName, { fresh: true });
+          if (presence.unresponsive || presence.diagnostic) return "unknown";
+          return presence.dead ? "dead" : "alive";
+        },
+        listening: async () => {
+          if (ports.length === 0) return false;
+          const snapshot = await snapshotListeners();
+          return snapshot.ok && ports.some((port) => snapshot.byPort.has(port));
+        },
+      });
+      if (result !== "dead") return { result };
+      const tail = (await captureTmuxPaneOrEmpty(tmuxName, SIDECAR_STARTUP_TAIL_LINES)).trim();
+      return { result: "dead", tail };
+    })();
+  }
+
+  // A no-op start while another start's startup window is open must not
+  // report success for a pane that may still die inside that window.
+  private sidecarNoopOutcome(session: SessionRecord, sidecarName: string): SidecarStartOutcome {
+    const pending = this.sidecarStartupVerdicts.get(
+      this.sidecarConflictKey(session.id, sidecarName),
+    );
+    if (!pending) this.allowSidecarEndpoint(session.id, sidecarName);
+    return { kind: "noop", session, ...(pending ? { pending } : {}) };
   }
 
   // Pre-launch pass for sidecars that must exist before the agent's launch
