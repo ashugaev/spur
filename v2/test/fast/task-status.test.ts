@@ -39,6 +39,44 @@ describe("task-status", () => {
     }
   });
 
+  it("carries a question only on needs_input", () => {
+    expect(
+      parseTaskStatusRequest({
+        state: "needs_input",
+        revision: 1,
+        agentLaunchId: "a",
+        question: "Ship?",
+        options: [{ text: "Yes", value: "yes" }],
+      }),
+    ).toEqual({
+      state: "needs_input",
+      revision: 1,
+      agentLaunchId: "a",
+      question: "Ship?",
+      options: [{ text: "Yes", value: "yes" }],
+    });
+    for (const value of [
+      { state: "completed", revision: 1, agentLaunchId: "a", question: "Q" },
+      { state: "needs_input", revision: 1, agentLaunchId: "a", question: " " },
+      { state: "needs_input", revision: 1, agentLaunchId: "a", options: [] },
+    ]) {
+      expect(() => parseTaskStatusRequest(value)).toThrow();
+    }
+    const request = { id: "r1", question: "Ship?", options: [], images: [] };
+    const declared = { ...task.taskStatus, state: "needs_input" as const, request };
+    expect(normalizeTaskStatus(declared)).toEqual(declared);
+    expect(normalizeTaskStatus({ ...declared, request: { question: "no id" } })).toEqual({
+      ...task.taskStatus,
+      state: "needs_input",
+    });
+    expect(normalizeTaskStatus({ ...task.taskStatus, request })).toEqual(task.taskStatus);
+    expect(readTaskStatus({ ...task, taskStatus: declared })).toEqual({
+      revision: 2,
+      state: "needs_input",
+      request,
+    });
+  });
+
   it("drops malformed persisted declarations", () => {
     expect(normalizeTaskStatus(task.taskStatus)).toEqual(task.taskStatus);
     expect(normalizeTaskStatus({ ...task.taskStatus, updatedAt: "invalid" })).toBeUndefined();

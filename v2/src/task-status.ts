@@ -5,6 +5,7 @@ import type {
   TaskStatusRequest,
   TaskStatusView,
 } from "./types.js";
+import { parseRequestDeclaration, type QuestionRequest } from "./session-request.js";
 
 export class TaskStatusError extends Error {
   constructor(
@@ -38,7 +39,33 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
       "invalid_task_status",
     );
   }
-  return { state: value.state, revision: value.revision, agentLaunchId: value.agentLaunchId };
+  const request = parseRequestDeclaration(value, (message) => {
+    throw new TaskStatusError(message, 400, "invalid_task_status");
+  });
+  return {
+    state: value.state,
+    revision: value.revision,
+    agentLaunchId: value.agentLaunchId,
+    ...(request
+      ? {
+          question: request.question,
+          ...(request.options.length > 0 ? { options: request.options } : {}),
+          ...(request.images.length > 0 ? { images: request.images } : {}),
+        }
+      : {}),
+  };
+}
+
+function normalizeQuestionRequest(value: unknown): QuestionRequest | undefined {
+  if (!isRecord(value) || typeof value.id !== "string" || !value.id) return undefined;
+  try {
+    const parsed = parseRequestDeclaration({ state: "needs_input", ...value }, (message): never => {
+      throw new Error(message);
+    });
+    return parsed && { id: value.id, ...parsed };
+  } catch {
+    return undefined;
+  }
 }
 
 export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | undefined {
@@ -52,11 +79,14 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
     !Number.isFinite(Date.parse(value.updatedAt))
   )
     return undefined;
+  const request =
+    value.state === "needs_input" ? normalizeQuestionRequest(value.request) : undefined;
   return {
     state: value.state,
     revision: value.revision,
     agentLaunchId: value.agentLaunchId,
     updatedAt: value.updatedAt,
+    ...(request ? { request } : {}),
   };
 }
 
@@ -74,7 +104,10 @@ export function readTaskStatus(session: TaskStatusRecord): TaskStatusView {
     declaration &&
     declaration.agentLaunchId === session.agentLaunchId &&
     declaration.revision === revision
-      ? { state: declaration.state }
+      ? {
+          state: declaration.state,
+          ...(declaration.request ? { request: declaration.request } : {}),
+        }
       : {}),
   };
 }

@@ -1,6 +1,7 @@
 import type { HostMemory } from "./host-memory.js";
 import type { CursorPersistedSubmitBaseline } from "./agents/cursor-submit-ack.js";
 import type { AuthSession } from "./auth-proxy.js";
+import type { QuestionRequest, SessionRequestView } from "./session-request.js";
 
 export type AgentName = "claude" | "codex" | "cursor" | "opencode";
 export const SPUR_DAEMON_API_VERSION = 3;
@@ -52,17 +53,24 @@ export interface TaskStatusDeclaration {
   revision: number;
   agentLaunchId: string;
   updatedAt: string;
+  /** Present only with state needs_input. */
+  request?: QuestionRequest;
 }
 
 export interface TaskStatusView {
   revision: number;
   state?: TaskStatusDeclaration["state"];
+  request?: QuestionRequest;
 }
 
 export interface TaskStatusRequest {
   state: TaskStatusDeclaration["state"] | "clear";
   revision: number;
   agentLaunchId: string;
+  question?: string;
+  options?: SourceReplyButton[];
+  /** Artifact-relative image ids. */
+  images?: string[];
 }
 
 export interface SessionStateTransition {
