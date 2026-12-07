@@ -1682,18 +1682,22 @@ async function handleAgentChoiceCallback(
   const answer = requestAnswerOf(pending);
   if (answer !== undefined) {
     // A request-bound click answers through the daemon's one answer path: no
-    // Telegram message reaches the agent, so no reply target is recorded.
-    const choice =
-      answer && deps.answerRequest
-        ? takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId)
-        : null;
-    if (!answer || !choice) {
+    // Telegram message reaches the agent, so no reply target is recorded. The
+    // daemon settles racing clicks; the offer retires only once the request is
+    // accepted or terminally superseded, so a retryable failure stays clickable.
+    if (!answer || !deps.answerRequest) {
       await reject(choiceRejection("retired"), pending);
       return;
     }
+    const retire = () =>
+      takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
     try {
-      await deps.answerRequest?.(choice.sessionId, answer);
+      await deps.answerRequest(pending.sessionId, answer);
     } catch (error) {
+      const terminal =
+        error instanceof RequestSupersededError ||
+        (error instanceof ConsentRejectedError && error.reason !== "policy-unavailable");
+      if (terminal) retire();
       await reject(
         error instanceof ConsentRejectedError
           ? choiceRejection(error.reason)
@@ -1704,8 +1708,13 @@ async function handleAgentChoiceCallback(
       );
       return;
     }
-    await answerChoice(ctx, deps, `Sent: ${choice.text}`);
-    await editChoiceMarkup(ctx, deps, singleChoiceButton(`Selected: ${choice.text}`, callbackData));
+    retire();
+    await answerChoice(ctx, deps, `Sent: ${pending.text}`);
+    await editChoiceMarkup(
+      ctx,
+      deps,
+      singleChoiceButton(`Selected: ${pending.text}`, callbackData),
+    );
     return;
   }
   const outcome = await claimAgentChoice(deps, pending, token, chatId).catch((error: unknown) =>

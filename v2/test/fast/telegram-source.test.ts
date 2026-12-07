@@ -1124,9 +1124,8 @@ describe("telegramSourceModule", () => {
         "This interface approval is already decided.",
         "decided",
       ],
-      [new Error("pane gone"), "Delivery failed, send it as a message.", "delivery-failed"],
     ] as const)(
-      "clears the spent keyboard and alerts when the answer fails: %s",
+      "clears the spent keyboard and alerts when the request is superseded: %s",
       async (error, alert, reason) => {
         const { bot, emit, offer, click, rejections } = await requestFixture(
           vi.fn(async () => {
@@ -1146,6 +1145,38 @@ describe("telegramSourceModule", () => {
         expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: alert, show_alert: true });
         expect(emit).not.toHaveBeenCalled();
         expect(rejections().map((entry) => entry.details?.reason)).toEqual([reason]);
+      },
+    );
+
+    it.each([
+      [new Error("pane gone"), "Delivery failed, send it as a message.", "delivery-failed"],
+      [
+        new consentModule.ConsentRejectedError("policy-unavailable", "policy read failed"),
+        "Interface approval policy is unavailable or changed.",
+        "policy-unavailable",
+      ],
+    ] as const)(
+      "keeps the offer and its keyboard when the answer fails retryably: %s",
+      async (error, alert, reason) => {
+        const { dataDir, bot, offer, click, rejections } = await requestFixture(
+          vi.fn(async () => {
+            throw error;
+          }),
+        );
+        const markup = offer(consentOffer("chal-1"));
+        const ctx = click("tok-approved", markup);
+
+        await bot.emitCallback(ctx);
+
+        expect(ctx.editMessageReplyMarkup).toHaveBeenLastCalledWith({ reply_markup: markup });
+        expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: alert, show_alert: true });
+        expect(rejections().map((entry) => entry.details?.reason)).toEqual([reason]);
+        expect(
+          findTelegramChoice(dataDir, "api", "telegram", "tok-approved", -1001),
+        ).not.toBeNull();
+        expect(
+          findTelegramChoice(dataDir, "api", "telegram", "tok-rejected", -1001),
+        ).not.toBeNull();
       },
     );
 
