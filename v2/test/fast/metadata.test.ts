@@ -131,6 +131,36 @@ it("round-trips pending spawn ownership and rejects stale checkpoints and malfor
   });
 });
 
+it("round-trips the pipeline stepNotLanded state", async () => {
+  const dataDir = await newDataDir();
+  const stepNotLanded = {
+    attempts: 3,
+    since: "2026-12-07T10:00:00.000Z",
+    fingerprint: "abc123",
+    signalAtMiss: true,
+  };
+  const session: SessionRecord = {
+    id: "api-1",
+    project: "api",
+    agent: "claude",
+    prompt: "ship the task",
+    branch: "api-1",
+    worktree: false,
+    worktreePath: "/tmp/spur-worktrees/api/api-1",
+    tmuxSession: "api-1",
+    launchCommand: "claude",
+    status: "running",
+    createdAt: "2026-12-07T09:00:00.000Z",
+    updatedAt: "2026-12-07T10:00:00.000Z",
+    pipeline: { steps: ["research", "test"], nextStepIndex: 1, status: "running", stepNotLanded },
+  };
+
+  writeSession(dataDir, session);
+
+  expect(readSession(dataDir, "api-1")?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
+  expect(listSessions(dataDir)[0]?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
+});
+
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });

@@ -930,6 +930,16 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
     ...(pipeline.nextStepNotBefore !== undefined
       ? { nextStepNotBefore: pipeline.nextStepNotBefore }
       : {}),
+    ...(pipeline.stepNotLanded !== undefined
+      ? {
+          stepNotLanded: {
+            attempts: pipeline.stepNotLanded.attempts,
+            since: pipeline.stepNotLanded.since,
+            fingerprint: pipeline.stepNotLanded.fingerprint,
+            signalAtMiss: pipeline.stepNotLanded.signalAtMiss,
+          },
+        }
+      : {}),
     status: pipeline.status,
     ...(pipeline.error !== undefined ? { error: pipeline.error } : {}),
   };
