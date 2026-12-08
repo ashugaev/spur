@@ -103,7 +103,8 @@ ALWAYS-ON RULES
   Do not ask the same question twice in one task. Ask the smallest precise question that changes implementation.
   Absolute local filesystem paths in docs and comments are an antipattern. Use relative paths or `~/`-style placeholders.
   Never publish operator environment detail to GitHub — issue and PR titles, bodies, comments, commit messages, CI logs. Banned: IP addresses, hostnames, VM and machine names, OS usernames, internal URLs and ports, tokens, absolute home paths, names of the operator's personal skills, agents, or unrelated projects and repos. Say `the host`, `a dev box`, `a local daemon` instead. Real names stay in session artifacts and local notes. Redact before posting, never after.
-  Run only named test files for changed modules/direct callers locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers; consume automatic CI notifications.
+  Run only named test files for changed modules/direct callers, plus the required named checks below, locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers; consume automatic CI notifications.
+  Change to a file listed in `reviewedFingerprints` (`v2/test/fast/mcp-contracts.test.ts`): that test is a required named check. Review `v2/src/daemon-contracts.ts` against the change, never regenerate blindly, re-pin each changed hash in the same push. Moved listed file: update its key. Deleted: remove its key.
   Start reviewers immediately on available diff; never inspect, query or wait for CI in review lanes. Owner alone checks required green CI at authorized merge gate. Require live/browser proof only for actual runtime/UI-flow changes.
   For every code change, write or update tests at the cheapest tier that crosses the changed boundary.
   Branch names: `feature/<short-description>` (1-4 lowercase hyphen-separated words).

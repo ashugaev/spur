@@ -28,7 +28,7 @@ SCENARIOS
 
   Scope inspection to changed code and direct callers; derive rows from affected requirements and boundaries.
   Record rows/exclusions before execution; no separate coverage challenger required.
-  Run only named test files for changed modules or direct callers.
+  Run only named test files for changed modules or direct callers, plus required named checks from AGENTS.md ALWAYS-ON RULES.
   Delegate full suites, package/repo build, typecheck, lint and e2e to GitHub CI; prohibit unrelated checks and transitive/provider sweeps.
   Row: requirement/boundary, precondition/variant, action, observable expected result, risk, status, evidence ID.
   Cover edge cases only at changed boundaries and direct callers.
