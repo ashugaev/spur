@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { _resetGhPathCacheForTests } from "../../src/gh.js";
 import { readGitHubSourceSnapshot } from "../../src/metadata.js";
 import { writeFileAtomic } from "../../src/session-memory.js";
+import { todoLedgerBlock } from "../../src/todo.js";
 import type { RuntimeInfo, TodoProjection } from "../../src/types.js";
 import {
   createTempDir,
@@ -208,17 +209,20 @@ export interface RuntimeTestContext {
 // caller that fires a ledger-gated manual status (e.g. `complete`) right
 // after spawn/resume can hit `todo_open_work` (PR #781 regression, see
 // GitHub Actions run 33044875236). Poll the session's ToDo projection until
-// it has no open or held items before issuing the gated call.
+// it is nonempty and resolved before issuing the gated call: complete by a
+// non-human caller rejects an empty ledger (todo_ledger_empty) and an
+// unfinished one (todo_open_work); an empty ledger only means the fixture's
+// add has not landed yet.
 export async function waitForCleanTodoLedger(
-  context: RuntimeTestContext,
+  context: { fetchJson(path: string): Promise<TodoProjection> },
   sessionId: string,
   opts: { timeoutMs?: number } = {},
 ): Promise<void> {
   const { timeoutMs = 15_000 } = opts;
-  await pollUntil(async () => context.fetchJson<TodoProjection>(`/sessions/${sessionId}/todo`), {
+  await pollUntil(async () => context.fetchJson(`/sessions/${sessionId}/todo`), {
     timeoutMs,
-    accept: (projection) => projection.counts.open === 0 && projection.counts.held === 0,
-    label: `clean Spur ToDo ledger for session ${sessionId}`,
+    accept: (projection) => todoLedgerBlock(projection) === null,
+    label: `nonempty resolved Spur ToDo ledger for session ${sessionId}`,
   });
 }
 
@@ -628,7 +632,7 @@ $extra"
       ${signalWaiting}
       ;;
     exit-now)
-      exit 0
+      exit_after_fixture_todo
       ;;
     *)
       printf '%s\\n' "ack: $line"
@@ -666,7 +670,7 @@ codex_handle_message() {
       ${signalWaiting}
       ;;
     exit-now)
-      exit 0
+      exit_after_fixture_todo
       ;;
     *)
       printf '%s\\n' "ack: $submitted_msg"
@@ -772,7 +776,7 @@ $extra"
       ${signalWaiting}
       ;;
     exit-now)
-      exit 0
+      exit_after_fixture_todo
       ;;
     *)
       printf '%s\\n' "ack: $dispatch_line"
@@ -846,6 +850,12 @@ else:
     done
   fi
 }
+# exit-now settles the backgrounded ToDo job first: an orphaned job keeps this
+# script's argv and SPUR_SESSION, so the foreign-agent guard rejects restore.
+exit_after_fixture_todo() {
+  wait "$fixture_todo_pid" || true
+  exit 0
+}
 printf '%s\n' "startup:$mode:$resume_id:$*" >> "$log_file"
 printf '%s\n' "${header}"
 printf '%s\n' "${prompt}"
@@ -859,6 +869,7 @@ ${registerSession}
 # lets startup reach signalWaiting immediately; the fixture add/complete
 # round trip then completes once the ack is found and the lock releases.
 record_fixture_todo &
+fixture_todo_pid=$!
 ${signalWaiting}
 ${readLoop}
 `;

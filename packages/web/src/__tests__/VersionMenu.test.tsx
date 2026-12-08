@@ -4,6 +4,7 @@ import {
   render as rtlRender,
   screen,
   waitFor,
+  within,
   type RenderOptions,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -11,6 +12,7 @@ import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VersionMenu } from "@/components/VersionMenu";
 import { VersionSwitchOverlay } from "@/components/VersionSwitchOverlay";
+import { CHECKBOX_CLASS } from "@/design/classes";
 import { BackendConnectionProvider, HEARTBEAT_INTERVAL_MS } from "@/lib/backend-connection-context";
 import { VersionSwitchProvider } from "@/lib/version-switch-context";
 
@@ -169,9 +171,10 @@ describe("VersionMenu", () => {
     fireEvent.click(trigger);
 
     await waitFor(() => {
-      expect(screen.getAllByText("1.4.2").length).toBeGreaterThanOrEqual(2);
-      expect(screen.getByText("1.4.1")).toBeInTheDocument();
-      expect(screen.getByText("1.4.0")).toBeInTheDocument();
+      // Label, header and release rows all read the version with its "v".
+      expect(screen.getAllByText("v1.4.2").length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText("v1.4.1")).toBeInTheDocument();
+      expect(screen.getByText("v1.4.0")).toBeInTheDocument();
     });
 
     expect(screen.getByText("current")).toBeInTheDocument();
@@ -196,9 +199,12 @@ describe("VersionMenu", () => {
     await waitFor(() => {
       const icon = screen.getByTestId("version-alert-icon");
       expect(icon).toBeInTheDocument();
-      expect(icon).not.toHaveAttribute("data-aggressive");
+      // The design's outline triangle: stroked, never filled.
+      expect(icon).toHaveAttribute("fill", "none");
+      expect(icon).toHaveAttribute("stroke-width", "2.5");
+      expect(icon.getAttribute("class")).toContain("--color-status-attention");
     });
-    expect(screen.getByText("1.4.0")).toHaveAttribute("data-severity", "update");
+    expect(screen.getByText("v1.4.0")).toHaveAttribute("data-severity", "update");
     expect(
       screen.getByRole("button", { name: /Show Spur version information/ }),
     ).toHaveAccessibleName("Show Spur version information, update available");
@@ -210,7 +216,7 @@ describe("VersionMenu", () => {
     });
   });
 
-  it("escalates to the aggressive alert icon for a major release", async () => {
+  it("escalates the alert icon to the error tone for a major release", async () => {
     mockFetch({
       info: { payload: { version: "1.4.0" } },
       versions: {
@@ -229,9 +235,9 @@ describe("VersionMenu", () => {
     await waitFor(() => {
       const icon = screen.getByTestId("version-alert-icon");
       expect(icon).toBeInTheDocument();
-      expect(icon).toHaveAttribute("data-aggressive", "true");
+      expect(icon.getAttribute("class")).toContain("--color-status-error");
     });
-    expect(screen.getByText("1.4.0")).toHaveAttribute("data-severity", "major");
+    expect(screen.getByText("v1.4.0")).toHaveAttribute("data-severity", "major");
     expect(
       screen.getByRole("button", { name: /Show Spur version information/ }),
     ).toHaveAccessibleName("Show Spur version information, major update available");
@@ -267,6 +273,11 @@ describe("VersionMenu", () => {
       { tag: "1.4.2", publishedAt: "2026-05-30T00:00:00.000Z" },
     ];
 
+    /** The notice box as its two lines: bold title, secondary detail. */
+    function noticeLines(notice: HTMLElement): string[] {
+      return [...notice.children].map((line) => line.textContent ?? "");
+    }
+
     function mockWithFailure(options: {
       autoUpdate: boolean;
       failureKind: string;
@@ -301,18 +312,29 @@ describe("VersionMenu", () => {
       await waitFor(() => {
         expect(screen.getByTestId("version-rollback-icon")).toBeInTheDocument();
       });
+      // The design's outline counter-clockwise arrow, stroked in the error tone.
+      const glyph = screen.getByTestId("version-rollback-icon");
+      expect(glyph).toHaveAttribute("fill", "none");
+      expect(glyph).toHaveAttribute("stroke-width", "2.5");
+      expect(glyph.getAttribute("class")).toContain("--color-status-error");
       expect(screen.queryByTestId("version-alert-icon")).not.toBeInTheDocument();
-      expect(screen.getByText("1.4.2")).toHaveAttribute("data-severity", "update");
+      expect(screen.getByText("v1.4.2")).toHaveAttribute("data-severity", "update");
 
       fireEvent.click(trigger);
       const notice = await screen.findByTestId("version-update-failure");
-      // Exact text, no trailing full stop: the sibling status lines carry none.
-      expect(notice.textContent).toBe(
-        "Update to 1.5.0 failed, an automatic rollback happened, auto-update is suspended",
-      );
-      // Above the current-version row, i.e. the popover's first child.
-      expect(notice.parentElement?.firstElementChild).toBe(notice);
+      expect(noticeLines(notice)).toEqual([
+        "Update to v1.5.0 failed",
+        "An automatic rollback happened. Auto-update paused.",
+      ]);
+      expect(notice).toHaveAttribute("role", "alert");
+      expect(notice.className).toContain("bg-[var(--color-status-error-bg)]");
+      expect(notice.firstElementChild!.className).toContain("font-bold");
+      expect(notice.lastElementChild!.className).toContain("text-[var(--color-text-secondary)]");
+      // Below the Spur/Auto-update header, above the release rows.
+      expect(notice.previousElementSibling).toHaveTextContent(/^Spur v1\.4\.2/);
+      expect(notice.nextElementSibling?.tagName).toBe("UL");
       expect(screen.getByRole("checkbox", { name: "Auto update" })).not.toBeChecked();
+      expect(screen.getByTestId("version-auto-word")).toHaveTextContent("paused");
     });
 
     it("drops the suspension clause while auto-update is still on", async () => {
@@ -322,8 +344,12 @@ describe("VersionMenu", () => {
 
       fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
       const notice = await screen.findByTestId("version-update-failure");
-      expect(notice.textContent).toBe("Update to 1.5.0 failed, an automatic rollback happened");
+      expect(noticeLines(notice)).toEqual([
+        "Update to v1.5.0 failed",
+        "An automatic rollback happened.",
+      ]);
       expect(screen.getByRole("checkbox", { name: "Auto update" })).toBeChecked();
+      expect(screen.getByTestId("version-auto-word")).toHaveTextContent("on");
     });
 
     it("claims no suspension for a manual rollback on a host that never armed Auto", async () => {
@@ -341,8 +367,13 @@ describe("VersionMenu", () => {
 
       fireEvent.click(trigger);
       const notice = await screen.findByTestId("version-update-failure");
-      expect(notice.textContent).toBe("Update to 1.5.0 failed, an automatic rollback happened");
+      expect(noticeLines(notice)).toEqual([
+        "Update to v1.5.0 failed",
+        "An automatic rollback happened.",
+      ]);
       expect(screen.getByRole("checkbox", { name: "Auto update" })).not.toBeChecked();
+      // Off without a suspension reads OFF, never PAUSED.
+      expect(screen.getByTestId("version-auto-word")).toHaveTextContent("off");
     });
 
     it("says the install was not rolled back for install_unhealthy", async () => {
@@ -351,9 +382,16 @@ describe("VersionMenu", () => {
       render(<VersionMenu />);
 
       fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
-      expect((await screen.findByTestId("version-update-failure")).textContent).toBe(
-        "Update to 1.5.0 failed and was not rolled back, auto-update is suspended",
+      expect(noticeLines(await screen.findByTestId("version-update-failure"))).toEqual([
+        "Update to v1.5.0 failed",
+        "Not rolled back. Switch to a working version below. Auto-update paused.",
+      ]);
+      // The failed release row carries FAILED and keeps Switch.
+      const failedRow = screen.getByText("v1.5.0", { selector: "li b" }).closest("li")!;
+      expect(within(failedRow).getByText("failed").className).toContain(
+        "text-[var(--color-status-error)]",
       );
+      expect(within(failedRow).getByRole("button", { name: "Switch Spur to 1.5.0" })).toBeTruthy();
     });
 
     it("preempts a major severity: one glyph, no aggressive triangle", async () => {
@@ -373,7 +411,7 @@ describe("VersionMenu", () => {
         expect(screen.getByTestId("version-rollback-icon")).toBeInTheDocument();
       });
       expect(screen.queryByTestId("version-alert-icon")).not.toBeInTheDocument();
-      expect(screen.getByText("1.4.2")).toHaveAttribute("data-severity", "major");
+      expect(screen.getByText("v1.4.2")).toHaveAttribute("data-severity", "major");
       expect(
         screen.getByRole("button", { name: /Show Spur version information/ }),
       ).toHaveAccessibleName(
@@ -398,7 +436,7 @@ describe("VersionMenu", () => {
       await waitFor(() => {
         expect(screen.getByTestId("version-rollback-icon")).toBeInTheDocument();
       });
-      const label = screen.getByText("1.5.0");
+      const label = screen.getByText("v1.5.0");
       expect(label).toHaveAttribute("data-severity", "none");
       expect(label.className).toContain("font-bold");
       expect(label.className).toContain("--color-status-error");
@@ -434,6 +472,19 @@ describe("VersionMenu", () => {
       expect(screen.queryByTestId("version-update-failure")).not.toBeInTheDocument();
     });
 
+    it.each([
+      "rolled_back",
+      "install_unhealthy",
+      "interrupted_unknown",
+      "restart_skipped",
+    ] as const)("renders the %s notice title in the secondary text tone", async (failureKind) => {
+      mockWithFailure({ autoUpdate: false, failureKind });
+      render(<VersionMenu />);
+      fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
+      const notice = await screen.findByTestId("version-update-failure");
+      expect(notice.querySelector("b")).toHaveClass("text-[var(--color-text-secondary)]");
+    });
+
     it("renders an interrupted_unknown payload instead of rejecting it (A10)", async () => {
       // An unrecognised failureKind used to fail isRuntimeVersionsResponse and
       // throw, killing the version label and the Auto checkbox along with the
@@ -443,14 +494,24 @@ describe("VersionMenu", () => {
       render(<VersionMenu />);
 
       const trigger = await screen.findByRole("button", { name: /Show Spur version information/ });
-      expect(await screen.findByText("1.4.2")).toBeInTheDocument();
+      expect(await screen.findByText("v1.4.2")).toBeInTheDocument();
 
       fireEvent.click(trigger);
       const notice = await screen.findByTestId("version-update-failure");
-      expect(notice.textContent).toBe(
-        "Update to 1.5.0 was interrupted, the host may have been changed, auto-update is suspended",
-      );
+      expect(noticeLines(notice)).toEqual([
+        "Update to v1.5.0 interrupted",
+        "The host may have changed. Switch to a known version below. Auto-update paused.",
+      ]);
       expect(screen.getByRole("checkbox", { name: "Auto update" })).toBeInTheDocument();
+    });
+
+    it("keeps Auto off without claiming suspension when an automatic install only needs restart", async () => {
+      mockWithFailure({ autoUpdate: false, failureKind: "restart_skipped" });
+      render(<VersionMenu />);
+      fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
+      expect(screen.getByRole("checkbox", { name: "Auto update" })).not.toBeChecked();
+      expect(screen.getByTestId("version-auto-word")).toHaveTextContent("off");
+      expect(screen.getByTestId("version-update-failure")).not.toHaveTextContent(/paused/i);
     });
 
     it("asks for a restart when an install succeeded but the services were not restarted (A9)", async () => {
@@ -459,19 +520,28 @@ describe("VersionMenu", () => {
       render(<VersionMenu />);
 
       const trigger = await screen.findByRole("button", { name: /Show Spur version information/ });
+      // An install that only needs a restart is attention, not a failure: no rollback glyph.
       await waitFor(() => {
-        expect(screen.getByTestId("version-rollback-icon")).toBeInTheDocument();
+        expect(screen.getByTestId("version-alert-icon")).toBeInTheDocument();
       });
+      expect(screen.queryByTestId("version-rollback-icon")).not.toBeInTheDocument();
+      expect(screen.getByText("v1.4.2").className).toContain("--color-status-attention");
       expect(trigger).toHaveAccessibleName(
         "Show Spur version information, update installed, restart required",
       );
 
       fireEvent.click(trigger);
       const notice = await screen.findByTestId("version-update-failure");
-      expect(notice.textContent).toBe(
-        "Update to 1.5.0 installed but the services were not restarted — restart Spur to finish",
-      );
+      expect(noticeLines(notice)).toEqual([
+        "v1.5.0 installed, restart required",
+        "Services were not restarted. Restart Spur to finish.",
+      ]);
+      expect(notice.className).toContain("bg-[var(--color-status-attention-bg)]");
       expect(screen.getByRole("checkbox", { name: "Auto update" })).toBeChecked();
+      // The installed release carries INSTALLED and no Switch.
+      const installedRow = screen.getByText("v1.5.0", { selector: "li b" }).closest("li")!;
+      expect(within(installedRow).getByText("installed")).toBeInTheDocument();
+      expect(within(installedRow).queryByRole("button")).toBeNull();
     });
 
     it("picks up a daemon-side disarm and the notice on the next poll, with no reload", async () => {
@@ -584,7 +654,7 @@ describe("VersionMenu", () => {
         expect(screen.getByRole("checkbox", { name: "Auto update" })).toBeChecked();
       });
       expect(screen.getByTestId("version-update-failure")).toBeInTheDocument();
-      expect(screen.getByTestId("version-rollback-icon")).toBeInTheDocument();
+      expect(screen.getByTestId("version-alert-icon")).toBeInTheDocument();
       expect(versionsFetchCount).toBe(1);
     });
 
@@ -638,8 +708,18 @@ describe("VersionMenu", () => {
 
       fireEvent.click(screen.getByRole("checkbox", { name: "Auto update" }));
 
-      expect(await screen.findByTestId("version-auto-update-error")).toHaveTextContent(
-        "config changed on disk",
+      const error = await screen.findByTestId("version-auto-update-error");
+      expect(error).toHaveTextContent("config changed on disk");
+      expect(error).toHaveAttribute("role", "alert");
+      expect(error.className.split(" ")).toEqual(
+        expect.arrayContaining([
+          "border",
+          "border-[var(--color-status-error-border)]",
+          "bg-[var(--color-status-error-bg)]",
+          "text-[var(--color-status-error)]",
+          "px-2",
+          "py-1.5",
+        ]),
       );
       // The box tracks the server, so the notice it failed to clear stays.
       expect(screen.getByRole("checkbox", { name: "Auto update" })).not.toBeChecked();
@@ -776,11 +856,11 @@ describe("VersionMenu", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
     fireEvent.click(await screen.findByTestId("switch-version-1.5.0"));
 
-    await screen.findByRole("dialog");
+    await screen.findByRole("dialog", { name: "Switch Spur version" });
     fireEvent.click(screen.getByRole("button", { name: "Switch" }));
 
     await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Switch Spur version" })).not.toBeInTheDocument();
     });
     expect(switchCalls).toEqual([{ body: { version: "1.5.0" } }]);
   });
@@ -804,7 +884,7 @@ describe("VersionMenu", () => {
     render(<VersionMenu />);
     fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
     fireEvent.click(await screen.findByTestId("switch-version-1.5.0"));
-    await screen.findByRole("dialog");
+    await screen.findByRole("dialog", { name: "Switch Spur version" });
 
     // Fake timers from here so the confirmation poll interval is controllable.
     vi.useFakeTimers();
@@ -841,7 +921,7 @@ describe("VersionMenu", () => {
     render(<VersionMenu />);
     fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
     fireEvent.click(await screen.findByTestId("switch-version-1.5.0"));
-    await screen.findByRole("dialog");
+    await screen.findByRole("dialog", { name: "Switch Spur version" });
 
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole("button", { name: "Switch" }));
@@ -907,7 +987,7 @@ describe("VersionMenu", () => {
         /running from a source checkout/,
       );
     });
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Switch Spur version" })).toBeInTheDocument();
   });
 
   it("renders the validated active target from an in-progress 409 response", async () => {
@@ -952,10 +1032,15 @@ describe("VersionMenu", () => {
 
     const checkbox = await screen.findByRole("checkbox", { name: "Auto update" });
     expect(checkbox).not.toBeChecked();
-    expect(screen.getByText("Auto")).toHaveClass("text-[var(--color-text-tertiary)]");
+    // The DS square, drawn large (16px) in the phone sheet.
+    expect(checkbox.className).toBe(`${CHECKBOX_CLASS} max-sm:h-4 max-sm:w-4`);
+    expect(checkbox.closest("label")).toHaveTextContent(/^Auto-updateoff$/);
+    expect(screen.getByTestId("version-auto-word")).toHaveClass(
+      "text-[var(--color-text-tertiary)]",
+    );
   });
 
-  it("renders the Auto checkbox checked and bold when on", async () => {
+  it("renders the Auto checkbox checked with a ready ON word when on", async () => {
     mockFetch({
       info: { payload: { version: "1.4.2" } },
       versions: { payload: { current: "1.4.2", available: [], autoUpdate: true } },
@@ -966,8 +1051,52 @@ describe("VersionMenu", () => {
 
     const checkbox = await screen.findByRole("checkbox", { name: "Auto update" });
     expect(checkbox).toBeChecked();
-    expect(screen.getByText("Auto")).toHaveClass("font-bold");
-    expect(screen.getByText("Auto")).toHaveClass("text-[var(--color-text-primary)]");
+    const word = screen.getByTestId("version-auto-word");
+    expect(word).toHaveTextContent("on");
+    expect(word).toHaveClass("font-bold");
+    expect(word).toHaveClass("text-[var(--color-status-ready)]");
+  });
+
+  it.each([
+    ["none", { available: [] }, "font-normal", "--color-text-tertiary", null],
+    [
+      "update",
+      { available: [{ tag: "1.5.0", publishedAt: "2026-06-01T00:00:00.000Z" }] },
+      "font-bold",
+      "--color-status-attention",
+      "version-alert-icon",
+    ],
+    [
+      "rolled_back",
+      {
+        available: [],
+        updateFailure: { version: "1.5.0", failureKind: "rolled_back", initiator: "manual" },
+      },
+      "font-bold",
+      "--color-status-error",
+      "version-rollback-icon",
+    ],
+    [
+      "restart_skipped",
+      {
+        available: [],
+        updateFailure: { version: "1.5.0", failureKind: "restart_skipped", initiator: "manual" },
+      },
+      "font-bold",
+      "--color-status-attention",
+      "version-alert-icon",
+    ],
+  ] as const)("trigger tone per failure kind: %s", async (_kind, extra, weight, color, icon) => {
+    mockFetch({
+      info: { payload: { version: "1.4.2" } },
+      versions: { payload: { current: "1.4.2", autoUpdate: false, ...extra } },
+    });
+    render(<VersionMenu />);
+    if (icon) await screen.findByTestId(icon);
+    const label = await screen.findByText("v1.4.2");
+    await waitFor(() => expect(label.className).toContain(weight));
+    expect(label.className).toContain(color);
+    expect(label.className).toContain("truncate");
   });
 
   it("renders the Auto checkbox unchecked when the field is absent from the payload", async () => {
@@ -1017,7 +1146,7 @@ describe("VersionMenu", () => {
     expect(autoUpdateCalls).toEqual([{ body: { enabled: true } }]);
   });
 
-  it("dims the whole Auto control together while the toggle request is in flight", async () => {
+  it("dims each part of the Auto control once while the toggle request is in flight", async () => {
     let releaseAutoUpdate: (() => void) | undefined;
     const autoUpdateDelay = new Promise<void>((resolve) => {
       releaseAutoUpdate = resolve;
@@ -1038,8 +1167,11 @@ describe("VersionMenu", () => {
       expect(checkbox).toBeDisabled();
     });
     const label = checkbox.closest("label");
+    const words = screen.getByTestId("version-auto-word").parentElement;
     expect(label?.className).toContain("cursor-not-allowed");
-    expect(label?.className).toContain("opacity-50");
+    expect(label?.className).not.toContain("opacity-50");
+    expect(words?.className).toContain("opacity-50");
+    expect(checkbox.className).toContain("disabled:opacity-50");
     expect(label?.className).not.toContain("cursor-pointer");
 
     releaseAutoUpdate?.();
@@ -1048,6 +1180,7 @@ describe("VersionMenu", () => {
     });
     expect(label?.className).toContain("cursor-pointer");
     expect(label?.className).not.toContain("opacity-50");
+    expect(words?.className).not.toContain("opacity-50");
   });
 
   it("leaves the box at the previous server value on a failed toggle", async () => {
@@ -1087,7 +1220,7 @@ describe("VersionMenu", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
     fireEvent.click(await screen.findByTestId("switch-version-1.5.0"));
 
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog", { name: "Switch Spur version" });
     expect(dialog).toHaveTextContent("Auto update will be turned off.");
   });
 
@@ -1110,7 +1243,7 @@ describe("VersionMenu", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
     fireEvent.click(await screen.findByTestId("switch-version-1.5.0"));
 
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog", { name: "Switch Spur version" });
     expect(dialog).not.toHaveTextContent("Auto update will be turned off.");
   });
 
@@ -1154,7 +1287,7 @@ describe("VersionMenu", () => {
     expect(versionsFetchCount).toBe(1);
 
     fireEvent.click(await screen.findByTestId("switch-version-1.5.0"));
-    await screen.findByRole("dialog");
+    await screen.findByRole("dialog", { name: "Switch Spur version" });
 
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole("button", { name: "Switch" }));

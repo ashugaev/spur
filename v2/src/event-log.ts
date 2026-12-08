@@ -264,7 +264,6 @@ export function buildUserInputLogEntry(input: UserInputLogRequest): SpurLogEntry
       ...(input.details ?? {}),
       inputKind: input.kind,
       source: input.source,
-      text,
       ...(attachments.length > 0 ? { attachments } : {}),
     },
   };

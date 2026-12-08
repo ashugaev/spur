@@ -12,8 +12,7 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
 `SPUR_REVIEW_APP_CONFIG`: reviewer App config with private `consent.approverUserId`; `v2/src/review-interface-consent.ts`.
-Approval Gate policy JSON requires CI run-name provenance from `.github/workflows/ci.yml`: `v2/src/review-gate.ts`.
-Approval writer variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/review-approval.yml`.
+Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
 
 ## Config registry
 
@@ -42,7 +41,7 @@ Full field-by-field shape: [spur.yaml.reference](../v2/spur.yaml.reference).
 
 ## selfDestruct, steps
 
-`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`.
+`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`, `.step_not_landed`.
 
 ## Desk groups
 
@@ -107,6 +106,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `projects.<id>.tokenBudgetWarnOnly`: boolean, default `false`; with `tokenBudget`, marks exceeded usage without blocking or stopping the session. Without `tokenBudget`, no effect. See `v2/src/config.ts`.
 - `projects.<id>.restoreAfterReboot` (`false`). See [Restore after reboot](#restore-after-reboot).
 - `projects.<id>.sidecars.<name>` (map, mutually exclusive with `devServer`; built-in `playwright` — [Built-in MCP sidecars](commands.md#built-in-mcp-sidecars)), `.idleTtlMinutes` ([Sidecar reaping](#sidecar-reaping)), `.ports.<id>.{env,start,end,url}` ([Sidecars](commands.md#sidecars)); `v2/src/config.ts`.
+- Repository `isolated` reserves daemon/frontend ports for one owned stand; standalone entries remain available; `spur.yaml`, `scripts/spur-isolated.sh`, [Sidecars](commands.md#sidecars).
 - Isolated Telegram: retained `TELEGRAM_TEST_BOT_TOKEN`, `TELEGRAM_TEST_CHAT_ID`, `TELEGRAM_TEST_ALLOWED_USERS`, `TELEGRAM_TEST_ALLOWED_CHATS` string fields; reject known resolved supplied-project Telegram token collisions before seed/attachment, unresolved/undisclosed tokens unchecked, one local poller per bot, no production fallback; `v2/src/config.ts`, `v2/src/isolated-telegram.ts`, [Sidecars](commands.md#sidecars).
 - `SPUR_ISOLATED_TELEGRAM`: `test` (default) or `off` (no TEST fixture, lease, or Telegram source); empty/invalid reject launch; set on daemon sidecar `env`, UI env does not propagate to dependency; `scripts/spur-isolated-daemon.sh`.
 - `TMPDIR` isolated `owner.sock` full pathname: Linux107/Darwin103 UTF-8 bytes, checked before TEST setup; `v2/bin/isolated-daemon-owner.mjs`.

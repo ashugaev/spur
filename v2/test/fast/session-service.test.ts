@@ -113,6 +113,7 @@ import {
   sendSensitiveMessageToTmuxMock,
   sendSubmitKeyToTmuxMock,
   sendMenuSelectionKeysMock,
+  inspectMissedPasteMock,
   tmuxPaneDeadMock,
   tmuxSessionExistsMock,
   getTmuxSessionPresenceMock,
@@ -2920,6 +2921,57 @@ describe("SessionService", () => {
     },
   );
 
+  it.each([
+    {
+      tmux: false,
+      source: "runtime_probe",
+      error: "Session status detection failed: tmux list-windows failed: The operation was aborted",
+    },
+    {
+      tmux: true,
+      source: "runtime_probe",
+      error: "Session status detection failed: tmux list-windows failed: The operation was aborted",
+    },
+    {
+      tmux: false,
+      source: "other",
+      error:
+        "Session status detection failed: Resource readout api-1--dev: tmux list-windows failed: The operation was aborted",
+    },
+    {
+      tmux: true,
+      source: "other",
+      error:
+        "Session status detection failed: Resource readout api-1--dev: tmux list-windows failed: The operation was aborted",
+    },
+  ] as const)(
+    "replaces a stale probe error with the agent-loss outcome (tmux=$tmux, $source)",
+    async ({ tmux, source, error }) => {
+      const record = runningSession({ error, errorSource: source });
+      const sessions = createSessionStore(record);
+      tmuxSessionExistsMock.mockResolvedValue(tmux);
+      isProcessRunningInTmuxMock.mockResolvedValue(false);
+      const service = await createDisposedSessionService();
+      try {
+        await service.get(record.id);
+        const updated = sessions.get(record.id);
+        if (tmux) {
+          expect(updated).toMatchObject({
+            status: "errored",
+            error: "Agent runtime exited unexpectedly.",
+            errorSource: "inferred_runtime_exit",
+          });
+        } else {
+          expect(updated).toMatchObject({ status: "stopped", stopReason: "runtime_lost" });
+          expect(updated?.error).toBeUndefined();
+          expect(updated?.errorSource).toBeUndefined();
+        }
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
   it("protects runtime_lost reconciliation while pane ownership outlives restore warmup", async () => {
     const record = runningSession();
     const sessions = createSessionStore(record);
@@ -3503,10 +3555,10 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn",
-          text: "hello",
         }),
       }),
     ]);
+    expect(inputLogEntries("api-1")[0]).not.toHaveProperty("details.text");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
     expect(
       logSpurEventMock.mock.calls
@@ -3981,6 +4033,32 @@ describe("SessionService", () => {
 
         expect(spawned.id).toBe("api-2");
         expect(sessions.get("api-1")?.status).toBe("completed");
+        service.dispose();
+      });
+
+      it("handoff keeps a live Codex source's codex-home", async () => {
+        mockClaudeJsonlState("waiting");
+        const source = sessionRecord({
+          id: "api-2",
+          status: "running",
+          workspaceId: "api-1",
+          worktreePath: "/tmp/spur-worktrees/api/api-1",
+        });
+        const { sessions, service } = await gatedService(true, source);
+        sessions.set("api-1", sessionRecord({ id: "api-1", status: "running" }));
+        workspaceExistsMock.mockReturnValue(true);
+        reserveNextSessionIdMock.mockResolvedValue("api-3");
+
+        await service.handoff(
+          "api-2",
+          { agent: "cursor" },
+          { todoActor: { kind: "human", origin: "cli" } },
+        );
+
+        expect(sessions.get("api-2")?.status).toBe("completed");
+        expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-2", [
+          "codex-home",
+        ]);
         service.dispose();
       });
 
@@ -10430,7 +10508,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn_background",
-          text: "hello",
         }),
       }),
     ]);
@@ -12016,7 +12093,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn",
-          text: "describe this image",
           attachments: [{ id: "1773828300000-shot.png", name: "shot.png" }],
         }),
       }),
@@ -14342,7 +14418,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send",
-          text: "follow up",
         }),
       }),
     ]);
@@ -16881,7 +16956,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send",
-          text: "follow up",
         }),
       }),
     ]);
@@ -17866,7 +17940,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send_direct",
-          text: "send immediately",
         }),
       }),
     ]);
@@ -18171,10 +18244,370 @@ describe("SessionService", () => {
         expect(sentAt).toHaveLength(2);
         expect(sentAt[0]! - t0).toBeGreaterThanOrEqual(60_000);
         expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
-        // w2 is a new batch: its own cap holds m2 again.
+        // w2 is new and m2 is a new queue head: both caps hold m2 again.
         expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(60_000);
         expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["m1", "m2"]);
         expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("bounds the hold per queued message while new trigger batches keep arriving", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["queued follow up"]);
+      const t0 = Date.now();
+      const streamMs = 30 * 60_000;
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        return elapsed < streamMs ? [`w${Math.floor(elapsed / 50_000)}`] : [];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(sentAt).toHaveLength(1);
+        // 2x idle window (60 s) plus one poll tick, not the whole stream.
+        expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("does not hold the next queued message behind a batch already held for twice the send window", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1", "m2"]);
+      const t0 = Date.now();
+      pendingTriggerSendWorkIdsMock.mockReturnValue(["w1"]);
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(sentAt).toHaveLength(2);
+        expect(sentAt[0]! - t0).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
+        // The 30 s gap is the settle after m1's pane write, not a hold; a
+        // fresh hold on m2 would add 60 s.
+        expect(sentAt[1]! - sentAt[0]!).toBeLessThan(60_000);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["m1", "m2"]);
+        expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold when the queue head changes by removal", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["m1", "m2"]);
+      const t0 = Date.now();
+      let removedAt = 0;
+      let removal: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { removeQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      // The removal runs inside the mock so it lands between two polls, not
+      // inside a sleep that auto-advances the fake clock.
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (removedAt === 0 && elapsed >= 10_000) {
+          removedAt = Date.now();
+          removal = serviceRef.current?.removeQueuedMessage("api-1", "m1");
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await removal;
+        expect(removedAt).toBeGreaterThan(0);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["m2"]);
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - removedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - removedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for the same text queued again after the queue emptied", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1"]);
+      const t0 = Date.now();
+      let removed = false;
+      // The queue is emptied by a store write, as a pause that drops the queue
+      // does, so only the loop's empty-queue clear can end the head clock.
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (!removed && elapsed >= 10_000) {
+          removed = true;
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          const { queuedMessages: _dropped, ...emptied } = record;
+          sessions.set("api-1", emptied);
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(removed).toBe(true);
+        expect(sentAt).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(70_000);
+
+        const record = sessions.get("api-1");
+        if (!record) throw new Error("missing session");
+        sessions.set("api-1", {
+          ...record,
+          queuedMessages: { messages: ["m1"], awaitingPrompt: false },
+        });
+        listSessionsMock.mockReturnValue([sessions.get("api-1")]);
+        const queuedAt = Date.now();
+        await sessionServiceInternals(service).runDeliveryLoop("api-1");
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - queuedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - queuedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for the same text queued again right after its removal", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["m1"]);
+      const t0 = Date.now();
+      let requeuedAt = 0;
+      const serviceRef: {
+        current?: { removeQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      let removal: Promise<unknown> | undefined;
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (requeuedAt === 0 && elapsed >= 10_000) {
+          requeuedAt = Date.now();
+          removal = serviceRef.current?.removeQueuedMessage("api-1", "m1");
+          // Same synchronous span: no poll sees the queue empty in between.
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          sessions.set("api-1", {
+            ...record,
+            queuedMessages: { messages: ["m1"], awaitingPrompt: false },
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await removal;
+        expect(requeuedAt).toBeGreaterThan(0);
+        expect(sentAt).toHaveLength(1);
+        expect(sentAt[0]! - requeuedAt).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - requeuedAt).toBeLessThanOrEqual(63_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for an equal-text next message after a flush sends the head", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["ok", "ok"]);
+      const t0 = Date.now();
+      let flushedAt = 0;
+      let flush: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { flushQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (flush === undefined && elapsed >= 10_000) {
+          flush = serviceRef.current?.flushQueuedMessage("api-1", "ok").then(() => {
+            flushedAt = Date.now();
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await flush;
+        expect(flushedAt).toBeGreaterThan(0);
+        expect(sentAt).toHaveLength(2);
+        // 30 s settle after the flush's pane write, then a fresh 60 s hold.
+        // The stale head clock would release it about 50 s after the flush.
+        expect(sentAt[1]! - flushedAt).toBeGreaterThanOrEqual(85_000);
+        expect(sentAt[1]! - flushedAt).toBeLessThanOrEqual(93_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("restarts the hold for the same text queued again after a flush persists its removal then fails the ack probe", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions, sentAt } = seedQueue(["ok"]);
+      const t0 = Date.now();
+      let requeuedAt = 0;
+      let flush: Promise<unknown> | undefined;
+      const serviceRef: {
+        current?: { flushQueuedMessage(id: string, text: string): Promise<unknown> };
+      } = {};
+      pendingTriggerSendWorkIdsMock.mockImplementation(() => {
+        const elapsed = Date.now() - t0;
+        if (flush === undefined && elapsed >= 10_000) {
+          flush = serviceRef.current?.flushQueuedMessage("api-1", "ok").catch(() => {
+            // The unconfirmed-submit path persisted the removal before rethrowing.
+            const record = sessions.get("api-1");
+            if (!record) throw new Error("missing session");
+            const {
+              queuedMessageTyped: _typed,
+              submitUnconfirmedAt: _unconfirmed,
+              ...rest
+            } = record;
+            requeuedAt = Date.now();
+            sessions.set("api-1", {
+              ...rest,
+              queuedMessages: { messages: ["ok"], awaitingPrompt: false },
+            });
+          });
+        }
+        return [`w${Math.floor(elapsed / 50_000)}`];
+      });
+
+      const { SessionService } = await loadSessionServiceModule();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      serviceRef.current = service;
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockRejectedValueOnce(
+        new TmuxProbeUnknownError("ack probe failed"),
+      );
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        await flush;
+        expect(requeuedAt).toBeGreaterThan(0);
+        await sessionServiceInternals(service).runDeliveryLoop("api-1");
+        expect(sentAt).toHaveLength(2);
+        // 30 s settle after the flush's pane write, then a fresh 60 s hold.
+        expect(sentAt[1]! - requeuedAt).toBeGreaterThanOrEqual(85_000);
+        expect(sentAt[1]! - requeuedAt).toBeLessThanOrEqual(93_000);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    // Every row starts with a head clock set for head "m1" on a queue of
+    // ["m1", "m2"], then applies one mutation and reads the clock back.
+    it.each([
+      ["enqueue behind the head", "kept"],
+      ["remove a non-head message", "kept"],
+      ["remove the head", "cleared"],
+      ["flush a non-head message", "kept"],
+      ["flush the head", "cleared"],
+      ["flush the head, ack probe fails after the removal persists", "cleared"],
+      ["queue dropped by a record write, next loop pass", "cleared"],
+      ["retire through pruneSessionScopedState", "cleared"],
+      ["drain delivers the head", "cleared"],
+    ] as const)("head clock after queue mutation: %s -> %s", async (mutation, outcome) => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sessions } = seedQueue([]);
+      pendingTriggerSendWorkIdsMock.mockReturnValue(["w1"]);
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      // Queued after construction: the service starts no delivery runner for it.
+      const seeded = sessions.get("api-1");
+      if (!seeded) throw new Error("missing session");
+      sessions.set("api-1", {
+        ...seeded,
+        queuedMessages: { messages: ["m1", "m2"], awaitingPrompt: false },
+      });
+      const since = Date.now() - (mutation === "drain delivers the head" ? 120_000 : 0);
+      internals.triggerBatchHeadYield.set("api-1", { head: "m1", since });
+      // An aged batch holds nothing, so the drain case reaches its delivery.
+      internals.triggerBatchYieldSince.set("api-1", new Map([["w1", since]]));
+      try {
+        if (mutation === "enqueue behind the head") {
+          await service.send("api-1", { message: "m3", queue: true });
+        } else if (mutation === "remove a non-head message") {
+          await service.removeQueuedMessage("api-1", "m2");
+        } else if (mutation === "remove the head") {
+          await service.removeQueuedMessage("api-1", "m1");
+        } else if (mutation === "flush a non-head message") {
+          await service.flushQueuedMessage("api-1", "m2");
+        } else if (mutation === "flush the head") {
+          await service.flushQueuedMessage("api-1", "m1");
+        } else if (mutation.startsWith("flush the head, ack probe")) {
+          const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+          vi.spyOn(internals, "waitForSubmitAck").mockRejectedValueOnce(
+            new TmuxProbeUnknownError("ack probe failed"),
+          );
+          await expect(service.flushQueuedMessage("api-1", "m1")).rejects.toBeInstanceOf(
+            TmuxProbeUnknownError,
+          );
+        } else if (mutation.startsWith("queue dropped")) {
+          // Reopen drops the whole queue by record write, with no queue API call.
+          const record = sessions.get("api-1");
+          if (!record) throw new Error("missing session");
+          const { queuedMessages: _dropped, ...emptied } = record;
+          sessions.set("api-1", emptied);
+          expect(internals.triggerBatchHeadYield.has("api-1")).toBe(true);
+          await internals.runDeliveryLoop("api-1");
+        } else if (mutation.startsWith("retire")) {
+          internals.pruneSessionScopedState(new Set());
+        } else {
+          await internals.tryDeliverQueuedMessage("api-1");
+        }
+        expect(internals.triggerBatchHeadYield.get("api-1")).toEqual(
+          outcome === "kept" ? { head: "m1", since } : undefined,
+        );
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      for (const id of ["api-1", "api-2"]) {
+        internals.triggerBatchYieldSince.set(id, new Map([["w1", 1]]));
+        internals.triggerBatchHeadYield.set(id, { head: "m1", since: 1 });
+      }
+
+      internals.pruneSessionScopedState(new Set(["api-2"]));
+
+      expect(internals.triggerBatchYieldSince.has("api-1")).toBe(false);
+      expect(internals.triggerBatchHeadYield.has("api-1")).toBe(false);
+      expect(internals.triggerBatchYieldSince.has("api-2")).toBe(true);
+      expect(internals.triggerBatchHeadYield.has("api-2")).toBe(true);
+      service.dispose();
+    });
+
+    it("restarts the hold for an equal-text next message after a drain delivers", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T10:04:59.900Z") });
+      const { sentAt } = seedQueue(["ok", "ok"]);
+      const t0 = Date.now();
+      pendingTriggerSendWorkIdsMock.mockImplementation(() =>
+        sentAt.length === 0 ? ["w1"] : ["w1", "w2"],
+      );
+
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      try {
+        await sessionServiceInternals(service).deliveryRuns.get("api-1");
+        expect(sentAt).toHaveLength(2);
+        expect(sentAt[0]! - t0).toBeGreaterThanOrEqual(60_000);
+        expect(sentAt[0]! - t0).toBeLessThanOrEqual(63_000);
+        expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(60_000);
       } finally {
         service.dispose();
       }
@@ -22967,7 +23400,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send_direct",
-          text: "inspect this",
           attachments: [{ id: "1773828300000-shot.png", name: "shot.png" }],
         }),
       }),
@@ -29307,7 +29739,11 @@ describe("SessionService", () => {
         error: "Session status detection failed: ps failed: controlled",
         errorSource: "runtime_probe" as const,
       },
-      eligible: false,
+      outcome: {
+        error: "Agent runtime exited unexpectedly.",
+        errorSource: "inferred_runtime_exit" as const,
+      },
+      eligible: true,
     },
     {
       label: "server failure",
@@ -29341,7 +29777,10 @@ describe("SessionService", () => {
     const result = await service.reconcileStoppedSessions();
     await service.restoreRebootedSessions(result.driftedSessions);
 
-    expect(sessions.get("api-1")).toMatchObject({ status: "errored", ...scenario.evidence });
+    expect(sessions.get("api-1")).toMatchObject({
+      status: "errored",
+      ...("outcome" in scenario ? scenario.outcome : scenario.evidence),
+    });
     expect(result.driftedSessions).toEqual(
       scenario.eligible ? [{ id: "api-1", project: "api" }] : [],
     );
@@ -41331,6 +41770,7 @@ describe("SessionService", () => {
       updatedAt: "2026-03-18T10:01:00.000Z",
     });
     tmuxSessionExistsMock.mockResolvedValue(false);
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
     workspaceExistsMock.mockReturnValueOnce(true).mockReturnValue(false);
 
     const { SessionService } = await loadSessionServiceModule();
@@ -41343,7 +41783,10 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
     expect(removeWorktreeMock).toHaveBeenCalledWith("/repo/api", "/tmp/spur-worktrees/api/api-1");
     expect(deleteAgentHookStateMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1");
-    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-1", ["codex-home"]);
+    // A Claude session has no Codex rollouts to trim to.
+    expect(removeSessionSlotToolMock.mock.calls).toEqual([
+      [TEST_DATA_DIR, "api-1", ["codex-home"]],
+    ]);
     expect(deleteTelegramSourceStateForSessionMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
       "api",
@@ -41366,6 +41809,180 @@ describe("SessionService", () => {
         sessionId: "api-1",
       }),
     );
+  });
+
+  describe.each([
+    [
+      "an agent process survives the pane kill",
+      () => terminateAgentProcessesMock.mockResolvedValue({ status: "survivors", pids: [999] }),
+    ],
+    [
+      "the pane process capture is unavailable",
+      () => capturePaneAgentProcessesMock.mockResolvedValue({ status: "unavailable" }),
+    ],
+    [
+      "a detached process survives teardown",
+      () =>
+        terminateDetachedSessionProcessesMock.mockResolvedValue({
+          status: "survivors",
+          pids: [998],
+          matched: 1,
+        }),
+    ],
+    [
+      "the detached process sweep is unavailable",
+      () => terminateDetachedSessionProcessesMock.mockResolvedValue({ status: "unavailable" }),
+    ],
+    [
+      "the pane lookup is unreadable",
+      () => lookupTmuxPanePidMock.mockResolvedValue({ status: "unavailable" }),
+    ],
+  ])("complete keeps the whole codex-home when %s", (_name, arrange) => {
+    it("does not trim to the rollouts", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running" }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      arrange();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+
+      await service.complete("api-1");
+
+      expect(removeSessionSlotToolMock.mock.calls).toEqual([
+        [TEST_DATA_DIR, "api-1", ["codex-home"]],
+      ]);
+      service.dispose();
+    });
+  });
+
+  describe("complete trims the tool dir after confirmed teardown", () => {
+    async function completeAnchor(memberStatus: "running" | "killed") {
+      createSessionStore(
+        sessionRecord({ id: "api-1", status: "running", agent: "codex" }),
+        sessionRecord({ id: "api-2", status: memberStatus, workspaceId: "api-1" }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      await service.complete("api-1");
+      service.dispose();
+    }
+
+    const anchorTrims = () =>
+      removeSessionSlotToolMock.mock.calls.filter(
+        ([, id, keep]) => id === "api-1" && (keep as string[])[0] === "codex-home/sessions",
+      );
+
+    it("keeps an anchor's tool dir whole while a desk member runs", async () => {
+      await completeAnchor("running");
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    it("trims an anchor's tool dir when only terminal members remain", async () => {
+      await completeAnchor("killed");
+      expect(anchorTrims()).toHaveLength(1);
+    });
+
+    async function completeAgent(agent: "claude" | "codex") {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      const arrange = (lookup: Awaited<ReturnType<typeof lookupTmuxSessionPanePidsMock>>) =>
+        lookupTmuxSessionPanePidsMock.mockResolvedValue(lookup);
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      return {
+        arrange,
+        run: async () => {
+          await service.complete("api-1");
+          service.dispose();
+        },
+      };
+    }
+
+    // Codex's pre-kill lookup is all-pane too, so its counts are one above the probe count.
+    it.each([
+      ["pause", "claude", 0],
+      ["complete", "claude", 0],
+      ["pause", "codex", 1],
+      ["complete", "codex", 2],
+    ] as const)("%s of %s makes %i all-pane lookup(s)", async (action, agent, lookups) => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      lookupTmuxSessionPanePidsMock.mockClear();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+
+      await service[action]("api-1");
+
+      expect(lookupTmuxSessionPanePidsMock).toHaveBeenCalledTimes(lookups);
+      service.dispose();
+    });
+
+    it("keeps the whole codex-home when a Codex all-pane lookup is unavailable", async () => {
+      const { arrange, run } = await completeAgent("codex");
+      // Only the pre-kill capture lookup fails; the post-kill one reads empty.
+      lookupTmuxSessionPanePidsMock.mockResolvedValueOnce({ status: "unavailable" });
+      arrange({ status: "ok", panePids: [] });
+      await run();
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    // The pre-kill lookup reads empty; only the post-kill probe differs.
+    it("keeps the whole codex-home when tmux still reports a live pane after the kill", async () => {
+      const { arrange, run } = await completeAgent("codex");
+      lookupTmuxSessionPanePidsMock.mockResolvedValueOnce({ status: "ok", panePids: [] });
+      arrange({ status: "ok", panePids: [321] });
+      await run();
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    it("keeps the whole codex-home when the post-kill pane lookup is unavailable", async () => {
+      const { arrange, run } = await completeAgent("codex");
+      lookupTmuxSessionPanePidsMock.mockResolvedValueOnce({ status: "ok", panePids: [] });
+      arrange({ status: "unavailable" });
+      await run();
+      expect(anchorTrims()).toEqual([]);
+    });
+
+    it("completes and cleans up when the trim throws", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "running", agent: "codex" }));
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
+      removeSessionSlotToolMock.mockImplementation((_dir, _id, keep: string[]) => {
+        if (keep[0] === "codex-home/sessions") throw new Error("EACCES");
+      });
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+
+      const result = await service.complete("api-1");
+
+      expect(result.status).toBe("completed");
+      // Later teardown steps still ran.
+      expect(deleteTelegramSourceStateForSessionMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "api",
+        "api-1",
+      );
+      expect(
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => (entry as { event: string }).event === "session.tools.trim_failed",
+        ),
+      ).toHaveLength(1);
+      service.dispose();
+    });
   });
 
   describe("closeout archive", () => {
@@ -42587,6 +43204,7 @@ describe("SessionService", () => {
     store.set("api-1", { ...base, id: "api-1", tmuxSession: "api-1" });
     store.set("api-2", { ...base, id: "api-2", tmuxSession: "api-2" });
     tmuxSessionExistsMock.mockResolvedValue(false);
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: null });
     workspaceExistsMock.mockReturnValue(true);
     mkdirSync(artifactDirForSession("api-1"), { recursive: true });
     writeFileSync(`${artifactDirForSession("api-1")}/note.txt`, "shared note", "utf8");
@@ -42598,8 +43216,10 @@ describe("SessionService", () => {
 
     expect(existsSync(artifactDirForSession("api-1"))).toBe(true);
     expect(removeSessionSlotToolMock.mock.calls.filter(([, id]) => id === "api-1")).toEqual([]);
-    // The closing sibling's own tool dir is per-session; its codex-home survives completion.
-    expect(removeSessionSlotToolMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api-2", ["codex-home"]);
+    // The closing sibling's own tool dir is per-session.
+    expect(removeSessionSlotToolMock.mock.calls).toEqual([
+      [TEST_DATA_DIR, "api-2", ["codex-home"]],
+    ]);
   });
 
   it("keeps the workspace state file while completing a desk member with a live sibling", async () => {
@@ -55311,7 +55931,7 @@ describe("SessionService", () => {
     // remain-on-exit leaves a pane_dead=1 pane that still reports the tmux
     // session as existing — must be treated as not-alive, not as "already
     // running". Only the FIRST check (the stale pane) is dead; the freshly
-    // launched pane afterward (verifySidecarStartup's own check) is alive.
+    // launched pane afterward (the startup window's polls) is alive.
     sidecarTmuxAliveMock.mockResolvedValue(true);
     tmuxPaneDeadMock.mockResolvedValueOnce(true).mockResolvedValue(false);
 
@@ -57687,16 +58307,176 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1--dev");
   });
 
-  // AC-d: the identity capture is hoisted above verifySidecarStartup so the
+  it("startSidecar fails when the sidecar pane dies after the first startup poll", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            dev: {
+              command: "bash -c 'sleep 2; echo boom; exit 1'",
+              autoStart: false,
+              ports: { http: { env: "SPUR_RESERVED_PORT_DEV", start: 3000, end: 3010 } },
+            },
+          },
+        },
+      },
+    });
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+      sidecarNames: ["dev"],
+    });
+    // Alive for the first 3 polls after launch, dead from the 4th.
+    let postLaunchPolls = 0;
+    tmuxPaneDeadMock.mockImplementation(async (sessionName: string) => {
+      if (sessionName !== "api-1--dev" || createTmuxSidecarSessionMock.mock.calls.length === 0) {
+        return false;
+      }
+      postLaunchPolls += 1;
+      return postLaunchPolls > 3;
+    });
+    captureTmuxPaneOrEmptyMock.mockResolvedValue("boom\n");
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    await expect(service.startSidecar("api-1", "dev")).rejects.toThrow(
+      /Sidecar "dev" exited immediately after launch\.\nLast output:\nboom/,
+    );
+    expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1--dev");
+    expect(sessions.get("api-1")?.sidecarPorts).toBeUndefined();
+    expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).not.toContain(
+      "session.sidecar.started",
+    );
+    const paneCalls = tmuxPaneDeadMock.mock.calls.filter(([name]) => name === "api-1--dev");
+    expect(paneCalls.length).toBeGreaterThanOrEqual(4);
+    for (const [, options] of paneCalls) {
+      expect(options).toEqual({ fresh: true });
+    }
+  });
+
+  it("startSidecar returns once a reserved port listens", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            dev: {
+              command: "pnpm dev",
+              autoStart: false,
+              ports: { http: { env: "SPUR_RESERVED_PORT_DEV", start: 3000, end: 3000 } },
+            },
+          },
+        },
+      },
+    });
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+      sidecarNames: ["dev"],
+    });
+    snapshotListenersMock.mockResolvedValue({ ok: true, byPort: new Map([[3000, new Set([1])]]) });
+    tmuxPaneDeadMock.mockResolvedValue(false);
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    await service.startSidecar("api-1", "dev");
+
+    expect(tmuxPaneDeadMock.mock.calls.filter(([name]) => name === "api-1--dev")).toHaveLength(1);
+    expect(logSpurEventMock.mock.calls.map(([, entry]) => entry.event)).toContain(
+      "session.sidecar.started",
+    );
+  });
+
+  it("startup failure leaves a newer live sidecar launch untouched", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            dev: {
+              command: "pnpm dev",
+              autoStart: false,
+              ports: { http: { env: "SPUR_RESERVED_PORT_DEV", start: 3000, end: 3010 } },
+            },
+          },
+        },
+      },
+    });
+    const sessions = createSessionStore();
+    sessions.set("api-1", {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      prompt: "hello",
+      branch: "api-1",
+      worktree: true,
+      worktreePath: "/tmp/spur-worktrees/api/api-1",
+      tmuxSession: "api-1",
+      launchCommand: "claude --dangerously-skip-permissions",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:01:00.000Z",
+      sidecarNames: ["dev"],
+    });
+    // Dead on the 2nd startup poll, then alive again: a newer start has
+    // relaunched the pane by the time the launcher re-checks under the lock.
+    let postLaunchPolls = 0;
+    tmuxPaneDeadMock.mockImplementation(async (sessionName: string) => {
+      if (sessionName !== "api-1--dev" || createTmuxSidecarSessionMock.mock.calls.length === 0) {
+        return false;
+      }
+      postLaunchPolls += 1;
+      return postLaunchPolls === 2;
+    });
+
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    await expect(service.startSidecar("api-1", "dev")).rejects.toThrow(
+      /Sidecar "dev" exited immediately after launch/,
+    );
+    expect(killTmuxSessionMock).not.toHaveBeenCalled();
+    expect(sessions.get("api-1")?.sidecarPorts?.dev).toBeDefined();
+  });
+
+  // AC-d: the identity capture runs before the startup window opens so the
   // failed-start catch's reapSidecarByName can read the identity off disk
   // before clearSidecarProcEntry drops it. Ordering discriminator (not a
   // presence assertion, per the spec): wrap readSessionMock to record what
   // `owner.sidecarProcs?.dev` looked like on EVERY read of "api-1", then
   // assert a read saw the {pid,pgid,starttime} identity BEFORE the final
   // read (after clearSidecarProcEntry) sees it gone. Moving the write back
-  // below verifySidecarStartup makes every read in this failed-start chain
+  // below the startup window makes every read in this failed-start chain
   // see `undefined` — the assertion never finds the identity at all.
-  it("AC-d: persists the sidecar identity before verifySidecarStartup, so the failed-start catch reads it before it is cleared", async () => {
+  it("AC-d: persists the sidecar identity before the startup window, so the failed-start catch reads it before it is cleared", async () => {
     loadConfigMock.mockReturnValue({
       ...baseConfig(),
       projects: {
@@ -60461,7 +61241,6 @@ describe("SessionService", () => {
           details: expect.objectContaining({
             inputKind: "respawn_override_prompt",
             source: "respawn",
-            text: "edited prompt",
             attachments: [
               { id: "1773828300000-source.png", name: "source.png" },
               { id: "1773828300000-new.png", name: "new.png" },
@@ -66236,6 +67015,41 @@ describe("SessionService", () => {
       // Never on one read: the kill is authorized by two probes split by a delay.
       expect(isProcessRunningInTmuxMock.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(timerPromisesSleepMock).toHaveBeenCalledWith(1000);
+      service.dispose();
+    });
+
+    it.each([
+      {
+        label:
+          "kills orphaned tmux for a stopped record whose only error is a stale probe diagnostic",
+        error:
+          "Session status detection failed: tmux list-windows failed: The operation was aborted",
+        errorSource: "runtime_probe" as const,
+        killed: true,
+      },
+      {
+        label: "keeps orphaned tmux for a stopped record with a non-probe retained error",
+        error: "Retain these resources",
+        errorSource: undefined,
+        killed: false,
+      },
+    ])("$label", async ({ error, errorSource, killed }) => {
+      seedReaperSession({
+        status: "stopped",
+        stopReason: "runtime_lost",
+        error,
+        ...(errorSource ? { errorSource } : {}),
+      });
+      tmuxSessionExistsMock.mockResolvedValue(true);
+      isProcessRunningInTmuxMock.mockResolvedValue(false);
+      timerPromisesSleepMock.mockReset().mockResolvedValue(undefined);
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+
+      if (killed) expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
+      else expect(killTmuxSessionMock).not.toHaveBeenCalled();
       service.dispose();
     });
 
@@ -75384,6 +76198,475 @@ describe("SessionService", () => {
           .map(([, entry]) => entry)
           .find((entry) => entry.event === "session.pipeline.errored")?.details,
       ).toMatchObject({ awaitingStepIndex: 0 });
+    });
+  });
+
+  describe("pipeline step placement (#1000)", () => {
+    async function swallowedPaste(): Promise<Error> {
+      const { PasteNotInComposerError } = await import("../../src/runtime-tmux.js");
+      return new PasteNotInComposerError({
+        sessionName: "api-1",
+        fingerprint: "f1",
+        signalAtMiss: false,
+      });
+    }
+
+    type StepPipeline = NonNullable<SessionRecord["pipeline"]>;
+
+    async function seedPipeline(
+      pipeline: Partial<StepPipeline> = {},
+      overrides: Partial<SessionRecord> = {},
+    ) {
+      const sessions = createSessionStore();
+      const session = runningSession({
+        id: "api-1",
+        pipeline: { steps: ["research", "test"], nextStepIndex: 1, status: "running", ...pipeline },
+        ...overrides,
+      });
+      sessions.set(session.id, session);
+      createAgentSubmitAckBindingMock.mockResolvedValue(null);
+      isProcessRunningInTmuxMock.mockResolvedValue(true);
+      // Empty list: construction arms no delivery runner besides the one driven by the test.
+      listSessionsMock.mockReturnValue([]);
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      return { sessions, session, service, internals: sessionServiceInternals(service) };
+    }
+
+    // Each mocked sleep moves the fake clock by its duration; `stopWhen` ends the loop.
+    function advanceClockOnSleep(service: { dispose(): void }, stopWhen: () => boolean): void {
+      timerPromisesSleepMock.mockImplementation(async (ms: number) => {
+        vi.setSystemTime(Date.now() + ms);
+        if (stopWhen()) service.dispose();
+      });
+    }
+
+    function pipelineEvents(event: string) {
+      return logSpurEventMock.mock.calls.map(([, entry]) => entry).filter((e) => e.event === event);
+    }
+
+    function missedPane(
+      state: "unchanged" | "landed" | "collapsed" | "changed",
+      fingerprint = "f2",
+    ) {
+      return { state, fingerprint };
+    }
+
+    const MISSED = {
+      attempts: 1,
+      since: "2026-03-18T10:05:00.000Z",
+      fingerprint: "f1",
+      signalAtMiss: false,
+    };
+
+    it("passes verifyPlacement only on pipeline step sends (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline();
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledWith("api-1", expect.stringContaining("test"), {
+        agent: "claude",
+        verifyPlacement: true,
+      });
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({
+        nextStepIndex: 2,
+        awaitingStepIndex: 1,
+      });
+      expect(sessions.get("api-1")?.pipeline).not.toHaveProperty("stepNotLanded");
+    });
+
+    it("reschedules a swallowed pipeline step without advancing the step index (#1000)", async () => {
+      const { sessions, session, service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValueOnce(await swallowedPaste());
+      timerPromisesSleepMock.mockImplementation(async () => service.dispose());
+      const startedAt = Date.now();
+
+      await internals.runDeliveryLoop(session.id);
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      const pipeline = sessions.get(session.id)?.pipeline;
+      expect(pipeline).toMatchObject({
+        status: "running",
+        nextStepIndex: 1,
+        stepNotLanded: {
+          attempts: 1,
+          since: new Date(startedAt).toISOString(),
+          fingerprint: "f1",
+          signalAtMiss: false,
+        },
+      });
+      expect(pipeline?.awaitingStepIndex).toBeUndefined();
+      expect(pipeline?.nextStepNotBefore).toBe(new Date(startedAt + 30_000).toISOString());
+      const events = logSpurEventMock.mock.calls.map(([, entry]) => entry.event);
+      expect(events).toContain("session.pipeline.step_not_landed");
+      expect(events).not.toContain("session.pipeline.step_sent");
+      expect(events).not.toContain("session.pipeline.errored");
+    });
+
+    it("resends a swallowed pipeline step after the delay and clears the miss state once it lands (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValueOnce(await swallowedPaste());
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
+      advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length >= 2);
+      const startedAt = Date.now();
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(2);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(30_000);
+      const pipeline = sessions.get("api-1")?.pipeline;
+      expect(pipeline).toMatchObject({ nextStepIndex: 2, awaitingStepIndex: 1, status: "running" });
+      expect(pipeline).not.toHaveProperty("stepNotLanded");
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(1);
+      expect(pipelineEvents("session.pipeline.step_sent")).toHaveLength(1);
+    });
+
+    it("errors the pipeline after ten consecutive swallowed step sends (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValue(await swallowedPaste());
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
+      advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length > 12);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(10);
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({
+        status: "errored",
+        nextStepIndex: 1,
+        error: "Pipeline step 2/2 did not reach the agent composer after 10 attempts",
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(10);
+      expect(pipelineEvents("session.pipeline.errored")).toHaveLength(1);
+    });
+
+    it("still errors the pipeline when a step send fails for another reason (#1000)", async () => {
+      const { sessions, service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValueOnce(new Error("tmux exploded"));
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({
+        status: "errored",
+        error: "tmux exploded",
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(0);
+    });
+
+    it("keeps non-pipeline sends byte-identical without verifyPlacement (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { service } = await seedPipeline({
+        nextStepNotBefore: "2026-03-18T10:05:00.000Z",
+      });
+      sendMessageToTmuxMock.mockClear();
+
+      await service.send("api-1", { message: "follow up" });
+      await vi.advanceTimersByTimeAsync(0);
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenNthCalledWith(1, "api-1", "follow up", {
+        agent: "claude",
+      });
+    });
+
+    it.each(["cursor", "opencode"] as const)(
+      "calls sendMessageToTmux exactly as today for %s pipeline steps (#1000)",
+      async (agent) => {
+        const { session, service, internals } = await seedPipeline(
+          {},
+          { agent, launchCommand: `${agent} run` },
+        );
+        advanceClockOnSleep(service, () => true);
+
+        await internals.runDeliveryLoop(session.id);
+        service.dispose();
+
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageToTmuxMock.mock.calls[0]).toEqual([
+          "api-1",
+          formatPipelineStepMessage(session.prompt, "test", 1, 2),
+          { agent },
+        ]);
+      },
+    );
+
+    it("skips the paste on a retry while the dialog fingerprint is unchanged (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("unchanged", "f1"));
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(inspectMissedPasteMock).toHaveBeenCalledWith(
+        "api-1",
+        "claude",
+        expect.stringContaining("test"),
+        "f1",
+        false,
+      );
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toMatchObject({
+        attempts: 2,
+        since: MISSED.since,
+        fingerprint: "f1",
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")[0]?.details).toMatchObject({
+        skipped: true,
+        attempt: 2,
+      });
+    });
+
+    it("keeps stepNotLanded out of list and detail responses while it stays on disk (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, session, service } = await seedPipeline({ stepNotLanded: MISSED });
+      listSessionsMock.mockReturnValue([session]);
+
+      const detail = await service.get("api-1");
+      const listed = (await service.list({ view: "full" })).find((item) => item.id === "api-1") as
+        | SessionView
+        | undefined;
+      service.dispose();
+
+      for (const view of [detail, listed]) {
+        expect(view?.pipeline).toEqual({
+          steps: ["research", "test"],
+          nextStepIndex: 1,
+          status: "running",
+        });
+      }
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toEqual(MISSED);
+    });
+
+    it("counts a collapsed placeholder as a miss without keys and refreshes the fingerprint (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("collapsed", "f9"));
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toEqual({
+        ...MISSED,
+        attempts: 2,
+        fingerprint: "f9",
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")[0]?.details).toMatchObject({
+        skipped: true,
+        attempt: 2,
+      });
+    });
+
+    it("re-pastes on a retry once the pane fingerprint differs (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledWith("api-1", expect.stringContaining("test"), {
+        agent: "claude",
+        verifyPlacement: true,
+      });
+      expect(sessions.get("api-1")?.pipeline).not.toHaveProperty("stepNotLanded");
+    });
+
+    it("errors after ten misses with the dialog left open in about five minutes (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValue(await swallowedPaste());
+      inspectMissedPasteMock.mockResolvedValue(missedPane("unchanged", "f1"));
+      advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length > 12);
+      const start = Date.now();
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({
+        status: "errored",
+        error: "Pipeline step 2/2 did not reach the agent composer after 10 attempts",
+      });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(270_000);
+      expect(Date.now() - start).toBeLessThanOrEqual(320_000);
+    });
+
+    it("holds a swallowed-step retry until the agent classifies as waiting (#1000)", async () => {
+      mockClaudeJsonlState("working");
+      const { service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("changed"));
+      const sendsAtSleep: number[] = [];
+      timerPromisesSleepMock.mockImplementation(async () => {
+        sendsAtSleep.push(sendMessageToTmuxMock.mock.calls.length);
+        if (sendsAtSleep.length === 1) {
+          mockClaudeJsonlState("waiting");
+        } else {
+          service.dispose();
+        }
+      });
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendsAtSleep[0]).toBe(0);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("errors the pipeline when the agent exits during a swallowed-step hold (#1000)", async () => {
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      getTmuxSessionPresenceMock.mockReset().mockResolvedValue({
+        present: false,
+        unresponsive: false,
+      });
+      advanceClockOnSleep(service, () => false);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({
+        status: "errored",
+        error: "Pipeline step 2/2 ended before the agent returned to a prompt",
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(inspectMissedPasteMock).not.toHaveBeenCalled();
+    });
+
+    it("errors the pipeline when a swallowed-step hold passes the step timeout (#1000)", async () => {
+      mockClaudeJsonlState("needs_input");
+      const { sessions, service, internals } = await seedPipeline({
+        stepNotLanded: { ...MISSED, since: new Date(Date.now() - 3_601_000).toISOString() },
+      });
+      advanceClockOnSleep(service, () => false);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({
+        status: "errored",
+        error: "Pipeline step 2/2 timed out waiting for the agent prompt",
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("logs miss attempt metadata without raw pane text (#1000)", async () => {
+      const { service, internals } = await seedPipeline();
+      sendMessageToTmuxMock.mockRejectedValueOnce(await swallowedPaste());
+      timerPromisesSleepMock.mockImplementation(async () => service.dispose());
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      const details = pipelineEvents("session.pipeline.step_not_landed")[0]?.details;
+      expect(details).toEqual({
+        stepIndex: 2,
+        totalSteps: 2,
+        attempt: 1,
+        limit: 10,
+        skipped: false,
+      });
+    });
+
+    it("sends no Enter when the late paste is gone by the time the lock is held (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      // Pass 1 inspection says landed, the recheck under the lock says changed.
+      inspectMissedPasteMock
+        .mockResolvedValueOnce(missedPane("landed"))
+        .mockResolvedValueOnce(missedPane("changed"))
+        .mockResolvedValue(missedPane("changed"));
+      advanceClockOnSleep(service, () => sendMessageToTmuxMock.mock.calls.length >= 1);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      // The next pass saw "changed" and fell back to the full verified send.
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageToTmuxMock.mock.calls[0]?.[2]).toEqual({
+        agent: "claude",
+        verifyPlacement: true,
+      });
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(0);
+      expect(sessions.get("api-1")?.pipeline).toMatchObject({ status: "running" });
+    });
+
+    it("waits without sending or counting while the pane capture fails (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(null);
+      let sleeps = 0;
+      timerPromisesSleepMock.mockImplementation(async () => {
+        sleeps += 1;
+        if (sleeps >= 3) service.dispose();
+      });
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(inspectMissedPasteMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.pipeline?.stepNotLanded).toEqual(MISSED);
+      expect(pipelineEvents("session.pipeline.step_not_landed")).toHaveLength(0);
+    });
+
+    it("sends only Enter when a missed step paste rendered late (#1000)", async () => {
+      mockClaudeJsonlState("waiting");
+      const { sessions, service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("landed"));
+      advanceClockOnSleep(service, () => true);
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledTimes(1);
+      expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledWith("api-1", undefined);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      const pipeline = sessions.get("api-1")?.pipeline;
+      expect(pipeline).toMatchObject({ nextStepIndex: 2, awaitingStepIndex: 1 });
+      expect(pipeline).not.toHaveProperty("stepNotLanded");
+      expect(pipelineEvents("session.pipeline.step_sent")[0]?.details).toMatchObject({
+        lateLanding: true,
+      });
+    });
+
+    it("holds a late-landing Enter until the agent classifies as waiting (#1000)", async () => {
+      mockClaudeJsonlState("working");
+      const { service, internals } = await seedPipeline({ stepNotLanded: MISSED });
+      inspectMissedPasteMock.mockResolvedValue(missedPane("landed"));
+      const entersAtSleep: number[] = [];
+      timerPromisesSleepMock.mockImplementation(async () => {
+        entersAtSleep.push(sendSubmitKeyToTmuxMock.mock.calls.length);
+        if (entersAtSleep.length === 1) {
+          mockClaudeJsonlState("waiting");
+        } else {
+          service.dispose();
+        }
+      });
+
+      await internals.runDeliveryLoop("api-1");
+      service.dispose();
+
+      expect(entersAtSleep[0]).toBe(0);
+      expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -85462,6 +86745,102 @@ describe("SessionService", () => {
       },
     );
 
+    it.each([
+      [
+        "runtime_probe",
+        "Session status detection failed: tmux list-windows failed: The operation was aborted",
+      ],
+      [
+        "other",
+        "Session status detection failed: Resource readout api-1--isolated-daemon: tmux list-windows failed: The operation was aborted",
+      ],
+    ] as const)(
+      "relaunches a stopped record whose only retained error is a stale probe diagnostic (%s)",
+      async (errorSource, error) => {
+        const sessions = createSessionStore(
+          runningSession({ status: "stopped", error, errorSource }),
+        );
+        mockClaudeJsonlState("waiting");
+        listSessionsMock.mockReturnValue([]);
+        let relaunched = false;
+        tmuxSessionExistsMock.mockImplementation(async () => relaunched);
+        createTmuxSessionMock.mockImplementation(async () => {
+          relaunched = true;
+        });
+        isProcessRunningInTmuxMock.mockImplementation(async () => relaunched);
+        const service = await createDisposedSessionService();
+        await service.send("api-1", { message: "continue", queue: false });
+        expect(createTmuxSessionMock).toHaveBeenCalled();
+        expect(sessions.get("api-1")?.error).toBeUndefined();
+        expect(sessions.get("api-1")?.errorSource).toBeUndefined();
+        service.dispose();
+      },
+    );
+
+    it("keeps refusing send-side recovery over a stale probe error while the probe is unresponsive", async () => {
+      const diagnostic = "tmux list-windows failed: The operation was aborted";
+      const sessions = createSessionStore(
+        runningSession({
+          status: "stopped",
+          error: `Session status detection failed: ${diagnostic}`,
+          errorSource: "runtime_probe",
+        }),
+      );
+      getTmuxSessionPresenceMock.mockResolvedValue({
+        present: false,
+        unresponsive: true,
+        diagnostic,
+      });
+      const service = await createDisposedSessionService();
+      await expect(service.send("api-1", { message: "continue", queue: false })).rejects.toThrow(
+        diagnostic,
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("stopped");
+    });
+
+    it("still refuses send-side recovery for an errored record with a runtime_probe launch error", async () => {
+      const { SessionEndedError, SessionService } = await loadSessionServiceModule();
+      const sessions = createSessionStore(
+        runningSession({
+          status: "errored",
+          error: "Session status detection failed: agent process exited during launch",
+          errorSource: "runtime_probe",
+        }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      await expect(
+        service.send("api-1", { message: "continue", queue: false }),
+      ).rejects.toBeInstanceOf(SessionEndedError);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("errored");
+    });
+
+    it("refuses send-side recovery for a stopped stale probe error record whose worktree is missing", async () => {
+      const sessions = createSessionStore(
+        runningSession({
+          status: "stopped",
+          error:
+            "Session status detection failed: tmux list-windows failed: The operation was aborted",
+          errorSource: "runtime_probe",
+        }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      probeWorkspaceMock.mockReturnValue({ exists: false, missing: true });
+      const service = await createDisposedSessionService();
+      await expect(service.send("api-1", { message: "continue", queue: false })).rejects.toThrow(
+        "workspace is missing",
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("stopped");
+    });
+
     it.each(["claude", "codex", "cursor", "opencode"] as const)(
       "contains structured status read failure as a retained error (%s)",
       async (agent) => {
@@ -87435,6 +88814,276 @@ describe("SessionService", () => {
       } finally {
         service.dispose();
       }
+    });
+  });
+
+  describe("session tools sweep", () => {
+    const HOUR_MS = 60 * 60_000;
+    const KEEP = ["codex-home/sessions"];
+
+    type SweepInternals = {
+      runSessionToolsSweep: (trigger: "boot" | "tick") => Promise<void>;
+      lastSessionToolsSweepAt: number;
+      reopensInFlight: Map<string, unknown>;
+      launchesInFlight: Set<string>;
+      withWorkspaceLifecycleLocks: (id: string, task: () => Promise<unknown>) => Promise<unknown>;
+    };
+
+    function toolDirOf(id: string): string {
+      return join(TEST_DATA_DIR, "session-tools", id);
+    }
+
+    function seedToolDir(id: string, ageMs: number, trimmed = false): void {
+      const dir = toolDirOf(id);
+      mkdirSync(join(dir, "codex-home", "sessions"), { recursive: true });
+      writeFileSync(join(dir, "codex-home", "sessions", "rollout.jsonl"), "{}\n");
+      if (!trimmed) {
+        writeFileSync(join(dir, "codex-home", "config.toml"), "");
+        writeFileSync(join(dir, "spur"), "#!/bin/sh\n");
+      }
+      const at = new Date(Date.now() - ageMs);
+      utimesSync(dir, at, at);
+    }
+
+    async function sweepService() {
+      const service = await createDisposedSessionService();
+      return { service, internals: service as unknown as SweepInternals };
+    }
+
+    const sweptEvents = () =>
+      logSpurEventMock.mock.calls.filter(
+        ([, entry]) => (entry as { event: string }).event === "session.tools.swept",
+      );
+
+    it("deletes a record-less tool dir older than 24h", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-9", []);
+      expect(sweptEvents()).toHaveLength(1);
+      service.dispose();
+    });
+
+    it("skips a record-less tool dir younger than 24h", async () => {
+      createSessionStore();
+      seedToolDir("api-9", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      expect(sweptEvents()).toEqual([]);
+      service.dispose();
+    });
+
+    it("trims an untrimmed completed session's tool dir to its rollouts", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(
+        TEST_DATA_DIR,
+        "api-1",
+        KEEP,
+      );
+      expect(sweptEvents()).toHaveLength(1);
+      service.dispose();
+    });
+
+    it("skips a completed session while a reopen or launch is in flight", async () => {
+      createSessionStore(
+        sessionRecord({ id: "api-1", status: "completed" }),
+        sessionRecord({ id: "api-2", status: "completed" }),
+      );
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-2", HOUR_MS);
+      const { service, internals } = await sweepService();
+      internals.reopensInFlight.set("api-1", {});
+      internals.launchesInFlight.add("api-2");
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips running, stopped, errored and killed sessions", async () => {
+      const statuses = ["running", "stopped", "errored", "killed"] as const;
+      createSessionStore(
+        ...statuses.map((status) => sessionRecord({ id: `api-${status}`, status })),
+      );
+      for (const status of statuses) seedToolDir(`api-${status}`, 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips a completed anchor that has a running desk member", async () => {
+      createSessionStore(
+        sessionRecord({ id: "api-1", status: "completed" }),
+        sessionRecord({ id: "api-2", status: "running", workspaceId: "api-1" }),
+      );
+      seedToolDir("api-1", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips an id whose record cannot be read", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      readSessionMock.mockImplementation(() => {
+        throw new Error("invalid record");
+      });
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      // Skipped, not counted as an error.
+      expect(sweptEvents()).toEqual([]);
+      service.dispose();
+    });
+
+    it("skips a record-less dir that vanished before its stat without counting an error", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      readSessionMock.mockImplementation(() => {
+        rmSync(toolDirOf("api-9"), { recursive: true, force: true });
+        return null;
+      });
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      expect(sweptEvents()).toEqual([]);
+      service.dispose();
+    });
+
+    it("throttles the tick to hourly while boot runs immediately", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("tick");
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      await internals.runSessionToolsSweep("boot");
+      expect(removeSessionSlotToolMock).toHaveBeenCalledTimes(1);
+      removeSessionSlotToolMock.mockClear();
+      await internals.runSessionToolsSweep("tick");
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      internals.lastSessionToolsSweepAt = Date.now() - 61 * 60_000;
+      await internals.runSessionToolsSweep("tick");
+      expect(removeSessionSlotToolMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+    });
+
+    it("skips an already-trimmed completed dir without taking the lock", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS, true);
+      const { service, internals } = await sweepService();
+      const lock = vi.spyOn(internals, "withWorkspaceLifecycleLocks");
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(lock).not.toHaveBeenCalled();
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("skips a completed session that owns a live agent process", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      listDetachedSessionOwnersMock.mockResolvedValue({ status: "ok", sessionIds: ["api-1"] });
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("touches no tool dir when owner discovery is unavailable", async () => {
+      createSessionStore(sessionRecord({ id: "api-1", status: "completed" }));
+      seedToolDir("api-1", HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      listDetachedSessionOwnersMock.mockResolvedValue({ status: "unavailable" });
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("logs one event when enumeration fails and does not throw", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      listSessionsMock.mockImplementation(() => {
+        throw new Error("sessions dir unreadable");
+      });
+
+      await expect(internals.runSessionToolsSweep("boot")).resolves.toBeUndefined();
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+      const failed = logSpurEventMock.mock.calls.filter(
+        ([, entry]) => (entry as { event: string }).event === "session.tools.sweep_failed",
+      );
+      expect(failed).toHaveLength(1);
+      service.dispose();
+    });
+
+    it("stops between ids after dispose", async () => {
+      createSessionStore();
+      seedToolDir("api-8", 25 * HOUR_MS);
+      seedToolDir("api-9", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+      removeSessionSlotToolMock.mockImplementation(() => service.dispose());
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("removes nothing when aborted during owner discovery", async () => {
+      createSessionStore();
+      seedToolDir("api-9", 25 * HOUR_MS);
+      listDetachedSessionOwnersMock.mockReturnValue(new Promise(() => {}));
+      const { service, internals } = await sweepService();
+
+      const sweep = internals.runSessionToolsSweep("boot");
+      await vi.waitFor(() => expect(listDetachedSessionOwnersMock).toHaveBeenCalled());
+      service.dispose();
+      await expect(sweep).resolves.toBeUndefined();
+
+      expect(removeSessionSlotToolMock).not.toHaveBeenCalled();
+    });
+
+    it("deletes the tool dir of an archived record and keeps a still-anchored one", async () => {
+      // Archived = id missing from the live store (archiveSessions moved it away).
+      createSessionStore(sessionRecord({ id: "api-2", status: "completed", workspaceId: "api-1" }));
+      seedToolDir("api-5", 25 * HOUR_MS);
+      seedToolDir("api-1", 25 * HOUR_MS);
+      const { service, internals } = await sweepService();
+
+      await internals.runSessionToolsSweep("boot");
+
+      expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-5", []);
+      service.dispose();
     });
   });
 });

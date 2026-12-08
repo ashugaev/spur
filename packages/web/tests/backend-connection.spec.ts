@@ -163,8 +163,7 @@ test.describe("D6e: Backend-connection gate", () => {
     await expect(page.locator("[inert]")).toHaveCount(0);
     await expect.poll(() => state.healthyServed, { timeout: 10_000 }).toBeGreaterThan(0);
 
-    // The footer version control is mounted but hidden below sm; read its text
-    // without interacting behind the open terminal modal.
+    // Read the footer version label without interacting behind the open terminal modal.
     const versionTrigger = page
       .locator("footer")
       .getByRole("button", { name: /Show Spur version information/, includeHidden: true });

@@ -833,7 +833,7 @@ export interface SpurUpdateSessionSlotsResponse extends SpurSessionView {
 
 export type SpurTodoActor =
   | { kind: "agent"; agent: AgentName; sessionId: string }
-  | { kind: "human"; origin: "cli" | "ui" }
+  | { kind: "human"; origin: "cli" | "ui" | "mcp" | "telegram" }
   | { kind: "system"; source: "spawn" | "legacy_migration" | "handoff" };
 
 export interface SpurTodoHistoryEvent {
@@ -895,7 +895,13 @@ function todoActor(value: unknown): value is SpurTodoActor {
       typeof value.sessionId === "string"
     );
   }
-  if (value.kind === "human") return value.origin === "cli" || value.origin === "ui";
+  if (value.kind === "human")
+    return (
+      value.origin === "cli" ||
+      value.origin === "ui" ||
+      value.origin === "mcp" ||
+      value.origin === "telegram"
+    );
   return (
     value.kind === "system" &&
     (value.source === "spawn" || value.source === "legacy_migration" || value.source === "handoff")

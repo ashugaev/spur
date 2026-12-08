@@ -7,7 +7,6 @@ import { get } from "node:https";
 import { createRequire, isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL, URL } from "node:url";
@@ -19,11 +18,11 @@ const execFileAsync = promisify(execFile);
 const identities = {
   tar: {
     section: "devDependencies",
-    specifier: "7.5.21",
-    version: "7.5.21",
-    entry: "dist/commonjs/index.min.js",
+    specifier: "8.0.2",
+    version: "8.0.2",
+    entry: "dist/commonjs/server/index.min.js",
     integrity:
-      "sha512-XdhtCvlMywwxpCW8YEq3lOXBJpUPTR2OHHcwLPO3HwsJqOHa2Ok/oJ7ruGzp+JrKoRPVCzJwAdEjqLW/vNRPHA==",
+      "sha512-1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==",
   },
   typescript: {
     section: "devDependencies",
@@ -130,9 +129,16 @@ export async function preflightDependencies(root = repositoryRoot) {
     if (
       name === "tar" &&
       (metadata.type !== "module" ||
+        metadata.dependencies !== undefined ||
         !sameData(object(metadata.exports, "missing tar exports")["."], {
-          import: { types: "./dist/esm/index.d.ts", default: "./dist/esm/index.min.js" },
-          require: { types: "./dist/commonjs/index.d.ts", default: "./dist/commonjs/index.min.js" },
+          import: {
+            types: "./dist/esm/server/index.d.ts",
+            default: "./dist/esm/server/index.min.js",
+          },
+          require: {
+            types: "./dist/commonjs/server/index.d.ts",
+            default: "./dist/commonjs/server/index.min.js",
+          },
         }))
     )
       refuse("tar public exports mismatch");
@@ -209,22 +215,8 @@ export async function preflightDependencies(root = repositoryRoot) {
     if (resolution.integrity !== identity.integrity) refuse(`locked integrity mismatch: ${name}`);
     object(snapshots[key], "missing dependency snapshot");
   }
-  const tarDependencies = {
-    "@isaacs/fs-minipass": "4.0.1",
-    chownr: "3.0.0",
-    minipass: "7.1.2",
-    minizlib: "3.1.0",
-    yallist: "5.0.0",
-  };
-  const tarSnapshot = object(snapshots["tar@7.5.21"].dependencies, "missing tar dependencies");
-  if (Object.keys(tarSnapshot).length !== Object.keys(tarDependencies).length)
-    refuse("unexpected tar dependency snapshot");
-  for (const [name, version] of Object.entries(tarDependencies)) {
-    if (tarSnapshot[name] !== version) refuse("tar transitive version mismatch");
-    const key = `${name}@${version}`;
-    object(records[key], "missing tar transitive package");
-    object(snapshots[key], "missing tar transitive snapshot");
-  }
+  const tarSnapshot = object(snapshots["tar@8.0.2"], "missing tar dependency snapshot");
+  if (Object.keys(tarSnapshot).length !== 0) refuse("unexpected tar dependency snapshot");
   const tar = require("tar");
   if (![tar.Parser, tar.Header, tar.Pax].every((value) => typeof value === "function"))
     refuse("missing public tar reader exports");
@@ -346,28 +338,11 @@ async function* compressedInput(input) {
 export async function readArchive(input, references = new Map()) {
   const { tar } = await preflightDependencies();
   const parser = new tar.Parser({ strict: true, maxMetaEntrySize: archiveLimits.metadata });
-  let failure;
-  const fail = (reason) => {
-    if (failure) return;
-    failure = reason instanceof Error ? reason : new Error(`review-app-package: ${reason}`);
-    parser.abort(failure);
-  };
-  const ended = new Promise((accept, reject) => {
-    parser.once("end", accept);
-    parser.on("error", (error) => {
-      failure ??= error;
-      reject(error);
-    });
-    parser.on("abort", (error) => {
-      failure ??= error;
-      reject(error);
-    });
-  });
-  // Errors can precede the final await while streaming; retain them without an unhandled rejection.
-  void ended.catch(() => undefined);
-  parser.on("warn", () => fail("archive warning"));
-  parser.on("ignoredEntry", () => fail("ignored archive member or metadata"));
-  let eof = false;
+  let ended = false;
+  let eofBlocks = 0;
+  let bodyBlocks = 0;
+  let metadataBytes = 0;
+  let metadataText = "";
   let pendingMetadata;
   let count = 0;
   const members = new Map();
@@ -375,92 +350,126 @@ export async function readArchive(input, references = new Map()) {
   const captured = new Map();
   const captureLimit = [...references.values()].reduce((sum, bytes) => sum + bytes.length, 0);
   let capturedBytes = 0;
-  parser.on("meta", (text) => {
-    try {
-      if (++count > archiveLimits.entries || pendingMetadata) refuse("metadata count or chain");
-      pendingMetadata = metadataRecord(text);
-    } catch (error) {
-      fail(error);
-    }
-  });
-  parser.on("eof", () => {
-    if (pendingMetadata) fail("dangling metadata");
-    eof = true;
-  });
-  parser.on("entry", (entry) => {
-    try {
-      if (++count > archiveLimits.entries) refuse("entry limit");
-      const directory = entry.type === "Directory";
-      if (!directory && entry.type !== "File" && entry.type !== "OldFile")
-        refuse("unsupported member type");
-      if (
-        !Number.isSafeInteger(entry.size) ||
-        entry.size < 0 ||
-        entry.linkpath ||
-        (directory && entry.size !== 0)
-      )
-        refuse("invalid member size or link");
-      if (
-        entry.globalExtended ||
-        (pendingMetadata && !entry.extended) ||
-        (!pendingMetadata && entry.extended)
-      )
-        refuse("invalid effective metadata ownership");
-      pendingMetadata = undefined;
-      const name = memberName(entry.path, directory);
-      if (members.has(name) || (!directory && descendants.has(name)))
-        refuse("duplicate or ancestor member");
-      const parts = name.split("/");
-      for (let index = 1; index < parts.length; index++) {
-        const parent = parts.slice(0, index).join("/");
-        if (members.has(parent) && members.get(parent).type !== "Directory")
-          refuse("file ancestor");
-        descendants.add(parent);
-      }
-      const member = { type: entry.type, size: entry.size };
-      members.set(name, member);
-      const bodyHash = createHash("sha256");
-      entry.on("data", (chunk) => bodyHash.update(chunk));
-      entry.once("end", () => {
-        member.sha256 = bodyHash.digest("hex");
-      });
-      const expected = references.get(name);
-      if (expected) {
-        if (
-          directory ||
-          !Number.isSafeInteger(entry.mode) ||
-          entry.mode < 0 ||
-          entry.mode > 0o7777 ||
-          (entry.mode & 0o7022) !== 0 ||
-          entry.size > expected.length ||
-          (name !== "package/package.json" && entry.size !== expected.length)
-        )
-          refuse("unsafe selected member mode or length");
-        const chunks = [];
-        let size = 0;
-        entry.on("data", (chunk) => {
-          size += chunk.length;
-          capturedBytes += chunk.length;
-          if (size > expected.length || capturedBytes > captureLimit) fail("selected byte limit");
-          else chunks.push(chunk);
-        });
-        entry.once("end", () => {
-          const bytes = Buffer.concat(chunks);
+  let current;
+  const drain = () => {
+    for (let event; (event = parser.next()); ) {
+      if (event.type === "end") {
+        if (current) refuse("unfinished archive member");
+        ended = true;
+      } else if (event.type === "body") {
+        if (!current) refuse("body without archive member");
+        current.hash.update(event.data);
+        current.size += event.data.length;
+        if (current.expected) {
+          capturedBytes += event.data.length;
+          if (current.size > current.expected.length || capturedBytes > captureLimit)
+            refuse("selected byte limit");
+          current.chunks.push(Buffer.from(event.data));
+        }
+      } else if (event.type === "entryEnd") {
+        if (!current || current.size !== current.member.size) refuse("incomplete archive member");
+        current.member.sha256 = current.hash.digest("hex");
+        if (current.expected) {
+          const bytes = Buffer.concat(current.chunks);
           if (
-            bytes.length !== entry.size ||
-            (name !== "package/package.json" && !bytes.equals(expected))
+            bytes.length !== current.member.size ||
+            (current.name !== "package/package.json" && !bytes.equals(current.expected))
           )
-            fail("selected bytes differ from reference");
-          else captured.set(name, bytes);
-        });
+            refuse("selected bytes differ from reference");
+          captured.set(current.name, bytes);
+        }
+        current = undefined;
+      } else {
+        const { entry } = event;
+        if (current || ended || entry.ignore) refuse("ignored or overlapping archive member");
+        if (++count > archiveLimits.entries) refuse("entry limit");
+        const directory = entry.type === "Directory";
+        if (!directory && entry.type !== "File" && entry.type !== "OldFile")
+          refuse("unsupported member type");
+        if (
+          !Number.isSafeInteger(entry.size) ||
+          entry.size < 0 ||
+          entry.linkpath ||
+          (directory && entry.size !== 0)
+        )
+          refuse("invalid member size or link");
+        if (
+          entry.globalExtended ||
+          (pendingMetadata && !entry.extended) ||
+          (!pendingMetadata && entry.extended)
+        )
+          refuse("invalid effective metadata ownership");
+        pendingMetadata = undefined;
+        const name = memberName(entry.path, directory);
+        if (members.has(name) || (!directory && descendants.has(name)))
+          refuse("duplicate or ancestor member");
+        const parts = name.split("/");
+        for (let index = 1; index < parts.length; index++) {
+          const parent = parts.slice(0, index).join("/");
+          if (members.has(parent) && members.get(parent).type !== "Directory")
+            refuse("file ancestor");
+          descendants.add(parent);
+        }
+        const member = { type: entry.type, size: entry.size };
+        members.set(name, member);
+        const expected = references.get(name);
+        if (expected) {
+          if (
+            directory ||
+            !Number.isSafeInteger(entry.mode) ||
+            entry.mode < 0 ||
+            entry.mode > 0o7777 ||
+            (entry.mode & 0o7022) !== 0 ||
+            entry.size > expected.length ||
+            (name !== "package/package.json" && entry.size !== expected.length)
+          )
+            refuse("unsafe selected member mode or length");
+        }
+        current = { name, member, expected, hash: createHash("sha256"), chunks: [], size: 0 };
       }
-      entry.on("error", fail);
-      entry.resume();
-    } catch (error) {
-      entry.resume();
-      fail(error);
     }
-  });
+  };
+
+  // Parser hides raw metadata and stops at the first null block. Keep the
+  // metadata policy and complete EOF/tail validation at its input boundary.
+  const push = (block) => {
+    if (bodyBlocks) {
+      bodyBlocks--;
+      if (metadataBytes) {
+        const bytes = Math.min(metadataBytes, block.length);
+        // Preserve refusal of replacement characters at a public input slice.
+        metadataText += block.subarray(0, bytes).toString("utf8");
+        metadataBytes -= bytes;
+        if (!metadataBytes) {
+          metadataRecord(metadataText);
+          pendingMetadata = tar.Pax.parse(metadataText);
+          metadataText = "";
+        }
+      }
+    } else {
+      const header = new tar.Header(block, 0, pendingMetadata);
+      if (header.nullBlock) {
+        if (block.some((value) => value !== 0)) refuse("nonzero archive tail");
+        if (pendingMetadata) refuse("dangling metadata");
+        eofBlocks++;
+      } else {
+        if (eofBlocks) refuse("nonzero archive tail");
+        if (!header.cksumValid) refuse("archive checksum");
+        const size = header.size ?? 0;
+        if (!Number.isSafeInteger(size) || size < 0) refuse("invalid member size");
+        if (header.type === "ExtendedHeader") {
+          if (++count > archiveLimits.entries || pendingMetadata) refuse("metadata count or chain");
+          if (!size || size > archiveLimits.metadata) refuse("metadata limit");
+          metadataBytes = size;
+        } else if (!["File", "OldFile", "Directory"].includes(header.type)) {
+          refuse("unsupported member type or metadata");
+        }
+        bodyBlocks = Math.ceil(size / 512);
+      }
+    }
+    parser.push(block);
+    drain();
+  };
 
   let compressed = 0;
   let decoded = 0;
@@ -494,33 +503,18 @@ export async function readArchive(input, references = new Map()) {
           )
         )
           refuse("nested compression");
-        if (eof) {
-          if (block.some((value) => value !== 0)) refuse("nonzero archive tail");
-        } else {
-          let drained;
-          const drain = new Promise((accept) => {
-            drained = accept;
-            parser.once("drain", drained);
-          });
-          if (!parser.write(block)) await Promise.race([drain, ended]);
-          parser.removeListener("drain", drained);
-          await nextTurn();
-          if (failure) throw failure;
-        }
+        push(block);
       }
     }
     if (remainder.length || !compressed || decoded / compressed > archiveLimits.ratio)
       refuse("archive alignment or expansion ratio");
     parser.end();
-    await ended;
-    if (failure) throw failure;
-    if (!eof || pendingMetadata) refuse("missing complete archive EOF");
+    drain();
+    if (!ended || eofBlocks < 2 || bodyBlocks || pendingMetadata)
+      refuse("missing complete archive EOF");
     for (const name of references.keys())
       if (!captured.has(name)) refuse(`missing selected member: ${name}`);
     return { members, captured, archiveSHA256: hash.digest("hex"), compressed, decoded, count };
-  } catch (error) {
-    fail(error);
-    throw error;
   } finally {
     source.destroy();
     gzip.destroy();
@@ -880,7 +874,7 @@ globalThis.fetch = async (input, options) => {
 const { createReviewAppProgram, run } = await import(pathToFileURL(entry).href);
 const program = createReviewAppProgram();
 assert(program.commands.length === 1 && program.commands[0].name() === "review-app", "unexpected root command");
-assert(JSON.stringify(program.commands[0].commands.map(command => command.name())) === JSON.stringify(["prepare", "block", "recover", "status", "publish"]), "unexpected grammar");
+assert(JSON.stringify(program.commands[0].commands.map(command => command.name())) === JSON.stringify(["prepare", "block", "recover", "status", "reply", "publish"]), "unexpected grammar");
 const inspect = command => { assert(!command._executableHandler, "executable command registration"); command.commands.forEach(inspect); };
 inspect(program);
 const key = join(root, "key.pem");

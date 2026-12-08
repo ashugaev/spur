@@ -39,7 +39,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
-import { registerReviewGate } from "./review-gate.js";
 import { parseTaskStatusRequest } from "./task-status.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
@@ -434,14 +433,30 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
   return lines.join("\n");
 }
 
+function submitHoldLine(session: SessionView): string | undefined {
+  const heldAt = session.submitUnconfirmedAt;
+  if (!heldAt) {
+    return undefined;
+  }
+  const hold =
+    session.queuedMessageTyped?.typedAt === heldAt
+      ? `Held behind an unconfirmed message typed at ${heldAt}`
+      : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+  return session.runtimeAlive
+    ? `${hold}; press Submit prompt in the web view to submit it.`
+    : `${hold}.`;
+}
+
 // 1-based numbered queue: real entries only (the ones remove/flush can act
 // on); pipeline steps render separately, unnumbered, since they are not a
 // valid remove/flush target.
 function renderQueuedMessages(sessionId: string, session: SessionView): string {
+  const holdLine = submitHoldLine(session);
+  const withHold = (body: string): string => (holdLine ? `${holdLine}\n${body}` : body);
   const messages = session.queuedMessages?.messages ?? [];
   const pipelineMessages = session.queuedMessages?.pipelineMessages ?? [];
   if (messages.length === 0 && pipelineMessages.length === 0) {
-    return dimText(`No queued messages for ${sessionId}.`);
+    return withHold(dimText(`No queued messages for ${sessionId}.`));
   }
   const lines: string[] = [];
   messages.forEach((message, index) => {
@@ -456,7 +471,7 @@ function renderQueuedMessages(sessionId: string, session: SessionView): string {
       lines.push(dimText(`- ${stepMessage}`));
     }
   }
-  return lines.join("\n");
+  return withHold(lines.join("\n"));
 }
 
 function resolveQueuedMessageByIndex(
@@ -1987,14 +2002,14 @@ function helpNotes(command: Command): string[] {
     return [
       "Dry run by default: prints every group with its age, size, and the action it would take. Nothing is touched without `--execute`.",
       "Never collects a group with uncommitted changes, unpushed commits, an open PR, or any non-terminal member; blocked groups list their reason.",
-      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick.",
-      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo.",
+      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick; the daemon's hourly sweep deletes their `session-tools/<id>` once the dir's mtime is over 24h old.",
+      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo (Codex: only before its tool dir is deleted).",
     ];
   }
   if (command.name() === "disk") {
     return [
       "Read-only: reports every Spur-attributable store plus host caches and worktree build caches, and writes `<dataDir>/disk-budget.json` for the daemon's warn sweep.",
-      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `none` is never reclaimed by this host.",
+      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `daemon` owns `session-tools` (its hourly sweep deletes a dir with no session record once the dir's mtime is over 24h old, not 24h after the record went; completed sessions keep only Codex conversation files; where process environments cannot be read, e.g. off Linux, nothing is trimmed or deleted), `none` is never reclaimed by this host.",
     ];
   }
   if (command.name() === "disk-gc") {
@@ -2894,7 +2909,6 @@ async function ensureCliSpawnSubscriptionTargetsExist(
 export function createProgram(cliEntrypoint: string): Command {
   const program = new Command();
   registerReviewApp(program);
-  registerReviewGate(program);
 
   program
     .name("spur")
@@ -4117,9 +4131,15 @@ export function createProgram(cliEntrypoint: string): Command {
                     ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                     : `Delivered message to ${session.id}.`;
           const failed = session.submitFailedMessage;
-          return failed
-            ? `${line}\nAgent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
-            : line;
+          return [
+            line,
+            submitHoldLine(session),
+            failed
+              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+              : undefined,
+          ]
+            .filter((part) => part !== undefined)
+            .join("\n");
         },
         render: renderSessionCard,
       });

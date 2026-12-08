@@ -3,8 +3,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthAccountSelect } from "@/components/AuthAccountSelect";
-import { AuthAccountsMenu } from "@/components/AuthAccountsMenu";
+import { PANEL_BUTTON_WEIGHT_CLASS, TOUCH_BUTTON_CLASS } from "@/components/FooterPanel";
+import { StatusBar } from "@/components/StatusBar";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
+import { CHECKBOX_CLASS, FOCUS_RING_CLASS, PRIMARY_BUTTON_CLASS } from "@/design/classes";
 import { formatClockTime } from "@/lib/format";
 import type {
   AuthAccountSummary,
@@ -136,26 +138,50 @@ const leaveForBody = () =>
     relatedTarget: document.body,
   });
 
+/** Any dialog other than the Accounts panel itself: the sign-in flow. */
+const signInDialog = () =>
+  screen.queryByRole("dialog", { name: (name: string) => name !== "Accounts" });
+
+/** The Accounts panel opens from the footer ⋮ menu. */
+function openAccountsPanel() {
+  render(<StatusBar onOpenCron={() => undefined} />);
+  fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Accounts/ }));
+}
+
 async function openMenu() {
-  render(<AuthAccountsMenu />);
-  fireEvent.click(screen.getByRole("button", { name: "Manage agent accounts" }));
+  openAccountsPanel();
   return within(await screen.findByTestId("auth-section-claude"));
 }
 
 describe("AuthAccountsMenu", () => {
-  it("names each account by identity with quota percent, and no status words", async () => {
+  it("shows identity per account with percent left on the plan line, reset only on hover", async () => {
     const claude = await openMenu();
     const codex = within(screen.getByTestId("auth-section-codex"));
 
+    const panel = screen.getByRole("dialog", { name: "Accounts" });
+    expect(panel.className).toContain("w-[400px]");
+    expect(panel.className).toContain("right-0");
     const work = within(screen.getByTestId("auth-account-claude-work"));
     expect(work.getByText("alek@x.com").getAttribute("title")).toBe("alek@x.com");
     expect(work.getByText("Intelas").getAttribute("title")).toBe("Intelas");
-    expect(work.getByText("62% left").parentElement?.getAttribute("title")).toBe(
-      `5h 62% left · resets ${UNTIL}`,
+    expect(screen.getByTestId("auth-account-claude-work").className).toContain(
+      "grid-cols-[minmax(0,1fr)_auto_28px]",
     );
+    expect(screen.getByTestId("auth-account-meta-claude-work").textContent).toBe(
+      "Intelas·62% left",
+    );
+    const workQuota = screen.getByTestId("auth-account-quota-claude-work");
+    expect(workQuota.className).not.toContain("status-attention");
+    expect(workQuota.getAttribute("title")).toBe(`5h 62% left · resets ${UNTIL}`);
+    expect(work.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
     const home = within(screen.getByTestId("auth-account-claude-home"));
-    expect(home.getByText("0% left")).toBeTruthy();
-    expect(home.getByText(`resets ${UNTIL}`)).toBeTruthy();
+    expect(screen.getByTestId("auth-account-meta-claude-home").textContent).toBe(
+      "Personal·0% left·Clear limit",
+    );
+    expect(home.getByText("0% left").className).toContain("status-attention");
+    expect(home.getByText("0% left").getAttribute("title")).toBe(`resets ${UNTIL}`);
+    expect(panel.textContent).not.toMatch(/resets|until/);
     const key = within(screen.getByTestId("auth-account-claude-key"));
     expect(key.getByText("API key ····7Q2c")).toBeTruthy();
     expect(key.getByText("Anthropic API")).toBeTruthy();
@@ -174,6 +200,46 @@ describe("AuthAccountsMenu", () => {
     expect((codex.getByLabelText("Auto-rotate Codex accounts") as HTMLInputElement).checked).toBe(
       false,
     );
+  });
+
+  it("section heads carry a status dot, the agent logo and a rule", async () => {
+    await openMenu();
+    expect(screen.getByTestId("auth-section-dot-claude")).toHaveAttribute("data-level", "ready");
+    expect(screen.getByTestId("auth-section-dot-codex")).toHaveAttribute("data-level", "attention");
+    expect(
+      screen.getByTestId("auth-section-claude").querySelector("svg[data-provider='claude']"),
+    ).not.toBeNull();
+  });
+
+  it("Sign in is the primary button and In use reads as a word", async () => {
+    await openMenu();
+    expect(screen.getByRole("button", { name: "Sign in New Codex account" }).className).toContain(
+      PRIMARY_BUTTON_CLASS,
+    );
+    const work = within(screen.getByTestId("auth-account-claude-work"));
+    expect(work.getByRole("img", { name: "In use" })).toHaveTextContent("In use");
+    // Board 05 draws every Accounts button at 400 (supersedes D15 "bold"); 32px on touch tablets only.
+    for (const button of [
+      screen.getByRole("button", { name: "Switch Claude to home@x.com" }),
+      screen.getByRole("button", { name: "Sign in New Codex account" }),
+    ]) {
+      expect(button.className.split(" ")).toEqual(
+        expect.arrayContaining([PANEL_BUTTON_WEIGHT_CLASS, TOUCH_BUTTON_CLASS]),
+      );
+      expect(button.className.split(" ")).not.toContain("touch:min-h-8");
+    }
+    // "+ Add" reads at the panel's 12px body size, not the 10px label size.
+    expect(screen.getByTestId("add-account-claude").className).not.toMatch(
+      /text-label|tracking-meta/,
+    );
+  });
+
+  it("draws auto-rotate with the DS checkbox and rings the trash button without it", async () => {
+    const claude = await openMenu();
+    expect(claude.getByLabelText("Auto-rotate Claude accounts").className).toBe(CHECKBOX_CLASS);
+    const trash = claude.getByRole("button", { name: "Remove home@x.com" }).className;
+    expect(trash).toContain(FOCUS_RING_CLASS);
+    expect(trash).not.toContain("appearance-none");
   });
 
   it("marks the in-use account with a check and offers Switch on the others", async () => {
@@ -206,7 +272,10 @@ describe("AuthAccountsMenu", () => {
     await openMenu();
     const home = within(screen.getByTestId("auth-account-claude-home"));
     expect(home.getByText("Limited").className).toContain("status-attention");
-    expect(home.getByText(`until ${UNTIL}`)).toBeTruthy();
+    expect(home.getByText("Limited").getAttribute("title")).toBe(
+      `until ${UNTIL}\n5h 62% left · resets ${UNTIL}`,
+    );
+    expect(home.queryByText(/until/)).toBeNull();
     const work = within(screen.getByTestId("auth-account-claude-work"));
     expect(work.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
     fireEvent.click(home.getByRole("button", { name: "Clear usage limit of home@x.com" }));
@@ -272,10 +341,10 @@ describe("AuthAccountsMenu", () => {
     gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    render(<AuthAccountsMenu />);
-    fireEvent.click(screen.getByRole("button", { name: "Manage agent accounts" }));
+    openAccountsPanel();
 
     expect(await screen.findByTestId("auth-accounts-loading")).toBeTruthy();
+    expect(screen.getByRole("status", { name: "Loading accounts" })).toBeTruthy();
     expect(screen.queryByText("No Claude accounts.")).toBeNull();
     expect(screen.queryByTestId("auth-section-claude")).toBeNull();
     release();
@@ -286,10 +355,9 @@ describe("AuthAccountsMenu", () => {
     let failing = true;
     routes["GET /api/auth-accounts"] = () =>
       failing ? { status: 502, payload: { error: "daemon down" } } : { payload: ACCOUNTS };
-    render(<AuthAccountsMenu />);
-    fireEvent.click(screen.getByRole("button", { name: "Manage agent accounts" }));
+    openAccountsPanel();
 
-    expect((await screen.findByRole("alert")).textContent).toBe("daemon down");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/^daemon down/);
     expect(screen.queryByTestId("auth-section-claude")).toBeNull();
     failing = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -466,7 +534,21 @@ describe("AuthAccountsMenu", () => {
     await settle(20);
     fireEvent.click(claude.getByRole("button", { name: "Remove" }));
 
-    expect(await claude.findByText(/in use by a running session/)).toBeTruthy();
+    const error = await claude.findByRole("alert");
+    expect(error).toHaveTextContent(
+      "Cannot remove account claude-home: in use by a running session",
+    );
+    expect(error.className.split(" ")).toEqual(
+      expect.arrayContaining([
+        "border",
+        "border-[var(--color-status-error-border)]",
+        "bg-[var(--color-status-error-bg)]",
+        "text-[var(--color-status-error)]",
+        "pl-[35px]",
+        "pr-[13px]",
+        "py-1.5",
+      ]),
+    );
 
     expect(document.activeElement).toBe(claude.getByRole("button", { name: "Remove home@x.com" }));
     // The guard is released too: a real outside blur still closes the popover.
@@ -554,7 +636,7 @@ describe("AuthAccountsMenu", () => {
       const dialog = await addCodex();
       fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
 
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await waitFor(() => expect(signInDialog()).toBeNull());
       await waitFor(() =>
         expect(calls).toContainEqual({
           url: "/api/auth-accounts/codex-2",
@@ -569,7 +651,7 @@ describe("AuthAccountsMenu", () => {
       const dialog = await addCodex();
       fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
 
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await waitFor(() => expect(signInDialog()).toBeNull());
       await waitFor(() =>
         expect(calls.some((call) => call.url.endsWith("/login-status"))).toBe(true),
       );
@@ -584,7 +666,7 @@ describe("AuthAccountsMenu", () => {
       const dialog = await addCodex();
       fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
 
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await waitFor(() => expect(signInDialog()).toBeNull());
       await waitFor(() =>
         expect(calls.some((call) => call.url.endsWith("/login-status"))).toBe(true),
       );
@@ -685,7 +767,7 @@ describe("AuthAccountsMenu", () => {
 
     expect(await dialog.findByText("Signed in as new@x.com · Plus")).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Done" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(signInDialog()).toBeNull());
     expect(calls).toContainEqual({
       url: "/api/auth-accounts/codex-new/login-input",
       method: "POST",
@@ -711,7 +793,7 @@ describe("AuthAccountsMenu", () => {
     await dialog.findByTestId("auth-login-user-code");
     fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(signInDialog()).toBeNull());
     expect(calls).toContainEqual({
       url: "/api/auth-accounts/codex-new/login-input",
       method: "POST",
@@ -729,7 +811,7 @@ describe("AuthAccountsMenu", () => {
     expect(document.activeElement).toBe(dialog.getByRole("radio", { name: /Device code/ }));
     fireEvent.keyDown(window, { key: "Escape" });
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(signInDialog()).toBeNull());
     expect(calls.some((call) => call.url.endsWith("/login-input"))).toBe(false);
   });
 

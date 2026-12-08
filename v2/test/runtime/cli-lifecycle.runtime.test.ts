@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createServer } from "node:http";
 import { constants, existsSync } from "node:fs";
-import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { platform } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -38,8 +38,13 @@ import {
   syncTmuxEnvironment,
   tmuxSessionExists,
   waitForCleanTodoLedger,
+  withTmuxSocket,
   type RuntimeTestContext,
 } from "../helpers/runtime.js";
+import {
+  collectIsolatedStartupEvidence,
+  type StartupEvidenceIo,
+} from "../helpers/isolated-startup-evidence.js";
 
 const tmuxOk = await isTmuxAvailable();
 
@@ -278,6 +283,57 @@ server.listen(port, "127.0.0.1");
   );
   return scriptPath;
 }
+
+// Bounded file read for startup evidence: at most maxBytes from the head or
+// the tail; null when the file cannot be opened.
+async function readBounded(
+  path: string,
+  maxBytes: number,
+  from: "head" | "tail",
+): Promise<{ text: string; truncated: boolean } | null> {
+  const handle = await open(path, "r").catch(() => null);
+  if (!handle) return null;
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, from === "tail" ? size - length : 0);
+    return { text: buffer.toString("utf8"), truncated: size > length };
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+// Real IO for collectIsolatedStartupEvidence. tmux runs on this test's own
+// socket. The direct tmux client child gets SIGKILL from execFile's own 5s
+// timeout, or from the abort listener when the evidence deadline fires; Node
+// reaps it. Only that child pid is signaled, never the tmux server. No child
+// is spawned once the signal is already aborted.
+const startupEvidenceIo: StartupEvidenceIo = {
+  tmux: (args, signal) => {
+    if (signal.aborted) return Promise.resolve(null);
+    const pending = execFileAsync("tmux", withTmuxSocket(args), {
+      timeout: 5_000,
+      killSignal: "SIGKILL",
+    });
+    const killChild = (): void => {
+      pending.child.kill("SIGKILL");
+    };
+    signal.addEventListener("abort", killChild, { once: true });
+    return pending
+      .then(
+        ({ stdout }) => stdout,
+        () => null,
+      )
+      .finally(() => signal.removeEventListener("abort", killChild));
+  },
+  listDir: (path) => readdir(path).catch(() => null),
+  exists: existsSync,
+  readHead: async (path, maxBytes) => (await readBounded(path, maxBytes, "head"))?.text ?? null,
+  readTail: (path, maxBytes) => readBounded(path, maxBytes, "tail"),
+};
 
 async function writeIsolatedDaemonSiblingProbe(
   context: RuntimeTestContext,
@@ -2534,7 +2590,6 @@ projects:
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn",
-          text: "logged spawn prompt",
         }),
       }),
       expect.objectContaining({
@@ -2543,7 +2598,6 @@ projects:
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send_direct",
-          text: "logged send prompt",
           attachments: [
             { id: expect.stringContaining("runtime-send.png"), name: "runtime-send.png" },
           ],
@@ -4604,6 +4658,61 @@ projects:
     expect(result.spawned.agent).toBe("codex");
   });
 
+  it("trims a completed codex session's tools to its rollouts and reopens the same thread", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-codex-trim-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+      SPUR_FAKE_GH_STATE_FILE: context.ghStateFile,
+    });
+    const configPath = await context.writeConfig(
+      "codex-trim.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          configPath,
+          "spawn",
+          "api",
+          "trim me",
+          "--agent",
+          "codex",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    await waitForCleanTodoLedger(context, spawned.id);
+    await context.execCli(["--config", configPath, "complete", spawned.id, "--json"]);
+
+    const toolDir = join(context.dataDir, "session-tools", spawned.id);
+    expect(await readdir(toolDir)).toEqual(["codex-home"]);
+    expect(await readdir(join(toolDir, "codex-home"))).toEqual(["sessions"]);
+
+    const reopened = JSON.parse(
+      (await context.execCli(["--config", configPath, "reopen", spawned.id, "--json"])).stdout,
+    ) as SessionView;
+    expect(reopened.launchCommand).toContain("resume");
+    expect(reopened.launchCommand).toContain(`thread-${spawned.id}`);
+    await pollUntil(
+      async () =>
+        (
+          JSON.parse(
+            (await context.execCli(["--config", configPath, "list", "--json"])).stdout,
+          ) as SessionView[]
+        ).find((session) => session.id === spawned.id)?.state,
+      { timeoutMs: 45_000, accept: (state) => state === "waiting" },
+    );
+  });
+
   it("restores a cursor session through the native resume command", async () => {
     const result = await runRestoreScenario({
       agent: "cursor",
@@ -5872,6 +5981,16 @@ projects:
     await pollUntil(async () => existsSync(join(toolDir, "isolated-env.sh")), {
       timeoutMs: 15_000,
       accept: (value) => value === true,
+    }).catch(async (error: unknown) => {
+      const evidence = await collectIsolatedStartupEvidence(startupEvidenceIo, {
+        sessionId: spawned.id,
+        toolDir,
+        isolatedDaemonTmpDir,
+        sessionEventLogPath: sessionEventLogPath(context.dataDir, spawned.id),
+      });
+      throw new Error(`${error instanceof Error ? error.message : String(error)}\n${evidence}`, {
+        cause: error,
+      });
     });
     await pollUntil(async () => existsSync(join(toolDir, "spur-isolated")), {
       timeoutMs: 15_000,

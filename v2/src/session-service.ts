@@ -68,6 +68,7 @@ import {
   agentHasLaunchSubmitAck,
   agentInterruptKeys,
   agentLaunchUsesForeignBinary,
+  agentPastePlacement,
   agentProcessMatchers,
   agentQueuedSendPromptGraceMs,
   agentSessionConfig,
@@ -109,6 +110,7 @@ import {
   type DetachedSweepOutcome,
 } from "./agent-processes.js";
 import { BUILTIN_SIDECARS } from "./sidecars/builtins.js";
+import { awaitSidecarStartup } from "./sidecars/startup.js";
 import {
   collectMcpBindings,
   manualSidecarNames,
@@ -158,6 +160,7 @@ import {
 import { extractGithubErrorText, isGitHubRateLimitError, runGhPollCycle } from "./gh.js";
 import {
   CODEX_HOME_DIR,
+  CODEX_RESUME_KEEP,
   codexArgsSelectProvider,
   codexCommand,
   codexHookHomePath,
@@ -383,6 +386,8 @@ import {
   tmuxPaneDead,
   tmuxSessionExists,
   waitForTmuxReady,
+  inspectMissedPaste,
+  PasteNotInComposerError,
   PromptReadyTimeoutError,
   TmuxProbeUnknownError,
   isHistoricalPsProbeDiagnostic,
@@ -410,8 +415,10 @@ import {
   normalizeSlotLabel,
   normalizeSlotUrl,
   matchesSessionLinks,
+  listSessionSlotToolDirs,
   normalizeSlotsUpdate,
   removeSessionSlotTool,
+  sessionSlotToolPrunable,
   slotToolDir,
   type AppliedSlotsUpdate,
   withSessionSlotInstructions,
@@ -638,6 +645,8 @@ import {
   type SessionSlots,
   type SessionStatus,
   type LifecycleOperation,
+  type SessionPipelineState,
+  type SessionPipelineStepNotLanded,
   type SessionQueuedMessagesView,
   type SessionState,
   type SessionTokenUsageView,
@@ -844,6 +853,19 @@ function recoverableRuntimeError(session: SessionRecord): boolean {
     LEGACY_RUNTIME_DIAGNOSTICS.some((prefix) => diagnostic.startsWith(prefix))
   );
 }
+
+// A probe-only error records an unreadable tmux/ps read, not agent state.
+function isProbeOnlyError(session: SessionRecord): boolean {
+  if (session.status === "errored" || !session.error) return false;
+  return (
+    session.error.startsWith(REPORTING_DETECTION_ERROR_PREFIX) ||
+    (session.error.startsWith(STATUS_DETECTION_ERROR_PREFIX) && recoverableRuntimeError(session))
+  );
+}
+
+function blocksAutomaticRecovery(session: SessionRecord, classifiedState?: SessionState): boolean {
+  return isProbeOnlyError(session) ? false : hasRetainedSessionError(session, classifiedState);
+}
 // Not a message prefix (the message starts with "Session <id> ...") — a
 // substring marker matched via .includes() in isForeignAgentProcessMessage.
 const FOREIGN_AGENT_PROCESS_MARKER = "already has a live agent process";
@@ -867,6 +889,9 @@ const MEMORY_HOLD_CLEAR_TICKS = 10;
 const MEMORY_SHED_SESSION_GRACE_MS = 12_000;
 const MEMORY_SHED_EMERGENCY_CAP_BYTES = 2 * 1024 * 1024 * 1024;
 const PIPELINE_STEP_DELAY_MS = 30_000;
+// Consecutive pipeline step sends that did not reach the agent composer before
+// the pipeline errors.
+const PIPELINE_STEP_NOT_LANDED_LIMIT = 10;
 const MESSAGE_READY_GRACE_MS = 15_000;
 // classifySessionRecord (called from inside both waitForQueuedMessage and
 // waitForPipelineStep) runs reconcileUnexpectedStop and
@@ -1025,6 +1050,8 @@ const REAP_INTERVAL_MS = 5 * 60 * 1000;
 // daemon restart).
 const SESSION_GC_TICK_MS = 5 * 60_000;
 const CLOSEOUT_RETENTION_INTERVAL_MS = 60 * 60_000;
+const SESSION_TOOLS_SWEEP_INTERVAL_MS = 60 * 60_000;
+const SESSION_TOOLS_ORPHAN_GRACE_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_INTERVAL_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
@@ -1563,6 +1590,14 @@ interface AgentMessageWriteOptions {
   freshLaunch?: boolean;
   /** Target is idle or just interrupted: INTERACTIVE_SUBMIT_ACK_PACING. */
   interactive?: boolean;
+  /** Pipeline step to a paste-placement agent: send no Enter if the paste is not in the composer. */
+  verifyPlacement?: true;
+  /**
+   * The text already sits in the composer: send only the submit key, then wait
+   * for the ack. `stillLanded` runs under the pane write lock right before the
+   * key; false throws SubmitOnlyNotLandedError and sends nothing.
+   */
+  submitOnly?: { stillLanded: () => Promise<boolean> };
   /**
    * Runs once the message and its submit key are in the pane, before the ack
    * wait; gets the ack scan's baseline, null when the send waits on no ack,
@@ -2094,6 +2129,18 @@ async function pageConversationTail(
 
 type PipelineWaitOutcome = "ready" | "stopped" | "exited" | "timeout";
 
+// What the delivery loop does with a pipeline step whose earlier paste missed:
+// errored (pipeline already errored), wait (retry next pass), landed (the paste
+// rendered late, send only Enter), send (full verified send).
+type PipelineRetryOutcome = "errored" | "wait" | "landed" | "send";
+
+class SubmitOnlyNotLandedError extends Error {
+  constructor() {
+    super("Pasted text is no longer in the agent composer; Enter not sent");
+    this.name = "SubmitOnlyNotLandedError";
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -2461,12 +2508,10 @@ type AgentProcessProbe =
 
 // Single probeTmuxProcessMatch call, not agentProcessAlive followed by a
 // second isProcessRunningInTmux read: two separate top-level calls would each
-// hit runtime-tmux's shared pane/ps cache independently, and that cache's TTL
-// runs from fetch START, not completion (runtime-tmux.ts). A first probe slow
-// enough to exceed the TTL (getPsSnapshot's own timeout is 5s) leaves the
-// cache already expired by the time the second call checks it, forking again
-// and comparing two different instants — which can mislabel `via` or miss a
-// real pane_child_fallback episode entirely (issue #871 P2).
+// hit runtime-tmux's shared pane/ps cache independently, and a fresh read or
+// an expiry between them lands the second call on a later fetch, comparing
+// two different instants — which can mislabel `via` or miss a real
+// pane_child_fallback episode entirely (issue #871 P2).
 async function probeAgentProcess(
   input: { tmuxSession: string; agent: AgentName; launchCommand: string },
   options?: { fresh?: boolean },
@@ -3253,8 +3298,22 @@ function buildSidecarRuntimeEnv(
   };
 }
 
-const SIDECAR_STARTUP_VERIFY_MS = 600;
 const SIDECAR_STARTUP_TAIL_LINES = 40;
+
+type SidecarStartupVerdict = { result: "alive" | "listening" } | { result: "dead"; tail: string };
+
+type SidecarStartOutcome =
+  | {
+      kind: "launched";
+      session: SessionRecord;
+      launch: { reservedSession: SessionRecord; launchId: string | undefined; tmuxName: string };
+    }
+  | { kind: "noop"; session: SessionRecord; pending?: Promise<SidecarStartupVerdict> };
+
+function sidecarStartupError(sidecarName: string, tail: string): Error {
+  const detail = tail ? `\nLast output:\n${tail}` : "";
+  return new Error(`Sidecar "${sidecarName}" exited immediately after launch.${detail}`);
+}
 const ATTENTION_PANE_TAIL_LINES = 15;
 
 /**
@@ -3307,30 +3366,6 @@ export async function detectOrphanedSidecarTrees(
     });
   }
   return worktreeTrees;
-}
-
-async function verifySidecarStartup(
-  sessionId: string,
-  sidecarName: string,
-  operation?: RestoreOperationContext,
-): Promise<void> {
-  operation?.assertActive();
-  const tmuxSession = sidecarTmuxSession(sessionId, sidecarName);
-  await sleep(SIDECAR_STARTUP_VERIFY_MS);
-  operation?.assertActive();
-  if (!(await tmuxPaneDead(tmuxSession))) return;
-  const output = (await captureTmuxPaneOrEmpty(tmuxSession, SIDECAR_STARTUP_TAIL_LINES)).trim();
-  // Signal the pane's process tree before tearing down tmux, same as every
-  // other sidecar-kill site — a bare killTmuxSession here would blind-kill
-  // whatever the failed launch already forked. This is a free function with
-  // no record access, so it carries no identity fallback of its own; the
-  // caller's catch block (session-service.ts ~6540) supplies that via
-  // reapSidecarByName against the identity already persisted before this
-  // call runs.
-  operation?.assertActive();
-  await signalSidecarPane(tmuxSession, undefined, operation);
-  const detail = output ? `\nLast output:\n${output}` : "";
-  throw new Error(`Sidecar "${sidecarName}" exited immediately after launch.${detail}`);
 }
 
 // Exported for unit testing. Names come solely from project config, filtered
@@ -4083,6 +4118,11 @@ function publicSpawnIntent(intent: DurableSpawnIntent): NonNullable<SessionView[
   return view;
 }
 
+function publicPipeline(pipeline: SessionPipelineState): NonNullable<SessionView["pipeline"]> {
+  const { stepNotLanded: _stepNotLanded, ...view } = pipeline;
+  return view;
+}
+
 function sessionTitle(session: Pick<SessionView, "slots">): string | undefined {
   const title = session.slots?.title?.trim();
   return title ? title : undefined;
@@ -4190,6 +4230,9 @@ export class SessionService {
   // Epoch ms of the first drain-ready poll that yielded to each pending
   // send-trigger batch (session -> workId); bounds yieldsToTriggerBatch.
   private readonly triggerBatchYieldSince = new Map<string, Map<string, number>>();
+  // First yield epoch ms of the current queue head (session -> head text);
+  // caps the hold per queued message however many batches keep arriving.
+  private readonly triggerBatchHeadYield = new Map<string, { head: string; since: number }>();
   // Epoch ms at which the latest pane write to the session started
   // (recordPaneWrite); queuedDeliveryState's fence.
   private readonly paneWriteFenceAt = new Map<string, number>();
@@ -4337,6 +4380,9 @@ export class SessionService {
   private sessionGcRunning = false;
   private detachedOrphanSweepRunning = false;
   private readonly detachedOrphanSweepAbort = new AbortController();
+  private sessionToolsSweepRunning = false;
+  private readonly sessionToolsSweepAbort = new AbortController();
+  private lastSessionToolsSweepAt = Date.now();
   private detachedOrphanScanUnavailable = false;
   // "<sessionId>:<kind>" owner failures already logged by the periodic sweep.
   private readonly detachedOrphanLogged = new Set<string>();
@@ -4527,6 +4573,9 @@ export class SessionService {
   /** Git wall clock spent by the current sweep resolving PR discovery targets. */
   private prCheckGitSpentMs = 0;
   private sidecarPortLock: Promise<void> = Promise.resolve();
+  // One in-flight startup verdict per owner+sidecar, registered while the port
+  // lock is held and removed by identity on settle.
+  private readonly sidecarStartupVerdicts = new Map<string, Promise<SidecarStartupVerdict>>();
   private readonly sidecarEndpoints = new Map<string, SidecarEndpointEntry>();
   private readonly sidecarViewClaims = new WeakMap<
     SessionSidecarView,
@@ -4818,11 +4867,13 @@ export class SessionService {
     cancelPendingPrLookups();
     this.deliveryStopped = true;
     this.detachedOrphanSweepAbort.abort();
+    this.sessionToolsSweepAbort.abort();
     this.codexPaneLimitObservedAt.clear();
     this.codexRateLimitPoller.dispose();
     this.scheduledWakeClaims.clear();
     this.scheduledWakeLastFailure.clear();
     this.triggerBatchYieldSince.clear();
+    this.triggerBatchHeadYield.clear();
     this.sidecarEndpoints.clear();
     this.sidecarObservation = undefined;
     this.sidecarObservationRevision += 1;
@@ -9625,6 +9676,12 @@ export class SessionService {
         this.lastHumanHeldNudgeRevisions.delete(sessionId);
       }
     }
+    for (const sessionId of this.triggerBatchYieldSince.keys()) {
+      if (!liveIds.has(sessionId)) this.triggerBatchYieldSince.delete(sessionId);
+    }
+    for (const sessionId of this.triggerBatchHeadYield.keys()) {
+      if (!liveIds.has(sessionId)) this.triggerBatchHeadYield.delete(sessionId);
+    }
   }
 
   private startDashboardCacheLoop(): void {
@@ -9915,7 +9972,7 @@ export class SessionService {
       const sessions = listSessions(this.config.dataDir).filter(
         (session) =>
           REAPABLE_SESSION_STATUSES.has(session.status) &&
-          !hasRetainedSessionError(session) &&
+          !blocksAutomaticRecovery(session) &&
           // manual_pause's agent pane is deliberately left alive (pause never
           // kills it) — unlike stale_timeout, whose pane parkStaleSession
           // already confirmed dead before writing the record, so this loop's
@@ -9928,8 +9985,8 @@ export class SessionService {
       let reaped = 0;
       let liveUnderTerminal = 0;
       // One fleet fork for the whole pass: absent records read the shared
-      // snapshot instead of each forcing their own list-windows. Holds while
-      // the fork finishes within RUNTIME_PROBE_CACHE_TTL_MS; the per-record
+      // snapshot instead of each forcing their own list-windows. The snapshot
+      // lives RUNTIME_PROBE_CACHE_TTL_MS past the fork's settle; the per-record
       // yield below can outlast it, which re-forks once per expired window.
       await refreshTmuxFleetSnapshot();
       for (const session of sessions) {
@@ -9962,7 +10019,7 @@ export class SessionService {
             });
           } else {
             const current = readSession(this.config.dataDir, session.id);
-            if (!current || hasRetainedSessionError(current)) continue;
+            if (!current || blocksAutomaticRecovery(current)) continue;
             await killTmuxSession(session.tmuxSession);
             reaped += 1;
           }
@@ -10101,6 +10158,7 @@ export class SessionService {
     this.sessionGcTimer = setInterval(() => {
       void this.runSessionGcSweep();
       void this.trackBackgroundLoop(this.sweepDetachedOrphans("tick"));
+      void this.trackBackgroundLoop(this.runSessionToolsSweep("tick"));
       void this.runDiskBudgetSweep();
       this.runArtifactRetentionSweep();
       this.runCloseoutRetentionSweep();
@@ -12590,7 +12648,10 @@ export class SessionService {
     onStarted?: () => void;
     operation?: RestoreOperationContext;
   }): Promise<SessionRecord> {
-    return this.withSidecarPortLock(async () => {
+    const operation = args.operation;
+    const wait = <T>(promise: Promise<T>): Promise<T> =>
+      operation ? operation.wait(promise) : promise;
+    const outcome = await this.withSidecarPortLock(async () => {
       // Mutated only while the lock is held: the only racer is
       // startMcpSidecars during spawn, and a lost increment there only
       // delays the terminal event, never a false refusal.
@@ -12598,7 +12659,22 @@ export class SessionService {
         this.clearSidecarStartConflict(args.session.id, args.sidecarName);
       }
       try {
-        return await this.startSidecarInternalBody(args);
+        const started = await this.startSidecarInternalBody(args);
+        if (started.kind === "noop") return started;
+        // Registered while the lock is held, so any later body sees it. The
+        // wait itself runs outside the lock: it would otherwise serialize
+        // every sidecar start and MCP pre-launch daemon-wide.
+        const { reservedSession, tmuxName } = started.launch;
+        const key = this.sidecarConflictKey(args.session.id, args.sidecarName);
+        const verdict = this.watchSidecarStartup(reservedSession, args.sidecarName, tmuxName);
+        this.sidecarStartupVerdicts.set(key, verdict);
+        const settle = (): void => {
+          if (this.sidecarStartupVerdicts.get(key) === verdict) {
+            this.sidecarStartupVerdicts.delete(key);
+          }
+        };
+        void verdict.then(settle, settle);
+        return { ...started, verdict };
       } catch (error) {
         args.operation?.assertActive();
         if (error instanceof SidecarPortConflictError) {
@@ -12610,7 +12686,39 @@ export class SessionService {
         }
         throw error;
       }
-    }, args.operation);
+    }, operation);
+
+    if (outcome.kind === "noop") {
+      if (!outcome.pending) return outcome.session;
+      const verdict = await wait(outcome.pending);
+      if (verdict.result === "dead") throw sidecarStartupError(args.sidecarName, verdict.tail);
+      this.allowSidecarEndpoint(args.session.id, args.sidecarName);
+      return outcome.session;
+    }
+
+    const { reservedSession, launchId, tmuxName } = outcome.launch;
+    const verdict = await wait(outcome.verdict);
+    if (verdict.result === "dead") {
+      await this.withSidecarPortLock(async () => {
+        // A live pane here means a newer start relaunched it and owns the
+        // pane and reservation; an unreadable probe never justifies a reap.
+        const presence = await wait(getTmuxPanePresence(tmuxName, { fresh: true }));
+        if (presence.unresponsive || presence.diagnostic || !presence.dead) return;
+        await this.rollbackSidecarLaunch(
+          args.session,
+          reservedSession,
+          args.sidecarName,
+          launchId,
+          true,
+          operation,
+        );
+      }, operation);
+      throw sidecarStartupError(args.sidecarName, verdict.tail);
+    }
+    this.allowSidecarEndpoint(reservedSession.id, args.sidecarName);
+    operation?.assertActive();
+    args.onStarted?.();
+    return readSession(this.config.dataDir, reservedSession.id) ?? outcome.session;
   }
 
   private async startSidecarInternalBody(args: {
@@ -12622,7 +12730,7 @@ export class SessionService {
     clearPort?: number;
     onStarted?: () => void;
     operation?: RestoreOperationContext;
-  }): Promise<SessionRecord> {
+  }): Promise<SidecarStartOutcome> {
     const operation = args.operation;
     const wait = <T>(promise: Promise<T>): Promise<T> =>
       operation ? operation.wait(promise) : promise;
@@ -12661,8 +12769,7 @@ export class SessionService {
           `Sidecar "${args.sidecarName}" has an incomplete launch; stop the sidecar before retrying`,
         );
       }
-      this.allowSidecarEndpoint(args.session.id, args.sidecarName);
-      return args.session;
+      return this.sidecarNoopOutcome(args.session, args.sidecarName);
     }
     if (paneDead) {
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
@@ -12737,8 +12844,7 @@ export class SessionService {
                 details: { sidecarName: args.sidecarName },
               });
             }
-            this.allowSidecarEndpoint(args.session.id, args.sidecarName);
-            return args.session;
+            return this.sidecarNoopOutcome(args.session, args.sidecarName);
           }
         }
       }
@@ -12819,7 +12925,6 @@ export class SessionService {
         sidecarLaunches: { ...current.sidecarLaunches, [args.sidecarName]: launchId },
       });
     }
-    let startedSession: SessionRecord;
     try {
       await createTmuxSidecarSession({
         ...(operation ? { operation } : {}),
@@ -12854,11 +12959,9 @@ export class SessionService {
       // tmux supervisor is still identifiable and reapable later — see
       // SidecarProcessIdentity. Best-effort: a pid/starttime read failing
       // (race, no procfs) leaves sidecarProcs unset for this name rather
-      // than blocking the start. Recorded BEFORE verifySidecarStartup —
-      // hoisted above it deliberately, so a failed-start catch below has
-      // an identity on disk to reap by even once the pane itself is dead;
-      // recording it only after a successful verify would leave that catch
-      // with nothing to signal (Finding B3).
+      // than blocking the start. Recorded BEFORE the startup window opens,
+      // so a failed start has an identity on disk to reap by even once the
+      // pane itself is dead (Finding B3).
       const freshPanePid = await wait(
         getTmuxPanePid(sidecarTmuxSession(reservedSession.id, args.sidecarName), { fresh: true }),
       );
@@ -12905,72 +13008,128 @@ export class SessionService {
       operation?.assertActive();
       writeSession(this.config.dataDir, updated);
 
-      await wait(verifySidecarStartup(reservedSession.id, args.sidecarName, operation));
-
       this.clearSidecarStartConflict(args.session.id, args.sidecarName);
-      this.allowSidecarEndpoint(reservedSession.id, args.sidecarName);
-      startedSession = readSession(this.config.dataDir, updated.id) ?? updated;
+      return {
+        kind: "launched",
+        session: updated,
+        launch: { reservedSession, launchId, tmuxName },
+      };
     } catch (error) {
       // A revoked launch has uncertain runtime occupancy. Keep its reservation
       // and identity evidence; a later owner must probe before reclaiming it.
       // The launch adapter has already terminated/reaped its client process.
       operation?.assertActive();
       if (error instanceof SidecarLaunchIncompleteError) throw error;
-      // Keyed on whether `new-session` actually created the session, never on
-      // the pre-launch probe. The only thing that ever justified skipping is
-      // ownership: a launch that created nothing may have failed on a tmux
-      // name already held by a live sidecar an unreadable probe could not
-      // see, and reaping by name would kill it. Once `new-session` succeeds
-      // there is no such occupant — whatever carries that name is ours — so
-      // every later failure reaps, exactly as on a readable probe. That case
-      // is NOT a mere leak: `new-session` carries no timeout while the
-      // `set-option`/`respawn-pane` after it do, so a slow tmux can leave a
-      // respawned sidecar listening on a port the rollback below just
-      // released, and the next start's alive-and-not-dead early return
-      // returns before it can reserve or relink anything.
-      // clearSidecarProcEntry is a no-op on the skip path anyway (the
-      // pre-launch branches already cleared any recorded identity), so both
-      // are skipped as one branch; the port rollback still runs.
-      if (!launch.paneCreated) {
-        this.logEvent("session.sidecar.launch_reap_skipped", {
-          level: "warn",
-          sessionId: args.session.id,
-          message: `Sidecar ${args.sidecarName} launch created no tmux session; skipping the reap so an instance the probe could not see is not destroyed.`,
-          details: { sidecarName: args.sidecarName },
-        });
-      } else {
-        await this.reapSidecarByName(reservedSession.id, args.sidecarName, operation);
-        operation?.assertActive();
-        this.clearSidecarProcEntry(reservedSession.id, args.sidecarName);
-        if (launchId) this.clearSidecarLaunch(reservedSession.id, args.sidecarName, launchId);
-      }
-      if (reservedSession !== args.session) {
-        const current = readSession(this.config.dataDir, args.session.id);
-        // Roll back only this attempt's reservation, never another sidecar or
-        // an updated reservation written by a newer owner.
-        if (
-          current &&
-          JSON.stringify(current.sidecarPorts?.[args.sidecarName]) ===
-            JSON.stringify(reservedSession.sidecarPorts?.[args.sidecarName])
-        ) {
-          const sidecarPorts = Object.fromEntries(
-            Object.entries(current.sidecarPorts ?? {}).filter(
-              ([name]) => name !== args.sidecarName,
-            ),
-          );
-          const previous = args.session.sidecarPorts?.[args.sidecarName];
-          if (previous) sidecarPorts[args.sidecarName] = previous;
-          const updated = { ...current, updatedAt: nowIso() };
-          if (Object.keys(sidecarPorts).length > 0) updated.sidecarPorts = sidecarPorts;
-          else delete updated.sidecarPorts;
-          writeSession(this.config.dataDir, updated);
-        }
-      }
+      await this.rollbackSidecarLaunch(
+        args.session,
+        reservedSession,
+        args.sidecarName,
+        launchId,
+        launch.paneCreated,
+        operation,
+      );
       throw error;
     }
-    operation?.assertActive();
-    args.onStarted?.();
-    return startedSession;
+  }
+
+  // Undoes one failed launch attempt: reaps its pane (when it created one) and
+  // rolls back its port reservation. Shared by the launch catch and the
+  // startup-window dead verdict.
+  private async rollbackSidecarLaunch(
+    original: SessionRecord,
+    reservedSession: SessionRecord,
+    sidecarName: string,
+    launchId: string | undefined,
+    paneCreated: boolean,
+    operation?: RestoreOperationContext,
+  ): Promise<void> {
+    // Keyed on whether `new-session` actually created the session, never on
+    // the pre-launch probe. The only thing that ever justified skipping is
+    // ownership: a launch that created nothing may have failed on a tmux
+    // name already held by a live sidecar an unreadable probe could not
+    // see, and reaping by name would kill it. Once `new-session` succeeds
+    // there is no such occupant — whatever carries that name is ours — so
+    // every later failure reaps, exactly as on a readable probe. That case
+    // is NOT a mere leak: `new-session` carries no timeout while the
+    // `set-option`/`respawn-pane` after it do, so a slow tmux can leave a
+    // respawned sidecar listening on a port the rollback below just
+    // released, and the next start's alive-and-not-dead early return
+    // returns before it can reserve or relink anything.
+    // clearSidecarProcEntry is a no-op on the skip path anyway (the
+    // pre-launch branches already cleared any recorded identity), so both
+    // are skipped as one branch; the port rollback still runs.
+    if (!paneCreated) {
+      this.logEvent("session.sidecar.launch_reap_skipped", {
+        level: "warn",
+        sessionId: original.id,
+        message: `Sidecar ${sidecarName} launch created no tmux session; skipping the reap so an instance the probe could not see is not destroyed.`,
+        details: { sidecarName },
+      });
+    } else {
+      await this.reapSidecarByName(reservedSession.id, sidecarName, operation);
+      operation?.assertActive();
+      this.clearSidecarProcEntry(reservedSession.id, sidecarName);
+      if (launchId) this.clearSidecarLaunch(reservedSession.id, sidecarName, launchId);
+    }
+    if (reservedSession === original) return;
+    const current = readSession(this.config.dataDir, original.id);
+    // Roll back only this attempt's reservation, never another sidecar or
+    // an updated reservation written by a newer owner.
+    if (
+      current &&
+      JSON.stringify(current.sidecarPorts?.[sidecarName]) ===
+        JSON.stringify(reservedSession.sidecarPorts?.[sidecarName])
+    ) {
+      const sidecarPorts = Object.fromEntries(
+        Object.entries(current.sidecarPorts ?? {}).filter(([name]) => name !== sidecarName),
+      );
+      const previous = original.sidecarPorts?.[sidecarName];
+      if (previous) sidecarPorts[sidecarName] = previous;
+      const updated = { ...current, updatedAt: nowIso() };
+      if (Object.keys(sidecarPorts).length > 0) updated.sidecarPorts = sidecarPorts;
+      else delete updated.sidecarPorts;
+      writeSession(this.config.dataDir, updated);
+    }
+  }
+
+  // Watches a launched sidecar through its startup window. Detached from the
+  // launcher's operation so a cancelled launcher still leaves the verdict to
+  // concurrent starts; every leg is time-bounded by its own probe timeout.
+  private watchSidecarStartup(
+    reservedSession: SessionRecord,
+    sidecarName: string,
+    tmuxName: string,
+  ): Promise<SidecarStartupVerdict> {
+    const ports = Object.values(reservedSession.sidecarPorts?.[sidecarName] ?? {});
+    return (async (): Promise<SidecarStartupVerdict> => {
+      const result = await awaitSidecarStartup({
+        now: () => Date.now(),
+        sleep: (ms) => sleep(ms),
+        paneState: async () => {
+          const presence = await getTmuxPanePresence(tmuxName, { fresh: true });
+          if (presence.unresponsive || presence.diagnostic) return "unknown";
+          return presence.dead ? "dead" : "alive";
+        },
+        listening: async () => {
+          if (ports.length === 0) return false;
+          const snapshot = await snapshotListeners();
+          return snapshot.ok && ports.some((port) => snapshot.byPort.has(port));
+        },
+      });
+      if (result !== "dead") return { result };
+      const tail = (await captureTmuxPaneOrEmpty(tmuxName, SIDECAR_STARTUP_TAIL_LINES)).trim();
+      return { result: "dead", tail };
+    })();
+  }
+
+  // A no-op start while another start's startup window is open must not
+  // report success for a pane that may still die inside that window.
+  private sidecarNoopOutcome(session: SessionRecord, sidecarName: string): SidecarStartOutcome {
+    const pending = this.sidecarStartupVerdicts.get(
+      this.sidecarConflictKey(session.id, sidecarName),
+    );
+    if (!pending) this.allowSidecarEndpoint(session.id, sidecarName);
+    return { kind: "noop", session, ...(pending ? { pending } : {}) };
   }
 
   // Pre-launch pass for sidecars that must exist before the agent's launch
@@ -14691,6 +14850,7 @@ export class SessionService {
 
     await this.sweepLeakedBuiltinSidecars("boot");
     void this.trackBackgroundLoop(this.sweepDetachedOrphans("boot"));
+    void this.trackBackgroundLoop(this.runSessionToolsSweep("boot"));
     // Run the same project-sidecar reap pass the SIDECAR_REAPER_INTERVAL_MS
     // tick runs, once at boot: a host that stays up for weeks between
     // restarts would
@@ -20530,6 +20690,9 @@ export class SessionService {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
     const updated = this.writeQueueWithout(session, message);
+    // A removed head ends its trigger-batch hold clock: the same text queued
+    // again before the next poll is a new head.
+    if (isHead) this.triggerBatchHeadYield.delete(sessionId);
     this.logEvent("session.message.queue_removed", {
       level: "info",
       sessionId,
@@ -20710,7 +20873,7 @@ export class SessionService {
 
       const remaining =
         prepared.intent.kind === "queued-flush"
-          ? removeFirstOccurrence(queuedMessages(latest), message)
+          ? this.queueWithoutFlushed(latest, message)
           : queuedMessages(latest);
       const { queuedMessageTyped: persistedTyped, ...withoutTyped } = latest;
       const ownsTyped =
@@ -20746,6 +20909,15 @@ export class SessionService {
       this.stateCache.delete(prepared.session.id);
       return updated;
     });
+  }
+
+  // The queue a flush persists. A flushed head ends its trigger-batch hold
+  // clock here, at the one subtraction both the success commit and the
+  // unconfirmed-submit path write, so the same text queued again starts anew.
+  private queueWithoutFlushed(session: SessionRecord, message: string): string[] {
+    const queue = queuedMessages(session);
+    if (queue[0] === message) this.triggerBatchHeadYield.delete(session.id);
+    return removeFirstOccurrence(queue, message);
   }
 
   private async runDeliveryTransaction(
@@ -21175,7 +21347,7 @@ export class SessionService {
               }
               const remaining =
                 intent.kind === "queued-flush"
-                  ? removeFirstOccurrence(queuedMessages(latest), message)
+                  ? this.queueWithoutFlushed(latest, message)
                   : queuedMessages(latest);
               writeSession(
                 this.config.dataDir,
@@ -21809,10 +21981,16 @@ export class SessionService {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
         });
+      } else if (options?.submitOnly) {
+        if (!(await options.submitOnly.stillLanded())) {
+          throw new SubmitOnlyNotLandedError();
+        }
+        await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
         await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
           ...(options?.operation ? { operation: options.operation } : {}),
+          ...(options?.verifyPlacement ? { verifyPlacement: true as const } : {}),
           ...(session.agent === "codex" && options?.interrupt === false
             ? { interrupt: false as const }
             : {}),
@@ -23567,7 +23745,10 @@ export class SessionService {
     // The anchor's doubles as the tool dir of the desk's shared sidecars, so
     // it is treated as shared state below.
     // Completion keeps the native agent history (Codex rollouts live under
-    // the tool dir's codex-home) so reopen can resume the same thread.
+    // the tool dir's codex-home) so reopen can resume the same thread. The
+    // whole codex-home stays here: applyManualStatusLocked trims it to the
+    // rollouts only once the agent's exit is confirmed, else the daemon's
+    // session tools sweep does.
     const ownKeep = options?.preserveAgentHistory ? [CODEX_HOME_DIR] : [];
     if (sessionId !== anchorId) {
       removeSessionSlotTool(this.config.dataDir, sessionId, ownKeep);
@@ -23679,10 +23860,12 @@ export class SessionService {
     >,
     options: {
       failOnSurvivors: boolean;
+      // Only the caller that acts on `exitConfirmed` pays for the extra tmux read.
+      confirmExit?: true;
       operation?: RestoreOperationContext;
       assertCurrent?: () => void;
     },
-  ): Promise<void> {
+  ): Promise<{ exitConfirmed: boolean }> {
     const operation = options.operation;
     const assertActive = () => {
       operation?.assertActive();
@@ -23781,7 +23964,21 @@ export class SessionService {
     const outcome = await terminateAgentProcesses(capture.status === "ok" ? capture.processes : []);
     assertActive();
     if (outcome.status === "clear") {
-      return;
+      // Exit is confirmed only when the pane lookup and process capture could
+      // see the agent and tmux now reports no live pane for the session
+      // (killTmuxSession hides kill failures).
+      if (!options.confirmExit) return { exitConfirmed: false };
+      const remaining = await wait(
+        this.lookupSessionPanePidsQuietly(session.tmuxSession, { fresh: true }),
+      );
+      assertActive();
+      return {
+        exitConfirmed:
+          paneLookup.status === "ok" &&
+          capture.status === "ok" &&
+          remaining.status === "ok" &&
+          remaining.panePids.length === 0,
+      };
     }
     this.logEvent("session.agent_process.survivors", {
       level: "error",
@@ -23794,6 +23991,7 @@ export class SessionService {
         `Session ${session.id}: agent process(es) ${outcome.pids.join(", ")} survived SIGKILL; refusing to launch a replacement`,
       );
     }
+    return { exitConfirmed: false };
   }
 
   // Terminal teardown only: reaps processes of this session that left the pane
@@ -23872,6 +24070,134 @@ export class SessionService {
     }
   }
 
+  // Sessions that own a live agent process. Only discovery may detach from a
+  // tracked sweep: its late completion stays read-only. Abort resolves null.
+  private discoverSessionOwners(
+    signal: AbortSignal,
+  ): Promise<Awaited<ReturnType<typeof listDetachedSessionOwners>> | null> {
+    return new Promise((resolve) => {
+      const finish = (result: Awaited<ReturnType<typeof listDetachedSessionOwners>> | null) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = () => finish(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      const discover = async () => {
+        const tmuxServer = await readTmuxServerPid();
+        signal.throwIfAborted();
+        return tmuxServer.status === "unavailable"
+          ? ({ status: "unavailable" } as const)
+          : listDetachedSessionOwners({
+              toolDirFor: (id) => slotToolDir(this.config.dataDir, id),
+              tmuxServerPid: tmuxServer.status === "running" ? tmuxServer.pid : null,
+              signal,
+            });
+      };
+      void discover().then(finish, () => finish({ status: "unavailable" }));
+    });
+  }
+
+  // Hourly + boot reclaim of session-tools dirs: deletes dirs with no session
+  // record (older than the grace window) and trims completed sessions' dirs to
+  // their Codex rollouts. Live sessions, desks with a live member, reopens in
+  // flight and sessions owning a live agent process are never touched.
+  private async runSessionToolsSweep(trigger: "boot" | "tick"): Promise<void> {
+    if (this.sessionToolsSweepRunning || this.isDeliveryStopped()) return;
+    if (
+      trigger === "tick" &&
+      Date.now() - this.lastSessionToolsSweepAt < SESSION_TOOLS_SWEEP_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.lastSessionToolsSweepAt = Date.now();
+    this.sessionToolsSweepRunning = true;
+    const signal = this.sessionToolsSweepAbort.signal;
+    let deleted = 0;
+    let trimmed = 0;
+    let errors = 0;
+    // A function, not `signal.aborted`: dispose() flips it across awaits.
+    const isAborted = (): boolean => signal.aborted;
+    try {
+      const owners = await this.discoverSessionOwners(signal);
+      if (isAborted() || !owners) return;
+      // Owners unreadable: nothing proves a tool dir is unused, so touch none.
+      if (owners.status !== "ok") return;
+      const ownerIds = new Set(owners.sessionIds);
+      const records = listSessions(this.config.dataDir);
+      const hasLiveMember = (id: string, current: readonly SessionRecord[]) =>
+        current.some((r) => workspaceIdOf(r) === id && !isTerminalSessionStatus(r.status));
+      for (const id of listSessionSlotToolDirs(this.config.dataDir)) {
+        await yieldToEventLoop();
+        if (isAborted()) return;
+        if (ownerIds.has(id)) continue;
+        try {
+          let record: SessionRecord | null;
+          try {
+            record = readSession(this.config.dataDir, id);
+          } catch {
+            continue;
+          }
+          if (hasLiveMember(id, records)) continue;
+          if (!record) {
+            if (records.some((r) => workspaceIdOf(r) === id)) continue;
+            let mtimeMs: number;
+            try {
+              mtimeMs = statSync(slotToolDir(this.config.dataDir, id)).mtimeMs;
+            } catch (error) {
+              // Dir vanished since listing: nothing to delete.
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+              throw error;
+            }
+            if (Date.now() - mtimeMs <= SESSION_TOOLS_ORPHAN_GRACE_MS) continue;
+            await this.withWorkspaceLifecycleLocks(id, async () => {
+              if (isAborted() || readSession(this.config.dataDir, id)) return;
+              removeSessionSlotTool(this.config.dataDir, id, []);
+              deleted += 1;
+            });
+          } else if (
+            record.status === "completed" &&
+            sessionSlotToolPrunable(this.config.dataDir, id, CODEX_RESUME_KEEP)
+          ) {
+            await this.withWorkspaceLifecycleLocks(id, async () => {
+              if (isAborted()) return;
+              if (
+                readSession(this.config.dataDir, id)?.status !== "completed" ||
+                this.reopensInFlight.has(id) ||
+                this.launchesInFlight.has(id) ||
+                hasLiveMember(id, listSessions(this.config.dataDir))
+              ) {
+                return;
+              }
+              removeSessionSlotTool(this.config.dataDir, id, CODEX_RESUME_KEEP);
+              trimmed += 1;
+            });
+          }
+        } catch {
+          errors += 1;
+        }
+      }
+    } catch (error) {
+      // Enumeration failed (listing sessions or tool dirs): log once, never throw out of the tick.
+      this.logEvent("session.tools.sweep_failed", {
+        level: "error",
+        message: `Session tools sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      this.sessionToolsSweepRunning = false;
+      if (deleted > 0 || trimmed > 0 || errors > 0) {
+        this.logEvent("session.tools.swept", {
+          level: "info",
+          message: `Session tools sweep deleted ${deleted}, trimmed ${trimmed}, ${errors} error(s)`,
+          details: { deleted, trimmed, errors },
+        });
+      }
+    }
+  }
+
   // Boot + periodic reap of detached launch processes whose owner session is
   // completed or killed (teardown sweep missed them: pre-upgrade leak, or the
   // one-shot sweep saw an unreadable process table). Absent, unreadable and
@@ -23881,34 +24207,7 @@ export class SessionService {
     this.detachedOrphanSweepRunning = true;
     const signal = this.detachedOrphanSweepAbort.signal;
     try {
-      // Only discovery may detach from the tracked sweep. Its late completion
-      // stays read-only; owner termination below always remains awaited.
-      const owners = await new Promise<Awaited<
-        ReturnType<typeof listDetachedSessionOwners>
-      > | null>((resolve) => {
-        const finish = (result: Awaited<ReturnType<typeof listDetachedSessionOwners>> | null) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(result);
-        };
-        const onAbort = () => finish(null);
-        signal.addEventListener("abort", onAbort, { once: true });
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        const discover = async () => {
-          const tmuxServer = await readTmuxServerPid();
-          signal.throwIfAborted();
-          return tmuxServer.status === "unavailable"
-            ? ({ status: "unavailable" } as const)
-            : listDetachedSessionOwners({
-                toolDirFor: (id) => slotToolDir(this.config.dataDir, id),
-                tmuxServerPid: tmuxServer.status === "running" ? tmuxServer.pid : null,
-                signal,
-              });
-        };
-        void discover().then(finish, () => finish({ status: "unavailable" }));
-      });
+      const owners = await this.discoverSessionOwners(signal);
       if (signal.aborted || !owners) return;
       if (owners.status === "unavailable") {
         this.noteDetachedOrphanScanUnavailable();
@@ -24218,6 +24517,8 @@ export class SessionService {
       options?.eventAction ?? (targetStatus === "stopped" ? "pause" : "complete");
     let startupAttachmentsCleaned = false;
     let terminalSlots: SessionSlots | undefined;
+    // Own tool dir is safe to trim to the Codex rollouts once teardown ends clean.
+    let trimToolsAfterTeardown = false;
 
     try {
       if (targetStatus === "completed" && eventAction !== "handoff") {
@@ -24262,11 +24563,16 @@ export class SessionService {
           if (waiter.sessionId === sessionId) this.cancelSpawnAdmission(waiter, "killed");
         }
       }
+      let paneExitConfirmed = false;
       if (!request.skipRuntimeTeardown) {
-        await this.killAgentPaneAndConfirmExit(session, {
+        ({ exitConfirmed: paneExitConfirmed } = await this.killAgentPaneAndConfirmExit(session, {
           failOnSurvivors: options?.restoreOperation !== undefined,
+          // Only a Codex tool dir has state left to trim.
+          ...(targetStatus === "completed" && session.agent === "codex"
+            ? { confirmExit: true as const }
+            : {}),
           ...(options?.restoreOperation ? { operation: options.restoreOperation } : {}),
-        });
+        }));
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
           await this.revokeManagedAuthorization(session.id);
@@ -24283,6 +24589,9 @@ export class SessionService {
         const { ranCleanup } = this.removeSessionArtifacts(session, {
           preserveAgentHistory: true,
         });
+        // A live desk member keeps the anchor's shared tool dir whole.
+        trimToolsAfterTeardown =
+          paneExitConfirmed && (ranCleanup || workspaceIdOf(session) !== sessionId);
         // removeSessionArtifacts never preserves this session's own startup
         // ids when preserveStartup is unset (as here) — a live desk sibling
         // can only keep ITS OWN ids, not this session's. So whenever it ran
@@ -24326,7 +24635,21 @@ export class SessionService {
     }
     if (options?.handoffReceipt) record.handoffIdempotency = options.handoffReceipt;
     writeSession(this.config.dataDir, record);
-    if (targetStatus === "completed") await this.terminateDetachedSessionProcesses(record);
+    if (targetStatus === "completed") {
+      const detached = await this.terminateDetachedSessionProcesses(record);
+      if (trimToolsAfterTeardown && detached?.status === "clear") {
+        // Best-effort: the record is already written, and the sweep retries.
+        try {
+          removeSessionSlotTool(this.config.dataDir, sessionId, CODEX_RESUME_KEEP);
+        } catch (error) {
+          this.logEvent("session.tools.trim_failed", {
+            level: "warn",
+            sessionId,
+            message: `Session ${sessionId}: could not trim tool dir to its rollouts: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+      }
+    }
     if (targetStatus === "completed") await this.cleanupTerminalTelegram(record);
     if (targetStatus === "completed" && this.shouldRemoveWorktreeOnTerminal(record)) {
       const cleanup = await this.resolveCleanupContext(record);
@@ -24810,7 +25133,7 @@ export class SessionService {
     }
     const current = readSession(this.config.dataDir, session.id) ?? session;
     if (
-      (hasRetainedSessionError(current, this.lastClassifiedLogStates.get(session.id)) ||
+      (blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) ||
         current.serverErrorAt) &&
       options?.paneAlreadyConfirmedGone !== true
     ) {
@@ -28242,24 +28565,34 @@ export class SessionService {
   /**
    * Whether a drain-ready queued message should wait for a pending send-trigger
    * batch, which only delivers into a waiting agent after the idle window and
-   * would otherwise lose every window to the drain. Each batch workId holds the
-   * drain for at most twice the send window from its first drain-ready poll;
-   * Telegram batches never hold. A memory hold blocks trigger delivery, so it
-   * releases the drain.
+   * would otherwise lose every window to the drain. Holds while some batch
+   * workId is younger than twice the send window (from its first drain-ready
+   * poll) AND the current queue head first yielded less than twice the send
+   * window ago, so one message waits at most that long however many batches
+   * arrive. The head clock restarts on a head text change, a drain delivery,
+   * an empty queue, or no pending batch. Telegram batches never hold. A memory
+   * hold blocks trigger delivery, so it releases the drain.
    */
-  private yieldsToTriggerBatch(sessionId: string): boolean {
+  private yieldsToTriggerBatch(sessionId: string, head: string): boolean {
     const capMs = 2 * getIdleWaitBeforeFlushMs();
     if (capMs === 0 || this.memoryHold.engaged) return false;
     const workIds = pendingTriggerSendWorkIds(this.config.dataDir, sessionId);
     const previous = this.triggerBatchYieldSince.get(sessionId);
     if (workIds.length === 0) {
       this.triggerBatchYieldSince.delete(sessionId);
+      this.triggerBatchHeadYield.delete(sessionId);
       return false;
     }
     const now = Date.now();
     const current = new Map(workIds.map((workId) => [workId, previous?.get(workId) ?? now]));
     this.triggerBatchYieldSince.set(sessionId, current);
-    return [...current.values()].some((firstSeenMs) => now - firstSeenMs < capMs);
+    if (![...current.values()].some((firstSeenMs) => now - firstSeenMs < capMs)) return false;
+    let headYield = this.triggerBatchHeadYield.get(sessionId);
+    if (headYield?.head !== head) {
+      headYield = { head, since: now };
+      this.triggerBatchHeadYield.set(sessionId, headYield);
+    }
+    return now - headYield.since < capMs;
   }
 
   private async tryDeliverQueuedMessage(sessionId: string): Promise<boolean> {
@@ -28353,11 +28686,6 @@ export class SessionService {
           }
         }
 
-        // Before the claim: nothing is typed and remove/flush never 409 here.
-        if (settle.holdable && this.yieldsToTriggerBatch(sessionId)) {
-          return false;
-        }
-
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !this.shouldRunDelivery(latest) ||
@@ -28372,6 +28700,12 @@ export class SessionService {
           return false;
         }
 
+        // Before the claim: nothing is typed and remove/flush never 409 here.
+        // Synchronous check on the re-read head, no await before the claim.
+        if (settle.holdable && this.yieldsToTriggerBatch(sessionId, nextMessage)) {
+          return false;
+        }
+
         // Same synchronous span as the re-read above: a removal that landed
         // before it is already gone from `latest`; one after it sees the claim.
         this.queueDeliveryInFlight.add(sessionId);
@@ -28381,6 +28715,7 @@ export class SessionService {
         // A delivery that actually landed clears any dedup so a LATER
         // failure (a new problem, not a repeat) logs fresh.
         this.queuedMessageDeliveryLastFailure.delete(sessionId);
+        this.triggerBatchHeadYield.delete(sessionId);
         return true;
       } catch (error) {
         // Wraps the whole attempt, not just the pane write: ensureSessionReadyForSend
@@ -28554,6 +28889,11 @@ export class SessionService {
           return;
         }
         const session = readSession(this.config.dataDir, sessionId);
+        // An emptied queue ends the head's trigger-batch hold clock, so the
+        // same text queued again starts its own.
+        if (!session || !hasQueuedMessages(session)) {
+          this.triggerBatchHeadYield.delete(sessionId);
+        }
         if (!this.shouldRunDelivery(session)) {
           return;
         }
@@ -28822,10 +29162,65 @@ export class SessionService {
         if (this.tokenBudgetActivationError(session)) {
           return;
         }
-        await this.sendAgentMessage(
-          session,
-          formatPipelineStepMessage(session.prompt, step, stepIndex, session.pipeline.steps.length),
+        const stepText = formatPipelineStepMessage(
+          session.prompt,
+          step,
+          stepIndex,
+          session.pipeline.steps.length,
         );
+        let retryOutcome: PipelineRetryOutcome = "send";
+        if (session.pipeline.stepNotLanded !== undefined) {
+          retryOutcome = await this.pipelineRetryAfterMiss(
+            session,
+            stepIndex,
+            stepText,
+            session.pipeline.stepNotLanded,
+          );
+          if (retryOutcome === "errored") {
+            return;
+          }
+          if (retryOutcome === "wait") {
+            continue;
+          }
+        }
+        const lateLanding = retryOutcome === "landed";
+        const missed = session.pipeline.stepNotLanded;
+        try {
+          await this.sendAgentMessage(
+            session,
+            stepText,
+            lateLanding && missed !== undefined
+              ? {
+                  // Re-read the pane under the pane write lock, right before Enter.
+                  submitOnly: {
+                    stillLanded: async () =>
+                      (
+                        await inspectMissedPaste(
+                          session.tmuxSession,
+                          session.agent,
+                          stepText,
+                          missed.fingerprint,
+                          missed.signalAtMiss,
+                        )
+                      )?.state === "landed",
+                  },
+                }
+              : agentPastePlacement(session.agent) !== undefined
+                ? { verifyPlacement: true }
+                : undefined,
+          );
+        } catch (error) {
+          if (error instanceof SubmitOnlyNotLandedError) {
+            // The pane moved on before Enter: nothing was sent, inspect again.
+            await sleep(PIPELINE_POLL_INTERVAL_MS);
+            continue;
+          }
+          if (!(error instanceof PasteNotInComposerError)) {
+            throw error;
+          }
+          this.recordPipelineStepNotLanded(sessionId, stepIndex, error, false);
+          continue;
+        }
 
         const latest = readSession(this.config.dataDir, sessionId);
         if (
@@ -28839,6 +29234,7 @@ export class SessionService {
         const {
           error: _pipelineError,
           nextStepNotBefore: _nextStepNotBefore,
+          stepNotLanded: _stepNotLanded,
           ...pipelineBase
         } = latest.pipeline;
         writeSession(this.config.dataDir, {
@@ -28858,6 +29254,7 @@ export class SessionService {
           details: {
             stepIndex: stepIndex + 1,
             totalSteps: session.pipeline.steps.length,
+            ...(lateLanding ? { lateLanding: true } : {}),
           },
         });
         await sleep(PIPELINE_POLL_INTERVAL_MS);
@@ -29008,6 +29405,112 @@ export class SessionService {
       return false;
     }
     return true;
+  }
+
+  private async pipelineRetryAfterMiss(
+    session: SessionRecord,
+    stepIndex: number,
+    stepText: string,
+    missed: SessionPipelineStepNotLanded,
+  ): Promise<PipelineRetryOutcome> {
+    const stepLabel = `Pipeline step ${stepIndex + 1}/${session.pipeline?.steps.length ?? 0}`;
+    if (await this.confirmAgentExited(session)) {
+      this.markPipelineErrored(
+        session.id,
+        `${stepLabel} ended before the agent returned to a prompt`,
+      );
+      return "errored";
+    }
+    if (Date.now() >= Date.parse(missed.since) + PIPELINE_STEP_TIMEOUT_MS) {
+      this.markPipelineErrored(session.id, `${stepLabel} timed out waiting for the agent prompt`);
+      return "errored";
+    }
+    const pane = await inspectMissedPaste(
+      session.tmuxSession,
+      session.agent,
+      stepText,
+      missed.fingerprint,
+      missed.signalAtMiss,
+    );
+    if (pane === null) {
+      // No observation: send nothing and count nothing until a capture works.
+      await sleep(PIPELINE_POLL_INTERVAL_MS);
+      return "wait";
+    }
+    if (pane.state === "unchanged" || pane.state === "collapsed") {
+      // Unchanged: the dialog is as the miss left it. Collapsed: a marker that
+      // an operator draft could also produce. Send nothing, count the miss; the
+      // stored fingerprint follows the pane so a later change re-evaluates.
+      this.recordPipelineStepNotLanded(
+        session.id,
+        stepIndex,
+        { fingerprint: pane.fingerprint, signalAtMiss: missed.signalAtMiss },
+        true,
+      );
+      return "wait";
+    }
+    // A keystroke can wipe an operator draft: hold until the agent is idle.
+    const state = await this.classifySessionState(session);
+    if (
+      state !== "waiting" ||
+      submitPending(readSession(this.config.dataDir, session.id) ?? session)
+    ) {
+      await sleep(PIPELINE_POLL_INTERVAL_MS);
+      return "wait";
+    }
+    return pane.state === "landed" ? "landed" : "send";
+  }
+
+  private recordPipelineStepNotLanded(
+    sessionId: string,
+    stepIndex: number,
+    miss: Pick<SessionPipelineStepNotLanded, "fingerprint" | "signalAtMiss">,
+    skipped: boolean,
+  ): void {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (
+      !session?.pipeline ||
+      session.status !== "running" ||
+      session.pipeline.status !== "running"
+    ) {
+      return;
+    }
+    const totalSteps = session.pipeline.steps.length;
+    const attempts = (session.pipeline.stepNotLanded?.attempts ?? 0) + 1;
+    this.logEvent("session.pipeline.step_not_landed", {
+      level: "warn",
+      sessionId,
+      projectId: session.project,
+      message: `Pipeline step ${stepIndex + 1}/${totalSteps} did not reach the agent composer for ${sessionId} (attempt ${attempts}/${PIPELINE_STEP_NOT_LANDED_LIMIT})`,
+      details: {
+        stepIndex: stepIndex + 1,
+        totalSteps,
+        attempt: attempts,
+        limit: PIPELINE_STEP_NOT_LANDED_LIMIT,
+        skipped,
+      },
+    });
+    if (attempts >= PIPELINE_STEP_NOT_LANDED_LIMIT) {
+      this.markPipelineErrored(
+        sessionId,
+        `Pipeline step ${stepIndex + 1}/${totalSteps} did not reach the agent composer after ${PIPELINE_STEP_NOT_LANDED_LIMIT} attempts`,
+      );
+      return;
+    }
+    writeSession(this.config.dataDir, {
+      ...session,
+      updatedAt: nowIso(),
+      pipeline: {
+        ...session.pipeline,
+        stepNotLanded: {
+          attempts,
+          since: session.pipeline.stepNotLanded?.since ?? nowIso(),
+          fingerprint: miss.fingerprint,
+          signalAtMiss: miss.signalAtMiss,
+        },
+        nextStepNotBefore: new Date(Date.now() + PIPELINE_STEP_DELAY_MS).toISOString(),
+      },
+    });
   }
 
   private markPipelineErrored(sessionId: string, message: string): void {
@@ -30174,23 +30677,29 @@ export class SessionService {
     const terminalUnavailable =
       !workspaceGone && (!confirmedRuntime.runtimeAlive || !confirmedRuntime.paneUsable);
     const updatedAt = nowIso();
+    // The agent-loss outcome supersedes a stale probe diagnostic.
+    let base = latest;
+    if (isProbeOnlyError(latest)) {
+      const { error: _error, errorSource: _errorSource, ...rest } = latest;
+      base = rest;
+    }
     // Runtime absence does not prove sidecar absence. Keep ownership evidence
     // for the existing sidecar reaper; reconciliation performs no teardown.
     let updated: SessionRecord;
     if (terminalUnavailable) {
       updated = {
-        ...latest,
+        ...base,
         status: "stopped",
         stopReason: "runtime_lost",
         updatedAt,
       };
     } else {
       updated = {
-        ...latest,
+        ...base,
         status: "errored",
         ...(workspaceGone
           ? { error: "Agent worktree is missing.", errorSource: "other" as const }
-          : hasSessionErrorEvidence(latest)
+          : hasSessionErrorEvidence(base)
             ? {}
             : {
                 error: INFERRED_RUNTIME_EXIT_ERROR,
@@ -32204,6 +32713,7 @@ export class SessionService {
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
       authChangePing: _authChangePing,
+      pipeline: _pipeline,
       ...sessionWithoutDetailFields
     } = session;
 
@@ -32213,6 +32723,7 @@ export class SessionService {
         ? { authChangePing: publicAuthChangePing(session.authChangePing) }
         : {}),
       ...(session.spawnIntent ? { spawnIntent: publicSpawnIntent(session.spawnIntent) } : {}),
+      ...(session.pipeline ? { pipeline: publicPipeline(session.pipeline) } : {}),
       // See enrichDashboard: always resolved, with `deskId` as a compat alias
       // for a browser tab still running the previous bundle.
       workspaceId: workspaceIdOf(session),
