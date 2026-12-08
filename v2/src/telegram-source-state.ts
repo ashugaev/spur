@@ -359,20 +359,6 @@ async function deleteTelegramMessage(
   }
 }
 
-/** Removes the inline keyboard under one message. Throws on a Telegram failure. */
-export async function clearTelegramKeyboard(
-  config: Pick<TelegramSourceConfig, "token">,
-  chatId: number,
-  messageId: number,
-): Promise<void> {
-  await callTelegram(
-    config,
-    "editMessageReplyMarkup",
-    { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } },
-    { retry: false },
-  );
-}
-
 /**
  * Splits at the last newline inside the limit, else at the limit, moved back
  * one unit when it would cut a surrogate pair.

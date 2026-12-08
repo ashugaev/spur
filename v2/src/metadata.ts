@@ -3299,8 +3299,7 @@ export function writeTelegramOffer(
 
 /**
  * Retires the choices bound to one request (request id, menu id or challenge);
- * with questionIndex, only that question's choices of the request. True when
- * any choice was still live, so its keyboard still shows.
+ * with questionIndex, only that question's choices of the request.
  */
 export function retireTelegramRequestChoices(
   dataDir: string,
@@ -3309,7 +3308,7 @@ export function retireTelegramRequestChoices(
   sessionId: string,
   requestId: string,
   questionIndex?: number,
-): boolean {
+): void {
   const choices = readTelegramChoices(dataDir, projectId, sourceId);
   const kept = choices.filter(
     (choice) =>
@@ -3318,9 +3317,7 @@ export function retireTelegramRequestChoices(
         ? questionIndex !== undefined && choice.questionIndex !== questionIndex
         : choice.menu?.id !== requestId && choice.interfaceConsent?.challenge !== requestId),
   );
-  if (kept.length === choices.length) return false;
-  writeTelegramChoices(dataDir, projectId, sourceId, kept);
-  return true;
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }
 
 /** Looks up one pending choice without consuming it. */

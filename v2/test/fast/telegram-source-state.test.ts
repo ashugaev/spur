@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimTelegramTopicDeletion,
-  clearTelegramKeyboard,
   createTelegramTopic,
   deleteTelegramTopic,
   editTelegramTopic,
@@ -1007,34 +1006,6 @@ describe("editTelegramTopic", () => {
     await expect(
       editTelegramTopic({ token: "token-123" }, -1001, 22, "🟡 api-1 codex"),
     ).resolves.toBe(true);
-  });
-});
-
-describe("clearTelegramKeyboard", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("posts an empty inline keyboard for the message", async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: true })));
-
-    await clearTelegramKeyboard({ token: "token-123" }, -1001, 41);
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://api.telegram.org/bottoken-123/editMessageReplyMarkup",
-      expect.objectContaining({
-        body: JSON.stringify({
-          chat_id: -1001,
-          message_id: 41,
-          reply_markup: { inline_keyboard: [] },
-        }),
-      }),
-    );
   });
 });
 

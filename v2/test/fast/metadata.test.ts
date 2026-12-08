@@ -853,9 +853,8 @@ describe("telegram source state", () => {
     const tokens = () => readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token);
     expect(tokens()).toEqual(["q0", "q1", "other"]);
 
-    expect(retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0)).toBe(true);
+    retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0);
     expect(tokens()).toEqual(["q1", "other"]);
-    expect(retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0)).toBe(false);
     retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1");
     expect(tokens()).toEqual(["other"]);
   });

@@ -5,12 +5,10 @@ import {
   artifactDirForSession,
   baseConfig,
   captureTmuxPaneOrEmptyMock,
-  clearTelegramKeyboardMock,
   consentPolicyMock,
   consentRepositoryMock,
   createSessionStore,
   disposeSessionServiceHarness,
-  findTelegramQuestionMessagesMock,
   loadConfigMock,
   loadSessionServiceModule,
   logSpurEventMock,
@@ -291,7 +289,6 @@ describe("SessionService requests", () => {
             kind: "request_answered",
             sessionId: "api-1",
             requestId: at.requestId,
-            questionIndex: 0,
           },
         ]);
         expect((await service.get("api-1")).request).toBeUndefined();
@@ -368,7 +365,6 @@ describe("SessionService requests", () => {
           kind: "request_answered",
           sessionId: "api-1",
           requestId,
-          questionIndex: 1,
         });
         expect((await service.get("api-1")).request).toBeUndefined();
       } finally {
@@ -875,45 +871,6 @@ describe("SessionService requests", () => {
   describe("Telegram questions, one at a time", () => {
     const firstPost = ["Question 1/2", "", "Deploy now?", "", "1. Yes", "2. Later"].join("\n");
     const secondPost = ["Question 2/2", "", "Which targets?", "", "1. Web", "2. CLI"].join("\n");
-
-    it.each([true, false])(
-      "takes down an answered question's keyboard only while its choices were live: %s",
-      async (live) => {
-        const service = await telegramService();
-        try {
-          const { request } = await service.writeTaskStatus("api-1", twoQuestions);
-          vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
-          retireTelegramRequestChoicesMock.mockReturnValue(live);
-          findTelegramQuestionMessagesMock.mockReturnValue([40, 41]);
-          await service.answerRequest("api-1", {
-            kind: "text",
-            requestId: request?.id ?? "",
-            questionIndex: 0,
-            text: "later",
-          });
-          await vi.waitFor(() => expect(retireTelegramRequestChoicesMock).toHaveBeenCalled());
-          await vi.advanceTimersByTimeAsync(0);
-          if (live) {
-            expect(findTelegramQuestionMessagesMock).toHaveBeenCalledWith(
-              TEST_DATA_DIR,
-              "api",
-              "agentChat",
-              -1001,
-              `${request?.id}:0`,
-            );
-            expect(clearTelegramKeyboardMock).toHaveBeenCalledExactlyOnceWith(
-              expect.objectContaining({ type: "telegram" }),
-              -1001,
-              41,
-            );
-          } else {
-            expect(clearTelegramKeyboardMock).not.toHaveBeenCalled();
-          }
-        } finally {
-          service.dispose();
-        }
-      },
-    );
 
     it("S10/S10d/S10f: posts the current question, the next after an answer, never twice", async () => {
       const service = await telegramService();

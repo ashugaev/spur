@@ -122,7 +122,10 @@ function telegramContext(overrides: Record<string, unknown> = {}) {
       ...messageOverrides,
     },
     reply: vi.fn().mockResolvedValue({}),
-    api: { editMessageText: vi.fn().mockResolvedValue(undefined) },
+    api: {
+      editMessageText: vi.fn().mockResolvedValue(undefined),
+      editMessageReplyMarkup: vi.fn().mockResolvedValue(undefined),
+    },
   };
 }
 
@@ -4202,36 +4205,75 @@ describe("telegramSourceModule", () => {
         answerRequest,
       });
       await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
-      for (const [question, messageId] of [
-        ["req-1:0", 50],
-        ["req-1:1", 51],
+      for (const [question, messageIds] of [
+        ["req-1:0", [50]],
+        // A photo, then the text carrying the keyboard.
+        ["req-1:1", [51, 52]],
       ] as const)
         recordTelegramMessages(
           dataDir,
           "api",
           "telegram",
           { sessionId: "api-1", chatId: -1001, question },
-          [messageId],
+          [...messageIds],
         );
       const textCtx = telegramContext({
         text: "ship it",
         reply_to_message: { message_id: repliedTo },
       });
+      textCtx.reply.mockResolvedValueOnce({ message_id: 77 });
 
       await required(bot).emitText(textCtx);
 
+      // The ack placeholder becomes the outcome: never a second message.
+      expect(textCtx.reply).toHaveBeenCalledExactlyOnceWith("Received. Delivering to api-1...");
       if (answers) {
         expect(answerRequest).toHaveBeenCalledWith(
           "api-1",
           expect.objectContaining({ requestId: "req-1", questionIndex: 1 }),
         );
+        expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, "Answer sent.");
+        expect(textCtx.api.editMessageReplyMarkup).toHaveBeenCalledExactlyOnceWith(-1001, 52, {
+          reply_markup: { inline_keyboard: [] },
+        });
       } else {
         expect(answerRequest).not.toHaveBeenCalled();
-        expect(textCtx.reply).toHaveBeenCalledWith("Answer Question 2/2");
+        expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, "Answer Question 2/2");
+        expect(textCtx.api.editMessageReplyMarkup).not.toHaveBeenCalled();
       }
       expect(emit).not.toHaveBeenCalled();
     },
   );
+
+  it("edits no keyboard for a typed answer to a multi-select question", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const listSessions = vi.fn().mockResolvedValue([
+      {
+        id: "api-1",
+        project: "api",
+        agent: "codex",
+        state: "needs_input",
+        request: { ...pendingRequest, multiSelect: true },
+      },
+    ]);
+    const answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {});
+    const { bot } = await startSource(dataDir, vi.fn(), vi.fn(), { listSessions, answerRequest });
+    await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+    recordTelegramMessages(
+      dataDir,
+      "api",
+      "telegram",
+      { sessionId: "api-1", chatId: -1001, question: "req-1:1" },
+      [51],
+    );
+    const textCtx = telegramContext({ text: "1,3" });
+
+    await required(bot).emitText(textCtx);
+
+    expect(answerRequest).toHaveBeenCalledOnce();
+    expect(textCtx.api.editMessageReplyMarkup).not.toHaveBeenCalled();
+  });
 
   it("points a typed reply at the current question when another source moved the request on", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
@@ -4274,11 +4316,13 @@ describe("telegramSourceModule", () => {
       },
     ]);
     const textCtx = telegramContext({ text: "ship it" });
+    textCtx.reply.mockResolvedValueOnce({ message_id: 77 });
 
     await required(bot).emitText(textCtx);
 
     expect(answerRequest).toHaveBeenCalledOnce();
-    expect(textCtx.reply).toHaveBeenCalledWith("Answer Question 2/3");
+    expect(textCtx.reply).toHaveBeenCalledExactlyOnceWith("Received. Delivering to api-1...");
+    expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, "Answer Question 2/3");
     expect(emit).not.toHaveBeenCalled();
   });
 

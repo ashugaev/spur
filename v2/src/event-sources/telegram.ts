@@ -7,6 +7,7 @@ import {
   readTelegramLastUpdateId,
   findTelegramChoice,
   findTelegramMessageQuestion,
+  findTelegramQuestionMessages,
   findTelegramMessageSession,
   readTelegramReplyTarget,
   recordTelegramMessages,
@@ -126,6 +127,11 @@ interface TelegramTextContext {
   reply(text: string, options?: unknown): Promise<TelegramSentMessage | undefined>;
   api?: {
     editMessageText(chatId: number, messageId: number, text: string): Promise<unknown>;
+    editMessageReplyMarkup(
+      chatId: number,
+      messageId: number,
+      other: { reply_markup: TelegramInlineMarkup },
+    ): Promise<unknown>;
   };
   getFile?(signal?: AbortSignal): Promise<{ file_path?: string }>;
 }
@@ -164,9 +170,7 @@ interface TelegramCallbackContext {
   editMessageText?(text: string, options?: unknown): Promise<unknown>;
   editMessageReplyMarkup?(other: { reply_markup: TelegramInlineMarkup }): Promise<unknown>;
   reply?(text: string, options?: unknown): Promise<unknown>;
-  api?: {
-    editMessageText(chatId: number, messageId: number, text: string): Promise<unknown>;
-  };
+  api?: TelegramTextContext["api"];
 }
 
 interface TelegramRuntime {
@@ -2257,9 +2261,10 @@ async function deliverRoutedPrompt(
     }
   }
   // A typed reply to a pending question answers its current question, through
-  // the daemon's one answer path. Moved to another question meanwhile, or a
-  // reply to another question's message, the user is pointed at the current
-  // one; with the request gone, it falls through as a message.
+  // the daemon's one answer path, and takes down that question's keyboard.
+  // Moved to another question meanwhile, or a reply to another question's
+  // message, the user is pointed at the current one in the ack placeholder;
+  // with the request gone, it falls through as a message.
   const answerText = text.trim();
   if (
     session.request &&
@@ -2279,9 +2284,15 @@ async function deliverRoutedPrompt(
             message.chat.id,
             repliedTo,
           );
-    if (repliedQuestion !== null && repliedQuestion !== `${request.id}:${request.questionIndex}`) {
+    const marker = `${request.id}:${request.questionIndex}`;
+    if (repliedQuestion !== null && repliedQuestion !== marker) {
       if (current())
-        await ctx.reply(`Answer Question ${request.questionIndex + 1}/${request.questionCount}`);
+        await editOrReply(
+          ctx,
+          message.chat.id,
+          ackMessageId,
+          `Answer Question ${request.questionIndex + 1}/${request.questionCount}`,
+        );
       return;
     }
     let answered = false;
@@ -2298,13 +2309,38 @@ async function deliverRoutedPrompt(
         const moved = (await findSession(deps, session.id))?.request;
         if (moved?.id === session.request.id) {
           if (current())
-            await ctx.reply(`Answer Question ${moved.questionIndex + 1}/${moved.questionCount}`);
+            await editOrReply(
+              ctx,
+              message.chat.id,
+              ackMessageId,
+              `Answer Question ${moved.questionIndex + 1}/${moved.questionCount}`,
+            );
           return;
         }
       }
     }
     // Delivered: a failed ack must never ask the user to resend.
     if (answered) {
+      const keyboard =
+        request.multiSelect || request.optionValues.length === 0
+          ? undefined
+          : findTelegramQuestionMessages(
+              deps.dataDir,
+              deps.projectId,
+              deps.sourceId,
+              message.chat.id,
+              marker,
+            ).at(-1);
+      if (keyboard !== undefined && ctx.api)
+        await ctx.api
+          .editMessageReplyMarkup(message.chat.id, keyboard, {
+            reply_markup: { inline_keyboard: [] },
+          })
+          .catch((error: unknown) =>
+            deps.logger.warn?.(
+              `[source:${deps.projectId}/${deps.sourceId}] telegram answer keyboard retire failed: ${redactedErrorText(deps, error)}`,
+            ),
+          );
       if (current())
         await editOrReply(ctx, message.chat.id, ackMessageId, "Answer sent.").catch((error) =>
           deps.logger.warn?.(
