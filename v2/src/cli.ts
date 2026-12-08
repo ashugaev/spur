@@ -5,8 +5,10 @@ import {
   collectHostInstallChecks,
   hasErrorSeverity,
   renderHostInstallChecks,
+  resolveSystemdScope,
   runNpmInit,
   type ConfigRegistryPathEntry,
+  type NpmInitTailscaleMode,
   type HostInstallCheck,
 } from "./host-install.js";
 import {
@@ -37,8 +39,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
-import { registerReviewGate } from "./review-gate.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
   deleteJson,
@@ -108,6 +110,7 @@ import { setTmuxSocketName, withTmuxSocketArgs } from "./runtime-tmux.js";
 import { assertBranchNameMatches } from "./branch-name.js";
 import { assertValidSharedMemoryScope } from "./shared-memory.js";
 import { reinitUnits, runUpdate, runUpdateMonitor } from "./update.js";
+import { readWebUnitOptions } from "./update-health.js";
 import {
   buildMergedConfig,
   dropWorktreeInternalPaths,
@@ -422,14 +425,30 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
   return lines.join("\n");
 }
 
+function submitHoldLine(session: SessionView): string | undefined {
+  const heldAt = session.submitUnconfirmedAt;
+  if (!heldAt) {
+    return undefined;
+  }
+  const hold =
+    session.queuedMessageTyped?.typedAt === heldAt
+      ? `Held behind an unconfirmed message typed at ${heldAt}`
+      : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+  return session.runtimeAlive
+    ? `${hold}; press Submit prompt in the web view to submit it.`
+    : `${hold}.`;
+}
+
 // 1-based numbered queue: real entries only (the ones remove/flush can act
 // on); pipeline steps render separately, unnumbered, since they are not a
 // valid remove/flush target.
 function renderQueuedMessages(sessionId: string, session: SessionView): string {
+  const holdLine = submitHoldLine(session);
+  const withHold = (body: string): string => (holdLine ? `${holdLine}\n${body}` : body);
   const messages = session.queuedMessages?.messages ?? [];
   const pipelineMessages = session.queuedMessages?.pipelineMessages ?? [];
   if (messages.length === 0 && pipelineMessages.length === 0) {
-    return dimText(`No queued messages for ${sessionId}.`);
+    return withHold(dimText(`No queued messages for ${sessionId}.`));
   }
   const lines: string[] = [];
   messages.forEach((message, index) => {
@@ -444,7 +463,7 @@ function renderQueuedMessages(sessionId: string, session: SessionView): string {
       lines.push(dimText(`- ${stepMessage}`));
     }
   }
-  return lines.join("\n");
+  return withHold(lines.join("\n"));
 }
 
 function resolveQueuedMessageByIndex(
@@ -1938,7 +1957,7 @@ function helpNotes(command: Command): string[] {
   }
   if (command.name() === "init") {
     return [
-      "Run once per host after `npm install -g`. Installs user systemd units, enables linger, starts spur-daemon and spur-web.",
+      "Run once per host after `npm install -g`. Installs user systemd units, enables linger, starts spur-daemon and spur-web. Installs Tailscale only with `--tailscale`.",
       "`npm install` alone does not register or start services.",
     ];
   }
@@ -1962,14 +1981,14 @@ function helpNotes(command: Command): string[] {
     return [
       "Dry run by default: prints every group with its age, size, and the action it would take. Nothing is touched without `--execute`.",
       "Never collects a group with uncommitted changes, unpushed commits, an open PR, or any non-terminal member; blocked groups list their reason.",
-      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick.",
-      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo.",
+      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick; the daemon's hourly sweep deletes their `session-tools/<id>` once the dir's mtime is over 24h old.",
+      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo (Codex: only before its tool dir is deleted).",
     ];
   }
   if (command.name() === "disk") {
     return [
       "Read-only: reports every Spur-attributable store plus host caches and worktree build caches, and writes `<dataDir>/disk-budget.json` for the daemon's warn sweep.",
-      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `none` is never reclaimed by this host.",
+      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `daemon` owns `session-tools` (its hourly sweep deletes a dir with no session record once the dir's mtime is over 24h old, not 24h after the record went; completed sessions keep only Codex conversation files; where process environments cannot be read, e.g. off Linux, nothing is trimmed or deleted), `none` is never reclaimed by this host.",
     ];
   }
   if (command.name() === "disk-gc") {
@@ -2869,7 +2888,6 @@ async function ensureCliSpawnSubscriptionTargetsExist(
 export function createProgram(cliEntrypoint: string): Command {
   const program = new Command();
   registerReviewApp(program);
-  registerReviewGate(program);
 
   program
     .name("spur")
@@ -2904,14 +2922,38 @@ export function createProgram(cliEntrypoint: string): Command {
       await runMcpTunnel(program.opts<{ config?: string }>().config);
     });
 
+  const initTailscaleFlags = new Set<string>();
   program
     .command("init")
     .description("Install user systemd units and start Spur after npm install.")
     .option("--no-start", "Install units and linger only; do not start services")
     .option("--expose-web", "Bind web UI to 0.0.0.0 instead of 127.0.0.1")
     .option("--web-port <port>", "Web listen port (default 5555)")
-    .option("--no-tailscale", "Skip Tailscale private-access setup; web UI stays on 127.0.0.1 only")
-    .action((options) => {
+    .option(
+      "--tailscale",
+      "Install Tailscale if missing (needs root or sudo) and bind the web UI to the tailnet IP",
+    )
+    .option(
+      "--no-tailscale",
+      "Skip Tailscale and drop an existing tailnet bind; the spur-web unit binds 127.0.0.1 only",
+    )
+    .on("option:tailscale", () => initTailscaleFlags.add("--tailscale"))
+    .on("option:no-tailscale", () => initTailscaleFlags.add("--no-tailscale"))
+    .action((options, command: Command) => {
+      // commander cannot express this conflict: both flags share one attribute.
+      if (initTailscaleFlags.size === 2) {
+        command.error("spur init: --tailscale and --no-tailscale cannot be used together", {
+          exitCode: 2,
+        });
+      }
+      const tailscale: NpmInitTailscaleMode | undefined =
+        options.tailscale === true
+          ? "install"
+          : options.tailscale === false
+            ? "off"
+            : readWebUnitOptions(resolveSystemdScope(homedir())).tailscale
+              ? "keep"
+              : undefined;
       runNpmInit(cliEntrypoint, {
         ...(program.opts<{ config?: string }>().config
           ? { configPath: program.opts<{ config?: string }>().config }
@@ -2919,7 +2961,7 @@ export function createProgram(cliEntrypoint: string): Command {
         noStart: Boolean(options.noStart),
         exposeWeb: Boolean(options.exposeWeb),
         webPort: options.webPort,
-        tailscale: Boolean(options.tailscale),
+        ...(tailscale !== undefined ? { tailscale } : {}),
       });
     });
 
@@ -4042,9 +4084,15 @@ export function createProgram(cliEntrypoint: string): Command {
                     ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                     : `Delivered message to ${session.id}.`;
           const failed = session.submitFailedMessage;
-          return failed
-            ? `${line}\nAgent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
-            : line;
+          return [
+            line,
+            submitHoldLine(session),
+            failed
+              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+              : undefined,
+          ]
+            .filter((part) => part !== undefined)
+            .join("\n");
         },
         render: renderSessionCard,
       });
@@ -5772,21 +5820,42 @@ export function createProgram(cliEntrypoint: string): Command {
     .command("info")
     .description("Read the associated chat and cached bot identity without sending.")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option("--diagnostics", "Read redacted routing diagnostics instead of topic identity")
     .option("--json", "Print raw JSON")
-    .action(async (options: { session?: string; json?: boolean }, command: Command) => {
-      const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
-      if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
-      await outputResult({
-        json: Boolean(options.json),
-        label: "reading source association",
-        action: () =>
-          getExistingJson<SourceInfoResponse>(
-            `/sessions/${encodeURIComponent(sessionId)}/source-info`,
-            getConfigPath(command.parent?.parent as Command),
-          ),
-        render: renderSourceInfo,
-      });
-    });
+    .action(
+      async (
+        options: { session?: string; json?: boolean; diagnostics?: boolean },
+        command: Command,
+      ) => {
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
+        const path = `/sessions/${encodeURIComponent(sessionId)}/source-info`;
+        const configPath = getConfigPath(command.parent?.parent as Command);
+        if (options.diagnostics) {
+          await outputResult({
+            json: Boolean(options.json),
+            label: "reading source diagnostics",
+            action: async () => {
+              try {
+                return parseSourceInfoDiagnostics(
+                  await getExistingJson<unknown>(`${path}?diagnostics=1`, configPath),
+                );
+              } catch {
+                throw new Error("Source diagnostics unavailable");
+              }
+            },
+            render: (diagnostics) => JSON.stringify(diagnostics, null, 2),
+          });
+          return;
+        }
+        await outputResult({
+          json: Boolean(options.json),
+          label: "reading source association",
+          action: () => getExistingJson<SourceInfoResponse>(path, configPath),
+          render: renderSourceInfo,
+        });
+      },
+    );
 
   source
     .command("reply")

@@ -7,14 +7,22 @@ import { formatRelativeTime } from "@/lib/format";
 import { useFooterPopover } from "@/lib/footer-popover";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
 import { updateSeverity, type UpdateSeverity } from "@/lib/semver";
-import { AlertIcon } from "@/components/icons/AlertIcon";
-import { RollbackIcon } from "@/components/icons/RollbackIcon";
+import { WarningOutlineIcon } from "@/components/icons/WarningOutlineIcon";
+import { RollbackOutlineIcon } from "@/components/icons/RollbackOutlineIcon";
 import {
   isRuntimeInfoResponse,
   useVersionSwitch,
   type RuntimeInfoResponse,
 } from "@/lib/version-switch-context";
 import { SwitchVersionDialog } from "@/components/SwitchVersionDialog";
+import {
+  ALERT_BOX_CLASS,
+  FOOTER_SLOT_CLASS,
+  FooterPanel,
+  TOUCH_BUTTON_CLASS,
+} from "@/components/FooterPanel";
+import { CHECKBOX_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
+import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 
 // Single source for the severity -> version color. Trigger label, alert icon,
 // and the dropdown "latest" tag all read from here so they never drift apart.
@@ -117,20 +125,37 @@ function isRuntimeVersionsResponse(value: unknown): value is RuntimeVersionsResp
 // proves nothing: a manual rollback on a host that never armed it suspended
 // nothing, and an auto one the operator re-armed by hand is no longer suspended.
 function updateSuspended(failure: UpdateFailure, autoUpdateOn: boolean): boolean {
-  return failure.initiator === "auto" && !autoUpdateOn;
+  return failure.failureKind !== "restart_skipped" && failure.initiator === "auto" && !autoUpdateOn;
 }
 
-function updateFailureMessage(failure: UpdateFailure, autoUpdateOn: boolean): string {
-  if (failure.failureKind === "restart_skipped") {
-    return `Update to ${failure.version} installed but the services were not restarted — restart Spur to finish`;
-  }
-  const outcome =
-    failure.failureKind === "rolled_back"
-      ? `Update to ${failure.version} failed, an automatic rollback happened`
-      : failure.failureKind === "install_unhealthy"
-        ? `Update to ${failure.version} failed and was not rolled back`
-        : `Update to ${failure.version} was interrupted, the host may have been changed`;
-  return updateSuspended(failure, autoUpdateOn) ? `${outcome}, auto-update is suspended` : outcome;
+/** Version as drawn: a release number gains its "v" ("0.42.1" → "v0.42.1"); "dev" and "…" stay. */
+function versionLabel(version: string): string {
+  return /^\d/.test(version) ? `v${version}` : version;
+}
+
+function updateFailureNotice(
+  failure: UpdateFailure,
+  autoUpdateOn: boolean,
+): { title: string; detail: string } {
+  const version = versionLabel(failure.version);
+  if (failure.failureKind === "restart_skipped")
+    return {
+      title: `${version} installed, restart required`,
+      detail: "Services were not restarted. Restart Spur to finish.",
+    };
+  const paused = updateSuspended(failure, autoUpdateOn) ? " Auto-update paused." : "";
+  if (failure.failureKind === "interrupted_unknown")
+    return {
+      title: `Update to ${version} interrupted`,
+      detail: `The host may have changed. Switch to a known version below.${paused}`,
+    };
+  return {
+    title: `Update to ${version} failed`,
+    detail:
+      failure.failureKind === "rolled_back"
+        ? `An automatic rollback happened.${paused}`
+        : `Not rolled back. Switch to a working version below.${paused}`,
+  };
 }
 
 function isSwitchSuccess(value: unknown): value is SwitchSuccess {
@@ -179,7 +204,8 @@ function messageForSwitchError(
 }
 
 export function VersionMenu() {
-  const popover = useFooterPopover();
+  const phone = useMediaQuery(PHONE_QUERY);
+  const popover = useFooterPopover({ hover: !phone });
   const { phase: switchPhase, startSwitch, dismiss: dismissVersionSwitch } = useVersionSwitch();
   const { version: heartbeatVersion } = useBackendConnection();
   const [pending, setPending] = useState<string | null>(null);
@@ -322,16 +348,6 @@ export function VersionMenu() {
     });
   }, [heartbeatVersion]);
 
-  const { dismiss } = popover;
-  useEffect(() => {
-    if (!popover.open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && pending === null) dismiss();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [popover.open, dismiss, pending]);
-
   const handleCancel = useCallback(() => {
     if (switchMutation.isPending) return;
     setPending(null);
@@ -350,10 +366,38 @@ export function VersionMenu() {
   })();
   const dialogErrorMessage = switchMutation.error?.message ?? null;
 
+  const restartSkipped = updateFailure?.failureKind === "restart_skipped";
+  // restart_skipped installed fine and only asks for a restart: attention, not a failure.
+  const labelClass = updateFailure
+    ? restartSkipped
+      ? `font-bold ${SEVERITY_TEXT_CLASS.update}`
+      : "font-bold text-[var(--color-status-error)]"
+    : severity === "none"
+      ? "font-normal text-[var(--color-text-tertiary)]"
+      : `font-bold ${SEVERITY_TEXT_CLASS[severity]}`;
+  const autoWord =
+    updateFailure && updateSuspended(updateFailure, autoUpdateOn)
+      ? { text: "paused", className: "text-[var(--color-status-attention)]" }
+      : autoUpdateOn
+        ? { text: "on", className: "text-[var(--color-status-ready)]" }
+        : { text: "off", className: "text-[var(--color-text-tertiary)]" };
+  const notice = updateFailure ? updateFailureNotice(updateFailure, autoUpdateOn) : null;
+  const releaseNote = (tag: string, isCurrent: boolean, isLatest: boolean) => {
+    if (updateFailure?.version === tag) {
+      return restartSkipped
+        ? { text: "installed", className: SEVERITY_TEXT_CLASS.update }
+        : { text: "failed", className: "text-[var(--color-status-error)]" };
+    }
+    if (isCurrent) return { text: "current", className: "text-[var(--color-text-tertiary)]" };
+    if (isLatest && updateAvailable)
+      return { text: "latest", className: SEVERITY_TEXT_CLASS[severity] };
+    return null;
+  };
+
   return (
     <div
       ref={popover.containerRef}
-      className="relative"
+      className="min-w-0"
       onBlur={popover.onBlur}
       onMouseEnter={popover.onMouseEnter}
       onMouseLeave={popover.onMouseLeave}
@@ -375,162 +419,180 @@ export function VersionMenu() {
                 ? ", update available"
                 : ""
         }`}
-        className="-m-1.5 flex items-center gap-1.5 p-1.5 text-[var(--color-text-secondary)] outline-none transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)]"
+        className={`${FOOTER_SLOT_CLASS} max-w-full min-w-0 px-1.5`}
+        data-testid="version-slot"
         type="button"
         onClick={popover.toggle}
       >
         <span
           key={heartbeatPulse.key}
-          className={`max-w-[24ch] truncate ${
+          className={`min-w-0 max-w-[24ch] truncate ${
             heartbeatPulse.key === 0
               ? ""
               : "motion-safe:animate-pulse motion-safe:[animation-duration:800ms] motion-safe:[animation-iteration-count:1]"
-          } ${
-            updateFailure
-              ? "font-bold text-[var(--color-status-error)]"
-              : severity === "none"
-                ? ""
-                : `font-bold ${SEVERITY_TEXT_CLASS[severity]}`
-          }`}
+          } ${labelClass}`}
           data-severity={severity}
           title={triggerLabel}
         >
-          {triggerLabel}
+          {versionLabel(triggerLabel)}
         </span>
         {/* The notice wins the icon slot: one glyph, never two. The popover
             still lists every release, so no severity information is lost.
             The colour is the token, not SEVERITY_TEXT_CLASS: a rollback is not
             a severity, so a recolour of `major` must not drag it along. */}
-        {updateFailure ? (
-          <RollbackIcon
-            className="h-3 w-3 text-[var(--color-status-error)]"
+        {updateFailure && !restartSkipped ? (
+          <RollbackOutlineIcon
+            className="h-3 w-3 shrink-0 text-[var(--color-status-error)]"
             data-testid="version-rollback-icon"
           />
+        ) : restartSkipped ? (
+          <WarningOutlineIcon
+            className={`h-3 w-3 shrink-0 ${SEVERITY_TEXT_CLASS.update}`}
+            data-testid="version-alert-icon"
+          />
         ) : severity === "none" ? null : (
-          <AlertIcon
-            aggressive={severity === "major"}
-            className={`h-3 w-3 ${SEVERITY_TEXT_CLASS[severity]}`}
+          <WarningOutlineIcon
+            className={`h-3 w-3 shrink-0 ${SEVERITY_TEXT_CLASS[severity]}`}
             data-testid="version-alert-icon"
           />
         )}
       </button>
-      {popover.open && switchPhase === "idle" ? (
-        <div className="absolute bottom-full right-0 z-50 mb-1.5 w-[min(20rem,calc(100vw-1rem))] border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-2 shadow-[0_4px_12px_var(--color-shadow-modal-sm)]">
-          {updateFailure ? (
-            <div
-              className="mb-2 normal-case tracking-normal text-[var(--color-status-error)]"
-              data-testid="version-update-failure"
+      <FooterPanel
+        align="right"
+        closeOnEscape={pending === null}
+        label="Spur version"
+        open={popover.open && switchPhase === "idle"}
+        title="Version"
+        triggerRef={triggerRef}
+        variant="compact"
+        widthClass="w-[320px]"
+        onClose={popover.dismiss}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] pb-2">
+          <span className="min-w-0 truncate text-[var(--color-text-secondary)]">
+            Spur{" "}
+            <b className="font-bold text-[var(--color-text-primary)]">
+              {versionLabel(current || triggerLabel)}
+            </b>
+          </span>
+          <label
+            className={`flex shrink-0 items-center gap-1.5 text-[var(--color-text-secondary)] ${
+              autoUpdateMutation.isPending ? "cursor-not-allowed" : "cursor-pointer"
+            }`}
+            title="Update automatically as soon as a new version is detected"
+          >
+            <span
+              className={`inline-flex items-center gap-1.5 ${autoUpdateMutation.isPending ? "opacity-50" : ""}`}
             >
-              {updateFailureMessage(updateFailure, autoUpdateOn)}
-            </div>
-          ) : null}
-          {/* The checkbox is the operator's way to clear the notice, so a
-              refused write cannot be silent: the box snaps back to the server
-              value and this says why. */}
-          {autoUpdateMutation.isError ? (
-            <div
-              className="mb-2 normal-case tracking-normal text-[var(--color-status-error)]"
-              data-testid="version-auto-update-error"
-            >
-              {autoUpdateMutation.error.message}
-            </div>
-          ) : null}
-          <div className="mb-2 flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] pb-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[var(--color-text-secondary)]">Spur</span>
-              <span className="font-bold text-[var(--color-text-primary)]">
-                {current || triggerLabel}
-              </span>
-            </div>
-            <label
-              className={`flex items-center gap-1.5 ${
-                autoUpdateMutation.isPending ? "cursor-not-allowed opacity-50" : "cursor-pointer"
-              }`}
-              title="Update automatically as soon as a new version is detected"
-            >
-              <input
-                aria-label="Auto update"
-                checked={autoUpdateOn}
-                className="accent-[var(--color-accent)] disabled:cursor-not-allowed"
-                disabled={autoUpdateMutation.isPending}
-                type="checkbox"
-                onChange={(event) => autoUpdateMutation.mutate(event.target.checked)}
-              />
-              <span
-                className={
-                  autoUpdateOn
-                    ? "font-bold text-[var(--color-text-primary)]"
-                    : "text-[var(--color-text-tertiary)]"
-                }
-              >
-                Auto
-              </span>
-            </label>
-          </div>
-          {versionsQuery.data?.stale ? (
-            <div
-              className="mb-2 normal-case tracking-normal text-[var(--color-status-attention)]"
-              data-testid="version-registry-stale"
-            >
-              npm registry unreachable — list may be outdated
-            </div>
-          ) : null}
-          {available.length === 0 ? (
-            <div className="normal-case tracking-normal text-[var(--color-text-secondary)]">
-              {versionsQuery.data?.registryError
-                ? "npm registry unreachable"
-                : "No releases available"}
-            </div>
-          ) : (
-            <ul className="flex max-h-48 flex-col gap-1 overflow-y-auto">
-              {available.map((release) => {
-                const isCurrent = release.tag === current;
-                const isLatest = release.tag === latest;
-                return (
-                  <li
-                    key={release.tag}
-                    className="flex items-center justify-between gap-3 normal-case tracking-normal"
-                    data-current={isCurrent ? "true" : undefined}
-                  >
-                    <span className="flex items-center gap-2 text-[var(--color-text-secondary)]">
-                      <span className="font-bold text-[var(--color-text-primary)]">
-                        {release.tag}
-                      </span>
-                      {isCurrent ? (
-                        <span className="text-[var(--color-text-tertiary)]">current</span>
-                      ) : null}
-                      {!isCurrent && isLatest && updateAvailable ? (
-                        <span className={SEVERITY_TEXT_CLASS[severity]}>latest</span>
-                      ) : null}
-                    </span>
-                    <span className="flex items-center gap-2">
-                      <span className="text-[var(--color-text-tertiary)]">
-                        {formatRelativeTime(release.publishedAt)}
-                      </span>
-                      {!isCurrent ? (
-                        <button
-                          aria-label={`Switch Spur to ${release.tag}`}
-                          className="border border-[var(--color-border-default)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--color-text-secondary)] outline-none transition-colors hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
-                          data-testid={`switch-version-${release.tag}`}
-                          disabled={switchMutation.isPending}
-                          type="button"
-                          onClick={() => {
-                            dismissVersionSwitch();
-                            switchMutation.reset();
-                            setPending(release.tag);
-                          }}
-                        >
-                          Switch
-                        </button>
-                      ) : null}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+              Auto-update
+              <b className={`font-bold ${autoWord.className}`} data-testid="version-auto-word">
+                {autoWord.text}
+              </b>
+            </span>
+            <input
+              aria-label="Auto update"
+              checked={autoUpdateOn}
+              // Phone sheet draws the large 16px box.
+              className={`${CHECKBOX_CLASS} max-sm:h-4 max-sm:w-4`}
+              disabled={autoUpdateMutation.isPending}
+              type="checkbox"
+              onChange={(event) => autoUpdateMutation.mutate(event.target.checked)}
+            />
+          </label>
         </div>
-      ) : null}
+        {updateFailure && notice ? (
+          <div
+            className={`flex flex-col gap-0.5 border px-2 py-1.5 text-meta normal-case tracking-normal ${
+              restartSkipped
+                ? "border-[var(--color-status-attention-border)] bg-[var(--color-status-attention-bg)] text-[var(--color-status-attention)]"
+                : "border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] text-[var(--color-status-error)]"
+            }`}
+            data-kind={updateFailure.failureKind}
+            data-testid="version-update-failure"
+            role="alert"
+          >
+            <b className="font-bold text-[var(--color-text-secondary)]">{notice.title}</b>
+            {notice.detail ? (
+              <span className="text-[var(--color-text-secondary)]">{notice.detail}</span>
+            ) : null}
+            {/* PENDING A4: restart_skipped is text only, no Restart action. */}
+          </div>
+        ) : null}
+        {/* The checkbox is the operator's way to clear the notice, so a
+            refused write cannot be silent: the box snaps back to the server
+            value and this says why. */}
+        {autoUpdateMutation.isError ? (
+          <div
+            className={`${ALERT_BOX_CLASS} px-2 py-1.5`}
+            data-testid="version-auto-update-error"
+            role="alert"
+          >
+            {autoUpdateMutation.error.message}
+          </div>
+        ) : null}
+        {/* PENDING A7: stale and registry lines keep today's plain copy. */}
+        {versionsQuery.data?.stale ? (
+          <div
+            className="normal-case tracking-normal text-[var(--color-status-attention)]"
+            data-testid="version-registry-stale"
+          >
+            npm registry unreachable — list may be outdated
+          </div>
+        ) : null}
+        {available.length === 0 ? (
+          <div className="normal-case tracking-normal text-[var(--color-text-secondary)]">
+            {versionsQuery.data?.registryError
+              ? "npm registry unreachable"
+              : "No releases available"}
+          </div>
+        ) : (
+          <ul className="flex max-h-48 flex-col gap-2 overflow-y-auto max-sm:gap-3">
+            {available.map((release) => {
+              const isCurrent = release.tag === current;
+              const note = releaseNote(release.tag, isCurrent, release.tag === latest);
+              const switchable = !isCurrent && note?.text !== "installed";
+              return (
+                <li
+                  key={release.tag}
+                  className="grid min-h-6 grid-cols-[64px_minmax(0,1fr)_auto_64px] items-center gap-x-2.5 text-meta normal-case tracking-normal max-sm:min-h-10 sm:touch:min-h-10"
+                  data-current={isCurrent ? "true" : undefined}
+                >
+                  <b className="truncate font-bold text-[var(--color-text-primary)]">
+                    {versionLabel(release.tag)}
+                  </b>
+                  <span
+                    className={`text-label font-bold uppercase tracking-meta ${note?.className ?? ""}`}
+                  >
+                    {note?.text}
+                  </span>
+                  <span className="text-right text-[var(--color-text-tertiary)]">
+                    {formatRelativeTime(release.publishedAt)}
+                  </span>
+                  {/* Action cell padding 2px 6px: rows with Switch stand 29px, the button 6px in from the edge. */}
+                  <span className="flex justify-end px-1.5 py-0.5">
+                    {switchable ? (
+                      <button
+                        aria-label={`Switch Spur to ${release.tag}`}
+                        className={`${SECONDARY_BUTTON_CLASS} text-label tracking-meta ${TOUCH_BUTTON_CLASS}`}
+                        data-testid={`switch-version-${release.tag}`}
+                        disabled={switchMutation.isPending}
+                        type="button"
+                        onClick={() => {
+                          dismissVersionSwitch();
+                          switchMutation.reset();
+                          setPending(release.tag);
+                        }}
+                      >
+                        Switch
+                      </button>
+                    ) : null}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </FooterPanel>
       {pending !== null ? (
         <SwitchVersionDialog
           autoUpdate={autoUpdateOn}

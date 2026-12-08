@@ -52,7 +52,13 @@ interface Verifier {
     edges: Edge[],
   ) => Promise<unknown>;
 }
-const faults = vi.hoisted(() => ({ mode: "", writes: 0, children: 0, allowChildren: false }));
+const faults = vi.hoisted(() => ({
+  mode: "",
+  writes: 0,
+  children: 0,
+  allowChildren: false,
+  mutations: 0,
+}));
 function fixtureJson<T>(text: string): T {
   try {
     return JSON.parse(text) as T;
@@ -78,7 +84,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         return "/foreign-store/tar";
       if (
         faults.mode === "public-entry" &&
-        String(args[0]).endsWith("/tar/dist/commonjs/index.min.js")
+        String(args[0]).endsWith("/tar/dist/commonjs/server/index.min.js")
       )
         return "/foreign-store/index.min.js";
       return actual.realpath(...args);
@@ -90,11 +96,17 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       let text = String(value);
       if (faults.mode === "owner-declaration" && path.endsWith("/v2/package.json")) {
         const data = fixtureJson<{ devDependencies: { tar: string } }>(text);
-        data.devDependencies.tar = "^7.5.21";
+        data.devDependencies.tar = "^8.0.2";
         text = JSON.stringify(data);
       }
       if (
-        ["owner-version", "owner-exports", "owner-main", "owner-type"].includes(faults.mode) &&
+        [
+          "owner-version",
+          "owner-exports",
+          "owner-main",
+          "owner-type",
+          "owner-dependencies",
+        ].includes(faults.mode) &&
         path.endsWith("/tar/package.json")
       ) {
         const data = fixtureJson<{
@@ -102,24 +114,32 @@ vi.mock("node:fs/promises", async (importOriginal) => {
           exports?: unknown;
           main: string;
           type: string;
+          dependencies?: Record<string, string>;
         }>(text);
-        if (faults.mode === "owner-version") data.version = "7.5.20";
+        if (faults.mode === "owner-version") data.version = "8.0.1";
         if (faults.mode === "owner-exports") delete data.exports;
-        if (faults.mode === "owner-main") data.main = "./dist/esm/index.min.js";
+        if (faults.mode === "owner-main") data.main = "./dist/esm/server/index.min.js";
         if (faults.mode === "owner-type") data.type = "commonjs";
+        if (faults.mode === "owner-dependencies") data.dependencies = { unexpected: "1.0.0" };
         text = JSON.stringify(data);
       }
       if (faults.mode === "installed-lock" && path.endsWith("/.pnpm/lock.yaml"))
         text += "\n# stale\n";
       if (path.endsWith("/pnpm-lock.yaml") || path.endsWith("/.pnpm/lock.yaml")) {
-        if (faults.mode === "importer")
-          text = text.replace("specifier: 7.5.21", "specifier: 7.5.20");
+        if (faults.mode === "importer") text = text.replace("specifier: 8.0.2", "specifier: 8.0.1");
         if (faults.mode === "integrity")
-          text = text.replace("sha512-XdhtCvlMywwx", "sha512-INVALID");
+          text = text.replace("sha512-1keL/dBVXwzli", "sha512-INVALID");
+        if (faults.mode === "snapshot")
+          text = text.replace(
+            "  tar@8.0.2: {}",
+            "  tar@8.0.2:\n    dependencies:\n      unexpected: 1.0.0",
+          );
       }
       if (faults.mode === "layout" && path.endsWith("/.modules.yaml"))
         text = text.replace("layoutVersion: 5", "layoutVersion: 4");
-      return text === String(value) ? value : typeof value === "string" ? text : Buffer.from(text);
+      if (text === String(value)) return value;
+      faults.mutations++;
+      return typeof value === "string" ? text : Buffer.from(text);
     },
   };
 });
@@ -173,6 +193,7 @@ afterEach(async () => {
   const unexpectedChildren = !faults.allowChildren && faults.children !== 0;
   faults.mode = "";
   faults.writes = 0;
+  faults.mutations = 0;
   faults.children = 0;
   faults.allowChildren = false;
   vi.restoreAllMocks();
@@ -220,7 +241,7 @@ function member(entry: Entry) {
     body(data),
   ]);
 }
-function archive(entries: Entry[], before = Buffer.alloc(0), after = Buffer.alloc(0)) {
+function archive(entries: Entry[], before: Uint8Array = Buffer.alloc(0), after = Buffer.alloc(0)) {
   return gzipSync(Buffer.concat([before, ...entries.map(member), Buffer.alloc(1024), after]));
 }
 function metadata(
@@ -389,25 +410,63 @@ test("ASCII PAX and EOF remain correct across multiple public parser slices", as
   );
   expect(index.members.get("package/a")?.size).toBe(1025);
 });
-test("real public Parser resumes queued metadata/EOF after backpressure", async () => {
-  const write = tar.Parser.prototype.write;
-  let forced = false;
-  vi.spyOn(tar.Parser.prototype, "write").mockImplementation(function (this: Tar.Parser, ...args) {
-    const result: unknown = Reflect.apply(write, this, args);
-    if (typeof result !== "boolean") throw new Error("Unexpected parser write result");
-    if (!forced) {
-      forced = true;
-      queueMicrotask(() => this.emit("drain"));
-      return false;
-    }
-    return result;
+test("real public pull Parser drains queued metadata/body/EOF before more input", async () => {
+  const push = tar.Parser.prototype.push;
+  const next = tar.Parser.prototype.next;
+  let drained = true;
+  let pushes = 0;
+  const events = new Set<string>();
+  vi.spyOn(tar.Parser.prototype, "push").mockImplementation(function (this: Tar.Parser, ...args) {
+    expect(drained).toBe(true);
+    drained = false;
+    pushes++;
+    return Reflect.apply(push, this, args);
+  });
+  vi.spyOn(tar.Parser.prototype, "next").mockImplementation(function (this: Tar.Parser, ...args) {
+    const event = Reflect.apply(next, this, args);
+    if (event) events.add(event.type);
+    else drained = true;
+    return event;
   });
   const prefix = new tar.Pax({ path: "package/a", comment: "x".repeat(1200) }).encode();
   const index = await verifier.readArchive(
-    archive([{ path: "package/a", data: Buffer.from("a") }], prefix),
+    archive(
+      [{ path: "package/a", data: Buffer.alloc(1025, 7) }, { path: "package/empty" }],
+      prefix,
+    ),
   );
-  expect(forced).toBe(true);
-  expect(index.members.get("package/a")?.size).toBe(1);
+  expect(pushes).toBeGreaterThan(8);
+  expect(drained).toBe(true);
+  expect(events).toEqual(new Set(["entry", "body", "entryEnd", "end"]));
+  expect(index.members.get("package/a")?.size).toBe(1025);
+  expect(index.members.get("package/empty")?.size).toBe(0);
+});
+
+test("PAX effective size determines the next header boundary", async () => {
+  const bytes = Buffer.from("selected");
+  const prefix = new tar.Pax({ path: "package/selected", size: bytes.length }).encode();
+  const input = gzipSync(
+    Buffer.concat([
+      prefix,
+      header("package/short", 0, "File"),
+      body(bytes),
+      member({ path: "package/next", data: Buffer.from("next") }),
+      Buffer.alloc(1024),
+    ]),
+  );
+  const index = await verifier.readArchive(input, new Map([["package/selected", bytes]]));
+  expect(index.captured.get("package/selected")).toEqual(bytes);
+  expect(index.members.get("package/next")?.size).toBe(4);
+});
+
+test.each(["one-zero", "nonzero-second"])("reader rejects incomplete EOF %s", async (mode) => {
+  const tail = mode === "one-zero" ? Buffer.alloc(512) : Buffer.alloc(1024);
+  if (mode === "nonzero-second") tail.fill(32, 512 + 148, 512 + 156);
+  await expect(
+    verifier.readArchive(
+      gzipSync(Buffer.concat([member({ path: "package/a", data: Buffer.from("a") }), tail])),
+    ),
+  ).rejects.toThrow();
 });
 
 test.each([
@@ -685,13 +744,31 @@ test.each([
   "owner-exports",
   "owner-main",
   "owner-type",
+  "owner-dependencies",
   "installed-lock",
   "importer",
   "integrity",
+  "snapshot",
   "layout",
 ])("real-owner preflight negative mechanics refuse %s", async (mode) => {
   faults.mode = mode;
   await expect(verifier.preflightDependencies()).rejects.toThrow();
+  if (
+    [
+      "owner-declaration",
+      "owner-version",
+      "owner-exports",
+      "owner-main",
+      "owner-type",
+      "owner-dependencies",
+      "installed-lock",
+      "importer",
+      "integrity",
+      "snapshot",
+      "layout",
+    ].includes(mode)
+  )
+    expect(faults.mutations).toBeGreaterThan(0);
 });
 test("unapproved synthetic trees never supply genuine installation provenance", async () => {
   const tree = await directory();
@@ -802,7 +879,12 @@ test("fake child timeout terminates and returns failure; no budget widening", as
 });
 async function sanitizerStage(artifact: string): Promise<string> {
   const stage = await readFile(artifact, "utf8").catch(() => undefined);
-  return stage === "preload" || stage === "lookup" || stage === "fault" ? stage : "unavailable";
+  return stage === "preload" ||
+    stage === "lookup" ||
+    stage === "lookup-complete" ||
+    stage === "fault"
+    ? stage
+    : "unavailable";
 }
 
 function sanitizerPreload(artifact: string, marker: string, message: string, privatePath: string) {
@@ -822,6 +904,9 @@ function sanitizerPreload(artifact: string, marker: string, message: string, pri
           writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(message)});
           throw Object.assign(new Error(${JSON.stringify(message)}), {code: "EACCES", path: ${JSON.stringify(privatePath)}});
         }
+        const result = await original(...args);
+        writeFileSync(${JSON.stringify(artifact)}, "lookup-complete");
+        return result;
       }
       return original(...args);
     };
@@ -829,13 +914,15 @@ function sanitizerPreload(artifact: string, marker: string, message: string, pri
   `;
 }
 
-test("sanitizer stage diagnostics distinguish a held lookup from an injected fault without exposing paths", async () => {
+test("sanitizer stage diagnostics distinguish a completed lookup from an injected fault without exposing paths", async () => {
   const tree = await directory();
   const artifact = join(tree, "sanitizer-stage");
   const marker = join(tree, "injected-error");
   const privatePath = join(tree, "synthetic-private-path", "archive.tgz");
   expect(await sanitizerStage(artifact)).toBe("unavailable");
   await writeFile(artifact, privatePath);
+  expect(await sanitizerStage(artifact)).toBe("unavailable");
+  await writeFile(artifact, `lookup-complete: ${privatePath}`);
   expect(await sanitizerStage(artifact)).toBe("unavailable");
   const preload = join(tree, "filesystem-fault.mjs");
   await writeFile(
@@ -884,7 +971,8 @@ test("sanitizer stage diagnostics distinguish a held lookup from an injected fau
     const lookup = nextOutput();
     stdin.write("continue\n");
     await Promise.race([lookup, exited]);
-    expect(await sanitizerStage(artifact)).toBe("lookup");
+    expect(await sanitizerStage(artifact)).toBe("lookup-complete");
+    expect(await readFile(artifact, "utf8")).not.toContain(privatePath);
     await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     stdin.end("continue\n");
     expect(await outcome).toMatchObject({ code: 1, signal: null, killed: false });

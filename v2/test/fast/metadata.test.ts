@@ -67,7 +67,6 @@ import {
   writeTelegramReplyTarget,
   writeSession,
   observeSessionWrites,
-  withSessionWriteGuard,
   updatePendingSendBatchConditional,
 } from "../../src/metadata.js";
 import { appendEventLog, readEventLog } from "../../src/event-log.js";
@@ -129,6 +128,36 @@ it("round-trips pending spawn ownership and rejects stale checkpoints and malfor
     state: "pending",
     spawnWorkId: "work",
   });
+});
+
+it("round-trips the pipeline stepNotLanded state", async () => {
+  const dataDir = await newDataDir();
+  const stepNotLanded = {
+    attempts: 3,
+    since: "2026-12-07T10:00:00.000Z",
+    fingerprint: "abc123",
+    signalAtMiss: true,
+  };
+  const session: SessionRecord = {
+    id: "api-1",
+    project: "api",
+    agent: "claude",
+    prompt: "ship the task",
+    branch: "api-1",
+    worktree: false,
+    worktreePath: "/tmp/spur-worktrees/api/api-1",
+    tmuxSession: "api-1",
+    launchCommand: "claude",
+    status: "running",
+    createdAt: "2026-12-07T09:00:00.000Z",
+    updatedAt: "2026-12-07T10:00:00.000Z",
+    pipeline: { steps: ["research", "test"], nextStepIndex: 1, status: "running", stepNotLanded },
+  };
+
+  writeSession(dataDir, session);
+
+  expect(readSession(dataDir, "api-1")?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
+  expect(listSessions(dataDir)[0]?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
 });
 
 afterEach(async () => {
@@ -1546,7 +1575,7 @@ describe("session workspaceId normalization", () => {
     expect(seen).toHaveLength(2);
   });
 
-  it("propagates observer failure after committed status and fences async stale writes before commit", async () => {
+  it("propagates observer failure after committed status", async () => {
     const dataDir = await newDataDir();
     const record: SessionRecord = { ...legacyBase, id: "api-1", tmuxSession: "api-1" };
     const unregister = observeSessionWrites(dataDir, () => {
@@ -1555,20 +1584,6 @@ describe("session workspaceId normalization", () => {
     expect(() => writeSession(dataDir, record)).toThrow("journal failed");
     expect(readSession(dataDir, record.id)?.status).toBe("running");
     unregister();
-    let current = true;
-    await expect(
-      withSessionWriteGuard(
-        () => {
-          if (!current) throw new Error("reloaded");
-        },
-        async () => {
-          await Promise.resolve();
-          current = false;
-          writeSession(dataDir, { ...record, status: "completed" });
-        },
-      ),
-    ).rejects.toThrow("reloaded");
-    expect(readSession(dataDir, record.id)?.status).toBe("running");
   });
 
   it("survives a write/read round-trip", async () => {

@@ -670,6 +670,8 @@ export interface ReviewSignal {
   changeKey?: string;
   /** Occurrence identity: joins the snapshot diff and the retry fingerprint. */
   revision?: string;
+  /** Review comment in a resolved thread: a root never fires, a reply only when new to the snapshot. */
+  resolvedThread?: "root" | "reply";
   /** Head commit and failing check names of a ci_failed signal. */
   ciRun?: { head: string; checks: string[] };
 }
@@ -1224,11 +1226,23 @@ export interface AppConfig {
 // must never treat it as a candidate regardless of age.
 export type SessionGcStatus = "completed" | "killed" | "stopped";
 
+/** Consecutive pipeline step pastes that did not reach the agent composer. */
+export interface SessionPipelineStepNotLanded {
+  attempts: number;
+  /** ISO time of the first miss in the streak. */
+  since: string;
+  /** Hash of the pane's bottom rows after the last pasted miss. */
+  fingerprint: string;
+  /** The step text or a paste placeholder was already visible at that miss. */
+  signalAtMiss: boolean;
+}
+
 export interface SessionPipelineState {
   steps: string[];
   nextStepIndex: number;
   awaitingStepIndex?: number;
   nextStepNotBefore?: string;
+  stepNotLanded?: SessionPipelineStepNotLanded;
   status: SessionPipelineStatus;
   error?: string;
 }
@@ -1597,8 +1611,11 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "pipeline"
 > {
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
+  pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
@@ -1856,6 +1873,33 @@ export type SourceInfoResponse =
       messageThreadId?: number;
       bot: TelegramBotIdentity | null;
     };
+
+export const SOURCE_INFO_BINDING_REJECTIONS = [
+  "none",
+  "no-retained-target",
+  "session-terminal",
+  "source-unavailable",
+  "not-telegram",
+  "chat-unconfigured",
+  "not-forum",
+  "chat-mismatch",
+  "topic-missing",
+  "topic-deleting",
+  "binding-mismatch",
+] as const;
+export type SourceInfoBindingRejection = (typeof SOURCE_INFO_BINDING_REJECTIONS)[number];
+
+export interface SourceInfoDiagnostics {
+  provenance: "retained" | "configured" | "none";
+  projectConfigured: boolean;
+  sourcePresent: boolean;
+  sourceType: "telegram" | "other" | "absent";
+  chatIdConfigured: boolean;
+  forum: boolean;
+  bindingValid: boolean;
+  bindingRejection: SourceInfoBindingRejection;
+  runtime: Pick<RuntimeInfo, "version" | "buildId">;
+}
 
 export interface SourceReplyButton {
   text: string;
