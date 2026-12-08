@@ -1051,7 +1051,7 @@ function ConsentStep({
       <Footer>
         {retired ? (
           <>
-            <span className="flex-1" role="status">
+            <span className="flex-1 max-sm:basis-full" role="status">
               {RETIRED_TEXT}
             </span>
             <button

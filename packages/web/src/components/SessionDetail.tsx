@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
   type PointerEvent,
   type ReactNode,
@@ -31,6 +32,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { TagEditor } from "@/components/TagEditor";
 import { WakeControls } from "@/components/WakeControls";
 import { TagsContext, type TagChange } from "@/components/TagsContext";
+import { FOCUSABLE_SELECTOR } from "@/hooks/useDialogFocus";
 import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { useTagCatalog } from "@/hooks/useTagCatalog";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
@@ -1104,6 +1106,17 @@ export function ArtifactLightbox({
   }, [artifact?.id, artifact?.kind, artifact?.mimeType, artifact?.size, artifactHref]);
 
   const isOpen = Boolean(artifact && artifactHref);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  // Focus moves into the viewer on open and back to its opener on close.
+  useEffect(() => {
+    if (!isOpen) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1215,6 +1228,25 @@ export function ArtifactLightbox({
     finishSwipe(event.pointerId, event.clientX, event.clientY);
   };
 
+  // Tab and Shift+Tab cycle inside the viewer; nothing behind it takes focus.
+  const trapTab = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Tab") return;
+    const focusables = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+    );
+    const first = focusables[0];
+    const last = focusables.at(-1);
+    const active = document.activeElement;
+    if (!first || !last) {
+      event.preventDefault();
+      return;
+    }
+    if (event.shiftKey ? active === first || active === event.currentTarget : active === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  };
+
   const phoneCopyLabel =
     copyState === "copied"
       ? `Copied ${artifact.name}`
@@ -1234,11 +1266,15 @@ export function ArtifactLightbox({
   return (
     <div
       aria-label={`Artifact preview ${artifact.name}`}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[color:var(--color-modal-backdrop)] p-0 backdrop-blur-sm sm:p-3"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[color:var(--color-modal-backdrop)] p-0 outline-none backdrop-blur-sm sm:p-3"
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
+      onKeyDown={trapTab}
+      ref={dialogRef}
       role="dialog"
+      tabIndex={-1}
     >
       <div className="flex h-full w-full flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-0 max-sm:relative sm:border sm:p-5 sm:shadow-modal">
         {phoneImage && chromeHidden ? null : (

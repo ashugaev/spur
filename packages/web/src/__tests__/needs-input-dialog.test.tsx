@@ -672,9 +672,10 @@ describe("NeedsInputDialog consent", () => {
 
       fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
 
-      expect(await within(dialog).findByRole("status")).toHaveTextContent(
-        "Answered elsewhere. Nothing was sent from here.",
-      );
+      const status = await within(dialog).findByRole("status");
+      expect(status).toHaveTextContent("Answered elsewhere. Nothing was sent from here.");
+      // Phone: the text takes its own row, Close below it.
+      expect(status).toHaveClass("max-sm:basis-full");
       expectElsewhereStrip(dialog);
       expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
       expect(within(dialog).queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
