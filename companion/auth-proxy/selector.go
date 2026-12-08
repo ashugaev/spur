@@ -18,6 +18,7 @@ import (
 
 const requestHeader = "X-Spur-Auth-Request"
 const requestMetadata = "spur_auth_request"
+const mixedProvider = "mixed"
 
 type admission struct {
 	SessionID        string
@@ -137,12 +138,13 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 		requestID, _ = opts.Metadata[requestMetadata].(string)
 	}
 	a := r.requests[requestID]
-	if a == nil || !r.configured || r.fatal != nil || string(a.Binding.Session.Provider) != requestedProvider {
+	// Request execution picks across providers ("mixed"); the binding narrows it to one.
+	if a == nil || !r.configured || r.fatal != nil || requestedProvider != mixedProvider && string(a.Binding.Session.Provider) != requestedProvider {
 		return nil, errors.New("unknown authorization scope")
 	}
 	available := make(map[string]bool, len(auths))
 	for _, auth := range auths {
-		if auth.Provider == requestedProvider {
+		if auth.Provider == string(a.Binding.Session.Provider) {
 			available[profileID(auth.ID)] = true
 		}
 	}
@@ -175,6 +177,16 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 		}
 	}
 	return nil, errors.New("selected account unavailable")
+}
+
+var _ coreauth.StoppableSelector = (*router)(nil)
+
+// Stop runs when the manager replaces or stops its selector. The service installs its routing
+// selector on its first config apply; the router takes the slot back once that swap releases it.
+func (r *router) Stop() {
+	if r.manager != nil && r.manager.Selector() != r {
+		go r.manager.SetSelector(r)
+	}
 }
 
 func (r *router) OnAuthRegistered(ctx context.Context, auth *coreauth.Auth) { r.observeAuth(ctx, auth) }
