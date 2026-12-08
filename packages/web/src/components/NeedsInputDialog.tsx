@@ -296,35 +296,51 @@ function ThumbnailStrip({
   );
 }
 
+/** Header state: the user's turn, answers sent from here, or the request gone elsewhere. */
+type StripState = "ask" | "sent" | "elsewhere";
+
+const STRIP_TONE: Record<StripState, string> = {
+  ask: "text-[var(--color-status-attention)]",
+  sent: "text-[var(--color-status-ready)]",
+  elsewhere: "text-[var(--color-text-secondary)]",
+};
+
+const STRIP_TITLE: Record<StripState, string> = {
+  ask: "Your turn",
+  sent: "Answers sent",
+  elsewhere: "Answered elsewhere",
+};
+
 function Strip({
-  sent,
+  state,
   waiting,
   counter,
   onClose,
 }: {
-  sent: boolean;
+  state: StripState;
   waiting: string | null;
   counter: string;
   onClose: () => void;
 }) {
-  const tone = sent ? "text-[var(--color-status-ready)]" : "text-[var(--color-status-attention)]";
+  const tone = STRIP_TONE[state];
   return (
     <div
       className={`flex shrink-0 items-center gap-3 border-b py-2 pl-4 pr-3 ${
-        sent
-          ? "border-[var(--color-border-default)] bg-[var(--color-bg-base)]"
-          : "border-[var(--color-status-attention-border)] bg-[var(--color-status-attention-bg)]"
+        state === "ask"
+          ? "border-[var(--color-status-attention-border)] bg-[var(--color-status-attention-bg)]"
+          : "border-[var(--color-border-default)] bg-[var(--color-bg-base)]"
       }`}
+      data-testid="ask-strip"
     >
-      {sent ? (
-        <CheckIcon className={`h-3.5 w-3.5 shrink-0 ${tone}`} />
-      ) : (
+      {state === "ask" ? (
         <ChatIcon className={`h-3.5 w-3.5 shrink-0 ${tone}`} />
+      ) : (
+        <CheckIcon className={`h-3.5 w-3.5 shrink-0 ${tone}`} />
       )}
       <span className={`whitespace-nowrap text-label font-bold uppercase tracking-caps ${tone}`}>
-        {sent ? "Answers sent" : "Your turn"}
+        {STRIP_TITLE[state]}
       </span>
-      {waiting ? (
+      {waiting && state !== "elsewhere" ? (
         <span className="whitespace-nowrap text-meta text-[var(--color-text-secondary)]">
           {waiting}
         </span>
@@ -334,7 +350,7 @@ function Strip({
         className="ml-auto whitespace-nowrap text-meta text-[var(--color-text-secondary)]"
         data-testid="ask-counter"
       >
-        {counter}
+        {state === "elsewhere" ? null : counter}
       </span>
       <IconCloseButton
         idleTextClass="border-transparent text-[var(--color-text-secondary)]"
@@ -688,7 +704,7 @@ function QuestionSteps({
     <>
       <Strip
         counter={counter}
-        sent={sent}
+        state={sent ? "sent" : retired ? "elsewhere" : "ask"}
         waiting={sent ? "just now" : waiting}
         onClose={onClose}
       />
@@ -983,7 +999,7 @@ function ConsentStep({
     <>
       <Strip
         counter="Consent"
-        sent={false}
+        state={retired ? "elsewhere" : "ask"}
         waiting={formatWaiting(request.askedAt)}
         onClose={onClose}
       />

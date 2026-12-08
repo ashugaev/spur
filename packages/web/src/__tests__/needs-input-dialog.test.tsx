@@ -94,12 +94,21 @@ function makeSession(sessionRequest: SessionRequest | undefined): DashboardSessi
   };
 }
 
-/** Answer route mock; each call waits for release() when gated. */
 /** 409 with the daemon's request_superseded body: question reasons, or consent reject reasons. */
 function superseded(reason: string) {
   return { status: 409, body: { code: "request_superseded", reason, error: "x" } };
 }
 
+/** The answered-elsewhere header: neutral, no attention tone, no counter. */
+function expectElsewhereStrip(dialog: HTMLElement) {
+  const strip = within(dialog).getByTestId("ask-strip");
+  expect(strip).toHaveTextContent("Answered elsewhere");
+  expect(strip).not.toHaveTextContent("Your turn");
+  expect(strip).not.toHaveClass("bg-[var(--color-status-attention-bg)]");
+  expect(within(dialog).getByTestId("ask-counter")).toBeEmptyDOMElement();
+}
+
+/** Answer route mock; each call waits for release() when gated. */
 function mockAnswers(statuses: (number | { status: number; body: unknown })[], gated = false) {
   const bodies: unknown[] = [];
   let release: () => void = () => undefined;
@@ -306,6 +315,7 @@ describe("NeedsInputDialog questions", () => {
     expect(await within(dialog).findByRole("status")).toHaveTextContent(
       "Answered elsewhere. Nothing was sent from here.",
     );
+    expectElsewhereStrip(dialog);
     expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     expect(
@@ -362,6 +372,7 @@ describe("NeedsInputDialog questions", () => {
     expect(await within(view.dialog).findByRole("status")).toHaveTextContent(
       "Answered elsewhere. Nothing was sent from here.",
     );
+    expectElsewhereStrip(view.dialog);
     expect(within(view.dialog).getByTestId("unsent-draft")).toHaveTextContent(
       "Your unsent text: Tabs in the rail",
     );
@@ -593,6 +604,7 @@ describe("NeedsInputDialog consent", () => {
       expect(await within(dialog).findByRole("status")).toHaveTextContent(
         "Answered elsewhere. Nothing was sent from here.",
       );
+      expectElsewhereStrip(dialog);
       expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
       expect(within(dialog).queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
       fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
@@ -634,6 +646,7 @@ describe("NeedsInputDialog consent", () => {
     expect(await within(view.dialog).findByRole("status")).toHaveTextContent(
       "Answered elsewhere. Nothing was sent from here.",
     );
+    expectElsewhereStrip(view.dialog);
     expect(within(view.dialog).queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
   });
 });
