@@ -140,7 +140,7 @@ describe("NeedsInputDialog questions", () => {
     expect(dialog).toHaveAccessibleName("Questions from claude");
     expect(within(dialog).getByText("Your turn")).toBeInTheDocument();
     expect(within(dialog).getByText("waiting 3m")).toBeInTheDocument();
-    expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
+    expect(within(dialog).getByText("2 of 3")).toHaveAttribute("aria-live", "polite");
     expect(within(dialog).getByText("Which header layout should I build?")).toBeInTheDocument();
     expect(within(dialog).getByText("Next to the title")).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: /Tabs in pane bar/ })).toHaveFocus();
@@ -222,6 +222,44 @@ describe("NeedsInputDialog questions", () => {
     expect(answers).toHaveTextContent("Task, Outputs");
     expect(within(answers).getAllByText("Answered earlier")).toHaveLength(2);
     expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus();
+  });
+
+  it("failed multi-select send marks every checked row and keeps them checked", async () => {
+    mockAnswers([500]);
+    const { dialog } = renderDialog({
+      ...request,
+      answers: [...request.answers, { kind: "option", value: "pane" }],
+      current: 2,
+    });
+
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Task/ }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Outputs/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Send \(2\)/ }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Not sent.");
+    for (const name of [/Task/, /Outputs/]) {
+      const row = within(dialog).getByRole("checkbox", { name });
+      expect(row).toHaveAttribute("aria-checked", "true");
+      expect(row).toHaveClass("text-[var(--color-status-error)]");
+    }
+    expect(within(dialog).getByRole("checkbox", { name: /Pull request/ })).not.toHaveClass(
+      "text-[var(--color-status-error)]",
+    );
+    expect(within(dialog).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("failed text send marks the text row and keeps the text", async () => {
+    mockAnswers([500]);
+    const { dialog } = renderDialog();
+
+    const other = within(dialog).getByRole("textbox", { name: "Other answer" });
+    fireEvent.change(other, { target: { value: "Tabs in the rail" } });
+    fireEvent.keyDown(other, { key: "Enter" });
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Not sent.");
+    expect(other).toHaveValue("Tabs in the rail");
+    expect(other).toHaveAttribute("aria-invalid", "true");
+    expect(within(dialog).getByTestId("text-answer-error")).toBeInTheDocument();
   });
 
   it("Back shows an answered question read-only", () => {

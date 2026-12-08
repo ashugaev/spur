@@ -40,6 +40,8 @@ const ArtifactLightbox = lazy(() =>
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), textarea, [tabindex]:not([tabindex="-1"])';
 
+const LINK_CLASS = `text-label font-bold uppercase hover:no-underline ${FOCUS_RING_CLASS}`;
+
 const NOT_SENT = "Not sent. The agent did not accept the answer.";
 
 /** Accessible name of the row button that opens the request. */
@@ -255,7 +257,11 @@ function Strip({
           {waiting}
         </span>
       ) : null}
-      <span className="ml-auto whitespace-nowrap text-meta text-[var(--color-text-secondary)]">
+      <span
+        aria-live="polite"
+        className="ml-auto whitespace-nowrap text-meta text-[var(--color-text-secondary)]"
+        data-testid="ask-counter"
+      >
         {counter}
       </span>
       <IconCloseButton
@@ -294,12 +300,15 @@ function TextAnswerRow({
   label,
   busy,
   disabled,
+  failed,
   onSubmit,
 }: {
   sessionId: string;
   label: string;
   busy: boolean;
   disabled: boolean;
+  /** The last text send failed; the text stays for Retry. */
+  failed: boolean;
   onSubmit: (text: string) => void;
 }) {
   const [text, setText] = useState("");
@@ -315,7 +324,10 @@ function TextAnswerRow({
     <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] py-2 pl-4 pr-2">
       <input
         aria-label={label}
-        className={`h-8 min-w-0 flex-1 bg-transparent text-[var(--color-text-primary)] placeholder:text-[var(--color-text-tertiary)] ${FOCUS_RING_CLASS}`}
+        aria-invalid={failed || undefined}
+        className={`h-8 min-w-0 flex-1 bg-transparent placeholder:text-[var(--color-text-tertiary)] max-sm:h-11 ${FOCUS_RING_CLASS} ${
+          failed ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"
+        }`}
         data-ask-text="true"
         disabled={disabled}
         placeholder={voicePlaceholder(label, voice)}
@@ -329,6 +341,14 @@ function TextAnswerRow({
           }
         }}
       />
+      {failed ? (
+        <span
+          className="inline-flex text-[var(--color-status-error)]"
+          data-testid="text-answer-error"
+        >
+          <AlertIcon className="h-3.5 w-3.5" />
+        </span>
+      ) : null}
       {voice.canUseVoice ? (
         <VoiceControls
           borderless
@@ -506,7 +526,8 @@ function QuestionSteps({
     const key = `option:${option.value}`;
     const isChecked = current?.multiSelect === true && checked.includes(option.value);
     const picked = sending?.key === key || failed?.key === key;
-    const error = failed?.key === key;
+    // A failed multi-select send marks every checked row, like a failed single pick.
+    const error = failed?.key === key || (failed?.key === "multi" && isChecked);
     return (
       <button
         aria-busy={sending?.key === key || undefined}
@@ -676,6 +697,7 @@ function QuestionSteps({
                   <TextAnswerRow
                     busy={sending?.key === "text"}
                     disabled={busy}
+                    failed={failed?.key === "text"}
                     key={step}
                     label={current.options.length > 0 ? "Other answer" : "Answer"}
                     sessionId={session.id}
@@ -845,7 +867,7 @@ function ConsentStep({
         ) : null}
         <ThumbnailStrip images={images} onOpen={setOpenImage} />
         <a
-          className={`mb-3.5 ml-4 inline-block text-label font-bold uppercase hover:no-underline ${FOCUS_RING_CLASS}`}
+          className={`mb-3.5 ml-4 inline-block ${LINK_CLASS}`}
           href={artifactUrl(session.id, request.manifestArtifact)}
           rel="noreferrer"
           target="_blank"
