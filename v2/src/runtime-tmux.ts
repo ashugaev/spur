@@ -79,12 +79,19 @@ interface ProbeCacheEntry<T> {
 // so each cache self-bounds to only the keys actually live within the TTL.
 // The single-key fleet caches (one entry each) pay a trivial sweep cost.
 //
+// The TTL runs from fetch SETTLE: an in-flight entry never expires, so a
+// slow fork (up to TMUX_COMMAND_TIMEOUT_MS) is joined by every later caller
+// instead of being swept and re-forked alongside itself. Every fetch carries
+// a deadline signal, so every entry settles.
+//
 // A rejected fetch is evicted immediately rather than cached for the rest of
 // the TTL: a transient tmux/ps failure must not be replayed as "still
 // failing" to every caller in the window (e.g. a rate-limit pane scan would
 // silently miss a banner for up to 2s). Callers whose fetch always resolves
 // (the fleet snapshots swallow their own errors into safe empty defaults)
-// are unaffected; only a fetch that actually throws hits this path.
+// are unaffected; only a fetch that actually throws hits this path. Eviction
+// removes only the rejected fetch's own entry, never a newer one a fresh
+// read put in its place.
 function memoizedProbe<T>(
   cache: Map<string, ProbeCacheEntry<T>>,
   key: string,
@@ -100,12 +107,21 @@ function memoizedProbe<T>(
   if (cached) {
     return cached.promise;
   }
-  const promise = fetch().catch((error: unknown) => {
-    cache.delete(key);
-    throw error;
-  });
-  cache.set(key, { promise, expiresAt: now + RUNTIME_PROBE_CACHE_TTL_MS });
-  return promise;
+  const entry: ProbeCacheEntry<T> = {
+    promise: fetch().then(
+      (value) => {
+        entry.expiresAt = Date.now() + RUNTIME_PROBE_CACHE_TTL_MS;
+        return value;
+      },
+      (error: unknown) => {
+        if (cache.get(key) === entry) cache.delete(key);
+        throw error;
+      },
+    ),
+    expiresAt: Number.POSITIVE_INFINITY,
+  };
+  cache.set(key, entry);
+  return entry.promise;
 }
 
 interface FleetSessionSnapshot {
@@ -235,12 +251,10 @@ export async function tmuxSessionExists(
 
 // Combined presence+unresponsiveness read off ONE fleet-snapshot fetch.
 // Deliberately not two separate readers (one for `present`, a second for
-// `unresponsive`): memoizedProbe's cache entry expires RUNTIME_PROBE_CACHE_TTL_MS
-// (2s) after the fetch STARTS, and a timeout-killed `list-windows` takes
-// TMUX_COMMAND_TIMEOUT_MS (5s) — by the time a caller awaits this read and
-// then makes a SECOND top-level call for the other field, the entry is
-// already expired, gets swept, and re-forks a second 5s probe. Reading the
-// snapshot once and deriving both fields from it has no such gap.
+// `unresponsive`): two top-level calls can land on two different fetches (a
+// fresh read or an expiry between them evicts the first), so the fields could
+// describe two different instants. Reading the snapshot once and deriving
+// both fields from it has no such gap.
 export async function getTmuxSessionPresence(
   sessionName: string,
   options?: { fresh?: boolean },
@@ -1111,10 +1125,9 @@ export async function getFleetSessionRssBytes(
 // Typed result of a single pane/ps fetch, so a caller that needs to know
 // WHICH pass answered ALIVE (session-service's probeAgentProcess, issue #871
 // P2) can read it off one snapshot instead of issuing a second, separately
-// memoized call: memoizedProbe's TTL runs from fetch START (:78, :92), so a
-// probe that itself takes >2s (getPsSnapshot's own deadline is 5s, :696)
-// leaves the cache already expired by the time a second top-level call
-// checks it, forking again and comparing two different instants.
+// memoized call: a second top-level call can land on a later fetch (a fresh
+// read or an expiry in between evicts the first), comparing two different
+// instants.
 export interface TmuxProcessMatch {
   alive: boolean;
   matchedByName: boolean;

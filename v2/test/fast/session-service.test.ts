@@ -2915,6 +2915,57 @@ describe("SessionService", () => {
     },
   );
 
+  it.each([
+    {
+      tmux: false,
+      source: "runtime_probe",
+      error: "Session status detection failed: tmux list-windows failed: The operation was aborted",
+    },
+    {
+      tmux: true,
+      source: "runtime_probe",
+      error: "Session status detection failed: tmux list-windows failed: The operation was aborted",
+    },
+    {
+      tmux: false,
+      source: "other",
+      error:
+        "Session status detection failed: Resource readout api-1--dev: tmux list-windows failed: The operation was aborted",
+    },
+    {
+      tmux: true,
+      source: "other",
+      error:
+        "Session status detection failed: Resource readout api-1--dev: tmux list-windows failed: The operation was aborted",
+    },
+  ] as const)(
+    "replaces a stale probe error with the agent-loss outcome (tmux=$tmux, $source)",
+    async ({ tmux, source, error }) => {
+      const record = runningSession({ error, errorSource: source });
+      const sessions = createSessionStore(record);
+      tmuxSessionExistsMock.mockResolvedValue(tmux);
+      isProcessRunningInTmuxMock.mockResolvedValue(false);
+      const service = await createDisposedSessionService();
+      try {
+        await service.get(record.id);
+        const updated = sessions.get(record.id);
+        if (tmux) {
+          expect(updated).toMatchObject({
+            status: "errored",
+            error: "Agent runtime exited unexpectedly.",
+            errorSource: "inferred_runtime_exit",
+          });
+        } else {
+          expect(updated).toMatchObject({ status: "stopped", stopReason: "runtime_lost" });
+          expect(updated?.error).toBeUndefined();
+          expect(updated?.errorSource).toBeUndefined();
+        }
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
   it("protects runtime_lost reconciliation while pane ownership outlives restore warmup", async () => {
     const record = runningSession();
     const sessions = createSessionStore(record);
@@ -29438,7 +29489,11 @@ describe("SessionService", () => {
         error: "Session status detection failed: ps failed: controlled",
         errorSource: "runtime_probe" as const,
       },
-      eligible: false,
+      outcome: {
+        error: "Agent runtime exited unexpectedly.",
+        errorSource: "inferred_runtime_exit" as const,
+      },
+      eligible: true,
     },
     {
       label: "server failure",
@@ -29472,7 +29527,10 @@ describe("SessionService", () => {
     const result = await service.reconcileStoppedSessions();
     await service.restoreRebootedSessions(result.driftedSessions);
 
-    expect(sessions.get("api-1")).toMatchObject({ status: "errored", ...scenario.evidence });
+    expect(sessions.get("api-1")).toMatchObject({
+      status: "errored",
+      ...("outcome" in scenario ? scenario.outcome : scenario.evidence),
+    });
     expect(result.driftedSessions).toEqual(
       scenario.eligible ? [{ id: "api-1", project: "api" }] : [],
     );
@@ -66522,6 +66580,41 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it.each([
+      {
+        label:
+          "kills orphaned tmux for a stopped record whose only error is a stale probe diagnostic",
+        error:
+          "Session status detection failed: tmux list-windows failed: The operation was aborted",
+        errorSource: "runtime_probe" as const,
+        killed: true,
+      },
+      {
+        label: "keeps orphaned tmux for a stopped record with a non-probe retained error",
+        error: "Retain these resources",
+        errorSource: undefined,
+        killed: false,
+      },
+    ])("$label", async ({ error, errorSource, killed }) => {
+      seedReaperSession({
+        status: "stopped",
+        stopReason: "runtime_lost",
+        error,
+        ...(errorSource ? { errorSource } : {}),
+      });
+      tmuxSessionExistsMock.mockResolvedValue(true);
+      isProcessRunningInTmuxMock.mockResolvedValue(false);
+      timerPromisesSleepMock.mockReset().mockResolvedValue(undefined);
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+
+      if (killed) expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
+      else expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
     function seedReaperFleet(count: number): string[] {
       const sessions = seedReaperSession({ status: "completed" });
       const base = sessions.get("api-1") as SessionRecord;
@@ -86213,6 +86306,102 @@ describe("SessionService", () => {
         expect(sessions.get(record.id)?.error).toBe(record.error);
       },
     );
+
+    it.each([
+      [
+        "runtime_probe",
+        "Session status detection failed: tmux list-windows failed: The operation was aborted",
+      ],
+      [
+        "other",
+        "Session status detection failed: Resource readout api-1--isolated-daemon: tmux list-windows failed: The operation was aborted",
+      ],
+    ] as const)(
+      "relaunches a stopped record whose only retained error is a stale probe diagnostic (%s)",
+      async (errorSource, error) => {
+        const sessions = createSessionStore(
+          runningSession({ status: "stopped", error, errorSource }),
+        );
+        mockClaudeJsonlState("waiting");
+        listSessionsMock.mockReturnValue([]);
+        let relaunched = false;
+        tmuxSessionExistsMock.mockImplementation(async () => relaunched);
+        createTmuxSessionMock.mockImplementation(async () => {
+          relaunched = true;
+        });
+        isProcessRunningInTmuxMock.mockImplementation(async () => relaunched);
+        const service = await createDisposedSessionService();
+        await service.send("api-1", { message: "continue", queue: false });
+        expect(createTmuxSessionMock).toHaveBeenCalled();
+        expect(sessions.get("api-1")?.error).toBeUndefined();
+        expect(sessions.get("api-1")?.errorSource).toBeUndefined();
+        service.dispose();
+      },
+    );
+
+    it("keeps refusing send-side recovery over a stale probe error while the probe is unresponsive", async () => {
+      const diagnostic = "tmux list-windows failed: The operation was aborted";
+      const sessions = createSessionStore(
+        runningSession({
+          status: "stopped",
+          error: `Session status detection failed: ${diagnostic}`,
+          errorSource: "runtime_probe",
+        }),
+      );
+      getTmuxSessionPresenceMock.mockResolvedValue({
+        present: false,
+        unresponsive: true,
+        diagnostic,
+      });
+      const service = await createDisposedSessionService();
+      await expect(service.send("api-1", { message: "continue", queue: false })).rejects.toThrow(
+        diagnostic,
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("stopped");
+    });
+
+    it("still refuses send-side recovery for an errored record with a runtime_probe launch error", async () => {
+      const { SessionEndedError, SessionService } = await loadSessionServiceModule();
+      const sessions = createSessionStore(
+        runningSession({
+          status: "errored",
+          error: "Session status detection failed: agent process exited during launch",
+          errorSource: "runtime_probe",
+        }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      await expect(
+        service.send("api-1", { message: "continue", queue: false }),
+      ).rejects.toBeInstanceOf(SessionEndedError);
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("errored");
+    });
+
+    it("refuses send-side recovery for a stopped stale probe error record whose worktree is missing", async () => {
+      const sessions = createSessionStore(
+        runningSession({
+          status: "stopped",
+          error:
+            "Session status detection failed: tmux list-windows failed: The operation was aborted",
+          errorSource: "runtime_probe",
+        }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      probeWorkspaceMock.mockReturnValue({ exists: false, missing: true });
+      const service = await createDisposedSessionService();
+      await expect(service.send("api-1", { message: "continue", queue: false })).rejects.toThrow(
+        "workspace is missing",
+      );
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.status).toBe("stopped");
+    });
 
     it.each(["claude", "codex", "cursor", "opencode"] as const)(
       "contains structured status read failure as a retained error (%s)",
