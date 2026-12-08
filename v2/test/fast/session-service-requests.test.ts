@@ -433,11 +433,68 @@ describe("SessionService requests", () => {
           ]);
           expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["held"]);
           expect(store.get("api-1")?.taskStatus).toBeUndefined();
+          expect(store.get("api-1")?.queuedMessageTyped).toBeUndefined();
+          // A restart finds no typed marker to recover: nothing is typed again.
+          const restarted = await createService();
+          try {
+            await (
+              restarted as unknown as {
+                recoverTypedQueuedMessage(sessionId: string): Promise<void>;
+              }
+            ).recoverTypedQueuedMessage("api-1");
+            expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["held"]);
+          } finally {
+            restarted.dispose();
+          }
         } finally {
           service.dispose();
         }
       },
     );
+
+    it("holds an unconfirmed drained submit under the text it typed", async () => {
+      store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          queuedMessages: { messages: ["deliver me", "held"], awaitingPrompt: true },
+        }),
+      );
+      const service = await createService();
+      try {
+        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        const { SubmitAckTimeoutError } = await import("../../src/session-service.js");
+        const internals = service as unknown as {
+          completeAgentMessage(...args: unknown[]): Promise<unknown>;
+          deliverQueuedMessage(session: SessionRecord, message: string): Promise<unknown>;
+        };
+        vi.spyOn(internals, "completeAgentMessage").mockRejectedValueOnce(
+          new SubmitAckTimeoutError({
+            sessionId: "api-1",
+            agent: "claude",
+            elapsedMs: 10_000,
+            lastScannedFile: "/x.jsonl",
+            processAlive: true,
+            probeUnresponsive: false,
+          }),
+        );
+        const session = store.get("api-1");
+        if (!session) throw new Error("missing session");
+        await internals.deliverQueuedMessage(session, "deliver me");
+        expect(store.get("api-1")).toMatchObject({
+          submitUnconfirmedAt: expect.any(String),
+          queuedMessageTyped: { message: `${answeredBefore}\ndeliver me` },
+          queuedMessages: { messages: ["held"] },
+        });
+      } finally {
+        service.dispose();
+      }
+    });
 
     it("ignores a resend of a message queued behind retired answers", async () => {
       const service = await answeredFirst();

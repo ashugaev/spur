@@ -20467,9 +20467,12 @@ export class SessionService {
     };
   }
 
+  // `message` is the queue entry; `typedMessage` is the text typed into the
+  // pane (answers block included), which the typed marker and acks name.
   private async commitPreparedDelivery(
     prepared: PreparedDelivery,
     message: string,
+    typedMessage: string,
     typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null,
     recovered: SubmitAckTimeoutError | null,
     allowWrite?: () => boolean,
@@ -20502,7 +20505,7 @@ export class SessionService {
       const { queuedMessageTyped: persistedTyped, ...withoutTyped } = latest;
       const ownsTyped =
         typed !== null &&
-        persistedTyped?.message === message &&
+        persistedTyped?.message === typedMessage &&
         persistedTyped.typedAt === typed.typedAt;
       const fresh = ownsTyped ? withoutTyped : latest;
       const base =
@@ -20511,10 +20514,10 @@ export class SessionService {
           : { ...fresh, updatedAt: nowIso() };
       const { submitRequeuedMessage: requeued, ...acked } = base;
       const kept = withoutFailedSubmit(
-        requeued !== undefined && (recovered || requeued !== message)
+        requeued !== undefined && (recovered || requeued !== typedMessage)
           ? { ...acked, submitRequeuedMessage: requeued }
           : acked,
-        recovered ? null : message,
+        recovered ? null : typedMessage,
       );
       const delivered = withQueuedMessages(
         kept,
@@ -20526,7 +20529,7 @@ export class SessionService {
         typed &&
         generationMatches &&
         lifecycleMatches &&
-        unconfirmedSubmitHolds(message)
+        unconfirmedSubmitHolds(typedMessage)
           ? this.withSubmitUnconfirmed(delivered, typed)
           : delivered;
       writeSession(this.config.dataDir, updated);
@@ -20997,6 +21000,7 @@ export class SessionService {
       const record = await this.commitPreparedDelivery(
         prepared,
         message,
+        typedMessage,
         pane.typed,
         recovered,
         options?.allowDelivery,
