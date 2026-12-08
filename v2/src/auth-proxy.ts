@@ -141,6 +141,7 @@ type AuthControlRequest =
     }
   | { method: "getState"; params: object }
   | { method: "getUsage"; params: { accountIds: string[] } }
+  | { method: "clearCooldown"; params: { accountId: string; until: string } }
   | {
       method: "registerSession";
       params: { sessionId: string; provider: "claude" | "codex"; accountId: string | null };
@@ -364,6 +365,15 @@ export class AuthProxy {
       usageSchema,
     );
     return usage;
+  }
+
+  /** Ends the cooldown `until` (as getState reported it) early; a newer cooldown stays. */
+  async clearCooldown(accountId: string, until: string): Promise<boolean> {
+    const { cleared } = await this.execute(
+      { method: "clearCooldown", params: { accountId, until } },
+      z.object({ cleared: z.boolean() }),
+    );
+    return cleared;
   }
 
   registerSession(

@@ -166,6 +166,23 @@ describe("authorization proxy private control", () => {
     await expect(proxy!.getUsage(["a"])).rejects.toThrow();
   });
 
+  it("sends clearCooldown as a typed request and returns whether it cleared", async () => {
+    const sent: unknown[] = [];
+    childWithControl((request, output, done) => {
+      if (request.method !== "configure") sent.push(request);
+      reply(output, request, request.method === "configure" ? {} : { cleared: true });
+      done();
+    });
+    await expect(proxy!.clearCooldown("a", "2026-12-14T08:53:15Z")).resolves.toBe(true);
+    expect(sent).toEqual([
+      {
+        id: expect.any(Number),
+        method: "clearCooldown",
+        params: { accountId: "a", until: "2026-12-14T08:53:15Z" },
+      },
+    ]);
+  });
+
   it("rejects malformed provider output instead of treating files as ready", async () => {
     childWithControl((request, output, done) => {
       output.write(

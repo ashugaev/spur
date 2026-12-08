@@ -33,6 +33,8 @@ export interface AuthQuotaAccount {
   provider: "claude" | "codex";
   status: string;
   credential?: "oauth" | "api_key";
+  /** Active shared cooldown end as the proxy reported it when this read started. */
+  cooldownUntil?: string;
 }
 
 const QUOTA_FAILURE_KINDS = [
@@ -114,6 +116,8 @@ export class AuthQuota {
       now: () => number;
       /** Called once per run of failed writes; the in-memory entries keep holding meanwhile. */
       onSaveError: (error: unknown) => void;
+      /** A fresh read shows headroom in every window of an account the proxy holds in cooldown. */
+      onHeadroom: (accountId: string, cooldownUntil: string) => void;
     },
   ) {}
 
@@ -231,6 +235,9 @@ export class AuthQuota {
           nextAt: now + CACHE_TTL_MS,
           failures: 0,
         };
+        if (quota && quota.leftPercent > 0 && account.cooldownUntil !== undefined) {
+          this.options.onHeadroom(account.id, account.cooldownUntil);
+        }
         return;
       }
     }

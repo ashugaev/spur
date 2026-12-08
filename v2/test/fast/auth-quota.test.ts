@@ -41,11 +41,13 @@ describe("AuthQuota", () => {
   let answer: (ids: string[]) => Promise<UsageEntry[]>;
 
   const onSaveError = vi.fn();
+  const onHeadroom = vi.fn();
   const create = (): AuthQuota =>
     new AuthQuota({
       dataDir,
       now: () => clock,
       onSaveError,
+      onHeadroom,
       fetchUsage: (ids) => {
         calls.push(ids);
         return answer(ids);
@@ -61,6 +63,7 @@ describe("AuthQuota", () => {
     clock = Date.parse("2026-11-16T12:00:00Z");
     calls = [];
     answer = (ids) => Promise.resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+    onHeadroom.mockReset();
   });
   afterEach(() => rmSync(dataDir, { recursive: true, force: true }));
 
@@ -102,6 +105,34 @@ describe("AuthQuota", () => {
     quota.read([codex("c")]);
     await settle();
     expect(quota.read([codex("c")]).get("c")?.leftPercent).toBe(75);
+  });
+
+  it("reports headroom only for a cooled account whose every window has room left", async () => {
+    const codexBody = (primary: number, secondary: number): string =>
+      JSON.stringify({
+        plan_type: "prolite",
+        rate_limit: {
+          primary_window: { used_percent: primary, reset_at: 1_800_000_000 },
+          secondary_window: { used_percent: secondary, reset_at: 1_800_100_000 },
+        },
+      });
+    const bodies: Record<string, string> = {
+      reset: codexBody(0, 0),
+      exhausted: codexBody(20, 100),
+      uncooled: codexBody(0, 0),
+      credits: JSON.stringify({ plan_type: null, rate_limit: {}, credits: { has_credits: false } }),
+    };
+    answer = (ids) => Promise.resolve(ids.map((id) => ok(id, bodies[id] ?? "")));
+    const until = "2026-11-20T08:53:15Z";
+    const quota = create();
+    quota.read([
+      { ...codex("reset"), cooldownUntil: until },
+      { ...codex("exhausted"), cooldownUntil: until },
+      codex("uncooled"),
+      { ...codex("credits"), cooldownUntil: until },
+    ]);
+    await settle();
+    expect(onHeadroom.mock.calls).toEqual([["reset", until]]);
   });
 
   it("chunks due accounts by 4 and runs chunks one after another", async () => {
