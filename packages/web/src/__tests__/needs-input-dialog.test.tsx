@@ -7,16 +7,18 @@ vi.mock("@/components/SessionDetail", () => ({
   ArtifactLightbox: ({
     artifact,
     position,
+    sizeLabel,
     onNext,
     onClose,
   }: {
     artifact: SpurSessionArtifact;
     position: { index: number; total: number };
+    sizeLabel?: string;
     onNext: () => void;
     onClose: () => void;
   }) => (
     <div aria-label={`Artifact preview ${artifact.name}`} role="dialog">
-      {position.index} / {position.total} · {artifact.size} B
+      {position.index} / {position.total} · {sizeLabel ?? `${artifact.size} B`}
       <button type="button" onClick={onNext}>
         Next artifact
       </button>
@@ -34,7 +36,7 @@ const request = {
   id: "q-1",
   askedAt,
   questions: [
-    { question: "Ship CLI and daemon in one PR?", options: [], images: [] },
+    { question: "Ship CLI and daemon in one PR?", options: [], images: [], imageBytes: [] },
     {
       question: "Which header layout should I build?",
       options: [
@@ -43,6 +45,7 @@ const request = {
         { text: "No tabs", value: "none" },
       ],
       images: [],
+      imageBytes: [],
     },
     {
       question: "Which sections should the rail show?",
@@ -52,6 +55,7 @@ const request = {
         { text: "Outputs", value: "outputs" },
       ],
       images: [],
+      imageBytes: [],
       multiSelect: true as const,
     },
   ],
@@ -325,43 +329,49 @@ describe("NeedsInputDialog questions", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("request image lightbox sits above the modal, reads the file size and closes alone", async () => {
-    const fetchSpy = vi
-      .spyOn(global, "fetch")
-      .mockImplementation(async (_input, init) =>
-        init?.method === "HEAD"
-          ? new Response(null, { headers: { "content-length": "2345" } })
-          : new Response(JSON.stringify({ available: false }), { status: 200 }),
+  it.each([
+    [2345, "2345 B"],
+    [null, "missing"],
+  ])(
+    "request image lightbox sits above the modal, shows the daemon size %s and closes alone",
+    async (bytes, label) => {
+      const fetchSpy = vi
+        .spyOn(global, "fetch")
+        .mockResolvedValue(new Response(JSON.stringify({ available: false }), { status: 200 }));
+      const { onClose } = renderDialog({
+        ...request,
+        questions: [
+          { question: "Which one?", options: [], images: ["a.png"], imageBytes: [bytes] },
+        ],
+        answers: [],
+        current: 0,
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
+      const preview = await screen.findByRole("dialog", { name: "Artifact preview a.png" });
+      expect(preview.closest("[data-needs-input-lightbox]")).toHaveClass("relative", "z-[70]");
+      expect(preview).toHaveTextContent(label);
+      expect(fetchSpy).not.toHaveBeenCalledWith(
+        "/api/sessions/api-a1/artifacts/a.png",
+        expect.objectContaining({ method: "HEAD" }),
       );
-    const { onClose } = renderDialog({
-      ...request,
-      questions: [{ question: "Which one?", options: [], images: ["a.png"] }],
-      answers: [],
-      current: 0,
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
-    const preview = await screen.findByRole("dialog", { name: "Artifact preview a.png" });
-    expect(preview.closest("[data-needs-input-lightbox]")).toHaveClass("relative", "z-[70]");
-    await waitFor(() => expect(preview).toHaveTextContent("2345 B"));
-    expect(fetchSpy).toHaveBeenCalledWith(
-      "/api/sessions/api-a1/artifacts/a.png",
-      expect.objectContaining({ method: "HEAD" }),
-    );
 
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
-    expect(onClose).not.toHaveBeenCalled();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Close artifact preview" }));
-    expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
-    expect(onClose).not.toHaveBeenCalled();
-  });
+      fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Close artifact preview" }));
+      expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
 
   it("request images open the lightbox across the question images", async () => {
     renderDialog({
       ...request,
-      questions: [{ question: "Which one?", options: [], images: ["a.png", "b.png"] }],
+      questions: [
+        { question: "Which one?", options: [], images: ["a.png", "b.png"], imageBytes: [1, 2] },
+      ],
       answers: [],
       current: 0,
     });
@@ -391,6 +401,7 @@ describe("NeedsInputDialog questions", () => {
             { text: "Header", value: "header" },
           ],
           images: ["pane.png", "header.png"],
+          imageBytes: [1, 2],
         },
       ],
       answers: [],
@@ -426,6 +437,7 @@ describe("NeedsInputDialog consent", () => {
     surfaces: ["cli: spur spawn --project"],
     manifestArtifact: "interface-manifest.md",
     images: [],
+    imageBytes: [],
   } satisfies SessionRequest;
 
   it.each([

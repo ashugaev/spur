@@ -1029,6 +1029,7 @@ export function ArtifactLightbox({
   onNext,
   onPreviewError,
   onPreviewReady,
+  sizeLabel,
 }: {
   artifact: SessionArtifact | null;
   artifactHref: string | null;
@@ -1041,6 +1042,8 @@ export function ArtifactLightbox({
   onNext: () => void;
   onPreviewError: (artifactId: string) => void;
   onPreviewReady: (artifactId: string) => void;
+  /** Shown in place of the file size. */
+  sizeLabel?: string;
 }) {
   const [textContent, setTextContent] = useState<string | null>(null);
   const [textPreviewState, setTextPreviewState] = useState<TextArtifactPreviewState>("loading");
@@ -1249,7 +1252,7 @@ export function ArtifactLightbox({
                 <bdi dir="ltr">{artifact.name}</bdi>
               </h2>
               <div className="mt-1 hidden text-label uppercase tracking-label text-[var(--color-text-tertiary)] sm:block">
-                {formatBytes(artifact.size)} · {artifact.kind} ·{" "}
+                {sizeLabel ?? formatBytes(artifact.size)} · {artifact.kind} ·{" "}
                 {formatRelativeTime(artifact.updatedAt)}
               </div>
             </div>

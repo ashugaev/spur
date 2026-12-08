@@ -84,6 +84,7 @@ interface AskStep {
   question: string;
   options: RequestOption[];
   images: string[];
+  imageBytes: (number | null)[];
   multiSelect: boolean;
 }
 
@@ -100,6 +101,7 @@ function askSteps(request: AskableRequest): AskStep[] {
           ...(option.description ? { description: option.description } : {}),
         })),
         images: [],
+        imageBytes: [],
         multiSelect: false,
       },
     ];
@@ -108,6 +110,7 @@ function askSteps(request: AskableRequest): AskStep[] {
     question: question.question,
     options: question.options,
     images: question.images,
+    imageBytes: question.imageBytes,
     multiSelect: question.multiSelect === true,
   }));
 }
@@ -124,17 +127,26 @@ function answerText(step: AskStep, answer: RequestAnswerValue): string {
 interface RequestImage {
   artifact: SpurSessionArtifact;
   href: string;
+  /** The daemon found no file for this id. */
+  missing: boolean;
 }
 
-function requestImages(session: DashboardSession, ids: readonly string[]): RequestImage[] {
-  return ids.map((id) => {
+/** Request images; bytes[i] is the daemon-read size of ids[i], null once the file is gone. */
+function requestImages(
+  session: DashboardSession,
+  ids: readonly string[],
+  bytes: readonly (number | null)[],
+): RequestImage[] {
+  return ids.map((id, index) => {
     const known = session.artifacts.find((artifact) => artifact.id === id);
     const extension = id.slice(id.lastIndexOf(".") + 1).toLowerCase();
+    const size = bytes[index];
     return {
+      missing: size === null,
       artifact: known ?? {
         id,
         name: id,
-        size: 0,
+        size: size ?? 0,
         mimeType: extension === "jpg" ? "image/jpeg" : `image/${extension}`,
         kind: "image",
         origin: "intentional",
@@ -180,34 +192,18 @@ function RequestImageLightbox({
   }, [canGoNext, canGoPrevious, index, onClose, onIndex]);
 
   const image = images[index];
-  // A request image outside session.artifacts has no size: read it from the file.
-  const [sizes, setSizes] = useState<Record<string, number>>({});
-  const unsizedHref = image && image.artifact.size === 0 ? image.href : null;
-  useEffect(() => {
-    if (!unsizedHref || sizes[unsizedHref] !== undefined) return;
-    const controller = new AbortController();
-    fetch(unsizedHref, { method: "HEAD", signal: controller.signal })
-      .then((response) => {
-        const length = Number(response.headers.get("content-length"));
-        if (response.ok && length > 0)
-          setSizes((current) => ({ ...current, [unsizedHref]: length }));
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [sizes, unsizedHref]);
-
   if (!image) return null;
   const setPreview = (artifactId: string, state: ArtifactPreviewState) =>
     setPreviewStates((current) => ({ ...current, [artifactId]: state }));
-  const measured = sizes[image.href];
 
   return createPortal(
     // Above the ask modal (z-60): the lightbox itself is z-50.
     <div className="relative z-[70]" data-needs-input-lightbox="true">
       <Suspense fallback={null}>
         <ArtifactLightbox
-          artifact={measured ? { ...image.artifact, size: measured } : image.artifact}
+          artifact={image.artifact}
           artifactHref={image.href}
+          {...(image.missing ? { sizeLabel: "missing" } : {})}
           canGoNext={canGoNext}
           canGoPrevious={canGoPrevious}
           position={{ index: index + 1, total: images.length }}
@@ -560,7 +556,7 @@ function QuestionSteps({
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
-  const images = current ? requestImages(session, current.images) : [];
+  const images = current ? requestImages(session, current.images, current.imageBytes) : [];
   const imageOptions =
     current !== undefined &&
     current.options.length > 0 &&
@@ -879,7 +875,7 @@ function ConsentStep({
   const [sending, setSending] = useState<"approved" | "rejected" | null>(null);
   const [failed, setFailed] = useState(false);
   const [openImage, setOpenImage] = useState<number | null>(null);
-  const images = requestImages(session, request.images);
+  const images = requestImages(session, request.images, request.imageBytes);
 
   const decide = async (decision: "approved" | "rejected") => {
     if (sending) return;

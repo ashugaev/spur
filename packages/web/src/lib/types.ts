@@ -393,12 +393,14 @@ export interface RequestOption {
   description?: string;
 }
 
-/** One question of a request; mirrors daemon RequestQuestion. */
+/** One question of a request; mirrors daemon RequestQuestionView. */
 export interface RequestQuestion {
   question: string;
   options: RequestOption[];
   /** Artifact-relative ids. */
   images: string[];
+  /** Size of each images entry, null once the artifact is gone. */
+  imageBytes: (number | null)[];
   multiSelect?: true;
 }
 
@@ -434,6 +436,8 @@ export type SessionRequest =
       surfaces: string[];
       manifestArtifact: string;
       images: string[];
+      /** Size of each images entry, null once the artifact is gone. */
+      imageBytes: (number | null)[];
     };
 
 /** POST /api/sessions/:id/answer bodies for a request. */
