@@ -2,8 +2,19 @@
 
 import { type RefObject, useEffect } from "react";
 
-export const FOCUSABLE_SELECTOR =
+const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Tab stops inside `root`, skipping controls a breakpoint or state hides (display or visibility). */
+export function focusableElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((element) => {
+    for (let node: HTMLElement | null = element; node && node !== root; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    return true;
+  });
+}
 
 /**
  * Modal focus contract: focus `initialRef` on mount, restore prior focus on
@@ -39,7 +50,7 @@ export function useDialogFocus({
       if (event.key !== "Tab") return;
       const panel = panelRef.current;
       if (!panel) return;
-      const focusables = panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      const focusables = focusableElements(panel);
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       if (!first || !last) return;

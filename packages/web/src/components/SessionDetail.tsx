@@ -32,7 +32,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { TagEditor } from "@/components/TagEditor";
 import { WakeControls } from "@/components/WakeControls";
 import { TagsContext, type TagChange } from "@/components/TagsContext";
-import { FOCUSABLE_SELECTOR } from "@/hooks/useDialogFocus";
+import { focusableElements } from "@/hooks/useDialogFocus";
 import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { useTagCatalog } from "@/hooks/useTagCatalog";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
@@ -1231,9 +1231,7 @@ export function ArtifactLightbox({
   // Tab and Shift+Tab cycle inside the viewer; nothing behind it takes focus.
   const trapTab = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Tab") return;
-    const focusables = Array.from(
-      event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-    );
+    const focusables = focusableElements(event.currentTarget);
     const first = focusables[0];
     const last = focusables.at(-1);
     const active = document.activeElement;

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NeedsInputDialog } from "@/components/NeedsInputDialog";
 import type { DashboardSession, SessionRequest } from "@/lib/types";
@@ -113,5 +113,47 @@ describe("request image lightbox focus", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Close artifact preview" }));
     expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
     expect(thumb).toHaveFocus();
+  });
+
+  it("skips controls the phone layout hides: Tab wraps between the visible ends", async () => {
+    vi.spyOn(global, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ available: false }), { status: 200 }),
+    );
+    render(
+      <NeedsInputDialog
+        session={makeSession(request)}
+        onAnswered={vi.fn()}
+        onClose={vi.fn()}
+        onSent={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
+    const viewer = await screen.findByRole(
+      "dialog",
+      { name: "Artifact preview a.png" },
+      { timeout: 15_000 },
+    );
+    // Below sm the zoom controls are display: none (`hidden sm:flex`); jsdom applies no CSS.
+    const zoom = within(viewer).getByRole("button", { name: "Zoom in" });
+    const zoomBar = zoom.parentElement;
+    if (!zoomBar) throw new Error("zoom controls have no container");
+    zoomBar.style.display = "none";
+
+    const visible = Array.from(
+      viewer.querySelectorAll<HTMLElement>("button:not([disabled]), [href]"),
+    ).filter((element) => !zoomBar.contains(element));
+    const first = visible[0];
+    const last = visible.at(-1);
+    if (!first || !last) throw new Error("viewer has no visible controls");
+    expect(viewer.querySelectorAll("button:not([disabled]), [href]").length).toBeGreaterThan(
+      visible.length,
+    );
+
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    expect(zoom).not.toHaveFocus();
   });
 });
