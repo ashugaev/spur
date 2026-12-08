@@ -2682,6 +2682,25 @@ function parseSourceReplyImages(raw: unknown): TelegramPhoto[] {
  * Reads request images through the artifact reader (realpath containment, regular
  * file) and re-checks type, size and dimensions on the bytes read.
  */
+/** A question request as views show it, each image with its current size. */
+function questionRequestView(
+  dataDir: string,
+  session: SessionRecord,
+  request: QuestionRequest,
+): Extract<SessionRequestView, { kind: "question" }> {
+  return {
+    kind: "question",
+    ...request,
+    current: request.answers.length,
+    questions: request.questions.map((question) => ({
+      ...question,
+      imageBytes: question.images.map(
+        (id) => readSessionArtifact(dataDir, workspaceIdOf(session), id)?.size ?? null,
+      ),
+    })),
+  };
+}
+
 function readRequestImages(
   dataDir: string,
   sessionId: string,
@@ -20146,11 +20165,10 @@ export class SessionService {
           ...session,
           taskStatus: { ...declaration, request: answered },
         });
-        this.patchDashboardRequest(sessionId, {
-          kind: "question",
-          ...answered,
-          current: answered.answers.length,
-        });
+        this.patchDashboardRequest(
+          sessionId,
+          questionRequestView(this.config.dataDir, session, answered),
+        );
         return { requestId: request.id, questionIndex: answer.questionIndex };
       }
       writeSession(this.config.dataDir, clearTaskStatus(session, true));
@@ -29951,7 +29969,7 @@ export class SessionService {
         images: consent.images ?? [],
       };
     const request = taskStatusView(session).request;
-    return request && { kind: "question", ...request, current: request.answers.length };
+    return request && questionRequestView(this.config.dataDir, session, request);
   }
 
   /** Set while a fresh pane scan saw a Codex MCP permission dialog. */

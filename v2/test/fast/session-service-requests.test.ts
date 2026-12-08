@@ -164,7 +164,7 @@ describe("SessionService requests", () => {
           kind: "question",
           id: first.request?.id,
           askedAt: "2026-03-18T10:05:00.000Z",
-          questions: twoQuestions.questions,
+          questions: twoQuestions.questions.map((question) => ({ ...question, imageBytes: [] })),
           answers: [],
           current: 0,
         });
@@ -193,6 +193,32 @@ describe("SessionService requests", () => {
         expect(changed.request?.id).not.toBe(first.request?.id);
         expect(changed.request?.askedAt).toBe("2026-03-18T10:05:01.000Z");
         expect(changed.request?.answers).toEqual([]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("shows each request image with its size, null once the artifact is gone", async () => {
+      const dir = await useRealArtifacts();
+      writeFileSync(join(dir, "a.png"), png(10, 10));
+      writeFileSync(join(dir, "b.png"), png(20, 10));
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        await service.writeTaskStatus("api-1", {
+          ...declaration,
+          questions: [{ ...deployQuestion, images: ["b.png", "a.png"] }],
+        });
+        rmSync(join(dir, "a.png"));
+        const view = await service.get("api-1");
+        expect(view.request).toMatchObject({
+          questions: [
+            {
+              images: ["b.png", "a.png"],
+              imageBytes: [png(20, 10).length, null],
+            },
+          ],
+        });
       } finally {
         service.dispose();
       }

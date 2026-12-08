@@ -32,9 +32,17 @@ export interface QuestionRequest {
   answers: RequestAnswerValue[];
 }
 
+/** A question as a view shows it: imageBytes[i] is the size of images[i], null once gone. */
+export interface RequestQuestionView extends RequestQuestion {
+  imageBytes: (number | null)[];
+}
+
 /** The one pending request a session shows; precedence consent > question > menu. */
 export type SessionRequestView =
-  | ({ kind: "question"; current: number } & QuestionRequest)
+  | ({ kind: "question"; current: number; questions: RequestQuestionView[] } & Omit<
+      QuestionRequest,
+      "questions"
+    >)
   | {
       kind: "menu";
       id: string;
