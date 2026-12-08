@@ -303,6 +303,42 @@ describe("SessionService requests", () => {
         service.dispose();
       }
     });
+
+    it("keeps the session on the dashboard list across each answer", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+        const requestId = request?.id ?? "";
+        const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        const listed = async () => await service.list({ view: "dashboard" });
+        expect((await listed()).map((row) => row.id)).toEqual(["api-1"]);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId,
+          questionIndex: 0,
+          value: "wait",
+        });
+        expect(await listed()).toEqual([
+          expect.objectContaining({
+            id: "api-1",
+            request: expect.objectContaining({ id: requestId, current: 1 }),
+          }),
+        ]);
+        await service.answerRequest("api-1", {
+          kind: "options",
+          requestId,
+          questionIndex: 1,
+          values: ["web"],
+        });
+        const rows = await listed();
+        expect(rows.map((row) => row.id)).toEqual(["api-1"]);
+        expect(rows[0]?.request).toBeUndefined();
+        expect(send).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
   });
 
   describe("partial answers retired by another delivery", () => {

@@ -20120,7 +20120,7 @@ export class SessionService {
           decision: answer.decision,
         });
         writeInterfaceConsent(this.config.dataDir, decided);
-        this.dashboardCache.delete(sessionId);
+        this.patchDashboardRequest(sessionId, undefined);
         return {
           requestId: answer.challenge,
           message: formatRequestAnswer({ kind: "consent", decision: answer.decision }),
@@ -20140,16 +20140,21 @@ export class SessionService {
         ...request,
         answers: [...request.answers, requestAnswerValue(question, answer)],
       };
-      this.dashboardCache.delete(sessionId);
       // A non-final answer only advances the request; nothing reaches the agent.
       if (answered.answers.length < answered.questions.length) {
         writeSession(this.config.dataDir, {
           ...session,
           taskStatus: { ...declaration, request: answered },
         });
+        this.patchDashboardRequest(sessionId, {
+          kind: "question",
+          ...answered,
+          current: answered.answers.length,
+        });
         return { requestId: request.id, questionIndex: answer.questionIndex };
       }
       writeSession(this.config.dataDir, clearTaskStatus(session, true));
+      this.patchDashboardRequest(sessionId, undefined);
       return {
         requestId: request.id,
         message: formatRequestAnswer({ kind: "questions", request: answered }),
@@ -29896,6 +29901,17 @@ export class SessionService {
         crossed: guardCrossed,
       },
     };
+  }
+
+  /**
+   * Swaps the request on the session's cached dashboard row in place: the row
+   * stays listed, and the next dashboard tick rebuilds it from the written record.
+   */
+  private patchDashboardRequest(sessionId: string, request: SessionRequestView | undefined): void {
+    const row = this.dashboardCache.get(sessionId);
+    if (!row) return;
+    const { request: _request, ...rest } = row;
+    this.dashboardCache.set(sessionId, request ? { ...rest, request } : rest);
   }
 
   /** The request a needs_input view shows: consent > declared question > Claude menu. */
