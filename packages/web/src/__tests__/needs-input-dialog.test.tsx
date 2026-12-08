@@ -319,6 +319,31 @@ describe("NeedsInputDialog questions", () => {
     expect(bodies).toHaveLength(1);
   });
 
+  it("own last answer in flight is not read as answered elsewhere when the live request goes", async () => {
+    const { release } = mockAnswers([200], true);
+    const view = renderDialog({
+      ...request,
+      answers: [...request.answers, { kind: "option", value: "pane" }],
+      current: 2,
+    });
+    fireEvent.click(within(view.dialog).getByRole("checkbox", { name: /Task/ }));
+    fireEvent.click(within(view.dialog).getByRole("button", { name: /Send \(1\)/ }));
+
+    view.rerender(
+      <NeedsInputDialog
+        session={makeSession(undefined)}
+        onAnswered={view.onAnswered}
+        onClose={view.onClose}
+        onSent={view.onSent}
+      />,
+    );
+    expect(within(view.dialog).queryByText(/Answered elsewhere/)).not.toBeInTheDocument();
+
+    release();
+    expect(await within(view.dialog).findByText("Answers sent")).toBeInTheDocument();
+    expect(within(view.dialog).queryByText(/Answered elsewhere/)).not.toBeInTheDocument();
+  });
+
   it("notices the request retired in the live session without a click and keeps the draft unsent", async () => {
     const { bodies } = mockAnswers([]);
     const view = renderDialog();
