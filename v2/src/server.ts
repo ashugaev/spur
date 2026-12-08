@@ -768,6 +768,7 @@ export function parseRestoreSessionRequest(raw: unknown): RestoreSessionRequest 
   if (!isRecord(raw)) {
     return {};
   }
+  if (hasInvalidForceQuota(raw)) throw new Error("forceQuota must be a boolean");
   const operationId = parseLifecycleOperationId(raw["operationId"]);
   return {
     ...(operationId ? { operationId } : {}),
@@ -2496,6 +2497,10 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
         if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;
@@ -2510,6 +2515,10 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
         if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;

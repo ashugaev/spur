@@ -115,22 +115,30 @@ describe("usage limit override HTTP boundary", () => {
     });
   });
 
-  it("rejects malformed quota overrides on send and respawn before agent dispatch", async () => {
-    const send = vi.spyOn(SessionService.prototype, "sendFromRequest").mockResolvedValue(view);
-    const respawn = vi.spyOn(SessionService.prototype, "respawn").mockResolvedValue(view);
+  it("rejects malformed quota overrides on every override route before dispatch", async () => {
+    const spies = [
+      vi.spyOn(SessionService.prototype, "spawnFromRequest").mockResolvedValue(view),
+      vi.spyOn(SessionService.prototype, "sendFromRequest").mockResolvedValue(view),
+      vi.spyOn(SessionService.prototype, "restore").mockResolvedValue(view),
+      vi.spyOn(SessionService.prototype, "reopen").mockResolvedValue(view),
+      vi.spyOn(SessionService.prototype, "respawn").mockResolvedValue(view),
+    ];
     const base = await fixture();
-    for (const headers of agentHeaders) {
-      for (const path of ["send", "respawn"]) {
-        const response = await post(
-          `${base}/sessions/demo-1/${path}`,
-          { message: "hi", forceQuota: "true" },
-          headers,
-        );
+    const routes = [
+      ["/sessions", { projectId: "demo", prompt: "hi", forceQuota: "true" }],
+      ["/sessions/background", { projectId: "demo", prompt: "hi", forceQuota: "true" }],
+      ["/sessions/demo-1/send", { message: "hi", forceQuota: "true" }],
+      ["/sessions/demo-1/restore", { forceQuota: "true" }],
+      ["/sessions/demo-1/reopen", { forceQuota: 1 }],
+      ["/sessions/demo-1/respawn", { forceQuota: "true" }],
+    ] as const;
+    for (const headers of [{}, ...agentHeaders]) {
+      for (const [path, body] of routes) {
+        const response = await post(`${base}${path}`, body, headers);
         expect(response.status, path).toBe(400);
-        expect(await response.json()).toEqual({ error: "forceQuota must be a boolean" });
+        expect(await response.json(), path).toEqual({ error: "forceQuota must be a boolean" });
       }
     }
-    expect(send).not.toHaveBeenCalled();
-    expect(respawn).not.toHaveBeenCalled();
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 });
