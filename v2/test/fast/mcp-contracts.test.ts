@@ -12,6 +12,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AGENT_OPERATIONS,
   DAEMON_OPERATIONS,
   describeDaemonOperations,
   getDaemonOperation,
@@ -131,10 +132,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "6927152e5a622bc9f4d310f2773d4814b8ca8b51d78effff3e67882da0233e4e",
-  "types.ts": "f3cfe22891bedda6a8a2a01ad7a40d956f5760b6a48f9bf3e66e924152f53bad",
+  "server.ts": "d86f55d56286894926e88872975aab6db9af3f697eb2f54d7d7d1bf58aae18cf",
+  "types.ts": "3219e88a638243c82f51309cb6876d4eecd5529d3e33fb7b729c25fb78b2e19f",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "f6f6245ec1a7250bda3084da1dc572965c8692add80268143c9139ff2df441ab",
+  "session-service.ts": "1688d3e52e65aef01d5f90303c1f5deec9fc75165d4ba9ff4d850b42b03fe564",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "01d8c9ba68f2f21b15b53233c71d5927dcef09e5e8f7d7b02192879a2c93fc6c",
   "task-status.ts": "98700844f71e5d5edfd628c92653ed3cfcde4ff6c213acd24b9751935034bea1",
@@ -181,9 +182,16 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(126);
+    expect(routes).toHaveLength(128);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(126);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(128);
+    expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
+    expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
+    expect(
+      DAEMON_OPERATIONS.filter((entry) => entry.agentHidden)
+        .map((entry) => entry.operationId)
+        .sort(),
+    ).toEqual(["issue_auth_lease", "release_auth_lease"]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
@@ -571,7 +579,7 @@ describe("daemon MCP operation contracts", () => {
       expect(entry.summary.length, entry.operationId).toBeGreaterThan(12);
       expect(entry.sources).toContain("v2/src/server.ts");
       expect(entry.responses.some((response) => response.status >= 400)).toBe(true);
-      expect(entry.examples.length).toBeGreaterThan(0);
+      expect(entry.examples.length > 0, entry.operationId).toBe(entry.agentHidden !== true);
       for (const example of entry.examples) {
         expect(Object.keys(example.pathParams ?? {}).sort()).toEqual([...entry.pathParams].sort());
         const requiredFields =
@@ -608,7 +616,7 @@ describe("daemon MCP operation contracts", () => {
       ).toBe(true);
       offset = page.nextOffset;
     }
-    expect(ids).toEqual(DAEMON_OPERATIONS.map((entry) => entry.operationId));
+    expect(ids).toEqual(AGENT_OPERATIONS.map((entry) => entry.operationId));
     expect(
       describeDaemonOperations({ operationId: "wake_session" }).operations[0]?.body?.modes,
     ).toHaveLength(5);

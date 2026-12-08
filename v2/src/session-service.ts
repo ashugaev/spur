@@ -45,6 +45,14 @@ import {
 } from "./auth-accounts.js";
 import { AuthQuota } from "./auth-quota.js";
 import {
+  AUTH_LEASE_ID_PATTERN,
+  AuthLease,
+  MAX_AUTH_LEASES,
+  ownerAlive,
+  readAuthLeaseStore,
+  writeAuthLeaseStore,
+} from "./auth-lease.js";
+import {
   AuthProxy,
   authProxyBinaryPath,
   type AuthRegistration,
@@ -4094,6 +4102,9 @@ export class SessionService {
   private readonly authAlerts: AuthAlerts;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
+  private authLeaseClient: AuthLease | undefined;
+  // Serializes auth-leases.json writes and lease sweeps; not reentrant.
+  private authLeaseChain: Promise<void> = Promise.resolve();
   readonly bootstrapConfigPath: string;
   readonly startedAt: string;
   config: AppConfig;
@@ -7836,6 +7847,141 @@ export class SessionService {
   async recoverManagedAuthorization(): Promise<void> {
     await this.authTerminals.sweep(this.authAccounts.read().accounts.map((account) => account.id));
     await this.authProxy.recover();
+    try {
+      await this.withAuthLeaseLock(() => this.sweepAuthLeasesLocked());
+    } catch (error) {
+      this.logEvent("auth.lease.sweep_failed", {
+        level: "warn",
+        message: `Authorization lease sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  /** Client for the lending daemon; undefined unless authRotation.leaseUrl is set. */
+  private get authLease(): AuthLease | undefined {
+    const leaseUrl = this.config.authRotation.leaseUrl;
+    if (leaseUrl === undefined) return undefined;
+    if (this.authLeaseClient?.leaseUrl !== leaseUrl) {
+      this.authLeaseClient = new AuthLease(leaseUrl, this.config.dataDir, this.config.configPath);
+    }
+    return this.authLeaseClient;
+  }
+
+  private withAuthLeaseLock<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.authLeaseChain.then(run);
+    this.authLeaseChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  /** Host side: binds an isolated daemon's Codex session to this pool under a lease id. */
+  async leaseAuthorization(
+    provider: "codex",
+    leaseId: string,
+    ownerDir: string,
+  ): Promise<AuthRegistration> {
+    if (!AUTH_LEASE_ID_PATTERN.test(leaseId) || readSession(this.config.dataDir, leaseId)) {
+      throw new AuthorizationError("leaseId must match lease_<32 hex>", 400);
+    }
+    if (!isAbsolute(ownerDir) || resolvePath(ownerDir) !== ownerDir) {
+      throw new AuthorizationError("ownerDir must be an absolute normalized path", 400);
+    }
+    return this.withAuthLeaseLock(async () => {
+      await this.sweepAuthLeasesLocked();
+      if ((await ownerAlive(ownerDir)) !== "alive") {
+        throw new AuthorizationError("Lease owner not running", 400);
+      }
+      const store = readAuthLeaseStore(this.config.dataDir) ?? { schema: 1, leases: {} };
+      if (!store.leases[leaseId] && Object.keys(store.leases).length >= MAX_AUTH_LEASES) {
+        throw new AuthorizationError(`At most ${MAX_AUTH_LEASES} authorization leases`, 409);
+      }
+      const accounts = this.authAccounts.read();
+      const ready =
+        accounts.pools[provider] !== undefined &&
+        accounts.accounts.some((account) => account.provider === provider) &&
+        (await this.authProxy.getState()).accounts.some(
+          (account) => account.provider === provider && account.status === "ready",
+        );
+      if (!ready) throw new AuthorizationError(`No ready ${provider} account to lease`, 409);
+      store.leases[leaseId] = { provider, ownerDir, createdAt: new Date().toISOString() };
+      writeAuthLeaseStore(this.config.dataDir, store);
+      let registration: AuthRegistration;
+      try {
+        registration = await this.authProxy.registerSession({
+          sessionId: leaseId,
+          provider,
+          accountId: null,
+        });
+      } catch (error) {
+        delete store.leases[leaseId];
+        writeAuthLeaseStore(this.config.dataDir, store);
+        throw error;
+      }
+      this.logEvent("auth.lease.issued", {
+        level: "info",
+        message: `Leased ${provider} authorization`,
+        details: { leaseId, provider, ownerDir },
+      });
+      return registration;
+    });
+  }
+
+  /** Host side: drops a lease binding; unknown ids are a no-op. */
+  async releaseAuthorization(leaseId: string): Promise<void> {
+    if (!AUTH_LEASE_ID_PATTERN.test(leaseId)) {
+      throw new AuthorizationError("leaseId must match lease_<32 hex>", 400);
+    }
+    await this.withAuthLeaseLock(async () => {
+      const store = readAuthLeaseStore(this.config.dataDir);
+      const entry = store?.leases[leaseId];
+      if (!store || !entry) return;
+      await this.authProxy.revokeSession(leaseId);
+      delete store.leases[leaseId];
+      writeAuthLeaseStore(this.config.dataDir, store);
+      this.logEvent("auth.lease.released", {
+        level: "info",
+        message: `Released ${entry.provider} authorization lease`,
+        details: { leaseId, provider: entry.provider },
+      });
+    });
+  }
+
+  /** Revokes leases whose owner is gone and lease bindings missing from the store. Lock held. */
+  private async sweepAuthLeasesLocked(): Promise<void> {
+    const store = readAuthLeaseStore(this.config.dataDir);
+    if (!store) return;
+    const entries = Object.entries(store.leases);
+    const owners = await Promise.all(entries.map(([, entry]) => ownerAlive(entry.ownerDir)));
+    const orphans = (await this.authProxy.getState()).sessions
+      .map((binding) => binding.sessionId)
+      .filter((id) => AUTH_LEASE_ID_PATTERN.test(id) && !store.leases[id]);
+    const dead = entries.filter((_entry, index) => owners[index] === "dead");
+    let changed = false;
+    for (const leaseId of [...dead.map(([id]) => id), ...orphans]) {
+      const entry = store.leases[leaseId];
+      try {
+        await this.authProxy.revokeSession(leaseId);
+      } catch (error) {
+        this.logEvent("auth.lease.reap_failed", {
+          level: "warn",
+          message: `Could not revoke authorization lease: ${error instanceof Error ? error.message : String(error)}`,
+          details: { leaseId },
+        });
+        continue;
+      }
+      if (entry) {
+        delete store.leases[leaseId];
+        changed = true;
+      }
+      this.logEvent("auth.lease.reaped", {
+        level: "info",
+        message: "Revoked an authorization lease whose owner is gone",
+        details: { leaseId, provider: "codex", ...(entry ? { ownerDir: entry.ownerDir } : {}) },
+      });
+    }
+    if (changed) writeAuthLeaseStore(this.config.dataDir, store);
   }
 
   private readAuthorizationState(): Promise<AuthProxyState> {
@@ -7873,7 +8019,31 @@ export class SessionService {
       accountId,
       managedBinding,
     );
-    return selection ? this.authProxy.registerSession(selection) : undefined;
+    return selection ? this.registerAuthorization(selection, managedBinding) : undefined;
+  }
+
+  /** A failed lease launches a new session with host authorization; a leased binding fails loudly. */
+  private async registerAuthorization(
+    selection: AuthorizationSelection,
+    managedBinding: boolean,
+  ): Promise<AuthRegistration | undefined> {
+    const lease = selection.provider === "codex" ? this.authLease : undefined;
+    if (!lease) return this.authProxy.registerSession(selection);
+    try {
+      return await lease.register(selection.sessionId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (managedBinding) {
+        throw error instanceof AuthorizationError ? error : new AuthorizationError(message);
+      }
+      this.logEvent("session.auth.direct", {
+        level: "warn",
+        sessionId: selection.sessionId,
+        message: "Leased codex authorization unavailable; launching with host authorization",
+        details: { error: message },
+      });
+      return undefined;
+    }
   }
 
   private async selectSessionAuthorization(
@@ -7889,8 +8059,14 @@ export class SessionService {
       }
       return undefined;
     }
+    const leased = agent === "codex" && this.authLease !== undefined;
+    if (leased && accountId !== null && accountId !== undefined) {
+      throw new AuthorizationError("Saved accounts belong to the host pool", 400);
+    }
     const state = this.authAccounts.read();
-    if (!state.pools[agent] && (accountId === null || accountId === undefined)) return undefined;
+    if (!leased && !state.pools[agent] && (accountId === null || accountId === undefined)) {
+      return undefined;
+    }
     if (
       agent === "codex" &&
       (codexArgsSelectProvider(project.codexArgs ?? []) ||
@@ -7909,7 +8085,11 @@ export class SessionService {
       if (!account || account.provider !== agent) {
         throw new AuthorizationError(`Unknown ${agent} authorization account: ${accountId}`, 400);
       }
-    } else if (!managedBinding && !(await this.hasReadyAuthorizationAccount(sessionId, agent))) {
+    } else if (
+      !leased &&
+      !managedBinding &&
+      !(await this.hasReadyAuthorizationAccount(sessionId, agent))
+    ) {
       // No ready managed account: launch with host authorization, as before managed pools.
       return undefined;
     }
@@ -7927,15 +8107,19 @@ export class SessionService {
   ): Promise<RestoreAuthorizationPlan> {
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
     try {
-      const selection = await wait(
-        this.selectSessionAuthorization(
-          current.id,
-          current.agent,
-          project,
-          current.auth ? current.auth.accountId : current.claudeAccountId,
-          current.auth !== undefined,
-        ),
-      );
+      // Under a lease a direct Codex session stays direct: its thread cannot move to spur_managed.
+      const selection =
+        current.agent === "codex" && this.authLease && current.auth === undefined
+          ? undefined
+          : await wait(
+              this.selectSessionAuthorization(
+                current.id,
+                current.agent,
+                project,
+                current.auth ? current.auth.accountId : current.claudeAccountId,
+                current.auth !== undefined,
+              ),
+            );
       operation?.assertActive();
       let checkedCodexResumeId: string | null | undefined;
       if (selection && current.agent === "codex") {
@@ -7986,8 +8170,10 @@ export class SessionService {
   }
 
   /** Revokes the routing key and drops host config copies from the session's managed home. */
-  private async revokeManagedAuthorization(sessionId: string): Promise<void> {
-    await this.authProxy.revokeSession(sessionId);
+  private async revokeManagedAuthorization(sessionId: string, agent: AgentName): Promise<void> {
+    const lease = agent === "codex" ? this.authLease : undefined;
+    if (lease) await lease.revoke(sessionId);
+    else await this.authProxy.revokeSession(sessionId);
     scrubManagedClaudeHome(slotToolDir(this.config.dataDir, sessionId));
   }
 
@@ -15857,7 +16043,7 @@ export class SessionService {
             excludePanePids: [],
           });
           if (processes.status === "ok" && processes.pids.length === 0) {
-            await this.revokeManagedAuthorization(sessionId);
+            await this.revokeManagedAuthorization(sessionId, agent);
             authorizationRollbackWarning = undefined;
           }
         } catch {
@@ -23940,7 +24126,7 @@ export class SessionService {
         }));
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
-          await this.revokeManagedAuthorization(session.id);
+          await this.revokeManagedAuthorization(session.id, session.agent);
         }
       }
       if (targetStatus === "completed") {
@@ -24109,7 +24295,7 @@ export class SessionService {
       await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
       await this.terminateDetachedSessionProcesses(session);
       await this.cleanupSessionServices(session);
-      if (session.auth) await this.revokeManagedAuthorization(session.id);
+      if (session.auth) await this.revokeManagedAuthorization(session.id, session.agent);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
       this.removeSessionArtifacts(session, { preserveStartup: true });
       if (closeoutTakenFrom) {
@@ -25550,7 +25736,7 @@ export class SessionService {
     let authRegistration: AuthRegistration | undefined;
     try {
       authRegistration = authorization.selection
-        ? await wait(this.authProxy.registerSession(authorization.selection))
+        ? await wait(this.registerAuthorization(authorization.selection, true))
         : undefined;
       operation?.assertActive();
     } catch (error) {
@@ -26427,6 +26613,9 @@ export class SessionService {
         "Direct authorization cannot switch in place; restore or respawn with a managed account",
       );
     }
+    if (session.agent === "codex" && this.authLease) {
+      throw new AuthorizationError("Leased authorization cannot switch", 409);
+    }
     if (accountId !== null) {
       const account = this.authAccounts.read().accounts.find((entry) => entry.id === accountId);
       if (!account || account.provider !== session.agent) {
@@ -26560,8 +26749,20 @@ export class SessionService {
   }
 
   async removeAuthorizationAccount(accountId: string): Promise<void> {
+    await this.withAuthLeaseLock(() => this.sweepAuthLeasesLocked());
     const proxyState = await this.authProxy.getState();
     const bindings = proxyState.sessions;
+    if (
+      bindings.some(
+        (binding) =>
+          AUTH_LEASE_ID_PATTERN.test(binding.sessionId) &&
+          (binding.accountId === accountId || binding.effectiveAccountId === accountId),
+      )
+    ) {
+      throw new AuthorizationError(
+        `Cannot remove account ${accountId}: leased by a running isolated daemon`,
+      );
+    }
     const readyIds = new Set(
       proxyState.accounts.filter((entry) => entry.status === "ready").map((entry) => entry.id),
     );
@@ -26620,7 +26821,7 @@ export class SessionService {
           sessions.push(session);
         }
         for (const session of sessions) {
-          if (session.auth) await this.revokeManagedAuthorization(session.id);
+          if (session.auth) await this.revokeManagedAuthorization(session.id, session.agent);
         }
         await this.authProxy.removeAccount(accountId);
         for (const session of sessions) {

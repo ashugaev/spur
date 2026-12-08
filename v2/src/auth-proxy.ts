@@ -11,7 +11,7 @@ const statusSchema = z.enum(["ready", "sign-in-required", "pending", "failed"]);
 const loginStatusSchema = z.enum(["ready", "sign-in-required", "pending", "failed", "busy"]);
 export const authLoginMethodSchema = z.enum(["oauth", "device", "browser"]);
 export type AuthLoginMethod = z.infer<typeof authLoginMethodSchema>;
-const endpointSchema = z
+export const endpointSchema = z
   .string()
   .url()
   .refine((value) => {
@@ -39,7 +39,7 @@ export const authSessionSchema = z.object({
   effectiveAccountId: z.string(),
   generation: z.number().int().nonnegative(),
 });
-const registrationSchema = authSessionSchema.extend({
+export const registrationSchema = authSessionSchema.extend({
   endpoint: endpointSchema,
   token: z.string().min(1),
 });

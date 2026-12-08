@@ -30,6 +30,7 @@ import type * as agentsIndexModule from "../../src/agents/index.js";
 import type * as claudeModule from "../../src/agents/claude.js";
 import type * as codexModule from "../../src/agents/codex.js";
 import type * as authAccountsModule from "../../src/auth-accounts.js";
+import type * as authLeaseModule from "../../src/auth-lease.js";
 import type { AuthAccountsState } from "../../src/auth-accounts.js";
 import type { AuthRegistration, AuthRotation } from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
@@ -418,6 +419,10 @@ const authProxyLoginStatusMock: Mock = vi.fn();
 const authProxyCancelLoginMock: Mock = vi.fn();
 const authProxyRemoveAccountMock: Mock = vi.fn();
 const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
+const authLeaseConstructorMock: Mock = vi.fn();
+const authLeaseRegisterMock: Mock = vi.fn();
+const authLeaseRevokeMock: Mock = vi.fn();
+const ownerAliveMock: Mock = vi.fn();
 
 interface TestAccount {
   id: string;
@@ -508,6 +513,21 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
     .mockReset()
     .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
   authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
+  authLeaseConstructorMock.mockReset();
+  authLeaseRegisterMock.mockReset().mockImplementation(
+    async (sessionId: string): Promise<AuthRegistration> => ({
+      sessionId,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "host-primary",
+      generation: 1,
+      endpoint: "http://127.0.0.1:9911",
+      token: "lease-routing-key",
+    }),
+  );
+  authLeaseRevokeMock.mockReset().mockResolvedValue(undefined);
+  ownerAliveMock.mockReset().mockResolvedValue("alive");
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -626,6 +646,22 @@ vi.mock("../../src/claude-accounts.js", () => ({
   swapSessionCredentials: swapSessionCredentialsMock,
   ensureAccountProjectsLink: vi.fn(),
   sessionClaudeHome: (sessionToolDir: string) => `${sessionToolDir}/claude-home`,
+}));
+
+vi.mock("../../src/auth-lease.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof authLeaseModule>()),
+  ownerAlive: ownerAliveMock,
+  AuthLease: class {
+    constructor(
+      readonly leaseUrl: string,
+      ...rest: unknown[]
+    ) {
+      authLeaseConstructorMock(leaseUrl, ...rest);
+    }
+    leaseIdFor = (sessionId: string) => `lease_${sessionId}`;
+    register = authLeaseRegisterMock;
+    revoke = authLeaseRevokeMock;
+  },
 }));
 
 vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
@@ -2455,6 +2491,10 @@ export {
   authProxyCancelLoginMock,
   authProxyRemoveAccountMock,
   authProxyRotationHandler,
+  authLeaseConstructorMock,
+  authLeaseRegisterMock,
+  authLeaseRevokeMock,
+  ownerAliveMock,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,

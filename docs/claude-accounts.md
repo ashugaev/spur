@@ -42,6 +42,7 @@ Direct Claude sessions enter managed routing on explicit restore/respawn.
 Managed Codex resumes require a saved `spur_managed` provider; incompatible or unverifiable native identity refuses restore without replacing the session.
 Recover direct Codex histories with [`spur handoff <sessionId> --agent codex`](commands.md#list).
 Handoff to the same provider keeps a pinned profile; another provider, Auto, or a removed profile gives Auto.
+Leased Codex sessions ([`authRotation.leaseUrl`](configuration.md#field-reference)) use the lending daemon's pool; switch is refused; the lender refuses removing an account a live lease uses.
 
 Managed routing preserves native session context and process identity during account changes.
 A session rate limited when its effective account changes gets one `Account changed. Continue.` ping; idle and working sessions get none.

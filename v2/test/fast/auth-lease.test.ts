@@ -1,0 +1,233 @@
+import {
+  chmodSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AuthorizationError } from "../../src/auth-accounts.js";
+import {
+  AuthLease,
+  ownerAlive,
+  readAuthLeaseStore,
+  writeAuthLeaseStore,
+} from "../../src/auth-lease.js";
+
+const paths: string[] = [];
+const servers: Server[] = [];
+afterEach(async () => {
+  for (const server of servers.splice(0))
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+function directory(): string {
+  const path = mkdtempSync(join(tmpdir(), "spur-lease-"));
+  paths.push(path);
+  return path;
+}
+
+function fixture(): { dataDir: string; configPath: string; ownerDir: string } {
+  const ownerDir = directory();
+  const dataDir = join(ownerDir, "data");
+  mkdirSync(dataDir);
+  const configPath = join(ownerDir, "config.yaml");
+  writeFileSync(configPath, "");
+  return { dataDir, configPath, ownerDir };
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function registration(sessionId: string): Record<string, unknown> {
+  return {
+    sessionId,
+    provider: "codex",
+    mode: "auto",
+    accountId: null,
+    effectiveAccountId: "host-primary",
+    generation: 1,
+    endpoint: "http://127.0.0.1:9911",
+    token: "lease-routing-key",
+  };
+}
+
+async function listen(path: string): Promise<Server> {
+  const server = createServer((socket) => socket.destroy());
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(path, resolve));
+  return server;
+}
+
+describe("AuthLease client", () => {
+  it("derives a stable lease id per data dir and session", () => {
+    const one = fixture();
+    const two = fixture();
+    const lease = new AuthLease("http://127.0.0.1:4320", one.dataDir, one.configPath);
+    const id = lease.leaseIdFor("sp-1");
+    expect(id).toMatch(/^lease_[0-9a-f]{32}$/);
+    expect(lease.leaseIdFor("sp-1")).toBe(id);
+    expect(lease.leaseIdFor("sp-2")).not.toBe(id);
+    expect(
+      new AuthLease("http://127.0.0.1:4320", two.dataDir, two.configPath).leaseIdFor("sp-1"),
+    ).not.toBe(id);
+  });
+
+  it("posts provider, lease id and owner dir and maps the binding to the local session", async () => {
+    const { dataDir, configPath, ownerDir } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { leaseId: string };
+      return json(201, registration(body.leaseId));
+    });
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const result = await lease.register("sp-1");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("http://127.0.0.1:4320/auth-leases");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      provider: "codex",
+      leaseId: lease.leaseIdFor("sp-1"),
+      ownerDir,
+    });
+    expect(result).toMatchObject({
+      sessionId: "sp-1",
+      provider: "codex",
+      endpoint: "http://127.0.0.1:9911",
+      token: "lease-routing-key",
+    });
+  });
+
+  it.each([404, 409, 400])("rejects HTTP %i without a release call", async (status) => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      json(status, { error: "No ready codex account" }),
+    );
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    const failure = await lease.register("sp-1").catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AuthorizationError);
+    expect((failure as Error).message).toContain(`HTTP ${status}`);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["non-loopback endpoint", { endpoint: "http://10.0.0.1:9911" }],
+    ["other lease id", { sessionId: "lease_00000000000000000000000000000000" }],
+    ["missing token", { token: undefined }],
+  ])("releases the same lease once after an invalid 2xx body (%s)", async (_label, patch) => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method === "DELETE") return json(200, {});
+      const body = JSON.parse(String(init?.body)) as { leaseId: string };
+      return json(201, { ...registration(body.leaseId), ...patch });
+    });
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    await expect(lease.register("sp-1")).rejects.toThrow("invalid registration");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]![1]?.method).toBe("DELETE");
+    expect(String(fetchMock.mock.calls[1]![0])).toBe(
+      `http://127.0.0.1:4320/auth-leases/${lease.leaseIdFor("sp-1")}`,
+    );
+  });
+
+  it("releases after a network failure and keeps the lease error when release fails too", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      throw new Error(init?.method === "DELETE" ? "release down" : "The operation timed out");
+    });
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    await expect(lease.register("sp-1")).rejects.toThrow(
+      "Host authorization lease unreachable: The operation timed out",
+    );
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "DELETE"]);
+  });
+
+  it("revokes with DELETE and tolerates 404 only", async () => {
+    const { dataDir, configPath } = fixture();
+    const fetchMock = vi.fn<typeof fetch>(async () => json(404, { error: "Not found" }));
+    const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
+    await lease.revoke("sp-1");
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      `http://127.0.0.1:4320/auth-leases/${lease.leaseIdFor("sp-1")}`,
+    );
+    fetchMock.mockResolvedValueOnce(json(500, { error: "boom" }));
+    await expect(lease.revoke("sp-1")).rejects.toThrow("HTTP 500");
+  });
+});
+
+describe("lease owner probe", () => {
+  it("reports a listening owner socket alive", async () => {
+    const ownerDir = directory();
+    await listen(join(ownerDir, "owner.sock"));
+    expect(await ownerAlive(ownerDir)).toBe("alive");
+  });
+
+  it("reports a stale socket file, a missing file and a regular file dead", async () => {
+    const stale = directory();
+    const server = await listen(join(stale, "owner.sock"));
+    servers.splice(servers.indexOf(server), 1);
+    // A SIGKILLed owner leaves its socket file behind: keep the inode across close.
+    const leftover = join(stale, "kept.sock");
+    linkSync(join(stale, "owner.sock"), leftover);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    renameSync(leftover, join(stale, "owner.sock"));
+    expect(lstatSync(join(stale, "owner.sock")).isSocket()).toBe(true);
+    expect(await ownerAlive(stale)).toBe("dead");
+    const regular = directory();
+    writeFileSync(join(regular, "owner.sock"), "");
+    expect(await ownerAlive(regular)).toBe("dead");
+    expect(await ownerAlive(directory())).toBe("dead");
+    expect(await ownerAlive(join(regular, "owner.sock"))).toBe("dead");
+  });
+
+  it.skipIf(process.getuid?.() === 0)("reports an unreadable owner dir unknown", async () => {
+    const parent = directory();
+    const ownerDir = join(parent, "owner");
+    mkdirSync(ownerDir);
+    await listen(join(ownerDir, "owner.sock"));
+    chmodSync(ownerDir, 0o000);
+    try {
+      expect(await ownerAlive(ownerDir)).toBe("unknown");
+    } finally {
+      chmodSync(ownerDir, 0o700);
+    }
+  });
+});
+
+describe("lease store", () => {
+  it("round-trips with mode 0600 and reads absent as null", () => {
+    const dataDir = directory();
+    expect(readAuthLeaseStore(dataDir)).toBeNull();
+    const store = {
+      schema: 1 as const,
+      leases: {
+        lease_0123456789abcdef0123456789abcdef: {
+          provider: "codex" as const,
+          ownerDir: "/tmp/owner",
+          createdAt: "2026-12-08T00:00:00.000Z",
+        },
+      },
+    };
+    writeAuthLeaseStore(dataDir, store);
+    expect(readAuthLeaseStore(dataDir)).toEqual(store);
+    expect(statSync(join(dataDir, "auth-leases.json")).mode & 0o777).toBe(0o600);
+  });
+
+  it.each(["{", '{"schema":1,"leases":{"sp-1":{}}}'])("rejects invalid content %s", (content) => {
+    const dataDir = directory();
+    writeFileSync(join(dataDir, "auth-leases.json"), content);
+    expect(() => readAuthLeaseStore(dataDir)).toThrow("Invalid authorization lease store");
+  });
+});

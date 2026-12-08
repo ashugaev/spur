@@ -89,6 +89,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `authRotation.autoRotateOnRateLimit` (`true`, instance only): seeds new provider pools; existing pool choices persist independently; a pool with no ready account launches with host authorization; `v2/src/config.ts`, `v2/src/auth-accounts.ts`.
 - `authRotation.{cooldownMinutes 60, maxRotationsPerEpisode 2}` (non-negative integers, instance only): shared account cooldown and session episode limits; `v2/src/config.ts`, `v2/src/auth-proxy.ts`.
 - `authRotation.switchAuth` (`false`, instance only): legacy Claude session-switch UI only; managed switching stays available; `v2/src/session-service.ts`, [accounts](claude-accounts.md).
+- `authRotation.leaseUrl` (unset, instance only, `http://127.0.0.1:<port>` only): Codex sessions lease Auto from that daemon's pool via [`POST /auth-leases`](daemon-api.md); explicit account `400`; failed lease launches with host authorization; Claude unaffected; `v2/src/auth-lease.ts`.
 - `diskRetention.warnFreeGb` (`10`, instance only, drives `doctor`'s `home-disk-headroom`).
 - `rateLimitReactivation.afterHours` (`0`, instance only).
 - `staleAfterMinutes` (`720`, instance/per-project). See [Stale mode](#stale-mode).
@@ -109,6 +110,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - Repository `isolated` reserves daemon/frontend ports for one owned stand; standalone entries remain available; `spur.yaml`, `scripts/spur-isolated.sh`, [Sidecars](commands.md#sidecars).
 - Isolated Telegram: retained `TELEGRAM_TEST_BOT_TOKEN`, `TELEGRAM_TEST_CHAT_ID`, `TELEGRAM_TEST_ALLOWED_USERS`, `TELEGRAM_TEST_ALLOWED_CHATS` string fields; reject known resolved supplied-project Telegram token collisions before seed/attachment, unresolved/undisclosed tokens unchecked, one local poller per bot, no production fallback; `v2/src/config.ts`, `v2/src/isolated-telegram.ts`, [Sidecars](commands.md#sidecars).
 - `SPUR_ISOLATED_TELEGRAM`: `test` (default) or `off` (no TEST fixture, lease, or Telegram source); empty/invalid reject launch; set on daemon sidecar `env`, UI env does not propagate to dependency; `scripts/spur-isolated-daemon.sh`.
+- `SPUR_ISOLATED_AUTH`: `local` (default, empty pool) or `host` (sets `authRotation.leaseUrl` to `127.0.0.1` and user config `server.port`, default `4310`); empty/invalid reject launch; `scripts/spur-isolated-daemon.sh`.
 - `TMPDIR` isolated `owner.sock` full pathname: Linux107/Darwin103 UTF-8 bytes, checked before TEST setup; `v2/bin/isolated-daemon-owner.mjs`.
 - Isolated voice: current daemon-owner readiness precedes private UI receipt; fail-closed discovery without parent helper or production fallback; `v2/src/ports.ts`, [Session tools](commands.md#session-tools-and-environment).
 - Native Telegram call sidecars: `voice-daemon`, `voice-call` require configured integration inputs; direct agent tools and isolated child config: [prototype workflow](telegram-calls.md), `scripts/telegram-call/bridge.py`, `scripts/spur-isolated-daemon.sh`, `spur.yaml`.
