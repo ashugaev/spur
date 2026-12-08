@@ -306,6 +306,77 @@ describe("NeedsInputDialog questions", () => {
     expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 1, text: "Tabs in the rail" }]);
   });
 
+  it.each([
+    [
+      "shared",
+      [
+        { text: "EU", value: "eu" },
+        { text: "US", value: "us" },
+      ],
+    ],
+    [
+      "disjoint",
+      [
+        { text: "APAC", value: "apac" },
+        { text: "LATAM", value: "latam" },
+      ],
+    ],
+  ])(
+    "binds multi-select picks to their question: another source's answer never carries them (%s values)",
+    async (_label, nextOptions) => {
+      const { bodies } = mockAnswers([]);
+      const regions = {
+        kind: "question" as const,
+        id: "q-2",
+        askedAt,
+        questions: [
+          {
+            question: "Which regions go first?",
+            options: [
+              { text: "EU", value: "eu" },
+              { text: "US", value: "us" },
+            ],
+            images: [],
+            imageBytes: [],
+            multiSelect: true as const,
+          },
+          {
+            question: "Which regions go next?",
+            options: nextOptions,
+            images: [],
+            imageBytes: [],
+            multiSelect: true as const,
+          },
+        ],
+        answers: [],
+        current: 0,
+      } satisfies SessionRequest;
+      const view = renderDialog(regions);
+      fireEvent.click(within(view.dialog).getByRole("checkbox", { name: /EU/ }));
+      expect(within(view.dialog).getByRole("button", { name: /Next \(1\)/ })).toBeEnabled();
+
+      view.rerender(
+        <NeedsInputDialog
+          session={makeSession({
+            ...regions,
+            answers: [{ kind: "options", values: ["us"] }],
+            current: 1,
+          })}
+          onAnswered={view.onAnswered}
+          onClose={view.onClose}
+          onSent={view.onSent}
+        />,
+      );
+
+      expect(await within(view.dialog).findByText("Which regions go next?")).toBeInTheDocument();
+      for (const box of within(view.dialog).getAllByRole("checkbox")) {
+        expect(box).toHaveAttribute("aria-checked", "false");
+      }
+      expect(within(view.dialog).getByRole("button", { name: /Send \(0\)/ })).toBeDisabled();
+      expect(bodies).toEqual([]);
+    },
+  );
+
   it("a request answered elsewhere turns a click's 409 into Answered elsewhere with Close", async () => {
     const { bodies } = mockAnswers([superseded("request")]);
     const { dialog, onAnswered, onClose } = renderDialog();

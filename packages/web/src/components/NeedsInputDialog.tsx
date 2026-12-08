@@ -493,7 +493,8 @@ function QuestionSteps({
   // Answers given before this open or from another source read "Answered earlier".
   const [earlier, setEarlier] = useState(answers.length);
   const [step, setStep] = useState(answers.length);
-  const [checked, setChecked] = useState<string[]>([]);
+  // Multi-select picks by question index: an answer from another source never carries them on.
+  const [checkedBy, setCheckedBy] = useState<Record<number, string[]>>({});
   const [sending, setSending] = useState<Pending | null>(null);
   const [failed, setFailed] = useState<{ pending: Pending; reason: SendFailure } | null>(null);
   const [sent, setSent] = useState(false);
@@ -535,6 +536,7 @@ function QuestionSteps({
   const editable = !sent && !retired && step === answers.length && current !== undefined;
   const busy = sending !== null;
   const draft = drafts[step] ?? "";
+  const checked = checkedBy[step] ?? [];
   const setDraft: Dispatch<SetStateAction<string>> = (value) =>
     setDrafts((current) => ({
       ...current,
@@ -560,7 +562,7 @@ function QuestionSteps({
       }
       const next = [...answers, pending.answer];
       setAnswers(next);
-      setChecked([]);
+      setCheckedBy((current) => ({ ...current, [answers.length]: [] }));
       setDrafts((current) => ({ ...current, [answers.length]: "" }));
       setAnsweredElsewhere(null);
       onAnswered();
@@ -607,9 +609,15 @@ function QuestionSteps({
     });
   };
   const toggle = (value: string) =>
-    setChecked((values) =>
-      values.includes(value) ? values.filter((entry) => entry !== value) : [...values, value],
-    );
+    setCheckedBy((current) => {
+      const values = current[step] ?? [];
+      return {
+        ...current,
+        [step]: values.includes(value)
+          ? values.filter((entry) => entry !== value)
+          : [...values, value],
+      };
+    });
 
   useEffect(() => {
     if (!editable || !current) return;
