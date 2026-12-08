@@ -3024,6 +3024,7 @@ describe("GitHub review batching", () => {
           data: {
             rateLimit: { cost: 1, remaining: 4_798, resetAt: "2026-08-04T18:00:00.000Z" },
             t0: {
+              isResolved: true,
               comments: {
                 nodes: comments(start),
                 pageInfo: {
@@ -3055,7 +3056,9 @@ describe("GitHub review batching", () => {
     const collected = resumed.get("api-1");
     expect(collected?.status).toBe("ok");
     if (collected?.status !== "ok" || !collected.collected) throw new Error("missing result");
-    expect(collected.collected.snapshot.has("review-comment:1")).toBe(true);
+    // The resumed thread is rebuilt from a cursor; its resolution comes from the comment page.
+    expect(collected.collected.snapshot.get("review-comment:1")?.resolvedThread).toBe("root");
+    expect(collected.collected.snapshot.get("review-comment:2")?.resolvedThread).toBe("reply");
   });
 
   it("paginates to an active review thread outside the newest 100 threads", async () => {
