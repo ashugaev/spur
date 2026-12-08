@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -140,6 +142,53 @@ func TestStateReportsActiveCooldownOnly(t *testing.T) {
 	}
 	if got["account-a"] != until.Format(time.RFC3339) || got["account-b"] != "" || got["account-c"] != "" {
 		t.Fatalf("cooldowns: %+v", got)
+	}
+}
+
+// A provider can lift a limit before the Retry-After the cooldown came from. A usage read showing
+// headroom clears that cooldown, so an auto session moves to the account instead of failing.
+func TestClearCooldownReopensAccountForAutoSession(t *testing.T) {
+	r := testRouter(t)
+	stale := time.Now().Add(6 * 24 * time.Hour)
+	r.state.Cooldowns["account-a"] = time.Now().Add(36 * time.Hour)
+	r.state.Cooldowns["account-b"] = stale
+	r.state.Cooldowns["account-c"] = time.Now().Add(time.Hour)
+	if _, err := r.register("session-a", codex, nil, false); err == nil || err.Error() != "no account is ready outside the shared cooldown" {
+		t.Fatalf("every account cooled: %v", err)
+	}
+	c := &control{out: &strings.Builder{}, router: r}
+	cleared := func(id, until string) controlResponse {
+		t.Helper()
+		out := c.out.(*strings.Builder)
+		return call(t, c, out, "clearCooldown", map[string]string{"accountId": id, "until": until})
+	}
+	if got := cleared("account-b", stale.Add(-time.Minute).UTC().Format(time.RFC3339)); !got.OK || string(got.Result) != `{"cleared":false}` {
+		t.Fatalf("cooldown recorded after the read was cleared: %+v", got)
+	}
+	if got := cleared("account-b", stale.UTC().Format(time.RFC3339)); !got.OK || string(got.Result) != `{"cleared":true}` {
+		t.Fatalf("observed cooldown not cleared: %+v", got)
+	}
+	if got := cleared("account-x", stale.UTC().Format(time.RFC3339)); got.OK {
+		t.Fatal("unknown account accepted")
+	}
+	raw, err := os.ReadFile(filepath.Join(r.dir, "auth-proxy-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved runtimeState
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, persisted := saved.Cooldowns["account-b"]; persisted {
+		t.Fatal("cleared cooldown not persisted")
+	}
+	registration, err := r.register("session-a", codex, nil, false)
+	if err != nil || registration.EffectiveAccountID != "account-b" {
+		t.Fatalf("auto session did not move to the reopened account: %+v %v", registration, err)
+	}
+	pinned := "account-a"
+	if _, err := r.register("session-b", codex, &pinned, false); err == nil {
+		t.Fatal("pinned session left its cooled account")
 	}
 }
 

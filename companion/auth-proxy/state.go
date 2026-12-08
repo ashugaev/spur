@@ -360,6 +360,26 @@ func (r *router) eligibleLocked(id string, p provider) bool {
 	return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p) && !r.state.Cooldowns[id].After(time.Now())
 }
 
+// clearCooldown ends an account cooldown early once a usage read shows headroom. until is the
+// cooldown (RFC 3339) the caller saw before that read: a quota recorded since leaves a different
+// cooldown, which stays. Reports whether a cooldown was cleared.
+func (r *router) clearCooldown(id, until string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, known := r.accounts[id]; !known {
+		return false, errors.New("unknown provider account")
+	}
+	current, cooled := r.state.Cooldowns[id]
+	if !cooled || !current.After(time.Now()) || current.UTC().Format(time.RFC3339) != until {
+		return false, nil
+	}
+	delete(r.state.Cooldowns, id)
+	if err := r.persistLocked(); err != nil {
+		return false, errors.New("could not persist cooldown")
+	}
+	return true, nil
+}
+
 func (r *router) register(sessionID string, p provider, accountID *string, change bool) (registration, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -102,6 +102,15 @@ type usageResult struct {
 	Usage []usageEntry `json:"usage"`
 }
 
+// clearCooldownParams names the cooldown the caller saw before its usage read; a different one stays.
+type clearCooldownParams struct {
+	AccountID string `json:"accountId"`
+	Until     string `json:"until"`
+}
+type clearCooldownResult struct {
+	Cleared bool `json:"cleared"`
+}
+
 // registeredCredential is what the manager holds for one account: the kind and its identity.
 type registeredCredential struct {
 	kind     string
@@ -112,10 +121,10 @@ type stateSummary struct {
 	Sessions []sessionSummary `json:"sessions"`
 }
 type resultValue interface {
-	emptyResult | registration | stateSummary | loginStatus | usageResult
+	emptyResult | registration | stateSummary | loginStatus | usageResult | clearCooldownResult
 }
 type inputValue interface {
-	*runtimeState | *controlRequest | *configureParams | *registerParams | *switchParams | *sessionParams | *loginParams | *apiKeyParams | *importParams | *accountParams | *loginInputParams | *usageParams | *emptyResult
+	*runtimeState | *controlRequest | *configureParams | *registerParams | *switchParams | *sessionParams | *loginParams | *apiKeyParams | *importParams | *accountParams | *loginInputParams | *usageParams | *clearCooldownParams | *emptyResult
 }
 
 func decode[T inputValue](raw []byte, target T) error {
@@ -251,6 +260,14 @@ func (c *control) handle(ctx context.Context, req controlRequest) {
 			c.usageBusy.Store(false)
 			reply(c, req.ID, result, nil)
 		}()
+	case "clearCooldown":
+		var p clearCooldownParams
+		err := decode(req.Params, &p)
+		var result clearCooldownResult
+		if err == nil {
+			result.Cleared, err = r.clearCooldown(p.AccountID, p.Until)
+		}
+		reply(c, req.ID, result, err)
 	case "registerSession":
 		var p registerParams
 		err := decode(req.Params, &p)
