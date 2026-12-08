@@ -1226,11 +1226,23 @@ export interface AppConfig {
 // must never treat it as a candidate regardless of age.
 export type SessionGcStatus = "completed" | "killed" | "stopped";
 
+/** Consecutive pipeline step pastes that did not reach the agent composer. */
+export interface SessionPipelineStepNotLanded {
+  attempts: number;
+  /** ISO time of the first miss in the streak. */
+  since: string;
+  /** Hash of the pane's bottom rows after the last pasted miss. */
+  fingerprint: string;
+  /** The step text or a paste placeholder was already visible at that miss. */
+  signalAtMiss: boolean;
+}
+
 export interface SessionPipelineState {
   steps: string[];
   nextStepIndex: number;
   awaitingStepIndex?: number;
   nextStepNotBefore?: string;
+  stepNotLanded?: SessionPipelineStepNotLanded;
   status: SessionPipelineStatus;
   error?: string;
 }
@@ -1599,8 +1611,11 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "pipeline"
 > {
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
+  pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;

@@ -295,6 +295,7 @@ const sendInterruptKeysToTmuxMock: Mock = vi.fn();
 const sendSensitiveMessageToTmuxMock: Mock = vi.fn();
 const sendSubmitKeyToTmuxMock: Mock = vi.fn();
 const sendMenuSelectionKeysMock: Mock = vi.fn();
+const inspectMissedPasteMock: Mock = vi.fn();
 const setTmuxSocketNameMock: Mock = vi.fn();
 const tmuxPaneDeadMock: Mock = vi.fn();
 const tmuxSessionExistsMock: Mock = vi.fn();
@@ -1032,6 +1033,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof runtimeTmuxModule>();
   return {
     PromptReadyTimeoutError: actual.PromptReadyTimeoutError,
+    PasteNotInComposerError: actual.PasteNotInComposerError,
     ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
@@ -1063,6 +1065,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     sendSensitiveMessageToTmux: sendSensitiveMessageToTmuxMock,
     sendSubmitKeyToTmux: sendSubmitKeyToTmuxMock,
     sendMenuSelectionKeys: sendMenuSelectionKeysMock,
+    inspectMissedPaste: inspectMissedPasteMock,
     tmuxPaneDead: tmuxPaneDeadMock,
     tmuxSessionExists: tmuxSessionExistsMock,
     waitForTmuxReady: waitForTmuxReadyMock,
@@ -2019,6 +2022,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   sendSensitiveMessageToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendSubmitKeyToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendMenuSelectionKeysMock.mockReset().mockResolvedValue(undefined);
+  inspectMissedPasteMock.mockReset().mockResolvedValue(null);
   tmuxPaneDeadMock.mockReset().mockResolvedValue(false);
   tmuxSessionExistsMock.mockReset().mockResolvedValue(true);
   getTmuxSessionPresenceMock.mockReset().mockImplementation(async (name, options) => ({
@@ -2377,6 +2381,7 @@ export {
   sendSensitiveMessageToTmuxMock,
   sendSubmitKeyToTmuxMock,
   sendMenuSelectionKeysMock,
+  inspectMissedPasteMock,
   tmuxPaneDeadMock,
   tmuxSessionExistsMock,
   getTmuxSessionPresenceMock,

@@ -1566,7 +1566,7 @@ function LogEntryRow({
   const serviceId = readLogDetail(entry.details, "serviceId");
   const sidecarName = readLogDetail(entry.details, "sidecarName");
   const inputKind = readLogDetail(entry.details, "inputKind");
-  const inputText = readLogDetail(entry.details, "text") ?? entry.message ?? "";
+  const inputText = entry.message ?? "";
   const inputAttachments = readLogAttachments(entry.details);
   const isStateTransition =
     entry.event === "session.state.transition" && Boolean(fromState) && Boolean(toState);
