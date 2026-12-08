@@ -137,12 +137,17 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 		requestID, _ = opts.Metadata[requestMetadata].(string)
 	}
 	a := r.requests[requestID]
-	if a == nil || !r.configured || r.fatal != nil || string(a.Binding.Session.Provider) != requestedProvider {
+	if a == nil || !r.configured || r.fatal != nil {
+		return nil, errors.New("unknown authorization scope")
+	}
+	// The SDK's multi-provider path asks for "mixed"; the admitted session fixes the provider.
+	sessionProvider := string(a.Binding.Session.Provider)
+	if requestedProvider != sessionProvider && requestedProvider != "mixed" {
 		return nil, errors.New("unknown authorization scope")
 	}
 	available := make(map[string]bool, len(auths))
 	for _, auth := range auths {
-		if auth.Provider == requestedProvider {
+		if auth.Provider == sessionProvider {
 			available[profileID(auth.ID)] = true
 		}
 	}
