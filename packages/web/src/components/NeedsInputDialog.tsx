@@ -66,17 +66,23 @@ function refusal(response: Response): SendFailure {
 
 const RETIRED_TEXT = "Answered elsewhere. Nothing was sent from here.";
 
-/** A 409 answer: "index" when the request moved to another question, else it is gone. */
-async function supersededReason(response: Response): Promise<"index" | "request"> {
+/** The daemon's `reason` on a 409 answer, undefined when the body carries none. */
+async function conflictReason(response: Response): Promise<string | undefined> {
   try {
     const body: unknown = await response.json();
-    return typeof body === "object" && body !== null && "reason" in body && body.reason === "index"
-      ? "index"
-      : "request";
+    return typeof body === "object" &&
+      body !== null &&
+      "reason" in body &&
+      typeof body.reason === "string"
+      ? body.reason
+      : undefined;
   } catch {
-    return "request";
+    return undefined;
   }
 }
+
+/** Consent 409 reasons meaning the request is gone; others leave it pending. */
+const CONSENT_GONE = new Set(["superseded", "decided", "retired"]);
 
 /**
  * Whether the request this modal opened on is gone: the live session no longer carries
@@ -528,7 +534,7 @@ function QuestionSteps({
       if (response.status === 409) {
         // Another source moved the request on: refresh, never offer a stale Retry. A moved
         // question advances through the live view; a gone request closes the modal's input.
-        if ((await supersededReason(response)) === "request") setRetired(true);
+        if ((await conflictReason(response)) !== "index") setRetired(true);
         onAnswered();
         return;
       }
@@ -952,7 +958,11 @@ function ConsentStep({
     try {
       const response = await postRequestAnswer(session.id, { challenge: request.id, decision });
       if (response.status === 409) {
-        setRetired(true);
+        // Gone: answered elsewhere. Policy or task changed: the request stays; refresh it
+        // and show the refusal.
+        const reason = await conflictReason(response);
+        if (reason !== undefined && CONSENT_GONE.has(reason)) setRetired(true);
+        else setFailed("rejected");
         onAnswered();
         return;
       }

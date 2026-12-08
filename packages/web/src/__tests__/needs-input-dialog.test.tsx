@@ -95,8 +95,8 @@ function makeSession(sessionRequest: SessionRequest | undefined): DashboardSessi
 }
 
 /** Answer route mock; each call waits for release() when gated. */
-/** 409 with the daemon's request_superseded body. */
-function superseded(reason: "request" | "index") {
+/** 409 with the daemon's request_superseded body: question reasons, or consent reject reasons. */
+function superseded(reason: string) {
   return { status: 409, body: { code: "request_superseded", reason, error: "x" } };
 }
 
@@ -582,20 +582,41 @@ describe("NeedsInputDialog consent", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("a decision superseded elsewhere shows Answered elsewhere with Close, no Approve", async () => {
-    mockAnswers([superseded("request")]);
-    const { dialog, onClose } = renderDialog(consent);
+  it.each(["superseded", "decided", "retired"])(
+    "a decision refused as %s shows Answered elsewhere with Close, no Approve",
+    async (reason) => {
+      mockAnswers([superseded(reason)]);
+      const { dialog, onClose } = renderDialog(consent);
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
 
-    expect(await within(dialog).findByRole("status")).toHaveTextContent(
-      "Answered elsewhere. Nothing was sent from here.",
-    );
-    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
-    expect(within(dialog).queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-    expect(onClose).toHaveBeenCalledOnce();
-  });
+      expect(await within(dialog).findByRole("status")).toHaveTextContent(
+        "Answered elsewhere. Nothing was sent from here.",
+      );
+      expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      expect(onClose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["policy-changed", "task-changed", "expired"])(
+    "a decision refused as %s keeps the consent open with the refusal and refreshes it",
+    async (reason) => {
+      mockAnswers([superseded(reason)]);
+      const { dialog, onAnswered, onClose } = renderDialog(consent);
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
+
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+        "Not sent. The agent did not accept the answer.",
+      );
+      expect(within(dialog).queryByText(/Answered elsewhere/)).not.toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Approve" })).toBeEnabled();
+      expect(onAnswered).toHaveBeenCalledOnce();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
 
   it("closes a consent the live session no longer carries", async () => {
     mockAnswers([]);
