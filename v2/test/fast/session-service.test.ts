@@ -25129,7 +25129,7 @@ describe("SessionService", () => {
             httpStatus: 200,
             body: JSON.stringify({
               rate_limit: {
-                secondary_window: { used_percent: usedPercent[accountId], reset_at: 1_800_000_000 },
+                secondary_window: { used_percent: usedPercent[accountId], reset_at: 4_000_000_000 },
               },
             }),
           })),
@@ -25143,11 +25143,14 @@ describe("SessionService", () => {
             expect.any(String),
             expect.objectContaining({
               event: "auth.cooldown.cleared",
-              details: { accountId: "cooled", cooldownUntil: until },
+              details: { accountId: "cooled", observedAt: expect.any(String) },
             }),
           ),
         );
-        expect(authProxyClearCooldownMock).toHaveBeenCalledExactlyOnceWith("cooled", until);
+        expect(authProxyClearCooldownMock).toHaveBeenCalledExactlyOnceWith(
+          "cooled",
+          expect.any(String),
+        );
         service.dispose();
       });
 

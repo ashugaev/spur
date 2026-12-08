@@ -102,10 +102,10 @@ type usageResult struct {
 	Usage []usageEntry `json:"usage"`
 }
 
-// clearCooldownParams names the cooldown the caller saw before its usage read; a different one stays.
+// clearCooldownParams carries the start (RFC 3339) of the usage read that showed headroom.
 type clearCooldownParams struct {
-	AccountID string `json:"accountId"`
-	Until     string `json:"until"`
+	AccountID  string `json:"accountId"`
+	ObservedAt string `json:"observedAt"`
 }
 type clearCooldownResult struct {
 	Cleared bool `json:"cleared"`
@@ -264,8 +264,12 @@ func (c *control) handle(ctx context.Context, req controlRequest) {
 		var p clearCooldownParams
 		err := decode(req.Params, &p)
 		var result clearCooldownResult
+		var observedAt time.Time
 		if err == nil {
-			result.Cleared, err = r.clearCooldown(p.AccountID, p.Until)
+			observedAt, err = time.Parse(time.RFC3339Nano, p.ObservedAt)
+		}
+		if err == nil {
+			result.Cleared, err = r.clearCooldown(p.AccountID, observedAt)
 		}
 		reply(c, req.ID, result, err)
 	case "registerSession":

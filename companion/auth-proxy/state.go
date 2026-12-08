@@ -118,6 +118,9 @@ type router struct {
 	projectMu    sync.Mutex
 	projecting   map[string]bool // API-key ids with a projection running; true when a hook arrived meanwhile
 	fatal        error
+	// quotaSeen is the last quota rejection per account in this run. A usage read spans one run, so
+	// an account absent here was last rejected before any read in flight started.
+	quotaSeen map[string]time.Time
 }
 
 func openRouter(dir string) (*router, error) {
@@ -140,7 +143,7 @@ func openRouter(dir string) (*router, error) {
 		_ = lock.Close()
 		return nil, errors.New("another auth proxy owns this data directory")
 	}
-	r := &router{ctx: context.Background(), dir: dir, lock: lock, accounts: map[string]accountInput{}, pools: map[provider]poolInput{}, requests: map[string]*admission{}, removing: map[string]bool{}, projecting: map[string]bool{}, rotations: make(chan rotation, 64)}
+	r := &router{ctx: context.Background(), dir: dir, lock: lock, accounts: map[string]accountInput{}, pools: map[provider]poolInput{}, requests: map[string]*admission{}, removing: map[string]bool{}, quotaSeen: map[string]time.Time{}, projecting: map[string]bool{}, rotations: make(chan rotation, 64)}
 	r.state = runtimeState{Schema: stateSchema, DataDir: dir, Sessions: map[string]binding{}, Cooldowns: map[string]time.Time{}, Verified: map[string]time.Time{}, Broken: map[string]time.Time{}}
 	path := filepath.Join(dir, "auth-proxy-state.json")
 	raw, err := os.ReadFile(path)
@@ -360,17 +363,17 @@ func (r *router) eligibleLocked(id string, p provider) bool {
 	return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p) && !r.state.Cooldowns[id].After(time.Now())
 }
 
-// clearCooldown ends an account cooldown early once a usage read shows headroom. until is the
-// cooldown (RFC 3339) the caller saw before that read: a quota recorded since leaves a different
-// cooldown, which stays. Reports whether a cooldown was cleared.
-func (r *router) clearCooldown(id, until string) (bool, error) {
+// clearCooldown ends an account cooldown early once a usage read started at observedAt shows
+// headroom. A quota rejection observed at or after that start keeps the cooldown, whether or not it
+// extended it. Reports whether a cooldown was cleared.
+func (r *router) clearCooldown(id string, observedAt time.Time) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, known := r.accounts[id]; !known {
 		return false, errors.New("unknown provider account")
 	}
 	current, cooled := r.state.Cooldowns[id]
-	if !cooled || !current.After(time.Now()) || current.UTC().Format(time.RFC3339) != until {
+	if !cooled || !current.After(time.Now()) || !r.quotaSeen[id].Before(observedAt) {
 		return false, nil
 	}
 	delete(r.state.Cooldowns, id)

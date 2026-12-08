@@ -149,26 +149,19 @@ func TestStateReportsActiveCooldownOnly(t *testing.T) {
 // headroom clears that cooldown, so an auto session moves to the account instead of failing.
 func TestClearCooldownReopensAccountForAutoSession(t *testing.T) {
 	r := testRouter(t)
-	stale := time.Now().Add(6 * 24 * time.Hour)
+	// Cooldowns loaded from a saved state carry no rejection time of this run.
 	r.state.Cooldowns["account-a"] = time.Now().Add(36 * time.Hour)
-	r.state.Cooldowns["account-b"] = stale
+	r.state.Cooldowns["account-b"] = time.Now().Add(6 * 24 * time.Hour)
 	r.state.Cooldowns["account-c"] = time.Now().Add(time.Hour)
 	if _, err := r.register("session-a", codex, nil, false); err == nil || err.Error() != "no account is ready outside the shared cooldown" {
 		t.Fatalf("every account cooled: %v", err)
 	}
 	c := &control{out: &strings.Builder{}, router: r}
-	cleared := func(id, until string) controlResponse {
-		t.Helper()
-		out := c.out.(*strings.Builder)
-		return call(t, c, out, "clearCooldown", map[string]string{"accountId": id, "until": until})
-	}
-	if got := cleared("account-b", stale.Add(-time.Minute).UTC().Format(time.RFC3339)); !got.OK || string(got.Result) != `{"cleared":false}` {
-		t.Fatalf("cooldown recorded after the read was cleared: %+v", got)
-	}
-	if got := cleared("account-b", stale.UTC().Format(time.RFC3339)); !got.OK || string(got.Result) != `{"cleared":true}` {
+	observedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	if got := clearCooldownCall(t, c, "account-b", observedAt); !got.OK || string(got.Result) != `{"cleared":true}` {
 		t.Fatalf("observed cooldown not cleared: %+v", got)
 	}
-	if got := cleared("account-x", stale.UTC().Format(time.RFC3339)); got.OK {
+	if got := clearCooldownCall(t, c, "account-x", observedAt); got.OK {
 		t.Fatal("unknown account accepted")
 	}
 	raw, err := os.ReadFile(filepath.Join(r.dir, "auth-proxy-state.json"))
@@ -190,6 +183,39 @@ func TestClearCooldownReopensAccountForAutoSession(t *testing.T) {
 	if _, err := r.register("session-b", codex, &pinned, false); err == nil {
 		t.Fatal("pinned session left its cooled account")
 	}
+}
+
+// A rejection after the usage read started wins over that read, even when it lands in the same
+// second as the stored cooldown or carries a shorter Retry-After that leaves the cooldown as is.
+func TestClearCooldownKeepsRejectionSeenDuringUsageRead(t *testing.T) {
+	r := testRouter(t)
+	c := &control{out: &strings.Builder{}, router: r}
+	reject := func(id string, retryAfter time.Duration) {
+		r.OnResult(context.Background(), coreauth.Result{AuthID: authFileID(id), Error: &coreauth.Error{HTTPStatus: 429}, RetryAfter: &retryAfter})
+	}
+	reject("account-a", 6*24*time.Hour)
+	reject("account-b", time.Hour)
+	observedAt := time.Now()
+	stored := r.state.Cooldowns["account-a"]
+	reject("account-a", time.Minute) // shorter: the stored cooldown stays
+	reject("account-b", time.Hour)   // same second: the cooldown moves by under a second
+	if !r.state.Cooldowns["account-a"].Equal(stored) {
+		t.Fatal("shorter Retry-After replaced the cooldown")
+	}
+	for _, id := range []string{"account-a", "account-b"} {
+		if got := clearCooldownCall(t, c, id, observedAt.UTC().Format(time.RFC3339Nano)); !got.OK || string(got.Result) != `{"cleared":false}` {
+			t.Errorf("%s: rejection during the usage read was cleared: %+v", id, got)
+		}
+	}
+	later := time.Now().UTC().Format(time.RFC3339Nano)
+	if got := clearCooldownCall(t, c, "account-a", later); string(got.Result) != `{"cleared":true}` {
+		t.Fatalf("read started after the last rejection did not clear: %+v", got)
+	}
+}
+
+func clearCooldownCall(t *testing.T, c *control, id, observedAt string) controlResponse {
+	t.Helper()
+	return call(t, c, c.out.(*strings.Builder), "clearCooldown", map[string]string{"accountId": id, "observedAt": observedAt})
 }
 
 func TestAccountRemovalBlocksRacingAdmission(t *testing.T) {

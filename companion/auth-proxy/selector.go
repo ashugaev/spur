@@ -262,8 +262,10 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		if result.RetryAfter != nil && *result.RetryAfter > 0 {
 			duration = *result.RetryAfter
 		}
-		until := time.Now().Add(duration)
+		now := time.Now()
+		until := now.Add(duration)
 		id := profileID(result.AuthID)
+		r.quotaSeen[id] = now
 		if until.After(r.state.Cooldowns[id]) {
 			r.state.Cooldowns[id] = until
 			changed = true

@@ -178,7 +178,7 @@ describe("authorization proxy private control", () => {
       {
         id: expect.any(Number),
         method: "clearCooldown",
-        params: { accountId: "a", until: "2026-12-14T08:53:15Z" },
+        params: { accountId: "a", observedAt: "2026-12-14T08:53:15Z" },
       },
     ]);
   });
