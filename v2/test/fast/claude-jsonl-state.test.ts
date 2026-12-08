@@ -599,6 +599,24 @@ describe("pendingClaudeMenu", () => {
     });
   });
 
+  it("carries trimmed option descriptions capped at 120 characters", () => {
+    const menu = pendingClaudeMenu([
+      ask({
+        ...single,
+        options: [
+          { label: "Yes", description: "  ship it  " },
+          { label: "Later", description: "x".repeat(130) },
+          { label: "No", description: "   " },
+        ],
+      }),
+    ]);
+    expect(menu?.options).toEqual([
+      { text: "Yes", index: 0, description: "ship it" },
+      { text: "Later", index: 1, description: "x".repeat(120) },
+      { text: "No", index: 2 },
+    ]);
+  });
+
   it("offers no menu for multi-select, two questions, or nine options", () => {
     expect(pendingClaudeMenu([ask({ ...single, multiSelect: true })])).toBeUndefined();
     expect(pendingClaudeMenu([ask(single, [single, single])])).toBeUndefined();

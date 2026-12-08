@@ -306,6 +306,12 @@ describe("session slots", () => {
       '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deploy now?" --option "Yes=deploy"',
     );
     expect(prompt).toContain("--request-interface-approval <manifest.json>");
+    expect(prompt).toContain(
+      "Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.",
+    );
+    expect(prompt).toContain(
+      "Each --option, --option-desc, --multi and --image binds to the preceding --question. The answers arrive together as one user message after the last.",
+    );
     expect(withSessionSlotInstructions(prompt)).toBe(prompt);
   });
 

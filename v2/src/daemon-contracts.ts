@@ -88,7 +88,7 @@ const storeLimit = field("limit", "integer 1..500", "Page size.", false, 100);
 const pageSummaryResponse =
   'PageSummary {id,title,icon?,agent,path,url,source?:{path:string},sync?:{state:"pending"|"syncing"|"synced"|"error",root?:string,lastSyncedAt?:string,error?:string}}. Sync appears only for sourced Pages; lastSyncedAt is the last successful reconciliation ISO time and is retained on errors; error appears only in error state.';
 const taskStatusResponse =
-  'TaskStatusView {revision:number,state?:"completed"|"needs_input",request?:{id:string,question:string,options:{text:string,value:string}[],images:string[]}}. Revision is a nonnegative safe integer (0 on legacy records); state and request are present only for a current running launch and revision. Clearing omits state; runtime and artifacts remain.';
+  'TaskStatusView {revision:number,state?:"completed"|"needs_input",request?:{id:string,askedAt:string,questions:{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[],answers:({kind:"option",value:string}|{kind:"options",values:string[]}|{kind:"text",text:string})[]}}. answers.length is the current question index. Revision is a nonnegative safe integer (0 on legacy records); state and request are present only for a current running launch and revision. Clearing omits state; runtime and artifacts remain.';
 const storeTooLarge: ContractResponse = {
   status: 413,
   contentType: "application/json",
@@ -339,24 +339,14 @@ const requestBodies = {
       true,
     ),
     field(
-      "question",
-      "string",
-      "needs_input only; trimmed 1..500 characters a human answers. An identical re-declare keeps the request id.",
-    ),
-    field(
-      "options",
-      "{text:string,value:string}[]",
-      "Requires question; at most 8, unique trimmed text 1..64, value 1..200.",
-    ),
-    field(
-      "images",
-      "string[]",
-      "Requires question; at most 10 artifact-relative ids of PNG/JPEG/WebP session artifacts, 10000000 bytes total.",
+      "questions",
+      "{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[]",
+      "needs_input only; 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
     ),
     field(
       "interfaceManifest",
       '{version:1,repository:string,baseBranch:string,surfaces:{kind:"UI"|"CLI"|"config"|"API"|"prompt"|"workflow",id:string,before:string[],after:string[],constraints:string[]}[]}',
-      "Requires question, excludes options: the request becomes interface consent; question is its summary, cut to 300 characters. Repository/base/branch must match review policy. A pending request for the same manifest keeps its challenge.",
+      "Requires exactly one question without options: the request becomes interface consent; the question is its summary, cut to 300 characters. Repository/base/branch must match review policy. A pending request for the same manifest keeps its challenge.",
     ),
   ]),
   snapshot: body("WriteSnapshotRequest", [
@@ -1257,8 +1247,18 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           ),
           field("menuId", "string", "request.id of kind menu; stale id returns 409."),
           field("requestId", "string", "request.id of kind question; stale id returns 409."),
-          field("value", "string", "One of request.options values."),
-          field("text", "string", "Free-text answer, trimmed 1..4000 characters."),
+          field(
+            "questionIndex",
+            "nonnegative integer",
+            "With requestId: request.current; another index returns 409 (reason index).",
+          ),
+          field("value", "string", "Single-choice question: one of its option values."),
+          field("values", "string[]", "multiSelect question: 1..n unique option values of it."),
+          field(
+            "text",
+            "string",
+            "Free-text answer to any question, trimmed 1..4000 characters; on a choice question it reads as Other.",
+          ),
           field(
             "challenge",
             "string",
@@ -1269,14 +1269,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         [
           "{optionIndex}",
           "{menuId,optionIndex}",
-          "{requestId,value}",
-          "{requestId,text}",
+          "{requestId,questionIndex,value}",
+          "{requestId,questionIndex,values}",
+          "{requestId,questionIndex,text}",
           "{challenge,decision}",
         ],
       ),
       examples: [
         { body: { optionIndex: 0 } },
-        { body: { requestId: "3f1c", value: "yes" } },
+        { body: { requestId: "3f1c", questionIndex: 0, value: "yes" } },
         { body: { challenge: "9a2e", decision: "approved" } },
       ],
     },

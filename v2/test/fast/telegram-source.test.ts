@@ -82,7 +82,7 @@ vi.mock("@grammyjs/runner", () => ({
   run: runMock,
 }));
 
-const { parseTelegramCommand, telegramSourceModule, wrapTelegramSpawnPrompt } =
+const { parseTelegramCommand, telegramSourceModule, typedRequestAnswer, wrapTelegramSpawnPrompt } =
   await import("../../src/event-sources/telegram.js");
 const { Api, Context } = await vi.importActual<typeof Grammy>("grammy");
 
@@ -468,7 +468,7 @@ describe("wrapTelegramSpawnPrompt", () => {
       "",
       "Source: telegram. The requester only sees messages you send with:",
       '"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"',
-      'Offer choices with `--button <label>` or `--button <label>=<value>`, repeatable: "$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me". A click arrives as an ordinary user message carrying the value. Prefer buttons when the answer is one pick from a few options. Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.',
+      'Ask questions with "$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>" [--option <label[=value]>]...; repeat --question to batch them, answers arrive together as one message. Never use native question tools. Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.',
       "Your terminal output is invisible to them. Reply when you need input and when the task completes, with a short result summary.",
     ].join("\n");
     expect(wrapTelegramSpawnPrompt("fix the sidecar")).toBe(`fix the sidecar${suffix}`);
@@ -994,7 +994,10 @@ describe("telegramSourceModule", () => {
       reply_markup: { inline_keyboard: [[{ text, callback_data: `spur_choice:${token}` }]] },
     });
 
-    type Binding = Pick<TelegramChoice, "interfaceConsent" | "requestId" | "menu">;
+    type Binding = Pick<
+      TelegramChoice,
+      "interfaceConsent" | "requestId" | "questionIndex" | "menu"
+    >;
 
     /** One request-bound offer in topic 370; answerRequest is the daemon's answer path. */
     async function requestFixture(
@@ -1093,7 +1096,9 @@ describe("telegramSourceModule", () => {
       await bot.emitCallback(
         click(
           "tok-yes",
-          offer([{ token: "tok-yes", text: "Yes", value: "yes", requestId: "req-1" }]),
+          offer([
+            { token: "tok-yes", text: "Yes", value: "yes", requestId: "req-1", questionIndex: 1 },
+          ]),
         ),
       );
       await bot.emitCallback(
@@ -1111,7 +1116,7 @@ describe("telegramSourceModule", () => {
       );
 
       expect(answerRequest.mock.calls).toEqual([
-        ["api-1", { kind: "option", requestId: "req-1", value: "yes" }],
+        ["api-1", { kind: "option", requestId: "req-1", questionIndex: 1, value: "yes" }],
         ["api-1", { kind: "menu", menuId: "tu_1", optionIndex: 1 }],
       ]);
       expect(emit).not.toHaveBeenCalled();
@@ -1134,7 +1139,9 @@ describe("telegramSourceModule", () => {
         );
         const ctx = click(
           "tok-yes",
-          offer([{ token: "tok-yes", text: "Yes", value: "yes", requestId: "req-1" }]),
+          offer([
+            { token: "tok-yes", text: "Yes", value: "yes", requestId: "req-1", questionIndex: 1 },
+          ]),
         );
 
         await bot.emitCallback(ctx);
@@ -4072,14 +4079,26 @@ describe("telegramSourceModule", () => {
     expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, expected);
   });
 
+  const pendingRequest = {
+    id: "req-1",
+    questionIndex: 1,
+    questionCount: 2,
+    optionValues: ["web", "cli", "api"],
+    multiSelect: false,
+  };
+
   it("answers a pending question with a typed reply and posts no placeholder", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
-    const listSessions = vi
-      .fn()
-      .mockResolvedValue([
-        { id: "api-1", project: "api", agent: "codex", state: "needs_input", requestId: "req-1" },
-      ]);
+    const listSessions = vi.fn().mockResolvedValue([
+      {
+        id: "api-1",
+        project: "api",
+        agent: "codex",
+        state: "needs_input",
+        request: pendingRequest,
+      },
+    ]);
     const answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {});
     const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
       listSessions,
@@ -4094,6 +4113,7 @@ describe("telegramSourceModule", () => {
     expect(answerRequest).toHaveBeenCalledWith("api-1", {
       kind: "text",
       requestId: "req-1",
+      questionIndex: 1,
       text: "ship it",
     });
     expect(textCtx.api.editMessageText).toHaveBeenCalledWith(-1001, 77, "Answer sent.");
@@ -4104,11 +4124,15 @@ describe("telegramSourceModule", () => {
   it("never asks for a resend when the ack fails after a delivered typed answer", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
-    const listSessions = vi
-      .fn()
-      .mockResolvedValue([
-        { id: "api-1", project: "api", agent: "codex", state: "needs_input", requestId: "req-1" },
-      ]);
+    const listSessions = vi.fn().mockResolvedValue([
+      {
+        id: "api-1",
+        project: "api",
+        agent: "codex",
+        state: "needs_input",
+        request: pendingRequest,
+      },
+    ]);
     const answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {});
     const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
       listSessions,
@@ -4134,7 +4158,7 @@ describe("telegramSourceModule", () => {
     const listSessions = vi
       .fn()
       .mockResolvedValue([
-        { id: "api-1", project: "api", agent: "codex", state: "waiting", requestId: "req-1" },
+        { id: "api-1", project: "api", agent: "codex", state: "waiting", request: pendingRequest },
       ]);
     const answerRequest = vi.fn(async () => {
       throw new RequestSupersededError("gone");
@@ -4153,6 +4177,91 @@ describe("telegramSourceModule", () => {
       expect.objectContaining({ sessionId: "api-1", text: "ship it" }),
     );
   });
+
+  it("points a typed reply at the current question when another source moved the request on", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const listSessions = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          id: "api-1",
+          project: "api",
+          agent: "codex",
+          state: "needs_input",
+          request: pendingRequest,
+        },
+      ])
+      .mockResolvedValue([
+        {
+          id: "api-1",
+          project: "api",
+          agent: "codex",
+          state: "needs_input",
+          request: { ...pendingRequest, questionIndex: 1, questionCount: 3 },
+        },
+      ]);
+    const answerRequest = vi.fn(async () => {
+      throw new RequestSupersededError("Question 2/3 is current", "index");
+    });
+    const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      listSessions,
+      answerRequest,
+    });
+    await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+    listSessions.mockResolvedValueOnce([
+      {
+        id: "api-1",
+        project: "api",
+        agent: "codex",
+        state: "needs_input",
+        request: { ...pendingRequest, questionIndex: 0, questionCount: 3 },
+      },
+    ]);
+    const textCtx = telegramContext({ text: "ship it" });
+
+    await required(bot).emitText(textCtx);
+
+    expect(answerRequest).toHaveBeenCalledOnce();
+    expect(textCtx.reply).toHaveBeenCalledWith("Answer Question 2/3");
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the posted-question marker when an ordinary message rewrites the reply target", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot } = await startSource(dataDir);
+    await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+    await required(bot).emitText(telegramContext({ text: "first" }));
+    const target = readTelegramReplyTarget(dataDir, "api-1");
+    if (!target) throw new Error("missing reply target");
+    const { updatedAt: _updatedAt, ...rest } = target;
+    writeTelegramReplyTarget(dataDir, { ...rest, lastPostedQuestion: "req-1:0" });
+
+    await required(bot).emitText(telegramContext({ text: "second" }));
+
+    expect(readTelegramReplyTarget(dataDir, "api-1")?.lastPostedQuestion).toBe("req-1:0");
+  });
+
+  it.each([
+    [true, "1,3", { kind: "options", values: ["web", "api"] }],
+    [true, "1 3", { kind: "options", values: ["web", "api"] }],
+    [true, "3, 1, 3", { kind: "options", values: ["api", "web"] }],
+    [false, "2", { kind: "option", value: "cli" }],
+    [false, "1,2", { kind: "text", text: "1,2" }],
+    [true, "0", { kind: "text", text: "0" }],
+    [true, "9", { kind: "text", text: "9" }],
+    [false, "2 apples", { kind: "text", text: "2 apples" }],
+  ] as const)(
+    "reads a typed reply on multiSelect=%s %j as an answer",
+    (multiSelect, text, answer) => {
+      expect(typedRequestAnswer({ ...pendingRequest, multiSelect }, text)).toEqual({
+        requestId: "req-1",
+        questionIndex: 1,
+        ...answer,
+      });
+    },
+  );
 
   it("keeps the canonical placeholder when a foreign-chat reply is redirected", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");

@@ -20,6 +20,7 @@ import {
   readSessionArtifactMock,
   readTelegramReplyTargetMock,
   resetSessionServiceHarness,
+  retireTelegramRequestChoicesMock,
   runningSession,
   sendMenuSelectionKeysMock,
   sendMessageToTmuxMock,
@@ -33,7 +34,7 @@ import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
 import type { TelegramPhoto } from "../../src/telegram-source-state.js";
-import type { SessionView } from "../../src/types.js";
+import type { SessionRecord, SessionView } from "../../src/types.js";
 
 const CODEX_DIALOG = [
   'Allow the docs MCP server to run tool "search"?',
@@ -50,14 +51,36 @@ async function createService() {
   });
 }
 
-const declaration = {
-  state: "needs_input" as const,
-  revision: 0,
-  agentLaunchId: "launch-a",
+const deployQuestion = {
   question: "Deploy now?",
   options: [
     { text: "Yes", value: "deploy" },
     { text: "Later", value: "wait" },
+  ],
+  images: [] as string[],
+};
+
+const declaration = {
+  state: "needs_input" as const,
+  revision: 0,
+  agentLaunchId: "launch-a",
+  questions: [deployQuestion],
+};
+
+// Two questions: a single choice, then a multi-select.
+const twoQuestions = {
+  ...declaration,
+  questions: [
+    deployQuestion,
+    {
+      question: "Which targets?",
+      multiSelect: true as const,
+      options: [
+        { text: "Web", value: "web" },
+        { text: "CLI", value: "cli" },
+      ],
+      images: [] as string[],
+    },
   ],
 };
 
@@ -131,30 +154,45 @@ describe("SessionService requests", () => {
   });
 
   describe("declared question", () => {
-    it("shows on the view and keeps its id on an identical re-declare", async () => {
+    it("shows on the view and keeps its id, askedAt and answers on an identical re-declare", async () => {
       createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
       const service = await createService();
       try {
-        const first = await service.writeTaskStatus("api-1", declaration);
+        const first = await service.writeTaskStatus("api-1", twoQuestions);
         const view = await service.get("api-1");
         expect(view.request).toEqual({
           kind: "question",
           id: first.request?.id,
-          question: "Deploy now?",
-          options: declaration.options,
-          images: [],
+          askedAt: "2026-03-18T10:05:00.000Z",
+          questions: twoQuestions.questions,
+          answers: [],
+          current: 0,
         });
+        vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: first.request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
         const again = await service.writeTaskStatus("api-1", {
-          ...declaration,
+          ...twoQuestions,
           revision: first.revision,
         });
-        expect(again.request?.id).toBe(first.request?.id);
+        expect(again.request).toMatchObject({
+          id: first.request?.id,
+          askedAt: "2026-03-18T10:05:00.000Z",
+          answers: [{ kind: "option", value: "deploy" }],
+        });
         const changed = await service.writeTaskStatus("api-1", {
           ...declaration,
           revision: again.revision,
-          question: "Deploy to staging?",
+          questions: [{ ...deployQuestion, question: "Deploy to staging?" }],
         });
         expect(changed.request?.id).not.toBe(first.request?.id);
+        expect(changed.request?.askedAt).toBe("2026-03-18T10:05:01.000Z");
+        expect(changed.request?.answers).toEqual([]);
       } finally {
         service.dispose();
       }
@@ -165,17 +203,17 @@ describe("SessionService requests", () => {
       const service = await createService();
       try {
         const { request } = await service.writeTaskStatus("api-1", declaration);
-        const requestId = request?.id ?? "";
+        const at = { requestId: request?.id ?? "", questionIndex: 0 };
         const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
         const events: SessionAttentionEvent[] = [];
         service.attentionEvents.subscribe((event) => events.push(event));
 
         await expect(
-          service.answerRequest("api-1", { kind: "option", requestId, value: "nope" }),
+          service.answerRequest("api-1", { ...at, kind: "option", value: "nope" }),
         ).rejects.toMatchObject({ statusCode: 400, code: "invalid_answer" });
         const answers = await Promise.allSettled([
-          service.answerRequest("api-1", { kind: "option", requestId, value: "deploy" }),
-          service.answerRequest("api-1", { kind: "text", requestId, text: "ship it" }),
+          service.answerRequest("api-1", { ...at, kind: "option", value: "deploy" }),
+          service.answerRequest("api-1", { ...at, kind: "text", text: "ship it" }),
         ]);
 
         expect(answers.map((answer) => answer.status).sort()).toEqual(["fulfilled", "rejected"]);
@@ -184,10 +222,178 @@ describe("SessionService requests", () => {
         });
         expect(send).toHaveBeenCalledOnce();
         expect(send.mock.calls[0]?.[1].message).toMatch(
-          /^Answer to your question: Deploy now\?\n(deploy|ship it)$/,
+          /^Answers to your questions:\n1\. Deploy now\?\n(deploy|Other: ship it)$/,
         );
-        expect(events).toEqual([{ kind: "request_answered", sessionId: "api-1", requestId }]);
+        expect(events).toEqual([
+          { kind: "request_answered", sessionId: "api-1", requestId: at.requestId },
+        ]);
         expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("S10: advances through questions and delivers every answer once after the last", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+        const requestId = request?.id ?? "";
+        const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        const events: SessionAttentionEvent[] = [];
+        service.attentionEvents.subscribe((event) => events.push(event));
+
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId,
+          questionIndex: 0,
+          value: "wait",
+        });
+        expect(send).not.toHaveBeenCalled();
+        expect(events).toEqual([
+          { kind: "request_progress", sessionId: "api-1", requestId, questionIndex: 0 },
+        ]);
+        expect((await service.get("api-1")).request).toMatchObject({
+          id: requestId,
+          current: 1,
+          answers: [{ kind: "option", value: "wait" }],
+        });
+        // S10b: the answered index is stale now.
+        await expect(
+          service.answerRequest("api-1", {
+            kind: "option",
+            requestId,
+            questionIndex: 0,
+            value: "deploy",
+          }),
+        ).rejects.toMatchObject({ statusCode: 409, reason: "index" });
+        // A multi-select takes values, not one value.
+        await expect(
+          service.answerRequest("api-1", {
+            kind: "option",
+            requestId,
+            questionIndex: 1,
+            value: "web",
+          }),
+        ).rejects.toMatchObject({ statusCode: 400 });
+
+        // S10c: racing final answers deliver once.
+        const finals = await Promise.allSettled([
+          service.answerRequest("api-1", {
+            kind: "options",
+            requestId,
+            questionIndex: 1,
+            values: ["cli", "web"],
+          }),
+          service.answerRequest("api-1", {
+            kind: "text",
+            requestId,
+            questionIndex: 1,
+            text: "mobile",
+          }),
+        ]);
+        expect(finals.map((answer) => answer.status).sort()).toEqual(["fulfilled", "rejected"]);
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0]?.[1].message).toMatch(
+          /^Answers to your questions:\n1\. Deploy now\?\nwait\n2\. Which targets\?\n(cli, web|Other: mobile)$/,
+        );
+        expect(events.at(-1)).toEqual({ kind: "request_answered", sessionId: "api-1", requestId });
+        expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
+  describe("partial answers retired by another delivery", () => {
+    let store: Map<string, SessionRecord>;
+    async function answeredFirst() {
+      store = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+      await service.answerRequest("api-1", {
+        kind: "option",
+        requestId: request?.id ?? "",
+        questionIndex: 0,
+        value: "deploy",
+      });
+      return service;
+    }
+
+    it("S12/S12c: a direct send carries the answers block ahead of its text", async () => {
+      const service = await answeredFirst();
+      try {
+        await service.send("api-1", { message: "CI failed on main", queue: false });
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
+          [
+            "Answers to your questions:",
+            "1. Deploy now?",
+            "deploy",
+            "2. Which targets?",
+            "(unanswered)",
+            "",
+            "CI failed on main",
+          ].join("\n"),
+        ]);
+        expect((await service.get("api-1")).request).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("S12b: without answers the delivered text is unchanged", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const service = await createService();
+      try {
+        await service.writeTaskStatus("api-1", twoQuestions);
+        await service.send("api-1", { message: "CI failed on main", queue: false });
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
+          "CI failed on main",
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("a flushed queued message leaves the answers it retires next in the queue", async () => {
+      store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          queuedMessages: { messages: ["flush me", "held"], awaitingPrompt: true },
+        }),
+      );
+      const service = await createService();
+      try {
+        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        await service.flushQueuedMessage("api-1", "flush me");
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["flush me"]);
+        expect(store.get("api-1")?.queuedMessages?.messages).toEqual([
+          expect.stringMatching(/^Answers to your questions:\n[\s\S]*\(unanswered\)$/),
+          "held",
+        ]);
+        expect(store.get("api-1")?.taskStatus).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("a queued message carries the answers it retires", async () => {
+      const service = await answeredFirst();
+      try {
+        mockClaudeJsonlState("working");
+        await service.send("api-1", { message: "CI failed on main", queue: true });
+        expect(store.get("api-1")?.queuedMessages?.messages).toEqual([
+          expect.stringMatching(
+            /^Answers to your questions:\n[\s\S]*\(unanswered\)\n\nCI failed on main$/,
+          ),
+        ]);
+        expect(store.get("api-1")?.taskStatus).toBeUndefined();
       } finally {
         service.dispose();
       }
@@ -243,7 +449,7 @@ describe("SessionService requests", () => {
       state: "needs_input" as const,
       revision: 0,
       agentLaunchId: "launch-a",
-      question: "Approve run --dry-run?",
+      questions: [{ question: "Approve run --dry-run?", options: [], images: [] }],
       interfaceManifest: {
         version: 1,
         repository: "owner/repo",
@@ -354,6 +560,101 @@ describe("SessionService requests", () => {
     });
   });
 
+  describe("Telegram questions, one at a time", () => {
+    const firstPost = ["Question 1/2", "", "Deploy now?", "", "1. Yes", "2. Later"].join("\n");
+    const secondPost = ["Question 2/2", "", "Which targets?", "", "1. Web", "2. CLI"].join("\n");
+
+    it("S10/S10d/S10f: posts the current question, the next after an answer, never twice", async () => {
+      const service = await telegramService();
+      try {
+        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe(firstPost);
+        expect(sendTelegramReplyMock.mock.calls[0]?.[3]).toMatchObject({
+          buttons: [
+            expect.objectContaining({ text: "Yes" }),
+            expect.objectContaining({ text: "Later" }),
+          ],
+        });
+        expect(readTelegramReplyTargetMock()).toMatchObject({
+          lastPostedQuestion: `${request?.id}:0`,
+        });
+
+        // Q1 answered by one source (a Telegram click), Q2 by another (HTTP).
+        vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2));
+        expect(retireTelegramRequestChoicesMock).toHaveBeenCalledWith(
+          TEST_DATA_DIR,
+          "api",
+          "agentChat",
+          "api-1",
+          request?.id,
+          0,
+        );
+        expect(sendTelegramReplyMock.mock.calls[1]?.[2]).toBe(secondPost);
+        // A multi-select is answered by typing numbers: no buttons.
+        expect(sendTelegramReplyMock.mock.calls[1]?.[3]).not.toHaveProperty("buttons");
+
+        await advanceTicks(3);
+        expect(sendTelegramReplyMock).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("posts a question once when two posts race", async () => {
+      const service = await telegramService();
+      try {
+        await service.writeTaskStatus("api-1", twoQuestions);
+        const post = (
+          service as unknown as { postTelegramQuestion(sessionId: string): Promise<void> }
+        ).postTelegramQuestion.bind(service);
+        await Promise.all([post("api-1"), post("api-1")]);
+        expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("S10e: after a restart between an answer and its post, the next question posts once", async () => {
+      const store = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const first = await createService();
+      const { request } = await first.writeTaskStatus("api-1", twoQuestions);
+      vi.spyOn(first, "send").mockResolvedValue({} as SessionView);
+      await first.answerRequest("api-1", {
+        kind: "option",
+        requestId: request?.id ?? "",
+        questionIndex: 0,
+        value: "wait",
+      });
+      first.dispose();
+      const recorded = store.get("api-1");
+      const service = await telegramService();
+      try {
+        // telegramService() reset the store: put the answered request back.
+        createSessionStore({ ...(recorded as SessionRecord) });
+        readTelegramReplyTargetMock.mockReturnValue({
+          ...readTelegramReplyTargetMock(),
+          lastPostedQuestion: `${request?.id}:0`,
+        });
+        await advanceTicks(1);
+        await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
+        expect(sendTelegramReplyMock.mock.calls[0]?.[2]).toBe(secondPost);
+        await advanceTicks(3);
+        expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
   describe("Telegram request notice", () => {
     it("posts photos in declared order once and never resends after a partial failure", async () => {
       const dir = await useRealArtifacts();
@@ -364,7 +665,10 @@ describe("SessionService requests", () => {
         sendTelegramReplyMock.mockRejectedValueOnce(
           new Error("Telegram reply failed after 2 photo(s) were sent; resend the text"),
         );
-        await service.writeTaskStatus("api-1", { ...declaration, images: ["b.png", "a.png"] });
+        await service.writeTaskStatus("api-1", {
+          ...declaration,
+          questions: [{ ...deployQuestion, images: ["b.png", "a.png"] }],
+        });
         await advanceTicks(1);
         await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledTimes(1));
         expect(noticeImages()).toEqual(["b.png", "a.png"]);
@@ -387,7 +691,10 @@ describe("SessionService requests", () => {
       writeFileSync(join(dir, "a.png"), png(10, 10));
       const service = await telegramService();
       try {
-        await service.writeTaskStatus("api-1", { ...declaration, images: ["a.png"] });
+        await service.writeTaskStatus("api-1", {
+          ...declaration,
+          questions: [{ ...deployQuestion, images: ["a.png"] }],
+        });
         const outside = join(TEST_DATA_DIR, "outside.png");
         writeFileSync(outside, png(10, 10));
         rmSync(join(dir, "a.png"));

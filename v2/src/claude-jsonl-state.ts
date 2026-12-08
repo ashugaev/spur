@@ -2,6 +2,7 @@ import { open, readFile, stat } from "node:fs/promises";
 import { createHash, type Hash } from "node:crypto";
 import { SCAN_CHUNK_BYTES, scanJsonlLines } from "./jsonl-scan.js";
 import { isSpurToolCommand } from "./snapshots.js";
+import { menuOptionDescription } from "./session-request.js";
 import type { SessionState, TranscriptEntry } from "./types.js";
 import type { ProviderTokenUsageSample } from "./token-usage.js";
 import { findLatestSessionFile, sessionFileForId } from "./agents/claude.js";
@@ -443,7 +444,7 @@ export interface ClaudePendingMenu {
   /** The AskUserQuestion tool_use id. */
   id: string;
   question: string;
-  options: { text: string; index: number }[];
+  options: { text: string; index: number; description?: string }[];
 }
 
 const MAX_MENU_OPTIONS = 8;
@@ -461,7 +462,11 @@ function pendingMenuOf(tool: Record<string, unknown>): ClaudePendingMenu | undef
   return {
     id,
     question,
-    options: only.options.map((option) => ({ text: option.label.trim(), index: option.index })),
+    options: only.options.map((option) => ({
+      text: option.label.trim(),
+      index: option.index,
+      ...(option.description ? { description: option.description } : {}),
+    })),
   };
 }
 
@@ -977,6 +982,7 @@ export async function readClaudeJsonlState(
 interface ClaudeQuestionOption {
   label: string;
   index: number;
+  description?: string;
 }
 
 interface ClaudeQuestion {
@@ -999,15 +1005,18 @@ function extractAskUserQuestions(input: unknown): ClaudeQuestion[] {
     const prompt = typeof q["question"] === "string" ? q["question"] : "";
     const optionsValue = q["options"];
     const options = Array.isArray(optionsValue)
-      ? optionsValue.map((option, index) => ({
-          label:
-            typeof option === "object" &&
-            option !== null &&
-            typeof (option as Record<string, unknown>)["label"] === "string"
-              ? ((option as Record<string, unknown>)["label"] as string)
-              : "",
-          index,
-        }))
+      ? optionsValue.map((option, index) => {
+          const record =
+            typeof option === "object" && option !== null
+              ? (option as Record<string, unknown>)
+              : {};
+          const description = menuOptionDescription(record["description"]);
+          return {
+            label: typeof record["label"] === "string" ? record["label"] : "",
+            index,
+            ...(description ? { description } : {}),
+          };
+        })
       : undefined;
     const multiSelect = typeof q["multiSelect"] === "boolean" ? q["multiSelect"] : undefined;
     questions.push({

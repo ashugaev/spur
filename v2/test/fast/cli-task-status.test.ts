@@ -116,15 +116,78 @@ describe("task-status CLI", () => {
         state: "needs_input",
         revision: 3,
         agentLaunchId: "launch-a",
-        question: "Ship it?",
-        options: [
-          { text: "Yes", value: "yes" },
-          { text: "Later", value: "Later" },
+        questions: [
+          {
+            question: "Ship it?",
+            options: [
+              { text: "Yes", value: "yes" },
+              { text: "Later", value: "Later" },
+            ],
+            images: ["shots/a.png"],
+          },
         ],
-        images: ["shots/a.png"],
       },
       "/tmp/task-status.yaml",
     );
+  });
+
+  it("binds each --option, --option-desc, --multi and --image to the preceding --question", async () => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    vi.stubEnv("SPUR_SESSION_ARTIFACTS_DIR", "/tmp/artifacts/api-1");
+    postJsonMock.mockResolvedValue({ revision: 3, state: "needs_input" });
+    await run(
+      "needs_input",
+      "--revision",
+      "3",
+      "--question",
+      "Which targets?",
+      "--multi",
+      "--option",
+      "Web=web",
+      "--option-desc",
+      "Next.js UI",
+      "--option",
+      "CLI=cli",
+      "--question",
+      "Ship it?",
+      "--image",
+      "/tmp/artifacts/api-1/b.png",
+      "--option",
+      "Yes",
+    );
+    expect(postJsonMock.mock.calls[0]?.[2]).toMatchObject({
+      questions: [
+        {
+          question: "Which targets?",
+          multiSelect: true,
+          options: [
+            { text: "Web", value: "web", description: "Next.js UI" },
+            { text: "CLI", value: "cli" },
+          ],
+          images: [],
+        },
+        { question: "Ship it?", options: [{ text: "Yes", value: "Yes" }], images: ["b.png"] },
+      ],
+    });
+  });
+
+  it.each([
+    [["--option", "Yes", "--question", "Q"], "--option follows a --question"],
+    [["--image", "a.png", "--question", "Q"], "--image follows a --question"],
+    [["--multi", "--question", "Q"], "--multi follows a --question"],
+    [["--question", "Q", "--option-desc", "d"], "--option-desc follows an --option"],
+    [
+      ["--question", "A", "--option", "x", "--question", "B", "--option-desc", "d"],
+      "--option-desc follows an --option",
+    ],
+    [
+      ["--question", "Q", "--option", "x", "--option-desc", "d", "--option-desc", "e"],
+      "--option-desc is given once",
+    ],
+  ])("rejects a misplaced flag %j", async (flags, message) => {
+    vi.stubEnv("SPUR_AGENT_LAUNCH_ID", "launch-a");
+    await expect(run("needs_input", "--revision", "3", ...flags)).rejects.toThrow(message);
+    expect(postJsonMock).not.toHaveBeenCalled();
   });
 
   it("rejects an image outside the artifacts dir before sending", async () => {
@@ -160,7 +223,7 @@ describe("task-status CLI", () => {
           state: "needs_input",
           revision: 3,
           agentLaunchId: "launch-a",
-          question: "Adds spur answer",
+          questions: [{ question: "Adds spur answer", options: [], images: [] }],
           interfaceManifest: manifest,
         },
         "/tmp/task-status.yaml",

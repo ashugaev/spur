@@ -16,6 +16,8 @@ import { workspaceIdOf } from "./session-desk.js";
 
 export type ConsentDecision = "approved" | "rejected" | "revoked";
 export const MAX_CONSENT_SUMMARY = 300;
+/** A proposal expires this long after it is made. */
+export const CONSENT_TTL_MS = 24 * 60 * 60_000;
 export interface InterfaceConsent {
   version: 1;
   session: string;
@@ -125,7 +127,7 @@ export function proposeConsent(
     baselineDigest: baselineDigest(manifest),
     challenge: randomUUID(),
     generation: (previous?.generation ?? 0) + 1,
-    expiresAt: new Date(now + 24 * 60 * 60_000).toISOString(),
+    expiresAt: new Date(now + CONSENT_TTL_MS).toISOString(),
     decision: "pending",
     outbox: "pending",
   };

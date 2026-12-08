@@ -17,6 +17,7 @@ import {
   writeCloseoutArchive,
 } from "./closeout-archive.js";
 import {
+  CONSENT_TTL_MS,
   ConsentRejectedError,
   consentPolicy,
   consentStillPending,
@@ -31,6 +32,7 @@ import {
   type InterfaceConsent,
 } from "./review-interface-consent.js";
 import {
+  currentQuestion,
   formatRequestAnswer,
   imageContentType,
   InvalidRequestAnswerError,
@@ -38,7 +40,9 @@ import {
   MAX_REQUEST_IMAGES,
   parseChoiceOptions,
   parseImages,
+  requestAnswerValue,
   RequestSupersededError,
+  retiredAnswersBlock,
   type QuestionRequest,
   type RequestAnswer,
   type AttentionKind,
@@ -2676,7 +2680,28 @@ function readRequestImages(
 
 /** A request notice button: label, value, and the one request it answers. */
 type TelegramRequestButton = SourceReplyButton &
-  Pick<TelegramChoice, "requestId" | "menu" | "interfaceConsent">;
+  Pick<TelegramChoice, "requestId" | "questionIndex" | "menu" | "interfaceConsent">;
+
+/**
+ * A delivery that retires a declared request holding answers carries them:
+ * the answers block, a blank line, then the delivered text.
+ */
+function withRetiredAnswers(session: SessionRecord, message: string): string {
+  const block = retiredAnswersBlock(taskStatusView(session).request);
+  return block ? `${block}\n\n${message}` : message;
+}
+
+/** Numbered option lines under a Telegram question; a typed number picks the option. */
+function optionLines(options: readonly { text: string; description?: string }[]): string[] {
+  if (options.length === 0) return [];
+  return [
+    "",
+    ...options.map(
+      (option, index) =>
+        `${index + 1}. ${option.text}${option.description ? ` — ${option.description}` : ""}`,
+    ),
+  ];
+}
 
 function buildTelegramChoices(
   sessionId: string,
@@ -2741,7 +2766,7 @@ function telegramAgentInstructions(
     "- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value.",
     ...(hasInbound
       ? [
-          "- Need a decision that blocks the task: declare `needs_input --question` (Task status); it reaches Telegram with its options as buttons. Do not wait silently.",
+          "- Need a decision that blocks the task: declare `needs_input --question` (Task status); it reaches Telegram one question at a time with its options as buttons. Do not wait silently. Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.",
         ]
       : []),
     "- Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.",
@@ -3970,6 +3995,7 @@ interface TelegramReplyTargetChanges {
   /** Topic name applied to the existing assignment. */
   topicName?: string;
   lastReplyAt?: string;
+  lastPostedQuestion?: string;
 }
 
 interface ResolvedTelegramNotice {
@@ -8813,6 +8839,10 @@ export class SessionService {
           nextStates.set(view.id, edge);
           if (!baseline && this.attentionStates.get(view.id) !== edge) {
             await this.notifyAttention(view, attention);
+          } else if (view.request?.kind === "question") {
+            // Baseline too: a question not yet posted (restart, crash between
+            // answer and post) posts once; the marker skips a posted one.
+            await this.postTelegramQuestion(view.id, view);
           }
         } catch (error) {
           if (
@@ -10007,7 +10037,7 @@ export class SessionService {
    * content and posts one message with its buttons and photos.
    */
   private async telegramAttention(event: SessionAttentionEvent): Promise<void> {
-    if (event.kind === "request_answered") {
+    if (event.kind === "request_answered" || event.kind === "request_progress") {
       const target = this.resolveTelegramNotice(event.sessionId)?.target;
       if (target)
         retireTelegramRequestChoices(
@@ -10016,7 +10046,9 @@ export class SessionService {
           target.sourceId,
           event.sessionId,
           event.requestId,
+          event.kind === "request_progress" ? event.questionIndex : undefined,
         );
+      if (event.kind === "request_progress") await this.postTelegramQuestion(event.sessionId);
       return;
     }
     const { request, view } = event;
@@ -10024,45 +10056,88 @@ export class SessionService {
       await this.syncTelegramTopicName(event.sessionId, view);
       return;
     }
-    const label = telegramSessionLabel(view);
-    const header = `${telegramStatusEmoji("needs_input")} ${label} needs input`;
+    if (request.kind === "question") {
+      await this.postTelegramQuestion(event.sessionId, view);
+      return;
+    }
     const buttons: TelegramRequestButton[] =
-      request.kind === "question"
-        ? request.options.map((option) => ({ ...option, requestId: request.id }))
-        : request.kind === "menu"
-          ? request.options.map((option) => ({
-              text: option.text,
-              value: option.text,
-              menu: { id: request.id, optionIndex: option.index },
-            }))
-          : (["approved", "rejected"] as const).map((decision) => ({
-              text: decision === "approved" ? "Approve interface" : "Reject interface",
-              value: decision,
-              interfaceConsent: { challenge: request.id, decision },
-            }));
+      request.kind === "menu"
+        ? request.options.map((option) => ({
+            text: option.text,
+            value: option.text,
+            menu: { id: request.id, optionIndex: option.index },
+          }))
+        : (["approved", "rejected"] as const).map((decision) => ({
+            text: decision === "approved" ? "Approve interface" : "Reject interface",
+            value: decision,
+            interfaceConsent: { challenge: request.id, decision },
+          }));
     const body =
       request.kind === "consent"
         ? presentConsentRequest(request.summary, request.surfaces, request.manifestArtifact)
         : request.question;
     const imageIds = request.kind === "menu" ? [] : request.images;
-    let images: TelegramPhoto[] = [];
+    await this.pushTelegramNotice(event.sessionId, view, body, {
+      updateTopicName: true,
+      buttons,
+      images: this.telegramRequestImages(event.sessionId, imageIds),
+    });
+  }
+
+  /**
+   * Posts the current question of the session's declared request once: the
+   * "<requestId>:<index>" marker on the reply target is claimed before the
+   * send, so ticks, restarts and repeated events never post it twice.
+   */
+  private async postTelegramQuestion(
+    sessionId: string,
+    view?: Pick<SessionView, "id" | "agent" | "state" | "slots">,
+  ): Promise<void> {
+    const session = readSession(this.config.dataDir, sessionId);
+    const request = session ? taskStatusView(session).request : undefined;
+    const question = request ? currentQuestion(request) : undefined;
+    if (!session || !request || !question) return;
+    const questionIndex = request.answers.length;
+    const marker = `${request.id}:${questionIndex}`;
+    if (readTelegramReplyTarget(this.config.dataDir, sessionId)?.lastPostedQuestion === marker)
+      return;
+    const count = request.questions.length;
+    const body = [
+      ...(count > 1 ? [`Question ${questionIndex + 1}/${count}`, ""] : []),
+      question.question,
+      ...optionLines(question.options),
+    ].join("\n");
+    const topicSession = view ?? { id: sessionId, agent: session.agent, state: "needs_input" };
+    await this.pushTelegramNotice(sessionId, topicSession, body, {
+      updateTopicName: view !== undefined,
+      questionMarker: marker,
+      buttons: question.multiSelect
+        ? []
+        : question.options.map((option) => ({
+            text: option.text,
+            value: option.value,
+            requestId: request.id,
+            questionIndex,
+          })),
+      images: this.telegramRequestImages(sessionId, question.images),
+    });
+  }
+
+  /** Request photos, or none when any image is gone or invalid (logged). */
+  private telegramRequestImages(sessionId: string, imageIds: string[]): TelegramPhoto[] {
     try {
-      images = readRequestImages(this.config.dataDir, event.sessionId, imageIds, (message) => {
+      return readRequestImages(this.config.dataDir, sessionId, imageIds, (message) => {
         throw new Error(message);
       });
     } catch (error) {
       this.logEvent("source.telegram.request_images_skipped", {
         level: "warn",
-        sessionId: event.sessionId,
-        message: `Request images skipped for ${event.sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+        sessionId,
+        message: `Request images skipped for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
         details: { count: imageIds.length },
       });
+      return [];
     }
-    await this.pushTelegramNotice(event.sessionId, view, `${header}\n\n${body}`, {
-      updateTopicName: true,
-      buttons,
-      ...(images.length > 0 ? { images } : {}),
-    });
   }
 
   private resolveTelegramNotice(sessionId: string): ResolvedTelegramNotice | null {
@@ -10458,6 +10533,8 @@ export class SessionService {
       /** Request-bound buttons; their choices are persisted before the send. */
       buttons?: TelegramRequestButton[];
       images?: TelegramPhoto[];
+      /** Declared-question marker: skip when already posted, else claim it before the send. */
+      questionMarker?: string;
     } = {},
   ): Promise<void> {
     try {
@@ -10466,6 +10543,10 @@ export class SessionService {
       const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
         const current = this.resolveTelegramNotice(sessionId);
         if (!current || !this.telegramAssignmentMatches(sessionId, assignment)) return null;
+        if (options.questionMarker !== undefined) {
+          if (current.target.lastPostedQuestion === options.questionMarker) return null;
+          this.patchTelegramReplyTarget(sessionId, { lastPostedQuestion: options.questionMarker });
+        }
         const { target } = current;
         const buttons = options.buttons ?? [];
         const choices = buildTelegramChoices(sessionId, target, buttons).map((choice, index) => {
@@ -10555,6 +10636,9 @@ export class SessionService {
       ...(keptStatus !== undefined ? { statusMessageId: keptStatus } : {}),
       ...(changes.topicName !== undefined ? { topicName: changes.topicName } : {}),
       ...(changes.lastReplyAt !== undefined ? { lastReplyAt: changes.lastReplyAt } : {}),
+      ...(changes.lastPostedQuestion !== undefined
+        ? { lastPostedQuestion: changes.lastPostedQuestion }
+        : {}),
     };
     writeTelegramReplyTarget(this.config.dataDir, merged);
     return { ...merged, updatedAt: nowIso() };
@@ -16961,9 +17045,17 @@ export class SessionService {
       );
       ownedClaimBatchId = undefined;
       if (options.telegramOrigin) {
+        const previous = readTelegramReplyTarget(this.config.dataDir, sessionId);
+        const posted =
+          previous &&
+          previous.chatId === options.telegramOrigin.chatId &&
+          previous.messageThreadId === options.telegramOrigin.messageThreadId
+            ? previous.lastPostedQuestion
+            : undefined;
         writeTelegramReplyTarget(this.config.dataDir, {
           sessionId,
           ...options.telegramOrigin,
+          ...(posted !== undefined ? { lastPostedQuestion: posted } : {}),
           lastInboundAt: nowIso(),
         });
       }
@@ -19777,7 +19869,7 @@ export class SessionService {
         ),
         updatedAt: nowIso(),
       },
-      [...latestQueued, message],
+      [...latestQueued, withRetiredAnswers(latest, message)],
       awaitingPrompt,
     );
     writeSession(this.config.dataDir, record);
@@ -20000,25 +20092,39 @@ export class SessionService {
           message: formatRequestAnswer({ kind: "consent", decision: answer.decision }),
         };
       }
+      const declaration = session.taskStatus;
       const request = taskStatusView(session).request;
-      if (!request || request.id !== answer.requestId)
+      if (!declaration || !request || request.id !== answer.requestId)
         throw new RequestSupersededError("Question already answered or changed");
-      if (
-        answer.kind === "option" &&
-        !request.options.some((option) => option.value === answer.value)
-      )
-        throw new InvalidRequestAnswerError("value is not an option of this question");
-      writeSession(this.config.dataDir, clearTaskStatus(session, true));
+      const question = currentQuestion(request);
+      if (!question || answer.questionIndex !== request.answers.length)
+        throw new RequestSupersededError(
+          `Question ${request.answers.length + 1}/${request.questions.length} is current`,
+          "index",
+        );
+      const answered: QuestionRequest = {
+        ...request,
+        answers: [...request.answers, requestAnswerValue(question, answer)],
+      };
       this.dashboardCache.delete(sessionId);
+      // A non-final answer only advances the request; nothing reaches the agent.
+      if (answered.answers.length < answered.questions.length) {
+        writeSession(this.config.dataDir, {
+          ...session,
+          taskStatus: { ...declaration, request: answered },
+        });
+        return { requestId: request.id, questionIndex: answer.questionIndex };
+      }
+      writeSession(this.config.dataDir, clearTaskStatus(session, true));
       return {
         requestId: request.id,
-        message: formatRequestAnswer({
-          kind: "question",
-          question: request.question,
-          answer: answer.kind === "option" ? answer.value : answer.text,
-        }),
+        message: formatRequestAnswer({ kind: "questions", request: answered }),
       };
     });
+    if (!("message" in settled)) {
+      this.attentionEvents.emit({ kind: "request_progress", sessionId, ...settled });
+      return;
+    }
     this.attentionEvents.emit({
       kind: "request_answered",
       sessionId,
@@ -20686,12 +20792,37 @@ export class SessionService {
             (await this.paneGenerationMatches(current, prepared.generation)),
           );
         });
+      // A direct send carries the answers of the request it retires (read
+      // here, checked unchanged under the lock at retire); a queued entry
+      // already carried them when it was queued, so a request declared since
+      // leaves its answers as the next queue entry instead.
+      const answersAtPrepare =
+        intent.kind === "direct"
+          ? retiredAnswersBlock(taskStatusView(prepared.session).request)
+          : undefined;
+      const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
       let taskRevisionRetired = false;
-      const retireTaskRevision = (current: SessionRecord): void => {
-        if (taskRevisionRetired) return;
-        writeSession(this.config.dataDir, clearTaskStatus(current, true));
+      const retireTaskRevision = (current: SessionRecord): boolean => {
+        if (taskRevisionRetired) return true;
+        const answers = retiredAnswersBlock(taskStatusView(current).request);
+        if (intent.kind === "direct" && answers !== answersAtPrepare) return false;
+        const retired = clearTaskStatus(current, true);
+        const queue = queuedMessages(retired);
+        // Right behind the entry in flight, so the queue head stays the typed text.
+        const behind = queue.indexOf(message) + 1;
+        writeSession(
+          this.config.dataDir,
+          intent.kind !== "direct" && answers
+            ? withQueuedMessages(
+                retired,
+                [...queue.slice(0, behind), answers, ...queue.slice(behind)],
+                true,
+              )
+            : retired,
+        );
         this.dashboardCache.delete(sessionId);
         taskRevisionRetired = true;
+        return true;
       };
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
@@ -20704,7 +20835,7 @@ export class SessionService {
             return false;
           }
           if (options?.allowDelivery?.() === false) return false;
-          retireTaskRevision(current);
+          if (!retireTaskRevision(current)) return false;
           options?.observeDelivery?.("input-started");
           await send();
           return true;
@@ -20716,7 +20847,7 @@ export class SessionService {
         written: boolean;
       } = { typed: null, written: false };
       try {
-        const submission = await this.beginAgentMessage(prepared.session, message, {
+        const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
           ...(options?.interruptRequestedAt !== undefined
             ? {
@@ -20733,7 +20864,7 @@ export class SessionService {
             pane.written = true;
             if (options?.sensitive) return;
             const typed = {
-              message,
+              message: typedMessage,
               typedAt: new Date(pastedAt).toISOString(),
               ...(ackBaseline ? { ackBaseline } : {}),
             };
@@ -20769,7 +20900,7 @@ export class SessionService {
                 return false;
               }
               if (options?.allowDelivery?.() === false) return false;
-              retireTaskRevision(current);
+              if (!retireTaskRevision(current)) return false;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -20899,7 +21030,10 @@ export class SessionService {
     const latest = readSession(this.config.dataDir, readySession.id) ?? readySession;
     const record = withQueuedMessages(
       { ...clearTaskStatus(latest, true), status: "running", updatedAt: nowIso() },
-      [message, ...removeFirstOccurrence(queuedMessages(latest), message)],
+      [
+        withRetiredAnswers(latest, message),
+        ...removeFirstOccurrence(queuedMessages(latest), message),
+      ],
       true,
     );
     writeSession(this.config.dataDir, record);
@@ -22046,38 +22180,39 @@ export class SessionService {
         session = readSession(this.config.dataDir, sessionId) ?? session;
       }
       const previous = taskStatusView(session);
-      const question =
-        request.question === undefined
-          ? undefined
-          : {
-              question: request.question,
-              options: request.options ?? [],
-              images: request.images ?? [],
-            };
-      if (question)
-        readRequestImages(this.config.dataDir, sessionId, question.images, (message) => {
-          throw new TaskStatusError(message, 400, "invalid_task_status");
-        });
+      const questions = request.questions;
+      // One count and byte cap across every question of the request.
+      if (questions)
+        readRequestImages(
+          this.config.dataDir,
+          sessionId,
+          questions.flatMap((question) => question.images),
+          (message) => {
+            throw new TaskStatusError(message, 400, "invalid_task_status");
+          },
+        );
+      const [summary] = questions ?? [];
       const consentChallenge =
-        question && request.interfaceManifest !== undefined
+        summary && request.interfaceManifest !== undefined
           ? await this.requestInterfaceConsent(session, {
-              summary: question.question,
-              images: question.images,
+              summary: summary.question,
+              images: summary.images,
               manifest: request.interfaceManifest,
             })
           : undefined;
-      // An identical re-declare keeps the request id, so sources never notify twice.
+      // An identical re-declare keeps the request id, askedAt and answers, so
+      // sources never notify twice and progress survives.
       if (
         !consentChallenge &&
-        question &&
+        questions &&
         previous.state === "needs_input" &&
         previous.request &&
-        isDeepStrictEqual({ ...previous.request, id: undefined }, { ...question, id: undefined })
+        isDeepStrictEqual(previous.request.questions, questions)
       )
         return previous;
       const questionRequest: QuestionRequest | undefined =
-        question && request.interfaceManifest === undefined
-          ? { id: randomUUID(), ...question }
+        questions && request.interfaceManifest === undefined
+          ? { id: randomUUID(), askedAt: nowIso(), questions, answers: [] }
           : undefined;
       const record =
         request.state === "clear"
@@ -29605,13 +29740,14 @@ export class SessionService {
       return {
         kind: "consent",
         id: consent.challenge,
+        askedAt: new Date(Date.parse(consent.expiresAt) - CONSENT_TTL_MS).toISOString(),
         summary: consent.summary,
         surfaces: consentSurfaceNames(consent),
         manifestArtifact: consent.manifestArtifact,
         images: consent.images ?? [],
       };
     const request = taskStatusView(session).request;
-    return request && { kind: "question", ...request };
+    return request && { kind: "question", ...request, current: request.answers.length };
   }
 
   /** Set while a fresh pane scan saw a Codex MCP permission dialog. */

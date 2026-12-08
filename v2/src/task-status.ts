@@ -5,7 +5,13 @@ import type {
   TaskStatusRequest,
   TaskStatusView,
 } from "./types.js";
-import { parseRequestDeclaration, type QuestionRequest } from "./session-request.js";
+import {
+  parseRequestDeclaration,
+  requestAnswerValue,
+  type QuestionRequest,
+  type RequestAnswerValue,
+  type RequestQuestion,
+} from "./session-request.js";
 
 export class TaskStatusError extends Error {
   constructor(
@@ -48,9 +54,7 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
     agentLaunchId: value.agentLaunchId,
     ...(request
       ? {
-          question: request.question,
-          ...(request.options.length > 0 ? { options: request.options } : {}),
-          ...(request.images.length > 0 ? { images: request.images } : {}),
+          questions: request.questions,
           ...(request.interfaceManifest !== undefined
             ? { interfaceManifest: request.interfaceManifest }
             : {}),
@@ -59,19 +63,70 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
   };
 }
 
-function normalizeQuestionRequest(value: unknown): QuestionRequest | undefined {
-  if (!isRecord(value) || typeof value.id !== "string" || !value.id) return undefined;
+function normalizeAnswer(
+  question: RequestQuestion,
+  value: unknown,
+): RequestAnswerValue | undefined {
+  if (!isRecord(value)) return undefined;
   try {
-    const parsed = parseRequestDeclaration({ state: "needs_input", ...value }, (message): never => {
-      throw new Error(message);
-    });
-    if (!parsed || parsed.interfaceManifest !== undefined) return undefined;
-    return {
-      id: value.id,
-      question: parsed.question,
-      options: parsed.options,
-      images: parsed.images,
-    };
+    if (value.kind === "text" && typeof value.text === "string" && value.text)
+      return requestAnswerValue(question, {
+        kind: "text",
+        requestId: "",
+        questionIndex: 0,
+        text: value.text,
+      });
+    if (value.kind === "option" && typeof value.value === "string")
+      return requestAnswerValue(question, {
+        kind: "option",
+        requestId: "",
+        questionIndex: 0,
+        value: value.value,
+      });
+    if (
+      value.kind === "options" &&
+      Array.isArray(value.values) &&
+      value.values.length > 0 &&
+      value.values.every((entry) => typeof entry === "string")
+    )
+      return requestAnswerValue(question, {
+        kind: "options",
+        requestId: "",
+        questionIndex: 0,
+        values: value.values,
+      });
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function normalizeQuestionRequest(value: unknown): QuestionRequest | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    !value.id ||
+    typeof value.askedAt !== "string" ||
+    !Number.isFinite(Date.parse(value.askedAt)) ||
+    !Array.isArray(value.answers)
+  )
+    return undefined;
+  try {
+    const parsed = parseRequestDeclaration(
+      { state: "needs_input", questions: value.questions },
+      (message): never => {
+        throw new Error(message);
+      },
+    );
+    if (!parsed || value.answers.length >= parsed.questions.length) return undefined;
+    const answers: RequestAnswerValue[] = [];
+    for (const [index, raw] of value.answers.entries()) {
+      const question = parsed.questions[index];
+      const answer = question ? normalizeAnswer(question, raw) : undefined;
+      if (!answer) return undefined;
+      answers.push(answer);
+    }
+    return { id: value.id, askedAt: value.askedAt, questions: parsed.questions, answers };
   } catch {
     return undefined;
   }

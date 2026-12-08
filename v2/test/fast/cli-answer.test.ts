@@ -40,9 +40,21 @@ async function run(...args: string[]) {
 const question = {
   kind: "question",
   id: "req-1",
-  question: "Ship it?",
-  options: [{ text: "Yes", value: "yes" }],
-  images: [],
+  askedAt: "2026-12-08T00:00:00.000Z",
+  questions: [
+    { question: "Ship it?", options: [{ text: "Yes", value: "yes" }], images: [] },
+    {
+      question: "Targets?",
+      multiSelect: true,
+      options: [
+        { text: "Web", value: "web" },
+        { text: "CLI", value: "cli" },
+      ],
+      images: [],
+    },
+  ],
+  answers: [],
+  current: 0,
 };
 
 describe("answer CLI", () => {
@@ -68,7 +80,26 @@ describe("answer CLI", () => {
     expect(postJsonMock).toHaveBeenCalledWith(
       "/tmp/dist/cli.js",
       "/sessions/api-1/answer",
-      { requestId: "req-1", value: "yes" },
+      { requestId: "req-1", questionIndex: 0, value: "yes" },
+      "/tmp/answer.yaml",
+    );
+    expect(stdout).toHaveBeenCalledWith("Answered question 1/2 for api-1\n");
+    await expect(run("--session", "api-1", "--option", "yes", "--option", "no")).rejects.toThrow(
+      "multi-select",
+    );
+  });
+
+  it("posts the current question's index and every picked value of a multi-select", async () => {
+    getJsonMock.mockResolvedValue({
+      id: "api-1",
+      request: { ...question, answers: [{ kind: "option", value: "yes" }], current: 1 },
+    });
+    postJsonMock.mockResolvedValue({ ok: true });
+    await run("--session", "api-1", "--option", "web", "--option", "cli");
+    expect(postJsonMock).toHaveBeenCalledWith(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/answer",
+      { requestId: "req-1", questionIndex: 1, values: ["web", "cli"] },
       "/tmp/answer.yaml",
     );
   });
@@ -81,7 +112,7 @@ describe("answer CLI", () => {
     expect(postJsonMock).toHaveBeenCalledWith(
       "/tmp/dist/cli.js",
       "/sessions/api-2/answer",
-      { requestId: "req-1", text: "ship tomorrow" },
+      { requestId: "req-1", questionIndex: 0, text: "ship tomorrow" },
       "/tmp/answer.yaml",
     );
   });

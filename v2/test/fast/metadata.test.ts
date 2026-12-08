@@ -45,6 +45,7 @@ import {
   writeReviewSourceSnapshot,
   readTelegramBindings,
   retireTelegramLegacyState,
+  retireTelegramRequestChoices,
   readTelegramLastUpdateId,
   readTelegramChoices,
   readTelegramReplyTarget,
@@ -802,6 +803,41 @@ describe("telegram source state", () => {
     writeTelegramOffer(dataDir, "api", "tg", offerOf([], "api-1", -1001, true));
 
     expect(readTelegramChoices(dataDir, "api", "tg")).toHaveLength(0);
+  });
+
+  it("retires one question's choices of a request, then the rest", async () => {
+    const dataDir = await newDataDir();
+    writeTelegramOffer(
+      dataDir,
+      "api",
+      "tg",
+      offerOf([
+        choice({ token: "q0", requestId: "r1", questionIndex: 0 }),
+        choice({ token: "q1", requestId: "r1", questionIndex: 1 }),
+        choice({ token: "other", requestId: "r2", questionIndex: 0 }),
+        choice({ token: "unindexed", requestId: "r1" }),
+      ]),
+    );
+    const tokens = () => readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token);
+    expect(tokens()).toEqual(["q0", "q1", "other"]);
+
+    retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0);
+    expect(tokens()).toEqual(["q1", "other"]);
+    retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1");
+    expect(tokens()).toEqual(["other"]);
+  });
+
+  it("keeps the last posted question marker on the reply target", async () => {
+    const dataDir = await newDataDir();
+    const target = {
+      sessionId: "api-1",
+      projectId: "api",
+      sourceId: "tg",
+      chatId: 1,
+      lastPostedQuestion: "r1:1",
+    };
+    writeTelegramReplyTarget(dataDir, target);
+    expect(readTelegramReplyTarget(dataDir, "api-1")).toMatchObject(target);
   });
 
   it("keeps a pending interface approval through later replies of the session", async () => {

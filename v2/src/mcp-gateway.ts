@@ -589,6 +589,11 @@ export class McpGateway {
                   contract: "describe_operations",
                   // Its id goes into the answer body: requestId, menuId or challenge.
                   ...(session.request !== undefined ? { request: session.request } : {}),
+                  ...(session.request !== undefined && object(session.request).kind === "question"
+                    ? {
+                        body: "{requestId, questionIndex: request.current, value | values | text}; the agent gets every answer after the last question",
+                      }
+                    : {}),
                 },
               }
             : {}),

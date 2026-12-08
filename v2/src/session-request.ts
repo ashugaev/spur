@@ -2,22 +2,50 @@ import type { ConsentDecision } from "./review-interface-consent.js";
 import type { TelegramPhoto } from "./telegram-source-state.js";
 import type { SessionView, SourceReplyButton } from "./types.js";
 
-/** A question an agent declared with `task-status needs_input --question`. */
-export interface QuestionRequest {
-  id: string;
+/** One choice of a question; description is shown under the label. */
+export interface RequestOption extends SourceReplyButton {
+  description?: string;
+}
+
+/** One question of a request, declared with `task-status needs_input --question`. */
+export interface RequestQuestion {
   question: string;
-  options: SourceReplyButton[];
+  options: RequestOption[];
   /** Artifact-relative ids under the session artifacts dir. */
   images: string[];
+  /** Several options may be picked; requires 2+ options. */
+  multiSelect?: true;
+}
+
+/** A stored answer to one question. */
+export type RequestAnswerValue =
+  | { kind: "option"; value: string }
+  | { kind: "options"; values: string[] }
+  | { kind: "text"; text: string };
+
+/** Ordered questions an agent declared at once; answers.length is the current question. */
+export interface QuestionRequest {
+  id: string;
+  /** Set when the id is minted; kept with it. */
+  askedAt: string;
+  questions: RequestQuestion[];
+  answers: RequestAnswerValue[];
 }
 
 /** The one pending request a session shows; precedence consent > question > menu. */
 export type SessionRequestView =
-  | ({ kind: "question" } & QuestionRequest)
-  | { kind: "menu"; id: string; question: string; options: { text: string; index: number }[] }
+  | ({ kind: "question"; current: number } & QuestionRequest)
+  | {
+      kind: "menu";
+      id: string;
+      question: string;
+      options: { text: string; index: number; description?: string }[];
+    }
   | {
       kind: "consent";
       id: string;
+      /** When the approval was proposed. */
+      askedAt: string;
       summary: string;
       surfaces: string[];
       manifestArtifact: string;
@@ -28,8 +56,9 @@ export type SessionRequestView =
 export type HttpRequestAnswer =
   | { kind: "native"; optionIndex: number }
   | { kind: "menu"; menuId: string; optionIndex: number }
-  | { kind: "option"; requestId: string; value: string }
-  | { kind: "text"; requestId: string; text: string }
+  | { kind: "option"; requestId: string; questionIndex: number; value: string }
+  | { kind: "options"; requestId: string; questionIndex: number; values: string[] }
+  | { kind: "text"; requestId: string; questionIndex: number; text: string }
   | { kind: "consent_decision"; challenge: string; decision: "approved" | "rejected" };
 
 /** One service answer path for every source (Telegram, web UI, CLI, MCP). */
@@ -49,18 +78,28 @@ export type SessionAttentionEvent =
         "id" | "slots" | "error" | "tmuxSession" | "state" | "agent" | "project"
       >;
     }
+  | { kind: "request_progress"; sessionId: string; requestId: string; questionIndex: number }
   | { kind: "request_answered"; sessionId: string; requestId: string };
 
 export class RequestSupersededError extends Error {
   readonly statusCode = 409;
   readonly code = "request_superseded";
+  /** request: the request is gone or replaced; index: it is current at another question. */
+  constructor(
+    message: string,
+    readonly reason: "request" | "index" = "request",
+  ) {
+    super(message);
+  }
 }
 
 export class InvalidRequestAnswerError extends Error {
   readonly statusCode = 400;
   readonly code = "invalid_answer";
 }
+export const MAX_REQUEST_QUESTIONS = 10;
 export const MAX_REQUEST_QUESTION = 500;
+export const MAX_OPTION_DESCRIPTION = 120;
 export const MAX_REQUEST_ANSWER_TEXT = 4000;
 export const MAX_CHOICE_OPTIONS = 8;
 const MAX_CHOICE_TEXT = 64;
@@ -205,42 +244,111 @@ export function parseImages<T>(
   return photos;
 }
 
-/** The question part of a task-status body: present only for needs_input. */
+/** Choice options of a question: parseChoiceOptions plus an optional 1-120 char description. */
+function parseRequestOptions(raw: unknown, fail: Fail): RequestOption[] {
+  const buttons = parseChoiceOptions(raw, fail);
+  return buttons.map((button, index) => {
+    const entry = (raw as unknown[])[index];
+    const description = isRecord(entry) ? entry["description"] : undefined;
+    if (description === undefined) return button;
+    const text = typeof description === "string" ? description.trim() : "";
+    if (!text || text.length > MAX_OPTION_DESCRIPTION)
+      return fail(`option description must be 1-${MAX_OPTION_DESCRIPTION} characters`);
+    return { ...button, description: text };
+  });
+}
+
+/** A detected menu option description: trimmed, capped at MAX_OPTION_DESCRIPTION, else undefined. */
+export function menuOptionDescription(raw: unknown): string | undefined {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  return text ? text.slice(0, MAX_OPTION_DESCRIPTION) : undefined;
+}
+
+/**
+ * The questions of a task-status body: present only for needs_input. 1-10
+ * questions; images capped per request across all questions. An interface
+ * approval holds exactly one question without options.
+ */
 export function parseRequestDeclaration(
   value: Record<string, unknown>,
   fail: Fail,
-):
-  | {
-      question: string;
-      options: SourceReplyButton[];
-      images: string[];
-      interfaceManifest?: unknown;
-    }
-  | undefined {
-  const { question, options, images, interfaceManifest } = value;
-  if (question === undefined) {
-    if (options !== undefined || images !== undefined || interfaceManifest !== undefined)
-      return fail("options, images and interfaceManifest require a question");
+): { questions: RequestQuestion[]; interfaceManifest?: unknown } | undefined {
+  const { questions, interfaceManifest } = value;
+  if (["question", "options", "images"].some((key) => value[key] !== undefined))
+    return fail("question, options and images belong in questions[]");
+  if (questions === undefined) {
+    if (interfaceManifest !== undefined) return fail("interfaceManifest requires a question");
     return undefined;
   }
-  if (value.state !== "needs_input") return fail("question requires state needs_input");
-  if (interfaceManifest !== undefined && options !== undefined)
-    return fail("interface approval owns its options");
-  const text = typeof question === "string" ? question.trim() : "";
-  if (!text || text.length > MAX_REQUEST_QUESTION)
-    return fail(`question must be 1-${MAX_REQUEST_QUESTION} characters`);
-  if (images !== undefined && !Array.isArray(images)) return fail("images must be an array");
-  const ids = (images ?? []) as unknown[];
-  if (ids.length > MAX_REQUEST_IMAGES)
-    return fail(`images must hold at most ${MAX_REQUEST_IMAGES} entries`);
-  if (!ids.every((id): id is string => typeof id === "string" && id.length > 0))
-    return fail("images must be artifact ids");
-  return {
-    question: text,
-    options: parseChoiceOptions(options, fail),
-    images: ids,
-    ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
+  if (value.state !== "needs_input") return fail("questions require state needs_input");
+  if (
+    !Array.isArray(questions) ||
+    questions.length === 0 ||
+    questions.length > MAX_REQUEST_QUESTIONS
+  )
+    return fail(`questions must hold 1-${MAX_REQUEST_QUESTIONS} entries`);
+  let imageCount = 0;
+  const parsed = questions.map((entry): RequestQuestion => {
+    if (!isRecord(entry)) return fail("each question must be an object");
+    const { question, options, images, multiSelect } = entry;
+    const text = typeof question === "string" ? question.trim() : "";
+    if (!text || text.length > MAX_REQUEST_QUESTION)
+      return fail(`question must be 1-${MAX_REQUEST_QUESTION} characters`);
+    if (images !== undefined && !Array.isArray(images)) return fail("images must be an array");
+    const ids = (images ?? []) as unknown[];
+    imageCount += ids.length;
+    if (imageCount > MAX_REQUEST_IMAGES)
+      return fail(`images must hold at most ${MAX_REQUEST_IMAGES} entries per request`);
+    if (!ids.every((id): id is string => typeof id === "string" && id.length > 0))
+      return fail("images must be artifact ids");
+    const choices = parseRequestOptions(options, fail);
+    if (multiSelect !== undefined && multiSelect !== true) return fail("multiSelect must be true");
+    if (multiSelect && choices.length < 2) return fail("multiSelect requires 2 or more options");
+    return {
+      question: text,
+      options: choices,
+      images: ids,
+      ...(multiSelect ? { multiSelect } : {}),
+    };
+  });
+  if (interfaceManifest !== undefined) {
+    const [only] = parsed;
+    if (parsed.length !== 1 || !only || only.options.length > 0)
+      return fail("interface approval holds exactly one question without options");
+    return { questions: parsed, interfaceManifest };
+  }
+  return { questions: parsed };
+}
+
+/** The current question of a request, or undefined once every question has an answer. */
+export function currentQuestion(request: QuestionRequest): RequestQuestion | undefined {
+  return request.questions[request.answers.length];
+}
+
+/**
+ * Checks an answer against the question it names: option needs a single-choice
+ * question and one of its values; options a multiSelect question and 1..n unique
+ * values of it; text fits any question. InvalidRequestAnswerError otherwise.
+ */
+export function requestAnswerValue(
+  question: RequestQuestion,
+  answer: Extract<RequestAnswer, { kind: "option" | "options" | "text" }>,
+): RequestAnswerValue {
+  const fail = (message: string): never => {
+    throw new InvalidRequestAnswerError(message);
   };
+  const known = new Set(question.options.map((option) => option.value));
+  if (answer.kind === "text") return { kind: "text", text: answer.text };
+  if (answer.kind === "option") {
+    if (question.multiSelect) return fail("a multiSelect question takes values");
+    if (!known.has(answer.value)) return fail("value is not an option of this question");
+    return { kind: "option", value: answer.value };
+  }
+  if (!question.multiSelect) return fail("values need a multiSelect question");
+  if (new Set(answer.values).size !== answer.values.length) return fail("values must be unique");
+  if (!answer.values.every((value) => known.has(value)))
+    return fail("values must be options of this question");
+  return { kind: "options", values: answer.values };
 }
 
 /** Exactly one answer body shape, else InvalidRequestAnswerError. */
@@ -254,24 +362,50 @@ export function parseRequestAnswerBody(value: unknown): HttpRequestAnswer {
     const raw = value[field];
     return typeof raw === "string" && raw.trim() ? raw.trim() : fail(`${field} must be a string`);
   };
-  const index = (): number => {
-    const raw = value.optionIndex;
+  const index = (field: "optionIndex" | "questionIndex"): number => {
+    const raw = value[field];
     return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
       ? raw
-      : fail("optionIndex must be a nonnegative integer");
+      : fail(`${field} must be a nonnegative integer`);
   };
   switch (keys) {
     case "optionIndex":
-      return { kind: "native", optionIndex: index() };
+      return { kind: "native", optionIndex: index("optionIndex") };
     case "menuId,optionIndex":
-      return { kind: "menu", menuId: id("menuId"), optionIndex: index() };
-    case "requestId,value":
-      return { kind: "option", requestId: id("requestId"), value: id("value") };
-    case "requestId,text": {
+      return { kind: "menu", menuId: id("menuId"), optionIndex: index("optionIndex") };
+    case "questionIndex,requestId,value":
+      return {
+        kind: "option",
+        requestId: id("requestId"),
+        questionIndex: index("questionIndex"),
+        value: id("value"),
+      };
+    case "questionIndex,requestId,values": {
+      const raw = value.values;
+      if (
+        !Array.isArray(raw) ||
+        raw.length === 0 ||
+        raw.length > MAX_CHOICE_OPTIONS ||
+        !raw.every((entry): entry is string => typeof entry === "string" && !!entry.trim())
+      )
+        return fail(`values must hold 1-${MAX_CHOICE_OPTIONS} option values`);
+      return {
+        kind: "options",
+        requestId: id("requestId"),
+        questionIndex: index("questionIndex"),
+        values: raw.map((entry) => entry.trim()),
+      };
+    }
+    case "questionIndex,requestId,text": {
       const text = typeof value.text === "string" ? value.text.trim() : "";
       if (!text || text.length > MAX_REQUEST_ANSWER_TEXT)
         return fail(`text must be 1-${MAX_REQUEST_ANSWER_TEXT} characters`);
-      return { kind: "text", requestId: id("requestId"), text };
+      return {
+        kind: "text",
+        requestId: id("requestId"),
+        questionIndex: index("questionIndex"),
+        text,
+      };
     }
     case "challenge,decision": {
       const decision = value.decision;
@@ -281,18 +415,44 @@ export function parseRequestAnswerBody(value: unknown): HttpRequestAnswer {
     }
     default:
       return fail(
-        "Expected exactly one of {optionIndex}, {menuId, optionIndex}, {requestId, value}, {requestId, text}, {challenge, decision}",
+        "Expected exactly one of {optionIndex}, {menuId, optionIndex}, {requestId, questionIndex, value}, {requestId, questionIndex, values}, {requestId, questionIndex, text}, {challenge, decision}",
       );
   }
+}
+
+/** One answer line: option value, values joined, text, or "Other: " text on a choice question. */
+function answerLine(question: RequestQuestion, answer: RequestAnswerValue): string {
+  if (answer.kind === "option") return answer.value;
+  if (answer.kind === "options") return answer.values.join(", ");
+  return question.options.length > 0 ? `Other: ${answer.text}` : answer.text;
+}
+
+function answersBlock(request: QuestionRequest): string {
+  const lines = request.questions.flatMap((question, index) => {
+    const answer = request.answers[index];
+    return [
+      `${index + 1}. ${question.question}`,
+      answer ? answerLine(question, answer) : "(unanswered)",
+    ];
+  });
+  return ["Answers to your questions:", ...lines].join("\n");
 }
 
 /** The one text an agent receives for an answer; it names no source. */
 export function formatRequestAnswer(
   answer:
-    | { kind: "question"; question: string; answer: string }
+    | { kind: "questions"; request: QuestionRequest }
     | { kind: "consent"; decision: ConsentDecision },
 ): string {
-  return answer.kind === "question"
-    ? `Answer to your question: ${answer.question}\n${answer.answer}`
+  return answer.kind === "questions"
+    ? answersBlock(answer.request)
     : `Answer to your interface approval request: ${answer.decision}`;
+}
+
+/**
+ * The answers a request held when a delivery retired it before its last
+ * answer, or undefined when it holds none. Unanswered questions read "(unanswered)".
+ */
+export function retiredAnswersBlock(request: QuestionRequest | undefined): string | undefined {
+  return request && request.answers.length > 0 ? answersBlock(request) : undefined;
 }

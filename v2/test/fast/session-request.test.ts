@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   formatRequestAnswer,
   InvalidRequestAnswerError,
+  menuOptionDescription,
   parseChoiceOptions,
   parseImages,
   parseRequestAnswerBody,
   parseRequestDeclaration,
+  requestAnswerValue,
+  retiredAnswersBlock,
+  type QuestionRequest,
 } from "../../src/session-request.js";
 
 const fail = (message: string): never => {
@@ -41,44 +45,128 @@ describe("session-request", () => {
     ).toThrow("unique");
   });
 
-  it("parses the question part of a declaration", () => {
+  const declare = (questions: unknown, extra: Record<string, unknown> = {}) =>
+    parseRequestDeclaration({ state: "needs_input", questions, ...extra }, fail);
+
+  it("parses the questions of a declaration", () => {
     expect(parseRequestDeclaration({ state: "needs_input" }, fail)).toBeUndefined();
     expect(
-      parseRequestDeclaration(
+      declare([
         {
-          state: "needs_input",
           question: " Ship? ",
-          options: [{ text: "Yes", value: "yes" }],
+          options: [{ text: "Yes", value: "yes", description: " Deploy now " }],
           images: ["shot.png"],
         },
-        fail,
-      ),
+        { question: "Notes?" },
+      ]),
     ).toEqual({
-      question: "Ship?",
-      options: [{ text: "Yes", value: "yes" }],
-      images: ["shot.png"],
+      questions: [
+        {
+          question: "Ship?",
+          options: [{ text: "Yes", value: "yes", description: "Deploy now" }],
+          images: ["shot.png"],
+        },
+        { question: "Notes?", options: [], images: [] },
+      ],
     });
-    expect(() => parseRequestDeclaration({ state: "completed", question: "Q" }, fail)).toThrow(
-      "needs_input",
+    expect(() =>
+      parseRequestDeclaration({ state: "completed", questions: [{ question: "Q" }] }, fail),
+    ).toThrow("needs_input");
+    expect(() => declare([{ question: "x".repeat(501) }])).toThrow("1-500");
+    expect(() => declare([])).toThrow("1-10");
+    expect(declare(Array.from({ length: 10 }, () => ({ question: "Q" })))?.questions).toHaveLength(
+      10,
+    );
+    expect(() => declare(Array.from({ length: 11 }, () => ({ question: "Q" })))).toThrow("1-10");
+  });
+
+  it("caps images across every question of the request", () => {
+    const images = (count: number) => Array.from({ length: count }, () => "a.png");
+    expect(
+      declare([
+        { question: "A", images: images(6) },
+        { question: "B", images: images(4) },
+      ])?.questions,
+    ).toHaveLength(2);
+    expect(() =>
+      declare([
+        { question: "A", images: images(6) },
+        { question: "B", images: images(5) },
+      ]),
+    ).toThrow("at most 10");
+  });
+
+  it("validates option descriptions and multiSelect", () => {
+    const option = (description: string) => [{ text: "a", value: "a", description }];
+    expect(declare([{ question: "Q", options: option("d".repeat(120)) }])).toBeDefined();
+    expect(() => declare([{ question: "Q", options: option("d".repeat(121)) }])).toThrow("1-120");
+    expect(() =>
+      declare([{ question: "Q", multiSelect: true, options: [{ text: "a", value: "a" }] }]),
+    ).toThrow("2 or more");
+    expect(
+      declare([
+        {
+          question: "Q",
+          multiSelect: true,
+          options: [
+            { text: "a", value: "a" },
+            { text: "b", value: "b" },
+          ],
+        },
+      ])?.questions[0]?.multiSelect,
+    ).toBe(true);
+  });
+
+  it("binds interface approval to exactly one question without options", () => {
+    const manifest = { interfaceManifest: { version: 1 } };
+    expect(declare([{ question: "Approve?" }], manifest)?.interfaceManifest).toEqual({
+      version: 1,
+    });
+    expect(() => declare([{ question: "A" }, { question: "B" }], manifest)).toThrow(
+      "exactly one question",
     );
     expect(() =>
-      parseRequestDeclaration({ state: "needs_input", options: [{ text: "a", value: "b" }] }, fail),
-    ).toThrow("require a question");
-    expect(() =>
-      parseRequestDeclaration({ state: "needs_input", question: "x".repeat(501) }, fail),
-    ).toThrow("1-500");
-    expect(
-      parseRequestDeclaration(
-        { state: "needs_input", question: "Q", images: Array.from({ length: 10 }, () => "a.png") },
-        fail,
-      )?.images,
-    ).toHaveLength(10);
-    expect(() =>
-      parseRequestDeclaration(
-        { state: "needs_input", question: "Q", images: Array.from({ length: 11 }, () => "a.png") },
-        fail,
-      ),
-    ).toThrow("at most 10");
+      declare([{ question: "A", options: [{ text: "y", value: "y" }] }], manifest),
+    ).toThrow("exactly one question");
+    expect(() => parseRequestDeclaration({ state: "needs_input", ...manifest }, fail)).toThrow(
+      "requires a question",
+    );
+  });
+
+  it("checks an answer against the kind of its question", () => {
+    const single = { question: "Q", options: [{ text: "A", value: "a" }], images: [] };
+    const multi = {
+      question: "Q",
+      multiSelect: true as const,
+      options: [
+        { text: "A", value: "a" },
+        { text: "B", value: "b" },
+      ],
+      images: [],
+    };
+    const at = { requestId: "r", questionIndex: 0 };
+    expect(requestAnswerValue(single, { ...at, kind: "option", value: "a" })).toEqual({
+      kind: "option",
+      value: "a",
+    });
+    expect(requestAnswerValue(multi, { ...at, kind: "options", values: ["b", "a"] })).toEqual({
+      kind: "options",
+      values: ["b", "a"],
+    });
+    expect(requestAnswerValue(multi, { ...at, kind: "text", text: "x" })).toEqual({
+      kind: "text",
+      text: "x",
+    });
+    const rejected: Parameters<typeof requestAnswerValue>[] = [
+      [single, { ...at, kind: "option", value: "z" }],
+      [multi, { ...at, kind: "option", value: "a" }],
+      [single, { ...at, kind: "options", values: ["a"] }],
+      [multi, { ...at, kind: "options", values: ["a", "a"] }],
+      [multi, { ...at, kind: "options", values: ["a", "z"] }],
+    ];
+    for (const [question, answer] of rejected) {
+      expect(() => requestAnswerValue(question, answer)).toThrow(InvalidRequestAnswerError);
+    }
   });
 
   it("validates images against count and total byte caps", () => {
@@ -107,14 +195,19 @@ describe("session-request", () => {
       menuId: "tu_1",
       optionIndex: 0,
     });
-    expect(parseRequestAnswerBody({ requestId: "r", value: "yes" })).toEqual({
+    expect(parseRequestAnswerBody({ requestId: "r", questionIndex: 1, value: "yes" })).toEqual({
       kind: "option",
       requestId: "r",
+      questionIndex: 1,
       value: "yes",
     });
-    expect(parseRequestAnswerBody({ requestId: "r", text: " hi " })).toEqual({
+    expect(
+      parseRequestAnswerBody({ requestId: "r", questionIndex: 0, values: ["a", " b "] }),
+    ).toEqual({ kind: "options", requestId: "r", questionIndex: 0, values: ["a", "b"] });
+    expect(parseRequestAnswerBody({ requestId: "r", questionIndex: 0, text: " hi " })).toEqual({
       kind: "text",
       requestId: "r",
+      questionIndex: 0,
       text: "hi",
     });
     expect(parseRequestAnswerBody({ challenge: "c", decision: "rejected" })).toEqual({
@@ -126,8 +219,12 @@ describe("session-request", () => {
       null,
       {},
       { optionIndex: -1 },
-      { requestId: "r", value: "v", text: "t" },
-      { requestId: "r", text: "x".repeat(4001) },
+      { requestId: "r", value: "v" },
+      { requestId: "r", questionIndex: -1, value: "v" },
+      { requestId: "r", questionIndex: 0, value: "v", text: "t" },
+      { requestId: "r", questionIndex: 0, values: [] },
+      { requestId: "r", questionIndex: 0, values: "a" },
+      { requestId: "r", questionIndex: 0, text: "x".repeat(4001) },
       { challenge: "c", decision: "revoked" },
       { kind: "consent", challenge: "c", decision: "approved" },
     ]) {
@@ -135,12 +232,71 @@ describe("session-request", () => {
     }
   });
 
-  it("formats answers without a source", () => {
-    expect(formatRequestAnswer({ kind: "question", question: "Ship?", answer: "yes" })).toBe(
-      "Answer to your question: Ship?\nyes",
+  const request: QuestionRequest = {
+    id: "r",
+    askedAt: "2026-12-08T00:00:00.000Z",
+    questions: [
+      { question: "Ship?", options: [{ text: "Yes", value: "yes" }], images: [] },
+      {
+        question: "Targets?",
+        multiSelect: true,
+        options: [
+          { text: "Web", value: "web" },
+          { text: "CLI", value: "cli" },
+        ],
+        images: [],
+      },
+      { question: "Notes?", options: [], images: [] },
+      { question: "Color?", options: [{ text: "Red", value: "red" }], images: [] },
+    ],
+    answers: [
+      { kind: "option", value: "yes" },
+      { kind: "options", values: ["web", "cli"] },
+      { kind: "text", text: "none" },
+      { kind: "text", text: "teal" },
+    ],
+  };
+
+  it("formats every answer in one source-free message", () => {
+    expect(formatRequestAnswer({ kind: "questions", request })).toBe(
+      [
+        "Answers to your questions:",
+        "1. Ship?",
+        "yes",
+        "2. Targets?",
+        "web, cli",
+        "3. Notes?",
+        "none",
+        "4. Color?",
+        "Other: teal",
+      ].join("\n"),
     );
     expect(formatRequestAnswer({ kind: "consent", decision: "approved" })).toBe(
       "Answer to your interface approval request: approved",
     );
+  });
+
+  it("lists retired answers with unanswered questions marked", () => {
+    expect(retiredAnswersBlock({ ...request, answers: [] })).toBeUndefined();
+    expect(retiredAnswersBlock(undefined)).toBeUndefined();
+    expect(retiredAnswersBlock({ ...request, answers: request.answers.slice(0, 1) })).toBe(
+      [
+        "Answers to your questions:",
+        "1. Ship?",
+        "yes",
+        "2. Targets?",
+        "(unanswered)",
+        "3. Notes?",
+        "(unanswered)",
+        "4. Color?",
+        "(unanswered)",
+      ].join("\n"),
+    );
+  });
+
+  it("caps a detected menu option description", () => {
+    expect(menuOptionDescription(` ${"d".repeat(130)} `)).toBe("d".repeat(120));
+    expect(menuOptionDescription("  ")).toBeUndefined();
+    expect(menuOptionDescription(5)).toBeUndefined();
   });
 });

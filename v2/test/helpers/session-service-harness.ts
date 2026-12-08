@@ -528,6 +528,7 @@ let TEST_HOME = join(TEST_DATA_DIR, "home");
 let hostHome: string | undefined;
 
 const writeTelegramOfferMock: Mock = vi.fn();
+const retireTelegramRequestChoicesMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
 const writeInterfaceConsentMock: Mock = vi.fn();
 const consentPolicyMock: Mock = vi.fn();
@@ -859,6 +860,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readInterfaceConsent: readInterfaceConsentMock,
     writeInterfaceConsent: writeInterfaceConsentMock,
     writeTelegramOffer: writeTelegramOfferMock,
+    retireTelegramRequestChoices: retireTelegramRequestChoicesMock,
     retireTelegramLegacyState: vi.fn(),
     telegramBindingKey: (chatId: number, messageThreadId?: number) =>
       `${chatId}:${messageThreadId ?? "main"}`,
@@ -1828,6 +1830,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readCursorTokenUsageMock.mockReset().mockResolvedValue(undefined);
   loadConfigMock.mockReset().mockReturnValue(baseConfig());
   writeTelegramOfferMock.mockReset();
+  retireTelegramRequestChoicesMock.mockReset();
   readInterfaceConsentMock.mockReset().mockReturnValue(null);
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
@@ -2464,6 +2467,7 @@ export {
   TEST_DATA_DIR,
   TEST_HOME,
   writeTelegramOfferMock,
+  retireTelegramRequestChoicesMock,
   readInterfaceConsentMock,
   writeInterfaceConsentMock,
   consentPolicyMock,

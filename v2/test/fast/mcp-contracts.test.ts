@@ -131,13 +131,13 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "b090aa968a99a03b1425c427c207e541b6ef84ce4918d063050de8044ce52acb",
-  "types.ts": "ffdf775623b2871efcc383534c0800d5c7a03c507db479bf193bdbadd7eb4b90",
+  "server.ts": "c8928fbf230f9fbed02a72cef132ea14672661e7272878e9f6f903e6c53b79cb",
+  "types.ts": "66c9df68a92a9bda119b593ad570165d1d01f9f4e037203a5dbee358d02c24ba",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "901131eb8ae04f6342d0cddcad025af9ead915516c69a45ea9c738b70a767aba",
+  "session-service.ts": "d8bb00129b8352150adc3e305b17b76e45dac4b1de704f2447d6e6fc5f2d2f76",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
-  "session-slots.ts": "04afa80db496e0be5e113d6956bc55942c57b38143ce9d5f7596da2b21cf2335",
-  "task-status.ts": "97d5809aafb0cc6ab09783899920b91190498a992321b8086661343fbcefc855",
+  "session-slots.ts": "bd9d1602625a2efbefb780519fe73839feee3aad96a27dbbd9e433e71827657a",
+  "task-status.ts": "b8dd24c6be92d6d325f27dab4acbda87197746abaad4caa33fc6b3d270eeec6b",
   "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
   "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
   "shared-memory.ts": "f5804ebc0592f40c37cf30a1545d88b37075cd6e7e63b3c9e1817bf42c93de67",
@@ -146,7 +146,7 @@ const reviewedFingerprints = {
   "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
   "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
   "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
-  "review-interface-consent.ts": "a0be3aedb987479f451449cd3e6a329bddef70d10a926c796187f86d22a509ef",
+  "review-interface-consent.ts": "67ca49850496ab67c9068edbcc44a6746bda1c08f97124619ffb3b5d98d09144",
 };
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".

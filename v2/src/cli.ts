@@ -41,6 +41,7 @@ import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
 import { registerReviewGate } from "./review-gate.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
@@ -556,17 +557,69 @@ function renderSourceReplyResponse(response: SourceReplyResponse): string {
 }
 
 /** `<label>` or `<label>=<value>`; the value defaults to the label. */
+function parseChoiceFlag(flag: "--button" | "--option", raw: string): SourceReplyButton {
+  const separator = raw.indexOf("=");
+  const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
+  const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
+  if (!text || !value) {
+    throw new Error(`${flag} takes <label> or <label>=<value>`);
+  }
+  return { text, value };
+}
+
 function choiceFlag(
   flag: "--button" | "--option",
 ): (raw: string, previous: SourceReplyButton[] | undefined) => SourceReplyButton[] {
-  return (raw, previous) => {
-    const separator = raw.indexOf("=");
-    const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
-    const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
-    if (!text || !value) {
-      throw new Error(`${flag} takes <label> or <label>=<value>`);
-    }
-    return [...(previous ?? []), { text, value }];
+  return (raw, previous) => [...(previous ?? []), parseChoiceFlag(flag, raw)];
+}
+
+/**
+ * Repeatable --question groups: commander runs option parsers in argv order,
+ * so each --option, --option-desc, --image and --multi binds to the nearest
+ * preceding --question (and --option-desc to its nearest --option).
+ */
+function questionFlags(): {
+  questions: RequestQuestion[];
+  question: (raw: string) => true;
+  option: (raw: string) => true;
+  optionDesc: (raw: string) => true;
+  image: (raw: string) => true;
+  multi: () => true;
+} {
+  const questions: RequestQuestion[] = [];
+  const last = (flag: string): RequestQuestion => {
+    const current = questions.at(-1);
+    if (!current) throw new Error(`${flag} follows a --question`);
+    return current;
+  };
+  return {
+    questions,
+    question: (raw) => {
+      questions.push({ question: raw, options: [], images: [] });
+      return true;
+    },
+    option: (raw) => {
+      last("--option").options.push(parseChoiceFlag("--option", raw));
+      return true;
+    },
+    optionDesc: (raw) => {
+      const options = last("--option-desc").options;
+      const option = options.at(-1);
+      if (!option) throw new Error("--option-desc follows an --option of the same --question");
+      if (option.description !== undefined)
+        throw new Error("--option-desc is given once per --option");
+      options[options.length - 1] = { ...option, description: raw };
+      return true;
+    },
+    image: (raw) => {
+      last("--image").images.push(raw);
+      return true;
+    },
+    multi: () => {
+      const current = last("--multi");
+      questions[questions.length - 1] = { ...current, multiSelect: true };
+      return true;
+    },
   };
 }
 
@@ -4246,32 +4299,46 @@ export function createProgram(cliEntrypoint: string): Command {
       });
     });
 
+  const questionFlag = questionFlags();
   program
     .command("task-status")
     .description("Read or declare the current task outcome without closing its session.")
     .argument("[state]", "Task outcome: completed, needs_input, or clear")
     .requiredOption("--session <id>", "Session id")
     .option("--revision <integer>", "Revision retained at task start")
-    .option("--question <text>", "needs_input only: question a human answers")
     .option(
-      "--option <label[=value]>",
-      "Answer button for --question; repeatable. The value defaults to the label.",
-      choiceFlag("--option"),
+      "--question <text>",
+      "needs_input only: question a human answers; repeat to ask several in one request",
+      questionFlag.question,
     )
     .option(
+      "--option <label[=value]>",
+      "Answer option of the preceding --question; repeatable. The value defaults to the label.",
+      questionFlag.option,
+    )
+    .option(
+      "--option-desc <text>",
+      "Description of the preceding --option, up to 120 characters",
+      questionFlag.optionDesc,
+    )
+    .option("--multi", "The preceding --question accepts several options", questionFlag.multi)
+    .option(
       "--image <path>",
-      "Image under $SPUR_SESSION_ARTIFACTS_DIR shown with --question; repeatable",
-      (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
+      "Image under $SPUR_SESSION_ARTIFACTS_DIR shown with the preceding --question; repeatable",
+      questionFlag.image,
     )
     .option(
       "--request-interface-approval <manifest-file>",
-      "With --question as summary: ask for Approve/Reject of an interface manifest",
+      "With one --question as summary: ask for Approve/Reject of an interface manifest",
     )
     .option("--json", "Print raw JSON")
     .action(async (state: string | undefined, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const path = `/sessions/${encodeURIComponent(options.session as string)}/task-status`;
-      const images = (options.image as string[] | undefined)?.map(requestImageId);
+      const questions = questionFlag.questions.map((question) => ({
+        ...question,
+        images: question.images.map(requestImageId),
+      }));
       const manifestFile = options.requestInterfaceApproval as string | undefined;
       const interfaceManifest =
         manifestFile === undefined ? undefined : await readJson(manifestFile);
@@ -4285,9 +4352,7 @@ export function createProgram(cliEntrypoint: string): Command {
                 state,
                 revision: options.revision === undefined ? undefined : Number(options.revision),
                 agentLaunchId: process.env["SPUR_AGENT_LAUNCH_ID"],
-                ...(options.question !== undefined ? { question: options.question } : {}),
-                ...(options.option ? { options: options.option } : {}),
-                ...(images ? { images } : {}),
+                ...(questions.length > 0 ? { questions } : {}),
                 ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
               }),
               configPath,
@@ -4306,13 +4371,14 @@ export function createProgram(cliEntrypoint: string): Command {
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .option(
       "--option <value>",
-      "Question option value, menu option label, or approved/rejected for interface approval",
+      "Option value of the current question (repeat on a multi-select question), menu option label, or approved/rejected for interface approval",
+      (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
     )
     .option("--json", "Print raw JSON")
     .action(
       async (
         words: string[],
-        options: { session?: string; option?: string; json?: boolean },
+        options: { session?: string; option?: string[]; json?: boolean },
         command: Command,
       ) => {
         const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4324,13 +4390,20 @@ export function createProgram(cliEntrypoint: string): Command {
         const path = `/sessions/${encodeURIComponent(sessionId)}`;
         const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
         if (!request) throw new Error(`No pending question for ${sessionId}`);
-        const option = options.option;
-        let body: Record<string, string | number>;
+        const picked = options.option ?? [];
+        const question = request.kind === "question" ? currentQuestion(request) : undefined;
+        if (!question?.multiSelect && picked.length > 1)
+          throw new Error("--option repeats only on a multi-select question");
+        const [option] = picked;
+        let body: Record<string, string | number | string[]>;
         if (request.kind === "question") {
+          const target = { requestId: request.id, questionIndex: request.current };
           body =
-            option !== undefined
-              ? { requestId: request.id, value: option }
-              : { requestId: request.id, text };
+            option === undefined
+              ? { ...target, text }
+              : question?.multiSelect
+                ? { ...target, values: picked }
+                : { ...target, value: option };
         } else if (option === undefined) {
           throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
         } else if (request.kind === "menu") {
@@ -4349,7 +4422,12 @@ export function createProgram(cliEntrypoint: string): Command {
           configPath,
         );
         if (options.json) printJson(result);
-        else writeStdout(`Answered ${request.kind} for ${sessionId}\n`);
+        else
+          writeStdout(
+            request.kind === "question" && request.questions.length > 1
+              ? `Answered question ${request.current + 1}/${request.questions.length} for ${sessionId}\n`
+              : `Answered ${request.kind} for ${sessionId}\n`,
+          );
       },
     );
 

@@ -658,7 +658,7 @@ export function wrapTelegramSpawnPrompt(taskText: string): string {
     "",
     "Source: telegram. The requester only sees messages you send with:",
     '"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"',
-    'Offer choices with `--button <label>` or `--button <label>=<value>`, repeatable: "$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me". A click arrives as an ordinary user message carrying the value. Prefer buttons when the answer is one pick from a few options. Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.',
+    'Ask questions with "$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>" [--option <label[=value]>]...; repeat --question to batch them, answers arrive together as one message. Never use native question tools. Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.',
     "Your terminal output is invisible to them. Reply when you need input and when the task completes, with a short result summary.",
   ].join("\n");
 }
@@ -811,6 +811,9 @@ function recordTelegramReplyTarget(
     ...(target.messageThreadId !== undefined ? { messageThreadId: target.messageThreadId } : {}),
     ...(statusMessageId !== undefined ? { statusMessageId } : {}),
     ...(sameTarget && previous.topicName !== undefined ? { topicName: previous.topicName } : {}),
+    ...(sameTarget && previous.lastPostedQuestion !== undefined
+      ? { lastPostedQuestion: previous.lastPostedQuestion }
+      : {}),
     ...(previous?.lastReplyAt !== undefined ? { lastReplyAt: previous.lastReplyAt } : {}),
     lastInboundAt,
   });
@@ -1770,6 +1773,28 @@ async function claimAgentChoice(
   return choice;
 }
 
+const NUMBERED_REPLY = /^\s*\d+(\s*[,\s]\s*\d+)*\s*$/;
+
+/**
+ * A typed reply as an answer to the current question: numbers in 1..n pick
+ * options (several on a multiSelect question, exactly one on a single-choice
+ * one); anything else is free text.
+ */
+export function typedRequestAnswer(
+  request: NonNullable<SourceSessionListItem["request"]>,
+  text: string,
+): RequestAnswer {
+  const base = { requestId: request.id, questionIndex: request.questionIndex };
+  const numbers = NUMBERED_REPLY.test(text) ? (text.match(/\d+/g) ?? []).map(Number) : [];
+  const values = numbers.map((number) => request.optionValues[number - 1]);
+  if (numbers.length > 0 && values.every((value): value is string => value !== undefined)) {
+    if (request.multiSelect) return { ...base, kind: "options", values: [...new Set(values)] };
+    const [value] = values;
+    if (values.length === 1 && value !== undefined) return { ...base, kind: "option", value };
+  }
+  return { ...base, kind: "text", text };
+}
+
 /**
  * The daemon answer a request-bound choice gives, undefined for a plain
  * `--button` choice, null for a retired Revoke button of an older offer.
@@ -1779,7 +1804,13 @@ function requestAnswerOf(choice: TelegramChoice): RequestAnswer | null | undefin
     const { challenge, decision } = choice.interfaceConsent;
     return decision === "revoked" ? null : { kind: "consent_decision", challenge, decision };
   }
-  if (choice.requestId) return { kind: "option", requestId: choice.requestId, value: choice.value };
+  if (choice.requestId !== undefined && choice.questionIndex !== undefined)
+    return {
+      kind: "option",
+      requestId: choice.requestId,
+      questionIndex: choice.questionIndex,
+      value: choice.value,
+    };
   if (choice.menu)
     return { kind: "menu", menuId: choice.menu.id, optionIndex: choice.menu.optionIndex };
   return undefined;
@@ -2224,28 +2255,33 @@ async function deliverRoutedPrompt(
       return;
     }
   }
-  // A typed reply to a pending question is its answer, through the daemon's one
-  // answer path; answered elsewhere meanwhile, it falls through as a message.
+  // A typed reply to a pending question answers its current question, through
+  // the daemon's one answer path. Moved to another question meanwhile, the
+  // user is pointed at it; with the request gone, it falls through as a message.
   const answerText = text.trim();
   if (
-    session.requestId &&
+    session.request &&
     deps.answerRequest &&
     answerText &&
     answerText.length <= MAX_REQUEST_ANSWER_TEXT
   ) {
     let answered = false;
     try {
-      await deps.answerRequest(session.id, {
-        kind: "text",
-        requestId: session.requestId,
-        text: answerText,
-      });
+      await deps.answerRequest(session.id, typedRequestAnswer(session.request, answerText));
       answered = true;
     } catch (error) {
       if (!(error instanceof RequestSupersededError)) {
         if (current())
           await ctx.reply(`Answer failed: ${redactedErrorText(deps, error)}. Send it again.`);
         return;
+      }
+      if (error.reason === "index") {
+        const moved = (await findSession(deps, session.id))?.request;
+        if (moved?.id === session.request.id) {
+          if (current())
+            await ctx.reply(`Answer Question ${moved.questionIndex + 1}/${moved.questionCount}`);
+          return;
+        }
       }
     }
     // Delivered: a failed ack must never ask the user to resend.

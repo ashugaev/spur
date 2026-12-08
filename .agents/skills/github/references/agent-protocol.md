@@ -13,6 +13,7 @@ INTERFACE
   Obtain matching user authorization before dependent coding; prior explicit approval covering proposed scope counts.
   Ask required approval in current session chat; user's typed reply there counts as approval. Show full canonical manifest or its path.
   Request interface consent with `"$SPUR_STATUS_COMMAND" needs_input --question "<summary>" --request-interface-approval <manifest-file> [--image <screenshot>]...`; every source approves through one route. No source configured: request stands, never report a blocker.
+  Ask other questions as one request: put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.
   Never use ordinary buttons as consent or rewrite/re-hash manifest.
   Treat typed/button reply as human prompt approval, never authenticated CI consent.
   Require spec-critic to independently check classification and matching authorization; implementer cannot self-exempt scope.

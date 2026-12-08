@@ -2345,7 +2345,8 @@ describe("startServer", () => {
       answer: RequestAnswer,
     ) {
       answers.push(answer);
-      if (answer.kind === "text") throw new RequestSupersededError("Question already answered");
+      if (answer.kind === "text")
+        throw new RequestSupersededError("Question 2/2 is current", "index");
       if (answer.kind === "consent_decision")
         throw answer.challenge === "c-policy"
           ? new ConsentRejectedError("policy-unavailable", "policy read failed")
@@ -2382,13 +2383,28 @@ describe("startServer", () => {
     try {
       expect((await post("/sessions/demo-1/answer", { optionIndex: 1 })).status).toBe(200);
       expect(
-        (await post("/sessions/demo-1/answer", { requestId: "r1", value: "deploy" })).status,
+        (
+          await post("/sessions/demo-1/answer", {
+            requestId: "r1",
+            questionIndex: 0,
+            values: ["web", "cli"],
+          })
+        ).status,
       ).toBe(200);
-      const stale = await post("/sessions/demo-1/answer", { requestId: "r1", text: "late" });
+      const stale = await post("/sessions/demo-1/answer", {
+        requestId: "r1",
+        questionIndex: 0,
+        text: "late",
+      });
       expect(stale.status).toBe(409);
-      await expect(stale.json()).resolves.toMatchObject({ code: "request_superseded" });
+      await expect(stale.json()).resolves.toMatchObject({
+        code: "request_superseded",
+        reason: "index",
+      });
       const mixed = await post("/sessions/demo-1/answer", { requestId: "r1", optionIndex: 0 });
       expect(mixed.status).toBe(400);
+      const unindexed = await post("/sessions/demo-1/answer", { requestId: "r1", value: "x" });
+      expect(unindexed.status).toBe(400);
       const decided = await post("/sessions/demo-1/answer", {
         challenge: "c-decided",
         decision: "approved",
@@ -2410,8 +2426,8 @@ describe("startServer", () => {
       });
       expect(answers).toEqual([
         { native: 1 },
-        { kind: "option", requestId: "r1", value: "deploy" },
-        { kind: "text", requestId: "r1", text: "late" },
+        { kind: "options", requestId: "r1", questionIndex: 0, values: ["web", "cli"] },
+        { kind: "text", requestId: "r1", questionIndex: 0, text: "late" },
         { kind: "consent_decision", challenge: "c-decided", decision: "approved" },
         { kind: "consent_decision", challenge: "c-policy", decision: "approved" },
       ]);

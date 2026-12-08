@@ -185,6 +185,7 @@ import {
 } from "./snapshots.js";
 import { parseTaskStatusRequest, TaskStatusError } from "./task-status.js";
 import {
+  currentQuestion,
   InvalidRequestAnswerError,
   parseRequestAnswerBody,
   RequestSupersededError,
@@ -197,6 +198,8 @@ interface JsonError {
 
 export function projectSourceSession(session: SessionListView): SourceWorkSessionItem {
   const pending = session.lifecycle.operation?.phase === "pending";
+  const question =
+    session.request?.kind === "question" ? currentQuestion(session.request) : undefined;
   const candidate =
     session.pr?.url ?? session.slots?.links.find((link) => link.label === "pr")?.url;
   let prUrl: string | undefined;
@@ -229,7 +232,17 @@ export function projectSourceSession(session: SessionListView): SourceWorkSessio
     ...(session.slots?.title ? { title: session.slots.title } : {}),
     ...(dropsQueuedSend(session) ? { inactive: true } : {}),
     ...(prUrl ? { prUrl } : {}),
-    ...(session.request?.kind === "question" ? { requestId: session.request.id } : {}),
+    ...(question && session.request?.kind === "question"
+      ? {
+          request: {
+            id: session.request.id,
+            questionIndex: session.request.current,
+            questionCount: session.request.questions.length,
+            optionValues: question.options.map((option) => option.value),
+            multiSelect: question.multiSelect === true,
+          },
+        }
+      : {}),
   };
 }
 
@@ -3538,7 +3551,11 @@ export async function startServer(
         failRequest(response, error.statusCode, message, {
           method,
           path,
-          payload: { code: error.code, error: error.message },
+          payload: {
+            code: error.code,
+            ...(error instanceof RequestSupersededError ? { reason: error.reason } : {}),
+            error: error.message,
+          },
         });
         return;
       }

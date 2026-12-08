@@ -564,8 +564,13 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   const bindings = [purpose, choice.requestId, menu].filter((entry) => entry !== undefined);
   return (
     bindings.length <= 1 &&
-    (choice.requestId === undefined ||
-      (typeof choice.requestId === "string" && choice.requestId.length > 0)) &&
+    (choice.requestId === undefined
+      ? choice.questionIndex === undefined
+      : typeof choice.requestId === "string" &&
+        choice.requestId.length > 0 &&
+        typeof choice.questionIndex === "number" &&
+        Number.isSafeInteger(choice.questionIndex) &&
+        choice.questionIndex >= 0) &&
     (menu === undefined ||
       (isRecord(menu) &&
         typeof menu.id === "string" &&
@@ -605,6 +610,7 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
     (target.statusMessageId === undefined ||
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
+    (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
     (target.lastInboundAt === undefined || typeof target.lastInboundAt === "string") &&
     (target.lastReplyAt === undefined || typeof target.lastReplyAt === "string") &&
     typeof target.updatedAt === "string"
@@ -3252,21 +3258,25 @@ export function writeTelegramOffer(
   writeTelegramChoices(dataDir, projectId, sourceId, [...kept, ...offer.choices]);
 }
 
-/** Retires only the choices bound to one answered request (question id or menu id). */
+/**
+ * Retires the choices bound to one request (request id, menu id or challenge);
+ * with questionIndex, only that question's choices of the request.
+ */
 export function retireTelegramRequestChoices(
   dataDir: string,
   projectId: string,
   sourceId: string,
   sessionId: string,
   requestId: string,
+  questionIndex?: number,
 ): void {
   const choices = readTelegramChoices(dataDir, projectId, sourceId);
   const kept = choices.filter(
     (choice) =>
       choice.sessionId !== sessionId ||
-      (choice.requestId !== requestId &&
-        choice.menu?.id !== requestId &&
-        choice.interfaceConsent?.challenge !== requestId),
+      (choice.requestId === requestId
+        ? questionIndex !== undefined && choice.questionIndex !== questionIndex
+        : choice.menu?.id !== requestId && choice.interfaceConsent?.challenge !== requestId),
   );
   if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }

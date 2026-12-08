@@ -38,8 +38,15 @@ export interface SourceSessionListItem {
   title?: string;
   /** Present when a message sent to this session would be dropped (stopped, error, killed). */
   inactive?: true;
-  /** Pending declared question; a typed reply answers it. */
-  requestId?: string;
+  /** Current question of a pending declared request; a typed reply answers it. */
+  request?: {
+    id: string;
+    questionIndex: number;
+    questionCount: number;
+    /** Option values of the current question, in order; a typed number picks one. */
+    optionValues: string[];
+    multiSelect: boolean;
+  };
 }
 
 export interface SourceSpawnSessionRequest {
