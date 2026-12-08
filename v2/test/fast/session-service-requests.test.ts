@@ -825,7 +825,7 @@ describe("SessionService requests", () => {
       try {
         await service.writeTaskStatus("api-1", {
           ...consentDeclaration,
-          questions: [{ ...consentDeclaration.questions[0], images: ["a.png"] }],
+          questions: [{ question: "Approve run --dry-run?", options: [], images: ["a.png"] }],
         });
         const request = (await service.get("api-1")).request;
         if (request?.kind !== "consent") throw new Error("expected a consent request");

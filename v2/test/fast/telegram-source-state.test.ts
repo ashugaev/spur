@@ -761,9 +761,6 @@ describe("sendTelegramReply formatting", () => {
           branch: "feature/change",
           baseBranch: "main",
           projectId: "api",
-          sourceId: "telegram",
-          chatId,
-          approverUserId: 7,
           manifest: {
             version: 1,
             repository: "owner/repo",
