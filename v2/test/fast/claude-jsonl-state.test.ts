@@ -1282,6 +1282,37 @@ describe("parseConversationBatch", () => {
     expect(messages[1]).toMatchObject({ role: "assistant", text: "hi" });
   });
 
+  it("drops the api-request-blob echo of a prompt with its system-reminder context", () => {
+    const prompt = "Roll out the checkout v2 flag. Wait for instructions.";
+    const lines = jsonl(
+      { type: "user", message: { role: "user", content: prompt } },
+      {
+        type: "api-request-blob",
+        sessionId: "s-1",
+        hash: "b8d2",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: feature-x\n\nMain branch (you will usually use this for PRs): main\n\nStatus:\n(clean)\n\nRecent commits:\n7a94413 init\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>",
+            },
+            {
+              type: "text",
+              text: "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n- End git commit messages with:\nCo-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>\n</system-reminder>\n",
+            },
+            { type: "text", text: prompt },
+          ],
+        },
+      },
+      { type: "api-request-blob", message: { role: "system", content: "system prompt" } },
+    );
+
+    const messages = messagesOf(parseConversationBatch(lines, NOW).entries);
+
+    expect(messages).toEqual([expect.objectContaining({ role: "user", text: prompt })]);
+  });
+
   it("flags Bash calls that touch Spur session tools without keeping the input", () => {
     const bash = (command: string) => ({
       type: "assistant",

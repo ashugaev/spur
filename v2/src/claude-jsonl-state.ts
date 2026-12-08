@@ -1063,6 +1063,10 @@ export function parseConversationBatch(
     const message = unwrapMessage(parsed);
     const role = extractRole(parsed, message);
     if (role !== "user" && role !== "assistant") continue;
+    // A typed record other than the turn itself (Claude Code's api-request-blob echoes
+    // the prompt with its <system-reminder> context blocks) is no conversation turn.
+    const type = parsed["type"];
+    if (typeof type === "string" && type !== role) continue;
 
     const timestampMs = extractTimestampMs(parsed, message, nowMs);
 
