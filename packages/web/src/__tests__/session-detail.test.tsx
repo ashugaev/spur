@@ -5125,6 +5125,54 @@ describe("SessionDetail logs", () => {
     expect(screen.queryByRole("link", { name: /history snapshot/i })).not.toBeInTheDocument();
   });
 
+  it("renders user input text from the message of a record without details text", async () => {
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+
+      if (url === "/api/sessions/api-a1") {
+        return new Response(JSON.stringify(sessionFixture()), { status: 200 });
+      }
+
+      if (url === "/api/sessions/api-a1/conversation") {
+        return new Response(JSON.stringify(conversationFixture({ messages: [] })), { status: 200 });
+      }
+
+      if (url === "/api/runtime/voice") {
+        return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
+      }
+
+      if (url === "/api/sessions/api-a1/logs") {
+        return new Response(
+          JSON.stringify([
+            {
+              timestamp: "2026-04-02T10:01:10.000Z",
+              event: "session.input.received",
+              level: "info",
+              message: "Fix the failing test",
+              details: {
+                inputKind: "send_message",
+                source: "send_direct",
+                attachments: [{ id: "upload.png", name: "upload.png" }],
+              },
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<SessionDetail sessionId="api-a1" />);
+
+    fireEvent.click(await findSecondaryAction(/^logs$/i));
+
+    expect(await screen.findByText("Fix the failing test")).toBeInTheDocument();
+    expect(screen.getByText("User input")).toBeInTheDocument();
+    expect(screen.getByText("send message")).toBeInTheDocument();
+    expect(screen.getByText("Attachment upload.png")).toBeInTheDocument();
+  });
+
   it("shows automatic history snapshot links after switching to the system view", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;

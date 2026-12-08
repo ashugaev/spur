@@ -3329,7 +3329,6 @@ describe("startConfiguredTriggers", () => {
           details: expect.objectContaining({
             inputKind: "trigger_send_prompt",
             source: "trigger",
-            text: "Run $manager and $github. Address the latest requested review changes on the active PR.",
             eventName: "github:comment",
           }),
         }),
@@ -3505,7 +3504,6 @@ describe("startConfiguredTriggers", () => {
           details: expect.objectContaining({
             inputKind: "trigger_send_prompt",
             source: "trigger",
-            text: "Read the active PR feedback and fix it.",
           }),
         }),
       ]);
@@ -3561,7 +3559,6 @@ describe("startConfiguredTriggers", () => {
           details: expect.objectContaining({
             inputKind: "trigger_send_prompt",
             source: "trigger",
-            text: "Read the failing CI report and fix it.",
           }),
         }),
       ]);

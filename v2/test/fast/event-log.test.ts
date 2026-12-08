@@ -27,6 +27,7 @@ import {
   DEFAULT_EVENT_LOG_RETAIN_ARCHIVES,
   DEFAULT_EVENT_LOG_COLLAPSE_WINDOW_MS,
   buildUserInputLogEntry,
+  logUserInputEvent,
 } from "../../src/event-log.js";
 
 const tempDirs: string[] = [];
@@ -140,7 +141,6 @@ describe("buildUserInputLogEntry", () => {
         eventName: "github:comment",
         inputKind: "trigger_send_prompt",
         source: "trigger",
-        text: "fix it",
         attachments: [{ id: "shot.png", name: "shot.png" }],
       },
     });
@@ -156,6 +156,45 @@ describe("buildUserInputLogEntry", () => {
         text: "   ",
       }),
     ).toBeNull();
+  });
+
+  it("summarizes attachment-only input in message without a details text key", () => {
+    const entry = buildUserInputLogEntry({
+      sessionId: "api-1",
+      projectId: "api",
+      kind: "send_message",
+      source: "send",
+      text: "  ",
+      attachments: [{ id: "shot.png", name: "shot.png" }],
+    });
+    expect(entry?.message).toBe("1 attachment");
+    expect(entry?.details?.["attachments"]).toEqual([{ id: "shot.png", name: "shot.png" }]);
+    expect(entry?.details).not.toHaveProperty("text");
+  });
+});
+
+describe("logUserInputEvent", () => {
+  it("writes input text once per line in the global log and the session shard", () => {
+    const dataDir = makeTempDir();
+    const text = Array.from({ length: 4096 }, (_, index) =>
+      String.fromCharCode(97 + (index % 26)),
+    ).join("");
+    logUserInputEvent(dataDir, {
+      sessionId: "api-1",
+      projectId: "api",
+      kind: "send_message",
+      source: "send",
+      text,
+    });
+
+    for (const path of [eventLogPath(dataDir), sessionEventLogPath(dataDir, "api-1")]) {
+      const line = readFileSync(path, "utf8").trim();
+      expect(line.split(text)).toHaveLength(2);
+      expect(line.length).toBeLessThan(2 * text.length);
+      const parsed = JSON.parse(line) as { message?: string; details?: Record<string, unknown> };
+      expect(parsed.message).toBe(text);
+      expect(parsed.details).not.toHaveProperty("text");
+    }
   });
 });
 

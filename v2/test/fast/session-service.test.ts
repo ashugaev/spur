@@ -3498,10 +3498,10 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn",
-          text: "hello",
         }),
       }),
     ]);
+    expect(inputLogEntries("api-1")[0]).not.toHaveProperty("details.text");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
     expect(
       logSpurEventMock.mock.calls
@@ -10451,7 +10451,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn_background",
-          text: "hello",
         }),
       }),
     ]);
@@ -12037,7 +12036,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn",
-          text: "describe this image",
           attachments: [{ id: "1773828300000-shot.png", name: "shot.png" }],
         }),
       }),
@@ -14119,7 +14117,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send",
-          text: "follow up",
         }),
       }),
     ]);
@@ -16658,7 +16655,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send",
-          text: "follow up",
         }),
       }),
     ]);
@@ -17643,7 +17639,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send_direct",
-          text: "send immediately",
         }),
       }),
     ]);
@@ -23104,7 +23099,6 @@ describe("SessionService", () => {
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send_direct",
-          text: "inspect this",
           attachments: [{ id: "1773828300000-shot.png", name: "shot.png" }],
         }),
       }),
@@ -60751,7 +60745,6 @@ describe("SessionService", () => {
           details: expect.objectContaining({
             inputKind: "respawn_override_prompt",
             source: "respawn",
-            text: "edited prompt",
             attachments: [
               { id: "1773828300000-source.png", name: "source.png" },
               { id: "1773828300000-new.png", name: "new.png" },

@@ -2539,7 +2539,6 @@ projects:
         details: expect.objectContaining({
           inputKind: "spawn_prompt",
           source: "spawn",
-          text: "logged spawn prompt",
         }),
       }),
       expect.objectContaining({
@@ -2548,7 +2547,6 @@ projects:
         details: expect.objectContaining({
           inputKind: "send_message",
           source: "send_direct",
-          text: "logged send prompt",
           attachments: [
             { id: expect.stringContaining("runtime-send.png"), name: "runtime-send.png" },
           ],
