@@ -28,8 +28,8 @@
 - `POST /auth-accounts/:id/login-input` — submit code or cancel; `v2/src/server.ts`.
 - `GET /auth-accounts/:id/login-status` — durable OAuth readiness; `v2/src/server.ts`.
 - `PATCH /auth-pools/:provider` — default account and quota rotation; creates a missing pool; `v2/src/server.ts`.
-- `POST /auth-leases` — body `{provider:"codex", leaseId, ownerDir}`; `201` Auto binding with routing token; `ownerDir` must hold a running isolated `owner.sock`; no ready account or 32 live leases `409`; not an MCP operation; `v2/src/session-service.ts`.
-- `DELETE /auth-leases/:leaseId` — revoke a lease; unknown id succeeds; leases of stopped owners are revoked on the next issue, account removal or daemon start; not an MCP operation; `v2/src/session-service.ts`.
+- `POST /auth-leases` — lease a Codex Auto binding to an isolated daemon; not an MCP operation; `v2/src/session-service.ts`.
+- `DELETE /auth-leases/:leaseId` — release a lease; not an MCP operation; `v2/src/session-service.ts`.
 - `GET /projects`
 - `GET /projects/cron?project=<id>` — cron sources, bound triggers, owner-file drift, last tick/action from the live event log; `project` optional; `404` unknown project; `v2/src/cron-jobs.ts`.
 - `GET /projects/cron/edit` — disk draft for a Cron spawn trigger; MCP `get_cron_job_draft`; `v2/src/cron-job-editor.ts`.

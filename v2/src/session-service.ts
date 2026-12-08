@@ -8172,8 +8172,19 @@ export class SessionService {
   /** Revokes the routing key and drops host config copies from the session's managed home. */
   private async revokeManagedAuthorization(sessionId: string, agent: AgentName): Promise<void> {
     const lease = agent === "codex" ? this.authLease : undefined;
-    if (lease) await lease.revoke(sessionId);
-    else await this.authProxy.revokeSession(sessionId);
+    if (lease) {
+      try {
+        await lease.revoke(sessionId);
+      } catch (error) {
+        // The lending daemon reaps the lease once this daemon's owner stops.
+        this.logEvent("auth.lease.release_failed", {
+          level: "warn",
+          sessionId,
+          message: `Could not release leased authorization: ${error instanceof Error ? error.message : String(error)}`,
+          details: { leaseId: lease.leaseIdFor(sessionId) },
+        });
+      }
+    } else await this.authProxy.revokeSession(sessionId);
     scrubManagedClaudeHome(slotToolDir(this.config.dataDir, sessionId));
   }
 
@@ -32329,7 +32340,8 @@ export class SessionService {
         : [];
     let effectiveAuth = session.auth;
     let authError: string | undefined;
-    if (session.auth) {
+    // A leased binding lives in the lending daemon's proxy; the record is the local view.
+    if (session.auth && !(session.agent === "codex" && this.authLease)) {
       try {
         effectiveAuth =
           (await this.readAuthorizationState()).sessions.find(

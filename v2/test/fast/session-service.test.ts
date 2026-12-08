@@ -23844,6 +23844,7 @@ describe("SessionService", () => {
         );
         expect(authLeaseRegisterMock).toHaveBeenCalledExactlyOnceWith("api-1");
         expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+        expect(authProxyGetStateMock).not.toHaveBeenCalled();
         expect(sessions.get("api-1")?.auth).toEqual({
           sessionId: "api-1",
           provider: "codex",
@@ -23921,27 +23922,75 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("re-leases a leased record on restore and fails loudly when refused", async () => {
+      it("kills a leased session when the lending daemon cannot release it", async () => {
         useLeaseUrl();
-        createSessionStore(runningSession({ agent: "codex", auth: leasedAuth() }));
-        const service = await createDisposedSessionService();
-        vi.spyOn(
-          service as unknown as {
-            prepareRestoreAuthorization(...args: unknown[]): Promise<unknown>;
-          },
-          "prepareRestoreAuthorization",
-        ).mockResolvedValue({
-          selection: { sessionId: "api-1", provider: "codex", accountId: null },
-          checkedCodexResumeId: null,
-        });
-        authLeaseRegisterMock.mockRejectedValueOnce(
-          new Error("Host authorization lease refused: HTTP 409"),
+        const sessions = createSessionStore(
+          runningSession({ agent: "codex", auth: leasedAuth(), worktree: false }),
         );
-        await expect(service.restore("api-1", { restart: true })).rejects.toThrow("HTTP 409");
-        expect(authLeaseRegisterMock).toHaveBeenCalledExactlyOnceWith("api-1");
-        expect(createTmuxSessionMock).not.toHaveBeenCalled();
-        expect(directEvents()).toHaveLength(0);
+        authLeaseRevokeMock.mockRejectedValueOnce(new Error("fetch failed"));
+        const service = await createDisposedSessionService();
+        await service.kill("api-1");
+        expect(sessions.get("api-1")?.status).toBe("killed");
+        expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+        const failures = logSpurEventMock.mock.calls.filter(
+          ([, event]) => event.event === "auth.lease.release_failed",
+        );
+        expect(failures).toHaveLength(1);
+        expect(failures[0]![1]).toMatchObject({ details: { leaseId: "lease_api-1" } });
         service.dispose();
+      });
+
+      describe("restore of a leased record", () => {
+        function spurManagedThread(): void {
+          const dir = join(TEST_DATA_DIR, "session-tools", "api-1", "codex-home", "sessions");
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(
+            join(dir, "native-thread.jsonl"),
+            JSON.stringify({
+              type: "session_meta",
+              payload: {
+                id: "native-thread",
+                cwd: "/tmp/spur-worktrees/api/api-1",
+                model_provider: "spur_managed",
+              },
+            }) + "\n",
+          );
+        }
+
+        it("re-leases the same session through selection", async () => {
+          useLeaseUrl();
+          spurManagedThread();
+          createSessionStore(
+            runningSession({ agent: "codex", agentSessionId: "native-thread", auth: leasedAuth() }),
+          );
+          const service = await createDisposedSessionService();
+          await service.restore("api-1", { restart: true });
+          expect(authLeaseRegisterMock).toHaveBeenCalledExactlyOnceWith("api-1");
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(createTmuxSessionMock).toHaveBeenCalledWith(
+            expect.objectContaining({
+              env: expect.objectContaining({ SPUR_AUTH_PROXY_TOKEN: "lease-routing-key" }),
+            }),
+          );
+          service.dispose();
+        });
+
+        it("fails loudly when the lease is refused", async () => {
+          useLeaseUrl();
+          spurManagedThread();
+          createSessionStore(
+            runningSession({ agent: "codex", agentSessionId: "native-thread", auth: leasedAuth() }),
+          );
+          authLeaseRegisterMock.mockRejectedValueOnce(
+            new Error("Host authorization lease refused: HTTP 409"),
+          );
+          const service = await createDisposedSessionService();
+          await expect(service.restore("api-1", { restart: true })).rejects.toThrow("HTTP 409");
+          expect(authLeaseRegisterMock).toHaveBeenCalledExactlyOnceWith("api-1");
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+          expect(directEvents()).toHaveLength(0);
+          service.dispose();
+        });
       });
 
       it("keeps a direct Codex record direct on restore under a lease", async () => {
