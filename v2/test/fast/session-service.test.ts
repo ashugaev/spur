@@ -3504,7 +3504,7 @@ describe("SessionService", () => {
         }),
       }),
     ]);
-    expect(inputLogEntries("api-1")[0]?.details).not.toHaveProperty("text");
+    expect(inputLogEntries("api-1")[0]).not.toHaveProperty("details.text");
     expect(runSpawnPreflightMock).not.toHaveBeenCalled();
     expect(
       logSpurEventMock.mock.calls
