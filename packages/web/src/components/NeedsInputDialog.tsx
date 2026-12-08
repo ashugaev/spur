@@ -1,6 +1,15 @@
 "use client";
 
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import { createPortal } from "react-dom";
 import { BusyContent } from "@/components/BusyContent";
 import { IconCloseButton } from "@/components/IconCloseButton";
@@ -171,15 +180,33 @@ function RequestImageLightbox({
   }, [canGoNext, canGoPrevious, index, onClose, onIndex]);
 
   const image = images[index];
+  // A request image outside session.artifacts has no size: read it from the file.
+  const [sizes, setSizes] = useState<Record<string, number>>({});
+  const unsizedHref = image && image.artifact.size === 0 ? image.href : null;
+  useEffect(() => {
+    if (!unsizedHref || sizes[unsizedHref] !== undefined) return;
+    const controller = new AbortController();
+    fetch(unsizedHref, { method: "HEAD", signal: controller.signal })
+      .then((response) => {
+        const length = Number(response.headers.get("content-length"));
+        if (response.ok && length > 0)
+          setSizes((current) => ({ ...current, [unsizedHref]: length }));
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [sizes, unsizedHref]);
+
   if (!image) return null;
   const setPreview = (artifactId: string, state: ArtifactPreviewState) =>
     setPreviewStates((current) => ({ ...current, [artifactId]: state }));
+  const measured = sizes[image.href];
 
   return createPortal(
-    <div data-needs-input-lightbox="true">
+    // Above the ask modal (z-60): the lightbox itself is z-50.
+    <div className="relative z-[70]" data-needs-input-lightbox="true">
       <Suspense fallback={null}>
         <ArtifactLightbox
-          artifact={image.artifact}
+          artifact={measured ? { ...image.artifact, size: measured } : image.artifact}
           artifactHref={image.href}
           canGoNext={canGoNext}
           canGoPrevious={canGoPrevious}
@@ -266,7 +293,7 @@ function Strip({
       </span>
       <IconCloseButton
         idleTextClass="border-transparent text-[var(--color-text-secondary)]"
-        label="Close"
+        label="Close dialog"
         sizeClass="h-7 w-7 max-sm:h-11 max-sm:w-11"
         onClick={onClose}
       />
@@ -301,6 +328,8 @@ function TextAnswerRow({
   busy,
   disabled,
   failed,
+  text,
+  setText,
   onSubmit,
 }: {
   sessionId: string;
@@ -309,9 +338,11 @@ function TextAnswerRow({
   disabled: boolean;
   /** The last text send failed; the text stays for Retry. */
   failed: boolean;
+  /** Draft owned by the stepper: it survives a question answered elsewhere. */
+  text: string;
+  setText: Dispatch<SetStateAction<string>>;
   onSubmit: (text: string) => void;
 }) {
-  const [text, setText] = useState("");
   const voice = useVoiceInput({
     contextKey: `needs-input:${sessionId}`,
     onTranscribed: (spoken) =>
@@ -406,17 +437,23 @@ function QuestionSteps({
   const [failed, setFailed] = useState<Pending | null>(null);
   const [sent, setSent] = useState(false);
   const [openImage, setOpenImage] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  // 1-based numbers of questions another source answered while this one was open.
+  const [answeredElsewhere, setAnsweredElsewhere] = useState<{ from: number; to: number } | null>(
+    null,
+  );
   const bodyRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   const live = session.request;
   useEffect(() => {
-    // Progress from another source (Telegram, CLI) advances the stepper.
+    // Progress from another source (Telegram, CLI) advances the stepper; the draft stays.
     if (live?.kind !== "question" || live.id !== request.id || sending) return;
     if (live.answers.length <= answers.length) return;
     setAnswers(live.answers);
     setEarlier(live.answers.length);
     setStep((current) => (current === answers.length ? live.answers.length : current));
+    setAnsweredElsewhere({ from: answers.length + 1, to: live.answers.length });
     setFailed(null);
   }, [answers.length, live, request.id, sending]);
 
@@ -448,6 +485,8 @@ function QuestionSteps({
       const next = [...answers, pending.answer];
       setAnswers(next);
       setChecked([]);
+      setDraft("");
+      setAnsweredElsewhere(null);
       onAnswered();
       if (next.length >= steps.length) {
         setSent(true);
@@ -594,6 +633,13 @@ function QuestionSteps({
       />
       <div className="min-h-0 flex-1 overflow-y-auto" ref={bodyRef}>
         <ContextLine session={session} />
+        {answeredElsewhere && !sent ? (
+          <p className="px-4 pt-1 text-meta text-[var(--color-text-tertiary)]" role="status">
+            {answeredElsewhere.from === answeredElsewhere.to
+              ? `Question ${answeredElsewhere.from} was answered elsewhere`
+              : `Questions ${answeredElsewhere.from}–${answeredElsewhere.to} were answered elsewhere`}
+          </p>
+        ) : null}
         {sent ? (
           <ol aria-label="Answers" className="mt-3 border-t border-[var(--color-border-default)]">
             {steps.map((entry, index) => {
@@ -698,9 +744,10 @@ function QuestionSteps({
                     busy={sending?.key === "text"}
                     disabled={busy}
                     failed={failed?.key === "text"}
-                    key={step}
                     label={current.options.length > 0 ? "Other answer" : "Answer"}
                     sessionId={session.id}
+                    setText={setDraft}
+                    text={draft}
                     onSubmit={sendText}
                   />
                 ) : null}
@@ -1034,7 +1081,7 @@ export function NeedsInputDialog({
         onClose();
         return;
       }
-      if (event.key !== "Tab") return;
+      if (event.key !== "Tab" || document.querySelector("[data-needs-input-lightbox]")) return;
       const panel = panelRef.current;
       if (!panel) return;
       const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));

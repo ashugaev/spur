@@ -8,15 +8,20 @@ vi.mock("@/components/SessionDetail", () => ({
     artifact,
     position,
     onNext,
+    onClose,
   }: {
     artifact: SpurSessionArtifact;
     position: { index: number; total: number };
     onNext: () => void;
+    onClose: () => void;
   }) => (
     <div aria-label={`Artifact preview ${artifact.name}`} role="dialog">
-      {position.index} / {position.total}
+      {position.index} / {position.total} · {artifact.size} B
       <button type="button" onClick={onNext}>
         Next artifact
+      </button>
+      <button type="button" onClick={onClose}>
+        Close artifact preview
       </button>
     </div>
   ),
@@ -222,6 +227,34 @@ describe("NeedsInputDialog questions", () => {
     expect(answers).toHaveTextContent("Task, Outputs");
     expect(within(answers).getAllByText("Answered earlier")).toHaveLength(2);
     expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus();
+    expect(within(dialog).getByRole("button", { name: "Close dialog" })).toBeInTheDocument();
+  });
+
+  it("keeps the Other draft when another source answers the open question", async () => {
+    const view = renderDialog();
+    const other = within(view.dialog).getByRole("textbox", { name: "Other answer" });
+    fireEvent.change(other, { target: { value: "Tabs in the rail" } });
+
+    view.rerender(
+      <NeedsInputDialog
+        session={makeSession({
+          ...request,
+          answers: [...request.answers, { kind: "option", value: "pane" }],
+          current: 2,
+        })}
+        onAnswered={view.onAnswered}
+        onClose={view.onClose}
+        onSent={view.onSent}
+      />,
+    );
+
+    expect(await within(view.dialog).findByText("3 of 3")).toBeInTheDocument();
+    expect(within(view.dialog).getByRole("status")).toHaveTextContent(
+      "Question 2 was answered elsewhere",
+    );
+    expect(within(view.dialog).getByRole("textbox", { name: "Other answer" })).toHaveValue(
+      "Tabs in the rail",
+    );
   });
 
   it("failed multi-select send marks every checked row and keeps them checked", async () => {
@@ -283,6 +316,39 @@ describe("NeedsInputDialog questions", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("request image lightbox sits above the modal, reads the file size and closes alone", async () => {
+    const fetchSpy = vi
+      .spyOn(global, "fetch")
+      .mockImplementation(async (_input, init) =>
+        init?.method === "HEAD"
+          ? new Response(null, { headers: { "content-length": "2345" } })
+          : new Response(JSON.stringify({ available: false }), { status: 200 }),
+      );
+    const { onClose } = renderDialog({
+      ...request,
+      questions: [{ question: "Which one?", options: [], images: ["a.png"] }],
+      answers: [],
+      current: 0,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
+    const preview = await screen.findByRole("dialog", { name: "Artifact preview a.png" });
+    expect(preview.closest("[data-needs-input-lightbox]")).toHaveClass("relative", "z-[70]");
+    await waitFor(() => expect(preview).toHaveTextContent("2345 B"));
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/sessions/api-a1/artifacts/a.png",
+      expect.objectContaining({ method: "HEAD" }),
+    );
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open image 1 of 1" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Close artifact preview" }));
+    expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("request images open the lightbox across the question images", async () => {
