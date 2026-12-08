@@ -42,6 +42,7 @@ import {
   parseImages,
   requestAnswerValue,
   RequestSupersededError,
+  queuedEntryCarries,
   retiredAnswersBlock,
   type QuestionRequest,
   type RequestAnswer,
@@ -19873,7 +19874,7 @@ export class SessionService {
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
     const latestQueued = queuedMessages(latest);
-    if (latestQueued.includes(message)) {
+    if (latestQueued.some((entry) => queuedEntryCarries(entry, message))) {
       this.logEvent("session.message.duplicate_ignored", {
         level: "info",
         sessionId: base.id,
@@ -20825,34 +20826,15 @@ export class SessionService {
             (await this.paneGenerationMatches(current, prepared.generation)),
           );
         });
-      // A direct send carries the answers of the request it retires (read
-      // here, checked unchanged under the lock at retire); a queued entry
-      // already carried them when it was queued, so a request declared since
-      // leaves its answers as the next queue entry instead.
-      const answersAtPrepare =
-        intent.kind === "direct"
-          ? retiredAnswersBlock(taskStatusView(prepared.session).request)
-          : undefined;
+      // The delivered text carries the answers of the request it retires: read
+      // here, checked unchanged under the lock at retire.
+      const answersAtPrepare = retiredAnswersBlock(taskStatusView(prepared.session).request);
       const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
       let taskRevisionRetired = false;
       const retireTaskRevision = (current: SessionRecord): boolean => {
         if (taskRevisionRetired) return true;
-        const answers = retiredAnswersBlock(taskStatusView(current).request);
-        if (intent.kind === "direct" && answers !== answersAtPrepare) return false;
-        const retired = clearTaskStatus(current, true);
-        const queue = queuedMessages(retired);
-        // Right behind the entry in flight, so the queue head stays the typed text.
-        const behind = queue.indexOf(message) + 1;
-        writeSession(
-          this.config.dataDir,
-          intent.kind !== "direct" && answers
-            ? withQueuedMessages(
-                retired,
-                [...queue.slice(0, behind), answers, ...queue.slice(behind)],
-                true,
-              )
-            : retired,
-        );
+        if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
+        writeSession(this.config.dataDir, clearTaskStatus(current, true));
         this.dashboardCache.delete(sessionId);
         taskRevisionRetired = true;
         return true;
@@ -20974,7 +20956,7 @@ export class SessionService {
                 latest.agentLaunchId !== prepared.session.agentLaunchId ||
                 (intent.kind === "queued-drain" &&
                   (latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
-                    latest.queuedMessageTyped.message !== message))
+                    latest.queuedMessageTyped.message !== typedMessage))
               ) {
                 return;
               }
@@ -20994,9 +20976,9 @@ export class SessionService {
               if (
                 latest?.queuedMessageTyped &&
                 latest.queuedMessageTyped.typedAt === pane.typed?.typedAt &&
-                latest.queuedMessageTyped.message === message
+                latest.queuedMessageTyped.message === typedMessage
               ) {
-                this.requeueTypedMessageAtHead(sessionId, message);
+                this.requeueTypedMessageAtHead(sessionId, typedMessage);
               }
             });
           }

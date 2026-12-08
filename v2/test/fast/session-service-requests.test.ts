@@ -355,29 +355,63 @@ describe("SessionService requests", () => {
       }
     });
 
-    it("a flushed queued message leaves the answers it retires next in the queue", async () => {
-      store = createSessionStore(
-        runningSession({
-          agentLaunchId: "launch-a",
-          queuedMessages: { messages: ["flush me", "held"], awaitingPrompt: true },
-        }),
-      );
-      const service = await createService();
+    const answeredBefore = [
+      "Answers to your questions:",
+      "1. Deploy now?",
+      "deploy",
+      "2. Which targets?",
+      "(unanswered)",
+      "",
+    ].join("\n");
+
+    it.each(["flush", "drain"] as const)(
+      "a %sed queued message carries the answers it retires ahead of its text",
+      async (intent) => {
+        store = createSessionStore(
+          runningSession({
+            agentLaunchId: "launch-a",
+            queuedMessages: { messages: ["deliver me", "held"], awaitingPrompt: true },
+          }),
+        );
+        const service = await createService();
+        try {
+          const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+          await service.answerRequest("api-1", {
+            kind: "option",
+            requestId: request?.id ?? "",
+            questionIndex: 0,
+            value: "deploy",
+          });
+          if (intent === "flush") await service.flushQueuedMessage("api-1", "deliver me");
+          else {
+            const session = store.get("api-1");
+            if (!session) throw new Error("missing session");
+            await (
+              service as unknown as {
+                deliverQueuedMessage(session: SessionRecord, message: string): Promise<unknown>;
+              }
+            ).deliverQueuedMessage(session, "deliver me");
+          }
+          expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([
+            `${answeredBefore}\ndeliver me`,
+          ]);
+          expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["held"]);
+          expect(store.get("api-1")?.taskStatus).toBeUndefined();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("ignores a resend of a message queued behind retired answers", async () => {
+      const service = await answeredFirst();
       try {
-        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
-        await service.answerRequest("api-1", {
-          kind: "option",
-          requestId: request?.id ?? "",
-          questionIndex: 0,
-          value: "deploy",
-        });
-        await service.flushQueuedMessage("api-1", "flush me");
-        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["flush me"]);
+        mockClaudeJsonlState("working");
+        await service.send("api-1", { message: "CI failed on main", queue: true });
+        await service.send("api-1", { message: "CI failed on main", queue: true });
         expect(store.get("api-1")?.queuedMessages?.messages).toEqual([
-          expect.stringMatching(/^Answers to your questions:\n[\s\S]*\(unanswered\)$/),
-          "held",
+          `${answeredBefore}\nCI failed on main`,
         ]);
-        expect(store.get("api-1")?.taskStatus).toBeUndefined();
       } finally {
         service.dispose();
       }

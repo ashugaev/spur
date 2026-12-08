@@ -427,6 +427,8 @@ function answerLine(question: RequestQuestion, answer: RequestAnswerValue): stri
   return question.options.length > 0 ? `Other: ${answer.text}` : answer.text;
 }
 
+const ANSWERS_HEADER = "Answers to your questions:";
+
 function answersBlock(request: QuestionRequest): string {
   const lines = request.questions.flatMap((question, index) => {
     const answer = request.answers[index];
@@ -435,7 +437,7 @@ function answersBlock(request: QuestionRequest): string {
       answer ? answerLine(question, answer) : "(unanswered)",
     ];
   });
-  return ["Answers to your questions:", ...lines].join("\n");
+  return [ANSWERS_HEADER, ...lines].join("\n");
 }
 
 /** The one text an agent receives for an answer; it names no source. */
@@ -455,4 +457,11 @@ export function formatRequestAnswer(
  */
 export function retiredAnswersBlock(request: QuestionRequest | undefined): string | undefined {
   return request && request.answers.length > 0 ? answersBlock(request) : undefined;
+}
+
+/** Whether a queued entry holds this message, bare or behind a retired answers block. */
+export function queuedEntryCarries(entry: string, message: string): boolean {
+  return (
+    entry === message || (entry.startsWith(ANSWERS_HEADER) && entry.endsWith(`\n\n${message}`))
+  );
 }
