@@ -1,0 +1,342 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { NeedsInputDialog, needsInputLabel } from "@/components/NeedsInputDialog";
+import type { DashboardSession, SessionRequest, SpurSessionArtifact } from "@/lib/types";
+
+vi.mock("@/components/SessionDetail", () => ({
+  ArtifactLightbox: ({
+    artifact,
+    position,
+    onNext,
+  }: {
+    artifact: SpurSessionArtifact;
+    position: { index: number; total: number };
+    onNext: () => void;
+  }) => (
+    <div aria-label={`Artifact preview ${artifact.name}`} role="dialog">
+      {position.index} / {position.total}
+      <button type="button" onClick={onNext}>
+        Next artifact
+      </button>
+    </div>
+  ),
+}));
+
+const askedAt = new Date(Date.now() - 3 * 60_000).toISOString();
+
+const request = {
+  kind: "question" as const,
+  id: "q-1",
+  askedAt,
+  questions: [
+    { question: "Ship CLI and daemon in one PR?", options: [], images: [] },
+    {
+      question: "Which header layout should I build?",
+      options: [
+        { text: "Tabs in pane bar", value: "pane" },
+        { text: "Tabs in header", value: "header", description: "Next to the title" },
+        { text: "No tabs", value: "none" },
+      ],
+      images: [],
+    },
+    {
+      question: "Which sections should the rail show?",
+      options: [
+        { text: "Task", value: "task" },
+        { text: "Pull request", value: "pr" },
+        { text: "Outputs", value: "outputs" },
+      ],
+      images: [],
+      multiSelect: true as const,
+    },
+  ],
+  answers: [{ kind: "text" as const, text: "One PR" }],
+  current: 1,
+} satisfies SessionRequest;
+
+function makeSession(sessionRequest: SessionRequest | undefined): DashboardSession {
+  return {
+    id: "api-a1",
+    projectId: "sp",
+    projectName: "sp",
+    agent: "claude",
+    title: "Unify needs_input",
+    prompt: "Unify needs_input",
+    startupAttachmentIds: [],
+    branch: "feature/needs-input-flow",
+    worktree: true,
+    tmuxSession: "api-a1",
+    status: "running",
+    state: "needs_input",
+    request: sessionRequest,
+    createdAt: askedAt,
+    updatedAt: askedAt,
+    lastActivityAt: askedAt,
+    runtimeAlive: true,
+    workspaceExists: true,
+    worktreePath: "/tmp/api-a1",
+    services: [],
+    artifacts: [],
+    queuedMessages: { messages: [], awaitingPrompt: false },
+    sidecars: [],
+    runningSidecars: [],
+    links: [],
+    hasServiceIssues: false,
+  };
+}
+
+/** Answer route mock; each call waits for release() when gated. */
+function mockAnswers(statuses: number[], gated = false) {
+  const bodies: unknown[] = [];
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : (input as Request).url;
+    if (url === "/api/sessions/api-a1/answer") {
+      bodies.push(JSON.parse(String(init?.body)));
+      if (gated) await gate;
+      const status = statuses[bodies.length - 1] ?? 200;
+      return new Response(JSON.stringify(status === 200 ? { ok: true } : { error: "x" }), {
+        status,
+      });
+    }
+    return new Response(JSON.stringify({ available: false }), { status: 200 });
+  });
+  return { bodies, release };
+}
+
+function renderDialog(sessionRequest: SessionRequest = request) {
+  const onClose = vi.fn();
+  const onAnswered = vi.fn();
+  const onSent = vi.fn();
+  const view = render(
+    <NeedsInputDialog
+      session={makeSession(sessionRequest)}
+      onAnswered={onAnswered}
+      onClose={onClose}
+      onSent={onSent}
+    />,
+  );
+  return { ...view, onClose, onAnswered, onSent, dialog: screen.getByRole("dialog") };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("needsInputLabel", () => {
+  it("counts open questions", () => {
+    expect(needsInputLabel(request)).toBe("Answer 2 agent questions");
+    expect(needsInputLabel(undefined)).toBe("Needs input in terminal");
+  });
+});
+
+describe("NeedsInputDialog questions", () => {
+  it("opens modal on the first unanswered question with waiting time, counter and focus on option 1", () => {
+    const { dialog } = renderDialog();
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAccessibleName("Questions from claude");
+    expect(within(dialog).getByText("Your turn")).toBeInTheDocument();
+    expect(within(dialog).getByText("waiting 3m")).toBeInTheDocument();
+    expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
+    expect(within(dialog).getByText("Which header layout should I build?")).toBeInTheDocument();
+    expect(within(dialog).getByText("Next to the title")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: /Tabs in pane bar/ })).toHaveFocus();
+  });
+
+  it("number key picks, posts the question index, shows the spinner row and advances", async () => {
+    const { bodies, release } = mockAnswers([200], true);
+    const { dialog, onAnswered } = renderDialog();
+
+    fireEvent.keyDown(window, { key: "2" });
+    const picked = within(dialog).getByRole("button", { name: /Tabs in header/ });
+    await waitFor(() => expect(picked).toHaveAttribute("aria-busy", "true"));
+    expect(within(dialog).getByRole("button", { name: /No tabs/ })).toBeDisabled();
+    expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 1, value: "header" }]);
+
+    release();
+    expect(await within(dialog).findByText("3 of 3")).toBeInTheDocument();
+    expect(onAnswered).toHaveBeenCalledOnce();
+    expect(within(dialog).getByRole("checkbox", { name: /Task/ })).toHaveFocus();
+  });
+
+  it("failed send keeps the choice and Retry resends without a toast", async () => {
+    const { bodies } = mockAnswers([500, 200]);
+    const { dialog } = renderDialog();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /No tabs/ }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Not sent. The agent did not accept the answer.",
+    );
+    expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    expect(await within(dialog).findByText("3 of 3")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { requestId: "q-1", questionIndex: 1, value: "none" },
+      { requestId: "q-1", questionIndex: 1, value: "none" },
+    ]);
+  });
+
+  it("Other answer posts the text shape for the current question", async () => {
+    const { bodies } = mockAnswers([200]);
+    const { dialog } = renderDialog();
+
+    const other = within(dialog).getByRole("textbox", { name: "Other answer" });
+    fireEvent.change(other, { target: { value: "Tabs in the rail" } });
+    fireEvent.keyDown(other, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 1, text: "Tabs in the rail" }]),
+    );
+  });
+
+  it("multi-select toggles, sends values on explicit confirm and shows Answers sent", async () => {
+    const { bodies } = mockAnswers([]);
+    const { dialog, onSent } = renderDialog({
+      ...request,
+      answers: [...request.answers, { kind: "option", value: "pane" }],
+      current: 2,
+    });
+
+    const send = within(dialog).getByRole("button", { name: /Send \(0\)/ });
+    expect(send).toBeDisabled();
+    fireEvent.keyDown(window, { key: "3" });
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Task/ }));
+    expect(within(dialog).getByRole("checkbox", { name: /Outputs/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(bodies).toEqual([]);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Send \(2\)/ }));
+    expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
+    expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 2, values: ["task", "outputs"] }]);
+    expect(onSent).toHaveBeenCalledWith(3);
+
+    const answers = within(dialog).getByRole("list", { name: "Answers" });
+    expect(answers).toHaveTextContent("One PR");
+    expect(answers).toHaveTextContent("Tabs in pane bar");
+    expect(answers).toHaveTextContent("Task, Outputs");
+    expect(within(answers).getAllByText("Answered earlier")).toHaveLength(2);
+    expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus();
+  });
+
+  it("Back shows an answered question read-only", () => {
+    const { dialog } = renderDialog();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back" }));
+
+    expect(within(dialog).getByText("1 of 3")).toBeInTheDocument();
+    expect(within(dialog).getByText("One PR")).toBeInTheDocument();
+    expect(within(dialog).getByText("Answered earlier")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
+    expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
+  });
+
+  it("Escape closes; Tab stays inside the modal", () => {
+    const { dialog, onClose } = renderDialog();
+    const buttons = within(dialog).getAllByRole("button");
+    buttons[buttons.length - 1]!.focus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("request images open the lightbox across the question images", async () => {
+    renderDialog({
+      ...request,
+      questions: [{ question: "Which one?", options: [], images: ["a.png", "b.png"] }],
+      answers: [],
+      current: 0,
+    });
+    const thumbs = screen.getAllByRole("button", { name: /^Open image/ });
+    expect(thumbs[0]?.querySelector("img")).toHaveAttribute(
+      "src",
+      "/api/sessions/api-a1/artifacts/a.png",
+    );
+    fireEvent.click(thumbs[0]!);
+    expect(await screen.findByRole("dialog", { name: "Artifact preview a.png" })).toHaveTextContent(
+      "1 / 2",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next artifact" }));
+    expect(await screen.findByRole("dialog", { name: "Artifact preview b.png" })).toHaveTextContent(
+      "2 / 2",
+    );
+  });
+
+  it("one image per option renders image options", () => {
+    renderDialog({
+      ...request,
+      questions: [
+        {
+          question: "Which layout?",
+          options: [
+            { text: "Pane", value: "pane" },
+            { text: "Header", value: "header" },
+          ],
+          images: ["pane.png", "header.png"],
+        },
+      ],
+      answers: [],
+      current: 0,
+    });
+    expect(screen.getByRole("button", { name: "Open image: Header" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Open image 1/ })).not.toBeInTheDocument();
+  });
+
+  it("Claude menu posts menuId and optionIndex", async () => {
+    const { bodies } = mockAnswers([]);
+    const { dialog } = renderDialog({
+      kind: "menu",
+      id: "toolu_1",
+      question: "Which timezone?",
+      options: [
+        { text: "UTC", index: 0 },
+        { text: "Account", index: 1 },
+      ],
+    });
+    expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: /Account/ }));
+    await waitFor(() => expect(bodies).toEqual([{ menuId: "toolu_1", optionIndex: 1 }]));
+  });
+});
+
+describe("NeedsInputDialog consent", () => {
+  const consent = {
+    kind: "consent" as const,
+    id: "c-1",
+    askedAt,
+    summary: "Adds --project to spur spawn",
+    surfaces: ["cli: spur spawn --project"],
+    manifestArtifact: "interface-manifest.md",
+    images: [],
+  } satisfies SessionRequest;
+
+  it.each([
+    ["Approve", "approved"],
+    ["Reject", "rejected"],
+  ] as const)("%s posts the decision and closes", async (label, decision) => {
+    const { bodies } = mockAnswers([]);
+    const { dialog, onClose } = renderDialog(consent);
+
+    expect(dialog).toHaveAccessibleName("Interface consent from claude");
+    expect(within(dialog).getByText("Consent")).toBeInTheDocument();
+    expect(within(dialog).getByText(consent.summary)).toBeInTheDocument();
+    expect(within(dialog).getByRole("list", { name: "Surfaces" })).toHaveTextContent(
+      "cli: spur spawn --project",
+    );
+    expect(within(dialog).getByRole("link", { name: "Open full manifest" })).toHaveAttribute(
+      "href",
+      "/api/sessions/api-a1/artifacts/interface-manifest.md",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: label }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(bodies).toEqual([{ challenge: "c-1", decision }]);
+  });
+});

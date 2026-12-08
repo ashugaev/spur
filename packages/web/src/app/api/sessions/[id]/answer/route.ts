@@ -6,7 +6,7 @@ interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-/** Forwards one answer body; the daemon owns the shape check (one of its five answer shapes). */
+/** Forwards one answer body; the daemon owns the shape check. */
 export async function POST(request: NextRequest, context: RouteContext) {
   const { id } = await context.params;
   let body: unknown;

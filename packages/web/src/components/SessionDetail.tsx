@@ -62,7 +62,12 @@ import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
-import { NeedsInputPanel, postRequestAnswer } from "@/components/NeedsInputPanel";
+import {
+  NeedsInputCard,
+  NeedsInputDialog,
+  NeedsInputSentCard,
+  postRequestAnswer,
+} from "@/components/NeedsInputDialog";
 import { SessionMutes } from "@/components/SessionMutes";
 import { SessionTodo } from "@/components/SessionTodo";
 import {
@@ -1752,6 +1757,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sendingRef = useRef(false);
   const [answerConflict, setAnswerConflict] = useState(false);
+  const [askOpen, setAskOpen] = useState(false);
+  // Question count of the request this page answered last; shown until a new request appears.
+  const [answersSent, setAnswersSent] = useState<number | null>(null);
+  const pendingRequestId = session?.request?.id;
+  useEffect(() => {
+    if (pendingRequestId) setAnswersSent(null);
+  }, [pendingRequestId]);
   const [sidecarPortConflict, setSidecarPortConflict] = useState<SpurSidecarPortConflict | null>(
     null,
   );
@@ -2489,13 +2501,19 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         setBusyAction("send");
         let response: Response;
         try {
-          response = await postRequestAnswer(sessionId, { requestId: request.id, text: trimmed });
+          response = await postRequestAnswer(sessionId, {
+            requestId: request.id,
+            questionIndex: request.current,
+            text: trimmed,
+          });
         } finally {
           setBusyAction(null);
         }
         if (response.ok) {
           messageHistory.saveEntry(trimmed);
           setMessage("");
+          if (request.current === request.questions.length - 1)
+            setAnswersSent(request.questions.length);
           await loadSession();
           return;
         }
@@ -3376,26 +3394,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </section>
               ) : null}
 
-              {session.state === "needs_input" ? (
-                <section>
-                  <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                    Needs input
-                    <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-                  </h2>
-                  <div
-                    aria-label={
-                      session.request?.kind === "consent" ? "Interface consent" : "Agent question"
-                    }
-                    className="border border-[var(--color-status-error-border)] bg-[var(--color-bg-elevated)] p-3"
-                    role="region"
-                  >
-                    <NeedsInputPanel
-                      session={session}
-                      surface="card"
-                      onAnswered={() => void loadSession()}
-                    />
-                  </div>
-                </section>
+              {session.request ? (
+                <NeedsInputCard session={session} onOpen={() => setAskOpen(true)} />
+              ) : answersSent !== null ? (
+                <NeedsInputSentCard total={answersSent} />
+              ) : session.state === "needs_input" ? (
+                <NeedsInputCard session={session} />
+              ) : null}
+              {askOpen ? (
+                <NeedsInputDialog
+                  session={session}
+                  onAnswered={() => void loadSession()}
+                  onClose={() => setAskOpen(false)}
+                  onSent={setAnswersSent}
+                />
               ) : null}
 
               {/* Message */}

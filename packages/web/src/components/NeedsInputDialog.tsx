@@ -1,0 +1,1076 @@
+"use client";
+
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { BusyContent } from "@/components/BusyContent";
+import { IconCloseButton } from "@/components/IconCloseButton";
+import { AlertIcon } from "@/components/icons/AlertIcon";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { CheckIcon } from "@/components/icons/CheckIcon";
+import { SendIcon } from "@/components/icons/SendIcon";
+import { Spinner } from "@/components/icons/Spinner";
+import { artifactUrl } from "@/components/SessionActionDialogs";
+import type { ArtifactPreviewState } from "@/components/SessionDetail";
+import { VoiceControls, voicePlaceholder } from "@/components/VoiceInput";
+import {
+  DANGER_BUTTON_CLASS,
+  FOCUS_RING_CLASS,
+  HARD_WRAP_TEXT_CLASS,
+  ICON_BUTTON_CLASS,
+  PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
+} from "@/design/classes";
+import { useVoiceInput } from "@/hooks/useVoiceInput";
+import { formatRelativeTime, getSessionTitle } from "@/lib/format";
+import {
+  pendingQuestionCount,
+  type DashboardSession,
+  type RequestAnswerValue,
+  type RequestOption,
+  type SessionRequest,
+  type SessionRequestAnswer,
+  type SpurSessionArtifact,
+} from "@/lib/types";
+
+// The lightbox lives in the detail module; load it on first thumbnail click only.
+const ArtifactLightbox = lazy(() =>
+  import("@/components/SessionDetail").then((module) => ({ default: module.ArtifactLightbox })),
+);
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), textarea, [tabindex]:not([tabindex="-1"])';
+
+const NOT_SENT = "Not sent. The agent did not accept the answer.";
+
+/** Accessible name of the row button that opens the request. */
+export function needsInputLabel(request: SessionRequest | undefined): string {
+  if (!request) return "Needs input in terminal";
+  if (request.kind === "consent") return "Review interface consent";
+  const count = pendingQuestionCount(request);
+  return count === 1 ? "Answer agent question" : `Answer ${count} agent questions`;
+}
+
+/** "waiting 3m" from the time the request was asked. */
+export function formatWaiting(askedAt: string): string {
+  const relative = formatRelativeTime(askedAt);
+  return relative === "just now" ? relative : `waiting ${relative.replace(/ ago$/, "")}`;
+}
+
+/** The one web answer path: POST /api/sessions/:id/answer. */
+export function postRequestAnswer(
+  sessionId: string,
+  answer: SessionRequestAnswer,
+): Promise<Response> {
+  return fetch(`/api/sessions/${encodeURIComponent(sessionId)}/answer`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(answer),
+  });
+}
+
+/** A question or a detected Claude menu, as one step of the modal. */
+interface AskStep {
+  question: string;
+  options: RequestOption[];
+  images: string[];
+  multiSelect: boolean;
+}
+
+type AskableRequest = Extract<SessionRequest, { kind: "question" | "menu" }>;
+
+function askSteps(request: AskableRequest): AskStep[] {
+  if (request.kind === "menu") {
+    return [
+      {
+        question: request.question,
+        options: request.options.map((option) => ({
+          text: option.text,
+          value: String(option.index),
+          ...(option.description ? { description: option.description } : {}),
+        })),
+        images: [],
+        multiSelect: false,
+      },
+    ];
+  }
+  return request.questions.map((question) => ({
+    question: question.question,
+    options: question.options,
+    images: question.images,
+    multiSelect: question.multiSelect === true,
+  }));
+}
+
+/** Display text of a stored answer. */
+function answerText(step: AskStep, answer: RequestAnswerValue): string {
+  const label = (value: string) =>
+    step.options.find((option) => option.value === value)?.text ?? value;
+  if (answer.kind === "option") return label(answer.value);
+  if (answer.kind === "options") return answer.values.map(label).join(", ");
+  return step.options.length > 0 ? `Other: ${answer.text}` : answer.text;
+}
+
+interface RequestImage {
+  artifact: SpurSessionArtifact;
+  href: string;
+}
+
+function requestImages(session: DashboardSession, ids: readonly string[]): RequestImage[] {
+  return ids.map((id) => {
+    const known = session.artifacts.find((artifact) => artifact.id === id);
+    const extension = id.slice(id.lastIndexOf(".") + 1).toLowerCase();
+    return {
+      artifact: known ?? {
+        id,
+        name: id,
+        size: 0,
+        mimeType: extension === "jpg" ? "image/jpeg" : `image/${extension}`,
+        kind: "image",
+        origin: "intentional",
+        createdAt: session.lastActivityAt,
+        updatedAt: session.lastActivityAt,
+      },
+      href: artifactUrl(session.id, id),
+    };
+  });
+}
+
+function RequestImageLightbox({
+  images,
+  index,
+  onIndex,
+  onClose,
+}: {
+  images: RequestImage[];
+  index: number;
+  onIndex: (index: number) => void;
+  onClose: () => void;
+}) {
+  const [previewStates, setPreviewStates] = useState<Record<string, ArtifactPreviewState>>({});
+  const canGoPrevious = index > 0;
+  const canGoNext = index < images.length - 1;
+
+  useEffect(() => {
+    // Capture phase: Escape closes the lightbox only, not the modal under it.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      } else if (event.key === "ArrowLeft" && canGoPrevious) {
+        event.preventDefault();
+        onIndex(index - 1);
+      } else if (event.key === "ArrowRight" && canGoNext) {
+        event.preventDefault();
+        onIndex(index + 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [canGoNext, canGoPrevious, index, onClose, onIndex]);
+
+  const image = images[index];
+  if (!image) return null;
+  const setPreview = (artifactId: string, state: ArtifactPreviewState) =>
+    setPreviewStates((current) => ({ ...current, [artifactId]: state }));
+
+  return createPortal(
+    <div data-needs-input-lightbox="true">
+      <Suspense fallback={null}>
+        <ArtifactLightbox
+          artifact={image.artifact}
+          artifactHref={image.href}
+          canGoNext={canGoNext}
+          canGoPrevious={canGoPrevious}
+          position={{ index: index + 1, total: images.length }}
+          previewState={previewStates[image.artifact.id] ?? "loading"}
+          onClose={onClose}
+          onNext={() => canGoNext && onIndex(index + 1)}
+          onPrevious={() => canGoPrevious && onIndex(index - 1)}
+          onPreviewError={(artifactId) => setPreview(artifactId, "error")}
+          onPreviewReady={(artifactId) => setPreview(artifactId, "ready")}
+        />
+      </Suspense>
+    </div>,
+    document.body,
+  );
+}
+
+/** Thumbnail strip under the prompt; click opens the lightbox across these images. */
+function ThumbnailStrip({
+  images,
+  onOpen,
+}: {
+  images: RequestImage[];
+  onOpen: (index: number) => void;
+}) {
+  if (images.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-1.5 px-4 pb-3">
+      {images.map((image, index) => (
+        <button
+          aria-label={`Open image ${index + 1} of ${images.length}`}
+          className={`h-15 w-24 shrink-0 border border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-0 ${FOCUS_RING_CLASS}`}
+          key={image.artifact.id}
+          title={image.artifact.name}
+          type="button"
+          onClick={() => onOpen(index)}
+        >
+          <img alt="" className="block h-full w-full object-cover" src={image.href} />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Strip({
+  sent,
+  waiting,
+  counter,
+  onClose,
+}: {
+  sent: boolean;
+  waiting: string | null;
+  counter: string;
+  onClose: () => void;
+}) {
+  const tone = sent ? "text-[var(--color-status-ready)]" : "text-[var(--color-status-attention)]";
+  return (
+    <div
+      className={`flex shrink-0 items-center gap-3 border-b py-2 pl-4 pr-3 ${
+        sent
+          ? "border-[var(--color-border-default)] bg-[var(--color-bg-base)]"
+          : "border-[var(--color-status-attention-border)] bg-[var(--color-status-attention-bg)]"
+      }`}
+    >
+      {sent ? (
+        <CheckIcon className={`h-3.5 w-3.5 shrink-0 ${tone}`} />
+      ) : (
+        <ChatIcon className={`h-3.5 w-3.5 shrink-0 ${tone}`} />
+      )}
+      <span className={`whitespace-nowrap text-label font-bold uppercase tracking-caps ${tone}`}>
+        {sent ? "Answers sent" : "Your turn"}
+      </span>
+      {waiting ? (
+        <span className="whitespace-nowrap text-meta text-[var(--color-text-secondary)]">
+          {waiting}
+        </span>
+      ) : null}
+      <span className="ml-auto whitespace-nowrap text-meta text-[var(--color-text-secondary)]">
+        {counter}
+      </span>
+      <IconCloseButton
+        idleTextClass="border-transparent text-[var(--color-text-secondary)]"
+        label="Close"
+        sizeClass="h-7 w-7 max-sm:h-11 max-sm:w-11"
+        onClick={onClose}
+      />
+    </div>
+  );
+}
+
+function ContextLine({ session }: { session: DashboardSession }) {
+  return (
+    <p className="px-4 pt-2 text-meta text-[var(--color-text-secondary)]">
+      <b className="font-bold text-[var(--color-text-primary)]">{getSessionTitle(session)}</b> ·{" "}
+      {session.projectName} · {session.agent}
+    </p>
+  );
+}
+
+function Footer({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--color-border-default)] px-4 py-2.5 text-meta text-[var(--color-text-tertiary)]">
+      {children}
+    </div>
+  );
+}
+
+const FOOTER_BUTTON_CLASS = "max-sm:min-h-11 max-sm:flex-1";
+const KBD_CLASS = "border border-[var(--color-border-strong)] px-1 text-label";
+
+/** Text row: "Other answer" on a choice question, the answer on a text-only one. */
+function TextAnswerRow({
+  sessionId,
+  label,
+  busy,
+  disabled,
+  onSubmit,
+}: {
+  sessionId: string;
+  label: string;
+  busy: boolean;
+  disabled: boolean;
+  onSubmit: (text: string) => void;
+}) {
+  const [text, setText] = useState("");
+  const voice = useVoiceInput({
+    contextKey: `needs-input:${sessionId}`,
+    onTranscribed: (spoken) =>
+      setText((current) => (current.trim() ? `${current} ${spoken}` : spoken)),
+  });
+  const submit = () => {
+    if (text.trim() && !disabled) onSubmit(text.trim());
+  };
+  return (
+    <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] py-2 pl-4 pr-2">
+      <input
+        aria-label={label}
+        className={`h-8 min-w-0 flex-1 bg-transparent text-[var(--color-text-primary)] placeholder:text-[var(--color-text-tertiary)] ${FOCUS_RING_CLASS}`}
+        data-ask-text="true"
+        disabled={disabled}
+        placeholder={voicePlaceholder(label, voice)}
+        type="text"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            submit();
+          }
+        }}
+      />
+      {voice.canUseVoice ? (
+        <VoiceControls
+          borderless
+          className={`${ICON_BUTTON_CLASS} h-8 w-8 border-transparent text-[var(--color-text-tertiary)] max-sm:h-11 max-sm:w-11`}
+          groupClassName="flex items-center gap-1"
+          voice={voice}
+        />
+      ) : null}
+      <button
+        aria-busy={busy || undefined}
+        aria-label="Send answer"
+        className={`${ICON_BUTTON_CLASS} h-8 w-8 text-[var(--color-text-secondary)] max-sm:h-11 max-sm:w-11`}
+        disabled={disabled || !text.trim()}
+        type="button"
+        onClick={submit}
+      >
+        {busy ? (
+          <Spinner className="h-4 w-4" strokeWidth={1.5} />
+        ) : (
+          <SendIcon className="h-4 w-4" />
+        )}
+      </button>
+    </div>
+  );
+}
+
+interface Pending {
+  key: string;
+  body: SessionRequestAnswer;
+  answer: RequestAnswerValue;
+}
+
+function QuestionSteps({
+  session,
+  request,
+  onClose,
+  onAnswered,
+  onSent,
+}: {
+  session: DashboardSession;
+  request: AskableRequest;
+  onClose: () => void;
+  onAnswered: () => void;
+  onSent?: (total: number) => void;
+}) {
+  const steps = askSteps(request);
+  const [answers, setAnswers] = useState<RequestAnswerValue[]>(() =>
+    request.kind === "question" ? request.answers : [],
+  );
+  // Answers given before this open or from another source read "Answered earlier".
+  const [earlier, setEarlier] = useState(answers.length);
+  const [step, setStep] = useState(answers.length);
+  const [checked, setChecked] = useState<string[]>([]);
+  const [sending, setSending] = useState<Pending | null>(null);
+  const [failed, setFailed] = useState<Pending | null>(null);
+  const [sent, setSent] = useState(false);
+  const [openImage, setOpenImage] = useState<number | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  const live = session.request;
+  useEffect(() => {
+    // Progress from another source (Telegram, CLI) advances the stepper.
+    if (live?.kind !== "question" || live.id !== request.id || sending) return;
+    if (live.answers.length <= answers.length) return;
+    setAnswers(live.answers);
+    setEarlier(live.answers.length);
+    setStep((current) => (current === answers.length ? live.answers.length : current));
+    setFailed(null);
+  }, [answers.length, live, request.id, sending]);
+
+  useEffect(() => {
+    if (sent) {
+      closeRef.current?.focus();
+      return;
+    }
+    bodyRef.current
+      ?.querySelector<HTMLElement>("[data-ask-option]:not([disabled]), [data-ask-text]")
+      ?.focus();
+  }, [sent, step]);
+
+  const current = steps[step];
+  const shownAnswer = answers[step];
+  const editable = !sent && step === answers.length && current !== undefined;
+  const busy = sending !== null;
+
+  const post = async (pending: Pending) => {
+    if (busy) return;
+    setSending(pending);
+    setFailed(null);
+    try {
+      const response = await postRequestAnswer(session.id, pending.body);
+      if (!response.ok) {
+        setFailed(pending);
+        return;
+      }
+      const next = [...answers, pending.answer];
+      setAnswers(next);
+      setChecked([]);
+      onAnswered();
+      if (next.length >= steps.length) {
+        setSent(true);
+        onSent?.(steps.length);
+      } else {
+        setStep(next.length);
+      }
+    } catch {
+      setFailed(pending);
+    } finally {
+      setSending(null);
+    }
+  };
+
+  const questionIndex = answers.length;
+  const pick = (option: RequestOption) =>
+    void post({
+      key: `option:${option.value}`,
+      body:
+        request.kind === "menu"
+          ? { menuId: request.id, optionIndex: Number(option.value) }
+          : { requestId: request.id, questionIndex, value: option.value },
+      answer: { kind: "option", value: option.value },
+    });
+  const sendChecked = () => {
+    if (request.kind !== "question" || checked.length === 0 || !current) return;
+    const values = current.options
+      .map((option) => option.value)
+      .filter((value) => checked.includes(value));
+    void post({
+      key: "multi",
+      body: { requestId: request.id, questionIndex, values },
+      answer: { kind: "options", values },
+    });
+  };
+  const sendText = (text: string) => {
+    if (request.kind !== "question") return;
+    void post({
+      key: "text",
+      body: { requestId: request.id, questionIndex, text },
+      answer: { kind: "text", text },
+    });
+  };
+  const toggle = (value: string) =>
+    setChecked((values) =>
+      values.includes(value) ? values.filter((entry) => entry !== value) : [...values, value],
+    );
+
+  useEffect(() => {
+    if (!editable || !current) return;
+    // Number keys pick (or toggle) options; typing in the text row is left alone.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || busy) return;
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)
+        return;
+      if (document.querySelector("[data-needs-input-lightbox]")) return;
+      const option = /^[1-9]$/.test(event.key) ? current.options[Number(event.key) - 1] : undefined;
+      if (!option) return;
+      event.preventDefault();
+      if (current.multiSelect) toggle(option.value);
+      else pick(option);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
+  const images = current ? requestImages(session, current.images) : [];
+  const imageOptions =
+    current !== undefined &&
+    current.options.length > 0 &&
+    current.images.length === current.options.length;
+  const waiting = request.kind === "question" ? formatWaiting(request.askedAt) : null;
+  const counter = `${Math.min(sent ? steps.length : step + 1, steps.length)} of ${steps.length}`;
+
+  const optionRow = (option: RequestOption, index: number) => {
+    const key = `option:${option.value}`;
+    const isChecked = current?.multiSelect === true && checked.includes(option.value);
+    const picked = sending?.key === key || failed?.key === key;
+    const error = failed?.key === key;
+    return (
+      <button
+        aria-busy={sending?.key === key || undefined}
+        aria-checked={current?.multiSelect ? isChecked : undefined}
+        className={`grid min-h-10 w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 px-4 py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default max-sm:min-h-11 ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
+          picked ? "disabled:opacity-100" : "disabled:opacity-50"
+        } ${error ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"}`}
+        data-ask-option="true"
+        disabled={busy}
+        role={current?.multiSelect ? "checkbox" : undefined}
+        type="button"
+        onClick={() => (current?.multiSelect ? toggle(option.value) : pick(option))}
+      >
+        <span
+          className={`inline-flex h-5 items-center justify-center border text-label ${
+            picked || isChecked
+              ? "border-[var(--color-text-primary)] bg-[var(--color-text-primary)] text-[var(--color-bg-base)]"
+              : "border-[var(--color-border-strong)] text-[var(--color-text-secondary)]"
+          }`}
+        >
+          {index + 1}
+        </span>
+        <span className="flex min-w-0 flex-col gap-0.5">
+          <span className={HARD_WRAP_TEXT_CLASS}>{option.text}</span>
+          {option.description ? (
+            <span className="text-meta text-[var(--color-text-secondary)]">
+              {option.description}
+            </span>
+          ) : null}
+        </span>
+        <span className="inline-flex h-3.5 w-3.5">
+          {sending?.key === key ? (
+            <Spinner className="h-3.5 w-3.5" strokeWidth={1.5} />
+          ) : error ? (
+            <AlertIcon className="h-3.5 w-3.5" />
+          ) : null}
+        </span>
+      </button>
+    );
+  };
+
+  const errorFooter = failed ? (
+    <>
+      <span className="text-[var(--color-status-error)]" role="alert">
+        {NOT_SENT}
+      </span>
+      <button
+        className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+        type="button"
+        onClick={() => void post(failed)}
+      >
+        Retry
+      </button>
+    </>
+  ) : null;
+
+  return (
+    <>
+      <Strip
+        counter={counter}
+        sent={sent}
+        waiting={sent ? "just now" : waiting}
+        onClose={onClose}
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto" ref={bodyRef}>
+        <ContextLine session={session} />
+        {sent ? (
+          <ol aria-label="Answers" className="mt-3 border-t border-[var(--color-border-default)]">
+            {steps.map((entry, index) => {
+              const answer = answers[index];
+              return (
+                <li
+                  className="grid grid-cols-[22px_minmax(0,1fr)] gap-2.5 border-b border-[var(--color-border-subtle)] px-4 py-2.5"
+                  key={index}
+                >
+                  <span className="inline-flex h-5 items-center justify-center border border-[var(--color-border-strong)] text-label text-[var(--color-text-secondary)]">
+                    {index + 1}
+                  </span>
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <span className={`${HARD_WRAP_TEXT_CLASS} text-[var(--color-text-secondary)]`}>
+                      {entry.question}
+                    </span>
+                    {answer ? (
+                      <span className="flex items-center gap-1.5 font-medium text-[var(--color-text-primary)]">
+                        <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-status-ready)]" />
+                        {answerText(entry, answer)}
+                      </span>
+                    ) : null}
+                    {index < earlier ? (
+                      <span className="text-meta text-[var(--color-text-tertiary)]">
+                        Answered earlier
+                      </span>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        ) : current ? (
+          <>
+            <span className="block px-4 pt-3 text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
+              {current.multiSelect ? "Pick any" : "Agent asks"}
+            </span>
+            <p
+              className={`${HARD_WRAP_TEXT_CLASS} px-4 pb-3 pt-1.5 text-title leading-normal text-[var(--color-text-primary)]`}
+            >
+              {current.question}
+            </p>
+            {!editable ? (
+              <div className="border-t border-[var(--color-border-default)] px-4 py-2.5">
+                {shownAnswer ? (
+                  <span className="flex items-center gap-1.5 font-medium text-[var(--color-text-primary)]">
+                    <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-status-ready)]" />
+                    {answerText(current, shownAnswer)}
+                  </span>
+                ) : null}
+                {step < earlier ? (
+                  <span className="text-meta text-[var(--color-text-tertiary)]">
+                    Answered earlier
+                  </span>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                {imageOptions ? null : <ThumbnailStrip images={images} onOpen={setOpenImage} />}
+                {current.options.length > 0 ? (
+                  <ol
+                    aria-label="Options"
+                    className={
+                      imageOptions
+                        ? "grid grid-cols-3 gap-2 px-4 pb-3 max-sm:grid-cols-1"
+                        : "border-t border-[var(--color-border-default)]"
+                    }
+                  >
+                    {current.options.map((option, index) => {
+                      const optionImage = imageOptions ? images[index] : undefined;
+                      return (
+                        <li
+                          className={
+                            imageOptions
+                              ? "flex flex-col border border-[var(--color-border-default)]"
+                              : "border-b border-[var(--color-border-subtle)]"
+                          }
+                          key={option.value}
+                        >
+                          {optionImage ? (
+                            <button
+                              aria-label={`Open image: ${option.text}`}
+                              className={`block h-21 w-full border-b border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-0 max-sm:h-30 ${FOCUS_RING_CLASS}`}
+                              type="button"
+                              onClick={() => setOpenImage(index)}
+                            >
+                              <img
+                                alt=""
+                                className="block h-full w-full object-cover"
+                                src={optionImage.href}
+                              />
+                            </button>
+                          ) : null}
+                          {optionRow(option, index)}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                ) : null}
+                {request.kind === "question" ? (
+                  <TextAnswerRow
+                    busy={sending?.key === "text"}
+                    disabled={busy}
+                    key={step}
+                    label={current.options.length > 0 ? "Other answer" : "Answer"}
+                    sessionId={session.id}
+                    onSubmit={sendText}
+                  />
+                ) : null}
+              </>
+            )}
+          </>
+        ) : null}
+      </div>
+      <Footer>
+        {sent ? (
+          <>
+            <span className="flex-1" />
+            <button
+              className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+              ref={closeRef}
+              type="button"
+              onClick={onClose}
+            >
+              Close
+            </button>
+          </>
+        ) : (
+          <>
+            {step > 0 ? (
+              <button
+                className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+                disabled={busy}
+                type="button"
+                onClick={() => setStep(step - 1)}
+              >
+                Back
+              </button>
+            ) : null}
+            <span className="flex-1 max-sm:hidden" />
+            {!editable ? (
+              <button
+                className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+                type="button"
+                onClick={() => setStep(step + 1)}
+              >
+                Next
+              </button>
+            ) : failed ? (
+              errorFooter
+            ) : current?.multiSelect ? (
+              <>
+                <span className="max-sm:hidden">
+                  Pick any · <span className={KBD_CLASS}>Space</span> toggles
+                </span>
+                <button
+                  aria-busy={sending?.key === "multi" || undefined}
+                  className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+                  disabled={busy || checked.length === 0}
+                  type="button"
+                  onClick={sendChecked}
+                >
+                  <BusyContent busy={sending?.key === "multi"}>
+                    {step === steps.length - 1 ? "Send" : "Next"} ({checked.length})
+                  </BusyContent>
+                </button>
+              </>
+            ) : (
+              <span className="flex flex-wrap gap-3 max-sm:hidden">
+                {current && current.options.length > 0 ? (
+                  <span>
+                    <span className={KBD_CLASS}>1</span>–
+                    <span className={KBD_CLASS}>{Math.min(current.options.length, 9)}</span> pick
+                  </span>
+                ) : null}
+                {request.kind === "question" ? (
+                  <span>
+                    <span className={KBD_CLASS}>Enter</span> send text
+                  </span>
+                ) : null}
+                <span>
+                  <span className={KBD_CLASS}>Esc</span> close
+                </span>
+              </span>
+            )}
+          </>
+        )}
+      </Footer>
+      {openImage !== null ? (
+        <RequestImageLightbox
+          images={images}
+          index={openImage}
+          onClose={() => setOpenImage(null)}
+          onIndex={setOpenImage}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function ConsentStep({
+  session,
+  request,
+  onClose,
+  onAnswered,
+}: {
+  session: DashboardSession;
+  request: Extract<SessionRequest, { kind: "consent" }>;
+  onClose: () => void;
+  onAnswered: () => void;
+}) {
+  const [sending, setSending] = useState<"approved" | "rejected" | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [openImage, setOpenImage] = useState<number | null>(null);
+  const images = requestImages(session, request.images);
+
+  const decide = async (decision: "approved" | "rejected") => {
+    if (sending) return;
+    setSending(decision);
+    setFailed(false);
+    try {
+      const response = await postRequestAnswer(session.id, { challenge: request.id, decision });
+      if (!response.ok) {
+        setFailed(true);
+        return;
+      }
+      onAnswered();
+      onClose();
+    } catch {
+      setFailed(true);
+    } finally {
+      setSending(null);
+    }
+  };
+
+  return (
+    <>
+      <Strip
+        counter="Consent"
+        sent={false}
+        waiting={formatWaiting(request.askedAt)}
+        onClose={onClose}
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <ContextLine session={session} />
+        <span className="block px-4 pt-3 text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
+          Interface consent
+        </span>
+        <p
+          className={`${HARD_WRAP_TEXT_CLASS} px-4 pb-3 pt-1.5 text-title leading-normal text-[var(--color-text-primary)]`}
+        >
+          {request.summary}
+        </p>
+        {request.surfaces.length > 0 ? (
+          <>
+            <span className="block px-4 pb-1.5 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+              Surfaces
+            </span>
+            <ul aria-label="Surfaces" className="flex flex-wrap gap-1.5 px-4 pb-3">
+              {request.surfaces.map((name) => (
+                <li
+                  className="border border-[var(--color-border-default)] px-2 py-0.5 font-mono text-label text-[var(--color-text-secondary)]"
+                  key={name}
+                >
+                  {name}
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
+        <ThumbnailStrip images={images} onOpen={setOpenImage} />
+        <a
+          className={`mb-3.5 ml-4 inline-block text-label font-bold uppercase hover:no-underline ${FOCUS_RING_CLASS}`}
+          href={artifactUrl(session.id, request.manifestArtifact)}
+          rel="noreferrer"
+          target="_blank"
+        >
+          Open full manifest
+        </a>
+      </div>
+      <Footer>
+        <span className="flex-1 max-sm:hidden" />
+        {failed ? (
+          <span className="text-[var(--color-status-error)]" role="alert">
+            {NOT_SENT}
+          </span>
+        ) : null}
+        <button
+          aria-busy={sending === "rejected" || undefined}
+          className={`${DANGER_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+          disabled={sending !== null}
+          type="button"
+          onClick={() => void decide("rejected")}
+        >
+          <BusyContent busy={sending === "rejected"}>Reject</BusyContent>
+        </button>
+        <button
+          aria-busy={sending === "approved" || undefined}
+          className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+          disabled={sending !== null}
+          type="button"
+          onClick={() => void decide("approved")}
+        >
+          <BusyContent busy={sending === "approved"}>Approve</BusyContent>
+        </button>
+      </Footer>
+      {openImage !== null ? (
+        <RequestImageLightbox
+          images={images}
+          index={openImage}
+          onClose={() => setOpenImage(null)}
+          onIndex={setOpenImage}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Detail card above Message: "Your turn", waiting time, progress and the current
+ * prompt, with a button that opens the ask modal. Without a request (detected
+ * needs_input) it reads "Needs input in terminal".
+ */
+export function NeedsInputCard({
+  session,
+  onOpen,
+}: {
+  session: DashboardSession;
+  onOpen?: () => void;
+}) {
+  const request = session.request;
+  if (!request || !onOpen) {
+    return (
+      <div className="border border-[var(--color-border-default)] px-3 py-2.5 text-[var(--color-text-primary)]">
+        Needs input in terminal
+      </div>
+    );
+  }
+  const prompt =
+    request.kind === "consent"
+      ? request.summary
+      : request.kind === "menu"
+        ? request.question
+        : (request.questions[request.current]?.question ?? "");
+  const counter =
+    request.kind === "consent"
+      ? "Consent"
+      : request.kind === "menu"
+        ? "1 of 1"
+        : `${Math.min(request.current + 1, request.questions.length)} of ${request.questions.length}`;
+  return (
+    <div
+      aria-label={request.kind === "consent" ? "Interface consent" : "Agent questions"}
+      className="flex items-center gap-3 border border-[var(--color-status-attention-border)] bg-[var(--color-status-attention-bg)] px-3 py-2.5 max-sm:flex-col max-sm:items-stretch"
+      role="region"
+    >
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex items-center gap-2.5">
+          <ChatIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-status-attention)]" />
+          <span className="text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
+            Your turn
+          </span>
+          {request.kind !== "menu" ? (
+            <span className="text-meta text-[var(--color-text-secondary)]">
+              {formatWaiting(request.askedAt)}
+            </span>
+          ) : null}
+          <span className="ml-auto text-meta text-[var(--color-text-secondary)]">{counter}</span>
+        </div>
+        <span className="truncate text-[var(--color-text-primary)]">{prompt}</span>
+      </div>
+      <button
+        aria-haspopup="dialog"
+        className={`${SECONDARY_BUTTON_CLASS} max-sm:min-h-11`}
+        type="button"
+        onClick={onOpen}
+      >
+        {request.kind === "consent" ? "Review" : "Answer"}
+      </button>
+    </div>
+  );
+}
+
+/** Detail card once this page sent the last answer of a request. */
+export function NeedsInputSentCard({ total }: { total: number }) {
+  return (
+    <div className="flex items-center gap-1.5 border border-[var(--color-border-default)] px-3 py-2.5 text-[var(--color-text-secondary)]">
+      <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-status-ready)]" />
+      Answers sent:{" "}
+      <b className="font-medium text-[var(--color-text-primary)]">
+        {total} of {total}
+      </b>
+    </div>
+  );
+}
+
+/**
+ * Ask modal for a needs_input request: questions one at a time, a detected
+ * Claude menu, or interface consent. Opens on the first unanswered question;
+ * answering the last one shows "Answers sent". Progress lives daemon-side, so
+ * closing keeps it.
+ */
+export function NeedsInputDialog({
+  session,
+  onClose,
+  onAnswered,
+  onSent,
+}: {
+  session: DashboardSession;
+  onClose: () => void;
+  /** After every accepted answer; callers refresh the session. */
+  onAnswered: () => void;
+  /** After the last answer of a question request, with the question count. */
+  onSent?: (total: number) => void;
+}) {
+  // The modal works on the request as opened; the live view only feeds progress.
+  const [request] = useState(session.request);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  // Read during render: child effects move focus before this component's effects run.
+  const [previouslyFocused] = useState(() =>
+    document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  );
+
+  useEffect(() => {
+    // Steps focus option 1 first (child effects run before this one); consent lands on Close.
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement))
+      panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus();
+    return () => previouslyFocused?.focus();
+  }, [previouslyFocused]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!first || !last) return;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !panel.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !panel.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  if (!request) return null;
+  const label =
+    request.kind === "consent"
+      ? `Interface consent from ${session.agent}`
+      : `Questions from ${session.agent}`;
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-[var(--color-modal-backdrop)] sm:p-3"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        aria-label={label}
+        aria-modal="true"
+        className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--color-bg-base)] shadow-modal sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[40rem] sm:border sm:border-[var(--color-border-strong)]"
+        ref={panelRef}
+        role="dialog"
+      >
+        {request.kind === "consent" ? (
+          <ConsentStep
+            request={request}
+            session={session}
+            onAnswered={onAnswered}
+            onClose={onClose}
+          />
+        ) : (
+          <QuestionSteps
+            request={request}
+            session={session}
+            onAnswered={onAnswered}
+            onClose={onClose}
+            onSent={onSent}
+          />
+        )}
+      </div>
+    </div>
+  );
+}

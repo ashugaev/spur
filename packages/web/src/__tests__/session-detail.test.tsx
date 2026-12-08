@@ -4018,12 +4018,20 @@ describe("SessionDetail voice input", () => {
     const question = {
       kind: "question" as const,
       id: "q-1",
-      question: "Which timezone should invoice export use?",
-      options: [
-        { text: "Account timezone", value: "account" },
-        { text: "UTC", value: "utc" },
+      askedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+      questions: [
+        { question: "Ship CLI and daemon in one PR?", options: [], images: [] },
+        {
+          question: "Which timezone should invoice export use?",
+          options: [
+            { text: "Account timezone", value: "account" },
+            { text: "UTC", value: "utc" },
+          ],
+          images: [],
+        },
       ],
-      images: [],
+      answers: [{ kind: "text" as const, text: "One PR" }],
+      current: 1,
     };
 
     function mockRequestFetch(answerStatus: number) {
@@ -4062,31 +4070,40 @@ describe("SessionDetail voice input", () => {
       return posts;
     }
 
-    it("shows the question card above Message with its options and no reply box", async () => {
+    it("shows the ask card above Message with waiting time, progress and the current prompt", async () => {
       mockRequestFetch(200);
       render(<SessionDetail sessionId="api-a1" />);
 
-      const card = await screen.findByRole("region", { name: "Agent question" });
-      expect(within(card).getByText(question.question)).toBeInTheDocument();
-      expect(within(card).getByRole("button", { name: "UTC" })).toHaveAttribute("title", "utc");
-      expect(within(card).getByText("Send in Message answers this question")).toBeInTheDocument();
-      expect(within(card).queryByRole("textbox")).not.toBeInTheDocument();
+      const card = await screen.findByRole("region", { name: "Agent questions" });
+      expect(within(card).getByText("Your turn")).toBeInTheDocument();
+      expect(within(card).getByText("waiting 3m")).toBeInTheDocument();
+      expect(within(card).getByText("2 of 2")).toBeInTheDocument();
+      expect(within(card).getByText(question.questions[1]!.question)).toBeInTheDocument();
+      expect(within(card).queryByRole("button", { name: "UTC" })).not.toBeInTheDocument();
       const message = screen.getByRole("heading", { name: "Message" });
       expect(card.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
 
-    it("option click posts the option value through the answer route", async () => {
+    it("Answer opens the ask modal; the last pick posts its index and shows Answers sent", async () => {
       const posts = mockRequestFetch(200);
       render(<SessionDetail sessionId="api-a1" />);
 
-      const card = await screen.findByRole("region", { name: "Agent question" });
-      fireEvent.click(within(card).getByRole("button", { name: "UTC" }));
+      const card = await screen.findByRole("region", { name: "Agent questions" });
+      fireEvent.click(within(card).getByRole("button", { name: "Answer" }));
+      const dialog = await screen.findByRole("dialog", { name: "Questions from claude" });
+      fireEvent.click(within(dialog).getByRole("button", { name: /UTC/ }));
 
       await waitFor(() =>
         expect(posts).toEqual([
-          { url: "/api/sessions/api-a1/answer", body: { requestId: "q-1", value: "utc" } },
+          {
+            url: "/api/sessions/api-a1/answer",
+            body: { requestId: "q-1", questionIndex: 1, value: "utc" },
+          },
         ]),
       );
+      expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
 
     it("composer Send now answers the pending question", async () => {
@@ -4101,7 +4118,7 @@ describe("SessionDetail voice input", () => {
         expect(posts).toEqual([
           {
             url: "/api/sessions/api-a1/answer",
-            body: { requestId: "q-1", text: "Use the account zone" },
+            body: { requestId: "q-1", questionIndex: 1, text: "Use the account zone" },
           },
         ]),
       );
@@ -4148,9 +4165,9 @@ describe("SessionDetail voice input", () => {
       });
       render(<SessionDetail sessionId="api-a1" />);
 
-      const card = await screen.findByRole("region", { name: "Agent question" });
-      expect(within(card).getByText("Needs input in terminal")).toBeInTheDocument();
-      expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+      expect(await screen.findByText("Needs input in terminal")).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Agent questions" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Answer" })).not.toBeInTheDocument();
     });
   });
 

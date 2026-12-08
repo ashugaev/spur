@@ -1106,8 +1106,9 @@ describe("Spur web API routes", () => {
   it.each([
     [{ optionIndex: 2 }],
     [{ menuId: "toolu_1", optionIndex: 1 }],
-    [{ requestId: "q-1", value: "utc" }],
-    [{ requestId: "q-1", text: "Use UTC" }],
+    [{ requestId: "q-1", questionIndex: 0, value: "utc" }],
+    [{ requestId: "q-1", questionIndex: 1, values: ["web", "cli"] }],
+    [{ requestId: "q-1", questionIndex: 2, text: "Use UTC" }],
     [{ challenge: "c-1", decision: "approved" }],
     [{ challenge: "c-1", decision: "rejected" }],
   ])("POST /api/sessions/:id/answer proxies %j to the daemon verbatim", async (answer) => {
@@ -1148,7 +1149,7 @@ describe("Spur web API routes", () => {
     const response = await answerQuestion(
       new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
         method: "POST",
-        body: JSON.stringify({ requestId: "q-old", value: "utc" }),
+        body: JSON.stringify({ requestId: "q-old", questionIndex: 0, value: "utc" }),
       }),
       { params: Promise.resolve({ id: "api-a1" }) },
     );

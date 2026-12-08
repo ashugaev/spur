@@ -1,14 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
-import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { ChatIcon } from "@/components/icons/ChatIcon";
-import { NeedsInputPanel, needsInputLabel } from "@/components/NeedsInputPanel";
-import { Sheet } from "@/components/Sheet";
+import { needsInputLabel } from "@/components/NeedsInputDialog";
 import { FOCUS_RING_CLASS } from "@/design/classes";
 import { SendIcon } from "@/components/icons/SendIcon";
 import {
@@ -44,117 +42,51 @@ import {
   isRestorable,
   isTerminalSession,
   isTokenBudgetBlocked,
+  pendingQuestionCount,
   type DashboardRunningSidecar,
   type DashboardSession,
 } from "@/lib/types";
 import { formatIntervalDuration, formatWakeCountdown, getWakeSummary } from "@/lib/wake-format";
 
-type ActiveRowPopover = "wake" | "sidecars" | "request" | null;
+type ActiveRowPopover = "wake" | "sidecars" | null;
 
-/**
- * Needs-input button: opens the request in a popover from sm, a Sheet below sm.
- * Below sm an invisible ::after grows the tap area to 44px, on touch from sm to 40px.
- */
+// Below sm an invisible ::after grows the tap area to 44px, on touch from sm to 40px.
+const INDICATOR_CLASS =
+  "relative inline-flex h-5 min-w-5 shrink-0 items-center justify-center gap-0.5 border px-1 text-label font-bold text-[var(--color-status-attention)] after:absolute after:left-1/2 after:top-1/2 after:-translate-x-1/2 after:-translate-y-1/2 max-sm:after:h-11 max-sm:after:w-11 sm:touch:after:h-10 sm:touch:after:w-10";
+
+/** Needs-input marker: with a request, a button with the open-question count that opens the ask modal. */
 function NeedsInputIndicator({
-  open,
   session,
-  sessionHref,
-  onToggle,
-  onClose,
+  onOpen,
 }: {
-  open: boolean;
   session: DashboardSession;
-  sessionHref: string;
-  onToggle: () => void;
-  onClose: () => void;
+  onOpen?: (session: DashboardSession) => void;
 }) {
-  const phone = useMediaQuery(PHONE_QUERY);
-  const containerRef = useRef<HTMLSpanElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
   const label = needsInputLabel(session.request);
-  const panelId = `needs-input-${session.id}`;
-  const popover = open && !phone;
-  const popoverRef = useRef<HTMLDivElement>(null);
-
-  // Non-modal popover: focus lands on its first control; Esc and answer return it to the button.
-  useEffect(() => {
-    if (!popover) return;
-    popoverRef.current
-      ?.querySelector<HTMLElement>("button:not([disabled]), [href], textarea")
-      ?.focus();
-  }, [popover]);
-
-  useEffect(() => {
-    if (!popover) return undefined;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node) || containerRef.current?.contains(target)) return;
-      // The image lightbox renders in a body portal above the popover.
-      if (target instanceof Element && target.closest("[data-needs-input-lightbox]")) return;
-      onClose();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      onClose();
-      buttonRef.current?.focus();
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [popover, onClose]);
-
-  const panel = (surface: "popover" | "sheet") => (
-    <NeedsInputPanel
-      openSessionHref={sessionHref}
-      session={session}
-      surface={surface}
-      onAnswered={() => {
-        onClose();
-        buttonRef.current?.focus();
-      }}
-    />
-  );
-
-  return (
-    <span className="relative inline-flex shrink-0" ref={containerRef}>
-      <button
-        aria-controls={popover ? panelId : undefined}
-        aria-expanded={open}
+  if (!session.request || !onOpen) {
+    return (
+      <span
         aria-label={label}
-        className={`relative inline-flex h-5 w-5 shrink-0 items-center justify-center border border-[var(--color-border-subtle)] text-[var(--color-status-error)] transition hover:border-[var(--color-status-error)] hover:bg-[var(--color-hover-overlay)] aria-expanded:border-[var(--color-status-error)] aria-expanded:bg-[var(--color-hover-overlay)] ${FOCUS_RING_CLASS} after:absolute after:left-1/2 after:top-1/2 after:-translate-x-1/2 after:-translate-y-1/2 max-sm:after:h-11 max-sm:after:w-11 sm:touch:after:h-10 sm:touch:after:w-10`}
-        onClick={onToggle}
-        ref={buttonRef}
+        className={`${INDICATOR_CLASS} border-[var(--color-border-subtle)]`}
+        role="img"
         title={label}
-        type="button"
       >
         <ChatIcon className="h-3 w-3" />
-      </button>
-      {popover ? (
-        <div
-          aria-label={label}
-          className="absolute left-0 top-6 z-30 max-h-[70vh] w-[26rem] overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] p-3 shadow-overlay"
-          id={panelId}
-          ref={popoverRef}
-          role="group"
-        >
-          {panel("popover")}
-        </div>
-      ) : null}
-      {open && phone ? (
-        <Sheet
-          className="text-body normal-case tracking-normal"
-          label={label}
-          title="Needs input"
-          triggerRef={buttonRef}
-          onClose={onClose}
-        >
-          <div className="px-4 py-3">{panel("sheet")}</div>
-        </Sheet>
-      ) : null}
-    </span>
+      </span>
+    );
+  }
+  return (
+    <button
+      aria-haspopup="dialog"
+      aria-label={label}
+      className={`${INDICATOR_CLASS} border-[var(--color-status-attention-border)] transition hover:bg-[var(--color-hover-overlay)] ${FOCUS_RING_CLASS}`}
+      onClick={() => onOpen(session)}
+      title={label}
+      type="button"
+    >
+      <ChatIcon className="h-3 w-3" />
+      {pendingQuestionCount(session.request)}
+    </button>
   );
 }
 
@@ -481,11 +413,14 @@ interface SessionRowProps {
   onCompleteSession: (session: DashboardSession) => Promise<unknown>;
   onRestoreSession: (session: DashboardSession) => Promise<void>;
   onSessionAction: (session: DashboardSession, action: SessionRowAction) => Promise<unknown>;
+  /** Opens the ask modal for the session's pending request. */
+  onOpenRequest?: (session: DashboardSession) => void;
 }
 
 export function SessionRow({
   projectFilterId,
   deskMemberCount,
+  onOpenRequest,
   session,
   onOpenTerminal,
   onCompleteSession,
@@ -536,7 +471,6 @@ export function SessionRow({
   const togglePopover = (popover: Exclude<ActiveRowPopover, null>) => {
     setActivePopover((current) => (current === popover ? null : popover));
   };
-  const closePopover = useCallback(() => setActivePopover(null), []);
 
   return (
     <DataRow>
@@ -586,15 +520,7 @@ export function SessionRow({
         onToggle={() => togglePopover("sidecars")}
       />
 
-      {isAttentionState ? (
-        <NeedsInputIndicator
-          open={activePopover === "request"}
-          session={session}
-          sessionHref={buildSessionPath(session.id, projectFilterId)}
-          onClose={closePopover}
-          onToggle={() => togglePopover("request")}
-        />
-      ) : null}
+      {isAttentionState ? <NeedsInputIndicator session={session} onOpen={onOpenRequest} /> : null}
 
       <Link
         className={`min-w-0 flex-1 truncate ${titleColor} hover:text-[var(--color-text-primary)]! hover:no-underline`}

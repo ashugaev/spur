@@ -24,6 +24,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
 import { FiltersModal } from "@/components/FiltersModal";
+import { NeedsInputDialog } from "@/components/NeedsInputDialog";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { SpawnModal } from "@/components/SpawnModal";
@@ -2785,6 +2786,8 @@ export function Dashboard() {
       });
   }, []);
 
+  const [askSession, setAskSession] = useState<DashboardSession | null>(null);
+
   const terminalSession = useMemo(() => {
     if (!requestedTerminalSessionId) return null;
     const session = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
@@ -3390,6 +3393,7 @@ export function Dashboard() {
                   onOpenTerminal={openTerminal}
                   onRestoreSession={handleRestoreSession}
                   onSessionAction={handleRowAction}
+                  onOpenRequest={setAskSession}
                   projectFilterId={projectId || undefined}
                   onToggle={isMobile ? toggleCollapsed : undefined}
                   rows={grouped[level]}
@@ -3400,6 +3404,14 @@ export function Dashboard() {
 
           {terminalSession ? (
             <TerminalModal onClose={() => syncTerminalFilter(null)} session={terminalSession} />
+          ) : null}
+          {askSession ? (
+            <NeedsInputDialog
+              // Live list entry feeds progress; the opened snapshot keeps the modal up once answered.
+              session={allSessions.find((entry) => entry.id === askSession.id) ?? askSession}
+              onAnswered={() => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey })}
+              onClose={() => setAskSession(null)}
+            />
           ) : null}
           {actionDialogs.dialogs}
           {openPrAction ? (
