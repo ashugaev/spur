@@ -60,7 +60,9 @@ import {
   recordWorkItem,
   recordWorkItemLifecycle,
   findTelegramChoice,
+  findTelegramMessageQuestion,
   findTelegramMessageSession,
+  findTelegramQuestionMessages,
   recordTelegramMessages,
   takeTelegramChoice,
   writeTelegramOffer,
@@ -851,10 +853,27 @@ describe("telegram source state", () => {
     const tokens = () => readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token);
     expect(tokens()).toEqual(["q0", "q1", "other"]);
 
-    retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0);
+    expect(retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0)).toBe(true);
     expect(tokens()).toEqual(["q1", "other"]);
+    expect(retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0)).toBe(false);
     retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1");
     expect(tokens()).toEqual(["other"]);
+  });
+
+  it("finds the messages that posted a declared question", async () => {
+    const dataDir = await newDataDir();
+    recordTelegramMessages(dataDir, "api", "tg", { sessionId: "api-1", chatId: 1 }, [9]);
+    recordTelegramMessages(
+      dataDir,
+      "api",
+      "tg",
+      { sessionId: "api-1", chatId: 1, question: "r1:0" },
+      [10, 11],
+    );
+    expect(findTelegramQuestionMessages(dataDir, "api", "tg", 1, "r1:0")).toEqual([10, 11]);
+    expect(findTelegramMessageQuestion(dataDir, "api", "tg", 1, 11)).toBe("r1:0");
+    expect(findTelegramMessageQuestion(dataDir, "api", "tg", 1, 9)).toBeNull();
+    expect(findTelegramMessageQuestion(dataDir, "api", "tg", 2, 11)).toBeNull();
   });
 
   it("keeps the last posted question marker on the reply target", async () => {

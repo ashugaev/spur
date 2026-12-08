@@ -312,6 +312,7 @@ import { readProcessCwd } from "./process-tree.js";
 import { sendDesktopNotification } from "./desktop-notify.js";
 import {
   claimTelegramTopicDeletion,
+  clearTelegramKeyboard,
   createTelegramTopic,
   deleteTelegramTopic,
   editTelegramTopic,
@@ -357,6 +358,7 @@ import {
   readSession,
   readInterfaceConsent,
   writeInterfaceConsent,
+  findTelegramQuestionMessages,
   recordTelegramMessages,
   writeTelegramOffer,
   retireTelegramRequestChoices,
@@ -10091,16 +10093,35 @@ export class SessionService {
    */
   private async telegramAttention(event: SessionAttentionEvent): Promise<void> {
     if (event.kind === "request_answered" || event.kind === "request_progress") {
-      const target = this.resolveTelegramNotice(event.sessionId)?.target;
-      if (target)
-        retireTelegramRequestChoices(
+      const resolved = this.resolveTelegramNotice(event.sessionId);
+      if (resolved) {
+        const { target, source } = resolved;
+        const { questionIndex } = event;
+        // Live choices left mean no click answered: a typed answer leaves its
+        // keyboard showing, so it is taken down here.
+        const live = retireTelegramRequestChoices(
           this.config.dataDir,
           target.projectId,
           target.sourceId,
           event.sessionId,
           event.requestId,
-          event.kind === "request_progress" ? event.questionIndex : undefined,
+          questionIndex,
         );
+        const keyboard =
+          live && questionIndex !== undefined
+            ? findTelegramQuestionMessages(
+                this.config.dataDir,
+                target.projectId,
+                target.sourceId,
+                target.chatId,
+                `${event.requestId}:${questionIndex}`,
+              ).at(-1)
+            : undefined;
+        if (keyboard !== undefined)
+          await clearTelegramKeyboard(source, target.chatId, keyboard).catch((error: unknown) =>
+            this.logTelegramNoticeFailure(event.sessionId, "keyboard retire", error),
+          );
+      }
       if (event.kind === "request_progress") await this.postTelegramQuestion(event.sessionId);
       return;
     }
@@ -10634,7 +10655,10 @@ export class SessionService {
       } finally {
         await this.withWorkspaceLifecycleLocks(sessionId, async () => {
           if (!this.telegramAssignmentMatches(sessionId, target)) return;
-          if (result) this.recordTelegramSend(sessionId, target, result);
+          if (result)
+            this.recordTelegramSend(sessionId, target, result, {
+              ...(options.questionMarker !== undefined ? { question: options.questionMarker } : {}),
+            });
         });
       }
       if (options.updateTopicName) {
@@ -10716,13 +10740,17 @@ export class SessionService {
     sessionId: string,
     target: TelegramReplyTarget,
     result: TelegramReplySendResult,
-    options: { lastReplyAt?: string } = {},
+    options: { lastReplyAt?: string; question?: string } = {},
   ): TelegramReplyTarget | null {
     recordTelegramMessages(
       this.config.dataDir,
       target.projectId,
       target.sourceId,
-      { sessionId, chatId: target.chatId },
+      {
+        sessionId,
+        chatId: target.chatId,
+        ...(options.question !== undefined ? { question: options.question } : {}),
+      },
       result.messageIds,
     );
     const changes: TelegramReplyTargetChanges = {
@@ -20175,6 +20203,7 @@ export class SessionService {
       this.patchDashboardRequest(sessionId, undefined);
       return {
         requestId: request.id,
+        questionIndex: answer.questionIndex,
         message: formatRequestAnswer({ kind: "questions", request: answered }),
       };
     });
@@ -20186,6 +20215,7 @@ export class SessionService {
       kind: "request_answered",
       sessionId,
       requestId: settled.requestId,
+      ...("questionIndex" in settled ? { questionIndex: settled.questionIndex } : {}),
     });
     await this.send(sessionId, { message: settled.message });
     // Publication calls GitHub: the answerer's ack never waits on it.
@@ -22212,12 +22242,16 @@ export class SessionService {
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
       let session = readSession(this.config.dataDir, sessionId);
       if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-      if (
-        session.status !== "running" ||
-        session.agentLaunchId !== request.agentLaunchId ||
-        (session.taskStatusRevision ?? 0) !== request.revision
-      ) {
+      if (session.status !== "running" || session.agentLaunchId !== request.agentLaunchId) {
         throw new TaskStatusError("Task or agent launch changed", 409, "stale_task_status");
+      }
+      const currentRevision = session.taskStatusRevision ?? 0;
+      if (currentRevision !== request.revision) {
+        throw new TaskStatusError(
+          `Task revision ${request.revision} is stale; current revision is ${currentRevision}, read with "$SPUR_STATUS_COMMAND" --json`,
+          409,
+          "stale_task_status",
+        );
       }
       if (request.state === "completed") {
         const projection = ensureTodoLedger(this.config.dataDir, session);

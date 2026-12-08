@@ -552,7 +552,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     typeof owner.messageId === "number" &&
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
-    owner.sessionId.length > 0
+    owner.sessionId.length > 0 &&
+    (owner.question === undefined || typeof owner.question === "string")
   );
 }
 
@@ -3147,7 +3148,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number },
+  owner: { sessionId: string; chatId: number; question?: string },
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3159,6 +3160,7 @@ export function recordTelegramMessages(
     chatId: owner.chatId,
     messageId,
     sessionId: owner.sessionId,
+    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3177,6 +3179,33 @@ export function findTelegramMessageSession(
     (message) => message.chatId === chatId && message.messageId === messageId,
   );
   return found?.sessionId ?? null;
+}
+
+/** The declared-question marker of one bot message, or null when it posted none. */
+export function findTelegramMessageQuestion(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  chatId: number,
+  messageId: number,
+): string | null {
+  const found = readTelegramMessages(dataDir, projectId, sourceId).find(
+    (message) => message.chatId === chatId && message.messageId === messageId,
+  );
+  return found?.question ?? null;
+}
+
+/** Ids of the bot messages that posted one declared question, in send order. */
+export function findTelegramQuestionMessages(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  chatId: number,
+  question: string,
+): number[] {
+  return readTelegramMessages(dataDir, projectId, sourceId)
+    .filter((message) => message.chatId === chatId && message.question === question)
+    .map((message) => message.messageId);
 }
 
 /** Newest-last, expired entries dropped. */
@@ -3270,7 +3299,8 @@ export function writeTelegramOffer(
 
 /**
  * Retires the choices bound to one request (request id, menu id or challenge);
- * with questionIndex, only that question's choices of the request.
+ * with questionIndex, only that question's choices of the request. True when
+ * any choice was still live, so its keyboard still shows.
  */
 export function retireTelegramRequestChoices(
   dataDir: string,
@@ -3279,7 +3309,7 @@ export function retireTelegramRequestChoices(
   sessionId: string,
   requestId: string,
   questionIndex?: number,
-): void {
+): boolean {
   const choices = readTelegramChoices(dataDir, projectId, sourceId);
   const kept = choices.filter(
     (choice) =>
@@ -3288,7 +3318,9 @@ export function retireTelegramRequestChoices(
         ? questionIndex !== undefined && choice.questionIndex !== questionIndex
         : choice.menu?.id !== requestId && choice.interfaceConsent?.challenge !== requestId),
   );
-  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
+  if (kept.length === choices.length) return false;
+  writeTelegramChoices(dataDir, projectId, sourceId, kept);
+  return true;
 }
 
 /** Looks up one pending choice without consuming it. */

@@ -530,6 +530,7 @@ let hostHome: string | undefined;
 
 const writeTelegramOfferMock: Mock = vi.fn();
 const retireTelegramRequestChoicesMock: Mock = vi.fn();
+const findTelegramQuestionMessagesMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
 const writeInterfaceConsentMock: Mock = vi.fn();
 const consentPolicyMock: Mock = vi.fn();
@@ -545,6 +546,7 @@ const writeTelegramTopicGcFailuresMock: Mock = vi.fn();
 const sendTelegramReplyMock: Mock = vi.fn();
 const sendTelegramChatActionMock: Mock = vi.fn();
 const editTelegramTopicMock: Mock = vi.fn();
+const clearTelegramKeyboardMock: Mock = vi.fn();
 const closeTelegramTopicMock: Mock = vi.fn();
 const deleteTelegramTopicMock: Mock = vi.fn();
 const createTelegramTopicMock: Mock = vi.fn();
@@ -825,6 +827,7 @@ vi.mock("../../src/telegram-source-state.js", async (importOriginal) => ({
   sendTelegramReply: sendTelegramReplyMock,
   sendTelegramChatAction: sendTelegramChatActionMock,
   editTelegramTopic: editTelegramTopicMock,
+  clearTelegramKeyboard: clearTelegramKeyboardMock,
   closeTelegramTopic: closeTelegramTopicMock,
 }));
 
@@ -862,6 +865,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     writeInterfaceConsent: writeInterfaceConsentMock,
     writeTelegramOffer: writeTelegramOfferMock,
     retireTelegramRequestChoices: retireTelegramRequestChoicesMock,
+    findTelegramQuestionMessages: findTelegramQuestionMessagesMock,
     retireTelegramLegacyState: vi.fn(),
     telegramBindingKey: (chatId: number, messageThreadId?: number) =>
       `${chatId}:${messageThreadId ?? "main"}`,
@@ -1834,6 +1838,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   loadConfigMock.mockReset().mockReturnValue(baseConfig());
   writeTelegramOfferMock.mockReset();
   retireTelegramRequestChoicesMock.mockReset();
+  findTelegramQuestionMessagesMock.mockReset().mockReturnValue([]);
   readInterfaceConsentMock.mockReset().mockReturnValue(null);
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
@@ -1867,6 +1872,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   hasPendingTelegramSendMock.mockReset().mockReturnValue(false);
   pendingTriggerSendWorkIdsMock.mockReset().mockReturnValue([]);
   editTelegramTopicMock.mockReset().mockResolvedValue(true);
+  clearTelegramKeyboardMock.mockReset().mockResolvedValue(undefined);
   closeTelegramTopicMock.mockReset().mockResolvedValue(undefined);
   writeTelegramBindingsMock.mockReset();
   writeTelegramReplyTargetMock
@@ -2473,6 +2479,7 @@ export {
   TEST_HOME,
   writeTelegramOfferMock,
   retireTelegramRequestChoicesMock,
+  findTelegramQuestionMessagesMock,
   readInterfaceConsentMock,
   writeInterfaceConsentMock,
   consentPolicyMock,
@@ -2488,6 +2495,7 @@ export {
   sendTelegramReplyMock,
   sendTelegramChatActionMock,
   editTelegramTopicMock,
+  clearTelegramKeyboardMock,
   closeTelegramTopicMock,
   deleteTelegramTopicMock,
   createTelegramTopicMock,

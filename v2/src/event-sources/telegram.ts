@@ -6,6 +6,7 @@ import {
   readTelegramBindings,
   readTelegramLastUpdateId,
   findTelegramChoice,
+  findTelegramMessageQuestion,
   findTelegramMessageSession,
   readTelegramReplyTarget,
   recordTelegramMessages,
@@ -2256,8 +2257,9 @@ async function deliverRoutedPrompt(
     }
   }
   // A typed reply to a pending question answers its current question, through
-  // the daemon's one answer path. Moved to another question meanwhile, the
-  // user is pointed at it; with the request gone, it falls through as a message.
+  // the daemon's one answer path. Moved to another question meanwhile, or a
+  // reply to another question's message, the user is pointed at the current
+  // one; with the request gone, it falls through as a message.
   const answerText = text.trim();
   if (
     session.request &&
@@ -2265,6 +2267,23 @@ async function deliverRoutedPrompt(
     answerText &&
     answerText.length <= MAX_REQUEST_ANSWER_TEXT
   ) {
+    const { request } = session;
+    const repliedTo = message.reply_to_message?.message_id;
+    const repliedQuestion =
+      repliedTo === undefined
+        ? null
+        : findTelegramMessageQuestion(
+            deps.dataDir,
+            deps.projectId,
+            deps.sourceId,
+            message.chat.id,
+            repliedTo,
+          );
+    if (repliedQuestion !== null && repliedQuestion !== `${request.id}:${request.questionIndex}`) {
+      if (current())
+        await ctx.reply(`Answer Question ${request.questionIndex + 1}/${request.questionCount}`);
+      return;
+    }
     let answered = false;
     try {
       await deps.answerRequest(session.id, typedRequestAnswer(session.request, answerText));

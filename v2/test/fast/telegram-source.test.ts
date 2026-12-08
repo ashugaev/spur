@@ -4178,6 +4178,61 @@ describe("telegramSourceModule", () => {
     );
   });
 
+  it.each([
+    [50, false],
+    [51, true],
+    [99, true],
+  ])(
+    "a typed reply to bot message %i answers the current question: %s",
+    async (repliedTo, answers) => {
+      const dataDir = await createTempDir("spur-telegram-source-");
+      tempDirs.push(dataDir);
+      const listSessions = vi.fn().mockResolvedValue([
+        {
+          id: "api-1",
+          project: "api",
+          agent: "codex",
+          state: "needs_input",
+          request: pendingRequest,
+        },
+      ]);
+      const answerRequest = vi.fn<NonNullable<SourceStartDeps["answerRequest"]>>(async () => {});
+      const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
+        listSessions,
+        answerRequest,
+      });
+      await required(bot).emitText(telegramContext({ text: "/watch api-1" }));
+      for (const [question, messageId] of [
+        ["req-1:0", 50],
+        ["req-1:1", 51],
+      ] as const)
+        recordTelegramMessages(
+          dataDir,
+          "api",
+          "telegram",
+          { sessionId: "api-1", chatId: -1001, question },
+          [messageId],
+        );
+      const textCtx = telegramContext({
+        text: "ship it",
+        reply_to_message: { message_id: repliedTo },
+      });
+
+      await required(bot).emitText(textCtx);
+
+      if (answers) {
+        expect(answerRequest).toHaveBeenCalledWith(
+          "api-1",
+          expect.objectContaining({ requestId: "req-1", questionIndex: 1 }),
+        );
+      } else {
+        expect(answerRequest).not.toHaveBeenCalled();
+        expect(textCtx.reply).toHaveBeenCalledWith("Answer Question 2/2");
+      }
+      expect(emit).not.toHaveBeenCalled();
+    },
+  );
+
   it("points a typed reply at the current question when another source moved the request on", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);

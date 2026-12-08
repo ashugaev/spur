@@ -87,7 +87,13 @@ export type SessionAttentionEvent =
       >;
     }
   | { kind: "request_progress"; sessionId: string; requestId: string; questionIndex: number }
-  | { kind: "request_answered"; sessionId: string; requestId: string };
+  | {
+      kind: "request_answered";
+      sessionId: string;
+      requestId: string;
+      /** The last question of a declared request, answered by this answer. */
+      questionIndex?: number;
+    };
 
 export class RequestSupersededError extends Error {
   readonly statusCode = 409;

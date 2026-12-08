@@ -526,6 +526,8 @@ export interface TelegramMessageOwner {
   chatId: number;
   messageId: number;
   sessionId: string;
+  /** "<requestId>:<questionIndex>" when the message posted a declared question. */
+  question?: string;
 }
 
 export interface TelegramReplyTarget extends TelegramBinding {
