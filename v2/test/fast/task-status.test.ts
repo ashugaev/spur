@@ -38,7 +38,7 @@ describe("task-status", () => {
       expect(() => parseTaskStatusRequest(value)).toThrow();
     }
     expect(() => parseTaskStatusRequest({ state: "needs_input", agentLaunchId: "a" })).toThrow(
-      'read the current revision with "$SPUR_STATUS_COMMAND" --json',
+      'retain the revision "$SPUR_STATUS_COMMAND" --json reads at task start',
     );
   });
 

@@ -97,12 +97,12 @@ function png(width: number, height: number): Buffer {
 }
 
 // Real artifact reads (realpath containment) under the service data dir.
-async function useRealArtifacts(): Promise<string> {
+async function useRealArtifacts(workspaceId = "api-1"): Promise<string> {
   const actual = await vi.importActual<typeof sessionArtifactsModule>(
     "../../src/session-artifacts.js",
   );
   readSessionArtifactMock.mockImplementation(actual.readSessionArtifact);
-  const dir = actual.sessionArtifactsDir(TEST_DATA_DIR, "api-1");
+  const dir = actual.sessionArtifactsDir(TEST_DATA_DIR, workspaceId);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -226,7 +226,7 @@ describe("SessionService requests", () => {
       }
     });
 
-    it("names the current revision when a declaration carries a stale one", async () => {
+    it("points a stale-revision declaration at the newer work, never at the current revision", async () => {
       createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
       const service = await createService();
       try {
@@ -235,7 +235,25 @@ describe("SessionService requests", () => {
         ).rejects.toMatchObject({
           code: "stale_task_status",
           message:
-            'Task revision 3 is stale; current revision is 0, read with "$SPUR_STATUS_COMMAND" --json',
+            'Task revision 3 is stale: newer work arrived. Handle it first, then read the current revision with "$SPUR_STATUS_COMMAND" --json',
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("accepts an image from the artifacts dir of a desk session's workspace", async () => {
+      const dir = await useRealArtifacts("desk-1");
+      writeFileSync(join(dir, "a.png"), png(10, 10));
+      createSessionStore(runningSession({ agentLaunchId: "launch-a", workspaceId: "desk-1" }));
+      const service = await createService();
+      try {
+        await service.writeTaskStatus("api-1", {
+          ...declaration,
+          questions: [{ ...deployQuestion, images: ["a.png"] }],
+        });
+        expect((await service.get("api-1")).request).toMatchObject({
+          questions: [{ images: ["a.png"], imageBytes: [png(10, 10).length] }],
         });
       } finally {
         service.dispose();
@@ -745,6 +763,22 @@ describe("SessionService requests", () => {
           kind: "consent",
           id: request.id,
         });
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("writes a desk session's manifest where its workspace artifacts are read", async () => {
+      createSessionStore(runningSession({ agentLaunchId: "launch-a", workspaceId: "desk-1" }));
+      allowConsent();
+      const service = await createService();
+      try {
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const request = (await service.get("api-1")).request;
+        if (request?.kind !== "consent") throw new Error("expected a consent request");
+        expect(
+          readFileSync(join(artifactDirForSession("desk-1"), request.manifestArtifact), "utf8"),
+        ).toContain("--dry-run");
       } finally {
         service.dispose();
       }

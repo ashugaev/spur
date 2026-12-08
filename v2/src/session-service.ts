@@ -2680,10 +2680,6 @@ function parseSourceReplyImages(raw: unknown): TelegramPhoto[] {
   );
 }
 
-/**
- * Reads request images through the artifact reader (realpath containment, regular
- * file) and re-checks type, size and dimensions on the bytes read.
- */
 /** A question request as views show it, each image with its current size. */
 function questionRequestView(
   dataDir: string,
@@ -2703,9 +2699,13 @@ function questionRequestView(
   };
 }
 
+/**
+ * Reads request images through the artifact reader (realpath containment, regular
+ * file) and re-checks type, size and dimensions on the bytes read.
+ */
 function readRequestImages(
   dataDir: string,
-  sessionId: string,
+  session: SessionRecord,
   ids: readonly string[],
   fail: (message: string) => never,
 ): TelegramPhoto[] {
@@ -2714,7 +2714,7 @@ function readRequestImages(
     ids,
     { maxCount: MAX_REQUEST_IMAGES, maxBytes: MAX_IMAGE_BYTES },
     (id) => {
-      const file = readSessionArtifact(dataDir, sessionId, id);
+      const file = readSessionArtifact(dataDir, workspaceIdOf(session), id);
       if (!file) return fail(`image is not a session artifact: ${id}`);
       if (file.size > budget) return fail(`images must total at most ${MAX_IMAGE_BYTES} bytes`);
       budget -= file.size;
@@ -10199,8 +10199,10 @@ export class SessionService {
 
   /** Request photos, or none when any image is gone or invalid (logged). */
   private telegramRequestImages(sessionId: string, imageIds: string[]): TelegramPhoto[] {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (!session) return [];
     try {
-      return readRequestImages(this.config.dataDir, sessionId, imageIds, (message) => {
+      return readRequestImages(this.config.dataDir, session, imageIds, (message) => {
         throw new Error(message);
       });
     } catch (error) {
@@ -22245,10 +22247,9 @@ export class SessionService {
       if (session.status !== "running" || session.agentLaunchId !== request.agentLaunchId) {
         throw new TaskStatusError("Task or agent launch changed", 409, "stale_task_status");
       }
-      const currentRevision = session.taskStatusRevision ?? 0;
-      if (currentRevision !== request.revision) {
+      if ((session.taskStatusRevision ?? 0) !== request.revision) {
         throw new TaskStatusError(
-          `Task revision ${request.revision} is stale; current revision is ${currentRevision}, read with "$SPUR_STATUS_COMMAND" --json`,
+          `Task revision ${request.revision} is stale: newer work arrived. Handle it first, then read the current revision with "$SPUR_STATUS_COMMAND" --json`,
           409,
           "stale_task_status",
         );
@@ -22267,7 +22268,7 @@ export class SessionService {
       if (questions)
         readRequestImages(
           this.config.dataDir,
-          sessionId,
+          session,
           questions.flatMap((question) => question.images),
           (message) => {
             throw new TaskStatusError(message, 400, "invalid_task_status");
@@ -22359,7 +22360,10 @@ export class SessionService {
     }
     const manifestArtifact = `interface-manifest-g${base.generation}.md`;
     writeFileSync(
-      join(ensureSessionArtifactsDir(this.config.dataDir, session.id), manifestArtifact),
+      join(
+        ensureSessionArtifactsDir(this.config.dataDir, workspaceIdOf(session)),
+        manifestArtifact,
+      ),
       `${presentConsent(base)}\n`,
     );
     writeInterfaceConsent(this.config.dataDir, {

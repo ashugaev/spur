@@ -40,7 +40,7 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
     !value.agentLaunchId.trim()
   ) {
     throw new TaskStatusError(
-      'Expected state, nonnegative integer revision and agentLaunchId; read the current revision with "$SPUR_STATUS_COMMAND" --json',
+      'Expected state, nonnegative integer revision and agentLaunchId; retain the revision "$SPUR_STATUS_COMMAND" --json reads at task start',
       400,
       "invalid_task_status",
     );
