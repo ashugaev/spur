@@ -413,6 +413,58 @@ describe("SessionService requests", () => {
     });
   });
 
+  it("keeps the session on the dashboard list while the answers are delivered", async () => {
+    createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+    const service = await createService();
+    try {
+      const { request } = await service.writeTaskStatus("api-1", {
+        ...declaration,
+        questions: [deployQuestion],
+      });
+      const listed = async () => (await service.list({ view: "dashboard" })).map((row) => row.id);
+      expect(await listed()).toEqual(["api-1"]);
+      const duringDelivery: string[][] = [];
+      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        duringDelivery.push(await listed());
+      });
+      await service.answerRequest("api-1", {
+        kind: "option",
+        requestId: request?.id ?? "",
+        questionIndex: 0,
+        value: "deploy",
+      });
+      expect(duringDelivery).toEqual([["api-1"]]);
+      expect(await listed()).toEqual(["api-1"]);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps the session on the dashboard list while a declaration's row rebuilds", async () => {
+    createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+    const service = await createService();
+    try {
+      const listed = async () => (await service.list({ view: "dashboard" })).map((row) => row.id);
+      const { revision } = await service.writeTaskStatus("api-1", twoQuestions);
+      expect(await listed()).toEqual(["api-1"]);
+      const duringRebuild: string[][] = [];
+      const internals = service as unknown as {
+        refreshDashboardCacheEntry(record: SessionRecord): Promise<void>;
+      };
+      vi.spyOn(internals, "refreshDashboardCacheEntry").mockImplementationOnce(async () => {
+        duringRebuild.push(await listed());
+      });
+      await service.writeTaskStatus("api-1", {
+        state: "clear",
+        revision,
+        agentLaunchId: "launch-a",
+      });
+      expect(duringRebuild).toEqual([["api-1"]]);
+    } finally {
+      service.dispose();
+    }
+  });
+
   describe("partial answers retired by another delivery", () => {
     let store: Map<string, SessionRecord>;
     async function answeredFirst() {
@@ -769,13 +821,19 @@ describe("SessionService requests", () => {
     });
 
     it("writes a desk session's manifest where its workspace artifacts are read", async () => {
+      const dir = await useRealArtifacts("desk-1");
+      writeFileSync(join(dir, "a.png"), png(10, 10));
       createSessionStore(runningSession({ agentLaunchId: "launch-a", workspaceId: "desk-1" }));
       allowConsent();
       const service = await createService();
       try {
-        await service.writeTaskStatus("api-1", consentDeclaration);
+        await service.writeTaskStatus("api-1", {
+          ...consentDeclaration,
+          questions: [{ ...consentDeclaration.questions[0], images: ["a.png"] }],
+        });
         const request = (await service.get("api-1")).request;
         if (request?.kind !== "consent") throw new Error("expected a consent request");
+        expect(request.imageBytes).toEqual([png(10, 10).length]);
         expect(
           readFileSync(join(artifactDirForSession("desk-1"), request.manifestArtifact), "utf8"),
         ).toContain("--dry-run");

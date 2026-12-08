@@ -58,6 +58,8 @@ export type SessionRequestView =
       surfaces: string[];
       manifestArtifact: string;
       images: string[];
+      /** Size of each images entry, null once the artifact is gone. */
+      imageBytes: (number | null)[];
     };
 
 /** Answers accepted on POST /sessions/:id/answer, exactly one body shape each. */

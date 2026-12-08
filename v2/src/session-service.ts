@@ -2680,6 +2680,15 @@ function parseSourceReplyImages(raw: unknown): TelegramPhoto[] {
   );
 }
 
+/** Size of each request image in the session's workspace artifacts, null once gone. */
+function requestImageBytes(
+  dataDir: string,
+  session: SessionRecord,
+  ids: readonly string[],
+): (number | null)[] {
+  return ids.map((id) => readSessionArtifact(dataDir, workspaceIdOf(session), id)?.size ?? null);
+}
+
 /** A question request as views show it, each image with its current size. */
 function questionRequestView(
   dataDir: string,
@@ -2692,9 +2701,7 @@ function questionRequestView(
     current: request.answers.length,
     questions: request.questions.map((question) => ({
       ...question,
-      imageBytes: question.images.map(
-        (id) => readSessionArtifact(dataDir, workspaceIdOf(session), id)?.size ?? null,
-      ),
+      imageBytes: requestImageBytes(dataDir, session, question.images),
     })),
   };
 }
@@ -20893,7 +20900,7 @@ export class SessionService {
         if (taskRevisionRetired) return true;
         if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
         writeSession(this.config.dataDir, clearTaskStatus(current, true));
-        this.dashboardCache.delete(sessionId);
+        this.patchDashboardRequest(sessionId, undefined);
         taskRevisionRetired = true;
         return true;
       };
@@ -22312,7 +22319,6 @@ export class SessionService {
               },
             };
       writeSession(this.config.dataDir, record);
-      this.dashboardCache.delete(sessionId);
       await this.refreshDashboardCacheEntry(record);
       return taskStatusView(record);
     });
@@ -22394,7 +22400,7 @@ export class SessionService {
       if (request.action === "add" || request.action === "resume") {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
         writeSession(this.config.dataDir, clearTaskStatus(latest));
-        this.dashboardCache.delete(sessionId);
+        this.patchDashboardRequest(sessionId, undefined);
       }
       return projection;
     });
@@ -30005,6 +30011,7 @@ export class SessionService {
         surfaces: consentSurfaceNames(consent),
         manifestArtifact: consent.manifestArtifact,
         images: consent.images ?? [],
+        imageBytes: requestImageBytes(this.config.dataDir, session, consent.images ?? []),
       };
     const request = taskStatusView(session).request;
     return request && questionRequestView(this.config.dataDir, session, request);
