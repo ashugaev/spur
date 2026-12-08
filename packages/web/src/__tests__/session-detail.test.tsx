@@ -5013,7 +5013,7 @@ describe("SessionDetail logs", () => {
 
     render(<SessionDetail sessionId="api-a1" />);
 
-    fireEvent.click(await findSecondaryAction(/^logs$/i));
+    await clickSessionAction("Logs");
 
     expect(await screen.findByText("Fix the failing test")).toBeInTheDocument();
     expect(screen.getByText("User input")).toBeInTheDocument();

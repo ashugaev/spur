@@ -54,6 +54,7 @@ import { ToastViewport } from "@/components/Toast";
 import { IconActionButton } from "@/components/IconActionButton";
 import { IconCloseButton } from "@/components/IconCloseButton";
 import { CheckIcon } from "@/components/icons/CheckIcon";
+import { KebabIcon } from "@/components/icons/KebabIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
