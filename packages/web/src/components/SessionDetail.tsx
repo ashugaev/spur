@@ -1251,9 +1251,15 @@ export function ArtifactLightbox({
               >
                 <bdi dir="ltr">{artifact.name}</bdi>
               </h2>
-              <div className="mt-1 hidden text-label uppercase tracking-label text-[var(--color-text-tertiary)] sm:block">
-                {sizeLabel ?? formatBytes(artifact.size)} · {artifact.kind} ·{" "}
-                {formatRelativeTime(artifact.updatedAt)}
+              {/* Phone header: size only, beside the counter and nav buttons. */}
+              <div className="mt-1 truncate text-label uppercase tracking-label text-[var(--color-text-tertiary)] max-sm:mt-0.5">
+                {sizeLabel ?? formatBytes(artifact.size)}
+                {isPhone ? null : (
+                  <>
+                    {" "}
+                    · {artifact.kind} · {formatRelativeTime(artifact.updatedAt)}
+                  </>
+                )}
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-2">

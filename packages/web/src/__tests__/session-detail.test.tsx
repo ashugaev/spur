@@ -5417,6 +5417,7 @@ describe("SessionDetail artifacts", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "Artifact preview shot.png" });
     expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByText(/^1200 B · image · /)).toBeInTheDocument();
 
     expect(within(dialog).getByRole("link", { name: "Download shot.png" })).toHaveAttribute(
       "href",
@@ -5878,6 +5879,16 @@ describe("SessionDetail artifacts", () => {
       fireEvent.click(screen.getByRole("button", { name: `Preview ${name}` }));
       return screen.findByRole("dialog", { name: `Artifact preview ${name}` });
     }
+
+    it("shows the file size in the phone header, without kind and age", async () => {
+      mockPhoneSession(phoneArtifacts);
+      const dialog = await openPhoneArtifact("shot.png");
+
+      const size = within(dialog).getByText("1200 B");
+      expect(size).not.toHaveClass("hidden");
+      expect(size).toHaveClass("truncate");
+      expect(size).not.toHaveTextContent("image");
+    });
 
     it("navigates images by tap thirds, toggles the header on center tap, and shows a counter", async () => {
       mockPhoneSession(phoneArtifacts);
