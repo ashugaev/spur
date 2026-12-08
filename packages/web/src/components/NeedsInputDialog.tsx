@@ -437,7 +437,8 @@ function QuestionSteps({
   const [failed, setFailed] = useState<Pending | null>(null);
   const [sent, setSent] = useState(false);
   const [openImage, setOpenImage] = useState<number | null>(null);
-  const [draft, setDraft] = useState("");
+  // Text drafts by question index: a draft never moves to another question.
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
   // 1-based numbers of questions another source answered while this one was open.
   const [answeredElsewhere, setAnsweredElsewhere] = useState<{ from: number; to: number } | null>(
     null,
@@ -447,7 +448,7 @@ function QuestionSteps({
 
   const live = session.request;
   useEffect(() => {
-    // Progress from another source (Telegram, CLI) advances the stepper; the draft stays.
+    // Progress from another source (Telegram, CLI) advances the stepper; drafts stay unsent.
     if (live?.kind !== "question" || live.id !== request.id || sending) return;
     if (live.answers.length <= answers.length) return;
     setAnswers(live.answers);
@@ -471,6 +472,12 @@ function QuestionSteps({
   const shownAnswer = answers[step];
   const editable = !sent && step === answers.length && current !== undefined;
   const busy = sending !== null;
+  const draft = drafts[step] ?? "";
+  const setDraft: Dispatch<SetStateAction<string>> = (value) =>
+    setDrafts((current) => ({
+      ...current,
+      [step]: typeof value === "function" ? value(current[step] ?? "") : value,
+    }));
 
   const post = async (pending: Pending) => {
     if (busy) return;
@@ -485,7 +492,7 @@ function QuestionSteps({
       const next = [...answers, pending.answer];
       setAnswers(next);
       setChecked([]);
-      setDraft("");
+      setDrafts((current) => ({ ...current, [answers.length]: "" }));
       setAnsweredElsewhere(null);
       onAnswered();
       if (next.length >= steps.length) {
@@ -634,11 +641,27 @@ function QuestionSteps({
       <div className="min-h-0 flex-1 overflow-y-auto" ref={bodyRef}>
         <ContextLine session={session} />
         {answeredElsewhere && !sent ? (
-          <p className="px-4 pt-1 text-meta text-[var(--color-text-tertiary)]" role="status">
-            {answeredElsewhere.from === answeredElsewhere.to
-              ? `Question ${answeredElsewhere.from} was answered elsewhere`
-              : `Questions ${answeredElsewhere.from}–${answeredElsewhere.to} were answered elsewhere`}
-          </p>
+          <div className="px-4 pt-1 text-meta text-[var(--color-text-tertiary)]" role="status">
+            <p>
+              {answeredElsewhere.from === answeredElsewhere.to
+                ? `Question ${answeredElsewhere.from} was answered elsewhere`
+                : `Questions ${answeredElsewhere.from}–${answeredElsewhere.to} were answered elsewhere`}
+            </p>
+            {Array.from(
+              { length: answeredElsewhere.to - answeredElsewhere.from + 1 },
+              (_, offset) => answeredElsewhere.from - 1 + offset,
+            )
+              .filter((index) => drafts[index]?.trim())
+              .map((index) => (
+                <p
+                  className={`${HARD_WRAP_TEXT_CLASS} select-text`}
+                  data-testid="unsent-draft"
+                  key={index}
+                >
+                  Your unsent text: {drafts[index]}
+                </p>
+              ))}
+          </div>
         ) : null}
         {sent ? (
           <ol aria-label="Answers" className="mt-3 border-t border-[var(--color-border-default)]">

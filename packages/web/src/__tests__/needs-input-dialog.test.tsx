@@ -230,10 +230,13 @@ describe("NeedsInputDialog questions", () => {
     expect(within(dialog).getByRole("button", { name: "Close dialog" })).toBeInTheDocument();
   });
 
-  it("keeps the Other draft when another source answers the open question", async () => {
+  it("binds a draft to its question: a 409 text stays unsent when another source answers", async () => {
+    const { bodies } = mockAnswers([409]);
     const view = renderDialog();
     const other = within(view.dialog).getByRole("textbox", { name: "Other answer" });
     fireEvent.change(other, { target: { value: "Tabs in the rail" } });
+    fireEvent.keyDown(other, { key: "Enter" });
+    expect(await within(view.dialog).findByRole("alert")).toHaveTextContent("Not sent.");
 
     view.rerender(
       <NeedsInputDialog
@@ -252,9 +255,13 @@ describe("NeedsInputDialog questions", () => {
     expect(within(view.dialog).getByRole("status")).toHaveTextContent(
       "Question 2 was answered elsewhere",
     );
-    expect(within(view.dialog).getByRole("textbox", { name: "Other answer" })).toHaveValue(
-      "Tabs in the rail",
+    expect(within(view.dialog).getByTestId("unsent-draft")).toHaveTextContent(
+      "Your unsent text: Tabs in the rail",
     );
+    const next = within(view.dialog).getByRole("textbox", { name: "Other answer" });
+    expect(next).toHaveValue("");
+    fireEvent.keyDown(next, { key: "Enter" });
+    expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 1, text: "Tabs in the rail" }]);
   });
 
   it("failed multi-select send marks every checked row and keeps them checked", async () => {
