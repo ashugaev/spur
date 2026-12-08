@@ -95,7 +95,12 @@ function makeSession(sessionRequest: SessionRequest | undefined): DashboardSessi
 }
 
 /** Answer route mock; each call waits for release() when gated. */
-function mockAnswers(statuses: number[], gated = false) {
+/** 409 with the daemon's request_superseded body. */
+function superseded(reason: "request" | "index") {
+  return { status: 409, body: { code: "request_superseded", reason, error: "x" } };
+}
+
+function mockAnswers(statuses: (number | { status: number; body: unknown })[], gated = false) {
   const bodies: unknown[] = [];
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => {
@@ -106,12 +111,14 @@ function mockAnswers(statuses: number[], gated = false) {
     if (url === "/api/sessions/api-a1/answer") {
       bodies.push(JSON.parse(String(init?.body)));
       if (gated) await gate;
-      const status = statuses[bodies.length - 1] ?? 200;
+      const entry = statuses[bodies.length - 1] ?? 200;
+      const { status, body } =
+        typeof entry === "number"
+          ? { status: entry, body: entry === 200 ? { ok: true } : { error: "x" } }
+          : entry;
       // 0: the web server itself is unreachable, fetch rejects.
       if (status === 0) throw new TypeError("Failed to fetch");
-      return new Response(JSON.stringify(status === 200 ? { ok: true } : { error: "x" }), {
-        status,
-      });
+      return new Response(JSON.stringify(body), { status });
     }
     return new Response(JSON.stringify({ available: false }), { status: 200 });
   });
@@ -193,7 +200,7 @@ describe("NeedsInputDialog questions", () => {
 
   it.each([
     [500, "Not sent. The agent did not accept the answer."],
-    [409, "Not sent. The agent did not accept the answer."],
+    [400, "Not sent. The agent did not accept the answer."],
     [502, "Not sent. Spur is unreachable."],
     [0, "Not sent. Spur is unreachable."],
   ])("failed send with status %i says %s on a row of its own on a phone", async (status, text) => {
@@ -254,12 +261,15 @@ describe("NeedsInputDialog questions", () => {
   });
 
   it("binds a draft to its question: a 409 text stays unsent when another source answers", async () => {
-    const { bodies } = mockAnswers([409]);
+    const { bodies } = mockAnswers([superseded("index")]);
     const view = renderDialog();
     const other = within(view.dialog).getByRole("textbox", { name: "Other answer" });
     fireEvent.change(other, { target: { value: "Tabs in the rail" } });
     fireEvent.keyDown(other, { key: "Enter" });
-    expect(await within(view.dialog).findByRole("alert")).toHaveTextContent("Not sent.");
+    // A moved question is no failure: refresh, no stale Retry.
+    await waitFor(() => expect(view.onAnswered).toHaveBeenCalledOnce());
+    expect(within(view.dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(view.dialog).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
 
     view.rerender(
       <NeedsInputDialog
@@ -285,6 +295,56 @@ describe("NeedsInputDialog questions", () => {
     expect(next).toHaveValue("");
     fireEvent.keyDown(next, { key: "Enter" });
     expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 1, text: "Tabs in the rail" }]);
+  });
+
+  it("a request answered elsewhere turns a click's 409 into Answered elsewhere with Close", async () => {
+    const { bodies } = mockAnswers([superseded("request")]);
+    const { dialog, onAnswered, onClose } = renderDialog();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /No tabs/ }));
+
+    expect(await within(dialog).findByRole("status")).toHaveTextContent(
+      "Answered elsewhere. Nothing was sent from here.",
+    );
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: /Tabs in header/ }),
+    ).not.toBeInTheDocument();
+    expect(onAnswered).toHaveBeenCalledOnce();
+    const close = within(dialog).getByRole("button", { name: "Close" });
+    expect(close).toHaveFocus();
+    fireEvent.click(close);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(bodies).toHaveLength(1);
+  });
+
+  it("notices the request retired in the live session without a click and keeps the draft unsent", async () => {
+    const { bodies } = mockAnswers([]);
+    const view = renderDialog();
+    const other = within(view.dialog).getByRole("textbox", { name: "Other answer" });
+    fireEvent.change(other, { target: { value: "Tabs in the rail" } });
+
+    view.rerender(
+      <NeedsInputDialog
+        session={makeSession(undefined)}
+        onAnswered={view.onAnswered}
+        onClose={view.onClose}
+        onSent={view.onSent}
+      />,
+    );
+
+    expect(await within(view.dialog).findByRole("status")).toHaveTextContent(
+      "Answered elsewhere. Nothing was sent from here.",
+    );
+    expect(within(view.dialog).getByTestId("unsent-draft")).toHaveTextContent(
+      "Your unsent text: Tabs in the rail",
+    );
+    expect(
+      within(view.dialog).queryByRole("textbox", { name: "Other answer" }),
+    ).not.toBeInTheDocument();
+    expect(within(view.dialog).getByRole("button", { name: "Close" })).toBeInTheDocument();
+    expect(bodies).toEqual([]);
   });
 
   it("failed multi-select send marks every checked row and keeps them checked", async () => {
@@ -495,5 +555,39 @@ describe("NeedsInputDialog consent", () => {
     expect(alert).toHaveTextContent(text);
     expect(alert).toHaveClass("max-sm:order-first", "max-sm:basis-full");
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("a decision superseded elsewhere shows Answered elsewhere with Close, no Approve", async () => {
+    mockAnswers([superseded("request")]);
+    const { dialog, onClose } = renderDialog(consent);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
+
+    expect(await within(dialog).findByRole("status")).toHaveTextContent(
+      "Answered elsewhere. Nothing was sent from here.",
+    );
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("closes a consent the live session no longer carries", async () => {
+    mockAnswers([]);
+    const view = renderDialog(consent);
+
+    view.rerender(
+      <NeedsInputDialog
+        session={makeSession(undefined)}
+        onAnswered={view.onAnswered}
+        onClose={view.onClose}
+        onSent={view.onSent}
+      />,
+    );
+
+    expect(await within(view.dialog).findByRole("status")).toHaveTextContent(
+      "Answered elsewhere. Nothing was sent from here.",
+    );
+    expect(within(view.dialog).queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
   });
 });

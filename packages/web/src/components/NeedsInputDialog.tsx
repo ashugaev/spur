@@ -64,6 +64,34 @@ function refusal(response: Response): SendFailure {
   return response.status === 502 ? "offline" : "rejected";
 }
 
+const RETIRED_TEXT = "Answered elsewhere. Nothing was sent from here.";
+
+/** A 409 answer: "index" when the request moved to another question, else it is gone. */
+async function supersededReason(response: Response): Promise<"index" | "request"> {
+  try {
+    const body: unknown = await response.json();
+    return typeof body === "object" && body !== null && "reason" in body && body.reason === "index"
+      ? "index"
+      : "request";
+  } catch {
+    return "request";
+  }
+}
+
+/**
+ * Whether the request this modal opened on is gone: the live session no longer carries
+ * it, or the daemon answered 409. Never flips while a send is in flight or after our own
+ * last answer.
+ */
+function useRequestRetired(session: DashboardSession, requestId: string, hold: boolean) {
+  const [retired, setRetired] = useState(false);
+  const liveId = session.request?.id;
+  useEffect(() => {
+    if (!hold && liveId !== requestId) setRetired(true);
+  }, [hold, liveId, requestId]);
+  return [retired, setRetired] as const;
+}
+
 /** Failure line: a full row above the footer buttons on a phone, inline from sm up. */
 const FAILURE_CLASS =
   "text-[var(--color-status-error)] max-sm:order-first max-sm:basis-full sm:ml-auto";
@@ -447,6 +475,7 @@ function QuestionSteps({
   const [sending, setSending] = useState<Pending | null>(null);
   const [failed, setFailed] = useState<{ pending: Pending; reason: SendFailure } | null>(null);
   const [sent, setSent] = useState(false);
+  const [retired, setRetired] = useRequestRetired(session, request.id, sending !== null || sent);
   const [openImage, setOpenImage] = useState<number | null>(null);
   // Text drafts by question index: a draft never moves to another question.
   const [drafts, setDrafts] = useState<Record<number, string>>({});
@@ -470,18 +499,18 @@ function QuestionSteps({
   }, [answers.length, live, request.id, sending]);
 
   useEffect(() => {
-    if (sent) {
+    if (sent || retired) {
       closeRef.current?.focus();
       return;
     }
     bodyRef.current
       ?.querySelector<HTMLElement>("[data-ask-option]:not([disabled]), [data-ask-text]")
       ?.focus();
-  }, [sent, step]);
+  }, [retired, sent, step]);
 
   const current = steps[step];
   const shownAnswer = answers[step];
-  const editable = !sent && step === answers.length && current !== undefined;
+  const editable = !sent && !retired && step === answers.length && current !== undefined;
   const busy = sending !== null;
   const draft = drafts[step] ?? "";
   const setDraft: Dispatch<SetStateAction<string>> = (value) =>
@@ -496,6 +525,13 @@ function QuestionSteps({
     setFailed(null);
     try {
       const response = await postRequestAnswer(session.id, pending.body);
+      if (response.status === 409) {
+        // Another source moved the request on: refresh, never offer a stale Retry. A moved
+        // question advances through the live view; a gone request closes the modal's input.
+        if ((await supersededReason(response)) === "request") setRetired(true);
+        onAnswered();
+        return;
+      }
       if (!response.ok) {
         setFailed({ pending, reason: refusal(response) });
         return;
@@ -652,7 +688,7 @@ function QuestionSteps({
       />
       <div className="min-h-0 flex-1 overflow-y-auto" ref={bodyRef}>
         <ContextLine session={session} />
-        {answeredElsewhere && !sent ? (
+        {answeredElsewhere && !sent && !retired ? (
           <div className="px-4 pt-1 text-meta text-[var(--color-text-tertiary)]" role="status">
             <p>
               {answeredElsewhere.from === answeredElsewhere.to
@@ -707,6 +743,21 @@ function QuestionSteps({
               );
             })}
           </ol>
+        ) : retired ? (
+          <div className="px-4 py-3 text-meta text-[var(--color-text-tertiary)]" role="status">
+            <p>{RETIRED_TEXT}</p>
+            {Object.entries(drafts)
+              .filter(([, text]) => text.trim())
+              .map(([index, text]) => (
+                <p
+                  className={`${HARD_WRAP_TEXT_CLASS} select-text`}
+                  data-testid="unsent-draft"
+                  key={index}
+                >
+                  Your unsent text: {text}
+                </p>
+              ))}
+          </div>
         ) : current ? (
           <>
             <span className="block px-4 pt-3 text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
@@ -792,7 +843,7 @@ function QuestionSteps({
         ) : null}
       </div>
       <Footer>
-        {sent ? (
+        {sent || retired ? (
           <>
             <span className="flex-1" />
             <button
@@ -890,6 +941,7 @@ function ConsentStep({
 }) {
   const [sending, setSending] = useState<"approved" | "rejected" | null>(null);
   const [failed, setFailed] = useState<SendFailure | null>(null);
+  const [retired, setRetired] = useRequestRetired(session, request.id, sending !== null);
   const [openImage, setOpenImage] = useState<number | null>(null);
   const images = requestImages(session, request.images, request.imageBytes);
 
@@ -899,6 +951,11 @@ function ConsentStep({
     setFailed(null);
     try {
       const response = await postRequestAnswer(session.id, { challenge: request.id, decision });
+      if (response.status === 409) {
+        setRetired(true);
+        onAnswered();
+        return;
+      }
       if (!response.ok) {
         setFailed(refusal(response));
         return;
@@ -958,30 +1015,47 @@ function ConsentStep({
         </a>
       </div>
       <Footer>
-        <span className="flex-1 max-sm:hidden" />
-        {failed ? (
-          <span className={FAILURE_CLASS} role="alert">
-            {NOT_SENT[failed]}
-          </span>
-        ) : null}
-        <button
-          aria-busy={sending === "rejected" || undefined}
-          className={`${DANGER_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
-          disabled={sending !== null}
-          type="button"
-          onClick={() => void decide("rejected")}
-        >
-          <BusyContent busy={sending === "rejected"}>Reject</BusyContent>
-        </button>
-        <button
-          aria-busy={sending === "approved" || undefined}
-          className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
-          disabled={sending !== null}
-          type="button"
-          onClick={() => void decide("approved")}
-        >
-          <BusyContent busy={sending === "approved"}>Approve</BusyContent>
-        </button>
+        {retired ? (
+          <>
+            <span className="flex-1" role="status">
+              {RETIRED_TEXT}
+            </span>
+            <button
+              className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+              type="button"
+              onClick={onClose}
+            >
+              Close
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="flex-1 max-sm:hidden" />
+            {failed ? (
+              <span className={FAILURE_CLASS} role="alert">
+                {NOT_SENT[failed]}
+              </span>
+            ) : null}
+            <button
+              aria-busy={sending === "rejected" || undefined}
+              className={`${DANGER_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+              disabled={sending !== null}
+              type="button"
+              onClick={() => void decide("rejected")}
+            >
+              <BusyContent busy={sending === "rejected"}>Reject</BusyContent>
+            </button>
+            <button
+              aria-busy={sending === "approved" || undefined}
+              className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+              disabled={sending !== null}
+              type="button"
+              onClick={() => void decide("approved")}
+            >
+              <BusyContent busy={sending === "approved"}>Approve</BusyContent>
+            </button>
+          </>
+        )}
       </Footer>
       {openImage !== null ? (
         <RequestImageLightbox
