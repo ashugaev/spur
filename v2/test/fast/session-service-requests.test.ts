@@ -452,6 +452,45 @@ describe("SessionService requests", () => {
       },
     );
 
+    it("holds a drained submit under the text it typed when the tmux probe fails", async () => {
+      store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          queuedMessages: { messages: ["deliver me", "held"], awaitingPrompt: true },
+        }),
+      );
+      const service = await createService();
+      try {
+        const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+        await service.answerRequest("api-1", {
+          kind: "option",
+          requestId: request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+        const internals = service as unknown as {
+          completeAgentMessage(...args: unknown[]): Promise<unknown>;
+          deliverQueuedMessage(session: SessionRecord, message: string): Promise<unknown>;
+        };
+        vi.spyOn(internals, "completeAgentMessage").mockRejectedValueOnce(
+          new TmuxProbeUnknownError("probe unknown"),
+        );
+        const session = store.get("api-1");
+        if (!session) throw new Error("missing session");
+        await expect(internals.deliverQueuedMessage(session, "deliver me")).rejects.toBeInstanceOf(
+          TmuxProbeUnknownError,
+        );
+        expect(store.get("api-1")).toMatchObject({
+          submitUnconfirmedAt: expect.any(String),
+          queuedMessageTyped: { message: `${answeredBefore}\ndeliver me` },
+          queuedMessages: { messages: ["held"] },
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("holds an unconfirmed drained submit under the text it typed", async () => {
       store = createSessionStore(
         runningSession({
