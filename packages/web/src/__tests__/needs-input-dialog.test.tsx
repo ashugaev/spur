@@ -107,6 +107,8 @@ function mockAnswers(statuses: number[], gated = false) {
       bodies.push(JSON.parse(String(init?.body)));
       if (gated) await gate;
       const status = statuses[bodies.length - 1] ?? 200;
+      // 0: the web server itself is unreachable, fetch rejects.
+      if (status === 0) throw new TypeError("Failed to fetch");
       return new Response(JSON.stringify(status === 200 ? { ok: true } : { error: "x" }), {
         status,
       });
@@ -187,6 +189,23 @@ describe("NeedsInputDialog questions", () => {
       { requestId: "q-1", questionIndex: 1, value: "none" },
       { requestId: "q-1", questionIndex: 1, value: "none" },
     ]);
+  });
+
+  it.each([
+    [500, "Not sent. The agent did not accept the answer."],
+    [409, "Not sent. The agent did not accept the answer."],
+    [502, "Not sent. Spur is unreachable."],
+    [0, "Not sent. Spur is unreachable."],
+  ])("failed send with status %i says %s on a row of its own on a phone", async (status, text) => {
+    mockAnswers([status]);
+    const { dialog } = renderDialog();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /No tabs/ }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(text);
+    expect(alert).toHaveClass("max-sm:order-first", "max-sm:basis-full");
+    expect(within(dialog).getByRole("button", { name: "Back" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("Other answer posts the text shape for the current question", async () => {
@@ -461,5 +480,20 @@ describe("NeedsInputDialog consent", () => {
 
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(bodies).toEqual([{ challenge: "c-1", decision }]);
+  });
+
+  it.each([
+    [503, "Not sent. The agent did not accept the answer."],
+    [502, "Not sent. Spur is unreachable."],
+    [0, "Not sent. Spur is unreachable."],
+  ])("failed decision with status %i says %s and stays open", async (status, text) => {
+    mockAnswers([status]);
+    const { dialog, onClose } = renderDialog(consent);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Approve" }));
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(text);
+    expect(alert).toHaveClass("max-sm:order-first", "max-sm:basis-full");
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

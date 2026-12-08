@@ -51,7 +51,22 @@ const FOCUSABLE_SELECTOR =
 
 const LINK_CLASS = `text-label font-bold uppercase hover:no-underline ${FOCUS_RING_CLASS}`;
 
-const NOT_SENT = "Not sent. The agent did not accept the answer.";
+/** Why an answer was not sent: the daemon refused it, or no response came back. */
+type SendFailure = "rejected" | "offline";
+
+const NOT_SENT: Record<SendFailure, string> = {
+  rejected: "Not sent. The agent did not accept the answer.",
+  offline: "Not sent. Spur is unreachable.",
+};
+
+/** A refused answer, or 502: the web route could not reach the daemon. */
+function refusal(response: Response): SendFailure {
+  return response.status === 502 ? "offline" : "rejected";
+}
+
+/** Failure line: a full row above the footer buttons on a phone, inline from sm up. */
+const FAILURE_CLASS =
+  "text-[var(--color-status-error)] max-sm:order-first max-sm:basis-full sm:ml-auto";
 
 /** Accessible name of the row button that opens the request. */
 export function needsInputLabel(request: SessionRequest | undefined): string {
@@ -430,7 +445,7 @@ function QuestionSteps({
   const [step, setStep] = useState(answers.length);
   const [checked, setChecked] = useState<string[]>([]);
   const [sending, setSending] = useState<Pending | null>(null);
-  const [failed, setFailed] = useState<Pending | null>(null);
+  const [failed, setFailed] = useState<{ pending: Pending; reason: SendFailure } | null>(null);
   const [sent, setSent] = useState(false);
   const [openImage, setOpenImage] = useState<number | null>(null);
   // Text drafts by question index: a draft never moves to another question.
@@ -482,7 +497,7 @@ function QuestionSteps({
     try {
       const response = await postRequestAnswer(session.id, pending.body);
       if (!response.ok) {
-        setFailed(pending);
+        setFailed({ pending, reason: refusal(response) });
         return;
       }
       const next = [...answers, pending.answer];
@@ -498,7 +513,7 @@ function QuestionSteps({
         setStep(next.length);
       }
     } catch {
-      setFailed(pending);
+      setFailed({ pending, reason: "offline" });
     } finally {
       setSending(null);
     }
@@ -567,9 +582,10 @@ function QuestionSteps({
   const optionRow = (option: RequestOption, index: number) => {
     const key = `option:${option.value}`;
     const isChecked = current?.multiSelect === true && checked.includes(option.value);
-    const picked = sending?.key === key || failed?.key === key;
+    const failedKey = failed?.pending.key;
+    const picked = sending?.key === key || failedKey === key;
     // A failed multi-select send marks every checked row, like a failed single pick.
-    const error = failed?.key === key || (failed?.key === "multi" && isChecked);
+    const error = failedKey === key || (failedKey === "multi" && isChecked);
     return (
       <button
         aria-busy={sending?.key === key || undefined}
@@ -613,13 +629,13 @@ function QuestionSteps({
 
   const errorFooter = failed ? (
     <>
-      <span className="text-[var(--color-status-error)]" role="alert">
-        {NOT_SENT}
+      <span className={FAILURE_CLASS} role="alert">
+        {NOT_SENT[failed.reason]}
       </span>
       <button
         className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
         type="button"
-        onClick={() => void post(failed)}
+        onClick={() => void post(failed.pending)}
       >
         Retry
       </button>
@@ -762,7 +778,7 @@ function QuestionSteps({
                   <TextAnswerRow
                     busy={sending?.key === "text"}
                     disabled={busy}
-                    failed={failed?.key === "text"}
+                    failed={failed?.pending.key === "text"}
                     label={current.options.length > 0 ? "Other answer" : "Answer"}
                     sessionId={session.id}
                     setText={setDraft}
@@ -873,24 +889,24 @@ function ConsentStep({
   onAnswered: () => void;
 }) {
   const [sending, setSending] = useState<"approved" | "rejected" | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<SendFailure | null>(null);
   const [openImage, setOpenImage] = useState<number | null>(null);
   const images = requestImages(session, request.images, request.imageBytes);
 
   const decide = async (decision: "approved" | "rejected") => {
     if (sending) return;
     setSending(decision);
-    setFailed(false);
+    setFailed(null);
     try {
       const response = await postRequestAnswer(session.id, { challenge: request.id, decision });
       if (!response.ok) {
-        setFailed(true);
+        setFailed(refusal(response));
         return;
       }
       onAnswered();
       onClose();
     } catch {
-      setFailed(true);
+      setFailed("offline");
     } finally {
       setSending(null);
     }
@@ -944,8 +960,8 @@ function ConsentStep({
       <Footer>
         <span className="flex-1 max-sm:hidden" />
         {failed ? (
-          <span className="text-[var(--color-status-error)]" role="alert">
-            {NOT_SENT}
+          <span className={FAILURE_CLASS} role="alert">
+            {NOT_SENT[failed]}
           </span>
         ) : null}
         <button
