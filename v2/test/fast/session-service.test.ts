@@ -25181,6 +25181,40 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it("runs the cooled-account quota refresh on every reaper tick", async () => {
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+          deferBackgroundLoops: true,
+        });
+        const tick = service as unknown as { refreshCooledAuthQuota(): Promise<void> };
+        const refresh = vi.spyOn(tick, "refreshCooledAuthQuota").mockResolvedValue(undefined);
+        service.startBackgroundLoops();
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+        expect(refresh).toHaveBeenCalledTimes(1);
+        service.dispose();
+      });
+
+      it("logs a failed cooldown clear and reports it as not cleared", async () => {
+        authProxyClearCooldownMock.mockRejectedValue(new Error("companion down"));
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const clear = service as unknown as {
+          clearStaleAuthCooldown(accountId: string, observedAt: string): Promise<boolean>;
+        };
+        await expect(clear.clearStaleAuthCooldown("c", "2026-03-18T10:00:00.000Z")).resolves.toBe(
+          false,
+        );
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({
+            event: "auth.cooldown.clear_failed",
+            message: "Could not end an account cooldown: companion down",
+            details: { accountId: "c" },
+          }),
+        );
+        service.dispose();
+      });
+
       it("labels a sign-in alert with the display name", async () => {
         stored("claude", ["a"]);
         authProxyGetStateMock.mockResolvedValue({

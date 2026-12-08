@@ -168,6 +168,18 @@ describe("AuthQuota", () => {
       expect(onHeadroom).toHaveBeenCalledTimes(2);
     });
 
+    it("keeps a spent budget across a failed usage read", async () => {
+      const quota = create();
+      await refreshAt(quota, clock);
+      const good = answer;
+      answer = () => Promise.reject(new Error("offline"));
+      await refreshAt(quota, clock + 180_000);
+      answer = good;
+      await refreshAt(quota, clock + 3_600_000);
+      expect(calls).toEqual([["c"]]);
+      expect(onHeadroom).toHaveBeenCalledTimes(1);
+    });
+
     it("keeps the budget when the proxy refuses the clear", async () => {
       onHeadroom.mockResolvedValue(false);
       const quota = create();
