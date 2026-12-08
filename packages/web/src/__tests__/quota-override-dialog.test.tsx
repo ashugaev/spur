@@ -28,6 +28,8 @@ describe("QuotaOverrideDialog", () => {
       />,
     );
     expect(screen.getByRole("dialog")).toHaveTextContent("Usage limit");
+    // Stacks above SpawnModal (z-[60]) so Respawn anyway is clickable over the respawn modal.
+    expect(screen.getByRole("dialog").parentElement!.className).toContain("z-[70]");
     expect(screen.getByText(cooldown.error)).toBeInTheDocument();
     expect(screen.getByText("until 19:41")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Restore anyway" }));

@@ -30,7 +30,8 @@ export function QuotaOverrideDialog({
 }: QuotaOverrideDialogProps) {
   const until = quotaBlockedUntil(payload);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-modal-backdrop)] px-4">
+    // Above SpawnModal (z-[60]): Respawn anyway opens over the still-open respawn modal.
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[var(--color-modal-backdrop)] px-4">
       <div
         aria-labelledby="quota-override-title"
         aria-modal="true"
