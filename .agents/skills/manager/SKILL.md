@@ -25,7 +25,7 @@ Route to minimize expected cost per successful task, not per-run tokens. Score e
   3 strong-end-to-end       `developer` on a strong-model override (Agent/Task `model` param), recon + implement in one context, no spec handed off
 
   Spur runtime (CLI, daemon, sessions) touched          `tester` loads the `spur` skill
-  Telegram source, agent sends, or Telegram suffix touched   manager runs `telegram-e2e` after `tester`, before close-out
+  Telegram touched (source, agent sends, buttons, questions/answers, notices, suffix)   manager runs full live `telegram-e2e` after `tester`, before close-out: test bot plus MTProto test user, every changed scenario; never skip or defer to CI; busy or unavailable test bot blocks close-out until resolved
   New/changed visible `packages/web` UI                 `design-author` before `architect`; proposed UI screenshot + approval evidence per `design`, any runtime
   Visible change in `packages/web`                      `designer`; `tester` opens the local site with browser tooling, saves screenshots to artifacts, self-analyzes
   `SKILL.md`, agent definitions, `AGENTS.md`/`CLAUDE.md`, `.cursor/BUGBOT.md` touched   `skill-writer` (caveman pass) before `reviewer`

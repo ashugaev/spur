@@ -6,6 +6,7 @@ description: Live end-to-end test of the Telegram source on a dedicated test bot
 TELEGRAM LIVE E2E
 
 Report each scenario verdict and message ids.
+Run every scenario the change touches, 100%; changed behavior missing from SCENARIOS: add scenario, run it. Partial run fails close-out.
 
 
 COMMAND MENU
@@ -39,7 +40,7 @@ SETUP
   1. Compile: `env -u SPUR_BUILD_RESTART pnpm --dir v2 build`.
   2. Seed dedicated TEST JSON through stdin once per repository; docs/commands.md Sidecars. Never pass secrets in argv. Existing differing fixture refuses overwrite.
   3. Start `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --name isolated-ui`; dependency starts daemon, retained fixture attaches current checkout/project. No clone or manual connect. Backend-only `isolated-daemon` lacks voice UI; voice needs configured provider.
-  4. Check own isolated `source.started`, no registry/source error or 409. Missing fixture or busy bot: `Telegram NOT_CONNECTED`, source-free daemon; stop test. Retire only owned poller before another start. Restart complete stand: stop UI, stop daemon, start UI.
+  4. Check own isolated `source.started`, no registry/source error or 409. Missing fixture or busy bot: `Telegram NOT_CONNECTED`, source-free daemon; stop test, report blocker, resolve, rerun. Retire only owned poller before another start. Restart complete stand: stop UI, stop daemon, start UI.
   5. Fresh isolated data dir: claude shows a folder-trust dialog for its shepherd dir, and the launch Enter picks "No, exit". Open claude there once by hand and accept.
 
   Bare `spur` inside a test agent can resolve to the production install. Test prompts tell agents to do the work themselves and spawn nothing. After the run, check production events.jsonl for no spawn or session of the test project.
