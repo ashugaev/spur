@@ -5417,7 +5417,7 @@ describe("SessionDetail artifacts", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "Artifact preview shot.png" });
     expect(dialog).toBeInTheDocument();
-    expect(within(dialog).getByText(/^1200 B · image · /)).toBeInTheDocument();
+    expect(within(dialog).getByText(/^1\.2 KB · image · /)).toBeInTheDocument();
 
     expect(within(dialog).getByRole("link", { name: "Download shot.png" })).toHaveAttribute(
       "href",
@@ -5884,7 +5884,7 @@ describe("SessionDetail artifacts", () => {
       mockPhoneSession(phoneArtifacts);
       const dialog = await openPhoneArtifact("shot.png");
 
-      const size = within(dialog).getByText("1200 B");
+      const size = within(dialog).getByText("1.2 KB");
       expect(size).not.toHaveClass("hidden");
       expect(size).toHaveClass("truncate");
       expect(size).not.toHaveTextContent("image");
