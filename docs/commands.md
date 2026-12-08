@@ -28,7 +28,7 @@ Read-only host/config/daemon health check; `--scaffold` writes local `spur.yaml`
 ## usage
 
 `spur usage [--json]`: quota windows per Claude account and Codex (a provider with a ready managed account: one row per ready OAuth account, host login hidden; `pending` until its quota is cached), token totals today/7d/30d by provider and launch model; read-only, saved logins never refreshed; failing source prints an error row; quota cached 3 min per source; tokens from unarchived sessions dated by last activity — `v2/src/usage-report.ts`. Web: the footer Usage button shows the same report.
-`spur rate-limit clear <sessionId> [--force] [--json]`: clear a limited live session; unknown or exhausted quota refuses unless `--force`; a managed-account session needs a usage read of its account started after the limit; `v2/src/cli.ts`. `--force-quota` on spawn, send, restore, reopen, respawn: human override, clears the refusing account cooldown or session limit; usage-limit refusals print `Retry with --force-quota`; agent callers get 403. Automatic release: [claude-accounts.md](claude-accounts.md#auto-rotation).
+`spur rate-limit clear <sessionId> [--force] [--json]`: clear a limited live session; unknown or exhausted quota refuses unless `--force`; a managed-account session needs a usage read of its account started after the limit; `v2/src/cli.ts`. `--force-quota` on spawn, send, restore, reopen, respawn: human-only quota bypass; spawn alias `--force`. Automatic release: [claude-accounts.md](claude-accounts.md#auto-rotation).
 
 ## disk-gc, artifacts-gc, cache
 
@@ -50,7 +50,7 @@ Read-only host/config/daemon health check; `--scaffold` writes local `spur.yaml`
 
 ## spawn
 
-`spur spawn <project> [prompt...] [--agent claude|codex|cursor|opencode] [--auth-account <id>] [--model <id>] [--reasoning-effort <level>] [--mode <name>] [--plan] [--restrict-writes] [--branch <name>] [--step <label> ...] [--worktree [defaultBranch] | --shared] [--subscribe-to <sessionId> --subscribe-state <state> ... [--subscribe-message <text>]] [--link <label=url> ...] [--prompt-file <path|->] [--idempotency-key <key>] [--force-quota] [--json]`
+`spur spawn <project> [prompt...] [--agent claude|codex|cursor|opencode] [--auth-account <id>] [--model <id>] [--reasoning-effort <level>] [--mode <name>] [--plan] [--restrict-writes] [--branch <name>] [--step <label> ...] [--worktree [defaultBranch] | --shared] [--subscribe-to <sessionId> --subscribe-state <state> ... [--subscribe-message <text>]] [--link <label=url> ...] [--prompt-file <path|->] [--idempotency-key <key>] [--force] [--json]`
 Empty `[prompt...]` skips default `spawn.steps`. `--link` sets initial links (label/url normalized as [slots](#spur-slots), repeated label refused). `--prompt-file -` reads stdin, conflicts with `[prompt...]`, empty file = no prompt. `--idempotency-key` skips the interactive branch prompt and prints `existing session <id> (same idempotency key)` on replay; semantics: [daemon-api.md](daemon-api.md). Preflight usage counts toward `projects.<id>.tokenBudget`. `--subscribe-state`/`--subscribe-message` require `--subscribe-to`. [Modes](configuration.md#modes); [resource queue](configuration.md#admission-control).
 
 `spur shepherd [prompt...]` opens Spur's manager session. `spur wake <sessionId> [--in <duration> | --at <iso> | --every <duration> --until <cond> | --daily-at HH:MM[,HH:MM...] --until <cond> | --cancel] [message...]`. Events: [configuration.md#events](configuration.md#events).

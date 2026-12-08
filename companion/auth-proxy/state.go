@@ -377,17 +377,21 @@ func (r *router) markBroken(id string) {
 	_ = r.persistLocked()
 }
 
+func (r *router) accountReadyLocked(id string, p provider) bool {
+	return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p)
+}
+
 func (r *router) eligibleLocked(id string, p provider) bool {
-	return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p) && !r.state.Cooldowns[id].After(time.Now())
+	return r.accountReadyLocked(id, p) && !r.state.Cooldowns[id].After(time.Now())
 }
 
 func (r *router) register(sessionID string, p provider, accountID *string, change bool) (registration, error) {
-	return r.bind(sessionID, p, accountID, change, false)
+	return r.bind(sessionID, p, accountID, change, false, nil)
 }
 
-// bind registers or switches a session. force clears the cooldown of one account when cooldown
-// alone refuses the binding; only this session's binding changes.
-func (r *router) bind(sessionID string, p provider, accountID *string, change, force bool) (registration, error) {
+// bind registers or switches a session. Force honors a ready pin, existing binding, or default
+// before quota rotation. A fresh auto binding can prefer eligible alternatives with known headroom.
+func (r *router) bind(sessionID string, p provider, accountID *string, change, force bool, preferred *quotaPreference) (registration, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.configured || r.fatal != nil || !safeID.MatchString(sessionID) || !p.valid() {
@@ -426,19 +430,29 @@ func (r *router) bind(sessionID string, p provider, accountID *string, change, f
 	if err := r.rebaseDefaultLocked(&b); err != nil {
 		return registration{}, err
 	}
-	err := r.rotateLocked(&b, nil)
-	var cooldown cooldownError
-	if err != nil && force && errors.As(err, &cooldown) {
-		target := r.forceTargetLocked(b, pool)
+	if !exists && !force && mode == "auto" && pool.AutoRotate && preferred != nil &&
+		pool.DefaultAccountID != nil && *pool.DefaultAccountID == preferred.ExhaustedDefaultID {
+		candidates := make(map[string]bool, len(preferred.EligibleAccountIDs))
+		for _, id := range preferred.EligibleAccountIDs {
+			candidates[id] = true
+		}
+		if next := r.nextEligibleLocked(p, sessionID, b.Session.EffectiveAccountID, candidates); next != "" {
+			b.Session.EffectiveAccountID = next
+		}
+	}
+	if current := b.Session.EffectiveAccountID; force && r.accountReadyLocked(current, p) {
+		delete(r.state.Cooldowns, current)
+	} else if err := r.rotateLocked(&b, nil); err != nil {
+		var cooldown cooldownError
+		if !force || !errors.As(err, &cooldown) {
+			return registration{}, err
+		}
+		target := r.forceFallbackLocked(p)
 		if target == "" {
 			return registration{}, err
 		}
 		delete(r.state.Cooldowns, target)
 		b.Session.EffectiveAccountID = target
-		err = r.rotateLocked(&b, nil)
-	}
-	if err != nil {
-		return registration{}, err
 	}
 	r.state.Sessions[sessionID] = b
 	if err := r.persistLocked(); err != nil {
@@ -447,23 +461,12 @@ func (r *router) bind(sessionID string, p provider, accountID *string, change, f
 	return registration{sessionSummary: b.Session, Endpoint: r.state.Endpoint, Token: b.Token}, nil
 }
 
-// forceTargetLocked picks the account a forced binding clears: the pin, the current account of an
-// auto session without rotation, else the ready cooled account whose cooldown ends first.
-func (r *router) forceTargetLocked(b binding, pool poolInput) string {
-	p := b.Session.Provider
-	ready := func(id string) bool {
-		return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p)
-	}
-	if b.Session.AccountID != nil {
-		return *b.Session.AccountID
-	}
-	if current := b.Session.EffectiveAccountID; !pool.AutoRotate && current != "" && ready(current) {
-		return current
-	}
+// forceFallbackLocked chooses a cooled backup when an auto binding has no ready current account.
+func (r *router) forceFallbackLocked(p provider) string {
 	target := ""
 	for id, a := range r.accounts {
 		until := r.state.Cooldowns[id]
-		if !ready(id) || !until.After(time.Now()) {
+		if !r.accountReadyLocked(id, p) || !until.After(time.Now()) {
 			continue
 		}
 		if target == "" {

@@ -114,4 +114,23 @@ describe("usage limit override HTTP boundary", () => {
       resetAt: null,
     });
   });
+
+  it("rejects malformed quota overrides on send and respawn before agent dispatch", async () => {
+    const send = vi.spyOn(SessionService.prototype, "sendFromRequest").mockResolvedValue(view);
+    const respawn = vi.spyOn(SessionService.prototype, "respawn").mockResolvedValue(view);
+    const base = await fixture();
+    for (const headers of agentHeaders) {
+      for (const path of ["send", "respawn"]) {
+        const response = await post(
+          `${base}/sessions/demo-1/${path}`,
+          { message: "hi", forceQuota: "true" },
+          headers,
+        );
+        expect(response.status, path).toBe(400);
+        expect(await response.json()).toEqual({ error: "forceQuota must be a boolean" });
+      }
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(respawn).not.toHaveBeenCalled();
+  });
 });

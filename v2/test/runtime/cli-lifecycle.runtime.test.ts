@@ -1943,6 +1943,57 @@ projects:
     },
   );
 
+  it("starts Codex on a derived worktree branch after one preflight quota refusal", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-preflight-quota-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+      SPUR_FAKE_GH_STATE_FILE: context.ghStateFile,
+    });
+    const branchRegex = "^feature/[a-z]+(-[a-z]+){0,3}$";
+    const configPath = await context.writeConfig(
+      "codex-preflight-quota.yaml",
+      baseConfig(
+        context,
+        sessionPrefix,
+        `    branchNaming:
+      regex: "${branchRegex}"
+    preflight:
+      prompt: "report a preflight quota refusal"
+`,
+      ),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          configPath,
+          "spawn",
+          "api",
+          "runtime preflight quota prompt",
+          "--agent",
+          "codex",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+
+    const branch = await execFileAsync("git", ["branch", "--show-current"], {
+      cwd: spawned.worktreePath,
+    });
+    expect(spawned.status).toBe("running");
+    expect(spawned.branch).toMatch(new RegExp(branchRegex));
+    expect(branch.stdout.trim()).toBe(spawned.branch);
+    const dispatches = await readFile(join(context.agentLogDir, FAKE_CODEX_PREFLIGHT_LOG), "utf8");
+    expect(dispatches.trim().split("\n")).toEqual([expect.stringContaining('"dispatch":"quota"')]);
+  });
+
   it("retries spawn preflight when it picks a branch already used by another worktree", async () => {
     const port = await findFreePort();
     const context = await createRuntimeTestContext(port);

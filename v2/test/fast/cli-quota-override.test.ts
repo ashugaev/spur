@@ -78,6 +78,18 @@ describe("usage limit override CLI", () => {
     expect(postJsonMock.mock.calls[0]?.[2]).not.toHaveProperty("forceQuota");
   });
 
+  it("spawn --force posts the same quota override", async () => {
+    await parseCli(["spawn", "api", "ship it", "--force", "--json"]);
+    expect(postJsonMock.mock.calls[0]?.[2]).toMatchObject({ forceQuota: true });
+  });
+
+  it("keeps respawn --force separate from the quota override", async () => {
+    await parseCli(["respawn", "api-1", "--force", "--json"]);
+    const payload = postJsonMock.mock.calls[0]?.[2];
+    expect(payload).toMatchObject({ forceKillSource: true });
+    expect(payload).not.toHaveProperty("forceQuota");
+  });
+
   it("keeps restore --force separate from --force-quota", async () => {
     await parseCli(["restore", "api-1", "--force", "--json"]);
     expect(postJsonMock.mock.calls[0]?.[2]).toEqual({ force: true });

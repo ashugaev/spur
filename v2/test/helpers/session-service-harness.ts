@@ -336,6 +336,7 @@ const getSidecarTmuxPresenceMock = vi.fn(
 );
 const waitForTmuxReadyMock: Mock = vi.fn();
 const createWorktreeMock: Mock = vi.fn();
+const branchStatusMock: Mock = vi.fn();
 const findWorktreePathForBranchMock: Mock = vi.fn();
 const hasUncommittedChangesMock: Mock = vi.fn();
 const isGitWorktreeMock: Mock = vi.fn();
@@ -374,6 +375,7 @@ const setSharedMemoryMock: Mock = vi.fn();
 const removeSharedMemoryMock: Mock = vi.fn();
 const withSharedMemoryInstructionsMock: Mock = vi.fn();
 const runSpawnPreflightMock: Mock = vi.fn();
+class MockPreflightQuotaError extends Error {}
 class MockPreflightBranchValidationError extends Error {
   constructor(
     readonly branch: string,
@@ -770,6 +772,7 @@ vi.mock("../../src/config.js", () => ({
 
 vi.mock("../../src/preflight.js", () => ({
   PreflightBranchValidationError: MockPreflightBranchValidationError,
+  PreflightQuotaError: MockPreflightQuotaError,
   runSpawnPreflight: runSpawnPreflightMock,
 }));
 
@@ -1159,6 +1162,7 @@ vi.mock("../../src/shared-memory.js", async (importOriginal) => {
 
 vi.mock("../../src/workspace.js", () => ({
   branchRefsExist: branchRefsExistMock,
+  branchStatus: branchStatusMock,
   createWorktree: createWorktreeMock,
   findWorktreePathForBranch: findWorktreePathForBranchMock,
   hasUncommittedChanges: hasUncommittedChangesMock,
@@ -2019,6 +2023,9 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   waitForTmuxReadyMock.mockReset().mockResolvedValue(undefined);
   createWorktreeMock.mockReset().mockResolvedValue("/tmp/spur-worktrees/api/api-1");
   branchRefsExistMock.mockReset().mockResolvedValue({ exists: true, remote: true });
+  branchStatusMock
+    .mockReset()
+    .mockResolvedValue({ exists: false, remote: false, checkedOutAt: null });
   findWorktreePathForBranchMock.mockReset().mockResolvedValue(null);
   hasUncommittedChangesMock.mockReset().mockResolvedValue(false);
   hasUnpushedCommitsMock.mockReset().mockResolvedValue(false);
@@ -2367,6 +2374,7 @@ export {
   getSidecarTmuxPresenceMock,
   waitForTmuxReadyMock,
   createWorktreeMock,
+  branchStatusMock,
   findWorktreePathForBranchMock,
   hasUncommittedChangesMock,
   isGitWorktreeMock,
@@ -2403,6 +2411,7 @@ export {
   withSharedMemoryInstructionsMock,
   runSpawnPreflightMock,
   MockPreflightBranchValidationError,
+  MockPreflightQuotaError,
   logSpurEventMock,
   flushEventLogCollapseMock,
   tryRotateMock,

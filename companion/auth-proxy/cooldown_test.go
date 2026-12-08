@@ -60,6 +60,52 @@ func TestClearCooldownNeedsReadAfterLastRefusal(t *testing.T) {
 	}
 }
 
+func TestSharedQuotaPolicyPreservesOtherSDKRestrictions(t *testing.T) {
+	r := testRouter(t)
+	manager := coreauth.NewManager(nil, r, r)
+	manager.SetResultPolicy(coreauth.ResultPolicyFunc(applySharedQuotaPolicy))
+	ctx := context.Background()
+	id := authFileID("account-a")
+	if _, err := manager.Register(ctx, &coreauth.Auth{ID: id, Provider: string(codex), Status: coreauth.StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	manager.MarkResult(ctx, coreauth.Result{
+		AuthID: id, Provider: string(codex), Model: "restricted-model",
+		Error: &coreauth.Error{HTTPStatus: http.StatusForbidden},
+	})
+	retry := time.Hour
+	manager.MarkResult(ctx, coreauth.Result{
+		AuthID: id, Provider: string(codex), Model: "busy-model", RetryAfter: &retry,
+		Error: &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Code: coreauth.ErrorCodeTransientRateLimit},
+	})
+	if !r.state.Cooldowns["account-a"].IsZero() {
+		t.Fatal("unrelated SDK errors activated shared quota")
+	}
+	for _, credentialScope := range []bool{false, true} {
+		quotaErr := &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Code: "fixture_quota"}
+		manager.MarkResult(ctx, coreauth.Result{
+			AuthID: id, Provider: string(codex), Model: "quota-model",
+			CredentialScope: credentialScope, RetryAfter: &retry, Error: quotaErr,
+		})
+		if quotaErr.Code != "fixture_quota" || !r.state.Cooldowns["account-a"].After(time.Now()) {
+			t.Fatalf("shared quota was lost or mutated: %+v", quotaErr)
+		}
+		if cleared, _, err := r.clearCooldown("account-a", nil); err != nil || !cleared {
+			t.Fatalf("clear shared quota: %v, %v", cleared, err)
+		}
+		auth, ok := manager.GetByID(id)
+		if !ok || auth.Quota.Exceeded || auth.ModelStates["quota-model"] != nil {
+			t.Fatalf("SDK retained shared quota for credentialScope=%v", credentialScope)
+		}
+		for _, model := range []string{"restricted-model", "busy-model"} {
+			state := auth.ModelStates[model]
+			if state == nil || !state.Unavailable || !state.NextRetryAfter.After(time.Now()) {
+				t.Fatalf("SDK restriction on %s was lost: %+v", model, state)
+			}
+		}
+	}
+}
+
 func TestCooldownSinceSeededAtStartForPersistedCooldown(t *testing.T) {
 	r := testRouter(t)
 	r.mu.Lock()
@@ -163,7 +209,7 @@ func TestAllCooledAutoPoolIsTypedRefusal(t *testing.T) {
 	if !errors.As(err, &cooldown) || err.Error() != "no account is ready outside the shared cooldown" {
 		t.Fatalf("all-cooled refusal: %v", err)
 	}
-	reg, err := r.bind("session-a", codex, nil, false, true)
+	reg, err := r.bind("session-a", codex, nil, false, true, nil)
 	if err != nil || reg.EffectiveAccountID != "account-b" {
 		t.Fatalf("force did not pick earliest expiry: %+v %v", reg.sessionSummary, err)
 	}
@@ -171,7 +217,7 @@ func TestAllCooledAutoPoolIsTypedRefusal(t *testing.T) {
 		t.Fatal("force cleared the wrong cooldown")
 	}
 	r.readyAccount = func(string, provider) bool { return false }
-	if _, err := r.bind("session-b", codex, nil, false, true); err == nil || errors.As(err, &cooldown) {
+	if _, err := r.bind("session-b", codex, nil, false, true, nil); err == nil || errors.As(err, &cooldown) {
 		t.Fatalf("all-unready pool: %v", err)
 	}
 }
@@ -180,10 +226,10 @@ func TestRegisterForceTargets(t *testing.T) {
 	r := testRouter(t)
 	pin := "account-b"
 	r.state.Cooldowns["account-b"] = time.Now().Add(time.Hour)
-	if _, err := r.bind("pinned", codex, &pin, false, false); err == nil {
+	if _, err := r.bind("pinned", codex, &pin, false, false, nil); err == nil {
 		t.Fatal("cooled pin accepted without force")
 	}
-	if reg, err := r.bind("pinned", codex, &pin, false, true); err != nil || reg.EffectiveAccountID != "account-b" || r.state.Cooldowns["account-b"].After(time.Now()) {
+	if reg, err := r.bind("pinned", codex, &pin, false, true, nil); err != nil || reg.EffectiveAccountID != "account-b" || r.state.Cooldowns["account-b"].After(time.Now()) {
 		t.Fatalf("forced pin: %+v %v", reg.sessionSummary, err)
 	}
 
@@ -195,7 +241,7 @@ func TestRegisterForceTargets(t *testing.T) {
 	}
 	r.state.Cooldowns["account-a"] = time.Now().Add(2 * time.Hour)
 	r.state.Cooldowns["account-b"] = time.Now().Add(time.Hour)
-	if reg, err := r.bind("auto", codex, nil, false, true); err != nil || reg.EffectiveAccountID != "account-a" {
+	if reg, err := r.bind("auto", codex, nil, false, true, nil); err != nil || reg.EffectiveAccountID != "account-a" {
 		t.Fatalf("autoRotate off did not force pool default: %+v %v", reg.sessionSummary, err)
 	}
 
@@ -213,9 +259,11 @@ func TestRegisterForceTargets(t *testing.T) {
 	}
 	r.state.Cooldowns["account-a"] = time.Now().Add(3 * time.Hour)
 	r.state.Cooldowns["account-b"] = time.Now().Add(time.Hour)
-	r.state.Cooldowns["account-c"] = time.Now().Add(2 * time.Hour)
-	if reg, err := r.bind("auto", codex, nil, false, true); err != nil || reg.EffectiveAccountID != "account-b" {
-		t.Fatalf("autoRotate on did not force earliest expiry: %+v %v", reg.sessionSummary, err)
+	if reg, err := r.bind("auto", codex, nil, false, true, nil); err != nil || reg.EffectiveAccountID != "account-a" {
+		t.Fatalf("autoRotate on did not force the default with a ready alternate: %+v %v", reg.sessionSummary, err)
+	}
+	if !r.state.Cooldowns["account-a"].IsZero() || !r.state.Cooldowns["account-b"].After(time.Now()) {
+		t.Fatalf("forced register touched the wrong cooldown: %v", r.state.Cooldowns)
 	}
 	for id, account := range bindings {
 		if r.state.Sessions[id].Session.EffectiveAccountID != account {
@@ -229,9 +277,50 @@ func TestRegisterForceTargets(t *testing.T) {
 	r = testRouter(t)
 	r.readyAccount = func(id string, p provider) bool { return id != "account-a" }
 	pin = "account-a"
-	if _, err := r.bind("unready", codex, &pin, false, true); err == nil || err.Error() != "selected account requires sign in" {
+	if _, err := r.bind("unready", codex, &pin, false, true, nil); err == nil || err.Error() != "selected account requires sign in" {
 		t.Fatalf("sign-in error forced: %v", err)
 	}
+}
+
+func TestRegisterQuotaPreference(t *testing.T) {
+	r := testRouter(t)
+	preference := &quotaPreference{ExhaustedDefaultID: "account-a", EligibleAccountIDs: []string{"account-b", "missing"}}
+	assertBinding := func(sessionID string, pin *string, preferred *quotaPreference, want string) {
+		t.Helper()
+		reg, err := r.bind(sessionID, codex, pin, false, false, preferred)
+		if err != nil || reg.EffectiveAccountID != want {
+			t.Fatalf("%s binding = %+v, %v, want %s", sessionID, reg.sessionSummary, err, want)
+		}
+		if pin == nil && (reg.Mode != "auto" || reg.AccountID != nil) {
+			t.Fatalf("%s was pinned by quota preference: %+v", sessionID, reg.sessionSummary)
+		}
+	}
+	pin := "account-a"
+	assertBinding("new-auto", nil, preference, "account-b")
+	assertBinding("another-auto", nil, nil, "account-a")
+	assertBinding("another-auto", nil, preference, "account-a")
+	assertBinding("pinned", &pin, preference, "account-a")
+	r.state.Cooldowns["account-b"] = time.Now().Add(time.Hour)
+	assertBinding("preferred-cooled", nil, preference, "account-a")
+
+	// The preference must still refer to the configured default at binding time.
+	pool := r.pools[codex]
+	newDefault := "account-c"
+	pool.DefaultAccountID = &newDefault
+	pool.DefaultGeneration++
+	accounts := []accountInput{r.accounts["account-a"], r.accounts["account-b"], r.accounts["account-c"]}
+	if err := r.configure(accounts, []poolInput{pool}, r.policy); err != nil {
+		t.Fatal(err)
+	}
+	delete(r.state.Cooldowns, "account-b")
+	assertBinding("changed-default", nil, preference, newDefault)
+
+	pool.AutoRotate = false
+	if err := r.configure(accounts, []poolInput{pool}, r.policy); err != nil {
+		t.Fatal(err)
+	}
+	preference.ExhaustedDefaultID = newDefault
+	assertBinding("rotation-disabled", nil, preference, newDefault)
 }
 
 func TestCooldownBlockedEventOncePerMinute(t *testing.T) {

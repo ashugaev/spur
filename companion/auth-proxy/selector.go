@@ -80,8 +80,8 @@ const sharedCooldownRefusal = cooldownError("no account is ready outside the sha
 
 // cooledReadyLocked reports whether a ready account of the provider is held only by its cooldown.
 func (r *router) cooledReadyLocked(p provider) bool {
-	for id, a := range r.accounts {
-		if a.Provider == p && !r.removing[id] && r.readyAccount != nil && r.readyAccount(id, p) && r.state.Cooldowns[id].After(time.Now()) {
+	for id := range r.accounts {
+		if r.accountReadyLocked(id, p) && r.state.Cooldowns[id].After(time.Now()) {
 			return true
 		}
 	}
@@ -92,7 +92,7 @@ func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	current := b.Session.EffectiveAccountID
 	p := b.Session.Provider
 	auto := b.Session.Mode == "auto"
-	if current == "" || r.removing[current] || r.accounts[current].Provider != p || r.readyAccount == nil || !r.readyAccount(current, p) {
+	if !r.accountReadyLocked(current, p) {
 		if !auto {
 			return errors.New("selected account requires sign in")
 		}
@@ -270,6 +270,21 @@ func (r *router) projectionDone(id string) bool {
 	return false
 }
 
+func sharedQuotaRefusal(result coreauth.Result) bool {
+	return !result.SkipQuotaObservation && result.Error != nil &&
+		result.Error.HTTPStatus == http.StatusTooManyRequests && result.Error.Code != coreauth.ErrorCodeTransientRateLimit
+}
+
+// Spur persists shared account cooldowns. Keep the SDK from also excluding those accounts
+// through a separate credential or model cooldown.
+func applySharedQuotaPolicy(_ context.Context, result coreauth.Result) coreauth.Result {
+	if sharedQuotaRefusal(result) {
+		quotaError := *result.Error
+		result.Error = quotaError.MarkRequestScoped()
+	}
+	return result
+}
+
 func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 	if result.SkipQuotaObservation {
 		return
@@ -281,9 +296,8 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		requestID = result.Options.Headers.Get(requestHeader)
 	}
 	a := r.requests[requestID]
-	quota := result.Error != nil && result.Error.HTTPStatus == http.StatusTooManyRequests && result.Error.Code != coreauth.ErrorCodeTransientRateLimit
 	changed := false
-	if quota {
+	if sharedQuotaRefusal(result) {
 		duration := time.Duration(r.policy.CooldownMinutes) * time.Minute
 		if result.RetryAfter != nil && *result.RetryAfter > 0 {
 			duration = *result.RetryAfter

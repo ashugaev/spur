@@ -383,6 +383,11 @@ jsonl_append() {
   record_preflight_dispatch() {
     printf '{"firstCommand":"exec","argumentCount":%s,"inputCharacters":%s,"emptyMarker":%s,"retryMarker":%s,"dispatch":"%s"}\\n' "\${#args[@]}" "\${#preflight_input}" "$empty_marker" "$retry_marker" "$1" >> "$log_dir/${FAKE_CODEX_PREFLIGHT_LOG}"
   }
+  if [[ "$preflight_input" == *"report a preflight quota refusal"* ]]; then
+    record_preflight_dispatch quota
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"usage_limit_exceeded"}}'
+    exit 1
+  fi
   if [[ "$empty_marker" == true ]]; then
     record_preflight_dispatch empty
     if [[ -n "$output_file" ]]; then
