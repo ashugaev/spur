@@ -174,11 +174,11 @@ describe("AuthAccountsMenu", () => {
     const workQuota = screen.getByTestId("auth-account-quota-claude-work");
     expect(workQuota.className).not.toContain("status-attention");
     expect(workQuota.getAttribute("title")).toBe(`5h 62% left · resets ${UNTIL}`);
-    expect(work.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
     const home = within(screen.getByTestId("auth-account-claude-home"));
     expect(screen.getByTestId("auth-account-meta-claude-home").textContent).toBe(
-      "Personal·0% left·Clear limit",
+      "Personal·0% left",
     );
+    expect(panel.textContent).not.toMatch(/Clear/);
     expect(home.getByText("0% left").className).toContain("status-attention");
     expect(home.getByText("0% left").getAttribute("title")).toBe(`resets ${UNTIL}`);
     expect(panel.textContent).not.toMatch(/resets|until/);
@@ -253,22 +253,14 @@ describe("AuthAccountsMenu", () => {
     expect(home.getByRole("button", { name: "Switch Claude to home@x.com" })).toBeTruthy();
   });
 
-  it("shows Limited with Clear limit on a limited row with fresh quota, and clears it", async () => {
+  it("shows Limited with the reset only on hover for a limited row with fresh quota", async () => {
     const limitedFresh = {
       ...HOME,
       quota: { ...WORK.quota!, leftPercent: 100 },
     };
-    let cleared = false;
     routes["GET /api/auth-accounts"] = () => ({
-      payload: {
-        ...ACCOUNTS,
-        accounts: [WORK, cleared ? { ...limitedFresh, limited: false } : limitedFresh, KEY],
-      },
+      payload: { ...ACCOUNTS, accounts: [WORK, limitedFresh, KEY] },
     });
-    routes["POST /api/auth-accounts/claude-home/clear-limit"] = () => {
-      cleared = true;
-      return { payload: { accountId: "claude-home", cleared: true } };
-    };
     await openMenu();
     const home = within(screen.getByTestId("auth-account-claude-home"));
     expect(home.getByText("Limited").className).toContain("status-attention");
@@ -276,29 +268,7 @@ describe("AuthAccountsMenu", () => {
       `until ${UNTIL}\n5h 62% left · resets ${UNTIL}`,
     );
     expect(home.queryByText(/until/)).toBeNull();
-    const work = within(screen.getByTestId("auth-account-claude-work"));
-    expect(work.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
-    fireEvent.click(home.getByRole("button", { name: "Clear usage limit of home@x.com" }));
-    await waitFor(() =>
-      expect(calls).toContainEqual({
-        url: "/api/auth-accounts/claude-home/clear-limit",
-        method: "POST",
-        body: {},
-      }),
-    );
-    await waitFor(() =>
-      expect(
-        within(screen.getByTestId("auth-account-claude-home")).getByText("100% left"),
-      ).toBeTruthy(),
-    );
-    expect(screen.queryByRole("button", { name: /Clear usage limit/ })).toBeNull();
-  });
-
-  it("offers Clear limit on a limited row with exhausted quota", async () => {
-    await openMenu();
-    const home = within(screen.getByTestId("auth-account-claude-home"));
-    expect(home.getByText("0% left")).toBeTruthy();
-    expect(home.getByRole("button", { name: "Clear usage limit of home@x.com" })).toBeTruthy();
+    expect(home.queryByRole("button", { name: /Clear/ })).toBeNull();
   });
 
   it("shows Sign in only for accounts that are not ready", async () => {

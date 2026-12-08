@@ -108,7 +108,6 @@ import { POST as startAuthLogin } from "@/app/api/auth-accounts/[id]/login/route
 import { POST as submitAuthLoginInput } from "@/app/api/auth-accounts/[id]/login-input/route";
 import { GET as readAuthLoginStatus } from "@/app/api/auth-accounts/[id]/login-status/route";
 import { POST as saveAuthApiKey } from "@/app/api/auth-accounts/[id]/api-key/route";
-import { POST as clearAuthLimit } from "@/app/api/auth-accounts/[id]/clear-limit/route";
 import { GET as listAuthAlerts } from "@/app/api/auth-alerts/route";
 import { POST as startTerminalLogin } from "@/app/api/auth-terminal-logins/route";
 import {
@@ -822,20 +821,6 @@ describe("Spur web API routes", () => {
     expect(JSON.parse((mockedSpurRequest.mock.calls[0]?.[1] as { body: string }).body)).toEqual({
       forceQuota: true,
     });
-  });
-
-  it("POST /api/auth-accounts/:id/clear-limit posts the daemon route", async () => {
-    mockedSpurRequestJson.mockResolvedValue({ accountId: "work", cleared: true });
-    const response = await clearAuthLimit(
-      new Request("http://localhost:3000/api/auth-accounts/work/clear-limit", { method: "POST" }),
-      { params: Promise.resolve({ id: "work" }) },
-    );
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ accountId: "work", cleared: true });
-    expect(mockedSpurRequestJson).toHaveBeenCalledWith(
-      "/auth-accounts/work/clear-limit",
-      expect.objectContaining({ method: "POST", body: "{}" }),
-    );
   });
 
   // ── POST /api/diagnose-update ────────────────────────────────────────────

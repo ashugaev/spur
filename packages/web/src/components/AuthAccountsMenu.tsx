@@ -146,18 +146,6 @@ function ProviderSection({
     },
   });
 
-  const clearLimitMutation = useMutation<unknown, Error, string>({
-    mutationFn: (id) =>
-      postAuthJson(
-        `/api/auth-accounts/${encodeURIComponent(id)}/clear-limit`,
-        "POST",
-        {},
-        `Failed to clear ${name} usage limit`,
-      ),
-    ...errorHandlers,
-    onSettled: () => void refresh(),
-  });
-
   const addMutation = useMutation<{ id: string; createdAt: string }, Error>({
     mutationFn: async () => {
       const result = (await postAuthJson(
@@ -184,12 +172,7 @@ function ProviderSection({
 
   const defaultId = pool?.defaultAccountId ?? null;
   const rotating = poolMutation.isPending && "autoRotate" in (poolMutation.variables ?? {});
-  const busy =
-    poolMutation.isPending ||
-    removeMutation.isPending ||
-    addMutation.isPending ||
-    clearLimitMutation.isPending;
-  const clearingId = clearLimitMutation.isPending ? clearLimitMutation.variables : null;
+  const busy = poolMutation.isPending || removeMutation.isPending || addMutation.isPending;
   const dot =
     accounts.length === 0
       ? "neutral"
@@ -332,21 +315,6 @@ function ProviderSection({
                           >
                             {quota.left}
                           </span>
-                        </>
-                      ) : null}
-                      {account.limited ? (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <button
-                            aria-busy={clearingId === account.id || undefined}
-                            aria-label={`Clear usage limit of ${account.displayName}`}
-                            className={`shrink-0 whitespace-nowrap text-[var(--color-accent)] underline-offset-2 hover:underline focus-visible:underline disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING_CLASS}`}
-                            disabled={busy}
-                            type="button"
-                            onClick={() => clearLimitMutation.mutate(account.id)}
-                          >
-                            <BusyContent busy={clearingId === account.id}>Clear limit</BusyContent>
-                          </button>
                         </>
                       ) : null}
                     </span>

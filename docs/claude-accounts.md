@@ -64,4 +64,4 @@ Usage limit release: start a usage read after the account's last quota refusal. 
 Reads run when a blocked spawn, restore, reopen, send or switch needs one (at most once a minute per account), after a proxy refusal, and every 10 minutes while an account or session stays blocked; none while nothing is blocked.
 A released session limit gets one `Usage limit reset. Continue.` ping; a send that releases it delivers only the sent message.
 A refusal within an hour of an automatic release holds the limit until fresh reset evidence, expiry, or manual override.
-Manual override: [`spur spawn --force`](commands.md#spawn), [`--force-quota`, `spur auth clear-limit`](commands.md#usage); UI Create anyway, Send/Restore/Reopen/Respawn anyway, Clear limit.
+Manual override: [`spur spawn --force`](commands.md#spawn), [`--force-quota`, `spur auth clear-limit`](commands.md#usage); UI Create anyway, Send/Restore/Reopen/Respawn anyway.
