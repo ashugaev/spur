@@ -149,7 +149,7 @@ export class AuthLease {
       await this.releaseQuietly(leaseId);
       throw new AuthorizationError("Host authorization lease returned an invalid registration");
     }
-    return { ...parsed.data, sessionId };
+    return { ...parsed.data, sessionId, leaseUrl: this.leaseUrl };
   }
 
   async revoke(sessionId: string): Promise<void> {
@@ -172,7 +172,8 @@ export class AuthLease {
       });
       await response.body?.cancel();
     } catch {
-      // The owner sweep on the host reaps it once this daemon's owner stops.
+      // After this daemon's owner stops, the host revokes it on its next lease issue,
+      // account removal or start; no timer.
     }
   }
 }

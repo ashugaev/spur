@@ -524,6 +524,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
       generation: 1,
       endpoint: "http://127.0.0.1:9911",
       token: "lease-routing-key",
+      leaseUrl: "http://127.0.0.1:4320",
     }),
   );
   authLeaseRevokeMock.mockReset().mockResolvedValue(undefined);

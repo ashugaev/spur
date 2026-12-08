@@ -56,6 +56,7 @@ import {
   AuthProxy,
   authProxyBinaryPath,
   type AuthRegistration,
+  type AuthSession,
   type AuthLogin,
   type AuthLoginMethod,
   type AuthProxyState,
@@ -7860,7 +7861,10 @@ export class SessionService {
   /** Client for the lending daemon; undefined unless authRotation.leaseUrl is set. */
   private get authLease(): AuthLease | undefined {
     const leaseUrl = this.config.authRotation.leaseUrl;
-    if (leaseUrl === undefined) return undefined;
+    return leaseUrl === undefined ? undefined : this.authLeaseFor(leaseUrl);
+  }
+
+  private authLeaseFor(leaseUrl: string): AuthLease {
     if (this.authLeaseClient?.leaseUrl !== leaseUrl) {
       this.authLeaseClient = new AuthLease(leaseUrl, this.config.dataDir, this.config.configPath);
     }
@@ -8170,13 +8174,18 @@ export class SessionService {
   }
 
   /** Revokes the routing key and drops host config copies from the session's managed home. */
-  private async revokeManagedAuthorization(sessionId: string, agent: AgentName): Promise<void> {
-    const lease = agent === "codex" ? this.authLease : undefined;
+  private async revokeManagedAuthorization(
+    sessionId: string,
+    auth: Pick<AuthSession, "leaseUrl">,
+  ): Promise<void> {
+    // The binding's origin decides, not the current config: a reload may toggle leaseUrl.
+    const lease = auth.leaseUrl === undefined ? undefined : this.authLeaseFor(auth.leaseUrl);
     if (lease) {
       try {
         await lease.revoke(sessionId);
       } catch (error) {
-        // The lending daemon reaps the lease once this daemon's owner stops.
+        // After this daemon's owner stops, the lender revokes it on its next lease issue,
+        // account removal or start; no timer.
         this.logEvent("auth.lease.release_failed", {
           level: "warn",
           sessionId,
@@ -16054,7 +16063,7 @@ export class SessionService {
             excludePanePids: [],
           });
           if (processes.status === "ok" && processes.pids.length === 0) {
-            await this.revokeManagedAuthorization(sessionId, agent);
+            await this.revokeManagedAuthorization(sessionId, authRegistration);
             authorizationRollbackWarning = undefined;
           }
         } catch {
@@ -24137,7 +24146,7 @@ export class SessionService {
         }));
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
-          await this.revokeManagedAuthorization(session.id, session.agent);
+          await this.revokeManagedAuthorization(session.id, session.auth);
         }
       }
       if (targetStatus === "completed") {
@@ -24306,7 +24315,7 @@ export class SessionService {
       await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
       await this.terminateDetachedSessionProcesses(session);
       await this.cleanupSessionServices(session);
-      if (session.auth) await this.revokeManagedAuthorization(session.id, session.agent);
+      if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
       this.removeSessionArtifacts(session, { preserveStartup: true });
       if (closeoutTakenFrom) {
@@ -26624,7 +26633,7 @@ export class SessionService {
         "Direct authorization cannot switch in place; restore or respawn with a managed account",
       );
     }
-    if (session.agent === "codex" && this.authLease) {
+    if (session.auth.leaseUrl !== undefined) {
       throw new AuthorizationError("Leased authorization cannot switch", 409);
     }
     if (accountId !== null) {
@@ -26759,8 +26768,15 @@ export class SessionService {
     return pool;
   }
 
-  async removeAuthorizationAccount(accountId: string): Promise<void> {
-    await this.withAuthLeaseLock(() => this.sweepAuthLeasesLocked());
+  /** Holds the lease lock throughout, so no lease can bind the account mid-removal. */
+  removeAuthorizationAccount(accountId: string): Promise<void> {
+    return this.withAuthLeaseLock(async () => {
+      await this.sweepAuthLeasesLocked();
+      await this.removeAuthorizationAccountLocked(accountId);
+    });
+  }
+
+  private async removeAuthorizationAccountLocked(accountId: string): Promise<void> {
     const proxyState = await this.authProxy.getState();
     const bindings = proxyState.sessions;
     if (
@@ -26832,7 +26848,7 @@ export class SessionService {
           sessions.push(session);
         }
         for (const session of sessions) {
-          if (session.auth) await this.revokeManagedAuthorization(session.id, session.agent);
+          if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
         }
         await this.authProxy.removeAccount(accountId);
         for (const session of sessions) {
@@ -32341,7 +32357,7 @@ export class SessionService {
     let effectiveAuth = session.auth;
     let authError: string | undefined;
     // A leased binding lives in the lending daemon's proxy; the record is the local view.
-    if (session.auth && !(session.agent === "codex" && this.authLease)) {
+    if (session.auth && session.auth.leaseUrl === undefined) {
       try {
         effectiveAuth =
           (await this.readAuthorizationState()).sessions.find(

@@ -23819,8 +23819,39 @@ describe("SessionService", () => {
           accountId: null,
           effectiveAccountId: "host-primary",
           generation: 1,
+          leaseUrl: LEASE_URL,
         };
       }
+
+      it.each([
+        ["leased record, leaseUrl since removed", true, false],
+        ["local record, leaseUrl since added", false, true],
+      ] as const)("revokes by binding origin: %s", async (_label, leasedRecord, configLease) => {
+        if (configLease) useLeaseUrl();
+        const { leaseUrl: _leaseUrl, ...localAuth } = leasedAuth();
+        createSessionStore(
+          runningSession({
+            agent: "codex",
+            auth: leasedRecord ? leasedAuth() : localAuth,
+            worktree: false,
+          }),
+        );
+        const service = await createDisposedSessionService();
+        await service.kill("api-1");
+        if (leasedRecord) {
+          expect(authLeaseConstructorMock).toHaveBeenCalledWith(
+            LEASE_URL,
+            TEST_DATA_DIR,
+            "/tmp/spur.yaml",
+          );
+          expect(authLeaseRevokeMock).toHaveBeenCalledExactlyOnceWith("api-1");
+          expect(authProxyRevokeSessionMock).not.toHaveBeenCalled();
+        } else {
+          expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith("api-1");
+          expect(authLeaseRevokeMock).not.toHaveBeenCalled();
+        }
+        service.dispose();
+      });
 
       it("never builds a lease client without leaseUrl", async () => {
         seedManagedAccounts("codex");
@@ -23852,6 +23883,7 @@ describe("SessionService", () => {
           accountId: null,
           effectiveAccountId: "host-primary",
           generation: 1,
+          leaseUrl: LEASE_URL,
         });
         expect(setupAgentHooksMock).toHaveBeenCalledWith(
           expect.objectContaining({ agent: "codex", managedAuth: true }),
@@ -24172,6 +24204,39 @@ describe("SessionService", () => {
             "leased by a running isolated daemon",
           );
           expect(authProxyRemoveAccountMock).not.toHaveBeenCalled();
+          service.dispose();
+        });
+
+        it("never binds an account that a concurrent removal is deleting", async () => {
+          seedManagedAccounts("codex");
+          createSessionStore();
+          seedLeases({});
+          let finishRemoval = (): void => {};
+          authProxyRemoveAccountMock.mockImplementation(
+            () =>
+              new Promise<void>((resolve) => {
+                finishRemoval = () => {
+                  authAccountsReadMock.mockReturnValue({ schema: 1, accounts: [], pools: {} });
+                  authProxyGetStateMock.mockResolvedValue({ accounts: [], sessions: [] });
+                  resolve();
+                };
+              }),
+          );
+          const service = await createDisposedSessionService();
+          const removal = service.removeAuthorizationAccount("primary");
+          await vi.waitFor(() => expect(authProxyRemoveAccountMock).toHaveBeenCalled());
+          const lease = service.leaseAuthorization("codex", LEASE_A, "/owner").then(
+            () => "issued",
+            (error: unknown) => error,
+          );
+          await vi.advanceTimersByTimeAsync(50);
+          expect(ownerAliveMock).not.toHaveBeenCalled();
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          finishRemoval();
+          await removal;
+          expect(await lease).toMatchObject({ statusCode: 409 });
+          expect(authProxyRemoveAccountMock).toHaveBeenCalledExactlyOnceWith("primary");
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
           service.dispose();
         });
 

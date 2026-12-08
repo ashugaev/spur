@@ -38,6 +38,8 @@ export const authSessionSchema = z.object({
   accountId: z.string().nullable(),
   effectiveAccountId: z.string(),
   generation: z.number().int().nonnegative(),
+  // Lending daemon that issued the binding; absent for this daemon's own proxy.
+  leaseUrl: endpointSchema.optional(),
 });
 export const registrationSchema = authSessionSchema.extend({
   endpoint: endpointSchema,

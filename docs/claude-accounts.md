@@ -45,7 +45,7 @@ Handoff to the same provider keeps a pinned profile; another provider, Auto, or 
 Leased Codex sessions ([`authRotation.leaseUrl`](configuration.md#field-reference)) use the lending daemon's pool; switch is refused; the lender refuses removing an account a live lease uses.
 
 Managed routing preserves native session context and process identity during account changes.
-A session rate limited when its effective account changes gets one `Account changed. Continue.` ping; idle and working sessions get none.
+A session rate limited when its effective account changes gets one `Account changed. Continue.` ping; idle, working and leased Codex sessions get none.
 Managed Claude links host `~/.claude` user config (`CLAUDE.md`, `settings.json`, skills, agents, commands, plugins, hooks, output styles) and user MCP servers; never host credentials. Host `settings.json` with `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` or auth/endpoint env (`ANTHROPIC_*` except `*_MODEL`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_SKIP_*_AUTH`, `CLAUDE_CODE_OAUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`) becomes a private copy without those keys.
 User MCP servers and that settings copy live in owner-only (0600) files under the session tool dir; complete or kill removes them, restore writes them again.
 Codex uses Responses HTTP streaming; provider credentials stay with the local proxy.
