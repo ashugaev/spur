@@ -845,6 +845,19 @@ function recoverableRuntimeError(session: SessionRecord): boolean {
     LEGACY_RUNTIME_DIAGNOSTICS.some((prefix) => diagnostic.startsWith(prefix))
   );
 }
+
+// A probe-only error records an unreadable tmux/ps read, not agent state.
+function isProbeOnlyError(session: SessionRecord): boolean {
+  if (session.status === "errored" || !session.error) return false;
+  return (
+    session.error.startsWith(REPORTING_DETECTION_ERROR_PREFIX) ||
+    (session.error.startsWith(STATUS_DETECTION_ERROR_PREFIX) && recoverableRuntimeError(session))
+  );
+}
+
+function blocksAutomaticRecovery(session: SessionRecord, classifiedState?: SessionState): boolean {
+  return isProbeOnlyError(session) ? false : hasRetainedSessionError(session, classifiedState);
+}
 // Not a message prefix (the message starts with "Session <id> ...") — a
 // substring marker matched via .includes() in isForeignAgentProcessMessage.
 const FOREIGN_AGENT_PROCESS_MARKER = "already has a live agent process";
@@ -2459,12 +2472,10 @@ type AgentProcessProbe =
 
 // Single probeTmuxProcessMatch call, not agentProcessAlive followed by a
 // second isProcessRunningInTmux read: two separate top-level calls would each
-// hit runtime-tmux's shared pane/ps cache independently, and that cache's TTL
-// runs from fetch START, not completion (runtime-tmux.ts). A first probe slow
-// enough to exceed the TTL (getPsSnapshot's own timeout is 5s) leaves the
-// cache already expired by the time the second call checks it, forking again
-// and comparing two different instants — which can mislabel `via` or miss a
-// real pane_child_fallback episode entirely (issue #871 P2).
+// hit runtime-tmux's shared pane/ps cache independently, and a fresh read or
+// an expiry between them lands the second call on a later fetch, comparing
+// two different instants — which can mislabel `via` or miss a real
+// pane_child_fallback episode entirely (issue #871 P2).
 async function probeAgentProcess(
   input: { tmuxSession: string; agent: AgentName; launchCommand: string },
   options?: { fresh?: boolean },
@@ -9373,7 +9384,7 @@ export class SessionService {
       const sessions = listSessions(this.config.dataDir).filter(
         (session) =>
           REAPABLE_SESSION_STATUSES.has(session.status) &&
-          !hasRetainedSessionError(session) &&
+          !blocksAutomaticRecovery(session) &&
           // manual_pause's agent pane is deliberately left alive (pause never
           // kills it) — unlike stale_timeout, whose pane parkStaleSession
           // already confirmed dead before writing the record, so this loop's
@@ -9386,8 +9397,8 @@ export class SessionService {
       let reaped = 0;
       let liveUnderTerminal = 0;
       // One fleet fork for the whole pass: absent records read the shared
-      // snapshot instead of each forcing their own list-windows. Holds while
-      // the fork finishes within RUNTIME_PROBE_CACHE_TTL_MS; the per-record
+      // snapshot instead of each forcing their own list-windows. The snapshot
+      // lives RUNTIME_PROBE_CACHE_TTL_MS past the fork's settle; the per-record
       // yield below can outlast it, which re-forks once per expired window.
       await refreshTmuxFleetSnapshot();
       for (const session of sessions) {
@@ -9420,7 +9431,7 @@ export class SessionService {
             });
           } else {
             const current = readSession(this.config.dataDir, session.id);
-            if (!current || hasRetainedSessionError(current)) continue;
+            if (!current || blocksAutomaticRecovery(current)) continue;
             await killTmuxSession(session.tmuxSession);
             reaped += 1;
           }
@@ -24502,7 +24513,7 @@ export class SessionService {
     }
     const current = readSession(this.config.dataDir, session.id) ?? session;
     if (
-      (hasRetainedSessionError(current, this.lastClassifiedLogStates.get(session.id)) ||
+      (blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) ||
         current.serverErrorAt) &&
       options?.paneAlreadyConfirmedGone !== true
     ) {
@@ -30036,23 +30047,29 @@ export class SessionService {
     const terminalUnavailable =
       !workspaceGone && (!confirmedRuntime.runtimeAlive || !confirmedRuntime.paneUsable);
     const updatedAt = nowIso();
+    // The agent-loss outcome supersedes a stale probe diagnostic.
+    let base = latest;
+    if (isProbeOnlyError(latest)) {
+      const { error: _error, errorSource: _errorSource, ...rest } = latest;
+      base = rest;
+    }
     // Runtime absence does not prove sidecar absence. Keep ownership evidence
     // for the existing sidecar reaper; reconciliation performs no teardown.
     let updated: SessionRecord;
     if (terminalUnavailable) {
       updated = {
-        ...latest,
+        ...base,
         status: "stopped",
         stopReason: "runtime_lost",
         updatedAt,
       };
     } else {
       updated = {
-        ...latest,
+        ...base,
         status: "errored",
         ...(workspaceGone
           ? { error: "Agent worktree is missing.", errorSource: "other" as const }
-          : hasSessionErrorEvidence(latest)
+          : hasSessionErrorEvidence(base)
             ? {}
             : {
                 error: INFERRED_RUNTIME_EXIT_ERROR,
