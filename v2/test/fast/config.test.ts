@@ -5810,6 +5810,42 @@ projects:
     },
   );
 
+  it("parses a loopback authRotation.leaseUrl in instance mode only", async () => {
+    const configPath = await writeConfig(`
+authRotation:
+  leaseUrl: http://127.0.0.1:4320
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(loadConfig(configPath).authRotation.leaseUrl).toBe("http://127.0.0.1:4320");
+    expect(loadProjectConfig(configPath).authRotation).not.toHaveProperty("leaseUrl");
+  });
+
+  it.each([
+    "https://127.0.0.1:4320",
+    "http://localhost:4310",
+    "http://100.1.2.3:4310",
+    "http://127.0.0.1",
+    "http://127.0.0.1:4310/api",
+    "http://127.0.0.1:4310/?x=1",
+    "ftp://127.0.0.1:4310",
+    "not a url",
+  ])("rejects authRotation.leaseUrl %s", async (leaseUrl) => {
+    const configPath = await writeConfig(`
+authRotation:
+  leaseUrl: "${leaseUrl}"
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "authRotation.leaseUrl must be http://127.0.0.1:<port>",
+    );
+  });
+
   it("ignores authRotation in project mode", async () => {
     const configPath = await writeConfig(`
 authRotation:

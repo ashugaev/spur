@@ -40,6 +40,8 @@ export interface DaemonOperation {
   responses: readonly ContractResponse[];
   examples: readonly DaemonOperationExample[];
   sources: readonly string[];
+  /** Daemon-to-daemon route; never listed or dispatched as an agent MCP operation. */
+  agentHidden?: true;
 }
 
 const field = (
@@ -423,6 +425,7 @@ interface OperationOptions {
   catchAllPathParams?: readonly string[];
   source?: string;
   extraResponses?: readonly ContractResponse[];
+  agentHidden?: true;
 }
 
 function operation(
@@ -530,6 +533,7 @@ function operation(
       ...example,
     })),
     sources: ["v2/src/server.ts", options.source ?? "v2/src/types.ts"],
+    ...(options.agentHidden ? { agentHidden: true as const } : {}),
   };
 }
 
@@ -659,6 +663,31 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("autoRotate", "boolean", "Rotate Auto sessions on quota."),
       ]),
     },
+  ),
+  operation(
+    "issue_auth_lease",
+    "POST",
+    "/auth-leases",
+    "Bind an isolated daemon's Codex session to this pool; response carries the routing token.",
+    {
+      body: body("IssueAuthLeaseRequest", [
+        field("provider", '"codex"', "Provider.", true),
+        field("leaseId", "string", "^lease_[0-9a-f]{32}$; never a session ID.", true),
+        field("ownerDir", "string", "Absolute directory holding the running owner.sock.", true),
+      ]),
+      status: 201,
+      response:
+        "AuthRegistration {sessionId,provider,mode,accountId,effectiveAccountId,generation,endpoint,token}",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "release_auth_lease",
+    "DELETE",
+    "/auth-leases/{leaseId}",
+    "Revoke an authorization lease binding; unknown lease IDs succeed.",
+    { examples: [], agentHidden: true },
   ),
   operation(
     "get_usage",
@@ -2040,8 +2069,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   ),
 ];
 
+/** Operations agents may list and dispatch through MCP. */
+export const AGENT_OPERATIONS: readonly DaemonOperation[] = DAEMON_OPERATIONS.filter(
+  (entry) => !entry.agentHidden,
+);
+
 export function getDaemonOperation(operationId: string): DaemonOperation | undefined {
-  return DAEMON_OPERATIONS.find((entry) => entry.operationId === operationId);
+  return AGENT_OPERATIONS.find((entry) => entry.operationId === operationId);
 }
 
 export type DaemonOperationSummary = Pick<
@@ -2091,10 +2125,10 @@ export function describeDaemonOperations(
   }
   const nextOffset = offset + pageLimit;
   return {
-    operations: DAEMON_OPERATIONS.slice(offset, nextOffset).map(
+    operations: AGENT_OPERATIONS.slice(offset, nextOffset).map(
       ({ operationId, method, path, summary }) => ({ operationId, method, path, summary }),
     ),
-    total: DAEMON_OPERATIONS.length,
-    ...(nextOffset < DAEMON_OPERATIONS.length ? { nextOffset } : {}),
+    total: AGENT_OPERATIONS.length,
+    ...(nextOffset < AGENT_OPERATIONS.length ? { nextOffset } : {}),
   };
 }

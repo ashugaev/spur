@@ -1200,6 +1200,8 @@ export interface AppConfig {
     maxRotationsPerEpisode: number;
     // Legacy Claude session-menu visibility; managed selection is always available.
     switchAuth: boolean;
+    // Loopback daemon whose Codex pool this instance leases from.
+    leaseUrl?: string;
   };
   diskRetention: {
     warnFreeGb: number;

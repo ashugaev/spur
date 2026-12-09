@@ -3,7 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../../src/mcp.js";
-import { DAEMON_OPERATIONS } from "../../src/daemon-contracts.js";
+import { AGENT_OPERATIONS, DAEMON_OPERATIONS } from "../../src/daemon-contracts.js";
 import { McpGateway } from "../../src/mcp-gateway.js";
 import { mcpFixture, session } from "./mcp-fixture.js";
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -109,6 +109,13 @@ it("rejects invalid SDK arguments before daemon access and retains gateway error
   }
   for (const [args, message] of [
     [{ operationId: "unknown" }, "Unknown daemon operation; use describe_operations"],
+    [
+      {
+        operationId: "issue_auth_lease",
+        body: { provider: "codex", leaseId: `lease_${"0".repeat(32)}`, ownerDir: "/tmp" },
+      },
+      "Unknown daemon operation; use describe_operations",
+    ],
     [{ operationId: "get_session", pathParams: { sessionId: ".." } }, "Invalid path segment"],
     [
       { operationId: "list_projects", body: null, bodyHandle: "upload" },
@@ -476,12 +483,15 @@ it("returns uncertain transport writes once and preserves large mutation respons
 });
 it("keeps all catalog descriptions and status identities within the serialized MCP budget", async () => {
   const { fixture, call } = await setup();
-  for (const operation of DAEMON_OPERATIONS) {
+  for (const operation of AGENT_OPERATIONS) {
     const description = await call("describe_operations", { operationId: operation.operationId });
     expect(description.isError).toBeUndefined();
     expect(Buffer.byteLength(JSON.stringify(description))).toBeLessThanOrEqual(131072);
   }
-  for (let offset = 0; offset < DAEMON_OPERATIONS.length; offset += 50) {
+  expect((await call("describe_operations", { operationId: "issue_auth_lease" })).isError).toBe(
+    true,
+  );
+  for (let offset = 0; offset < AGENT_OPERATIONS.length; offset += 50) {
     const description = await call("describe_operations", { offset, limit: 50 });
     expect(description.isError).toBeUndefined();
     expect(Buffer.byteLength(JSON.stringify(description))).toBeLessThanOrEqual(131072);
