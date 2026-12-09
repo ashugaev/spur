@@ -8,6 +8,10 @@ import {
   decideConsent,
   parseConsent,
   presentConsent,
+  presentConsentRequest,
+  consentStillPending,
+  consentSummary,
+  consentSurfaceNames,
   proposeConsent,
   reconcileInterfaceConsent,
   type InterfaceConsent,
@@ -44,9 +48,6 @@ const proposal = () =>
       branch: "feature/change",
       baseBranch: "main",
       projectId: "project",
-      sourceId: "telegram",
-      chatId: -100,
-      approverUserId: 10,
       manifest,
     },
     null,
@@ -55,9 +56,6 @@ const proposal = () =>
 const click = (challenge: string) => ({
   session: "task",
   projectId: "project",
-  sourceId: "telegram",
-  chatId: -100,
-  actor: 10,
   challenge,
   decision: "approved" as const,
 });
@@ -84,7 +82,6 @@ it("desk requesters share one consent generation; old requester cannot recover r
     const first = {
       ...proposal(),
       decision: "approved" as const,
-      delivery: "sent" as const,
       decidedAt: new Date().toISOString(),
     };
     metadata.writeInterfaceConsent(dataDir, first);
@@ -98,27 +95,21 @@ it("desk requesters share one consent generation; old requester cannot recover r
       { ...first, session: "sibling" },
       metadata.readInterfaceConsent(dataDir, "sibling"),
     );
-    const revoked = decideConsent(
-      { ...second, delivery: "sent" },
-      {
-        ...click(second.challenge),
-        session: "sibling",
-        decision: "revoked",
-      },
-    );
+    const revoked = decideConsent(second, {
+      ...click(second.challenge),
+      session: "sibling",
+      decision: "revoked",
+    });
     metadata.writeInterfaceConsent(dataDir, revoked);
     expect(metadata.listSessions(dataDir)).toHaveLength(2);
     expect(metadata.readInterfaceConsent(dataDir, "task")).toEqual(revoked);
     await reconcileInterfaceConsent(dataDir, "task");
     expect(metadata.readInterfaceConsent(dataDir, "sibling")).toEqual(revoked);
     const fresh = proposeConsent({ ...second, session: "sibling" }, revoked);
-    const approved = decideConsent(
-      { ...fresh, delivery: "sent" },
-      {
-        ...click(fresh.challenge),
-        session: "sibling",
-      },
-    );
+    const approved = decideConsent(fresh, {
+      ...click(fresh.challenge),
+      session: "sibling",
+    });
     expect(approved.generation).toBe(3);
     expect(approved.decision).toBe("approved");
     metadata.writeInterfaceConsent(dataDir, approved);
@@ -136,9 +127,6 @@ it("preserves first PR/task binding when renewal uses fresh source payload", () 
     branch: "feature/change",
     baseBranch: "main",
     projectId: "project",
-    sourceId: "telegram",
-    chatId: -100,
-    approverUserId: 10,
     manifest,
   };
   const renewed = proposeConsent(input, previous);
@@ -195,32 +183,19 @@ describe("semantic interface consent", () => {
     expect(record.decision).toBe("pending");
   });
   it.each([
-    ["actor", "not-approver"],
-    ["chatId", "binding-mismatch"],
-    ["sourceId", "binding-mismatch"],
     ["projectId", "binding-mismatch"],
     ["session", "binding-mismatch"],
     ["challenge", "superseded"],
   ] as const)("rejects wrong %s as %s", (field, reason) => {
-    const record = { ...proposal(), delivery: "sent" as const };
+    const record = proposal();
     const reject = () =>
-      decideConsent(
-        record,
-        {
-          ...click(record.challenge),
-          [field]: typeof click(record.challenge)[field] === "number" ? 99 : "other",
-        },
-        2000,
-      );
+      decideConsent(record, { ...click(record.challenge), [field]: "other" }, 2000);
     expect(reject).toThrow(ConsentRejectedError);
     expect(reject).toThrow(expect.objectContaining({ reason }));
   });
-  it("rejects delivery failure, expiry and replay", () => {
+  it("rejects expiry and replay", () => {
     const record = proposal();
-    expect(() => decideConsent(record, click(record.challenge), 2000)).toThrow(
-      expect.objectContaining({ reason: "not-delivered" }),
-    );
-    const sent = { ...record, delivery: "sent" as const };
+    const sent = record;
     expect(() =>
       decideConsent(sent, click(record.challenge), Date.parse(record.expiresAt)),
     ).toThrow(expect.objectContaining({ reason: "expired" }));
@@ -240,9 +215,59 @@ describe("semantic interface consent", () => {
     expect(next.manifestDigest).toBe(old.manifestDigest);
     expect(() => parseConsent({ ...old, manifest: { ...manifest, surfaces: [] } })).toThrow();
   });
+  it("keeps a pending request for the same manifest and branch only", () => {
+    const record = proposal();
+    expect(consentStillPending(record, record, 2000)).toBe(true);
+    expect(consentStillPending(record, { ...record, branch: "feature/other" }, 2000)).toBe(false);
+    expect(
+      consentStillPending(
+        record,
+        { ...record, manifest: { ...manifest, surfaces: manifest.surfaces.slice(1) } },
+        2000,
+      ),
+    ).toBe(false);
+    expect(consentStillPending(record, record, Date.parse(record.expiresAt))).toBe(false);
+    expect(
+      consentStillPending(decideConsent(record, click(record.challenge), 2000), record, 2000),
+    ).toBe(false);
+    expect(consentStillPending(null, record, 2000)).toBe(false);
+  });
+  it("renders a short request and caps the summary", () => {
+    const record = proposal();
+    const text = presentConsentRequest(
+      "Adds retry",
+      consentSurfaceNames(record),
+      "interface-manifest-g1.md",
+    );
+    expect(text).toBe(
+      [
+        "Adds retry",
+        "",
+        `Surfaces: ${consentSurfaceNames(record).join(", ")}`,
+        "Full manifest: session artifact interface-manifest-g1.md",
+      ].join("\n"),
+    );
+    expect(text).not.toContain("Before:");
+    expect(consentSummary("x".repeat(301))).toBe(`${"x".repeat(299)}…`);
+    expect(consentSummary(` ${"y".repeat(300)} `)).toBe("y".repeat(300));
+  });
+  it("names surfaces and parses local request fields", () => {
+    const record = {
+      ...proposal(),
+      summary: "Adds retry",
+      manifestArtifact: "interface-manifest-g1.md",
+      images: ["shot.png"],
+    };
+    expect(consentSurfaceNames(record)).toEqual(
+      record.manifest.surfaces.map((surface) => `${surface.kind} ${surface.id}`),
+    );
+    expect(parseConsent(JSON.parse(JSON.stringify(record)))).toEqual(record);
+    expect(() => parseConsent({ ...record, summary: "x".repeat(301) })).toThrow();
+    expect(() => parseConsent({ ...record, images: [1] })).toThrow();
+  });
   it("stores rejection or revocation without approving", () => {
     for (const decision of ["rejected", "revoked"] as const) {
-      const record = { ...proposal(), delivery: "sent" as const };
+      const record = proposal();
       expect(decideConsent(record, { ...click(record.challenge), decision }, 2000).decision).toBe(
         decision,
       );
@@ -253,7 +278,6 @@ describe("semantic interface consent", () => {
       ...proposal(),
       decision: "approved",
       decidedAt: new Date().toISOString(),
-      delivery: "sent",
     });
     vi.spyOn(metadata, "readSession").mockReturnValue(null);
     const publish = vi.spyOn(state, "publishConsentState");
@@ -303,7 +327,6 @@ describe("semantic interface consent", () => {
         ...proposal(),
         decision: "revoked",
         decidedAt: new Date().toISOString(),
-        delivery: "sent",
       };
       if (previousPr) record.boundPr = previousPr;
       vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "fixture");
@@ -374,7 +397,6 @@ describe("semantic interface consent", () => {
         ...proposal(),
         decision: "approved",
         decidedAt: new Date().toISOString(),
-        delivery: "sent",
       };
       vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "fixture");
       vi.spyOn(metadata, "readInterfaceConsent").mockImplementation(() => record);
@@ -523,7 +545,7 @@ describe("semantic interface consent", () => {
       expect(publicRecord?.body).not.toContain("approverUserId");
       expect(publicRecord?.body).not.toContain("chatId");
       if (scenario === "revoke") {
-        const renewed = { ...proposeConsent(record, record), delivery: "sent" as const };
+        const renewed = proposeConsent(record, record);
         record = decideConsent(renewed, { ...click(renewed.challenge), decision: "revoked" });
         await reconcileInterfaceConsent("unused", "task");
         expect(posts).toBe(2);
