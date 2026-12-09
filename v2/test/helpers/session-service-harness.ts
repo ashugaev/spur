@@ -1618,6 +1618,27 @@ type SessionServiceInternals = {
   requeueTypedMessageAtHead(sessionId: string, message: string): void;
   withPaneWriteLock<T>(paneKey: string, task: () => Promise<T>): Promise<T>;
   lifecycle: SessionLifecycleRegister;
+  runtimeProbeStreaks: Map<
+    string,
+    {
+      tmuxSession: string;
+      agentLaunchId: string | undefined;
+      since: number;
+      failures: number;
+      nextProbeAt: number;
+      timedOut: boolean;
+      diagnostic: string | undefined;
+      enteredEventAt?: number;
+      episodeLogged: boolean;
+      persistentLogged: boolean;
+    }
+  >;
+  retainDetectionError(
+    session: SessionRecord,
+    failure: { diagnostic: string; timedOut: boolean; counted?: boolean },
+    errorSource: "runtime_probe" | "other",
+    probeRevision: number,
+  ): SessionRecord;
 };
 
 function sessionServiceInternals(service: unknown): SessionServiceInternals {
