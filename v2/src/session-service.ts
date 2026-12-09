@@ -1025,9 +1025,9 @@ const CURSOR_PANE_READY_OVERRIDE_TTL_MS = 15_000;
 const CLAUDE_RATE_LIMIT_RECONFIRM_CEILING_MS = 24 * 60 * 60 * 1000;
 // One session.runtime.probe_unresponsive line per (session, message) per window,
 // across error-clear/re-error cycles; repeats fold into the next emitted line.
-export const PROBE_UNRESPONSIVE_LOG_COOLDOWN_MS = 60 * 60 * 1000;
+const PROBE_UNRESPONSIVE_LOG_COOLDOWN_MS = 60 * 60 * 1000;
 // FIFO cap on the probe_unresponsive dedupe map; oldest key evicted first.
-export const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
+const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
 // Bounds how long the reactivation guard can skip its clear on sustained
 // capture failure (SCHEDULED_WAKE_POLL_INTERVAL_MS ticks). Fail-closed exists
 // to not type into a possibly-live modal and to let a later tick retry — not
