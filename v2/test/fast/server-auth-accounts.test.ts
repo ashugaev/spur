@@ -276,6 +276,59 @@ describe("managed authorization HTTP boundary", () => {
     expect(await stopped.json()).toEqual({ stopped: "auth-login-host-codex" });
   });
 
+  it("validates lease bodies before dispatch and passes the registration through", async () => {
+    const leaseId = `lease_${"a".repeat(32)}`;
+    const registration = {
+      sessionId: leaseId,
+      provider: "codex" as const,
+      mode: "auto" as const,
+      accountId: null,
+      effectiveAccountId: "work",
+      generation: 1,
+      endpoint: "http://127.0.0.1:9911",
+      token: "lease-routing-key",
+    };
+    const lease = vi
+      .spyOn(SessionService.prototype, "leaseAuthorization")
+      .mockResolvedValue(registration);
+    const release = vi.spyOn(SessionService.prototype, "releaseAuthorization").mockResolvedValue();
+    const base = await fixture();
+    for (const body of [
+      {},
+      { provider: "claude", leaseId, ownerDir: "/tmp/owner" },
+      { provider: "codex", leaseId, ownerDir: "/tmp/owner", accountId: "work" },
+      { provider: "codex", leaseId },
+    ])
+      expect((await post(base, "/auth-leases", body)).status).toBe(400);
+    expect(lease).not.toHaveBeenCalled();
+    const issued = await post(base, "/auth-leases", {
+      provider: "codex",
+      leaseId,
+      ownerDir: "/tmp/owner",
+    });
+    expect(issued.status).toBe(201);
+    expect(await issued.json()).toEqual(registration);
+    expect(lease).toHaveBeenCalledExactlyOnceWith("codex", leaseId, "/tmp/owner");
+    const released = await fetch(`${base}/auth-leases/${leaseId}`, { method: "DELETE" });
+    expect(released.status).toBe(200);
+    expect(await released.json()).toEqual({ released: leaseId });
+    expect(release).toHaveBeenCalledExactlyOnceWith(leaseId);
+  });
+
+  it.each([
+    ["a session-shaped id", "agent-1", "/tmp/owner"],
+    ["a relative owner dir", `lease_${"b".repeat(32)}`, "owner"],
+    ["a non-normalized owner dir", `lease_${"b".repeat(32)}`, "/tmp/../tmp/owner"],
+  ])("refuses a lease with %s before touching the proxy", async (_label, leaseId, ownerDir) => {
+    const register = vi.spyOn(AuthProxy.prototype, "registerSession");
+    const state = vi.spyOn(AuthProxy.prototype, "getState");
+    const base = await fixture();
+    const response = await post(base, "/auth-leases", { provider: "codex", leaseId, ownerDir });
+    expect(response.status).toBe(400);
+    expect(register).not.toHaveBeenCalled();
+    expect(state).not.toHaveBeenCalled();
+  });
+
   it("accepts Auto account selection without the legacy Claude-menu gate", async () => {
     const change = vi
       .spyOn(SessionService.prototype, "switchAuth")
