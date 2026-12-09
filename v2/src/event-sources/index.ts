@@ -34,6 +34,7 @@ interface StartConfiguredSourcesDeps {
   getSession(sessionId: string): Promise<SourceSessionListItem | null>;
   spawnSession?(request: SourceSpawnSessionRequest): Promise<SourceSessionListItem>;
   prepareSessionMessage?: SourceStartDeps["prepareSessionMessage"];
+  answerRequest?: SourceStartDeps["answerRequest"];
   listProjects?(): Promise<SourceProjectListItem[]>;
   workbench?: SourceWorkbench;
   telegramConversations?: SourceStartDeps["telegramConversations"];
@@ -150,6 +151,7 @@ export async function startConfiguredSources(
           ...(deps.prepareSessionMessage
             ? { prepareSessionMessage: deps.prepareSessionMessage }
             : {}),
+          ...(deps.answerRequest ? { answerRequest: deps.answerRequest } : {}),
           ...(deps.listProjects ? { listProjects: deps.listProjects } : {}),
           emit(name: string, data?: unknown): void {
             const sessionId = extractSessionId(data);

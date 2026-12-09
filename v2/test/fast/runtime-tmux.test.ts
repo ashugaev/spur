@@ -1781,6 +1781,39 @@ describe("runtime-tmux", () => {
     expect(sleepMock).not.toHaveBeenCalled();
   });
 
+  it.each(["claude", "cursor", undefined] as const)(
+    "pastes a multiline %s send as one bracketed paste, then one Enter",
+    async (agent) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await sendMessageToTmux(
+        "api-1",
+        "Answer to your question: Pick?\na",
+        agent ? { agent } : undefined,
+      );
+
+      expect(execFileAsyncMock.mock.calls.some(([, args]) => args.includes("-l"))).toBe(false);
+      const pasteCall = execFileAsyncMock.mock.calls.find(([, args]) => args[0] === "paste-buffer");
+      expect(pasteCall?.[1]).toContain("-p");
+      expect(
+        execFileAsyncMock.mock.calls.filter(([, args]) => args.includes("Enter")),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("pastes a multiline sensitive claude send as one bracketed paste", async () => {
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+    const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+    await sendSensitiveMessageToTmux("api-1", "Telegram message\nline two", { agent: "claude" });
+
+    const pasteCall = execFileAsyncMock.mock.calls.find(([, args]) => args[0] === "paste-buffer");
+    expect(pasteCall?.[1]).toContain("-p");
+  });
+
   it("keeps multiline codex payloads inside bracketed paste before submit", async () => {
     execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
 
@@ -1795,6 +1828,349 @@ describe("runtime-tmux", () => {
     const enterIndex = execFileAsyncMock.mock.calls.findIndex(([, args]) => args.includes("Enter"));
     expect(pasteIndex).toBeGreaterThan(-1);
     expect(enterIndex).toBeGreaterThan(pasteIndex);
+  });
+
+  describe("sendMessageToTmux placement verification (#1000)", () => {
+    const STEP_TEXT =
+      "[Spur step 2/2: review]\nCheck the change.\nTask:\nFinal line marker: zebra-quartz-omega-7NN end of task text here.";
+    // codex counts payload characters, claude counts payload newlines.
+    const CODEX_PLACEHOLDER = `[Pasted Content ${STEP_TEXT.length} chars]`;
+    const CLAUDE_PLACEHOLDER = "[Pasted text #1 +3 lines]";
+    const PICKER_SCREEN = [
+      "  Select Model and Effort",
+      "",
+      "› 1. GPT-6.2-Sol (current)  Frontier model",
+      "  2. GPT-6.2-Mini           Fast model",
+      "",
+      "  Press enter to confirm or esc to go back",
+    ].join("\n");
+    const IDLE_CODEX_SCREEN = [
+      "› Ask Codex to do anything",
+      "",
+      "  GPT-6.2-Sol medium",
+      "  ← for agents · ? for shortcuts",
+    ].join("\n");
+
+    function mockPaneScreens(screens: { before: string; after: string }): void {
+      let pasted = false;
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args[0] === "paste-buffer") pasted = true;
+        if (args[0] === "capture-pane") {
+          return { stdout: pasted ? screens.after : screens.before, stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      });
+    }
+
+    function tmuxCommands(): string[] {
+      return execFileAsyncMock.mock.calls.map(([, args]) => args[0] ?? "");
+    }
+
+    it("does not press Enter and throws an unchanged PasteNotInComposerError when a verified codex paste is swallowed (#1000)", async () => {
+      mockPaneScreens({ before: PICKER_SCREEN, after: PICKER_SCREEN });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await expect(
+        sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true }),
+      ).rejects.toMatchObject({
+        name: "PasteNotInComposerError",
+        sessionName: "api-1",
+        signalAtMiss: false,
+      });
+
+      const calls = execFileAsyncMock.mock.calls.map(([, args]) => args);
+      expect(calls.some((args) => args.includes("Enter"))).toBe(false);
+      expect(calls.some((args) => args.includes("Escape"))).toBe(false);
+      expect(tmuxCommands().filter((command) => command === "capture-pane")).toHaveLength(11);
+      expect(tmuxCommands().lastIndexOf("paste-buffer")).toBeLessThan(
+        tmuxCommands().lastIndexOf("capture-pane"),
+      );
+    });
+
+    function enterCount(): number {
+      return execFileAsyncMock.mock.calls.filter(([, args]) => args.includes("Enter")).length;
+    }
+
+    function captureCount(): number {
+      return tmuxCommands().filter((command) => command === "capture-pane").length;
+    }
+
+    it("presses Enter once when the verified codex composer shows the wrapped message tail (#1000)", async () => {
+      mockPaneScreens({
+        before: IDLE_CODEX_SCREEN,
+        after: [
+          "› [Spur step 2/2: review]",
+          "  Check the change.",
+          "  Task:",
+          "  Final line marker: zebra-quartz-omega-",
+          "  7NN end of task text here.",
+          "",
+          "  GPT-6.2-Sol medium",
+          "  ← for agents · ? for shortcuts",
+        ].join("\n"),
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true });
+
+      expect(enterCount()).toBe(1);
+      expect(captureCount()).toBe(2);
+      expect(tmuxCommands().at(-1)).toBe("send-keys");
+      expect(execFileAsyncMock.mock.calls.at(-1)?.[1]).toContain("Enter");
+    });
+
+    it("accepts the codex Pasted Content placeholder as a landed paste (#1000)", async () => {
+      mockPaneScreens({
+        before: IDLE_CODEX_SCREEN,
+        after: [`› ${CODEX_PLACEHOLDER}`, "", "  GPT-6.2-Sol medium"].join("\n"),
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true });
+
+      expect(enterCount()).toBe(1);
+      expect(captureCount()).toBe(2);
+    });
+
+    it("accepts the claude Pasted text placeholder after the default paste settle (#1000)", async () => {
+      mockPaneScreens({
+        before: ["────────", "❯", "────────", "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n"),
+        after: [
+          "────────",
+          `❯ ${CLAUDE_PLACEHOLDER}`,
+          "────────",
+          "  ⏵⏵ auto mode on (shift+tab to cycle)",
+          "  paste again to expand",
+        ].join("\n"),
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "claude", verifyPlacement: true });
+
+      expect(sleepMock).toHaveBeenCalledWith(300);
+      expect(enterCount()).toBe(1);
+    });
+
+    it("rejects a message tail that sits above the bottom eight non-empty pane rows (#1000)", async () => {
+      const dialogRows = Array.from({ length: 9 }, (_, index) => `  ${index + 1}. option ${index}`);
+      mockPaneScreens({
+        before: dialogRows.join("\n"),
+        after: ["  end of task text here.", ...dialogRows].join("\n"),
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await expect(
+        sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true }),
+      ).rejects.toMatchObject({ name: "PasteNotInComposerError", signalAtMiss: false });
+      expect(enterCount()).toBe(0);
+    });
+
+    it("falls back to a blind Enter when the placement capture fails (#1000)", async () => {
+      let captures = 0;
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args[0] === "capture-pane") {
+          captures += 1;
+          if (captures > 1) throw new Error("capture failed");
+          return { stdout: IDLE_CODEX_SCREEN, stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await expect(
+        sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true }),
+      ).resolves.toBeUndefined();
+
+      expect(captures).toBe(2);
+      expect(enterCount()).toBe(1);
+    });
+
+    it("issues no capture-pane for codex and claude sends without verifyPlacement (#1000)", async () => {
+      execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex" });
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "claude" });
+
+      expect(captureCount()).toBe(0);
+      expect(enterCount()).toBe(2);
+    });
+
+    it("skips placement verification for agents without a paste placement contract (#1000)", async () => {
+      execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "cursor", verifyPlacement: true });
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "opencode", verifyPlacement: true });
+
+      expect(captureCount()).toBe(0);
+      expect(enterCount()).toBe(2);
+    });
+
+    it("rejects as unchanged when a prior step echo above a short dialog already shows the tail (#1000)", async () => {
+      const screen = [
+        "● Final line marker: zebra-quartz-omega-7NN end of task text here.",
+        "",
+        "  Select model",
+        "  1. option",
+        "  Esc to cancel",
+      ].join("\n");
+      mockPaneScreens({ before: screen, after: screen });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await expect(
+        sendMessageToTmux("api-1", STEP_TEXT, { agent: "claude", verifyPlacement: true }),
+      ).rejects.toMatchObject({ name: "PasteNotInComposerError", signalAtMiss: true });
+      expect(enterCount()).toBe(0);
+    });
+
+    it("presses Enter as today when the bottom rows change without the tail or placeholder (#1000)", async () => {
+      mockPaneScreens({
+        before: IDLE_CODEX_SCREEN,
+        after: ["› something else entirely", "", "  GPT-6.2-Sol medium"].join("\n"),
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await expect(
+        sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true }),
+      ).resolves.toBeUndefined();
+
+      expect(captureCount()).toBe(11);
+      expect(enterCount()).toBe(1);
+    });
+
+    it("captures the before screen after C-u and before paste-buffer (#1000)", async () => {
+      mockPaneScreens({
+        before: IDLE_CODEX_SCREEN,
+        after: [`› ${CODEX_PLACEHOLDER}`, "", "  GPT-6.2-Sol medium"].join("\n"),
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true });
+
+      const steps = execFileAsyncMock.mock.calls
+        .map(([, args]) => (args[0] === "send-keys" ? (args.at(-1) ?? "") : (args[0] ?? "")))
+        .filter((step) => step !== "delete-buffer");
+      expect(steps).toEqual([
+        "cancel",
+        "C-u",
+        "capture-pane",
+        "load-buffer",
+        "paste-buffer",
+        "capture-pane",
+        "Enter",
+      ]);
+    });
+
+    it("sends unverified when the before capture fails (#1000)", async () => {
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args[0] === "capture-pane") throw new Error("capture failed");
+        return { stdout: "", stderr: "" };
+      });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+      await sendMessageToTmux("api-1", STEP_TEXT, { agent: "codex", verifyPlacement: true });
+
+      expect(captureCount()).toBe(1);
+      expect(enterCount()).toBe(1);
+    });
+
+    it("returns unchanged when the fresh tail matches the miss fingerprint (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      execFileAsyncMock.mockResolvedValue({ stdout: PICKER_SCREEN, stderr: "" });
+
+      await expect(
+        inspectMissedPaste("api-1", "codex", STEP_TEXT, paneTailFingerprint(PICKER_SCREEN), false),
+      ).resolves.toMatchObject({
+        state: "unchanged",
+        fingerprint: paneTailFingerprint(PICKER_SCREEN),
+      });
+    });
+
+    it("returns landed when the fresh tail differs and shows the message tail (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      execFileAsyncMock.mockResolvedValue({
+        stdout: "› Final line marker: zebra-quartz-omega-7NN end of task text here.\n  footer",
+        stderr: "",
+      });
+
+      await expect(
+        inspectMissedPaste("api-1", "codex", STEP_TEXT, paneTailFingerprint(PICKER_SCREEN), false),
+      ).resolves.toMatchObject({ state: "landed" });
+    });
+
+    it.each([
+      ["claude", "❯", CLAUDE_PLACEHOLDER],
+      ["codex", "›", CODEX_PLACEHOLDER],
+      ["claude", "❯", "[Pasted text #7 +99 lines]"],
+      ["codex", "›", "[Pasted Content 12 chars]"],
+    ] as const)(
+      "returns collapsed, never landed, for a %s placeholder alone after the miss: %s %s (#1000)",
+      async (agent, prompt, placeholder) => {
+        const { inspectMissedPaste, paneTailFingerprint } =
+          await import("../../src/runtime-tmux.js");
+        const screen = `${prompt} ${placeholder}\n  footer`;
+        execFileAsyncMock.mockResolvedValue({ stdout: screen, stderr: "" });
+
+        await expect(
+          inspectMissedPaste("api-1", agent, STEP_TEXT, paneTailFingerprint(PICKER_SCREEN), false),
+        ).resolves.toEqual({ state: "collapsed", fingerprint: paneTailFingerprint(screen) });
+      },
+    );
+
+    it("returns changed for a different tail without signal and null for a failed capture (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const fingerprint = paneTailFingerprint(PICKER_SCREEN);
+
+      execFileAsyncMock.mockResolvedValue({ stdout: IDLE_CODEX_SCREEN, stderr: "" });
+      await expect(
+        inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
+      ).resolves.toMatchObject({ state: "changed" });
+
+      execFileAsyncMock.mockRejectedValue(new Error("capture failed"));
+      await expect(
+        inspectMissedPaste("api-1", "codex", STEP_TEXT, fingerprint, false),
+      ).resolves.toBeNull();
+    });
+
+    it("returns changed when the signal was already visible at the miss and the dialog redrew (#1000)", async () => {
+      const { inspectMissedPaste, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const echo = "● Final line marker: zebra-quartz-omega-7NN end of task text here.";
+      const atMiss = [echo, "", "  Select model", "  1. option", "  Esc to cancel"].join("\n");
+      const redrawn = [echo, "", "  Select model", "  2. option", "  Esc to cancel"].join("\n");
+      execFileAsyncMock.mockResolvedValue({ stdout: redrawn, stderr: "" });
+
+      await expect(
+        inspectMissedPaste("api-1", "claude", STEP_TEXT, paneTailFingerprint(atMiss), true),
+      ).resolves.toMatchObject({ state: "changed" });
+    });
+
+    it("exposes the after-paste tail fingerprint on a swallowed paste (#1000)", async () => {
+      mockPaneScreens({ before: PICKER_SCREEN, after: PICKER_SCREEN });
+
+      const { sendMessageToTmux, paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const error = await sendMessageToTmux("api-1", STEP_TEXT, {
+        agent: "codex",
+        verifyPlacement: true,
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toMatchObject({ fingerprint: paneTailFingerprint(PICKER_SCREEN) });
+    });
+
+    it("fingerprints only the bottom eight non-empty rows of the visible screen (#1000)", async () => {
+      const { paneTailFingerprint } = await import("../../src/runtime-tmux.js");
+      const bottom = Array.from({ length: 8 }, (_, index) => `row ${index}`);
+
+      expect(paneTailFingerprint(["top a", "", ...bottom].join("\n"))).toBe(
+        paneTailFingerprint(["top b", ...bottom].join("\n")),
+      );
+      expect(paneTailFingerprint(["x", ...bottom.slice(1), "row 8"].join("\n"))).not.toBe(
+        paneTailFingerprint(bottom.join("\n")),
+      );
+    });
   });
 
   it("pastes a long message when TMPDIR points at a deleted directory", async () => {

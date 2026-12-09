@@ -35,6 +35,8 @@ const SESSION_INDEX_TTL_MS = 30_000;
 const CODEX_HOOKS_FILE = "hooks.json";
 const CODEX_HOOK_COMMAND = "$SPUR_AGENT_STATE_COMMAND";
 export const CODEX_HOME_DIR = "codex-home";
+// Everything `codex resume <thread>` needs; the rest of codex-home is regenerated on reopen.
+export const CODEX_RESUME_KEEP = [`${CODEX_HOME_DIR}/sessions`] as const;
 const CODEX_RESTRICT_WRITES_MATCHER = "apply_patch";
 const CODEX_RESTRICT_WRITES_DENY_COMMAND =
   "echo 'restrictWrites: file edits are disabled for this session' >&2; exit 2";
