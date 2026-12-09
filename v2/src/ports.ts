@@ -18,6 +18,7 @@ const SIDECAR_PORTS_TIMEOUT_MS = 30_000;
 // `Environment=PORT`, and `web-server.ts` falls back to the config value when
 // that env is absent. Same number in both places or `spur doctor` reports
 // `web-ui-port-drift`.
+export const DEFAULT_SERVER_PORT = 4310;
 export const DEFAULT_UI_PORT = 5555;
 export const DEFAULT_MCP_PORT = 4311;
 

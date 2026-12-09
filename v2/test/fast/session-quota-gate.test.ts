@@ -724,6 +724,20 @@ describe("usage limit gates and automatic release", () => {
       created.dispose();
     });
 
+    it("forceQuota on a leased session clears the latch without a local re-bind", async () => {
+      createSessionStore(
+        runningSession({
+          auth: { ...managedAuth(), leaseUrl: "http://127.0.0.1:4320" },
+          rateLimitedAt: LIMITED_AT,
+        }),
+      );
+      const { service: created, clear } = await sendService();
+      await created.sendFromRequest("api-1", { message: "go", forceQuota: true });
+      expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+      expect(clear).toHaveBeenCalledExactlyOnceWith("api-1", true, "force-quota");
+      created.dispose();
+    });
+
     it("force-sends to the live rotated account before the daemon records its latch or rotation", async () => {
       createSessionStore(runningSession({ auth: managedAuth() }));
       authProxyRegisterSessionMock.mockResolvedValue({

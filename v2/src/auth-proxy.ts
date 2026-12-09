@@ -16,7 +16,7 @@ const statusSchema = z.enum(["ready", "sign-in-required", "pending", "failed"]);
 const loginStatusSchema = z.enum(["ready", "sign-in-required", "pending", "failed", "busy"]);
 export const authLoginMethodSchema = z.enum(["oauth", "device", "browser"]);
 export type AuthLoginMethod = z.infer<typeof authLoginMethodSchema>;
-const endpointSchema = z
+export const endpointSchema = z
   .string()
   .url()
   .refine((value) => {
@@ -43,8 +43,10 @@ export const authSessionSchema = z.object({
   accountId: z.string().nullable(),
   effectiveAccountId: z.string(),
   generation: z.number().int().nonnegative(),
+  // Lending daemon that issued the binding; absent for this daemon's own proxy.
+  leaseUrl: endpointSchema.optional(),
 });
-const registrationSchema = authSessionSchema.extend({
+export const registrationSchema = authSessionSchema.extend({
   endpoint: endpointSchema,
   token: z.string().min(1),
 });

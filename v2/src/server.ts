@@ -1548,6 +1548,33 @@ export async function startServer(
         return;
       }
 
+      if (method === "POST" && path === "/auth-leases") {
+        const body = z
+          .object({ provider: z.literal("codex"), leaseId: z.string(), ownerDir: z.string() })
+          .strict()
+          .safeParse(await readJsonBody(request));
+        if (!body.success) {
+          throw new AuthorizationError("Supply provider codex, leaseId and ownerDir", 400);
+        }
+        sendJson(
+          response,
+          201,
+          await service.leaseAuthorization(
+            body.data.provider,
+            body.data.leaseId,
+            body.data.ownerDir,
+          ),
+        );
+        return;
+      }
+
+      const authLeaseId = path.match(/^\/auth-leases\/([^/]+)$/)?.[1];
+      if (method === "DELETE" && authLeaseId) {
+        await service.releaseAuthorization(authLeaseId);
+        sendJson(response, 200, { released: authLeaseId });
+        return;
+      }
+
       const managedAccountId = path.match(/^\/auth-accounts\/([^/]+)$/)?.[1];
       if (method === "DELETE" && managedAccountId) {
         await service.removeAuthorizationAccount(managedAccountId);
