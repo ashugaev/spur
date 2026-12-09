@@ -408,6 +408,7 @@ const authAccountsRecordIdentitiesMock: Mock = vi.fn();
 const authProxyConfigureMock: Mock = vi.fn();
 const authProxyGetStateMock: Mock = vi.fn();
 const authProxyGetUsageMock: Mock = vi.fn();
+const authProxyClearCooldownMock: Mock = vi.fn();
 const authProxySetApiKeyMock: Mock = vi.fn();
 const authProxyRegisterSessionMock: Mock = vi.fn();
 const authProxySwitchSessionMock: Mock = vi.fn();
@@ -473,6 +474,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
   authAccountsRecordIdentitiesMock.mockReset();
   authProxyConfigureMock.mockReset().mockResolvedValue(undefined);
   authProxyGetUsageMock.mockReset().mockResolvedValue([]);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue(false);
   authProxySetApiKeyMock.mockReset();
   authProxyGetStateMock.mockReset().mockImplementation(async () => ({
     accounts: accounts().map(({ id, authenticated }) => ({
@@ -690,6 +692,7 @@ vi.mock("../../src/auth-proxy.js", () => ({
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
+    clearCooldown = authProxyClearCooldownMock;
     setApiKey = authProxySetApiKeyMock;
     registerSession = authProxyRegisterSessionMock;
     switchSession = authProxySwitchSessionMock;
@@ -2481,6 +2484,7 @@ export {
   authAccountsRecordIdentitiesMock,
   authProxyGetStateMock,
   authProxyGetUsageMock,
+  authProxyClearCooldownMock,
   authProxySetApiKeyMock,
   authProxyRegisterSessionMock,
   authProxySwitchSessionMock,
