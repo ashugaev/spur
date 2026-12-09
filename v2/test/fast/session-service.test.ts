@@ -169,6 +169,7 @@ import {
   authAccountsRecordIdentitiesMock,
   authProxyGetStateMock,
   authProxyGetUsageMock,
+  authProxyClearCooldownMock,
   authProxySetApiKeyMock,
   authProxyRegisterSessionMock,
   authProxySwitchSessionMock,
@@ -25088,6 +25089,129 @@ describe("SessionService", () => {
         expect(accounts.map((account) => account.id)).toEqual(["a"]);
         expect(accounts[0]).not.toHaveProperty("quota");
         expect(authProxyGetUsageMock).toHaveBeenCalledExactlyOnceWith(["a", "c"]);
+        service.dispose();
+      });
+
+      it("ends a cooldown the proxy still holds once the account's usage shows headroom", async () => {
+        const until = "2026-03-24T08:53:15Z";
+        authAccountsReadMock.mockReturnValue({
+          schema: 1,
+          accounts: [
+            { id: "cooled", provider: "codex", createdAt: "2026-03-18T09:00:00.000Z" },
+            { id: "spent", provider: "codex", createdAt: "2026-03-18T09:00:00.000Z" },
+          ],
+          pools: {},
+        });
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: [
+            {
+              id: "cooled",
+              provider: "codex",
+              status: "ready",
+              credential: "oauth",
+              cooldownUntil: until,
+            },
+            {
+              id: "spent",
+              provider: "codex",
+              status: "ready",
+              credential: "oauth",
+              cooldownUntil: until,
+            },
+          ],
+          sessions: [],
+        });
+        const usedPercent = { cooled: 0, spent: 100 };
+        authProxyGetUsageMock.mockImplementation(async (ids: ("cooled" | "spent")[]) =>
+          ids.map((accountId) => ({
+            accountId,
+            status: "ok",
+            httpStatus: 200,
+            body: JSON.stringify({
+              rate_limit: {
+                secondary_window: { used_percent: usedPercent[accountId], reset_at: 4_000_000_000 },
+              },
+            }),
+          })),
+        );
+        authProxyClearCooldownMock.mockResolvedValue(true);
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        await service.listAuthorizationAccounts("codex", { quota: true });
+        await vi.waitFor(() =>
+          expect(logSpurEventMock).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({
+              event: "auth.cooldown.cleared",
+              details: { accountId: "cooled", observedAt: expect.any(String) },
+            }),
+          ),
+        );
+        expect(authProxyClearCooldownMock).toHaveBeenCalledExactlyOnceWith(
+          "cooled",
+          expect.any(String),
+        );
+        service.dispose();
+      });
+
+      it("reads usage on the reaper tick only while an account cools", async () => {
+        authAccountsReadMock.mockReturnValue({
+          schema: 1,
+          accounts: [{ id: "c", provider: "codex", createdAt: "2026-03-18T09:00:00.000Z" }],
+          pools: {},
+        });
+        const ready = { id: "c", provider: "codex", status: "ready", credential: "oauth" };
+        authProxyGetStateMock.mockResolvedValue({ accounts: [ready], sessions: [] });
+        authProxyGetUsageMock.mockReturnValue(new Promise(() => undefined));
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const tick = service as unknown as {
+          refreshCooledAuthQuota(): Promise<void>;
+          authSnapshot: unknown;
+        };
+        await tick.refreshCooledAuthQuota();
+        expect(authProxyGetUsageMock).not.toHaveBeenCalled();
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: [{ ...ready, cooldownUntil: "2026-03-24T08:53:15Z" }],
+          sessions: [],
+        });
+        tick.authSnapshot = undefined;
+        await tick.refreshCooledAuthQuota();
+        expect(authProxyGetUsageMock).toHaveBeenCalledExactlyOnceWith(["c"]);
+        service.dispose();
+      });
+
+      it("runs the cooled-account quota refresh on every reaper tick", async () => {
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+          deferBackgroundLoops: true,
+        });
+        const tick = service as unknown as { refreshCooledAuthQuota(): Promise<void> };
+        const refresh = vi.spyOn(tick, "refreshCooledAuthQuota").mockResolvedValue(undefined);
+        service.startBackgroundLoops();
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+        expect(refresh).toHaveBeenCalledTimes(1);
+        service.dispose();
+      });
+
+      it("logs a failed cooldown clear and reports it as not cleared", async () => {
+        authProxyClearCooldownMock.mockRejectedValue(new Error("companion down"));
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const clear = service as unknown as {
+          clearStaleAuthCooldown(accountId: string, observedAt: string): Promise<boolean>;
+        };
+        await expect(clear.clearStaleAuthCooldown("c", "2026-03-18T10:00:00.000Z")).resolves.toBe(
+          false,
+        );
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({
+            event: "auth.cooldown.clear_failed",
+            message: "Could not end an account cooldown: companion down",
+            details: { accountId: "c" },
+          }),
+        );
         service.dispose();
       });
 

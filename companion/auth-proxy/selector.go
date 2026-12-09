@@ -18,7 +18,6 @@ import (
 
 const requestHeader = "X-Spur-Auth-Request"
 const requestMetadata = "spur_auth_request"
-const mixedProvider = "mixed"
 
 type admission struct {
 	SessionID        string
@@ -138,13 +137,17 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 		requestID, _ = opts.Metadata[requestMetadata].(string)
 	}
 	a := r.requests[requestID]
-	// Request execution picks across providers ("mixed"); the binding narrows it to one.
-	if a == nil || !r.configured || r.fatal != nil || requestedProvider != mixedProvider && string(a.Binding.Session.Provider) != requestedProvider {
+	if a == nil || !r.configured || r.fatal != nil {
+		return nil, errors.New("unknown authorization scope")
+	}
+	// The SDK's multi-provider path asks for "mixed"; the admitted session fixes the provider.
+	sessionProvider := string(a.Binding.Session.Provider)
+	if requestedProvider != sessionProvider && requestedProvider != "mixed" {
 		return nil, errors.New("unknown authorization scope")
 	}
 	available := make(map[string]bool, len(auths))
 	for _, auth := range auths {
-		if auth.Provider == string(a.Binding.Session.Provider) {
+		if auth.Provider == sessionProvider {
 			available[profileID(auth.ID)] = true
 		}
 	}
@@ -274,8 +277,10 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		if result.RetryAfter != nil && *result.RetryAfter > 0 {
 			duration = *result.RetryAfter
 		}
-		until := time.Now().Add(duration)
+		now := time.Now()
+		until := now.Add(duration)
 		id := profileID(result.AuthID)
+		r.quotaSeen[id] = now
 		if until.After(r.state.Cooldowns[id]) {
 			r.state.Cooldowns[id] = until
 			changed = true
