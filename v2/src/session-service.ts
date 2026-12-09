@@ -252,6 +252,7 @@ import {
   DEFAULT_EVENT_LOG_RETAIN_ARCHIVES,
   flushEventLogCollapse,
   logSpurEvent,
+  logSpurEventUncollapsed,
   logUserInputEvent,
   sessionEventLogPath,
   type SpurLogEntry,
@@ -1022,6 +1023,11 @@ const CURSOR_PANE_READY_OVERRIDE_TTL_MS = 15_000;
 // the session is left free to fall through to whatever state the structured
 // source (jsonl/status) actually reports.
 const CLAUDE_RATE_LIMIT_RECONFIRM_CEILING_MS = 24 * 60 * 60 * 1000;
+// One session.runtime.probe_unresponsive line per (session, message) per window,
+// across error-clear/re-error cycles; repeats fold into the next emitted line.
+export const PROBE_UNRESPONSIVE_LOG_COOLDOWN_MS = 60 * 60 * 1000;
+// FIFO cap on the probe_unresponsive dedupe map; oldest key evicted first.
+export const PROBE_UNRESPONSIVE_LOG_MAX_KEYS = 4096;
 // Bounds how long the reactivation guard can skip its clear on sustained
 // capture failure (SCHEDULED_WAKE_POLL_INTERVAL_MS ticks). Fail-closed exists
 // to not type into a possibly-live modal and to let a later tick retry — not
@@ -4216,6 +4222,13 @@ export class SessionService {
   // records=50 -> records=17 stays silent). Swept alongside the other
   // classification-scoped maps in pollAttentionStates.
   private readonly lastClassifiedLogStates = new Map<string, SessionState>();
+  // Dedupes session.runtime.probe_unresponsive by `${sessionId}\0${message}`
+  // for PROBE_UNRESPONSIVE_LOG_COOLDOWN_MS; survives recovery so a re-error
+  // with the same message stays silent. Swept in pruneSessionScopedState.
+  private readonly probeUnresponsiveLogs = new Map<
+    string,
+    { sessionId: string; lastEmittedAt: number; repeats: number }
+  >();
   // Set when captureAgentSessionId's writeSession throws, keyed by session
   // id, value = the epoch ms the backoff ends. While backed off, discovery
   // still runs but the write and both discovered/persist_failed events are
@@ -6807,6 +6820,7 @@ export class SessionService {
       this.stateHistory.clear();
       this.claudeJsonlReaders.clear();
       this.lastClassifiedLogStates.clear();
+      this.probeUnresponsiveLogs.clear();
       this.claudeRateLimitReconfirmOverrides.clear();
       this.codexPaneLimitObservedAt.clear();
       this.claudeCompactingOverrides.clear();
@@ -9032,6 +9046,9 @@ export class SessionService {
       if (!liveIds.has(sessionId)) {
         this.lastClassifiedLogStates.delete(sessionId);
       }
+    }
+    for (const [key, entry] of this.probeUnresponsiveLogs) {
+      if (!liveIds.has(entry.sessionId)) this.probeUnresponsiveLogs.delete(key);
     }
     for (const sessionId of this.agentSessionIdPersistBackoffUntil.keys()) {
       if (!liveIds.has(sessionId)) {
@@ -30406,13 +30423,39 @@ export class SessionService {
     const retained = { ...latest, error: message, errorSource, updatedAt: nowIso() };
     this.writeClassifiedSession(retained, journalPolicy);
     this.stateCache.delete(session.id);
-    this.logEvent("session.runtime.probe_unresponsive", {
+    this.logProbeUnresponsive(session, message);
+    return retained;
+  }
+
+  private logProbeUnresponsive(session: SessionRecord, message: string): void {
+    const key = `${session.id}\0${message}`;
+    const now = Date.now();
+    const prior = this.probeUnresponsiveLogs.get(key);
+    if (prior && now - prior.lastEmittedAt < PROBE_UNRESPONSIVE_LOG_COOLDOWN_MS) {
+      prior.repeats += 1;
+      return;
+    }
+    logSpurEventUncollapsed(this.config.dataDir, {
+      event: "session.runtime.probe_unresponsive",
       level: "error",
       sessionId: session.id,
       projectId: session.project,
       message,
+      ...(prior && prior.repeats > 0
+        ? {
+            details: {
+              repeatsSuppressed: prior.repeats,
+              repeatsSince: new Date(prior.lastEmittedAt).toISOString(),
+            },
+          }
+        : {}),
     });
-    return retained;
+    this.probeUnresponsiveLogs.delete(key);
+    this.probeUnresponsiveLogs.set(key, { sessionId: session.id, lastEmittedAt: now, repeats: 0 });
+    if (this.probeUnresponsiveLogs.size > PROBE_UNRESPONSIVE_LOG_MAX_KEYS) {
+      const oldest = this.probeUnresponsiveLogs.keys().next().value;
+      if (oldest !== undefined) this.probeUnresponsiveLogs.delete(oldest);
+    }
   }
 
   private async retainLaunchedError(
