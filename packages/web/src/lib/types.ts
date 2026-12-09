@@ -386,6 +386,74 @@ export interface SpurSessionAuth {
   generation: number;
 }
 
+/** One choice of a request question. */
+export interface RequestOption {
+  text: string;
+  value: string;
+  description?: string;
+}
+
+/** One question of a request; mirrors daemon RequestQuestionView. */
+export interface RequestQuestion {
+  question: string;
+  options: RequestOption[];
+  /** Artifact-relative ids. */
+  images: string[];
+  /** Size of each images entry, null once the artifact is gone. */
+  imageBytes: (number | null)[];
+  multiSelect?: true;
+}
+
+/** A stored answer to one question. */
+export type RequestAnswerValue =
+  | { kind: "option"; value: string }
+  | { kind: "options"; values: string[] }
+  | { kind: "text"; text: string };
+
+/** The one pending request a needs_input session shows; mirrors daemon SessionRequestView. */
+export type SessionRequest =
+  | {
+      kind: "question";
+      id: string;
+      askedAt: string;
+      questions: RequestQuestion[];
+      /** answers.length === current: the first unanswered question. */
+      answers: RequestAnswerValue[];
+      current: number;
+    }
+  | {
+      kind: "menu";
+      id: string;
+      question: string;
+      options: { text: string; index: number; description?: string }[];
+    }
+  | {
+      kind: "consent";
+      /** The consent challenge. */
+      id: string;
+      askedAt: string;
+      summary: string;
+      surfaces: string[];
+      manifestArtifact: string;
+      images: string[];
+      /** Size of each images entry, null once the artifact is gone. */
+      imageBytes: (number | null)[];
+    };
+
+/** POST /api/sessions/:id/answer bodies for a request. */
+export type SessionRequestAnswer =
+  | { menuId: string; optionIndex: number }
+  | { requestId: string; questionIndex: number; value: string }
+  | { requestId: string; questionIndex: number; values: string[] }
+  | { requestId: string; questionIndex: number; text: string }
+  | { challenge: string; decision: "approved" | "rejected" };
+
+/** Open questions of a request: unanswered questions, or 1 for a menu or consent. */
+export function pendingQuestionCount(request: SessionRequest | undefined): number {
+  if (!request) return 0;
+  return request.kind === "question" ? request.questions.length - request.answers.length : 1;
+}
+
 export interface SpurSessionArtifact {
   id: string;
   name: string;
@@ -767,6 +835,7 @@ export interface SpurSessionView {
   status: SpurSessionStatus;
   state: SpurSessionState;
   hasUnseenAttention?: boolean;
+  request?: SessionRequest;
   createdAt: string;
   updatedAt: string;
   lastOpenedAt?: string;
@@ -1225,6 +1294,7 @@ export interface DashboardSession {
   status: SpurSessionStatus;
   state: SpurSessionState;
   hasUnseenAttention?: boolean;
+  request?: SessionRequest;
   createdAt: string;
   updatedAt: string;
   lastOpenedAt?: string;
@@ -1321,6 +1391,7 @@ export function toDashboardSession(
     status: session.status,
     state: session.state,
     hasUnseenAttention: session.hasUnseenAttention,
+    ...(session.request ? { request: session.request } : {}),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     lastOpenedAt: session.lastOpenedAt,

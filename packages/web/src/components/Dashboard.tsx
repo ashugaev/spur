@@ -21,8 +21,10 @@ import { DataRow, RowIconButton } from "@/components/DataRow";
 import { Zone } from "@/components/Zone";
 import { StatusBar } from "@/components/StatusBar";
 import { EmptyState } from "@/components/EmptyState";
+import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
 import { FiltersModal } from "@/components/FiltersModal";
+import { NeedsInputDialog } from "@/components/NeedsInputDialog";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
 import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
@@ -340,19 +342,6 @@ function BacklogZone({
   );
 }
 
-function IconChat() {
-  return (
-    <svg
-      className="h-4 w-4"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-    >
-      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-    </svg>
-  );
-}
 function IconAlert() {
   return (
     <svg
@@ -487,7 +476,7 @@ function IconPlus({ className }: { className: string }) {
 const STATUS_LANE_ICONS: Record<AttentionLevel, ReactNode> = {
   error: <IconAlert />,
   rate_limited: <IconGauge />,
-  respond: <IconChat />,
+  respond: <ChatIcon />,
   working: <IconBolt />,
   pending: <IconClock />,
   completed: <IconCheck />,
@@ -2838,6 +2827,8 @@ export function Dashboard() {
       });
   }, []);
 
+  const [askSession, setAskSession] = useState<DashboardSession | null>(null);
+
   const terminalSession = useMemo(() => {
     if (!requestedTerminalSessionId) return null;
     const session = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
@@ -3462,6 +3453,7 @@ export function Dashboard() {
                   onOpenTerminal={openTerminal}
                   onRestoreSession={handleRestoreSession}
                   onSessionAction={handleRowAction}
+                  onOpenRequest={setAskSession}
                   projectFilterId={projectId || undefined}
                   onToggle={isMobile ? toggleCollapsed : undefined}
                   rows={grouped[level]}
@@ -3472,6 +3464,14 @@ export function Dashboard() {
 
           {terminalSession ? (
             <TerminalModal onClose={() => syncTerminalFilter(null)} session={terminalSession} />
+          ) : null}
+          {askSession ? (
+            <NeedsInputDialog
+              // Live list entry feeds progress; the opened snapshot keeps the modal up once answered.
+              session={allSessions.find((entry) => entry.id === askSession.id) ?? askSession}
+              onAnswered={() => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey })}
+              onClose={() => setAskSession(null)}
+            />
           ) : null}
           {actionDialogs.dialogs}
           {openPrAction ? (

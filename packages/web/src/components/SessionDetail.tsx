@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
   type PointerEvent,
   type ReactNode,
@@ -32,6 +33,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { TagEditor } from "@/components/TagEditor";
 import { WakeControls } from "@/components/WakeControls";
 import { TagsContext, type TagChange } from "@/components/TagsContext";
+import { focusableElements } from "@/hooks/useDialogFocus";
 import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { useTagCatalog } from "@/hooks/useTagCatalog";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
@@ -63,6 +65,12 @@ import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
+import {
+  NeedsInputCard,
+  NeedsInputDialog,
+  NeedsInputSentCard,
+  postRequestAnswer,
+} from "@/components/NeedsInputDialog";
 import { SessionMutes } from "@/components/SessionMutes";
 import { SessionTodo } from "@/components/SessionTodo";
 import {
@@ -428,7 +436,7 @@ interface LogEntry {
   details?: Record<string, unknown>;
 }
 
-type ArtifactPreviewState = "loading" | "ready" | "error";
+export type ArtifactPreviewState = "loading" | "ready" | "error";
 type ArtifactCategory = "agent" | "attached" | "system";
 type TextArtifactPreviewState = ArtifactPreviewState | "oversize";
 type ArtifactSwipeStart = {
@@ -1014,7 +1022,7 @@ function ArtifactImageViewer({
   );
 }
 
-function ArtifactLightbox({
+export function ArtifactLightbox({
   artifact,
   artifactHref,
   previewState,
@@ -1026,6 +1034,7 @@ function ArtifactLightbox({
   onNext,
   onPreviewError,
   onPreviewReady,
+  sizeLabel,
 }: {
   artifact: SessionArtifact | null;
   artifactHref: string | null;
@@ -1038,6 +1047,8 @@ function ArtifactLightbox({
   onNext: () => void;
   onPreviewError: (artifactId: string) => void;
   onPreviewReady: (artifactId: string) => void;
+  /** Shown in place of the file size. */
+  sizeLabel?: string;
 }) {
   const [textContent, setTextContent] = useState<string | null>(null);
   const [textPreviewState, setTextPreviewState] = useState<TextArtifactPreviewState>("loading");
@@ -1098,6 +1109,17 @@ function ArtifactLightbox({
   }, [artifact?.id, artifact?.kind, artifact?.mimeType, artifact?.size, artifactHref]);
 
   const isOpen = Boolean(artifact && artifactHref);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  // Focus moves into the viewer on open and back to its opener on close.
+  useEffect(() => {
+    if (!isOpen) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1209,6 +1231,23 @@ function ArtifactLightbox({
     finishSwipe(event.pointerId, event.clientX, event.clientY);
   };
 
+  // Tab and Shift+Tab cycle inside the viewer; nothing behind it takes focus.
+  const trapTab = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Tab") return;
+    const focusables = focusableElements(event.currentTarget);
+    const first = focusables[0];
+    const last = focusables.at(-1);
+    const active = document.activeElement;
+    if (!first || !last) {
+      event.preventDefault();
+      return;
+    }
+    if (event.shiftKey ? active === first || active === event.currentTarget : active === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+  };
+
   const phoneCopyLabel =
     copyState === "copied"
       ? `Copied ${artifact.name}`
@@ -1228,11 +1267,15 @@ function ArtifactLightbox({
   return (
     <div
       aria-label={`Artifact preview ${artifact.name}`}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[color:var(--color-modal-backdrop)] p-0 backdrop-blur-sm sm:p-3"
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[color:var(--color-modal-backdrop)] p-0 outline-none backdrop-blur-sm sm:p-3"
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
+      onKeyDown={trapTab}
+      ref={dialogRef}
       role="dialog"
+      tabIndex={-1}
     >
       <div className="flex h-full w-full flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-bg-base)] p-0 max-sm:relative sm:border sm:p-5 sm:shadow-modal">
         {phoneImage && chromeHidden ? null : (
@@ -1245,9 +1288,15 @@ function ArtifactLightbox({
               >
                 <bdi dir="ltr">{artifact.name}</bdi>
               </h2>
-              <div className="mt-1 hidden text-label uppercase tracking-label text-[var(--color-text-tertiary)] sm:block">
-                {formatBytes(artifact.size)} · {artifact.kind} ·{" "}
-                {formatRelativeTime(artifact.updatedAt)}
+              {/* Phone header: size only, beside the counter and nav buttons. */}
+              <div className="mt-1 truncate text-label uppercase tracking-label text-[var(--color-text-tertiary)] max-sm:mt-0.5">
+                {sizeLabel ?? formatBytes(artifact.size)}
+                {isPhone ? null : (
+                  <>
+                    {" "}
+                    · {artifact.kind} · {formatRelativeTime(artifact.updatedAt)}
+                  </>
+                )}
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -1758,6 +1807,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [titleSaving, setTitleSaving] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sendingRef = useRef(false);
+  const [answerConflict, setAnswerConflict] = useState(false);
+  const [askOpen, setAskOpen] = useState(false);
+  // Question count of the request this page answered last; shown until a new request appears.
+  const [answersSent, setAnswersSent] = useState<number | null>(null);
+  const pendingRequestId = session?.request?.id;
+  useEffect(() => {
+    if (pendingRequestId) setAnswersSent(null);
+  }, [pendingRequestId]);
   const [sidecarPortConflict, setSidecarPortConflict] = useState<SpurSidecarPortConflict | null>(
     null,
   );
@@ -2503,7 +2560,38 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (busyAction !== null || (!trimmed && attachments.length === 0)) return;
     if (sendingRef.current) return;
     sendingRef.current = true;
+    setAnswerConflict(false);
     try {
+      // A pending question takes the text as its answer. On 409 (answered or
+      // changed meanwhile) the text stays in the composer and nothing is sent.
+      const request = session?.request;
+      if (request?.kind === "question" && attachments.length === 0) {
+        setBusyAction("send");
+        let response: Response;
+        try {
+          response = await postRequestAnswer(sessionId, {
+            requestId: request.id,
+            questionIndex: request.current,
+            text: trimmed,
+          });
+        } finally {
+          setBusyAction(null);
+        }
+        if (response.ok) {
+          messageHistory.saveEntry(trimmed);
+          setMessage("");
+          if (request.current === request.questions.length - 1)
+            setAnswersSent(request.questions.length);
+          await loadSession();
+          return;
+        }
+        if (response.status === 409) {
+          setAnswerConflict(true);
+          await loadSession();
+          return;
+        }
+        throw new Error(await readApiErrorMessage(response, "Failed to send answer"));
+      }
       const encoded = encodeFileAttachments(attachments);
       assertAttachmentsWithinLimit(encoded);
       const body: Record<string, unknown> = { message: trimmed };
@@ -3374,6 +3462,22 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </section>
               ) : null}
 
+              {session.request ? (
+                <NeedsInputCard session={session} onOpen={() => setAskOpen(true)} />
+              ) : answersSent !== null ? (
+                <NeedsInputSentCard total={answersSent} />
+              ) : session.state === "needs_input" ? (
+                <NeedsInputCard session={session} />
+              ) : null}
+              {askOpen ? (
+                <NeedsInputDialog
+                  session={session}
+                  onAnswered={() => void loadSession()}
+                  onClose={() => setAskOpen(false)}
+                  onSent={setAnswersSent}
+                />
+              ) : null}
+
               {/* Message */}
               <section>
                 <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
@@ -3424,6 +3528,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     {voice.voiceError ? (
                       <div className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]">
                         {voice.voiceError}
+                      </div>
+                    ) : null}
+                    {answerConflict ? (
+                      <div
+                        className="border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-1.5 text-[var(--color-status-error)]"
+                        role="alert"
+                      >
+                        Question already answered from another source
                       </div>
                     ) : null}
                     <div className="flex flex-wrap items-start justify-between gap-2">

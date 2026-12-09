@@ -72,7 +72,9 @@ describe("usage limit override HTTP boundary", () => {
       }
     }
     expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ forceQuota: true }), "foreground");
-    expect(send).toHaveBeenCalledWith("demo-1", expect.objectContaining({ forceQuota: true }));
+    expect(send).toHaveBeenCalledWith("demo-1", expect.objectContaining({ forceQuota: true }), {
+      human: true,
+    });
     expect(restore).toHaveBeenCalledWith(
       "demo-1",
       expect.objectContaining({ forceQuota: true }),

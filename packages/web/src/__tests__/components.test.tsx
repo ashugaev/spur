@@ -8,7 +8,7 @@ import {
   type RenderOptions,
 } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
@@ -4652,6 +4652,29 @@ describe("StatusBar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
     expect(screen.getByLabelText("Daemon offline critical")).toBeInTheDocument();
+  });
+
+  it("leaves the sessions queryFn to its owner so an invalidate refetches", async () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    const client = createTestQueryClient();
+    const queryFn = vi.fn(async () => ({ sessions: [], projects: [], daemonAlive: true }));
+    function Owner() {
+      useQuery({ queryKey: ["sessions"], queryFn });
+      return null;
+    }
+    const tree = () => (
+      <QueryClientProvider client={client}>
+        <Owner />
+        <StatusBar onOpenCron={() => undefined} />
+      </QueryClientProvider>
+    );
+    const view = rtlRender(tree());
+    await waitFor(() => expect(queryFn).toHaveBeenCalledOnce());
+    view.rerender(tree());
+
+    await client.invalidateQueries({ queryKey: ["sessions"] });
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    expect(client.getQueryState(["sessions"])?.status).toBe("success");
   });
 
   it("does not flash daemon offline before the first sessions response", () => {

@@ -104,6 +104,7 @@ import {
   isRestorableSession,
   ForeignAgentProcessError,
   LaunchPromptPendingError,
+  NativePromptActiveError,
   OpenPrActionRequiredError,
   PreflightPreviewError,
   isListedSessionView,
@@ -187,6 +188,13 @@ import {
   parseSnapshotListQuery,
 } from "./snapshots.js";
 import { parseTaskStatusRequest, TaskStatusError } from "./task-status.js";
+import {
+  currentQuestion,
+  InvalidRequestAnswerError,
+  parseRequestAnswerBody,
+  RequestSupersededError,
+} from "./session-request.js";
+import { ConsentRejectedError } from "./review-interface-consent.js";
 
 interface JsonError {
   error: string;
@@ -194,6 +202,8 @@ interface JsonError {
 
 export function projectSourceSession(session: SessionListView): SourceWorkSessionItem {
   const pending = session.lifecycle.operation?.phase === "pending";
+  const question =
+    session.request?.kind === "question" ? currentQuestion(session.request) : undefined;
   const candidate =
     session.pr?.url ?? session.slots?.links.find((link) => link.label === "pr")?.url;
   let prUrl: string | undefined;
@@ -226,6 +236,17 @@ export function projectSourceSession(session: SessionListView): SourceWorkSessio
     ...(session.slots?.title ? { title: session.slots.title } : {}),
     ...(dropsQueuedSend(session) ? { inactive: true } : {}),
     ...(prUrl ? { prUrl } : {}),
+    ...(question && session.request?.kind === "question"
+      ? {
+          request: {
+            id: session.request.id,
+            questionIndex: session.request.current,
+            questionCount: session.request.questions.length,
+            optionValues: question.options.map((option) => option.value),
+            multiSelect: question.multiSelect === true,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1131,6 +1152,7 @@ export async function startServer(
         getSession: (sessionId) => sourceSessionById(service, sessionId),
         prepareSessionMessage: async (sessionId, request) =>
           service.prepareSourceMessage(sessionId, request),
+        answerRequest: (sessionId, answer) => service.answerRequest(sessionId, answer),
         workbench: createSourceWorkbench(service),
         telegramConversations: {
           ensureTopic: (sessionId, origin) => service.ensureTelegramTopic(sessionId, origin),
@@ -2555,7 +2577,14 @@ export async function startServer(
           failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
           return;
         }
-        sendJson(response, 200, await service.sendFromRequest(sendSessionId, body));
+        const human =
+          (origin === "cli" || origin === "ui") &&
+          request.headers["x-spur-caller-session"] === undefined;
+        sendJson(
+          response,
+          200,
+          await service.sendFromRequest(sendSessionId, body, human ? { human: true } : undefined),
+        );
         return;
       }
 
@@ -2586,13 +2615,10 @@ export async function startServer(
 
       const answerSessionId = path.match(/^\/sessions\/([^/]+)\/answer$/)?.[1];
       if (method === "POST" && answerSessionId) {
-        const body = await readJsonBody<{ optionIndex?: unknown }>(request);
-        const optionIndex = body.optionIndex;
-        if (typeof optionIndex !== "number" || !Number.isInteger(optionIndex) || optionIndex < 0) {
-          sendError(response, 400, "optionIndex must be a non-negative integer");
-          return;
-        }
-        await service.answerQuestion(answerSessionId, optionIndex);
+        const answer = parseRequestAnswerBody(await readJsonBody<unknown>(request));
+        if (answer.kind === "native")
+          await service.answerQuestion(answerSessionId, answer.optionIndex);
+        else await service.answerRequest(answerSessionId, answer);
         sendJson(response, 200, { ok: true });
         return;
       }
@@ -3490,6 +3516,7 @@ export async function startServer(
       }
       if (
         error instanceof SidecarPortConflictError ||
+        error instanceof NativePromptActiveError ||
         error instanceof OpenPrActionRequiredError ||
         error instanceof GithubPrCheckUnavailableError ||
         error instanceof SessionNotRestorableError ||
@@ -3588,11 +3615,40 @@ export async function startServer(
         });
         return;
       }
-      if (error instanceof TaskStatusError || error instanceof InvalidTodoRequestError) {
+      if (error instanceof ConsentRejectedError && error.reason === "policy-unavailable") {
+        failRequest(response, 503, message, {
+          method,
+          path,
+          payload: {
+            code: "consent_policy_unavailable",
+            reason: error.reason,
+            error: `Interface approval policy unavailable: ${error.message}. Retry the answer.`,
+          },
+        });
+        return;
+      }
+      if (error instanceof ConsentRejectedError) {
+        failRequest(response, 409, message, {
+          method,
+          path,
+          payload: { code: "request_superseded", reason: error.reason, error: error.message },
+        });
+        return;
+      }
+      if (
+        error instanceof TaskStatusError ||
+        error instanceof InvalidTodoRequestError ||
+        error instanceof RequestSupersededError ||
+        error instanceof InvalidRequestAnswerError
+      ) {
         failRequest(response, error.statusCode, message, {
           method,
           path,
-          payload: { code: error.code, error: error.message },
+          payload: {
+            code: error.code,
+            ...(error instanceof RequestSupersededError ? { reason: error.reason } : {}),
+            error: error.message,
+          },
         });
         return;
       }

@@ -974,3 +974,72 @@ describe("SessionRow", () => {
     });
   });
 });
+
+describe("SessionRow needs input button", () => {
+  const question = {
+    kind: "question" as const,
+    id: "q-1",
+    askedAt: "2026-05-10T09:00:00.000Z",
+    questions: [
+      { question: "Which timezone should invoice export use?", options: [], images: [] },
+      { question: "Ship today?", options: [], images: [] },
+      { question: "Notify the team?", options: [], images: [] },
+    ],
+    answers: [{ kind: "text" as const, text: "UTC" }],
+    current: 1,
+  };
+  const onOpenRequest = vi.fn();
+
+  function renderRow(overrides?: Partial<DashboardSession>) {
+    useSessionLinkPrInfoMock.mockReturnValue({ state: "none" });
+    return render(
+      <SessionRow
+        session={makeSession(overrides)}
+        onCompleteSession={onCompleteSession}
+        onRestoreSession={onRestoreSession}
+        onSessionAction={onSessionAction}
+        onOpenRequest={onOpenRequest}
+      />,
+    );
+  }
+
+  it("shows the open-question count and opens the ask modal for the session", () => {
+    onOpenRequest.mockClear();
+    renderRow({ request: question });
+    const button = screen.getByRole("button", { name: "Answer 2 agent questions" });
+    expect(button).toHaveTextContent("2");
+    expect(button).toHaveAttribute("aria-haspopup", "dialog");
+    expect(screen.queryByText(question.questions[0]!.question)).not.toBeInTheDocument();
+
+    fireEvent.click(button);
+    expect(onOpenRequest).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }));
+    // The row opens no popover or sheet of its own.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("marks detected needs input without a request as terminal-only, not a button", () => {
+    renderRow({});
+    expect(screen.getByRole("img", { name: "Needs input in terminal" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /agent question/ })).not.toBeInTheDocument();
+  });
+
+  it("labels consent as a review", () => {
+    renderRow({
+      request: {
+        kind: "consent",
+        id: "c-1",
+        askedAt: "2026-05-10T09:00:00.000Z",
+        summary: "Adds --project",
+        surfaces: ["cli: spur spawn --project"],
+        manifestArtifact: "interface-manifest.md",
+        images: [],
+      },
+    });
+    expect(screen.getByRole("button", { name: "Review interface consent" })).toHaveTextContent("1");
+  });
+
+  it("shows no marker outside needs_input", () => {
+    renderRow({ state: "working", request: question });
+    expect(screen.queryByRole("button", { name: /agent questions/ })).not.toBeInTheDocument();
+  });
+});

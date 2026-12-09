@@ -791,11 +791,11 @@ describe("usage limit gates and automatic release", () => {
       );
       const queue = vi.spyOn(created, "send").mockResolvedValue({} as never);
       await created.sendFromRequest("api-1", { message: "hold", queue: true, forceQuota: true });
-      expect(queue).toHaveBeenCalledExactlyOnceWith("api-1", {
-        message: "hold",
-        queue: true,
-        forceQuota: true,
-      });
+      expect(queue).toHaveBeenCalledExactlyOnceWith(
+        "api-1",
+        { message: "hold", queue: true, forceQuota: true },
+        undefined,
+      );
       created.dispose();
     });
   });
