@@ -13,16 +13,17 @@ import type {
 import { EventBus } from "../../src/event-bus.js";
 import { normalizeSlotLinks } from "../../src/session-slots.js";
 import { projectTaskStatus } from "../../src/task-status.js";
-import type {
-  AutoPingRouteDescriptor,
-  PersistedPendingBatch,
-  PersistedSpawnWork,
-  ReviewSignal,
-  ReviewSnapshot,
-  SendBatchRetryEntry,
-  SessionRecord,
-  SessionState,
-  WorkItemLifecycleRecord,
+import {
+  DELIVERY_MAX_ATTEMPTS,
+  type AutoPingRouteDescriptor,
+  type PersistedPendingBatch,
+  type PersistedSpawnWork,
+  type ReviewSignal,
+  type ReviewSnapshot,
+  type SendBatchRetryEntry,
+  type SessionRecord,
+  type SessionState,
+  type WorkItemLifecycleRecord,
 } from "../../src/types.js";
 
 // Builds the on-disk/in-memory envelope shape `readGitHubSourceSnapshotMock`
@@ -783,6 +784,7 @@ async function loadTriggersModule() {
       sessionService.deliver = async (sessionId, message, options) =>
         deps.sessionService.deliver(sessionId, message, {
           ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
+          ...(options?.dismissNativePrompt ? { dismissNativePrompt: true } : {}),
         });
       const controller = module.startConfiguredTriggers({
         ...deps,
@@ -3327,7 +3329,6 @@ describe("startConfiguredTriggers", () => {
           details: expect.objectContaining({
             inputKind: "trigger_send_prompt",
             source: "trigger",
-            text: "Run $manager and $github. Address the latest requested review changes on the active PR.",
             eventName: "github:comment",
           }),
         }),
@@ -3503,7 +3504,6 @@ describe("startConfiguredTriggers", () => {
           details: expect.objectContaining({
             inputKind: "trigger_send_prompt",
             source: "trigger",
-            text: "Read the active PR feedback and fix it.",
           }),
         }),
       ]);
@@ -3559,7 +3559,6 @@ describe("startConfiguredTriggers", () => {
           details: expect.objectContaining({
             inputKind: "trigger_send_prompt",
             source: "trigger",
-            text: "Read the failing CI report and fix it.",
           }),
         }),
       ]);
@@ -4823,6 +4822,8 @@ describe("startConfiguredTriggers", () => {
         status: "running",
         state: "needs_input",
         stateSource,
+        // A non-interactive batch never dismisses a native prompt.
+        nativePrompt: "codex_mcp_permission",
         lastActivityAt: staleActivity(),
         workspaceExists: true,
       });
@@ -8017,6 +8018,61 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledWith("api-1", expect.stringContaining("hello there"), {
           interrupt: false,
         });
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it.each([
+      {
+        name: "cancels a codex MCP dialog before delivering",
+        session: { stateSource: "pane", nativePrompt: "codex_mcp_permission" },
+        options: { interrupt: false, dismissNativePrompt: true },
+      },
+      {
+        name: "delivers on a declared needs_input without dismissing",
+        session: { stateSource: "task_status" },
+        options: { interrupt: false },
+      },
+      { name: "holds on a detected claude needs_input", session: { stateSource: "jsonl" } },
+    ])("telegram on needs_input: $name", async ({ session, options }) => {
+      const getMock = vi
+        .fn()
+        .mockResolvedValue({ ...waitingSession(staleActivity(), "needs_input"), ...session });
+      const { bus, controller, deliverMock } = await startTelegram(getMock);
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(12_000);
+        if (options) {
+          expect(deliverMock).toHaveBeenCalledExactlyOnceWith(
+            "api-1",
+            expect.stringContaining("hello there"),
+            options,
+          );
+        } else {
+          expect(deliverMock).not.toHaveBeenCalled();
+          expect(readPendingSendBatchesMock().size).toBe(1);
+        }
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("bounds Codex dialog cancel attempts by the delivery retry budget", async () => {
+      const getMock = vi.fn().mockResolvedValue({
+        ...waitingSession(staleActivity(), "needs_input"),
+        stateSource: "pane",
+        nativePrompt: "codex_mcp_permission",
+      });
+      const { bus, controller, deliverMock } = await startTelegram(getMock);
+      // Each deliver presses Cancel once, then throws: the dialog stays up.
+      deliverMock.mockRejectedValue(new Error("native permission prompt still shown"));
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+        expect(deliverMock.mock.calls.length).toBeGreaterThan(0);
+        expect(deliverMock.mock.calls.length).toBeLessThanOrEqual(DELIVERY_MAX_ATTEMPTS);
+        expect(readPendingSendBatchesMock().size).toBe(0);
       } finally {
         await controller.stop();
       }

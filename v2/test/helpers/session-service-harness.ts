@@ -295,6 +295,7 @@ const sendInterruptKeysToTmuxMock: Mock = vi.fn();
 const sendSensitiveMessageToTmuxMock: Mock = vi.fn();
 const sendSubmitKeyToTmuxMock: Mock = vi.fn();
 const sendMenuSelectionKeysMock: Mock = vi.fn();
+const inspectMissedPasteMock: Mock = vi.fn();
 const setTmuxSocketNameMock: Mock = vi.fn();
 const tmuxPaneDeadMock: Mock = vi.fn();
 const tmuxSessionExistsMock: Mock = vi.fn();
@@ -406,6 +407,7 @@ const authAccountsRecordIdentitiesMock: Mock = vi.fn();
 const authProxyConfigureMock: Mock = vi.fn();
 const authProxyGetStateMock: Mock = vi.fn();
 const authProxyGetUsageMock: Mock = vi.fn();
+const authProxyClearCooldownMock: Mock = vi.fn();
 const authProxySetApiKeyMock: Mock = vi.fn();
 const authProxyRegisterSessionMock: Mock = vi.fn();
 const authProxySwitchSessionMock: Mock = vi.fn();
@@ -467,6 +469,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
   authAccountsRecordIdentitiesMock.mockReset();
   authProxyConfigureMock.mockReset().mockResolvedValue(undefined);
   authProxyGetUsageMock.mockReset().mockResolvedValue([]);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue(false);
   authProxySetApiKeyMock.mockReset();
   authProxyGetStateMock.mockReset().mockImplementation(async () => ({
     accounts: accounts().map(({ id, authenticated }) => ({
@@ -528,6 +531,7 @@ let TEST_HOME = join(TEST_DATA_DIR, "home");
 let hostHome: string | undefined;
 
 const writeTelegramOfferMock: Mock = vi.fn();
+const retireTelegramRequestChoicesMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
 const writeInterfaceConsentMock: Mock = vi.fn();
 const consentPolicyMock: Mock = vi.fn();
@@ -652,6 +656,7 @@ vi.mock("../../src/auth-proxy.js", () => ({
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
+    clearCooldown = authProxyClearCooldownMock;
     setApiKey = authProxySetApiKeyMock;
     registerSession = authProxyRegisterSessionMock;
     switchSession = authProxySwitchSessionMock;
@@ -859,6 +864,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readInterfaceConsent: readInterfaceConsentMock,
     writeInterfaceConsent: writeInterfaceConsentMock,
     writeTelegramOffer: writeTelegramOfferMock,
+    retireTelegramRequestChoices: retireTelegramRequestChoicesMock,
     retireTelegramLegacyState: vi.fn(),
     telegramBindingKey: (chatId: number, messageThreadId?: number) =>
       `${chatId}:${messageThreadId ?? "main"}`,
@@ -1032,6 +1038,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof runtimeTmuxModule>();
   return {
     PromptReadyTimeoutError: actual.PromptReadyTimeoutError,
+    PasteNotInComposerError: actual.PasteNotInComposerError,
     ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
@@ -1063,6 +1070,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     sendSensitiveMessageToTmux: sendSensitiveMessageToTmuxMock,
     sendSubmitKeyToTmux: sendSubmitKeyToTmuxMock,
     sendMenuSelectionKeys: sendMenuSelectionKeysMock,
+    inspectMissedPaste: inspectMissedPasteMock,
     tmuxPaneDead: tmuxPaneDeadMock,
     tmuxSessionExists: tmuxSessionExistsMock,
     waitForTmuxReady: waitForTmuxReadyMock,
@@ -1557,7 +1565,8 @@ type SessionServiceInternals = {
   pollAttentionStates(baseline: boolean): Promise<void>;
   attentionMonitorRunning: boolean;
   attentionMonitorSuppressedTicks: number;
-  attentionStates: Map<string, "needs_input" | "error" | "rate_limited">;
+  /** Edge key: `${attention}:${request id or ""}`. */
+  attentionStates: Map<string, `${"needs_input" | "error" | "rate_limited"}:${string}`>;
   lastObservedRunStates: Map<string, SessionState>;
   todoNudgeDisabled: Map<string, { kind: "ledger_corrupt" | "target_gone"; reason: string }>;
   todoNudgeBackoff: Map<string, { failures: number; nextRetryAtMs: number }>;
@@ -1827,6 +1836,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readCursorTokenUsageMock.mockReset().mockResolvedValue(undefined);
   loadConfigMock.mockReset().mockReturnValue(baseConfig());
   writeTelegramOfferMock.mockReset();
+  retireTelegramRequestChoicesMock.mockReset();
   readInterfaceConsentMock.mockReset().mockReturnValue(null);
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
@@ -2019,6 +2029,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   sendSensitiveMessageToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendSubmitKeyToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendMenuSelectionKeysMock.mockReset().mockResolvedValue(undefined);
+  inspectMissedPasteMock.mockReset().mockResolvedValue(null);
   tmuxPaneDeadMock.mockReset().mockResolvedValue(false);
   tmuxSessionExistsMock.mockReset().mockResolvedValue(true);
   getTmuxSessionPresenceMock.mockReset().mockImplementation(async (name, options) => ({
@@ -2377,6 +2388,7 @@ export {
   sendSensitiveMessageToTmuxMock,
   sendSubmitKeyToTmuxMock,
   sendMenuSelectionKeysMock,
+  inspectMissedPasteMock,
   tmuxPaneDeadMock,
   tmuxSessionExistsMock,
   getTmuxSessionPresenceMock,
@@ -2439,6 +2451,7 @@ export {
   authAccountsRecordIdentitiesMock,
   authProxyGetStateMock,
   authProxyGetUsageMock,
+  authProxyClearCooldownMock,
   authProxySetApiKeyMock,
   authProxyRegisterSessionMock,
   authProxySwitchSessionMock,
@@ -2463,6 +2476,7 @@ export {
   TEST_DATA_DIR,
   TEST_HOME,
   writeTelegramOfferMock,
+  retireTelegramRequestChoicesMock,
   readInterfaceConsentMock,
   writeInterfaceConsentMock,
   consentPolicyMock,

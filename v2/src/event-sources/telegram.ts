@@ -2,12 +2,12 @@ import { run, type RunnerHandle } from "@grammyjs/runner";
 import { Bot, type Context } from "grammy";
 import { logSpurEvent } from "../event-log.js";
 import {
-  readInterfaceConsent,
-  writeInterfaceConsent,
   readSession,
   readTelegramBindings,
   readTelegramLastUpdateId,
   findTelegramChoice,
+  findTelegramMessageQuestion,
+  findTelegramQuestionMessages,
   findTelegramMessageSession,
   readTelegramReplyTarget,
   recordTelegramMessages,
@@ -40,17 +40,12 @@ import type {
 } from "./types.js";
 import { formatTelegramSessionLabel, telegramTopicIsDeleting } from "../telegram-source-state.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
+import { ConsentRejectedError, type ConsentRejectReason } from "../review-interface-consent.js";
 import {
-  ConsentRejectedError,
-  consentPolicy,
-  decideConsent,
-  reconcileInterfaceConsent,
-  repositoryOf,
-  type ConsentRejectReason,
-  type InterfaceConsent,
-} from "../review-interface-consent.js";
-import { workspaceIdOf } from "../session-desk.js";
-import { readCurrentBranch } from "../workspace.js";
+  MAX_REQUEST_ANSWER_TEXT,
+  RequestSupersededError,
+  type RequestAnswer,
+} from "../session-request.js";
 import {
   TelegramWorkbench,
   WORKBENCH_CALLBACK_PREFIX,
@@ -132,6 +127,11 @@ interface TelegramTextContext {
   reply(text: string, options?: unknown): Promise<TelegramSentMessage | undefined>;
   api?: {
     editMessageText(chatId: number, messageId: number, text: string): Promise<unknown>;
+    editMessageReplyMarkup(
+      chatId: number,
+      messageId: number,
+      other: { reply_markup: TelegramInlineMarkup },
+    ): Promise<unknown>;
   };
   getFile?(signal?: AbortSignal): Promise<{ file_path?: string }>;
 }
@@ -170,9 +170,7 @@ interface TelegramCallbackContext {
   editMessageText?(text: string, options?: unknown): Promise<unknown>;
   editMessageReplyMarkup?(other: { reply_markup: TelegramInlineMarkup }): Promise<unknown>;
   reply?(text: string, options?: unknown): Promise<unknown>;
-  api?: {
-    editMessageText(chatId: number, messageId: number, text: string): Promise<unknown>;
-  };
+  api?: TelegramTextContext["api"];
 }
 
 interface TelegramRuntime {
@@ -665,7 +663,7 @@ export function wrapTelegramSpawnPrompt(taskText: string): string {
     "",
     "Source: telegram. The requester only sees messages you send with:",
     '"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"',
-    'Offer choices with `--button <label>` or `--button <label>=<value>`, repeatable: "$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me". A click arrives as an ordinary user message carrying the value. Prefer buttons when the answer is one pick from a few options. Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.',
+    'Ask questions with "$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>" [--option <label[=value]>]...; repeat --question to batch them, answers arrive together as one message. Never use native question tools. Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.',
     "Your terminal output is invisible to them. Reply when you need input and when the task completes, with a short result summary.",
   ].join("\n");
 }
@@ -818,6 +816,9 @@ function recordTelegramReplyTarget(
     ...(target.messageThreadId !== undefined ? { messageThreadId: target.messageThreadId } : {}),
     ...(statusMessageId !== undefined ? { statusMessageId } : {}),
     ...(sameTarget && previous.topicName !== undefined ? { topicName: previous.topicName } : {}),
+    ...(sameTarget && previous.lastPostedQuestion !== undefined
+      ? { lastPostedQuestion: previous.lastPostedQuestion }
+      : {}),
     ...(previous?.lastReplyAt !== undefined ? { lastReplyAt: previous.lastReplyAt } : {}),
     lastInboundAt,
   });
@@ -1515,6 +1516,8 @@ type ChoiceRejectReason =
   | "inactive"
   | "session-missing"
   | "session-inactive"
+  | "answered"
+  | "delivery-failed"
   | "internal";
 
 /** Alert per rejected click; every text stays under Telegram's 200-char answer limit. */
@@ -1522,12 +1525,12 @@ const CHOICE_REJECT_TEXT: Record<Exclude<ChoiceRejectReason, "session-inactive">
   inactive: "This choice is no longer active.",
   retired: "This choice is no longer active.",
   "session-missing": "Session is no longer active.",
-  "not-approver": "Only the designated approver can decide this interface approval.",
+  answered: "Question already answered.",
+  "delivery-failed": "Delivery failed, send it as a message.",
   expired: "This interface approval expired. Ask the agent to request it again.",
   decided: "This interface approval is already decided.",
   superseded: "A newer interface approval replaced this one.",
-  "not-delivered": "This interface approval was not delivered.",
-  "binding-mismatch": "This interface approval belongs to another chat or source.",
+  "binding-mismatch": "This interface approval belongs to another session.",
   "policy-unavailable": "Interface approval policy is unavailable or changed.",
   "policy-changed": "Interface approval policy is unavailable or changed.",
   "task-changed": "The session branch or workspace changed since approval was requested.",
@@ -1684,11 +1687,46 @@ async function handleAgentChoiceCallback(
     );
     return;
   }
-  const outcome = await claimAgentChoice(deps, pending, token, chatId, from.id, conversation).catch(
-    (error: unknown) =>
-      error instanceof ConsentRejectedError
-        ? choiceRejection(error.reason)
-        : choiceRejection("internal", error),
+  const answer = requestAnswerOf(pending);
+  if (answer !== undefined) {
+    // A request-bound click answers through the daemon's one answer path: no
+    // Telegram message reaches the agent, so no reply target is recorded. The
+    // daemon settles racing clicks; the offer retires only once the request is
+    // accepted or terminally superseded, so a retryable failure stays clickable.
+    if (!answer || !deps.answerRequest) {
+      await reject(choiceRejection("retired"), pending);
+      return;
+    }
+    const retire = () =>
+      takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
+    try {
+      await deps.answerRequest(pending.sessionId, answer);
+    } catch (error) {
+      const terminal =
+        error instanceof RequestSupersededError ||
+        (error instanceof ConsentRejectedError && error.reason !== "policy-unavailable");
+      if (terminal) retire();
+      await reject(
+        error instanceof ConsentRejectedError
+          ? choiceRejection(error.reason)
+          : error instanceof RequestSupersededError
+            ? choiceRejection("answered")
+            : choiceRejection("delivery-failed", error),
+        pending,
+      );
+      return;
+    }
+    retire();
+    await answerChoice(ctx, deps, `Sent: ${pending.text}`);
+    await editChoiceMarkup(
+      ctx,
+      deps,
+      singleChoiceButton(`Selected: ${pending.text}`, callbackData),
+    );
+    return;
+  }
+  const outcome = await claimAgentChoice(deps, pending, token, chatId).catch((error: unknown) =>
+    choiceRejection("internal", error),
   );
   if ("reason" in outcome) {
     await reject(outcome, pending);
@@ -1698,11 +1736,6 @@ async function handleAgentChoiceCallback(
   await answerChoice(ctx, deps, `Sent: ${choice.text}`);
   // Text and formatting stay; the spent keyboard shows the pick.
   await editChoiceMarkup(ctx, deps, singleChoiceButton(`Selected: ${choice.text}`, callbackData));
-  // Failed external publication keeps the durable outbox for the next lifecycle call.
-  if (choice.interfaceConsent)
-    await reconcileInterfaceConsent(deps.dataDir, choice.sessionId).catch(() => {
-      deps.logger.warn?.("Interface consent publication blocked; decision retained locally.");
-    });
   // The clicked message is the truth about the thread: an offer sent before a
   // forum topic existed carries none, and a stale one would strand the reply.
   const messageThreadId =
@@ -1731,8 +1764,6 @@ async function claimAgentChoice(
   pending: TelegramChoice,
   token: string,
   chatId: number,
-  actor: number,
-  conversation: TelegramConversation,
 ): Promise<TelegramChoice | ChoiceRejection> {
   const session = await findSession(deps, pending.sessionId);
   if (!session) return choiceRejection("session-missing");
@@ -1741,87 +1772,53 @@ async function claimAgentChoice(
       reason: "session-inactive",
       alert: `${formatTelegramSessionLabel(session.id, session.title?.trim() || undefined)} is not active.`,
     };
-  const decision = pending.interfaceConsent
-    ? await decideConsentClick(deps, pending.sessionId, token, chatId, actor, conversation)
-    : undefined;
   const choice = takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
   // Lost the race with a sibling click or a superseding reply.
   if (!choice) return choiceRejection("retired");
-  if (decision) writeInterfaceConsent(deps.dataDir, decision);
   return choice;
 }
 
-/** Re-validates policy and task binding of an approval click; throws a named rejection. */
-async function decideConsentClick(
-  deps: SourceStartDeps<TelegramSourceConfig>,
-  sessionId: string,
-  token: string,
-  chatId: number,
-  actor: number,
-  conversation: TelegramConversation,
-): Promise<InterfaceConsent> {
-  const policy = await consentPolicy(deps.config.allowedUsers).catch((error: unknown) => {
-    throw new ConsentRejectedError("policy-unavailable", errorText(error));
-  });
-  const record = readInterfaceConsent(deps.dataDir, sessionId);
-  if (
-    !record ||
-    policy.approverUserId !== record.approverUserId ||
-    !policy.repositories.includes(record.repository)
-  )
-    throw new ConsentRejectedError("policy-changed", "Interface approval policy changed");
-  const actualSession = readSession(deps.dataDir, sessionId);
-  if (
-    !actualSession ||
-    actualSession.project !== record.projectId ||
-    actualSession.branch !== record.branch ||
-    workspaceIdOf(actualSession) !== record.authority ||
-    (await readCurrentBranch(actualSession.worktreePath)) !== record.branch
-  )
-    throw new ConsentRejectedError("task-changed", "Interface approval task changed");
-  const relocated = readSession(deps.dataDir, sessionId);
-  if (
-    !relocated ||
-    relocated.project !== record.projectId ||
-    relocated.branch !== record.branch ||
-    workspaceIdOf(relocated) !== record.authority
-  )
-    throw new ConsentRejectedError("task-changed", "Interface approval task changed");
-  const validatedPath = relocated.worktreePath;
-  if (validatedPath !== actualSession.worktreePath) {
-    const [branch, repository] = await Promise.all([
-      readCurrentBranch(validatedPath),
-      repositoryOf(validatedPath),
-    ]);
-    if (branch !== record.branch || repository !== record.repository)
-      throw new ConsentRejectedError("task-changed", "Interface approval task changed");
+const NUMBERED_REPLY = /^\s*\d+(\s*[,\s]\s*\d+)*\s*$/;
+
+/**
+ * A typed reply as an answer to the current question: numbers in 1..n pick
+ * options (several on a multiSelect question, exactly one on a single-choice
+ * one); anything else is free text.
+ */
+export function typedRequestAnswer(
+  request: NonNullable<SourceSessionListItem["request"]>,
+  text: string,
+): RequestAnswer {
+  const base = { requestId: request.id, questionIndex: request.questionIndex };
+  const numbers = NUMBERED_REPLY.test(text) ? (text.match(/\d+/g) ?? []).map(Number) : [];
+  const values = numbers.map((number) => request.optionValues[number - 1]);
+  if (numbers.length > 0 && values.every((value): value is string => value !== undefined)) {
+    if (request.multiSelect) return { ...base, kind: "options", values: [...new Set(values)] };
+    const [value] = values;
+    if (values.length === 1 && value !== undefined) return { ...base, kind: "option", value };
   }
-  const active = findTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
-  const current = readInterfaceConsent(deps.dataDir, sessionId);
-  const currentSession = readSession(deps.dataDir, sessionId);
-  if (
-    !conversationIsCurrent(deps, sessionId, conversation) ||
-    !active?.interfaceConsent ||
-    !current ||
-    current.generation !== record.generation ||
-    current.challenge !== record.challenge ||
-    current.authority !== record.authority ||
-    !currentSession ||
-    currentSession.project !== record.projectId ||
-    currentSession.branch !== record.branch ||
-    currentSession.worktreePath !== validatedPath ||
-    workspaceIdOf(currentSession) !== record.authority
-  )
-    throw new ConsentRejectedError("superseded", "Interface approval superseded");
-  return decideConsent(current, {
-    session: sessionId,
-    sourceId: deps.sourceId,
-    projectId: deps.projectId,
-    chatId,
-    actor,
-    challenge: active.interfaceConsent.challenge,
-    decision: active.interfaceConsent.decision,
-  });
+  return { ...base, kind: "text", text };
+}
+
+/**
+ * The daemon answer a request-bound choice gives, undefined for a plain
+ * `--button` choice, null for a retired Revoke button of an older offer.
+ */
+function requestAnswerOf(choice: TelegramChoice): RequestAnswer | null | undefined {
+  if (choice.interfaceConsent) {
+    const { challenge, decision } = choice.interfaceConsent;
+    return decision === "revoked" ? null : { kind: "consent_decision", challenge, decision };
+  }
+  if (choice.requestId !== undefined && choice.questionIndex !== undefined)
+    return {
+      kind: "option",
+      requestId: choice.requestId,
+      questionIndex: choice.questionIndex,
+      value: choice.value,
+    };
+  if (choice.menu)
+    return { kind: "menu", menuId: choice.menu.id, optionIndex: choice.menu.optionIndex };
+  return undefined;
 }
 
 async function handleTelegramText(
@@ -2260,6 +2257,96 @@ async function deliverRoutedPrompt(
     if (!current() || !conversationIsCurrent(deps, session.id, conversation)) return;
     if (!preparedTarget || preparedTarget.inactive) {
       await ctx.reply("Agent is not active. Message not delivered.");
+      return;
+    }
+  }
+  // A typed reply to a pending question answers its current question, through
+  // the daemon's one answer path, and takes down that question's keyboard.
+  // Moved to another question meanwhile, or a reply to another question's
+  // message, the user is pointed at the current one in the ack placeholder;
+  // with the request gone, it falls through as a message.
+  const answerText = text.trim();
+  if (
+    session.request &&
+    deps.answerRequest &&
+    answerText &&
+    answerText.length <= MAX_REQUEST_ANSWER_TEXT
+  ) {
+    const { request } = session;
+    const repliedTo = message.reply_to_message?.message_id;
+    const repliedQuestion =
+      repliedTo === undefined
+        ? null
+        : findTelegramMessageQuestion(
+            deps.dataDir,
+            deps.projectId,
+            deps.sourceId,
+            message.chat.id,
+            repliedTo,
+          );
+    const marker = `${request.id}:${request.questionIndex}`;
+    if (repliedQuestion !== null && repliedQuestion !== marker) {
+      if (current())
+        await editOrReply(
+          ctx,
+          message.chat.id,
+          ackMessageId,
+          `Answer Question ${request.questionIndex + 1}/${request.questionCount}`,
+        );
+      return;
+    }
+    let answered = false;
+    try {
+      await deps.answerRequest(session.id, typedRequestAnswer(session.request, answerText));
+      answered = true;
+    } catch (error) {
+      if (!(error instanceof RequestSupersededError)) {
+        if (current())
+          await ctx.reply(`Answer failed: ${redactedErrorText(deps, error)}. Send it again.`);
+        return;
+      }
+      if (error.reason === "index") {
+        const moved = (await findSession(deps, session.id))?.request;
+        if (moved?.id === session.request.id) {
+          if (current())
+            await editOrReply(
+              ctx,
+              message.chat.id,
+              ackMessageId,
+              `Answer Question ${moved.questionIndex + 1}/${moved.questionCount}`,
+            );
+          return;
+        }
+      }
+    }
+    // Delivered: a failed ack must never ask the user to resend.
+    if (answered) {
+      const keyboard =
+        request.multiSelect || request.optionValues.length === 0
+          ? undefined
+          : findTelegramQuestionMessages(
+              deps.dataDir,
+              deps.projectId,
+              deps.sourceId,
+              message.chat.id,
+              marker,
+            ).at(-1);
+      if (keyboard !== undefined && ctx.api)
+        await ctx.api
+          .editMessageReplyMarkup(message.chat.id, keyboard, {
+            reply_markup: { inline_keyboard: [] },
+          })
+          .catch((error: unknown) =>
+            deps.logger.warn?.(
+              `[source:${deps.projectId}/${deps.sourceId}] telegram answer keyboard retire failed: ${redactedErrorText(deps, error)}`,
+            ),
+          );
+      if (current())
+        await editOrReply(ctx, message.chat.id, ackMessageId, "Answer sent.").catch((error) =>
+          deps.logger.warn?.(
+            `[source:${deps.projectId}/${deps.sourceId}] telegram answer ack failed: ${redactedErrorText(deps, error)}`,
+          ),
+        );
       return;
     }
   }

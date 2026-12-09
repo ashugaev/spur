@@ -11,9 +11,8 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: reviewer App config with private `consent.approverUserId`; `v2/src/review-interface-consent.ts`.
-Approval Gate policy JSON requires CI run-name provenance from `.github/workflows/ci.yml`: `v2/src/review-gate.ts`.
-Approval writer variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/review-approval.yml`.
+`SPUR_REVIEW_APP_CONFIG`: reviewer App config; `repositories` scopes interface consent requests; `v2/src/review-interface-consent.ts`.
+Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
 
 ## Config registry
 
@@ -42,7 +41,7 @@ Full field-by-field shape: [spur.yaml.reference](../v2/spur.yaml.reference).
 
 ## selfDestruct, steps
 
-`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`.
+`selfDestruct.enabled: true` on a spawn injects a `spur-self-destruct` instruction after task completion; `conditions` default: every prompt objective done. `steps` sends "step N/total" plus the prompt. Pipeline events: `session.pipeline.step_sent`, `.completed`, `.errored`, `.stalled`, `.step_not_landed`.
 
 ## Desk groups
 
@@ -65,7 +64,8 @@ Failed inbound update from an allowed user answers `Message not delivered. Send 
 Recorded bot-message owners: 1000 per source, oldest evicted first — `v2/src/metadata.ts`.
 Pending button choices: 200 per source, oldest offers evicted first; session cleanup retires its choices — `v2/src/metadata.ts`.
 Assigned-topic placeholders: `Received. <label> is thinking...`, `is busy; your message is queued.`, `needs input in its terminal; your message is queued.`; next agent send edits placeholder; a reply with images deletes it after the text lands — `v2/src/event-sources/telegram.ts`, `v2/src/session-service.ts`, `v2/src/telegram-source-state.ts`.
-Queued Telegram sends suppress `is waiting.` notices and ToDo nudges — `v2/src/session-service.ts`.
+Agent status: topic name only, no message; a declared request posts its current question ("Question i/n" when several) with photos, numbered options and buttons (none for multi-select), an interface approval with Approve/Reject buttons; a click, a typed number list or typed text answers the current question; a click leaves "Selected: X", a typed answer takes the keyboard down; a reply to another question's message gets "Answer Question i/n" — `v2/src/session-service.ts`, `v2/src/event-sources/telegram.ts`.
+Queued Telegram sends suppress the waiting rename and ToDo nudges — `v2/src/session-service.ts`.
 Assigned-topic typing: delivered, unanswered messages while session works; 10 min cap — `v2/src/session-service.ts`.
 Agent Markdown: bold, strike, inline/fenced code, HTTP(S) links and headings render as HTML; Telegram parse rejection retries plain text — `v2/src/telegram-markdown.ts`, `v2/src/telegram-source-state.ts`.
 Forum topic names: status emoji, title, session id, agent; names capped at 128 UTF-16 units, title truncation preserves identity when it fits — `v2/src/session-service.ts`.

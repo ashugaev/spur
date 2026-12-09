@@ -679,14 +679,22 @@ function sendWindowMs(batch: SendBatch): number {
   return batch.interactive ? Math.min(idleWaitMs, INTERACTIVE_SEND_WINDOW_MS) : idleWaitMs;
 }
 
-function isDeliverableState(session: SessionView, windowMs: number): boolean {
+// An interactive (human) batch also reaches a live Codex MCP permission
+// dialog: delivery cancels the dialog first (dismissNativePrompt).
+function isDeliverableState(session: SessionView, windowMs: number, interactive: boolean): boolean {
   return (
     session.state === "stale" ||
     ((session.state === "waiting" ||
       session.state === "completed" ||
-      (session.state === "needs_input" && session.stateSource === "task_status")) &&
+      (session.state === "needs_input" &&
+        (session.stateSource === "task_status" ||
+          (interactive && dismissesNativePrompt(session))))) &&
       isIdleEnoughToReceive(session.lastActivityAt, windowMs))
   );
+}
+
+function dismissesNativePrompt(session: SessionView): boolean {
+  return session.state === "needs_input" && session.nativePrompt === "codex_mcp_permission";
 }
 
 // "stale" is deliberately never closed: a parked session has no live agent to
@@ -1284,6 +1292,9 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const delivery = deps.sessionService.deliver(submission.sessionId, submission.format(), {
         interrupt,
         sensitive: true,
+        ...(batch.batch.interactive && dismissesNativePrompt(session)
+          ? { dismissNativePrompt: true as const }
+          : {}),
         ...(isPrAlertEvent(batch.eventName)
           ? {
               allowDelivery,
@@ -1794,7 +1805,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     }
 
     if (dropWrongPrAlertTarget(queueKey, batch, session)) return;
-    const deliverable = isDeliverableState(session, sendWindowMs(batch.batch));
+    const deliverable = isDeliverableState(
+      session,
+      sendWindowMs(batch.batch),
+      batch.batch.interactive,
+    );
     if (batch.eventName.endsWith(":ci_failed")) {
       const trigger = deps.config.projects[batch.projectId]?.triggers[batch.triggerId];
       const interrupt =

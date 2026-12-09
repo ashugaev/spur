@@ -45,6 +45,7 @@ import {
   writeReviewSourceSnapshot,
   readTelegramBindings,
   retireTelegramLegacyState,
+  retireTelegramRequestChoices,
   readTelegramLastUpdateId,
   readTelegramChoices,
   readTelegramReplyTarget,
@@ -59,7 +60,9 @@ import {
   recordWorkItem,
   recordWorkItemLifecycle,
   findTelegramChoice,
+  findTelegramMessageQuestion,
   findTelegramMessageSession,
+  findTelegramQuestionMessages,
   recordTelegramMessages,
   takeTelegramChoice,
   writeTelegramOffer,
@@ -128,6 +131,36 @@ it("round-trips pending spawn ownership and rejects stale checkpoints and malfor
     state: "pending",
     spawnWorkId: "work",
   });
+});
+
+it("round-trips the pipeline stepNotLanded state", async () => {
+  const dataDir = await newDataDir();
+  const stepNotLanded = {
+    attempts: 3,
+    since: "2026-12-07T10:00:00.000Z",
+    fingerprint: "abc123",
+    signalAtMiss: true,
+  };
+  const session: SessionRecord = {
+    id: "api-1",
+    project: "api",
+    agent: "claude",
+    prompt: "ship the task",
+    branch: "api-1",
+    worktree: false,
+    worktreePath: "/tmp/spur-worktrees/api/api-1",
+    tmuxSession: "api-1",
+    launchCommand: "claude",
+    status: "running",
+    createdAt: "2026-12-07T09:00:00.000Z",
+    updatedAt: "2026-12-07T10:00:00.000Z",
+    pipeline: { steps: ["research", "test"], nextStepIndex: 1, status: "running", stepNotLanded },
+  };
+
+  writeSession(dataDir, session);
+
+  expect(readSession(dataDir, "api-1")?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
+  expect(listSessions(dataDir)[0]?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
 });
 
 afterEach(async () => {
@@ -802,6 +835,57 @@ describe("telegram source state", () => {
     writeTelegramOffer(dataDir, "api", "tg", offerOf([], "api-1", -1001, true));
 
     expect(readTelegramChoices(dataDir, "api", "tg")).toHaveLength(0);
+  });
+
+  it("retires one question's choices of a request, then the rest", async () => {
+    const dataDir = await newDataDir();
+    writeTelegramOffer(
+      dataDir,
+      "api",
+      "tg",
+      offerOf([
+        choice({ token: "q0", requestId: "r1", questionIndex: 0 }),
+        choice({ token: "q1", requestId: "r1", questionIndex: 1 }),
+        choice({ token: "other", requestId: "r2", questionIndex: 0 }),
+        choice({ token: "unindexed", requestId: "r1" }),
+      ]),
+    );
+    const tokens = () => readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token);
+    expect(tokens()).toEqual(["q0", "q1", "other"]);
+
+    retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1", 0);
+    expect(tokens()).toEqual(["q1", "other"]);
+    retireTelegramRequestChoices(dataDir, "api", "tg", "api-1", "r1");
+    expect(tokens()).toEqual(["other"]);
+  });
+
+  it("finds the messages that posted a declared question", async () => {
+    const dataDir = await newDataDir();
+    recordTelegramMessages(dataDir, "api", "tg", { sessionId: "api-1", chatId: 1 }, [9]);
+    recordTelegramMessages(
+      dataDir,
+      "api",
+      "tg",
+      { sessionId: "api-1", chatId: 1, question: "r1:0" },
+      [10, 11],
+    );
+    expect(findTelegramQuestionMessages(dataDir, "api", "tg", 1, "r1:0")).toEqual([10, 11]);
+    expect(findTelegramMessageQuestion(dataDir, "api", "tg", 1, 11)).toBe("r1:0");
+    expect(findTelegramMessageQuestion(dataDir, "api", "tg", 1, 9)).toBeNull();
+    expect(findTelegramMessageQuestion(dataDir, "api", "tg", 2, 11)).toBeNull();
+  });
+
+  it("keeps the last posted question marker on the reply target", async () => {
+    const dataDir = await newDataDir();
+    const target = {
+      sessionId: "api-1",
+      projectId: "api",
+      sourceId: "tg",
+      chatId: 1,
+      lastPostedQuestion: "r1:1",
+    };
+    writeTelegramReplyTarget(dataDir, target);
+    expect(readTelegramReplyTarget(dataDir, "api-1")).toMatchObject(target);
   });
 
   it("keeps a pending interface approval through later replies of the session", async () => {

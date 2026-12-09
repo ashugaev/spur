@@ -1,6 +1,7 @@
 import type { HostMemory } from "./host-memory.js";
 import type { CursorPersistedSubmitBaseline } from "./agents/cursor-submit-ack.js";
 import type { AuthSession } from "./auth-proxy.js";
+import type { QuestionRequest, RequestQuestion, SessionRequestView } from "./session-request.js";
 
 export type AgentName = "claude" | "codex" | "cursor" | "opencode";
 export const SPUR_DAEMON_API_VERSION = 3;
@@ -52,17 +53,26 @@ export interface TaskStatusDeclaration {
   revision: number;
   agentLaunchId: string;
   updatedAt: string;
+  /** Present only with state needs_input. */
+  request?: QuestionRequest;
+  /** Challenge of the interface consent this needs_input declaration requested. */
+  consentChallenge?: string;
 }
 
 export interface TaskStatusView {
   revision: number;
   state?: TaskStatusDeclaration["state"];
+  request?: QuestionRequest;
 }
 
 export interface TaskStatusRequest {
   state: TaskStatusDeclaration["state"] | "clear";
   revision: number;
   agentLaunchId: string;
+  /** Ordered questions of one request; images are artifact-relative ids. */
+  questions?: RequestQuestion[];
+  /** Interface manifest: the one question becomes an Approve/Reject interface consent request. */
+  interfaceManifest?: unknown;
 }
 
 export interface SessionStateTransition {
@@ -501,7 +511,14 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
+  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
+  /** Declared request id; a click answers question `questionIndex` with `value`. */
+  requestId?: string;
+  /** Present with requestId: the question of the request this choice answers. */
+  questionIndex?: number;
+  /** Claude menu; a click selects `optionIndex`. */
+  menu?: { id: string; optionIndex: number };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */
@@ -509,6 +526,8 @@ export interface TelegramMessageOwner {
   chatId: number;
   messageId: number;
   sessionId: string;
+  /** "<requestId>:<questionIndex>" when the message posted a declared question. */
+  question?: string;
 }
 
 export interface TelegramReplyTarget extends TelegramBinding {
@@ -517,6 +536,8 @@ export interface TelegramReplyTarget extends TelegramBinding {
   statusMessageId?: number;
   /** Last forum-topic name applied for this session; a rename happens only when the computed name differs. */
   topicName?: string;
+  /** "<requestId>:<questionIndex>" of the last declared question posted; claimed before the send. */
+  lastPostedQuestion?: string;
   lastInboundAt?: string;
   lastReplyAt?: string;
   updatedAt: string;
@@ -670,6 +691,8 @@ export interface ReviewSignal {
   changeKey?: string;
   /** Occurrence identity: joins the snapshot diff and the retry fingerprint. */
   revision?: string;
+  /** Review comment in a resolved thread: a root never fires, a reply only when new to the snapshot. */
+  resolvedThread?: "root" | "reply";
   /** Head commit and failing check names of a ci_failed signal. */
   ciRun?: { head: string; checks: string[] };
 }
@@ -1224,11 +1247,23 @@ export interface AppConfig {
 // must never treat it as a candidate regardless of age.
 export type SessionGcStatus = "completed" | "killed" | "stopped";
 
+/** Consecutive pipeline step pastes that did not reach the agent composer. */
+export interface SessionPipelineStepNotLanded {
+  attempts: number;
+  /** ISO time of the first miss in the streak. */
+  since: string;
+  /** Hash of the pane's bottom rows after the last pasted miss. */
+  fingerprint: string;
+  /** The step text or a paste placeholder was already visible at that miss. */
+  signalAtMiss: boolean;
+}
+
 export interface SessionPipelineState {
   steps: string[];
   nextStepIndex: number;
   awaitingStepIndex?: number;
   nextStepNotBefore?: string;
+  stepNotLanded?: SessionPipelineStepNotLanded;
   status: SessionPipelineStatus;
   error?: string;
 }
@@ -1597,13 +1632,20 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "pipeline"
 > {
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
+  pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  /** Pending question, Claude menu or interface consent the session waits on. */
+  request?: SessionRequestView;
+  /** Detected native dialog a human message cancels before delivery. */
+  nativePrompt?: "codex_mcp_permission";
   stateHistory?: SessionStateTransition[];
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
@@ -1676,6 +1718,8 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  request?: SessionRequestView;
+  nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
   slots?: SessionSlots;
@@ -1892,7 +1936,6 @@ export interface SourceReplyButton {
 export interface SourceReplyRequest {
   message: string;
   buttons?: SourceReplyButton[];
-  requestInterfaceApproval?: unknown;
   images?: SendMessageAttachment[];
 }
 
