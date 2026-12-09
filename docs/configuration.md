@@ -89,7 +89,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `authRotation.autoRotateOnRateLimit` (`true`, instance only): seeds new provider pools; existing pool choices persist independently; a pool with no ready account launches with host authorization; `v2/src/config.ts`, `v2/src/auth-accounts.ts`.
 - `authRotation.{cooldownMinutes 60, maxRotationsPerEpisode 2}` (non-negative integers, instance only): shared account cooldown and session episode limits; `v2/src/config.ts`, `v2/src/auth-proxy.ts`.
 - `authRotation.switchAuth` (`false`, instance only): legacy Claude session-switch UI only; managed switching stays available; `v2/src/session-service.ts`, [accounts](claude-accounts.md).
-- `authRotation.leaseUrl` (unset, instance only, `http://127.0.0.1:<port>` only): Codex sessions lease Auto from that daemon's pool via [`POST /auth-leases`](daemon-api.md); needs a daemon started by the isolated owner (`owner.sock` beside its config), else lender `400`; explicit account `400`; failed lease: new spawn launches with host authorization, restore fails; no `Account changed. Continue.` ping, shown effective account can lag lender rotation; Claude unaffected; `v2/src/auth-lease.ts`.
+- `authRotation.leaseUrl` (unset, instance only, `http://127.0.0.1:<port>` only): lease accounts from that daemon's pool; needs a daemon started by the isolated owner; [leased sessions](claude-accounts.md#per-session-switch); `v2/src/auth-lease.ts`.
 - `diskRetention.warnFreeGb` (`10`, instance only, drives `doctor`'s `home-disk-headroom`).
 - `rateLimitReactivation.afterHours` (`0`, instance only).
 - `staleAfterMinutes` (`720`, instance/per-project). See [Stale mode](#stale-mode).

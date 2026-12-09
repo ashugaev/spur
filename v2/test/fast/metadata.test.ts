@@ -160,6 +160,42 @@ it("round-trips the pipeline stepNotLanded state", async () => {
   expect(listSessions(dataDir)[0]?.pipeline?.stepNotLanded).toEqual(stepNotLanded);
 });
 
+it("round-trips a leased auth binding's leaseUrl and still loads one without it", async () => {
+  const dataDir = await newDataDir();
+  const auth = {
+    sessionId: "api-1",
+    provider: "codex" as const,
+    mode: "auto" as const,
+    accountId: null,
+    effectiveAccountId: "host-primary",
+    generation: 1,
+  };
+  const session = (id: string, leaseUrl?: string): SessionRecord => ({
+    id,
+    project: "api",
+    agent: "codex",
+    prompt: "ship the task",
+    branch: id,
+    worktree: false,
+    worktreePath: `/tmp/spur-worktrees/api/${id}`,
+    tmuxSession: id,
+    launchCommand: "codex",
+    status: "running",
+    createdAt: "2026-12-07T09:00:00.000Z",
+    updatedAt: "2026-12-07T10:00:00.000Z",
+    auth: { ...auth, sessionId: id, ...(leaseUrl ? { leaseUrl } : {}) },
+  });
+
+  writeSession(dataDir, session("api-1", "http://127.0.0.1:4320"));
+  writeSession(dataDir, session("api-2"));
+
+  expect(readSession(dataDir, "api-1")?.auth).toEqual({
+    ...auth,
+    leaseUrl: "http://127.0.0.1:4320",
+  });
+  expect(readSession(dataDir, "api-2")?.auth).toEqual({ ...auth, sessionId: "api-2" });
+});
+
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });

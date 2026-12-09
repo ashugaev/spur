@@ -42,10 +42,10 @@ Direct Claude sessions enter managed routing on explicit restore/respawn.
 Managed Codex resumes require a saved `spur_managed` provider; incompatible or unverifiable native identity refuses restore without replacing the session.
 Recover direct Codex histories with [`spur handoff <sessionId> --agent codex`](commands.md#list).
 Handoff to the same provider keeps a pinned profile; another provider, Auto, or a removed profile gives Auto.
-Leased Codex sessions ([`authRotation.leaseUrl`](configuration.md#field-reference)) use the lending daemon's pool; switch is refused; the lender refuses removing an account a live lease uses.
+Leased sessions ([`authRotation.leaseUrl`](configuration.md#field-reference)): Codex only, Auto from the lending daemon's pool; explicit account `400`; switch refused; failed lease launches a new spawn with host authorization, restore fails; shown effective account can lag lender rotation; the lender refuses removing an account a live lease uses.
 
 Managed routing preserves native session context and process identity during account changes.
-A session rate limited when its effective account changes gets one `Account changed. Continue.` ping; idle, working and leased Codex sessions get none.
+A session rate limited when its effective account changes gets one `Account changed. Continue.` ping; idle, working and leased sessions get none.
 Managed Claude links host `~/.claude` user config (`CLAUDE.md`, `settings.json`, skills, agents, commands, plugins, hooks, output styles) and user MCP servers; never host credentials. Host `settings.json` with `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` or auth/endpoint env (`ANTHROPIC_*` except `*_MODEL`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_SKIP_*_AUTH`, `CLAUDE_CODE_OAUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`) becomes a private copy without those keys.
 User MCP servers and that settings copy live in owner-only (0600) files under the session tool dir; complete or kill removes them, restore writes them again.
 Codex uses Responses HTTP streaming; provider credentials stay with the local proxy.
