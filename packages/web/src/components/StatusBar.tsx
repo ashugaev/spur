@@ -9,8 +9,9 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryState } from "@tanstack/react-query";
 import {
   ActivityIcon,
   GithubIcon,
@@ -99,22 +100,29 @@ function useResourceMetrics(): ResourceSnapshot {
   return data ?? { available: false };
 }
 
+/**
+ * Reads the Dashboard's ["sessions"] cache entry without observing the query: an
+ * observer here would replace the query's options with ones lacking a queryFn,
+ * and the next invalidate would fail with "Missing queryFn".
+ */
+function useSessionsCache(): QueryState<SpurSessionsResponse> | undefined {
+  const client = useQueryClient();
+  return useSyncExternalStore(
+    (onChange) => client.getQueryCache().subscribe(onChange),
+    () => client.getQueryState<SpurSessionsResponse>(["sessions"]),
+    () => undefined,
+  );
+}
+
 function useDaemonAlive(): boolean | undefined {
-  const { data, status, isError } = useQuery<SpurSessionsResponse>({
-    queryKey: ["sessions"],
-    queryFn: skipToken,
-  });
-  if (isError) return false;
-  if (status === "pending" && data === undefined) return undefined;
-  if (data === undefined) return undefined;
-  return data.daemonAlive !== false;
+  const state = useSessionsCache();
+  if (state?.status === "error") return false;
+  if (state?.data === undefined) return undefined;
+  return state.data.daemonAlive !== false;
 }
 
 function useReviewProvidersInUse(): Set<PlatformKind> {
-  const { data } = useQuery<SpurSessionsResponse>({
-    queryKey: ["sessions"],
-    queryFn: skipToken,
-  });
+  const data = useSessionsCache()?.data;
   return useMemo(() => {
     const providers = new Set<PlatformKind>();
     for (const session of data?.sessions ?? []) {

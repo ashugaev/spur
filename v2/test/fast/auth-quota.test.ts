@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,11 +41,13 @@ describe("AuthQuota", () => {
   let answer: (ids: string[]) => Promise<UsageEntry[]>;
 
   const onSaveError = vi.fn();
+  const onHeadroom = vi.fn();
   const create = (): AuthQuota =>
     new AuthQuota({
       dataDir,
       now: () => clock,
       onSaveError,
+      onHeadroom,
       fetchUsage: (ids) => {
         calls.push(ids);
         return answer(ids);
@@ -61,6 +63,7 @@ describe("AuthQuota", () => {
     clock = Date.parse("2026-11-16T12:00:00Z");
     calls = [];
     answer = (ids) => Promise.resolve(ids.map((id) => ok(id, claudeBody(10, 40))));
+    onHeadroom.mockReset().mockResolvedValue(true);
   });
   afterEach(() => rmSync(dataDir, { recursive: true, force: true }));
 
@@ -102,6 +105,110 @@ describe("AuthQuota", () => {
     quota.read([codex("c")]);
     await settle();
     expect(quota.read([codex("c")]).get("c")?.leftPercent).toBe(75);
+  });
+
+  it("reports headroom only for a cooled account whose every window has room left", async () => {
+    const codexBody = (primary: number, secondary: number): string =>
+      JSON.stringify({
+        plan_type: "prolite",
+        rate_limit: {
+          primary_window: { used_percent: primary, reset_at: 1_800_000_000 },
+          secondary_window: { used_percent: secondary, reset_at: 1_800_100_000 },
+        },
+      });
+    const bodies: Record<string, string> = {
+      reset: codexBody(0, 0),
+      exhausted: codexBody(20, 100),
+      uncooled: codexBody(0, 0),
+      credits: JSON.stringify({ plan_type: null, rate_limit: {}, credits: { has_credits: false } }),
+    };
+    answer = (ids) => Promise.resolve(ids.map((id) => ok(id, bodies[id] ?? "")));
+    const until = "2026-11-20T08:53:15Z";
+    const quota = create();
+    quota.read([
+      { ...codex("reset"), cooldownUntil: until },
+      { ...codex("exhausted"), cooldownUntil: until },
+      codex("uncooled"),
+      { ...codex("credits"), cooldownUntil: until },
+    ]);
+    await settle();
+    expect(onHeadroom.mock.calls).toEqual([["reset", "2026-11-16T12:00:00.000Z"]]);
+  });
+
+  describe("early cooldown clear budget", () => {
+    const resetSeconds = 1_800_000_000;
+    const codexBody = (resetAt: number): string =>
+      JSON.stringify({ rate_limit: { secondary_window: { used_percent: 0, reset_at: resetAt } } });
+    const cooled = { ...codex("c"), cooldownUntil: "2026-11-20T08:53:15Z" };
+    const refreshAt = async (quota: AuthQuota, at: number): Promise<void> => {
+      clock = at;
+      calls = [];
+      quota.read([cooled]);
+      await settle();
+    };
+    beforeEach(() => {
+      answer = (ids) => Promise.resolve(ids.map((id) => ok(id, codexBody(resetSeconds))));
+    });
+
+    it("clears once per window: a re-cool on the same window stays, even across a restart", async () => {
+      await refreshAt(create(), clock);
+      expect(onHeadroom).toHaveBeenCalledTimes(1);
+      // Provider rejects again; the next reads still show headroom, rolling the reset forward.
+      answer = (ids) => Promise.resolve(ids.map((id) => ok(id, codexBody(resetSeconds + 600))));
+      await refreshAt(create(), clock + 180_000);
+      await refreshAt(create(), clock + 180_000);
+      expect(onHeadroom).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears again once the window the last clear spent has reset", async () => {
+      const quota = create();
+      await refreshAt(quota, clock);
+      answer = (ids) => Promise.resolve(ids.map((id) => ok(id, codexBody(resetSeconds + 604_800))));
+      await refreshAt(quota, resetSeconds * 1000 + 1);
+      expect(onHeadroom).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps a spent budget across a failed usage read", async () => {
+      const quota = create();
+      await refreshAt(quota, clock);
+      const good = answer;
+      answer = () => Promise.reject(new Error("offline"));
+      await refreshAt(quota, clock + 180_000);
+      answer = good;
+      await refreshAt(quota, clock + 3_600_000);
+      expect(calls).toEqual([["c"]]);
+      expect(onHeadroom).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the budget when the proxy refuses the clear", async () => {
+      onHeadroom.mockResolvedValue(false);
+      const quota = create();
+      await refreshAt(quota, clock);
+      await refreshAt(quota, clock + 180_000);
+      expect(onHeadroom).toHaveBeenCalledTimes(2);
+    });
+
+    it("loads a cache written without the budget field", async () => {
+      writeFileSync(
+        join(dataDir, "auth-quota.json"),
+        JSON.stringify({
+          schema: 1,
+          entries: {
+            c: {
+              fetchedAt: "2026-11-16T11:59:00.000Z",
+              quota: { leftPercent: 0, resetsAt: null, windows: [] },
+              nextAt: 0,
+              failures: 0,
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const quota = create();
+      expect(quota.read([cooled]).get("c")?.fetchedAt).toBe("2026-11-16T11:59:00.000Z");
+      await settle();
+      expect(onHeadroom).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("chunks due accounts by 4 and runs chunks one after another", async () => {

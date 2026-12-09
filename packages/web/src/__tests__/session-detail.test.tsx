@@ -4019,6 +4019,163 @@ describe("SessionDetail voice input", () => {
     expect(await screen.findByText("Sent, agent hasn't confirmed yet")).toBeInTheDocument();
   });
 
+  describe("needs input request", () => {
+    const question = {
+      kind: "question" as const,
+      id: "q-1",
+      askedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+      questions: [
+        { question: "Ship CLI and daemon in one PR?", options: [], images: [] },
+        {
+          question: "Which timezone should invoice export use?",
+          options: [
+            { text: "Account timezone", value: "account" },
+            { text: "UTC", value: "utc" },
+          ],
+          images: [],
+        },
+      ],
+      answers: [{ kind: "text" as const, text: "One PR" }],
+      current: 1,
+    };
+
+    function mockRequestFetch(answerStatus: number) {
+      const posts: Array<{ url: string; body: unknown }> = [];
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(
+            JSON.stringify(sessionFixture({ state: "needs_input", request: question })),
+            { status: 200 },
+          );
+        }
+        if (url === "/api/sessions/api-a1/conversation") {
+          return new Response(JSON.stringify(conversationFixture()), { status: 200 });
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }), {
+            status: 200,
+          });
+        }
+        if (url === "/api/sessions/api-a1/answer" && init?.method === "POST") {
+          posts.push({ url, body: JSON.parse(String(init.body)) });
+          return new Response(
+            JSON.stringify(
+              answerStatus === 200 ? { ok: true } : { error: "Question already answered" },
+            ),
+            { status: answerStatus },
+          );
+        }
+        if (url === "/api/sessions/api-a1/send" && init?.method === "POST") {
+          posts.push({ url, body: JSON.parse(String(init.body)) });
+          return new Response(JSON.stringify(sessionFixture()), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      return posts;
+    }
+
+    it("shows the ask card above Message with waiting time, progress and the current prompt", async () => {
+      mockRequestFetch(200);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const card = await screen.findByRole("region", { name: "Agent questions" });
+      expect(within(card).getByText("Your turn")).toBeInTheDocument();
+      expect(within(card).getByText("waiting 3m")).toBeInTheDocument();
+      expect(within(card).getByText("2 of 2")).toBeInTheDocument();
+      expect(within(card).getByText(question.questions[1]!.question)).toBeInTheDocument();
+      expect(within(card).queryByRole("button", { name: "UTC" })).not.toBeInTheDocument();
+      const message = screen.getByRole("heading", { name: "Message" });
+      expect(card.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("Answer opens the ask modal; the last pick posts its index and shows Answers sent", async () => {
+      const posts = mockRequestFetch(200);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const card = await screen.findByRole("region", { name: "Agent questions" });
+      fireEvent.click(within(card).getByRole("button", { name: "Answer" }));
+      const dialog = await screen.findByRole("dialog", { name: "Questions from claude" });
+      fireEvent.click(within(dialog).getByRole("button", { name: /UTC/ }));
+
+      await waitFor(() =>
+        expect(posts).toEqual([
+          {
+            url: "/api/sessions/api-a1/answer",
+            body: { requestId: "q-1", questionIndex: 1, value: "utc" },
+          },
+        ]),
+      );
+      expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    it("composer Send now answers the pending question", async () => {
+      const posts = mockRequestFetch(200);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(textarea, { target: { value: "Use the account zone" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+
+      await waitFor(() =>
+        expect(posts).toEqual([
+          {
+            url: "/api/sessions/api-a1/answer",
+            body: { requestId: "q-1", questionIndex: 1, text: "Use the account zone" },
+          },
+        ]),
+      );
+      await waitFor(() => expect(textarea).toHaveValue(""));
+    });
+
+    it("composer keeps the text and sends nothing when the question was answered meanwhile", async () => {
+      const posts = mockRequestFetch(409);
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      const sessionLoads = () =>
+        vi.mocked(global.fetch).mock.calls.filter(([input]) => input === "/api/sessions/api-a1")
+          .length;
+      const loadsBefore = sessionLoads();
+      fireEvent.change(textarea, { target: { value: "Use UTC" } });
+      fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+
+      expect(
+        await screen.findByText("Question already answered from another source"),
+      ).toHaveAttribute("role", "alert");
+      await waitFor(() => expect(sessionLoads()).toBeGreaterThan(loadsBefore));
+      expect(posts.map((post) => post.url)).toEqual(["/api/sessions/api-a1/answer"]);
+      expect(textarea).toHaveValue("Use UTC");
+    });
+
+    it("detected needs input without a request shows the terminal hint only", async () => {
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") {
+          return new Response(JSON.stringify(sessionFixture({ state: "needs_input" })), {
+            status: 200,
+          });
+        }
+        if (url === "/api/sessions/api-a1/conversation") {
+          return new Response(JSON.stringify(conversationFixture()), { status: 200 });
+        }
+        if (url === "/api/runtime/voice") {
+          return new Response(JSON.stringify({ available: false, modelPath: "" }), {
+            status: 200,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      render(<SessionDetail sessionId="api-a1" />);
+
+      expect(await screen.findByText("Needs input in terminal")).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Agent questions" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Answer" })).not.toBeInTheDocument();
+    });
+  });
+
   it.each(["retry", "dismiss"] as const)(
     "shows a prompt the agent never confirmed and %s posts to the daemon",
     async (action) => {
@@ -5265,6 +5422,7 @@ describe("SessionDetail artifacts", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "Artifact preview shot.png" });
     expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByText(/^1\.2 KB · image · /)).toBeInTheDocument();
 
     expect(within(dialog).getByRole("link", { name: "Download shot.png" })).toHaveAttribute(
       "href",
@@ -5726,6 +5884,16 @@ describe("SessionDetail artifacts", () => {
       fireEvent.click(screen.getByRole("button", { name: `Preview ${name}` }));
       return screen.findByRole("dialog", { name: `Artifact preview ${name}` });
     }
+
+    it("shows the file size in the phone header, without kind and age", async () => {
+      mockPhoneSession(phoneArtifacts);
+      const dialog = await openPhoneArtifact("shot.png");
+
+      const size = within(dialog).getByText("1.2 KB");
+      expect(size).not.toHaveClass("hidden");
+      expect(size).toHaveClass("truncate");
+      expect(size).not.toHaveTextContent("image");
+    });
 
     it("navigates images by tap thirds, toggles the header on center tap, and shows a counter", async () => {
       mockPhoneSession(phoneArtifacts);
