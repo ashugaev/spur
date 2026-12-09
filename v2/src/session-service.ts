@@ -50,6 +50,7 @@ import {
   MAX_AUTH_LEASES,
   ownerAlive,
   readAuthLeaseStore,
+  withoutAuthLeases,
   writeAuthLeaseStore,
 } from "./auth-lease.js";
 import {
@@ -7919,8 +7920,7 @@ export class SessionService {
           accountId: null,
         });
       } catch (error) {
-        delete store.leases[leaseId];
-        writeAuthLeaseStore(this.config.dataDir, store);
+        writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, [leaseId]));
         throw error;
       }
       this.logEvent("auth.lease.issued", {
@@ -7942,8 +7942,7 @@ export class SessionService {
       const entry = store?.leases[leaseId];
       if (!store || !entry) return;
       await this.authProxy.revokeSession(leaseId);
-      delete store.leases[leaseId];
-      writeAuthLeaseStore(this.config.dataDir, store);
+      writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, [leaseId]));
       this.logEvent("auth.lease.released", {
         level: "info",
         message: `Released ${entry.provider} authorization lease`,
@@ -7962,7 +7961,7 @@ export class SessionService {
       .map((binding) => binding.sessionId)
       .filter((id) => AUTH_LEASE_ID_PATTERN.test(id) && !store.leases[id]);
     const dead = entries.filter((_entry, index) => owners[index] === "dead");
-    let changed = false;
+    const reaped: string[] = [];
     for (const leaseId of [...dead.map(([id]) => id), ...orphans]) {
       const entry = store.leases[leaseId];
       try {
@@ -7975,17 +7974,16 @@ export class SessionService {
         });
         continue;
       }
-      if (entry) {
-        delete store.leases[leaseId];
-        changed = true;
-      }
+      if (entry) reaped.push(leaseId);
       this.logEvent("auth.lease.reaped", {
         level: "info",
         message: "Revoked an authorization lease whose owner is gone",
         details: { leaseId, provider: "codex", ...(entry ? { ownerDir: entry.ownerDir } : {}) },
       });
     }
-    if (changed) writeAuthLeaseStore(this.config.dataDir, store);
+    if (reaped.length > 0) {
+      writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, reaped));
+    }
   }
 
   private readAuthorizationState(): Promise<AuthProxyState> {

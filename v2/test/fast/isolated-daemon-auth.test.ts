@@ -22,7 +22,7 @@ it("validates SPUR_ISOLATED_AUTH before any writer and passes --host-auth only f
   paths.push(path);
   const source = readFileSync(resolve("../scripts/spur-isolated-daemon.sh"), "utf8");
   const selector = slice(source, 'ISOLATED_AUTH="', "\nesac");
-  const writerCall = slice(source, "WRITE_INSTANCE_ARGS=(", '"${WRITE_INSTANCE_ARGS[@]}"');
+  const writerCall = slice(source, "WRITE_INSTANCE_ARGS=(", 'WRITE_INSTANCE_ARGS[@]}"');
   const calls = join(path, "calls.json");
   const writer = join(path, "writer.cjs");
   writeFileSync(

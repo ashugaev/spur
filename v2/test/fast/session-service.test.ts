@@ -23968,7 +23968,7 @@ describe("SessionService", () => {
           ([, event]) => event.event === "auth.lease.release_failed",
         );
         expect(failures).toHaveLength(1);
-        expect(failures[0]![1]).toMatchObject({ details: { leaseId: "lease_api-1" } });
+        expect(failures[0]?.[1]).toMatchObject({ details: { leaseId: "lease_api-1" } });
         service.dispose();
       });
 

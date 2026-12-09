@@ -72,6 +72,18 @@ export function writeAuthLeaseStore(dataDir: string, store: AuthLeaseStore): voi
   chmodSync(path, 0o600);
 }
 
+export function withoutAuthLeases(
+  store: AuthLeaseStore,
+  leaseIds: readonly string[],
+): AuthLeaseStore {
+  return {
+    ...store,
+    leases: Object.fromEntries(
+      Object.entries(store.leases).filter(([leaseId]) => !leaseIds.includes(leaseId)),
+    ),
+  };
+}
+
 /** Probes the isolated owner socket; only a refused or absent socket is dead. */
 export async function ownerAlive(ownerDir: string): Promise<"alive" | "dead" | "unknown"> {
   const path = join(ownerDir, "owner.sock");

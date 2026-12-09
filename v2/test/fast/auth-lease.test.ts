@@ -94,7 +94,7 @@ describe("AuthLease client", () => {
     const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
     const result = await lease.register("sp-1");
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0]!;
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
     expect(String(url)).toBe("http://127.0.0.1:4320/auth-leases");
     expect(init?.method).toBe("POST");
     expect(JSON.parse(String(init?.body))).toEqual({
@@ -136,8 +136,8 @@ describe("AuthLease client", () => {
     const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
     await expect(lease.register("sp-1")).rejects.toThrow("invalid registration");
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1]![1]?.method).toBe("DELETE");
-    expect(String(fetchMock.mock.calls[1]![0])).toBe(
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("DELETE");
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
       `http://127.0.0.1:4320/auth-leases/${lease.leaseIdFor("sp-1")}`,
     );
   });
@@ -159,7 +159,7 @@ describe("AuthLease client", () => {
     const fetchMock = vi.fn<typeof fetch>(async () => json(404, { error: "Not found" }));
     const lease = new AuthLease("http://127.0.0.1:4320", dataDir, configPath, fetchMock);
     await lease.revoke("sp-1");
-    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       `http://127.0.0.1:4320/auth-leases/${lease.leaseIdFor("sp-1")}`,
     );
     fetchMock.mockResolvedValueOnce(json(500, { error: "boom" }));
