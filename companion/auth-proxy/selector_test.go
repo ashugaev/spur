@@ -86,6 +86,26 @@ func TestStrictPinsAndUnknownScope(t *testing.T) {
 	}
 }
 
+// The SDK's stream path picks with provider "mixed"; the admitted session decides the provider.
+func TestMixedPickRoutesBySessionProvider(t *testing.T) {
+	r := testRouter(t)
+	bID := "account-b"
+	if _, err := r.register("session-b", codex, &bID, false); err != nil {
+		t.Fatal(err)
+	}
+	auths := []*coreauth.Auth{{ID: authFileID("account-a"), Provider: "codex"}, {ID: authFileID(bID), Provider: "codex"}}
+	got, err := r.Pick(context.Background(), "mixed", "fixture-model", testAdmission(t, r, "session-b"), auths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != auths[1] {
+		t.Fatalf("mixed pick: %+v", got)
+	}
+	if _, err := r.Pick(context.Background(), "claude", "fixture-model", testAdmission(t, r, "session-b"), auths); err == nil {
+		t.Fatal("other provider accepted")
+	}
+}
+
 func TestAutoStickyAcrossSuccessAndQuota(t *testing.T) {
 	r := testRouter(t)
 	if _, err := r.register("session-a", codex, nil, false); err != nil {

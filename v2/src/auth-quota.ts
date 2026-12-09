@@ -33,6 +33,8 @@ export interface AuthQuotaAccount {
   provider: "claude" | "codex";
   status: string;
   credential?: "oauth" | "api_key";
+  /** Active shared cooldown end as the proxy reported it when this read started. */
+  cooldownUntil?: string;
 }
 
 const QUOTA_FAILURE_KINDS = [
@@ -72,6 +74,8 @@ const entrySchema = z.object({
   nextAt: z.number(),
   failures: z.number().int().nonnegative(),
   error: z.enum(QUOTA_FAILURE_KINDS).optional(),
+  /** Reset (epoch ms) of the window an early cooldown clear spent; no second clear before it. */
+  clearedUntil: z.number().optional(),
 });
 const fileSchema = z.object({ schema: z.literal(1), entries: z.record(z.string(), entrySchema) });
 type Entry = z.infer<typeof entrySchema>;
@@ -114,6 +118,11 @@ export class AuthQuota {
       now: () => number;
       /** Called once per run of failed writes; the in-memory entries keep holding meanwhile. */
       onSaveError: (error: unknown) => void;
+      /**
+       * A read started at observedAt shows headroom in every window of an account the proxy holds in
+       * cooldown. Resolves whether the cooldown was cleared.
+       */
+      onHeadroom: (accountId: string, observedAt: string) => Promise<boolean>;
     },
   ) {}
 
@@ -202,25 +211,50 @@ export class AuthQuota {
     for (let index = 0; index < due.length; index += CHUNK) {
       const chunk = due.slice(index, index + CHUNK);
       let answers: UsageEntry[] | undefined;
+      const observedAt = new Date(this.options.now()).toISOString();
       try {
         answers = await this.options.fetchUsage(chunk.map((account) => account.id));
       } catch {
         // A rejected call counts as one error for every requested id.
       }
       for (const account of chunk) {
-        this.apply(
+        const quota = this.apply(
           account,
           answers?.find((answer) => answer.accountId === account.id),
         );
+        await this.clearCooldown(account, quota, observedAt);
       }
       this.save();
     }
   }
 
-  private apply(account: AuthQuotaAccount, answer: UsageEntry | undefined): void {
+  /**
+   * One early clear per cooled window: a provider still rejecting an account whose usage shows
+   * headroom re-cools it, and that cooldown stays until the window the clear spent resets.
+   */
+  private async clearCooldown(
+    account: AuthQuotaAccount,
+    quota: ReturnType<typeof quotaFromWindows>,
+    observedAt: string,
+  ): Promise<void> {
+    if (!quota || quota.leftPercent <= 0 || account.cooldownUntil === undefined) return;
+    const now = this.options.now();
+    const resetsAt = quota.resetsAt === null ? Number.NaN : Date.parse(quota.resetsAt);
+    const entry = this.load()[account.id];
+    if (!entry || !(resetsAt > now) || now < (entry.clearedUntil ?? 0)) return;
+    if (await this.options.onHeadroom(account.id, observedAt)) entry.clearedUntil = resetsAt;
+  }
+
+  /** Stores the answer; returns the quota a successful read parsed. */
+  private apply(
+    account: AuthQuotaAccount,
+    answer: UsageEntry | undefined,
+  ): ReturnType<typeof quotaFromWindows> {
     const entries = this.load();
     const now = this.options.now();
     const previous = entries[account.id];
+    const cleared =
+      previous?.clearedUntil === undefined ? {} : { clearedUntil: previous.clearedUntil };
     if (answer?.status === "ok" && answer.body !== undefined) {
       const windows = parseBody(account.provider, answer.body);
       if (windows) {
@@ -230,8 +264,9 @@ export class AuthQuota {
           ...(quota ? { quota } : {}),
           nextAt: now + CACHE_TTL_MS,
           failures: 0,
+          ...cleared,
         };
-        return;
+        return quota;
       }
     }
     const failures = (previous?.failures ?? 0) + 1;
@@ -245,6 +280,8 @@ export class AuthQuota {
       nextAt: now + holdSeconds * 1000,
       failures,
       error: failureKind(answer),
+      ...cleared,
     };
+    return undefined;
   }
 }
