@@ -4675,6 +4675,7 @@ export class SessionService {
           level: "warn",
           message: `Account quota cache failed: ${error instanceof Error ? error.message : String(error)}`,
         }),
+      onHeadroom: (accountId, observedAt) => this.clearStaleAuthCooldown(accountId, observedAt),
     });
     this.authAlerts = new AuthAlerts({
       dataDir: this.config.dataDir,
@@ -8095,6 +8096,42 @@ export class SessionService {
     }
   }
 
+  /** Reads quota while an account cools, so a lifted limit reopens it without a usage viewer open. */
+  private async refreshCooledAuthQuota(): Promise<void> {
+    try {
+      if (this.authAccounts.read().accounts.length === 0) return;
+      const { accounts } = await this.readAuthorizationState();
+      if (!accounts.some((account) => account.cooldownUntil !== undefined)) return;
+      await this.listAuthorizationAccounts(undefined, { quota: true });
+    } catch (error) {
+      this.logEvent("auth.quota.refresh_failed", {
+        level: "warn",
+        message: `Cooled account quota refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  /** A provider can lift a limit before the Retry-After its cooldown came from; usage headroom ends it. */
+  private async clearStaleAuthCooldown(accountId: string, observedAt: string): Promise<boolean> {
+    try {
+      if (!(await this.authProxy.clearCooldown(accountId, observedAt))) return false;
+      this.authSnapshot = undefined;
+      this.logEvent("auth.cooldown.cleared", {
+        level: "info",
+        message: "Ended an account cooldown early: its usage shows headroom",
+        details: { accountId, observedAt },
+      });
+      return true;
+    } catch (error) {
+      this.logEvent("auth.cooldown.clear_failed", {
+        level: "warn",
+        message: `Could not end an account cooldown: ${error instanceof Error ? error.message : String(error)}`,
+        details: { accountId },
+      });
+      return false;
+    }
+  }
+
   /** Persists a companion-reported effective-account change and logs it once. */
   private async recordAuthRotation(rotation: AuthRotation): Promise<void> {
     this.authSnapshot = undefined;
@@ -9327,6 +9364,7 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.refreshCooledAuthQuota();
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
   }
@@ -26932,6 +26970,7 @@ export class SessionService {
             provider: account.provider,
             status: account.status,
             ...(account.credential ? { credential: account.credential } : {}),
+            ...(account.cooldownUntil ? { cooldownUntil: account.cooldownUntil } : {}),
           })),
         )
       : undefined;
