@@ -91,6 +91,7 @@ ALWAYS-ON RULES
   Never modify code with scripts (`sed`, `awk`, codemods, `find -exec`, mass replace). Edit files one at a time, by hand, after reading the file's context.
   Do not write speculative hooks, placeholder branches, fallback flows, or future-only code. Delete code that is not part of current behavior.
   Keep one path per feature. Do not duplicate types, helpers, validation, constants, or cleanup logic.
+  Sources (Telegram, Slack, web UI, CLI): optional adapters. Ask, answer and approve flows work with no source configured. Every source answers through one daemon path, same semantics. Never gate a decision on one source.
   Apply defaults at the boundary. Fail fast in core logic. Limit fallback handling to cleanup around external tools and teardown paths.
   Do not write `catch (error) { throw error }` or other no-op wrappers.
   Prefer narrow types and explicit shapes. Use discriminated unions and validated objects, not index-signature bags. No `any` — `unknown` + type guards.

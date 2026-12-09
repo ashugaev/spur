@@ -57,6 +57,12 @@ const TELEGRAM_REPLY_SUFFIX = `
 
 Source: telegram. The requester only sees messages you send with:
 "$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"
+Ask questions with "$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "<question>" [--option <label[=value]>]...; repeat --question to batch them, answers arrive together as one message. Never use native question tools. Format with Markdown (**bold**, \`code\`, \`\`\` blocks, [text](url)), never HTML tags: they show literally.
+Your terminal output is invisible to them. Reply when you need input and when the task completes, with a short result summary.`;
+const LEGACY_TELEGRAM_REPLY_SUFFIX = `
+
+Source: telegram. The requester only sees messages you send with:
+"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"
 Offer choices with \`--button <label>\` or \`--button <label>=<value>\`, repeatable: "$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me". A click arrives as an ordinary user message carrying the value. Prefer buttons when the answer is one pick from a few options. Format with Markdown (**bold**, \`code\`, \`\`\` blocks, [text](url)), never HTML tags: they show literally.
 Your terminal output is invisible to them. Reply when you need input and when the task completes, with a short result summary.`;
 const BOOTSTRAP_PROMPT = `You are configuring a new Spur project named "Demo App".
@@ -139,6 +145,14 @@ Your terminal output is invisible to them. Reply when you need input and when th
 
     expect(
       parseSessionPromptView(makeSession({ prompt: `Fix payment retries${legacySuffix}` })).task,
+    ).toBe("Fix payment retries");
+  });
+
+  it("strips a stored wrapper carrying the previous choice-button middle line", () => {
+    expect(
+      parseSessionPromptView(
+        makeSession({ prompt: `Fix payment retries${LEGACY_TELEGRAM_REPLY_SUFFIX}` }),
+      ).task,
     ).toBe("Fix payment retries");
   });
 
