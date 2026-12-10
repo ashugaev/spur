@@ -3,7 +3,10 @@
 import { useQuery } from "@tanstack/react-query";
 import type { SpurTagDefinition } from "@/lib/types";
 
-const tagCatalogQueryKey = ["tag-catalog"] as const;
+export const tagCatalogQueryKey = ["tag-catalog"] as const;
+
+// A failed load leaves every tag grey; retry on this cadence until it succeeds.
+const TAG_CATALOG_ERROR_REFETCH_MS = 15_000;
 
 function isTagDefinition(value: unknown): value is SpurTagDefinition {
   if (typeof value !== "object" || value === null) return false;
@@ -32,6 +35,8 @@ export function useTagCatalog(): SpurTagDefinition[] {
     queryKey: tagCatalogQueryKey,
     queryFn: fetchTagCatalog,
     staleTime: 60_000,
+    refetchInterval: (query) =>
+      query.state.status === "error" ? TAG_CATALOG_ERROR_REFETCH_MS : false,
   });
   return data ?? [];
 }
