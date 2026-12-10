@@ -211,7 +211,7 @@ const project = field("configPath", "string", "Nonblank project configuration pa
 const cronJobIdentity = [
   field("project", "string", "Existing project ID.", true),
   field("source", "string", "Existing Cron source ID.", true),
-  field("trigger", "string", "Existing spawn trigger bound to the source.", true),
+  field("trigger", "string", "Bound spawn trigger ID. Omit for source settings.", false),
 ];
 const cronJobValidation: readonly ContractResponse[] = [
   {
@@ -225,10 +225,11 @@ const cronJobUpdate: ContractBody = {
   ...body("CronJobEditUpdate", [
     field("revision", "string", "64 lowercase SHA256 hex characters from the disk draft.", true),
     field("schedule", "string", "Cron schedule shared by all triggers on this source.", true),
+    field("enabled", "boolean", "Enable the cron source. Omission preserves its disk value."),
     field(
       "blocks",
       "CronJobEditBlock[]",
-      "Existing block order/count; all properties required; null clears an override.",
+      "Empty for source settings. For spawn triggers, keep block order/count; null clears an override.",
       true,
     ),
   ]),
@@ -842,7 +843,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "list_cron_jobs",
     "GET",
     "/projects/cron",
-    "List loaded cron sources, bound triggers, owner-file drift and last observed events.",
+    "List cron sources with enabled state, bound triggers, owner-file drift and last observed events.",
     {
       query: [field("project", "string", "Project id; omit for all projects.", false)],
       examples: [{}, { query: { project: "example-project" } }],
@@ -853,12 +854,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_cron_job_draft",
     "GET",
     "/projects/cron/edit",
-    "Read the selected Cron spawn job's raw YAML draft and revision.",
+    "Read the cron source settings and optional spawn settings from YAML.",
     {
       query: cronJobIdentity,
-      examples: [{ query: { project: "example-project", source: "nightly", trigger: "audit" } }],
+      examples: [
+        { query: { project: "example-project", source: "nightly", trigger: "audit" } },
+        { query: { project: "example-project", source: "nightly" } },
+      ],
       response:
-        "CronJobEditDraft; selected disk values, owner, revision and shared-source trigger IDs.",
+        "CronJobEditDraft; disk values including enabled, owner, revision and shared-source trigger IDs.",
       source: "v2/src/cron-job-editor.ts",
       extraResponses: cronJobValidation,
     },
@@ -867,7 +871,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "save_cron_job_draft",
     "PATCH",
     "/projects/cron/edit",
-    "Save validated Cron spawn settings to YAML and reload daemon automation.",
+    "Save cron source settings and optional spawn settings to YAML and reload automation.",
     {
       query: cronJobIdentity,
       body: cronJobUpdate,
@@ -887,9 +891,17 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
             ],
           },
         },
+        {
+          query: { project: "example-project", source: "nightly" },
+          body: {
+            revision: "a".repeat(64),
+            schedule: "0 4 * * *",
+            enabled: false,
+            blocks: [],
+          },
+        },
       ],
-      response:
-        'CronJobEditResult; saved:true, activation:"applied"|"failed"; reloads automation, restarts all sources.',
+      response: 'CronJobEditResult; saved:true, activation:"applied"|"failed"; reloads automation.',
       source: "v2/src/cron-job-editor.ts",
       extraResponses: cronJobValidation,
     },
