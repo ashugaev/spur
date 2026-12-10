@@ -358,7 +358,8 @@ async function shouldClaimWorkItemSpawn(
   // completed, by its missing blocks.
   const live: { record: SessionRecord; view: SessionView }[] = [];
   const completed: SessionRecord[] = [];
-  for (const record of sessionsBoundToPr(dataDir, projectId, workItemData)) {
+  const bound = sessionsBoundToPr(dataDir, projectId, workItemData);
+  for (const record of bound) {
     let view: SessionView;
     try {
       view = await service.get(record.id);
@@ -419,13 +420,12 @@ async function shouldClaimWorkItemSpawn(
       }
     }
     // A completed own member satisfies its block: seeded, never respawned, never the anchor.
-    // Desk: only through a validated live root, in its workspace. Non-desk: only from the
-    // spawn occurrence of the lifecycle owner; without an identifiable owner, none count.
+    // Desk with a live root: only members in the root's workspace. Otherwise (non-desk, or a
+    // desk with no live member): only from the lifecycle owner's spawn occurrence; without an
+    // identifiable owner, none count. The first missing block then anchors a fresh desk.
     const ownerRecord =
       existing.state === "running"
-        ? [...live.map(({ record }) => record), ...completed].find(
-            (record) => record.id === existing.sessionId,
-          )
+        ? bound.find((record) => record.id === existing.sessionId)
         : undefined;
     const ownerWorkId = parseTriggerBirth(ownerRecord?.triggerBirthKey)?.workId;
     const seededCompleted: SessionRecord[] = [];
@@ -433,9 +433,10 @@ async function shouldClaimWorkItemSpawn(
       const block = ownBlock(record);
       if (block === undefined || seed.has(block)) continue;
       if (
-        deskGroup
-          ? !root || workspaceIdOf(record) !== root.record.id
-          : ownerWorkId === undefined ||
+        root
+          ? workspaceIdOf(record) !== root.record.id
+          : (deskGroup && live.length > 0) ||
+            ownerWorkId === undefined ||
             parseTriggerBirth(record.triggerBirthKey)?.workId !== ownerWorkId
       )
         continue;
@@ -462,7 +463,7 @@ async function shouldClaimWorkItemSpawn(
       );
       return { kind: "suppressed", reason: "owner_completed", ownerSessionId: owner };
     }
-    if (deskGroup && seed.size > 0) {
+    if (deskGroup && live.length > 0) {
       if (!root) return { kind: "suppressed", reason: "desk_anchor_not_ready" };
       anchorSessionId = root.record.id;
     }
