@@ -28,6 +28,7 @@ import {
   accountLines,
   authProviderName,
   postAuthJson,
+  quotaText,
   useAuthAccounts,
 } from "@/lib/auth-accounts";
 import type { AuthAccountSummary, AuthPool, AuthProvider } from "@/lib/types";
@@ -222,6 +223,7 @@ function ProviderSection({
         <ul className="flex flex-col">
           {accounts.map((account) => {
             const lines = accountLines(account);
+            const quota = quotaText(account);
             const inUse = account.id === defaultId && account.status === "ready";
             const confirming = confirmRemoveId === account.id;
             const removing = removeMutation.isPending && removeMutation.variables === account.id;
@@ -287,12 +289,34 @@ function ProviderSection({
                   >
                     {lines.primary}
                   </span>
-                  {lines.secondary ? (
+                  {lines.secondary || quota ? (
                     <span
-                      className="truncate text-[var(--color-text-secondary)]"
-                      title={lines.secondary}
+                      className="flex min-w-0 items-baseline gap-1 text-[var(--color-text-secondary)]"
+                      data-testid={`auth-account-meta-${account.id}`}
                     >
-                      {lines.secondary}
+                      {lines.secondary ? (
+                        <span className="truncate" title={lines.secondary}>
+                          {lines.secondary}
+                        </span>
+                      ) : null}
+                      {quota ? (
+                        <>
+                          {lines.secondary ? <span aria-hidden="true">·</span> : null}
+                          <span
+                            className={`shrink-0 whitespace-nowrap ${
+                              account.limited || quota.limited
+                                ? "text-[var(--color-status-attention)]"
+                                : ""
+                            }`}
+                            data-testid={`auth-account-quota-${account.id}`}
+                            title={
+                              [quota.resets, quota.title].filter(Boolean).join("\n") || undefined
+                            }
+                          >
+                            {quota.left}
+                          </span>
+                        </>
+                      ) : null}
                     </span>
                   ) : null}
                 </span>

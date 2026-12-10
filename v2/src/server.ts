@@ -12,7 +12,11 @@ import {
 } from "./session-lifecycle.js";
 import { parseAgentName } from "./agents/index.js";
 import { z } from "zod";
-import { AuthorizationError, authProviderSchema } from "./auth-accounts.js";
+import {
+  AuthorizationCooldownError,
+  AuthorizationError,
+  authProviderSchema,
+} from "./auth-accounts.js";
 import { authLoginMethodSchema } from "./auth-proxy.js";
 import { agentPaneChildFallbackEnabled } from "./agents/executable.js";
 import {
@@ -785,14 +789,38 @@ export function parseRestoreSessionRequest(raw: unknown): RestoreSessionRequest 
   if (!isRecord(raw)) {
     return {};
   }
+  if (hasInvalidForceQuota(raw)) throw new Error("forceQuota must be a boolean");
   const operationId = parseLifecycleOperationId(raw["operationId"]);
   return {
     ...(operationId ? { operationId } : {}),
     ...(raw["restart"] === true ? { restart: true } : {}),
     ...(raw["force"] === true ? { force: true } : {}),
     ...(raw["overrideTokenBudget"] === true ? { overrideTokenBudget: true } : {}),
+    ...(raw["forceQuota"] === true ? { forceQuota: true } : {}),
   };
 }
+
+/** forceQuota is a human override: an agent caller (MCP origin or caller-session header) is refused. */
+function agentForcesQuota(
+  body: unknown,
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): boolean {
+  return isAgentCaller(origin, callerHeader) && isRecord(body) && body["forceQuota"] === true;
+}
+
+function hasInvalidForceQuota(body: unknown): boolean {
+  return isRecord(body) && body.forceQuota !== undefined && typeof body.forceQuota !== "boolean";
+}
+
+function isAgentCaller(
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): boolean {
+  return origin === "mcp" || callerHeader !== undefined;
+}
+
+const AGENT_QUOTA_OVERRIDE_ERROR = "Agent session cannot override a usage limit";
 
 // Bounds the wait for a trigger controller to drain its in-flight deliveries. Returns
 // normally whether stop() completed, overran the timeout, or rejected — teardown is
@@ -1567,6 +1595,24 @@ export async function startServer(
           response,
           200,
           await service.startAuthorizationLogin(managedLoginId, body.data.method),
+        );
+        return;
+      }
+      const clearLimitAccountId = path.match(/^\/auth-accounts\/([^/]+)\/clear-limit$/)?.[1];
+      if (method === "POST" && clearLimitAccountId) {
+        if (isAgentCaller(origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
+        const body = z
+          .object({})
+          .strict()
+          .safeParse(await readJsonBody(request));
+        if (!body.success) throw new AuthorizationError("Clear-limit body must be {}", 400);
+        sendJson(
+          response,
+          200,
+          await service.clearAuthorizationAccountLimit(decodeURIComponent(clearLimitAccountId)),
         );
         return;
       }
@@ -2500,6 +2546,14 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         sendJson(
           response,
           201,
@@ -2510,6 +2564,14 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         sendJson(
           response,
           201,
@@ -2534,13 +2596,21 @@ export async function startServer(
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
         const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         const human =
           (origin === "cli" || origin === "ui") &&
           request.headers["x-spur-caller-session"] === undefined;
         sendJson(
           response,
           200,
-          await service.send(sendSessionId, body, human ? { human: true } : undefined),
+          await service.sendFromRequest(sendSessionId, body, human ? { human: true } : undefined),
         );
         return;
       }
@@ -2928,6 +2998,10 @@ export async function startServer(
           );
           return;
         }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         const controller = new AbortController();
         const abort = (): void => controller.abort();
         const close = (): void => {
@@ -2960,6 +3034,10 @@ export async function startServer(
           );
           return;
         }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         sendJson(response, 200, await service.reopen(reopenSessionId, body));
         return;
       }
@@ -2986,6 +3064,14 @@ export async function startServer(
       const respawnSessionId = path.match(/^\/sessions\/([^/]+)\/respawn$/)?.[1];
       if (method === "POST" && respawnSessionId) {
         const body = await readJsonBody<RespawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         const respawned = await service.respawn(respawnSessionId, body);
         sendJson(response, 200, respawned);
         const terminateSessionId = body.terminateSessionId?.trim();
@@ -3418,6 +3504,14 @@ export async function startServer(
         });
         return;
       }
+      if (error instanceof AuthorizationCooldownError || error instanceof SessionRateLimitedError) {
+        failRequest(response, error.statusCode, message, {
+          method,
+          path,
+          payload: error.payload,
+        });
+        return;
+      }
       if (
         error instanceof AuthorizationError ||
         error instanceof AgentReasoningEffortError ||
@@ -3434,7 +3528,6 @@ export async function startServer(
         error instanceof WakeTargetMissingError ||
         error instanceof WakeDispatchConflictError ||
         error instanceof SessionAdmissionDeniedError ||
-        error instanceof SessionRateLimitedError ||
         error instanceof SessionNotReopenableError ||
         error instanceof QueueDeliveryInFlightError ||
         error instanceof AgentExitedBeforeSendError ||
