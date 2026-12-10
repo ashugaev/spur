@@ -637,18 +637,31 @@ describe("full-view list cache", () => {
     expect(enrich.ids).toContain("idle");
   });
 
-  it("reports a running row's probe failure as an error row", async () => {
+  it("keeps a running row's last known state on one probe failure and reports an error row on the third", async () => {
     metadata.writeSession(TEST_DATA_DIR, record({ id: "run" }));
     metadata.writeSession(TEST_DATA_DIR, stopped("idle"));
     const internals = sessionServiceInternals(service);
     const original = internals.readRuntimeSnapshot.bind(internals);
-    vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation((session, ...rest) => {
-      if (session.id === "run") return Promise.reject(new Error("tmux unavailable"));
-      return original(session, ...rest);
-    });
-    const run = (await service.list()).find((view) => view.id === "run");
-    expect(run).toMatchObject({ state: "error" });
-    expect(run?.error).toMatch(/^Session status detection failed: /);
+    const read = vi
+      .spyOn(internals, "readRuntimeSnapshot")
+      .mockImplementation((session, ...rest) => {
+        if (session.id === "run") return Promise.reject(new Error("tmux unavailable"));
+        return original(session, ...rest);
+      });
+    const runRow = async () => (await service.list()).find((view) => view.id === "run");
+    const runReads = () => read.mock.calls.filter(([session]) => session.id === "run").length;
+    const first = await runRow();
+    expect(first?.state).not.toBe("error");
+    expect(first?.error).toBeUndefined();
+    expect(runReads()).toBe(1);
+    vi.advanceTimersByTime(2_000);
+    expect((await runRow())?.state).not.toBe("error");
+    expect(runReads()).toBe(2);
+    vi.advanceTimersByTime(4_000);
+    const third = await runRow();
+    expect(runReads()).toBe(3);
+    expect(third).toMatchObject({ state: "error" });
+    expect(third?.error).toMatch(/^Session status detection failed: tmux unavailable/);
     expect(internals.fullViewCache.has("run")).toBe(false);
   });
 
