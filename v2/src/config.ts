@@ -744,6 +744,7 @@ function parseCronSource(
     type: "cron",
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
     schedule: asString(raw["schedule"], `${label}.schedule`),
+    enabled: asOptionalBoolean(raw["enabled"], `${label}.enabled`) ?? true,
   };
 }
 
