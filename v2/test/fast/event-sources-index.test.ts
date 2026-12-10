@@ -42,7 +42,10 @@ const MISSING_PATH = "/definitely/not/a/real/path/spur-vanished-project";
 
 interface TestConfigProject {
   path: string;
-  sources: Record<string, { type: string; query?: string }>;
+  sources: Record<
+    string,
+    { type: string; query?: string; enabled?: boolean; runOnStart?: boolean }
+  >;
 }
 
 function buildConfig(
@@ -70,6 +73,34 @@ describe("startConfiguredSources", () => {
     vi.unstubAllEnvs();
     rmSync(tmpDir, { recursive: true, force: true });
     vi.restoreAllMocks();
+  });
+
+  it("starts only enabled cron sources and dispatches only their startup callbacks", async () => {
+    const { startConfiguredSources } = await loadStartConfiguredSources();
+    const runOnStart = vi.fn();
+    cronStartMock.mockResolvedValue({ stop: vi.fn(), runOnStart });
+    const controller = await startConfiguredSources({
+      config: buildConfig(tmpDir, {
+        api: {
+          path: tmpDir,
+          sources: {
+            paused: { type: "cron", enabled: false, runOnStart: true },
+            active: { type: "cron", enabled: true, runOnStart: true },
+          },
+        },
+      }) as never,
+      bus: new EventBus(),
+      listSessions: vi.fn().mockResolvedValue([]),
+      getSession: vi.fn().mockResolvedValue(null),
+    });
+    try {
+      expect(cronStartMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sourceId: "active" }),
+      );
+      expect(runOnStart).toHaveBeenCalledTimes(1);
+    } finally {
+      await controller.stop();
+    }
   });
 
   it("refreshes receipt-backed source callback through absent, ready, stopped, replacement UI", async () => {

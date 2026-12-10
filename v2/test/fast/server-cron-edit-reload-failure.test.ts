@@ -69,8 +69,11 @@ async function boot(): Promise<{
   return { port, configPath, dataDir, stop: () => server.stop() };
 }
 
-async function patchPrompt(port: number, prompt: string): Promise<Response> {
-  const url = `http://127.0.0.1:${port}/projects/cron/edit?project=demo&source=nightly&trigger=audit`;
+const editUrl = (port: number) =>
+  `http://127.0.0.1:${port}/projects/cron/edit?project=demo&source=nightly&trigger=audit`;
+
+async function patchPrompt(port: number, prompt: string, enabled?: boolean): Promise<Response> {
+  const url = editUrl(port);
   const draft = (await (await fetch(url)).json()) as CronJobEditDraft;
   return fetch(url, {
     method: "PATCH",
@@ -79,6 +82,7 @@ async function patchPrompt(port: number, prompt: string): Promise<Response> {
       revision: draft.revision,
       schedule: draft.schedule,
       blocks: [{ ...draft.blocks[0], prompt }],
+      enabled,
     }),
   });
 }
@@ -91,13 +95,16 @@ async function reloadFailures(dataDir: string): Promise<string[]> {
     .map((line) => (JSON.parse(line) as { message: string }).message);
 }
 
-async function runningPrompt(port: number): Promise<{ status: number; prompt?: string }> {
+async function runningSource(
+  port: number,
+): Promise<{ status: number; prompt?: string; enabled?: boolean }> {
   const response = await fetch(`http://127.0.0.1:${port}/projects/cron?project=demo`);
   if (response.status !== 200) return { status: response.status };
   const body = (await response.json()) as CronJobsResponse;
-  const { action } = body.projects[0]!.sources[0]!.triggers[0]!;
+  const { enabled, triggers } = body.projects[0]!.sources[0]!;
+  const { action } = triggers[0]!;
   if (action.kind !== "spawn") throw new Error(`expected spawn action, got ${action.kind}`);
-  return { status: 200, prompt: action.blocks[0]!.prompt };
+  return { status: 200, prompt: action.blocks[0]!.prompt, enabled };
 }
 
 describe("PATCH /projects/cron/edit reload failure", () => {
@@ -105,11 +112,20 @@ describe("PATCH /projects/cron/edit reload failure", () => {
     const { port, configPath, dataDir, stop } = await boot();
     try {
       sourceStarts.failOn.add(sourceStarts.calls + 1);
-      const response = await patchPrompt(port, "edited prompt");
+      const response = await patchPrompt(port, "edited prompt", false);
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ saved: true, activation: "failed" });
+      expect(await response.json()).toMatchObject({
+        saved: true,
+        activation: "failed",
+        enabled: false,
+      });
       expect(await readFile(configPath, "utf8")).toContain("edited prompt");
-      expect(await runningPrompt(port)).toEqual({ status: 200, prompt: "audit sessions" });
+      expect(await (await fetch(editUrl(port))).json()).toMatchObject({ enabled: false });
+      expect(await runningSource(port)).toEqual({
+        status: 200,
+        prompt: "audit sessions",
+        enabled: true,
+      });
       const failures = await reloadFailures(dataDir);
       expect(failures).toHaveLength(1);
       expect(failures[0]).toContain("previous config restored");
@@ -130,7 +146,7 @@ describe("PATCH /projects/cron/edit reload failure", () => {
       const failures = await reloadFailures(dataDir);
       expect(failures).toHaveLength(1);
       expect(failures[0]).toContain("rollback failed");
-      expect((await runningPrompt(port)).status).toBe(200);
+      expect((await runningSource(port)).status).toBe(200);
     } finally {
       await stop();
     }
