@@ -29,6 +29,7 @@ import {
   type ReviewSignal,
   type ReviewSnapshot,
   type RuntimeLogCursorState,
+  type RuntimeRecoveryRecord,
   type SessionQueuedMessagesState,
   type SubmitAckBaseline,
   type ServiceInstanceRecord,
@@ -955,6 +956,43 @@ function normalizeQueuedMessagesState(
   };
 }
 
+// Any malformed member drops the whole episode: a half-valid ledger could
+// restart the attempt budget or replay the restore prompt.
+function normalizeRuntimeRecovery(value: unknown): { runtimeRecovery?: RuntimeRecoveryRecord } {
+  if (value === null || typeof value !== "object") return {};
+  const record = value as Record<string, unknown>;
+  const isoOrAbsent = (field: unknown): field is string | undefined =>
+    field === undefined || (typeof field === "string" && Number.isFinite(Date.parse(field)));
+  const { lostAt, lostLaunchId, attempts, lastAttemptAt, contextSentAt, exhaustedAt, refundedAt } =
+    record;
+  if (
+    typeof lostAt !== "string" ||
+    !Number.isFinite(Date.parse(lostAt)) ||
+    (lostLaunchId !== undefined && typeof lostLaunchId !== "string") ||
+    typeof attempts !== "number" ||
+    !Number.isInteger(attempts) ||
+    attempts < 0 ||
+    attempts > AUTOMATIC_REMINDER_MAX_ATTEMPTS ||
+    !isoOrAbsent(lastAttemptAt) ||
+    !isoOrAbsent(contextSentAt) ||
+    !isoOrAbsent(exhaustedAt) ||
+    !isoOrAbsent(refundedAt)
+  ) {
+    return {};
+  }
+  return {
+    runtimeRecovery: {
+      lostAt,
+      ...(lostLaunchId !== undefined ? { lostLaunchId } : {}),
+      attempts,
+      ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
+      ...(contextSentAt !== undefined ? { contextSentAt } : {}),
+      ...(exhaustedAt !== undefined ? { exhaustedAt } : {}),
+      ...(refundedAt !== undefined ? { refundedAt } : {}),
+    },
+  };
+}
+
 // A malformed ackBaseline drops alone: the marker then re-queues on restart,
 // the same as an unconfirmed ack.
 function normalizeQueuedMessageTyped(
@@ -1830,6 +1868,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.snapshotNudge.attempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { snapshotNudge: normalizedSession.snapshotNudge }
       : {}),
+    ...normalizeRuntimeRecovery(normalizedSession.runtimeRecovery),
     ...(normalizedSession.claudeAccountId
       ? { claudeAccountId: normalizedSession.claudeAccountId }
       : {}),

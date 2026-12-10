@@ -494,6 +494,17 @@ import {
   resolveSessionCleanupContext,
   type SessionCleanupContext,
 } from "./session-gc.js";
+import {
+  hostLoadPerCpu,
+  RUNTIME_RECOVERY_MAX_IN_FLIGHT,
+  RUNTIME_RECOVERY_MAX_LOAD_PER_CPU,
+  RUNTIME_RECOVERY_MAX_PER_HOUR,
+  RUNTIME_RECOVERY_TICK_MS,
+  runtimeRecoveryAnchorMs,
+  runtimeRecoveryResetDue,
+  runtimeRecoveryVerdict,
+  type RuntimeRecoveryVerdict,
+} from "./runtime-recovery.js";
 import { readDiskBudgetReport } from "./disk-budget.js";
 import {
   deleteWorkspaceState,
@@ -679,6 +690,7 @@ import {
   type SharedMemoryScope,
   type StartSidecarRequest,
   type SessionRecord,
+  type RuntimeRecoveryRecord,
   type ClaudeStatusOwner,
   type RateLimitClearResult,
   type PrAlertTransfer,
@@ -686,6 +698,7 @@ import {
   type CursorRestoreBoundary,
   type SessionSlots,
   type SessionStatus,
+  type RuntimeProbeStale,
   type LifecycleOperation,
   type SessionPipelineState,
   type SessionPipelineStepNotLanded,
@@ -865,6 +878,91 @@ const KILL_CONFIRMATION_REQUIRED_PREFIX = "Kill confirmation required";
 const STATUS_DETECTION_ERROR_PREFIX = "Session status detection failed: ";
 const REPORTING_DETECTION_ERROR_PREFIX = STATUS_DETECTION_ERROR_PREFIX + "Resource readout ";
 const INFERRED_RUNTIME_EXIT_ERROR = "Agent runtime exited unexpectedly.";
+const BARE_PS_ABORT_ERROR = "ps failed: The operation was aborted";
+// Consecutive failed classify reads before a non-timeout probe diagnostic persists.
+const PROBE_FAILURE_PERSIST_THRESHOLD = 3;
+const PROBE_STREAK_BACKOFF_BASE_MS = 2_000;
+const PROBE_STREAK_BACKOFF_MAX_MS = 30_000;
+const PROBE_STREAK_EVENT_COOLDOWN_MS = 10 * 60 * 1000;
+const UNKNOWN_RUNTIME_DIAGNOSTIC = "runtime probe (tmux or ps) timed out; runtime state unknown";
+
+interface ProbeFailure {
+  diagnostic: string;
+  // The probe hit its deadline: never persisted as a session error.
+  timedOut: boolean;
+  // A classify read counted in the probe streak: persists only at the threshold.
+  counted?: boolean;
+}
+
+interface RuntimeProbeStreak {
+  tmuxSession: string;
+  agentLaunchId: string | undefined;
+  since: number;
+  failures: number;
+  nextProbeAt: number;
+  timedOut: boolean;
+  diagnostic: string | undefined;
+  enteredEventAt?: number;
+  episodeLogged: boolean;
+  persistentLogged: boolean;
+  // The last counted failure came from a resource readout.
+  readout: boolean;
+}
+
+function runtimeProbeFailure(
+  runtime: SessionRuntimeSnapshot,
+  workspaceDiagnostic: string | undefined,
+  fallback: string,
+): { failure: ProbeFailure; errorSource: "runtime_probe" | "other" } {
+  if (runtime.diagnostic !== undefined || workspaceDiagnostic === undefined) {
+    return {
+      failure: {
+        diagnostic: runtime.diagnostic ?? fallback,
+        timedOut: runtime.probeTimedOut === true,
+      },
+      errorSource: "runtime_probe",
+    };
+  }
+  return { failure: { diagnostic: workspaceDiagnostic, timedOut: false }, errorSource: "other" };
+}
+
+function probeErrorFailure(error: unknown): ProbeFailure {
+  return {
+    diagnostic: error instanceof Error ? error.message : String(error),
+    timedOut: error instanceof TmuxProbeUnknownError && error.timedOut,
+  };
+}
+
+function isLiveSessionStatus(status: SessionStatus): boolean {
+  return status === "running" || status === "spawning";
+}
+
+// During a probe streak the view reads liveness from the record status.
+function viewRuntimeAlive(
+  session: Pick<SessionRecord, "status">,
+  classified: Pick<SessionStateResult, "runtime" | "runtimeProbeStreak">,
+): boolean {
+  return classified.runtimeProbeStreak
+    ? isLiveSessionStatus(session.status)
+    : classified.runtime.runtimeAlive;
+}
+
+// An error state reports recorded evidence, not a last known state.
+function runtimeProbeStaleView(
+  classified: Pick<SessionStateResult, "runtimeProbeStreak" | "state">,
+): {
+  runtimeProbeStale?: RuntimeProbeStale;
+} {
+  const streak = classified.runtimeProbeStreak;
+  return streak && classified.state !== "error"
+    ? {
+        runtimeProbeStale: {
+          since: new Date(streak.since).toISOString(),
+          failures: streak.failures,
+        },
+      }
+    : {};
+}
 const LEGACY_RUNTIME_DIAGNOSTICS = [
   "tmux list-windows failed:",
   "tmux list-panes failed:",
@@ -892,7 +990,7 @@ function recoverableRuntimeError(session: SessionRecord): boolean {
   const diagnostic = session.error.slice(STATUS_DETECTION_ERROR_PREFIX.length);
   return (
     diagnostic === "runtime state unknown" ||
-    diagnostic === "runtime probe (tmux or ps) timed out; runtime state unknown" ||
+    diagnostic === UNKNOWN_RUNTIME_DIAGNOSTIC ||
     LEGACY_RUNTIME_DIAGNOSTICS.some((prefix) => diagnostic.startsWith(prefix))
   );
 }
@@ -1356,6 +1454,15 @@ export class HandoffTargetNotStalledError extends Error {
   }
 }
 
+/** Restore prompt policy: "default" keeps today's behavior, "none" sends nothing. */
+type RestoreLaunchMessage = "default" | "none";
+
+interface RuntimeRecoveryClaim {
+  before: RuntimeRecoveryRecord;
+  after: RuntimeRecoveryRecord;
+  launchMessage: RestoreLaunchMessage;
+}
+
 export class SessionNotRestorableError extends Error {
   readonly statusCode = 409;
   readonly payload: SessionNotRestorablePayload;
@@ -1373,6 +1480,16 @@ export class SessionNotRestorableError extends Error {
       availableActions,
     };
   }
+}
+
+// Pre-launch losses to another owner, matched by class or exact message. Every
+// other restore failure counts as an attempt.
+function isRuntimeRecoveryLostRace(sessionId: string, error: unknown): boolean {
+  return (
+    (error instanceof SessionLifecycleError && error.statusCode === 409) ||
+    error instanceof SessionNotRestorableError ||
+    (error instanceof Error && error.message === `Session ${sessionId} changed before restore`)
+  );
 }
 
 const SPAWN_BATCH_CONFLICT_MESSAGES: Record<SpawnBatchConflictPayload["code"], string> = {
@@ -1860,6 +1977,8 @@ interface SessionRuntimeSnapshot {
   tmuxActivityAt: Date | null;
   // Failed tmux/ps probes leave runtime state unknown; never confirm absence.
   probeUnresponsive: boolean;
+  // The unknown read hit its probe deadline: the runtime may still be alive.
+  probeTimedOut?: boolean;
   diagnostic?: string;
 }
 // Plan-time facts the reap executor re-proves under the workspace lifecycle lock.
@@ -1881,6 +2000,8 @@ type SessionJournalPolicy = "strict" | "read";
 interface SessionStateResult {
   session: SessionRecord;
   runtime: SessionRuntimeSnapshot;
+  // Set while a live session's probe reads keep failing; state is last known.
+  runtimeProbeStreak?: { since: number; failures: number };
   state: SessionState;
   source: StateSource;
   historySourcePath?: string | null;
@@ -2560,7 +2681,9 @@ async function agentProcessAlive(
     ...(options?.fresh ? { fresh: true } : {}),
     ...(paneChildFallback ? { paneChildFallback: true } : {}),
   });
-  if (result.diagnostic) throw new AgentProcessProbeUnknownError(result.diagnostic);
+  if (result.diagnostic) {
+    throw new AgentProcessProbeUnknownError(result.diagnostic, { timedOut: result.unresponsive });
+  }
   return result.alive;
 }
 
@@ -4301,6 +4424,8 @@ export class SessionService {
   /** Claude menu ids already answered this daemon run: a second click is stale. */
   private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
+  // Live sessions whose runtime probe reads keep failing; in memory only.
+  private readonly runtimeProbeStreaks = new Map<string, RuntimeProbeStreak>();
   private readonly codexRateLimitPoller = new CodexRateLimitPoller();
   // Same pattern for an active claude compaction spinner. Compaction never
   // reaches the persisted claude status (it stays idle throughout, which the
@@ -4460,6 +4585,19 @@ export class SessionService {
     engagedAtMs: number | null;
     engagedCause: MemoryDenialCause | null;
   } = { engaged: false, clearTicks: 0, engagedAtMs: null, engagedCause: null };
+  // Automatic restore of runtimes lost while this process runs. A loss is
+  // stamped only for a launch this process saw all-alive, and only after
+  // serviceStartedAtMs, so sessions that died before boot are never restored.
+  private readonly serviceStartedAtMs = Date.now();
+  private runtimeRecoveryTimer: NodeJS.Timeout | null = null;
+  private runtimeRecoveryRunning = false;
+  private readonly runtimeRecoveryInFlight = new Set<string>();
+  private runtimeRecoveryStarts: number[] = [];
+  private readonly runtimeRecoveryAbort = new AbortController();
+  // sessionId -> agentLaunchId last probed with tmux, pane and agent alive.
+  private readonly runtimeObservedAlive = new Map<string, string | undefined>();
+  // sessionId -> restored agentLaunchId seen working from an agent source.
+  private readonly runtimeRecoveryWorkingSeen = new Map<string, string>();
   private readonly stateCache = new Map<string, { state: SessionState; classifiedAt: number }>();
   private journalWritePolicy: SessionJournalPolicy = "strict";
   private transitionsBinding:
@@ -4864,6 +5002,7 @@ export class SessionService {
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
+    this.startRuntimeRecoveryLoop();
   }
 
   /**
@@ -4951,7 +5090,282 @@ export class SessionService {
       clearInterval(this.quotaRecheckTimer);
       this.quotaRecheckTimer = null;
     }
+    if (this.runtimeRecoveryTimer) {
+      clearInterval(this.runtimeRecoveryTimer);
+      this.runtimeRecoveryTimer = null;
+    }
+    this.runtimeRecoveryAbort.abort();
+    this.runtimeObservedAlive.clear();
+    this.runtimeRecoveryWorkingSeen.clear();
     this.stopDashboardCacheLoop();
+  }
+
+  private startRuntimeRecoveryLoop(): void {
+    if (this.runtimeRecoveryTimer) return;
+    this.runtimeRecoveryTimer = setInterval(() => {
+      void this.trackBackgroundLoop(this.runRuntimeRecoveryTick());
+    }, RUNTIME_RECOVERY_TICK_MS);
+    this.runtimeRecoveryTimer.unref();
+  }
+
+  private readHostLoadPerCpu(): number {
+    return hostLoadPerCpu();
+  }
+
+  private runtimeRecoveryVerdictFor(record: SessionRecord, nowMs: number): RuntimeRecoveryVerdict {
+    return runtimeRecoveryVerdict(record, {
+      nowMs,
+      daemonStartedAtMs: this.serviceStartedAtMs,
+      workspacePresent: workspaceExists(record.worktreePath),
+      blockingError: blocksAutomaticRecovery(record),
+    });
+  }
+
+  // Same guards as reconcileUnexpectedStop's protectedRuntime: another owner
+  // is launching, restoring, or holding the pane.
+  private runtimeRecoveryBusy(record: SessionRecord): boolean {
+    return (
+      this.isInRestoreWarmup(record.id) ||
+      this.launchesInFlight.has(record.id) ||
+      this.spawnsInFlight.has(record.id) ||
+      this.paneWriteLocks.has(record.tmuxSession) ||
+      this.lifecycle.snapshot(record.id).operation?.phase === "pending"
+    );
+  }
+
+  // Skips (disabled, load, memory hold, caps, GC, budget, admission) spend no
+  // attempt and emit nothing.
+  private async runRuntimeRecoveryTick(): Promise<void> {
+    if (
+      !this.config.runtimeRecovery.enabled ||
+      this.isDeliveryStopped() ||
+      this.runtimeRecoveryRunning ||
+      this.sessionGcRunning ||
+      this.memoryHold.engaged ||
+      this.runtimeRecoveryInFlight.size >= RUNTIME_RECOVERY_MAX_IN_FLIGHT ||
+      this.readHostLoadPerCpu() > RUNTIME_RECOVERY_MAX_LOAD_PER_CPU
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    this.runtimeRecoveryStarts = this.runtimeRecoveryStarts.filter(
+      (startedAt) => nowMs - startedAt < 60 * 60_000,
+    );
+    if (this.runtimeRecoveryStarts.length >= RUNTIME_RECOVERY_MAX_PER_HOUR) return;
+    this.runtimeRecoveryRunning = true;
+    try {
+      const candidates = listSessions(this.config.dataDir)
+        .flatMap((record) =>
+          record.runtimeRecovery && !this.runtimeRecoveryInFlight.has(record.id)
+            ? [
+                {
+                  record,
+                  lostAtMs: Date.parse(record.runtimeRecovery.lostAt),
+                  verdict: this.runtimeRecoveryVerdictFor(record, nowMs),
+                },
+              ]
+            : [],
+        )
+        .filter(({ verdict }) => verdict === "eligible" || verdict === "exhausted")
+        .sort((a, b) => a.lostAtMs - b.lostAtMs);
+      for (const { record, verdict } of candidates) {
+        if (this.isDeliveryStopped() || !this.config.runtimeRecovery.enabled) return;
+        if (verdict === "exhausted") {
+          await this.reportRuntimeRecoveryExhausted(record, "max_attempts");
+          continue;
+        }
+        if (
+          this.runtimeRecoveryInFlight.size >= RUNTIME_RECOVERY_MAX_IN_FLIGHT ||
+          this.runtimeRecoveryStarts.length >= RUNTIME_RECOVERY_MAX_PER_HOUR
+        ) {
+          return;
+        }
+        await this.claimRuntimeRecovery(record);
+      }
+    } finally {
+      this.runtimeRecoveryRunning = false;
+    }
+  }
+
+  private async claimRuntimeRecovery(record: SessionRecord): Promise<void> {
+    if (this.tokenBudgetActivationError(record) || this.runtimeRecoveryBusy(record)) return;
+    try {
+      this.assertAdmissible(record.project, "restore", { quiet: true });
+    } catch (error) {
+      if (error instanceof SessionAdmissionDeniedError) return;
+      throw error;
+    }
+    this.runtimeRecoveryInFlight.add(record.id);
+    let claim: RuntimeRecoveryClaim | null = null;
+    try {
+      claim = await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+        const latest = readSession(this.config.dataDir, record.id);
+        const before = latest?.runtimeRecovery;
+        if (
+          !latest ||
+          !before ||
+          this.runtimeRecoveryBusy(latest) ||
+          this.runtimeRecoveryVerdictFor(latest, Date.now()) !== "eligible"
+        ) {
+          return null;
+        }
+        const now = nowIso();
+        const after: RuntimeRecoveryRecord = {
+          ...before,
+          attempts: before.attempts + 1,
+          lastAttemptAt: now,
+          contextSentAt: before.contextSentAt ?? now,
+        };
+        writeSession(this.config.dataDir, { ...latest, runtimeRecovery: after });
+        return { before, after, launchMessage: before.contextSentAt ? "none" : "default" };
+      });
+    } finally {
+      if (!claim) this.runtimeRecoveryInFlight.delete(record.id);
+    }
+    if (!claim) return;
+    this.runtimeRecoveryStarts.push(Date.now());
+    this.logEvent("session.runtime.recovery.attempt", {
+      level: "info",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Restoring lost runtime of ${record.id} (attempt ${claim.after.attempts}/${AUTOMATIC_REMINDER_MAX_ATTEMPTS})`,
+      details: {
+        attempt: claim.after.attempts,
+        maxAttempts: AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+        lostAt: claim.after.lostAt,
+        contextAllowed: claim.launchMessage === "default",
+      },
+    });
+    void this.trackBackgroundLoop(this.runRuntimeRecoveryAttempt(record, claim));
+  }
+
+  private async runRuntimeRecoveryAttempt(
+    record: SessionRecord,
+    claim: RuntimeRecoveryClaim,
+  ): Promise<void> {
+    try {
+      await this.restore(
+        record.id,
+        {},
+        { signal: this.runtimeRecoveryAbort.signal, launchMessage: claim.launchMessage },
+      );
+    } catch (error) {
+      if (this.isDeliveryStopped()) return;
+      if (!claim.before.refundedAt && isRuntimeRecoveryLostRace(record.id, error)) {
+        await this.refundRuntimeRecovery(record, claim);
+        return;
+      }
+      const latest = readSession(this.config.dataDir, record.id);
+      const capped = claim.after.attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS;
+      if (latest && (capped || latest.status === "errored" || blocksAutomaticRecovery(latest))) {
+        await this.reportRuntimeRecoveryExhausted(
+          latest,
+          capped ? "max_attempts" : "restore_failed",
+        );
+      }
+    } finally {
+      this.runtimeRecoveryInFlight.delete(record.id);
+    }
+  }
+
+  // A pre-launch lost race (another owner won) gives the attempt back.
+  private async refundRuntimeRecovery(
+    record: SessionRecord,
+    claim: RuntimeRecoveryClaim,
+  ): Promise<void> {
+    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+      const latest = readSession(this.config.dataDir, record.id);
+      const current = latest?.runtimeRecovery;
+      if (
+        !latest ||
+        !current ||
+        current.attempts !== claim.after.attempts ||
+        current.lastAttemptAt !== claim.after.lastAttemptAt
+      ) {
+        return;
+      }
+      // lastAttemptAt stays so backoff still applies; refundedAt makes the
+      // next pre-launch loss in this episode count.
+      const { contextSentAt: _contextSentAt, ...rest } = current;
+      writeSession(this.config.dataDir, {
+        ...latest,
+        runtimeRecovery: {
+          ...rest,
+          attempts: claim.before.attempts,
+          ...(claim.before.contextSentAt ? { contextSentAt: claim.before.contextSentAt } : {}),
+          refundedAt: nowIso(),
+        },
+      });
+    });
+  }
+
+  // exhaustedAt is written before the event and gates it: one event per episode.
+  private async reportRuntimeRecoveryExhausted(
+    record: SessionRecord,
+    reason: "max_attempts" | "restore_failed",
+  ): Promise<void> {
+    const exhausted = await this.withSessionLifecycleLocks(
+      this.lifecycleIdsFor(record),
+      async () => {
+        const latest = readSession(this.config.dataDir, record.id);
+        const current = latest?.runtimeRecovery;
+        if (!latest || !current || current.exhaustedAt) return null;
+        const updated: RuntimeRecoveryRecord = { ...current, exhaustedAt: nowIso() };
+        writeSession(this.config.dataDir, { ...latest, runtimeRecovery: updated });
+        return updated;
+      },
+    );
+    if (!exhausted) return;
+    this.logEvent("session.runtime.recovery.exhausted", {
+      level: "warn",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Stopped restoring lost runtime of ${record.id} after ${exhausted.attempts} attempt(s)`,
+      details: { attempts: exhausted.attempts, reason },
+    });
+  }
+
+  // Budget reset: the restored launch was seen working from an agent source
+  // after the attempt and is still running on that launch 30 min later.
+  private async trackRuntimeRecoverySurvival(classified: SessionStateResult): Promise<void> {
+    const { session } = classified;
+    const recovery = session.runtimeRecovery;
+    const launchId = session.agentLaunchId;
+    if (
+      !recovery ||
+      session.status !== "running" ||
+      launchId === undefined ||
+      launchId === recovery.lostLaunchId
+    ) {
+      return;
+    }
+    if (
+      classified.state === "working" &&
+      classified.source !== "status" &&
+      classified.agentActivityAt !== null &&
+      classified.agentActivityAt.getTime() > runtimeRecoveryAnchorMs(recovery)
+    ) {
+      this.runtimeRecoveryWorkingSeen.set(session.id, launchId);
+    }
+    if (
+      this.runtimeRecoveryWorkingSeen.get(session.id) !== launchId ||
+      !runtimeRecoveryResetDue(recovery, Date.now())
+    ) {
+      return;
+    }
+    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(session), async () => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        !latest?.runtimeRecovery ||
+        latest.status !== "running" ||
+        latest.agentLaunchId !== launchId
+      ) {
+        return;
+      }
+      const { runtimeRecovery: _runtimeRecovery, ...cleared } = latest;
+      writeSession(this.config.dataDir, cleared);
+    });
+    this.runtimeRecoveryWorkingSeen.delete(session.id);
   }
 
   private startSidecarReaper(): void {
@@ -6955,6 +7369,9 @@ export class SessionService {
       this.probeUnresponsiveLogs.clear();
       this.claudeRateLimitReconfirmOverrides.clear();
       this.codexPaneLimitObservedAt.clear();
+      this.runtimeProbeStreaks.clear();
+      this.runtimeObservedAlive.clear();
+      this.runtimeRecoveryWorkingSeen.clear();
       this.claudeCompactingOverrides.clear();
       this.codexMcpDialogOverrides.clear();
       this.cursorPaneReadyOverrides.clear();
@@ -9316,14 +9733,12 @@ export class SessionService {
           if (!latest) return undefined;
           const workspace = probeWorkspace(latest.worktreePath);
           if (runtime.probeUnresponsive || runtime.diagnostic || workspace.diagnostic) {
-            this.retainDetectionError(
-              current,
-              runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
-              runtime.diagnostic !== undefined || workspace.diagnostic === undefined
-                ? "runtime_probe"
-                : "other",
-              probeRevision,
+            const { failure, errorSource } = runtimeProbeFailure(
+              runtime,
+              workspace.diagnostic,
+              "runtime state unknown",
             );
+            this.retainDetectionError(current, failure, errorSource, probeRevision);
             return undefined;
           }
           return workspace.exists &&
@@ -9492,7 +9907,10 @@ export class SessionService {
       if (confirmed.probeUnresponsive) {
         this.retainDetectionError(
           current,
-          confirmed.diagnostic ?? "runtime state unknown",
+          {
+            diagnostic: confirmed.diagnostic ?? "runtime state unknown",
+            timedOut: confirmed.probeTimedOut === true,
+          },
           "runtime_probe",
           probeRevision,
         );
@@ -9660,13 +10078,17 @@ export class SessionService {
           }
           await this.checkPrForSession(session, classified.state);
           if (this.isDeliveryStopped()) return;
-          if (detectionOnlyError) {
+          if (
+            detectionOnlyError ||
+            (classified.runtimeProbeStreak && classified.state !== "error")
+          ) {
             const previousAttention = this.attentionStates.get(view.id);
             if (previousAttention !== undefined) nextStates.set(view.id, previousAttention);
             const previousRunState = this.lastObservedRunStates.get(view.id);
             if (previousRunState !== undefined) nextRunStates.set(view.id, previousRunState);
             continue;
           }
+          await this.trackRuntimeRecoverySurvival(classified);
           const prevRunState = this.lastObservedRunStates.get(view.id);
           nextRunStates.set(view.id, view.state);
           if (!baseline && prevRunState === "working" && view.state === "waiting") {
@@ -9842,6 +10264,12 @@ export class SessionService {
     for (const sessionId of this.codexPaneLimitObservedAt.keys()) {
       if (!liveIds.has(sessionId)) this.codexPaneLimitObservedAt.delete(sessionId);
     }
+    for (const sessionId of this.runtimeObservedAlive.keys()) {
+      if (!liveIds.has(sessionId)) this.runtimeObservedAlive.delete(sessionId);
+    }
+    for (const sessionId of this.runtimeRecoveryWorkingSeen.keys()) {
+      if (!liveIds.has(sessionId)) this.runtimeRecoveryWorkingSeen.delete(sessionId);
+    }
     for (const sessionId of this.claudeCompactingOverrides.keys()) {
       if (!liveIds.has(sessionId)) {
         this.claudeCompactingOverrides.delete(sessionId);
@@ -9930,6 +10358,9 @@ export class SessionService {
     }
     for (const sessionId of this.triggerBatchHeadYield.keys()) {
       if (!liveIds.has(sessionId)) this.triggerBatchHeadYield.delete(sessionId);
+    }
+    for (const sessionId of this.runtimeProbeStreaks.keys()) {
+      if (!liveIds.has(sessionId)) this.runtimeProbeStreaks.delete(sessionId);
     }
   }
 
@@ -10335,7 +10766,9 @@ export class SessionService {
           // After the sibling veto: a vetoed sidecar's unreadable probe never
           // aborts the pass.
           if (sidecarPresence.diagnostic !== undefined) {
-            throw new TmuxProbeUnknownError(sidecarPresence.diagnostic);
+            throw new TmuxProbeUnknownError(sidecarPresence.diagnostic, {
+              timedOut: sidecarPresence.unresponsive,
+            });
           }
           const paneAlive = sidecarPresence.present;
           // The established-connection veto, applied here too — this loop
@@ -10438,11 +10871,12 @@ export class SessionService {
       const sessions = listSessions(this.config.dataDir);
       const plan = planSessionGc({
         sessions,
-        protectedSessionIds: new Set(
-          sessions
+        protectedSessionIds: new Set([
+          ...sessions
             .filter((session) => this.isLiveSessionRecord(session))
             .map((session) => session.id),
-        ),
+          ...this.runtimeRecoveryInFlight,
+        ]),
         worktreeDir: this.config.worktreeDir,
         now: new Date(),
         olderThanDays: gcConfig.olderThanDays,
@@ -10464,7 +10898,10 @@ export class SessionService {
         // correctly does NOT hold a live slot.
         createGcDeps(
           this.config,
-          (session) => this.isLiveSessionRecord(session) || isStaleParked(session),
+          (session) =>
+            this.isLiveSessionRecord(session) ||
+            isStaleParked(session) ||
+            this.runtimeRecoveryInFlight.has(session.id),
         ),
         {
           dryRun: false,
@@ -17292,10 +17729,10 @@ export class SessionService {
           classified.session,
           classified.state,
           this.stabilizeState(classified.session.id, classified.state),
-          classified.runtime.runtimeAlive,
+          viewRuntimeAlive(classified.session, classified),
           classified.workspacePresent,
         ),
-        runtimeAlive: classified.runtime.runtimeAlive,
+        runtimeAlive: viewRuntimeAlive(classified.session, classified),
       });
     }
     return members;
@@ -21260,7 +21697,12 @@ export class SessionService {
       }
     } catch (error) {
       if (error instanceof TmuxProbeUnknownError) {
-        this.retainDetectionError(session, error.message, "runtime_probe", probeRevision);
+        this.retainDetectionError(
+          session,
+          { diagnostic: error.message, timedOut: error.timedOut },
+          "runtime_probe",
+          probeRevision,
+        );
       }
       throw error;
     } finally {
@@ -22081,7 +22523,12 @@ export class SessionService {
         return this.enrich(readSession(this.config.dataDir, sessionId) ?? initialSession);
       }
       if (error instanceof TmuxProbeUnknownError && initialSession) {
-        this.retainDetectionError(initialSession, error.message, "runtime_probe", probeRevision);
+        this.retainDetectionError(
+          initialSession,
+          { diagnostic: error.message, timedOut: error.timedOut },
+          "runtime_probe",
+          probeRevision,
+        );
       }
       if (
         error instanceof SessionRateLimitedError ||
@@ -22629,7 +23076,9 @@ export class SessionService {
             { fresh: true },
           );
           if (!probe.alive) {
-            if (probe.diagnostic) throw new TmuxProbeUnknownError(probe.diagnostic);
+            if (probe.diagnostic) {
+              throw new TmuxProbeUnknownError(probe.diagnostic, { timedOut: probe.unresponsive });
+            }
             latchedNotAlive = probe;
             break;
           }
@@ -22673,7 +23122,9 @@ export class SessionService {
         { fresh: true },
       ));
     if (!finalProbe.alive && finalProbe.diagnostic)
-      throw new TmuxProbeUnknownError(finalProbe.diagnostic);
+      throw new TmuxProbeUnknownError(finalProbe.diagnostic, {
+        timedOut: finalProbe.unresponsive,
+      });
     let processAlive = finalProbe.alive && recoveryGenerationMatches;
     if (processAlive && options?.recoveryGenerationMatches) {
       processAlive = await options.recoveryGenerationMatches();
@@ -25761,10 +26212,12 @@ export class SessionService {
       };
     }
     if (runtime.probeUnresponsive && options?.paneAlreadyConfirmedGone !== true) {
-      const diagnostic =
-        runtime.diagnostic ?? "runtime probe (tmux or ps) timed out; runtime state unknown";
-      this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
-      throw new TmuxProbeUnknownError(diagnostic);
+      const failure: ProbeFailure = {
+        diagnostic: runtime.diagnostic ?? UNKNOWN_RUNTIME_DIAGNOSTIC,
+        timedOut: runtime.probeTimedOut === true,
+      };
+      this.retainDetectionError(session, failure, "runtime_probe", probeRevision);
+      throw new TmuxProbeUnknownError(failure.diagnostic, { timedOut: failure.timedOut });
     }
     const current = readSession(this.config.dataDir, session.id) ?? session;
     if (
@@ -25779,7 +26232,12 @@ export class SessionService {
 
     const workspace = probeWorkspace(session.worktreePath);
     if (workspace.diagnostic) {
-      this.retainDetectionError(session, workspace.diagnostic, "other", probeRevision);
+      this.retainDetectionError(
+        session,
+        { diagnostic: workspace.diagnostic, timedOut: false },
+        "other",
+        probeRevision,
+      );
       throw new TmuxProbeUnknownError(workspace.diagnostic);
     }
     const workspacePresent = workspace.exists;
@@ -26487,7 +26945,7 @@ export class SessionService {
   async restore(
     sessionId: string,
     request: RestoreSessionRequest = {},
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; launchMessage?: RestoreLaunchMessage },
   ): Promise<SessionView> {
     if (!readSession(this.config.dataDir, sessionId)) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -26495,7 +26953,9 @@ export class SessionService {
     const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
-      const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
+      const result = await operation.wait(
+        this.restoreWithPaneLock(sessionId, request, operation, options?.launchMessage),
+      );
       operation.assertActive();
       const settled = this.settleLifecycle(owner, true);
       return { ...result, lifecycle: settled };
@@ -26512,6 +26972,7 @@ export class SessionService {
     sessionId: string,
     request: RestoreSessionRequest,
     operation?: RestoreOperationContext,
+    launchMessage: RestoreLaunchMessage = "default",
   ): Promise<SessionView> {
     // No lock held here. A failed taking spawn gives closeout back before it
     // settles, so the launch below reads the final flag.
@@ -26580,6 +27041,7 @@ export class SessionService {
             claim,
             operation,
             preparedAuthorization,
+            launchMessage,
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
@@ -26595,6 +27057,7 @@ export class SessionService {
     claim: SessionLifecycleStamp,
     operation?: RestoreOperationContext,
     preparedAuthorization?: RestoreAuthorizationPlan,
+    launchMessage: RestoreLaunchMessage = "default",
   ): Promise<SessionView> {
     operation?.assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
@@ -26902,8 +27365,11 @@ export class SessionService {
       // stale_timeout, which isStaleParked does not cover.
       // A page agent never gets the restore prompt: native resume stays silent,
       // a fresh launch gets its spawn prompt back (gated below on freshLaunchFallback).
+      // launchMessage "none" (automatic recovery after its one prompt) keeps the
+      // resume plan, the fresh-launch command, and the launch send all empty.
       const isPageSession = isPageProjectId(current.project);
       const shouldSendRestoreMessage =
+        launchMessage !== "none" &&
         current.status !== "paused" &&
         current.stopReason !== "manual_pause" &&
         current.stopReason !== "stale_timeout" &&
@@ -29386,7 +29852,7 @@ export class SessionService {
         if (error instanceof TmuxProbeUnknownError) {
           this.retainDetectionError(
             preparedObservation.session,
-            error.message,
+            { diagnostic: error.message, timedOut: error.timedOut },
             "runtime_probe",
             probeRevision,
           );
@@ -30430,16 +30896,23 @@ export class SessionService {
       panePresence?.diagnostic ??
       (!processProbe.alive ? processProbe.diagnostic : undefined);
     const processUnresponsive = !processProbe.alive && processProbe.unresponsive;
+    const probeUnresponsive =
+      sessionsUnresponsive || panesUnresponsive || processUnresponsive || diagnostic !== undefined;
+    // Same precedence as `diagnostic`: the leg that supplied it decides.
+    const probeTimedOut = sessionPresence.diagnostic
+      ? sessionPresence.unresponsive
+      : panePresence?.diagnostic
+        ? panePresence.unresponsive
+        : diagnostic !== undefined
+          ? processUnresponsive
+          : probeUnresponsive;
     return {
       runtimeAlive,
       paneUsable,
       processAlive: processProbe.alive,
       tmuxActivityAt,
-      probeUnresponsive:
-        sessionsUnresponsive ||
-        panesUnresponsive ||
-        processUnresponsive ||
-        diagnostic !== undefined,
+      probeUnresponsive,
+      ...(probeTimedOut ? { probeTimedOut: true } : {}),
       ...(diagnostic ? { diagnostic } : {}),
     };
   }
@@ -31276,7 +31749,11 @@ export class SessionService {
       return {
         session: this.retainDetectionError(
           session,
-          runtime.diagnostic ?? "runtime probe (tmux or ps) timed out; runtime state unknown",
+          {
+            diagnostic: runtime.diagnostic ?? UNKNOWN_RUNTIME_DIAGNOSTIC,
+            timedOut: runtime.probeTimedOut === true,
+            counted: true,
+          },
           "runtime_probe",
           probeRevision,
           journalPolicy,
@@ -31298,10 +31775,10 @@ export class SessionService {
         try {
           confirmedRuntime = await this.readRuntimeSnapshot(session, { fresh: true });
         } catch (error) {
-          const diagnostic = error instanceof Error ? error.message : String(error);
+          const failure = probeErrorFailure(error);
           const retained = this.retainDetectionError(
             session,
-            diagnostic,
+            { ...failure, counted: true },
             "runtime_probe",
             probeRevision,
             journalPolicy,
@@ -31314,7 +31791,8 @@ export class SessionService {
               processAlive: false,
               tmuxActivityAt: null,
               probeUnresponsive: true,
-              diagnostic,
+              ...(failure.timedOut ? { probeTimedOut: true } : {}),
+              diagnostic: failure.diagnostic,
             },
           };
         }
@@ -31367,19 +31845,15 @@ export class SessionService {
       if (confirmedRuntime.probeUnresponsive) {
         const retained = this.retainDetectionError(
           session,
-          confirmedRuntime.diagnostic ??
-            "runtime probe (tmux or ps) timed out; runtime state unknown",
+          {
+            diagnostic: confirmedRuntime.diagnostic ?? UNKNOWN_RUNTIME_DIAGNOSTIC,
+            timedOut: confirmedRuntime.probeTimedOut === true,
+            counted: true,
+          },
           "runtime_probe",
           probeRevision,
           journalPolicy,
         );
-        this.logEvent("session.runtime.probe_unresponsive", {
-          level: "warn",
-          sessionId: session.id,
-          projectId: session.project,
-          message: `Skipped reconciling ${session.id}: runtime probe (tmux or ps) timed out, runtime state unknown`,
-          details: { tmuxSession: session.tmuxSession, agent: session.agent, reason },
-        });
         return {
           session: retained,
           runtime: confirmedRuntime,
@@ -31408,10 +31882,26 @@ export class SessionService {
     // for the existing sidecar reaper; reconciliation performs no teardown.
     let updated: SessionRecord;
     if (terminalUnavailable) {
+      // Only a launch this process saw alive opens or extends a recovery
+      // episode; attempts, contextSentAt and exhaustedAt carry over.
+      const observedAlive =
+        reason === "runtime_check" &&
+        this.runtimeObservedAlive.has(session.id) &&
+        this.runtimeObservedAlive.get(session.id) === base.agentLaunchId;
       updated = {
         ...base,
         status: "stopped",
         stopReason: "runtime_lost",
+        ...(observedAlive
+          ? {
+              runtimeRecovery: {
+                ...base.runtimeRecovery,
+                attempts: base.runtimeRecovery?.attempts ?? 0,
+                lostAt: updatedAt,
+                ...(base.agentLaunchId !== undefined ? { lostLaunchId: base.agentLaunchId } : {}),
+              },
+            }
+          : {}),
         updatedAt,
       };
     } else {
@@ -31717,14 +32207,40 @@ export class SessionService {
     probeRevision: number,
     journalPolicy: SessionJournalPolicy = "strict",
   ): SessionStateResult {
-    const diagnostic = error instanceof Error ? error.message : String(error);
+    const failure: ProbeFailure = { ...probeErrorFailure(error), counted: true };
+    const diagnostic = failure.diagnostic;
+    const streak =
+      isLiveSessionStatus(session.status) && (failure.timedOut || errorSource === "runtime_probe")
+        ? this.noteProbeFailure(session, failure)
+        : undefined;
     const retained = this.retainDetectionError(
       session,
-      diagnostic,
+      failure,
       errorSource,
       probeRevision,
       journalPolicy,
     );
+    // Nothing persisted: keep the last known state instead of reporting error.
+    if (streak && !hasRetainedSessionError(retained) && !retained.serverErrorAt) {
+      return {
+        session: retained,
+        runtime: {
+          runtimeAlive: false,
+          paneUsable: false,
+          processAlive: false,
+          tmuxActivityAt: null,
+          probeUnresponsive: true,
+          ...(failure.timedOut ? { probeTimedOut: true } : {}),
+          diagnostic,
+        },
+        runtimeProbeStreak: { since: streak.since, failures: streak.failures },
+        state: this.lastKnownState(retained),
+        source: "status",
+        workspacePresent: probeWorkspace(session.worktreePath).exists,
+        serverError: false,
+        agentActivityAt: null,
+      };
+    }
     return {
       session: retained,
       runtime: {
@@ -31733,26 +32249,195 @@ export class SessionService {
         processAlive: false,
         tmuxActivityAt: null,
         probeUnresponsive: true,
+        ...(failure.timedOut ? { probeTimedOut: true } : {}),
         diagnostic,
       },
+      ...(streak ? { runtimeProbeStreak: { since: streak.since, failures: streak.failures } } : {}),
       state: "error",
       source: "status",
-      workspacePresent: false,
+      workspacePresent: streak ? probeWorkspace(session.worktreePath).exists : false,
       serverError: false,
       agentActivityAt: null,
     };
   }
 
+  private matchingProbeStreak(
+    session: Pick<SessionRecord, "id" | "tmuxSession" | "agentLaunchId">,
+  ): RuntimeProbeStreak | undefined {
+    const streak = this.runtimeProbeStreaks.get(session.id);
+    return streak?.tmuxSession === session.tmuxSession &&
+      streak.agentLaunchId === session.agentLaunchId
+      ? streak
+      : undefined;
+  }
+
+  // Streak still inside its backoff window: the caller skips the probe fork.
+  private probeStreakInBackoff(session: SessionRecord): RuntimeProbeStreak | undefined {
+    const streak = this.matchingProbeStreak(session);
+    return streak && streak.failures > 0 && Date.now() < streak.nextProbeAt ? streak : undefined;
+  }
+
+  // Counts one failed read per backoff window, so concurrent classifies and
+  // the shared fleet cache never inflate the streak.
+  private noteProbeFailure(
+    session: SessionRecord,
+    failure: { diagnostic?: string; timedOut: boolean },
+    readout = false,
+  ): RuntimeProbeStreak {
+    const now = Date.now();
+    let streak = this.matchingProbeStreak(session);
+    if (!streak) {
+      streak = {
+        tmuxSession: session.tmuxSession,
+        agentLaunchId: session.agentLaunchId,
+        since: now,
+        failures: 0,
+        nextProbeAt: 0,
+        timedOut: failure.timedOut,
+        diagnostic: failure.diagnostic,
+        episodeLogged: false,
+        persistentLogged: false,
+        readout,
+      };
+      this.runtimeProbeStreaks.set(session.id, streak);
+    }
+    if (streak.failures > 0 && now < streak.nextProbeAt) return streak;
+    if (streak.failures === 0) {
+      streak.since = now;
+      streak.episodeLogged = false;
+      streak.persistentLogged = false;
+    }
+    streak.failures += 1;
+    streak.timedOut = failure.timedOut;
+    streak.diagnostic = failure.diagnostic;
+    streak.readout = readout;
+    streak.nextProbeAt =
+      now +
+      Math.min(
+        PROBE_STREAK_BACKOFF_BASE_MS * 2 ** (streak.failures - 1),
+        PROBE_STREAK_BACKOFF_MAX_MS,
+      );
+    const details = {
+      failures: streak.failures,
+      since: new Date(streak.since).toISOString(),
+      timedOut: streak.timedOut,
+      ...(streak.diagnostic ? { diagnostic: streak.diagnostic } : {}),
+    };
+    if (
+      streak.failures === 1 &&
+      (streak.enteredEventAt === undefined ||
+        now - streak.enteredEventAt >= PROBE_STREAK_EVENT_COOLDOWN_MS)
+    ) {
+      streak.enteredEventAt = now;
+      streak.episodeLogged = true;
+      this.logEvent("session.runtime.probe_unresponsive", {
+        level: "warn",
+        sessionId: session.id,
+        projectId: session.project,
+        message: `Session ${session.id}: runtime probe unreadable, keeping last known state`,
+        details: { phase: "unknown_entered", ...details },
+      });
+    } else if (
+      streak.failures === PROBE_FAILURE_PERSIST_THRESHOLD &&
+      streak.episodeLogged &&
+      !streak.persistentLogged
+    ) {
+      streak.persistentLogged = true;
+      this.logEvent("session.runtime.probe_unresponsive", {
+        level: "error",
+        sessionId: session.id,
+        projectId: session.project,
+        message: `Session ${session.id}: runtime probe unreadable for ${streak.failures} consecutive reads`,
+        details: { phase: "unknown_persistent", ...details },
+      });
+    }
+    return streak;
+  }
+
+  // A readable runtime probe or resource readout ends only the streak its own kind leads.
+  private noteProbeSuccess(session: SessionRecord, readout = false): void {
+    const streak = this.matchingProbeStreak(session);
+    if (!streak || streak.failures === 0 || streak.readout !== readout) return;
+    if (streak.episodeLogged) {
+      this.logEvent("session.runtime.probe_unresponsive", {
+        level: "info",
+        sessionId: session.id,
+        projectId: session.project,
+        message: `Session ${session.id}: runtime probe readable again`,
+        details: {
+          phase: "recovered",
+          failures: streak.failures,
+          since: new Date(streak.since).toISOString(),
+          timedOut: streak.timedOut,
+        },
+      });
+    }
+    streak.failures = 0;
+    streak.episodeLogged = false;
+    streak.persistentLogged = false;
+  }
+
+  private lastKnownState(session: SessionRecord): SessionState {
+    const cached = this.stateCache.get(session.id)?.state;
+    return cached !== undefined && cached !== "error" ? cached : statusFallbackState(session);
+  }
+
+  // One-time cleanup: a probe-only error stamped on a non-live record says
+  // nothing about the agent, so it is stripped.
+  private clearNonLiveProbeError(
+    session: SessionRecord,
+    probeRevision: number,
+    journalPolicy: SessionJournalPolicy | undefined,
+  ): SessionRecord {
+    if (
+      (session.status !== "stopped" &&
+        session.status !== "paused" &&
+        session.status !== "budget_limited") ||
+      !(
+        isProbeOnlyError(session) ||
+        (session.errorSource === "other" && session.error === BARE_PS_ABORT_ERROR)
+      ) ||
+      this.isInRestoreWarmup(session.id) ||
+      this.lifecycle.snapshot(session.id).operation?.phase === "pending"
+    )
+      return session;
+    const latest = readSession(this.config.dataDir, session.id);
+    if (
+      !latest ||
+      latest.status !== session.status ||
+      !sameSessionRuntimeOwner(latest, session) ||
+      latest.agentLaunchId !== session.agentLaunchId ||
+      latest.error !== session.error ||
+      latest.errorSource !== session.errorSource ||
+      !this.lifecycleStateMatches(latest, this.lifecycleStamp(session)) ||
+      this.lifecycle.snapshot(session.id).revision !== probeRevision
+    )
+      return session;
+    const { error: _error, errorSource: _errorSource, ...cleared } = latest;
+    const updated: SessionRecord = { ...cleared, updatedAt: nowIso() };
+    this.writeClassifiedSession(updated, journalPolicy);
+    this.stateCache.delete(session.id);
+    return updated;
+  }
+
   private retainDetectionError(
     session: SessionRecord,
-    diagnostic: string,
+    failure: ProbeFailure,
     errorSource: "runtime_probe" | "other",
     probeRevision: number,
     journalPolicy: SessionJournalPolicy = "strict",
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
-    if (isTerminalSessionStatus(latest.status)) return latest;
+    // Non-live records hold no runtime to probe; a timeout proves nothing.
+    if (!isLiveSessionStatus(latest.status) || failure.timedOut) return latest;
+    if (
+      failure.counted &&
+      errorSource === "runtime_probe" &&
+      (this.matchingProbeStreak(session)?.failures ?? 0) < PROBE_FAILURE_PERSIST_THRESHOLD
+    )
+      return latest;
+    const diagnostic = failure.diagnostic;
     if (
       !sameSessionRuntimeOwner(latest, session) ||
       latest.agentLaunchId !== session.agentLaunchId ||
@@ -31772,7 +32457,9 @@ export class SessionService {
     const retained = { ...latest, error: message, errorSource, updatedAt: nowIso() };
     this.writeClassifiedSession(retained, journalPolicy);
     this.stateCache.delete(session.id);
-    this.logProbeUnresponsive(session, message);
+    // A streak threshold write is reported by the cooldown-gated streak phase events.
+    if (!(failure.counted && errorSource === "runtime_probe"))
+      this.logProbeUnresponsive(session, message);
     return retained;
   }
 
@@ -31831,7 +32518,8 @@ export class SessionService {
       return current ?? session;
     const diagnostic = error instanceof Error ? error.message : String(error);
     const message = processProbe ? STATUS_DETECTION_ERROR_PREFIX + diagnostic : diagnostic;
-    const runtime = await this.readRuntimeSnapshot(session).catch(() => null);
+    const timedOut = processProbe && error.timedOut;
+    const runtime = timedOut ? null : await this.readRuntimeSnapshot(session).catch(() => null);
     operation?.assertActive();
     const latest = readSession(this.config.dataDir, session.id);
     if (
@@ -31847,6 +32535,29 @@ export class SessionService {
     )
       return latest ?? current;
     if (latest && isTerminalSessionStatus(latest.status)) return latest;
+    // A timed-out read proves nothing about the agent: keep the launch, write no error.
+    if (timedOut && latest) {
+      const {
+        error: _error,
+        errorSource: _errorSource,
+        ...merged
+      } = withQueuedMessages(
+        { ...session, ...latest, launchCommand: session.launchCommand },
+        queuedMessages(latest),
+        true,
+      );
+      const launched: SessionRecord = {
+        ...merged,
+        ...(latest.error !== undefined ? { error: latest.error } : {}),
+        ...(latest.errorSource !== undefined ? { errorSource: latest.errorSource } : {}),
+        status: "running",
+        updatedAt: nowIso(),
+      };
+      writeSession(this.config.dataDir, launched);
+      this.stateCache.delete(session.id);
+      this.restoreWarmupUntil.delete(session.id);
+      return launched;
+    }
     const retained: SessionRecord = {
       ...withQueuedMessages(
         { ...session, ...latest, launchCommand: session.launchCommand },
@@ -31948,9 +32659,30 @@ export class SessionService {
       tmuxActivityAt: null,
       probeUnresponsive: false,
     };
-    if (!isTerminalSessionStatus(session.status)) {
+    const liveStatus = isLiveSessionStatus(session.status);
+    if (!liveStatus) this.runtimeProbeStreaks.delete(session.id);
+    const backoffStreak = liveStatus ? this.probeStreakInBackoff(session) : undefined;
+    if (backoffStreak) {
+      runtime = {
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        tmuxActivityAt: null,
+        probeUnresponsive: true,
+        ...(backoffStreak.timedOut ? { probeTimedOut: true } : {}),
+        ...(backoffStreak.diagnostic ? { diagnostic: backoffStreak.diagnostic } : {}),
+      };
+    } else if (!isTerminalSessionStatus(session.status)) {
       try {
         runtime = await this.readRuntimeSnapshot(session);
+        if (liveStatus && runtime.probeUnresponsive) {
+          this.noteProbeFailure(session, {
+            timedOut: runtime.probeTimedOut === true,
+            ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
+          });
+        } else if (liveStatus) {
+          this.noteProbeSuccess(session);
+        }
       } catch (error) {
         const result = this.classificationErrorResult(
           session,
@@ -32013,17 +32745,22 @@ export class SessionService {
         agentActivityAt: null,
       };
     }
-    let effectiveSession = session;
+    let effectiveSession = this.clearNonLiveProbeError(
+      session,
+      probeRevision,
+      options?.journalPolicy,
+    );
     let runtimeOwnerChanged = false;
     if (runtime.probeUnresponsive || workspace.diagnostic) {
+      const { failure, errorSource } = runtimeProbeFailure(
+        runtime,
+        workspace.diagnostic,
+        UNKNOWN_RUNTIME_DIAGNOSTIC,
+      );
       effectiveSession = this.retainDetectionError(
-        session,
-        runtime.diagnostic ??
-          workspace.diagnostic ??
-          "runtime probe (tmux or ps) timed out; runtime state unknown",
-        runtime.diagnostic !== undefined || workspace.diagnostic === undefined
-          ? "runtime_probe"
-          : "other",
+        effectiveSession,
+        { ...failure, counted: true },
+        errorSource,
         probeRevision,
         options?.journalPolicy,
       );
@@ -32083,6 +32820,15 @@ export class SessionService {
     let tokenUsage: ProviderTokenUsageSample | undefined;
     let tokenUsages: ProviderTokenUsageSample[] | undefined;
     let codexProbeRecovery: Awaited<ReturnType<SessionService["classifyCodexState"]>> | undefined;
+    if (
+      (effectiveSession.status === "running" || effectiveSession.status === "spawning") &&
+      !runtime.probeUnresponsive &&
+      runtime.runtimeAlive &&
+      runtime.paneUsable &&
+      runtime.processAlive
+    ) {
+      this.runtimeObservedAlive.set(effectiveSession.id, effectiveSession.agentLaunchId);
+    }
     if (
       options?.reconcileRuntime !== false &&
       (effectiveSession.status === "running" || effectiveSession.status === "spawning")
@@ -32216,13 +32962,34 @@ export class SessionService {
         codexProbeRecovery = native;
       }
     }
+    let runtimeProbeStreak: SessionStateResult["runtimeProbeStreak"];
     if (
-      (runtime.probeUnresponsive && codexProbeRecovery === undefined) ||
+      runtime.probeUnresponsive &&
+      codexProbeRecovery === undefined &&
+      isLiveSessionStatus(effectiveSession.status)
+    ) {
+      const streak = this.noteProbeFailure(effectiveSession, {
+        timedOut: runtime.probeTimedOut === true,
+        ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
+      });
+      runtimeProbeStreak = { since: streak.since, failures: streak.failures };
+    }
+    if (
       workspace.diagnostic ||
       (hasRetainedSessionError(effectiveSession) && codexProbeRecovery === undefined)
     ) {
       state = "error";
       classifiedDetail = effectiveSession.error ?? "State: error";
+    } else if (runtime.probeUnresponsive && codexProbeRecovery === undefined) {
+      // Unreadable probe: keep the last known state; only recorded evidence reports error.
+      if (effectiveSession.serverErrorAt) {
+        state = "error";
+        classifiedDetail = "State: error";
+      } else if (runtimeProbeStreak) {
+        state = this.lastKnownState(effectiveSession);
+      } else {
+        state = statusFallbackState(effectiveSession);
+      }
     } else if (codexProbeRecovery) {
       state = codexProbeRecovery.state;
       stateSource = codexProbeRecovery.source;
@@ -32860,6 +33627,7 @@ export class SessionService {
     return {
       session: effectiveSession,
       runtime,
+      ...(runtimeProbeStreak ? { runtimeProbeStreak } : {}),
       state,
       source: stateSource,
       historySourcePath,
@@ -32965,6 +33733,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      runtimeRecovery: _runtimeRecovery,
       authChangePing: _authChangePing,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
@@ -32975,7 +33744,7 @@ export class SessionService {
       session,
       rawState,
       this.stabilizeState(session.id, rawState),
-      classified.runtime.runtimeAlive,
+      viewRuntimeAlive(session, classified),
       workspacePresent,
     );
     const stateSource =
@@ -33026,7 +33795,8 @@ export class SessionService {
         restrictWrites: resolveRestrictWrites(dashboardSession),
         ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
         ...(displaySlots ? { slots: displaySlots } : {}),
-        runtimeAlive: classified.runtime.runtimeAlive,
+        runtimeAlive: viewRuntimeAlive(session, classified),
+        ...runtimeProbeStaleView(classified),
         workspaceExists: workspacePresent,
         state,
         stateSource,
@@ -33166,15 +33936,19 @@ export class SessionService {
       paneDead = exists && (await tmuxPaneDead(tmuxSession));
     } catch (error) {
       if (!(error instanceof TmuxProbeUnknownError)) throw error;
-      if (session && probeRevision !== undefined)
-        this.retainDetectionError(
-          session,
-          `Resource readout ${tmuxSession}: ${error.message}`,
-          "other",
-          probeRevision,
-        );
+      if (session && probeRevision !== undefined) {
+        // Same streak as the runtime probe: persists only at the threshold.
+        const failure: ProbeFailure = {
+          diagnostic: `Resource readout ${tmuxSession}: ${error.message}`,
+          timedOut: error.timedOut,
+          counted: true,
+        };
+        if (isLiveSessionStatus(session.status)) this.noteProbeFailure(session, failure, true);
+        this.retainDetectionError(session, failure, "runtime_probe", probeRevision);
+      }
       return { exists: false, paneDead: false, diagnostic: error.message };
     }
+    if (session && isLiveSessionStatus(session.status)) this.noteProbeSuccess(session, true);
     if (session && probeRevision !== undefined) {
       const latest = readSession(this.config.dataDir, session.id);
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -33198,22 +33972,22 @@ export class SessionService {
           try {
             runtime = await this.readRuntimeSnapshot(cleared, { fresh: true });
           } catch (error) {
-            this.retainDetectionError(
-              cleared,
-              error instanceof Error ? error.message : String(error),
-              "runtime_probe",
-              probeRevision,
-            );
+            const failure: ProbeFailure = { ...probeErrorFailure(error), counted: true };
+            if (isLiveSessionStatus(cleared.status)) this.noteProbeFailure(cleared, failure);
+            this.retainDetectionError(cleared, failure, "runtime_probe", probeRevision);
             return { exists, paneDead };
           }
           const workspace = probeWorkspace(cleared.worktreePath);
           if (runtime.probeUnresponsive || workspace.diagnostic) {
-            this.retainDetectionError(
-              cleared,
-              runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
-              "runtime_probe",
-              probeRevision,
-            );
+            const counted = runtime.probeUnresponsive;
+            const failure: ProbeFailure = {
+              diagnostic: runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
+              timedOut: runtime.probeTimedOut === true,
+              ...(counted ? { counted } : {}),
+            };
+            if (counted && isLiveSessionStatus(cleared.status))
+              this.noteProbeFailure(cleared, failure);
+            this.retainDetectionError(cleared, failure, "runtime_probe", probeRevision);
           } else if (
             workspace.exists &&
             runtime.runtimeAlive &&
@@ -33406,7 +34180,7 @@ export class SessionService {
       session,
       classified.state,
       this.stabilizeState(session.id, classified.state),
-      classified.runtime.runtimeAlive,
+      viewRuntimeAlive(session, classified),
       workspacePresent,
     );
     const stateSource =
@@ -33438,7 +34212,7 @@ export class SessionService {
     const queuedMessagesView = displayQueuedMessages(session);
     const requestScoped = await this.requestScopedFields(
       session,
-      { state, runtimeAlive: classified.runtime.runtimeAlive },
+      { state, runtimeAlive: viewRuntimeAlive(session, classified) },
       claudeAccounts,
       sessionBatch,
     );
@@ -33468,6 +34242,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      runtimeRecovery: _runtimeRecovery,
       authChangePing: _authChangePing,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields
@@ -33488,7 +34263,8 @@ export class SessionService {
       deskId: workspaceIdOf(session),
       planMode: resolvePlanMode(session),
       restrictWrites: resolveRestrictWrites(session),
-      runtimeAlive: classified.runtime.runtimeAlive,
+      runtimeAlive: viewRuntimeAlive(session, classified),
+      ...runtimeProbeStaleView(classified),
       state,
       stateSource,
       ...(request ? { request } : {}),

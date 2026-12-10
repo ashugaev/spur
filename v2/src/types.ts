@@ -1228,6 +1228,9 @@ export interface AppConfig {
     idleTtlMinutes: number;
     maxAgeWarnMinutes: number;
   };
+  runtimeRecovery: {
+    enabled: boolean;
+  };
   diskBudget: {
     enabled: boolean;
     intervalMinutes: number;
@@ -1356,6 +1359,17 @@ export interface ClaudeStatusOwner {
   agentSessionId: string;
   pid: number;
   procStart?: string;
+}
+
+export interface RuntimeRecoveryRecord {
+  lostAt: string;
+  lostLaunchId?: string;
+  attempts: number;
+  lastAttemptAt?: string;
+  contextSentAt?: string;
+  exhaustedAt?: string;
+  /** Set by the one pre-launch lost-race refund allowed per episode. */
+  refundedAt?: string;
 }
 
 export interface SessionRecord {
@@ -1504,6 +1518,8 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Automatic restore episode for a runtime this daemon saw alive, then lost. */
+  runtimeRecovery?: RuntimeRecoveryRecord;
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1619,6 +1635,14 @@ export interface SessionSidecarView {
   deadPane?: boolean;
 }
 
+/** Runtime probe reads keep failing; the view holds the last known state. */
+export interface RuntimeProbeStale {
+  /** ISO UTC time of the first failed read in the streak. */
+  since: string;
+  /** Consecutive failed reads. */
+  failures: number;
+}
+
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
@@ -1641,6 +1665,7 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
   | "authChangePing"
   | "pipeline"
 > {
@@ -1650,6 +1675,7 @@ export interface SessionView extends Omit<
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
+  runtimeProbeStale?: RuntimeProbeStale;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
@@ -1721,6 +1747,7 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
@@ -1728,6 +1755,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
+  runtimeProbeStale?: RuntimeProbeStale;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;

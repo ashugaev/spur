@@ -320,6 +320,7 @@ import {
   type ScheduleSessionWakeRequest,
   type SendMessageRequest,
   type SessionMemoryRecord,
+  type RuntimeRecoveryRecord,
   type SessionRecord,
   type SessionSidecarView,
   type SessionState,
@@ -463,6 +464,28 @@ function seedQueuedSendSession(state: string) {
   });
   listSessionsMock.mockReturnValue([]);
   return sessions;
+}
+
+// Seeds a non-timeout probe streak so the next failed classify read is the
+// PROBE_FAILURE_PERSIST_THRESHOLD-th (3rd) and persists its diagnostic.
+function seedProbeStreak(
+  service: unknown,
+  record: Pick<SessionRecord, "id" | "tmuxSession" | "agentLaunchId">,
+  failures = 2,
+  readout = false,
+): void {
+  sessionServiceInternals(service).runtimeProbeStreaks.set(record.id, {
+    tmuxSession: record.tmuxSession,
+    agentLaunchId: record.agentLaunchId,
+    since: Date.now(),
+    failures,
+    nextProbeAt: 0,
+    timedOut: false,
+    diagnostic: undefined,
+    episodeLogged: false,
+    persistentLogged: false,
+    readout,
+  });
 }
 
 async function advanceSeconds(seconds: number): Promise<void> {
@@ -14634,7 +14657,9 @@ describe("SessionService", () => {
     const service = await createDisposedSessionService();
     const classified = await sessionServiceInternals(service).classifySessionRecord(record);
     expect(classified.session.status).toBe("running");
-    expect(sessions.get(record.id)?.error).toBeDefined();
+    // Timed-out read: unknown runtime, last known state, nothing persisted.
+    expect(classified.state).toBe("working");
+    expect(sessions.get(record.id)?.error).toBeUndefined();
     expect(killTmuxSessionMock).not.toHaveBeenCalled();
     expect(removeWorktreeMock).not.toHaveBeenCalled();
   });
@@ -19769,7 +19794,10 @@ describe("SessionService", () => {
       expect(sessions.get(record.id)?.submitUnconfirmedAt).toBe(
         sessions.get(record.id)?.queuedMessageTyped?.typedAt,
       );
-      expect(sessions.get(record.id)?.error).toContain("ack process probe denied");
+      // A timed-out read never persists; a send-path diagnostic persists at once.
+      expect(sessions.get(record.id)?.error).toEqual(
+        unresponsive ? undefined : expect.stringContaining("ack process probe denied"),
+      );
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
       expect(killTmuxSessionMock).not.toHaveBeenCalled();
@@ -19834,10 +19862,13 @@ describe("SessionService", () => {
       try {
         await internals.tryDeliverQueuedMessage(record.id);
         const after = sessions.get(record.id);
+        // A timed-out read never persists its diagnostic.
         expect(after?.error).toBe(
-          "Session status detection failed: ack process probe denied after historical heal",
+          unresponsive
+            ? undefined
+            : "Session status detection failed: ack process probe denied after historical heal",
         );
-        expect(after?.errorSource).toBe("runtime_probe");
+        expect(after?.errorSource).toBe(unresponsive ? undefined : "runtime_probe");
         expect(after?.agentSessionId).toBe(record.agentSessionId);
         expect(after?.queuedMessages).toEqual({
           messages: ["later queued"],
@@ -20615,8 +20646,11 @@ describe("SessionService", () => {
         try {
           await internals.tryDeliverQueuedMessage(record.id);
           const after = sessions.get(record.id);
-          expect(after?.error).toBe(`Session status detection failed: ${diagnostic}`);
-          expect(after?.errorSource).toBe("runtime_probe");
+          // A timed-out read never persists its diagnostic.
+          expect(after?.error).toBe(
+            unresponsive ? undefined : `Session status detection failed: ${diagnostic}`,
+          );
+          expect(after?.errorSource).toBe(unresponsive ? undefined : "runtime_probe");
           expect(after?.agentSessionId).toBe(record.agentSessionId);
           expect(after?.agentLaunchId).not.toBe(record.agentLaunchId);
           expect(after?.queuedMessages).toEqual({
@@ -27968,6 +28002,7 @@ describe("SessionService", () => {
         probeUnresponsive: true,
         diagnostic: "ps failed: The operation was aborted",
       });
+      seedProbeStreak(service, record);
 
       try {
         const result = await service.get(record.id);
@@ -28055,6 +28090,7 @@ describe("SessionService", () => {
       probeUnresponsive: true,
       diagnostic: "ps failed: The operation was aborted",
     });
+    seedProbeStreak(service, record);
 
     try {
       const result = await service.get(record.id);
@@ -32043,7 +32079,9 @@ describe("SessionService", () => {
         sidecarTmuxAliveMock.mockRejectedValueOnce(
           new TmuxProbeUnknownError("queued sidecar probe timed out"),
         );
-        expect((await service.get(accepted.id)).state).toBe("error");
+        // A first failed readout only opens the probe streak.
+        expect((await service.get(accepted.id)).state).not.toBe("error");
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
         const recovered = await service.get(accepted.id);
         expect(recovered).toMatchObject({ id: accepted.id, status: "spawning" });
         expect(sessions.get(accepted.id)).toMatchObject({
@@ -37072,6 +37110,9 @@ describe("SessionService", () => {
     });
     await advanceSeconds(5);
     expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+    // The third failed classify read, past its backoff, persists the diagnostic.
+    await advanceSeconds(10);
+    expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
     expect(sessions.get("api-1")?.error).toContain("Session status detection failed:");
     expect(sessions.get("api-1")?.errorSource).toBe("runtime_probe");
     expect((await service.get("api-1")).state).toBe("error");
@@ -37084,7 +37125,8 @@ describe("SessionService", () => {
     // undefined here (not "needs_input"), so this observably-unchanged
     // session would be re-notified — a duplicate desktop + Telegram ping.
     tmuxSessionExistsMock.mockResolvedValue(true);
-    await advanceSeconds(5);
+    // Re-probe waits out the streak backoff (capped at 30s).
+    await advanceSeconds(30);
     expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
     expect(sessions.get("api-1")?.error).toBeUndefined();
     expect(sessions.get("api-1")?.errorSource).toBeUndefined();
@@ -38082,7 +38124,7 @@ describe("SessionService", () => {
   // failed probe (tmuxSessionExistsMock resolving false with
   // getTmuxSessionPresenceMock's default unresponsive:false) and still
   // reconciles to "stopped" exactly as before this change.
-  it("AC9: a fleet probe timing out on both the first read and the fresh:true confirmation leaves a running record untouched and logs probe_unresponsive", async () => {
+  it("AC9: a fleet probe timing out on both the first read and the fresh:true confirmation leaves a running record untouched and keeps its last state", async () => {
     createSessionStore({
       id: "api-1",
       project: "api",
@@ -38116,20 +38158,710 @@ describe("SessionService", () => {
       unresponsive: true,
     });
     logSpurEventMock.mockClear();
+    writeSessionMock.mockClear();
     const second = await service.get("api-1");
 
     expect(second.status).toBe("running");
-    expect(second.state).toBe("error");
-    expect(second.error).toContain("runtime state unknown");
-    expect(logSpurEventUncollapsedMock).toHaveBeenCalledWith(
-      TEST_DATA_DIR,
-      expect.objectContaining({
-        event: "session.runtime.probe_unresponsive",
-        level: "error",
-        sessionId: "api-1",
-      }),
-    );
+    expect(second.state).toBe("waiting");
+    expect(second.runtimeAlive).toBe(true);
+    expect(second.workspaceExists).toBe(true);
+    expect(second.error).toBeUndefined();
+    expect(writeSessionMock).not.toHaveBeenCalled();
+    expect(
+      [...logSpurEventMock.mock.calls, ...logSpurEventUncollapsedMock.mock.calls].filter(
+        ([, entry]) =>
+          entry.event === "session.runtime.probe_unresponsive" && entry.level === "error",
+      ),
+    ).toHaveLength(0);
     service.dispose();
+  });
+
+  // T1 is the AC9 case above.
+  describe("runtime probe timeout keeps last known state", () => {
+    const TIMED_OUT = {
+      present: false,
+      unresponsive: true,
+      diagnostic: "tmux list-windows failed: The operation was aborted",
+    };
+    const PAST_BACKOFF_MS = 31_000;
+    const probeEvents = () =>
+      [...logSpurEventMock.mock.calls, ...logSpurEventUncollapsedMock.mock.calls]
+        .map(([, entry]) => entry)
+        .filter((entry) => entry.event === "session.runtime.probe_unresponsive");
+    const phaseCount = (phase: string) =>
+      probeEvents().filter((entry) => entry.details?.["phase"] === phase).length;
+    const runtimeEvents = (event: string) =>
+      logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === event).length;
+
+    function codexRecord(overrides: Partial<SessionRecord> = {}): SessionRecord {
+      return runningSession({
+        agent: "codex",
+        launchCommand: "codex --dangerously-bypass-approvals-and-sandbox",
+        ...overrides,
+      });
+    }
+
+    async function waitingCodexService(record: SessionRecord = codexRecord()) {
+      const sessions = createSessionStore(record);
+      readAgentHookStateMock.mockReturnValue({
+        state: "waiting",
+        updatedAt: "2026-03-18T10:04:59.000Z",
+      });
+      const service = await createDisposedSessionService();
+      expect((await service.get(record.id)).state).toBe("waiting");
+      logSpurEventMock.mockClear();
+      logSpurEventUncollapsedMock.mockClear();
+      writeSessionMock.mockClear();
+      return { sessions, service, record };
+    }
+
+    function timeOutTmux(): void {
+      getTmuxSessionPresenceMock.mockReset().mockResolvedValue(TIMED_OUT);
+    }
+
+    function restoreTmux(present = true): void {
+      getTmuxSessionPresenceMock.mockReset().mockResolvedValue({ present, unresponsive: false });
+    }
+
+    it("T1b: a timed-out probe thrown inside classify keeps the last state and workspace", async () => {
+      const record = runningSession();
+      createSessionStore(record);
+      mockClaudeJsonlState("waiting");
+      const service = await createDisposedSessionService();
+      expect((await service.get(record.id)).state).toBe("waiting");
+      writeSessionMock.mockClear();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      getTmuxPanePidMock.mockRejectedValue(
+        new TmuxProbeUnknownError("tmux display failed: The operation was aborted", {
+          timedOut: true,
+        }),
+      );
+      // The dashboard row reads workspaceExists from the classify result.
+      const row = (await sessionServiceInternals(service).enrichDashboard(
+        record,
+      )) as DashboardSessionView;
+      expect(row.state).toBe("waiting");
+      expect(row.workspaceExists).toBe(true);
+      expect(row.runtimeAlive).toBe(true);
+      expect(row.runtimeProbeStale).toEqual({ since: new Date().toISOString(), failures: 1 });
+      const view = await service.get(record.id);
+      expect(view.status).toBe("running");
+      expect(view.state).toBe("waiting");
+      expect(view.runtimeAlive).toBe(true);
+      expect(view.workspaceExists).toBe(true);
+      expect(view.runtimeProbeStale).toEqual({ since: new Date().toISOString(), failures: 1 });
+      expect(view.error).toBeUndefined();
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("T2: repeated timeouts then a readable absent read reach stopped runtime_lost", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      timeOutTmux();
+      for (let read = 0; read < 4; read += 1) {
+        expect((await service.get(record.id)).status).toBe("running");
+        vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+      }
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      restoreTmux(false);
+      const stopped = await service.get(record.id);
+      expect(stopped.status).toBe("stopped");
+      expect(sessions.get(record.id)?.stopReason).toBe("runtime_lost");
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      service.dispose();
+    });
+
+    it("T2: repeated timeouts then a readable dead agent process reach errored", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      timeOutTmux();
+      for (let read = 0; read < 4; read += 1) {
+        await service.get(record.id);
+        vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+      }
+      restoreTmux();
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: false,
+        matchedByName: false,
+        unresponsive: false,
+      });
+      const exited = await service.get(record.id);
+      expect(exited.status).toBe("errored");
+      expect(sessions.get(record.id)?.error).toBe("Agent runtime exited unexpectedly.");
+      service.dispose();
+    });
+
+    it("T3: a non-timeout diagnostic persists only on the third consecutive failed read", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      getTmuxSessionPresenceMock.mockReset().mockResolvedValue({
+        present: false,
+        unresponsive: false,
+        diagnostic: "tmux list-windows failed: exit 1",
+      });
+      for (let read = 1; read <= 2; read += 1) {
+        const view = await service.get(record.id);
+        expect(view.state).not.toBe("error");
+        expect(view.runtimeProbeStale?.failures).toBe(read);
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+      }
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      const third = await service.get(record.id);
+      expect(third.state).toBe("error");
+      expect(sessions.get(record.id)).toMatchObject({
+        status: "running",
+        error: "Session status detection failed: tmux list-windows failed: exit 1",
+        errorSource: "runtime_probe",
+      });
+      // Only the streak phase events report the episode.
+      expect(probeEvents().filter((entry) => entry.details?.["phase"] === undefined)).toHaveLength(
+        0,
+      );
+      service.dispose();
+    });
+
+    it("T4: one entered, one persistent and one recovered event per streak; flapping inside the cooldown logs nothing", async () => {
+      const { service, record } = await waitingCodexService();
+      timeOutTmux();
+      for (let get = 0; get < 30; get += 1) {
+        await service.get(record.id);
+        vi.setSystemTime(Date.now() + 15_000);
+      }
+      expect(phaseCount("unknown_entered")).toBe(1);
+      expect(phaseCount("unknown_persistent")).toBe(1);
+      expect(probeEvents()).toHaveLength(2);
+      vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+      restoreTmux();
+      await service.get(record.id);
+      expect(phaseCount("recovered")).toBe(1);
+      expect(probeEvents()).toHaveLength(3);
+      for (let flap = 0; flap < 3; flap += 1) {
+        timeOutTmux();
+        await service.get(record.id);
+        vi.setSystemTime(Date.now() + 3_000);
+        restoreTmux();
+        await service.get(record.id);
+        vi.setSystemTime(Date.now() + 1_000);
+      }
+      expect(probeEvents()).toHaveLength(3);
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("T4b: a non-timeout streak plus flaps inside the cooldown logs at most 3 probe events", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      const started = Date.now();
+      const failRead = () =>
+        getTmuxSessionPresenceMock.mockReset().mockResolvedValue({
+          present: false,
+          unresponsive: false,
+          diagnostic: "tmux list-windows failed: exit 1",
+        });
+      for (let flap = 0; flap < 4; flap += 1) {
+        failRead();
+        for (let read = 0; read < 3; read += 1) {
+          await service.get(record.id);
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(sessions.get(record.id)?.error).toBe(
+          "Session status detection failed: tmux list-windows failed: exit 1",
+        );
+        restoreTmux();
+        await service.get(record.id);
+        // Recovery clears the persisted error, so the next flap writes it again.
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        vi.setSystemTime(Date.now() + 1_000);
+      }
+      expect(Date.now() - started).toBeLessThan(10 * 60 * 1000);
+      expect(probeEvents().length).toBeLessThanOrEqual(3);
+      service.dispose();
+    });
+
+    it("T5: re-probes only after the backoff window, capped at 30 seconds", async () => {
+      const { service, record } = await waitingCodexService();
+      timeOutTmux();
+      await service.get(record.id);
+      const probes = () => getTmuxSessionPresenceMock.mock.calls.length;
+      const afterFirst = probes();
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.get(record.id);
+      expect(probes()).toBe(afterFirst);
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.get(record.id);
+      expect(probes()).toBeGreaterThan(afterFirst);
+      const streaks = sessionServiceInternals(service).runtimeProbeStreaks;
+      for (let read = 0; read < 6; read += 1) {
+        const streak = streaks.get(record.id);
+        if (!streak) throw new Error("missing probe streak");
+        expect(streak.nextProbeAt - Date.now()).toBeLessThanOrEqual(30_000);
+        vi.setSystemTime(streak.nextProbeAt);
+        const before = probes();
+        await service.get(record.id);
+        expect(probes()).toBeGreaterThan(before);
+      }
+      expect(streaks.get(record.id)?.failures).toBe(8);
+      service.dispose();
+    });
+
+    it("T6: after a restart, timeouts show working, runtimeAlive true and write nothing", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      service.dispose();
+      const restarted = await createDisposedSessionService();
+      timeOutTmux();
+      const view = await restarted.get(record.id);
+      expect(view.state).toBe("working");
+      expect(view.runtimeAlive).toBe(true);
+      expect(view.error).toBeUndefined();
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      restarted.dispose();
+    });
+
+    it.each(["stopped", "paused", "budget_limited"] as const)(
+      "T7: a %s record never gets a probe error stamped",
+      async (status) => {
+        const record = codexRecord({ status, sidecarNames: ["dev"] });
+        const sessions = createSessionStore(record);
+        const service = await createDisposedSessionService();
+        // An uncounted reporting path: a non-timeout sidecar readout failure.
+        const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+        sidecarTmuxAliveMock.mockRejectedValue(new TmuxProbeUnknownError("readout denied"));
+        for (const presence of [
+          TIMED_OUT,
+          { present: false, unresponsive: false, diagnostic: "tmux list-windows failed: exit 1" },
+        ]) {
+          getTmuxSessionPresenceMock.mockReset().mockResolvedValue(presence);
+          for (let read = 0; read < 4; read += 1) {
+            const view = await service.get(record.id);
+            expect(view.runtimeProbeStale).toBeUndefined();
+            vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+          }
+        }
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(sessions.get(record.id)?.status).toBe(status);
+        service.dispose();
+      },
+    );
+
+    it.each([
+      {
+        error: "Session status detection failed: runtime state unknown",
+        errorSource: "runtime_probe",
+      },
+      {
+        error: "Session status detection failed: Resource readout api-1--dev: timed out",
+        errorSource: "other",
+      },
+      { error: "ps failed: The operation was aborted", errorSource: "other" },
+    ] as const)(
+      "T8: clears a stopped record's legacy probe-only error once: $error",
+      async ({ error, errorSource }) => {
+        const record = codexRecord({
+          status: "stopped",
+          stopReason: "runtime_lost",
+          error,
+          errorSource,
+        });
+        const sessions = createSessionStore(record);
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const service = await createDisposedSessionService();
+        const first = await service.get(record.id);
+        expect(first.state).toBe("stopped");
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(sessions.get(record.id)?.errorSource).toBeUndefined();
+        expect(writeSessionMock).toHaveBeenCalledTimes(1);
+        writeSessionMock.mockClear();
+        await service.get(record.id);
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        service.dispose();
+      },
+    );
+
+    it.each([
+      {
+        name: "errored probe text",
+        overrides: {
+          status: "errored",
+          error: "Session status detection failed: runtime state unknown",
+          errorSource: "runtime_probe",
+        },
+      },
+      {
+        name: "stopped missing worktree",
+        overrides: { status: "stopped", error: "Agent worktree is missing.", errorSource: "other" },
+      },
+      {
+        name: "running bare ps abort",
+        overrides: {
+          status: "running",
+          error: "ps failed: The operation was aborted",
+          errorSource: "other",
+        },
+      },
+    ] as const)("T8: leaves $name untouched", async ({ overrides }) => {
+      const record = codexRecord(overrides);
+      const sessions = createSessionStore(record);
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const service = await createDisposedSessionService();
+      await service.get(record.id);
+      expect(sessions.get(record.id)?.error).toBe(overrides.error);
+      expect(sessions.get(record.id)?.errorSource).toBe(overrides.errorSource);
+      service.dispose();
+    });
+
+    it("T8: a cleared stopped record with a live runtime is promoted to running", async () => {
+      const record = codexRecord({
+        status: "stopped",
+        stopReason: "runtime_lost",
+        error: "Session status detection failed: runtime state unknown",
+        errorSource: "runtime_probe",
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      await service.get(record.id);
+      await service.get(record.id);
+      expect(sessions.get(record.id)?.status).toBe("running");
+      expect(sessions.get(record.id)?.stopReason).toBeUndefined();
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      service.dispose();
+    });
+
+    it("T8: a cleared manual_pause record with a live runtime stays stopped", async () => {
+      const record = codexRecord({
+        status: "stopped",
+        stopReason: "manual_pause",
+        error: "Session status detection failed: runtime state unknown",
+        errorSource: "runtime_probe",
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      await service.get(record.id);
+      await service.get(record.id);
+      expect(sessions.get(record.id)?.status).toBe("stopped");
+      expect(sessions.get(record.id)?.stopReason).toBe("manual_pause");
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      service.dispose();
+    });
+
+    it("T9: a timed-out sidecar readout never errors the agent session", async () => {
+      const record = runningSession({ sidecarNames: ["dev"] });
+      const sessions = createSessionStore(record);
+      mockClaudeJsonlState("waiting");
+      const service = await createDisposedSessionService();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      sidecarTmuxAliveMock.mockRejectedValue(
+        new TmuxProbeUnknownError("tmux list-windows failed: The operation was aborted", {
+          timedOut: true,
+        }),
+      );
+      const view = await service.get(record.id);
+      expect(view.state).not.toBe("error");
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    describe("T13: a sidecar readout failure rides the probe streak", () => {
+      const READOUT_ERROR =
+        "Session status detection failed: Resource readout api-1--dev: tmux list-windows failed: exit 1";
+
+      async function readoutService() {
+        const ctx = await waitingCodexService(codexRecord({ sidecarNames: ["dev"] }));
+        logSpurEventMock.mockClear();
+        logSpurEventUncollapsedMock.mockClear();
+        writeSessionMock.mockClear();
+        return ctx;
+      }
+
+      async function failReadout(timedOut = false): Promise<void> {
+        const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+        sidecarTmuxAliveMock
+          .mockReset()
+          .mockRejectedValue(
+            new TmuxProbeUnknownError(
+              timedOut
+                ? "tmux list-windows failed: The operation was aborted"
+                : "tmux list-windows failed: exit 1",
+              { timedOut },
+            ),
+          );
+      }
+
+      it("persists only on the third consecutive failed readout", async () => {
+        const { sessions, service, record } = await readoutService();
+        await failReadout();
+        for (let read = 1; read <= 2; read += 1) {
+          const view = await service.get(record.id);
+          expect(view.state).not.toBe("error");
+          expect(sessions.get(record.id)?.error).toBeUndefined();
+          expect(
+            sessionServiceInternals(service).runtimeProbeStreaks.get(record.id)?.failures,
+          ).toBe(read);
+          // Inside the backoff window the row reads the streak.
+          const stale = await service.get(record.id);
+          expect(stale.state).not.toBe("error");
+          expect(stale.runtimeAlive).toBe(true);
+          expect(stale.runtimeProbeStale?.failures).toBe(read);
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        await service.get(record.id);
+        expect(sessions.get(record.id)).toMatchObject({ status: "running", error: READOUT_ERROR });
+        expect((await service.get(record.id)).state).toBe("error");
+        // Only the streak phase events report the episode.
+        expect(
+          probeEvents().filter((entry) => entry.details?.["phase"] === undefined),
+        ).toHaveLength(0);
+        service.dispose();
+      });
+
+      it("a readable readout resets the streak", async () => {
+        const { sessions, service, record } = await readoutService();
+        for (let round = 0; round < 3; round += 1) {
+          await failReadout();
+          for (let read = 0; read < 2; read += 1) {
+            await service.get(record.id);
+            vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+          }
+          sidecarTmuxAliveMock.mockReset().mockResolvedValue(true);
+          await service.get(record.id);
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        service.dispose();
+      });
+
+      it("non-timeout readout flaps log at most 3 probe events per 10 minutes", async () => {
+        const { sessions, service, record } = await readoutService();
+        const started = Date.now();
+        for (let flap = 0; flap < 4; flap += 1) {
+          await failReadout();
+          for (let read = 0; read < 3; read += 1) {
+            await service.get(record.id);
+            vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+          }
+          expect(sessions.get(record.id)?.error).toBe(READOUT_ERROR);
+          sidecarTmuxAliveMock.mockReset().mockResolvedValue(true);
+          await service.get(record.id);
+          expect(sessions.get(record.id)?.error).toBeUndefined();
+          vi.setSystemTime(Date.now() + 1_000);
+        }
+        expect(Date.now() - started).toBeLessThan(10 * 60 * 1000);
+        expect(probeEvents().length).toBeLessThanOrEqual(3);
+        expect(
+          probeEvents().filter((entry) => entry.details?.["phase"] === undefined),
+        ).toHaveLength(0);
+        service.dispose();
+      });
+
+      it("a timed-out readout never persists", async () => {
+        const { sessions, service, record } = await readoutService();
+        await failReadout(true);
+        for (let read = 0; read < 5; read += 1) {
+          expect((await service.get(record.id)).state).not.toBe("error");
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(sessionServiceInternals(service).runtimeProbeStreaks.get(record.id)?.failures).toBe(
+          5,
+        );
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        service.dispose();
+      });
+    });
+
+    it("T10: runtimeProbeStale rides detail, list and dashboard rows during a streak only", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      const dashboardRow = async () =>
+        (await sessionServiceInternals(service).enrichDashboard(
+          sessions.get(record.id) ?? record,
+        )) as DashboardSessionView;
+      timeOutTmux();
+      const since = new Date().toISOString();
+      const detail = await service.get(record.id);
+      expect(detail.runtimeProbeStale).toEqual({ since, failures: 1 });
+      vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+      const [row] = await service.list();
+      expect(row?.runtimeProbeStale).toEqual({ since, failures: 2 });
+      const stale = await dashboardRow();
+      expect(stale.runtimeProbeStale).toEqual({ since, failures: 2 });
+      expect(stale.runtimeAlive).toBe(true);
+      vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+      restoreTmux();
+      expect((await service.get(record.id)).runtimeProbeStale).toBeUndefined();
+      expect((await service.list())[0]?.runtimeProbeStale).toBeUndefined();
+      expect((await dashboardRow()).runtimeProbeStale).toBeUndefined();
+      service.dispose();
+    });
+
+    it("T10: a stopped record with timed-out probes never carries runtimeProbeStale", async () => {
+      const record = codexRecord({ status: "stopped" });
+      createSessionStore(record);
+      timeOutTmux();
+      const service = await createDisposedSessionService();
+      expect((await service.get(record.id)).runtimeProbeStale).toBeUndefined();
+      expect((await service.list())[0]?.runtimeProbeStale).toBeUndefined();
+      service.dispose();
+    });
+
+    it.each([
+      { name: "legacy probe error, timed-out snapshot", evidence: "legacy", path: "snapshot" },
+      { name: "legacy probe error, thrown timeout", evidence: "legacy", path: "thrown" },
+      { name: "serverErrorAt, timed-out snapshot", evidence: "serverErrorAt", path: "snapshot" },
+    ] as const)(
+      "T12: a running record with $name keeps runtimeAlive true in error state",
+      async ({ evidence, path }) => {
+        const record = codexRecord(
+          evidence === "legacy"
+            ? {
+                error: "Session status detection failed: tmux list-windows failed: exit 1",
+                errorSource: "runtime_probe",
+              }
+            : { serverErrorAt: "2026-03-18T10:00:00.000Z" },
+        );
+        createSessionStore(record);
+        const service = await createDisposedSessionService();
+        if (path === "snapshot") {
+          timeOutTmux();
+        } else {
+          const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+          vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockRejectedValue(
+            new TmuxProbeUnknownError(TIMED_OUT.diagnostic, { timedOut: true }),
+          );
+        }
+        // First read: the dashboard row reads workspaceExists from the classify result.
+        const row = (await sessionServiceInternals(service).enrichDashboard(
+          record,
+        )) as DashboardSessionView;
+        expect(row.state).toBe("error");
+        expect(row.runtimeAlive).toBe(true);
+        expect(row.workspaceExists).toBe(true);
+        const view = await service.get(record.id);
+        expect(view.status).toBe("running");
+        expect(view.state).toBe("error");
+        expect(view.runtimeAlive).toBe(true);
+        expect(view.workspaceExists).toBe(true);
+        expect(view.runtimeProbeStale).toBeUndefined();
+        service.dispose();
+      },
+    );
+
+    it("T12: boot reconcile persists no first-read non-timeout diagnostic", async () => {
+      const record = codexRecord();
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: true,
+        diagnostic: "tmux list-windows failed: exit 1",
+      });
+      writeSessionMock.mockClear();
+      await service.reconcileStoppedSessions();
+      expect(sessions.get(record.id)?.status).toBe("running");
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("T12: a record that left live status restarts its streak from zero failures", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      seedProbeStreak(service, record, 2);
+      sessions.set(record.id, { ...record, status: "stopped", stopReason: "manual_pause" });
+      await service.get(record.id);
+      sessions.set(record.id, record);
+      timeOutTmux();
+      expect((await service.get(record.id)).runtimeProbeStale?.failures).toBe(1);
+      service.dispose();
+    });
+
+    // Same service as the caller: the module (and its error classes) reload per service.
+    async function processProbeError(service: unknown, unresponsive: boolean): Promise<unknown> {
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: false,
+        matchedByName: false,
+        unresponsive,
+        diagnostic: "ps failed: The operation was aborted",
+      });
+      const error = await sessionServiceInternals(service)
+        .sendAgentMessage(runningSession(), "hello")
+        .catch((caught: unknown) => caught);
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: true,
+        matchedByName: true,
+        unresponsive: false,
+      });
+      return error;
+    }
+
+    it("T11a: a timed-out agent process probe throws an unknown error marked timedOut", async () => {
+      createSessionStore(runningSession());
+      const service = await createDisposedSessionService();
+      // retentionAttempted marks the agent-process subclass agentProcessAlive throws.
+      await expect(processProbeError(service, true)).resolves.toMatchObject({
+        name: "TmuxProbeUnknownError",
+        retentionAttempted: false,
+        timedOut: true,
+      });
+      await expect(processProbeError(service, false)).resolves.toMatchObject({
+        name: "TmuxProbeUnknownError",
+        retentionAttempted: false,
+        timedOut: false,
+      });
+      service.dispose();
+    });
+
+    it("T11b: a timed-out launch probe moves spawning to running without an error", async () => {
+      const record = runningSession({ status: "spawning" });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      const error = await processProbeError(service, true);
+      logSpurEventMock.mockClear();
+      await sessionServiceInternals(service).retainLaunchedError(record, error);
+      expect(sessions.get(record.id)?.status).toBe("running");
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(sessions.get(record.id)?.errorSource).toBeUndefined();
+      expect(runtimeEvents("session.runtime.errored")).toBe(0);
+      mockClaudeJsonlState("waiting");
+      await service.get(record.id);
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(sessions.get(record.id)?.status).toBe("running");
+      service.dispose();
+    });
+
+    it("T11b: a timed-out launch probe leaves a running record without an error", async () => {
+      const record = runningSession({
+        queuedMessages: { messages: ["after launch"], awaitingPrompt: false },
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      const error = await processProbeError(service, true);
+      logSpurEventMock.mockClear();
+      await sessionServiceInternals(service).retainLaunchedError(record, error);
+      expect(sessions.get(record.id)).toMatchObject({
+        status: "running",
+        queuedMessages: { messages: ["after launch"], awaitingPrompt: true },
+      });
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(runtimeEvents("session.runtime.errored")).toBe(0);
+      service.dispose();
+    });
+
+    it("T11b: a non-timeout launch probe still writes the runtime_probe error", async () => {
+      const record = runningSession();
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      const error = await processProbeError(service, false);
+      await sessionServiceInternals(service).retainLaunchedError(record, error);
+      expect(sessions.get(record.id)).toMatchObject({
+        status: "running",
+        error: "Session status detection failed: ps failed: The operation was aborted",
+        errorSource: "runtime_probe",
+      });
+      service.dispose();
+    });
   });
 
   it.each(
@@ -38217,7 +38949,11 @@ describe("SessionService", () => {
         await probing;
         if (boundary === "classification" || boundary === "boot") {
           expect(probe).toHaveBeenNthCalledWith(2, record, { fresh: true });
+          // Counted fresh-read failure: the streak sits at the persist threshold.
+          seedProbeStreak(service, record, 3);
         }
+        // Two failed reads already counted: this readout failure is the third.
+        if (boundary === "reporting") seedProbeStreak(service, record, 2);
         if (guard === "lifecycle") {
           const owner = internals.lifecycle.begin("complete", [record.id]);
           internals.lifecycle.settle(
@@ -38253,7 +38989,7 @@ describe("SessionService", () => {
           expect(after?.error).toBe(
             `Session status detection failed: ${boundary === "reporting" ? `Resource readout ${record.tmuxSession}: ` : ""}${diagnostic}`,
           );
-          expect(after?.errorSource).toBe(boundary === "reporting" ? "other" : "runtime_probe");
+          expect(after?.errorSource).toBe("runtime_probe");
           expect(writeSessionMock).toHaveBeenCalledTimes(1);
         } else {
           expect(after).toEqual(replacement);
@@ -38277,7 +39013,7 @@ describe("SessionService", () => {
     },
   );
 
-  it("heals a rejected fresh runtime confirmation after a live probe", async () => {
+  it("writes no error for a rejected fresh runtime confirmation after a live probe", async () => {
     const record = runningSession();
     const sessions = createSessionStore(record);
     const service = await createDisposedSessionService();
@@ -38295,8 +39031,10 @@ describe("SessionService", () => {
     await advanceSeconds(2);
     const failed = await pending;
     expect(failed.session.status).toBe("running");
-    expect(failed.session.errorSource).toBe("runtime_probe");
-    expect(sessions.get(record.id)?.error).toContain("transient fresh probe failure");
+    // One failed read stays below the persist threshold: last known state.
+    expect(failed.state).toBe("working");
+    expect(failed.session.errorSource).toBeUndefined();
+    expect(sessions.get(record.id)?.error).toBeUndefined();
     expect(killTmuxSessionMock).not.toHaveBeenCalled();
 
     snapshot.mockResolvedValue({
@@ -38465,7 +39203,7 @@ describe("SessionService", () => {
     expect(probeTmuxProcessMatchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("AC7: a ps timeout kill preserves a running record and persists probe_unresponsive", async () => {
+  it("AC7: a ps timeout kill preserves a running record, writes nothing and logs probe_unresponsive", async () => {
     const sessions = createSessionStore();
     sessions.set("api-1", runningSession({ id: "api-1" }));
     readAgentHookStateMock.mockReturnValue({
@@ -38475,24 +39213,30 @@ describe("SessionService", () => {
     const { SessionService } = await loadSessionServiceModule();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-    await service.get("api-1");
+    const first = await service.get("api-1");
 
     probeTmuxProcessMatchMock.mockReset().mockResolvedValue(PS_TIMED_OUT);
     logSpurEventMock.mockClear();
+    writeSessionMock.mockClear();
     const second = await service.get("api-1");
 
     expect(second.status).toBe("running");
-    expect(sessions.get("api-1")?.error).toContain("runtime state unknown");
+    expect(second.state).toBe(first.state);
+    expect(second.runtimeAlive).toBe(true);
+    expect(sessions.get("api-1")?.error).toBeUndefined();
+    expect(writeSessionMock).not.toHaveBeenCalled();
     expect(killTmuxSessionMock).not.toHaveBeenCalled();
     expect(removeWorktreeMock).not.toHaveBeenCalled();
-    expect(logSpurEventUncollapsedMock).toHaveBeenCalledWith(
+    expect(logSpurEventMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
       expect.objectContaining({
         event: "session.runtime.probe_unresponsive",
-        level: "error",
+        level: "warn",
         sessionId: "api-1",
+        details: expect.objectContaining({ phase: "unknown_entered", timedOut: true }),
       }),
     );
+    expect(logSpurEventUncollapsedMock).not.toHaveBeenCalled();
     service.dispose();
   });
 
@@ -38511,9 +39255,10 @@ describe("SessionService", () => {
       const retain = (diagnostic: string) => {
         const current = sessions.get("api-1");
         if (!current) throw new Error("missing api-1");
+        // Uncounted, not timed out: the only runtime_probe write that still logs.
         return internals.retainDetectionError(
           current,
-          diagnostic,
+          { diagnostic, timedOut: false },
           "runtime_probe",
           internals.lifecycle.snapshot("api-1").revision,
         );
@@ -40424,12 +41169,13 @@ describe("SessionService", () => {
         expect(createTmuxSessionMock).toHaveBeenCalledTimes(launches);
         expect(sessions.get(record.id)?.agentLaunchId).not.toBe(record.agentLaunchId);
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        // A timed-out ps read never persists an error: the launch stays running.
         expect(sessions.get(record.id)).toMatchObject({
           status: "running",
-          error: `Session status detection failed: ${diagnostic}`,
-          errorSource: "runtime_probe",
           queuedMessages: { messages: ["queued after recovery"], awaitingPrompt: true },
         });
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(sessions.get(record.id)?.errorSource).toBeUndefined();
         probeTmuxProcessMatchMock.mockResolvedValue({
           alive: false,
           matchedByName: false,
@@ -40437,7 +41183,10 @@ describe("SessionService", () => {
           diagnostic,
         });
         readCodexRolloutStateMock.mockResolvedValue({ rollout: null, rateLimit: null });
-        expect((await service.get(record.id)).state).toBe("error");
+        const stale = await service.get(record.id);
+        expect(stale.state).not.toBe("error");
+        expect(stale.runtimeAlive).toBe(true);
+        expect(stale.runtimeProbeStale).toBeDefined();
         await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         expect(createTmuxSessionMock).toHaveBeenCalledTimes(launches);
@@ -40741,14 +41490,20 @@ describe("SessionService", () => {
         sidecarTmuxAliveMock
           .mockRejectedValueOnce(new TmuxProbeUnknownError("sidecar probe timed out"))
           .mockResolvedValue(sidecar.exists);
-        tmuxPaneDeadMock.mockResolvedValue(sidecar.paneDead);
+        // Only the sidecar pane is dead: a dead agent pane stops the session,
+        // and a stopped record never carries a readout error.
+        tmuxPaneDeadMock.mockImplementation(
+          async (name: string) => name === "api-1--dev" && sidecar.paneDead,
+        );
         try {
+          // Two failed readouts already counted: this one is the third.
+          seedProbeStreak(service, record, 2, true);
           const failed = await service.get(record.id);
           expect(failed.state).toBe("error");
           expect(sessions.get(record.id)).toMatchObject({
             error:
               "Session status detection failed: Resource readout api-1--dev: sidecar probe timed out",
-            errorSource: "other",
+            errorSource: "runtime_probe",
           });
           const recovered = await service.get(record.id);
           expect(recovered.sidecars.find((item) => item.name === "dev")?.alive).toBe(false);
@@ -40773,6 +41528,7 @@ describe("SessionService", () => {
         probeUnresponsive: false,
       });
       try {
+        seedProbeStreak(service, record, 2, true);
         expect((await service.get(record.id)).state).toBe("error");
         await service.send(record.id, { message: "held during readout error", queue: true });
         expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
@@ -40906,6 +41662,8 @@ describe("SessionService", () => {
           )
           .mockResolvedValue(healthy);
         try {
+          // A counted runtime failure persists at the third read; a workspace one at once.
+          if (kind === "runtime") seedProbeStreak(service, record, 2);
           await readSidecar(internals, record);
           expect(snapshot).toHaveBeenCalledOnce();
           expect(sessions.get(record.id)).toMatchObject({
@@ -40914,6 +41672,8 @@ describe("SessionService", () => {
             queuedMessages: record.queuedMessages,
           });
           expect(internals.deliveryRuns.has(record.id)).toBe(false);
+          // Re-probe after the streak backoff window.
+          vi.setSystemTime(Date.now() + 31_000);
           await internals.classifySessionRecord(sessions.get(record.id)!);
           await vi.waitFor(
             () => {
@@ -47895,8 +48655,9 @@ describe("SessionService", () => {
       project: "api",
       prompt: "hello",
     });
-    expect(result.state).toBe("error");
-    expect(result.error).toContain("enrich boom");
+    // One failed read stays below the persist threshold: last known state.
+    expect(result.state).toBe("working");
+    expect(result.error).toBeUndefined();
 
     expect(createTmuxSidecarSessionMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -47908,8 +48669,8 @@ describe("SessionService", () => {
     expect(writeSessionMock.mock.calls.at(-1)?.[1]).toMatchObject({
       id: "api-1",
       status: "running",
-      error: expect.stringContaining("enrich boom"),
     });
+    expect(writeSessionMock.mock.calls.at(-1)?.[1]).not.toHaveProperty("error");
     expect(writeSessionMock.mock.calls.at(-1)?.[1]).toHaveProperty("sidecarPorts");
   });
 
@@ -67261,6 +68022,10 @@ describe("SessionService", () => {
           sidecarTmuxAliveMock.mockRejectedValue(
             new TmuxProbeUnknownError("reporting probe failed"),
           );
+          // Two failed readouts already counted: this one is the third.
+          const current = records.get(original.id);
+          if (!current) throw new Error("missing record");
+          seedProbeStreak(service, current, 2, true);
         }
         const row = await service.get(original.id);
         expect(row.lifecycle).toMatchObject({
@@ -77271,7 +78036,9 @@ describe("SessionService", () => {
           });
         });
         expect(await internals.stopForTokenBudget({ id: "api-1" })).toBe(false);
-        expect(sessions.get("api-1")?.error).toContain("late ps timeout");
+        // Timed-out read: vetoed and never persisted.
+        expect(sessions.get("api-1")?.error).toBeUndefined();
+        expect(sessions.get("api-1")?.status).toBe("running");
         expect(teardown).toHaveBeenCalledTimes(phase === "sidecar" ? 1 : 0);
         expect(release).not.toHaveBeenCalled();
       });
@@ -85024,6 +85791,8 @@ describe("SessionService", () => {
               error: "Session status detection failed: ps failed: malformed process table output",
               errorSource: "other",
             });
+          // Two failed reads seen: the observing classify read persists its diagnostic.
+          seedProbeStreak(service, held);
           if (receipt === "lifecycle" || receipt === "launch") {
             const scanning = deferred<undefined>();
             const continueScan = deferred<undefined>();
@@ -85351,6 +86120,10 @@ describe("SessionService", () => {
               unresponsive: false,
               diagnostic,
             });
+          // Two failed reads seen: this one persists the diagnostic.
+          const held = sessions.get("api-1");
+          if (!held) throw new Error("missing historical ACK fixture");
+          seedProbeStreak(service, held);
           const view = await service.get("api-1");
           expect(view.state).toBe("error");
           expect(sessions.get("api-1")?.error).toContain(diagnostic);
@@ -85565,6 +86338,8 @@ describe("SessionService", () => {
           unresponsive: false,
           diagnostic: "original unknown probe",
         });
+        // Two failed reads seen: the next one persists the diagnostic.
+        seedProbeStreak(observer, sessions.get("api-1") ?? current);
         await observer.get("api-1").catch(() => undefined);
         await observer.get("api-1").catch(() => undefined);
         expect(eventsNamed("session.submit.confirmed")).toHaveLength(guard === "restart" ? 1 : 0);
@@ -86585,13 +87360,14 @@ describe("SessionService", () => {
       });
       service.startBackgroundLoops();
 
-      // AC10: `startBackgroundLoops` registers exactly the eight pre-existing
+      // AC10: `startBackgroundLoops` registers exactly the nine pre-existing
       // loops (attention, scheduled wake, sidecar reaper, memory shed,
-      // dashboard cache, reaper, session gc, usage recheck) — no extra timer
-      // for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
-      // SESSION_GC_TICK_MS coincidentally shares the same 5-minute period, so
-      // two calls legitimately carry that same ms argument already.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(8);
+      // dashboard cache, reaper, session gc, usage recheck, runtime recovery)
+      // — no extra timer for this feature. Not asserted by filtering on
+      // REAP_INTERVAL_MS's value alone: SESSION_GC_TICK_MS coincidentally
+      // shares the same 5-minute period, so two calls legitimately carry that
+      // same ms argument already.
+      expect(setIntervalSpy).toHaveBeenCalledTimes(9);
       const reaperIntervalCalls = setIntervalSpy.mock.calls.filter(
         (call) => call[1] === REAP_INTERVAL_MS,
       );
@@ -86700,6 +87476,8 @@ describe("SessionService", () => {
       });
       const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
       sidecarTmuxAliveMock.mockRejectedValue(new TmuxProbeUnknownError("resource unavailable"));
+      // Two failed readouts already counted: this tick's readout is the third.
+      seedProbeStreak(service, record, 2, true);
       const notify = vi
         .spyOn(
           service as unknown as {
@@ -86734,11 +87512,18 @@ describe("SessionService", () => {
         tmuxSessionExistsMock.mockRejectedValue(new Error("probe unavailable"));
         readClaudeJsonlStateMock.mockClear();
         const internals = sessionServiceInternals(service);
-        await internals.pollAttentionStates(baseline);
-        expect(internals.attentionStates.has("api-1")).toBe(false);
-        expect(internals.lastObservedRunStates.has("api-1")).toBe(false);
+        // A non-timeout probe failure persists on the third consecutive read;
+        // every tick before and after it is detection-only.
+        for (let tick = 1; tick <= 3; tick += 1) {
+          await internals.pollAttentionStates(baseline);
+          expect(internals.attentionStates.has("api-1")).toBe(false);
+          expect(internals.lastObservedRunStates.has("api-1")).toBe(false);
+          expect(sessions.get("api-1")?.error).toEqual(
+            tick < 3 ? undefined : expect.stringContaining("probe unavailable"),
+          );
+          vi.setSystemTime(Date.now() + 30_000);
+        }
         expect(readClaudeJsonlStateMock).not.toHaveBeenCalled();
-        expect(sessions.get("api-1")?.error).toContain("probe unavailable");
         expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
       },
     );
@@ -86784,6 +87569,8 @@ describe("SessionService", () => {
         });
         sessions.set(record.id, record);
         sessions.set("api-2", runningSession({ id: "api-2" }));
+        // Two failed readouts already counted: the next one is the third.
+        seedProbeStreak(service, record, 2, true);
         const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
         const diagnostic = `${probe} snapshot unavailable`;
         const unknown = new TmuxProbeUnknownError(diagnostic);
@@ -86824,7 +87611,7 @@ describe("SessionService", () => {
         const detail = await service.get(record.id);
         expect(detail).toMatchObject({ state: "error", status: "running" });
         expect(detail.error).toContain(diagnostic);
-        expect(sessions.get(record.id)?.errorSource).toBe("other");
+        expect(sessions.get(record.id)?.errorSource).toBe("runtime_probe");
         expect("errorSource" in detail).toBe(false);
         expect(detail.sidecars[0]).toMatchObject({ name: "dev" });
         expect(detail.sidecars[0]?.deadPane).toBeUndefined();
@@ -86965,7 +87752,18 @@ describe("SessionService", () => {
             diagnostic,
           });
 
-        const first = await sessionServiceInternals(service).classifySessionRecord(record);
+        // A non-timeout diagnostic persists on the third consecutive read.
+        for (let read = 1; read < 3; read += 1) {
+          const early = await sessionServiceInternals(service).classifySessionRecord(
+            sessions.get(record.id) ?? record,
+          );
+          expect(early.state).not.toBe("error");
+          expect(sessions.get(record.id)?.error).toBeUndefined();
+          vi.setSystemTime(Date.now() + 30_000);
+        }
+        const first = await sessionServiceInternals(service).classifySessionRecord(
+          sessions.get(record.id) ?? record,
+        );
         expect(first.state).toBe("error");
         expect(first.session.status).toBe("running");
         expect(first.session.error).toContain(diagnostic);
@@ -86979,12 +87777,19 @@ describe("SessionService", () => {
           launchCommand: record.launchCommand,
           sidecarPorts: record.sidecarPorts,
           slots: record.slots,
+          error: first.session.error,
         });
+        // The persisted error is reported by the streak phases, never a separate event.
+        const probePhases = logSpurEventMock.mock.calls
+          .filter(([, entry]) => entry.event === "session.runtime.probe_unresponsive")
+          .map(([, entry]) => entry.details?.["phase"]);
+        // The restarted service opens its own streak.
+        expect(probePhases).toEqual(["unknown_entered", "unknown_persistent", "unknown_entered"]);
         expect(
           logSpurEventUncollapsedMock.mock.calls.filter(
             ([, entry]) => entry.event === "session.runtime.probe_unresponsive",
           ),
-        ).toHaveLength(1);
+        ).toHaveLength(0);
         expect(killTmuxSessionMock).not.toHaveBeenCalled();
         expect(createTmuxSessionMock).not.toHaveBeenCalled();
         expect(removeWorktreeMock).not.toHaveBeenCalled();
@@ -86995,6 +87800,8 @@ describe("SessionService", () => {
           matchedByName: true,
           unresponsive: false,
         });
+        // Past the restarted service's probe backoff window.
+        vi.setSystemTime(Date.now() + 30_000);
         await sessionServiceInternals(restarted).classifySessionRecord(
           sessions.get(record.id) ?? record,
         );
@@ -89383,6 +90190,737 @@ describe("SessionService", () => {
 
       expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-5", []);
       service.dispose();
+    });
+  });
+
+  describe("runtime recovery of lost runtimes", () => {
+    const live = {
+      runtimeAlive: true,
+      paneUsable: true,
+      processAlive: true,
+      probeUnresponsive: false,
+    };
+    const dead = {
+      runtimeAlive: false,
+      paneUsable: false,
+      processAlive: false,
+      probeUnresponsive: false,
+    };
+    const WINDOW_MS = 6 * 60 * 60_000;
+
+    function enableRecovery(enabled = true) {
+      loadConfigMock.mockReturnValue({ ...baseConfig(), runtimeRecovery: { enabled } });
+    }
+
+    function advance(ms: number) {
+      vi.setSystemTime(Date.now() + ms);
+    }
+
+    function recoveryEvents(name: "attempt" | "exhausted") {
+      return logSpurEventMock.mock.calls
+        .map(([, entry]) => entry)
+        .filter((entry) => entry.event === `session.runtime.recovery.${name}`);
+    }
+
+    function lostRecord(id = "api-1", recovery: Partial<RuntimeRecoveryRecord> = {}) {
+      return runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        agentLaunchId: "launch-1",
+        runtimeRecovery: {
+          lostAt: new Date().toISOString(),
+          lostLaunchId: "launch-1",
+          attempts: 0,
+          ...recovery,
+        },
+      });
+    }
+
+    async function recoveryService() {
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      vi.spyOn(internals, "readHostLoadPerCpu").mockReturnValue(0);
+      const tick = async () => {
+        await internals.runRuntimeRecoveryTick();
+        await service.settleBackgroundSpawns();
+      };
+      return { service, internals, tick };
+    }
+
+    function spyRestore(service: { restore: SessionServiceInstance["restore"] }) {
+      return vi
+        .spyOn(service, "restore")
+        .mockResolvedValue({} as Awaited<ReturnType<SessionServiceInstance["restore"]>>);
+    }
+
+    type SessionServiceInstance = Awaited<ReturnType<typeof createDisposedSessionService>>;
+
+    it("stamps a loss only for a launch this process saw alive, never on boot reconcile", async () => {
+      enableRecovery();
+      const record = runningSession({ agentLaunchId: "launch-1" });
+      const sessions = createSessionStore(record);
+      const { service, internals, tick } = await recoveryService();
+      const probe = vi.spyOn(internals, "readRuntimeSnapshot");
+      const restore = spyRestore(service);
+      try {
+        probe.mockResolvedValue(dead);
+        await service.get(record.id);
+        expect(sessions.get(record.id)).toMatchObject({
+          status: "stopped",
+          stopReason: "runtime_lost",
+        });
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+
+        sessions.set(record.id, record);
+        probe.mockResolvedValue(live);
+        await service.get(record.id);
+        probe.mockResolvedValue(dead);
+        await service.reconcileStoppedSessions();
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+
+        sessions.set(record.id, record);
+        probe.mockResolvedValue(live);
+        await service.get(record.id);
+        sessions.set(record.id, { ...record, agentLaunchId: "launch-2" });
+        probe.mockResolvedValue(dead);
+        await service.get(record.id);
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+
+        sessions.set(record.id, record);
+        probe.mockResolvedValue(live);
+        await service.get(record.id);
+        probe.mockResolvedValue(dead);
+        await service.get(record.id);
+        expect(sessions.get(record.id)?.runtimeRecovery).toEqual({
+          lostAt: expect.any(String),
+          lostLaunchId: "launch-1",
+          attempts: 0,
+        });
+        await tick();
+        expect(restore).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("never restores a loss from before daemon start or 6h old", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(
+        lostRecord("api-1", { lostAt: new Date(Date.now() - 1).toISOString() }),
+      );
+      const { service, tick } = await recoveryService();
+      const restore = spyRestore(service);
+      try {
+        sessions.set("api-2", lostRecord("api-2"));
+        const before = [...sessions.values()];
+        advance(WINDOW_MS);
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+        expect(recoveryEvents("attempt")).toHaveLength(0);
+        expect([...sessions.values()]).toEqual(before);
+        advance(-1);
+        await tick();
+        expect(restore.mock.calls.map(([id]) => id)).toEqual(["api-2"]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("claims at most 3 attempts 60s then 120s apart with one restore prompt and one exhausted event", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const atCall: Array<RuntimeRecoveryRecord | undefined> = [];
+      const restore = spyRestore(service).mockImplementation(async (id) => {
+        atCall.push(sessions.get(id)?.runtimeRecovery);
+        return {} as Awaited<ReturnType<SessionServiceInstance["restore"]>>;
+      });
+      try {
+        await tick();
+        expect(atCall[0]).toMatchObject({ attempts: 1, contextSentAt: expect.any(String) });
+        for (let i = 0; i < 10; i += 1) {
+          advance(5_999);
+          await tick();
+        }
+        expect(restore).toHaveBeenCalledTimes(1);
+        advance(60_000 - 59_990);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        advance(119_999);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        advance(1);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(3);
+        for (let i = 0; i < 10; i += 1) {
+          advance(600_000);
+          await tick();
+        }
+        expect(restore).toHaveBeenCalledTimes(3);
+        expect(restore.mock.calls.map(([, , options]) => options?.launchMessage)).toEqual([
+          "default",
+          "none",
+          "none",
+        ]);
+        expect(recoveryEvents("attempt")).toHaveLength(3);
+        expect(recoveryEvents("exhausted").map((entry) => entry.details)).toEqual([
+          { attempts: 3, reason: "max_attempts" },
+        ]);
+        expect(sessions.get("api-1")?.runtimeRecovery?.exhaustedAt).toEqual(expect.any(String));
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps the attempt budget and the spent prompt across a daemon restart", async () => {
+      enableRecovery();
+      const record = runningSession({ agentLaunchId: "launch-1" });
+      const sessions = createSessionStore(record);
+      const first = await recoveryService();
+      const firstProbe = vi.spyOn(first.internals, "readRuntimeSnapshot");
+      const firstRestore = spyRestore(first.service);
+      firstProbe.mockResolvedValue(live);
+      await first.service.get(record.id);
+      firstProbe.mockResolvedValue(dead);
+      await first.service.get(record.id);
+      await first.tick();
+      advance(60_000);
+      await first.tick();
+      expect(firstRestore).toHaveBeenCalledTimes(2);
+      first.service.dispose();
+
+      const second = await recoveryService();
+      const secondProbe = vi.spyOn(second.internals, "readRuntimeSnapshot");
+      const secondRestore = spyRestore(second.service);
+      try {
+        const { stopReason: _stopReason, ...stopped } = sessions.get(record.id) ?? record;
+        sessions.set(record.id, { ...stopped, status: "running", agentLaunchId: "launch-2" });
+        secondProbe.mockResolvedValue(live);
+        await second.service.get(record.id);
+        secondProbe.mockResolvedValue(dead);
+        await second.service.get(record.id);
+        expect(sessions.get(record.id)?.runtimeRecovery).toMatchObject({
+          attempts: 2,
+          lostLaunchId: "launch-2",
+          contextSentAt: expect.any(String),
+        });
+        advance(120_000);
+        await second.tick();
+        advance(240_000);
+        await second.tick();
+        await second.tick();
+        expect(secondRestore).toHaveBeenCalledOnce();
+        expect(secondRestore.mock.calls[0]?.[2]?.launchMessage).toBe("none");
+        expect(firstRestore.mock.calls.length + secondRestore.mock.calls.length).toBe(3);
+        expect(recoveryEvents("exhausted")).toHaveLength(1);
+      } finally {
+        second.service.dispose();
+      }
+    });
+
+    it("sends the restore prompt on the first automatic restore only", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const loseAgain = () => {
+        const current = sessions.get("api-1");
+        if (current)
+          sessions.set("api-1", { ...current, status: "stopped", stopReason: "runtime_lost" });
+      };
+      try {
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await tick();
+        expect(sessions.get("api-1")?.status).toBe("running");
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        loseAgain();
+        advance(60_000);
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await tick();
+        expect(sessions.get("api-1")?.status).toBe("running");
+        expect(buildAgentRestorePlanMock.mock.calls.at(-1)?.[2]).toBe("");
+        loseAgain();
+        advance(120_000);
+        findAgentSessionIdMock.mockResolvedValue(null);
+        buildAgentRestorePlanMock.mockResolvedValue(null);
+        mockTimerPromisesSleepWithFakeTimers();
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await tick();
+        expect(buildAgentLaunchPlanMock.mock.calls.at(-1)?.[1]).toBe("");
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("delivers each queued message once across three attempts in one episode", async () => {
+      enableRecovery();
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore({
+        ...lostRecord(),
+        queuedMessages: { messages: ["queued one", "queued two"], awaitingPrompt: false },
+      });
+      const { service, internals, tick } = await recoveryService();
+      const loseAgain = () => {
+        const current = sessions.get("api-1");
+        if (current)
+          sessions.set("api-1", { ...current, status: "stopped", stopReason: "runtime_lost" });
+      };
+      const sent = () => sendMessageToTmuxMock.mock.calls.map(([, message]) => String(message));
+      const classify = internals.classifySessionRecord.bind(internals);
+      vi.spyOn(internals, "classifySessionRecord").mockImplementation(async (session) => {
+        const classified = await classify(session);
+        return session.status === "running" ? { ...classified, state: "waiting" } : classified;
+      });
+      vi.spyOn(internals, "waitForSubmitAck").mockResolvedValue({
+        found: true,
+        lastScannedFile: null,
+      });
+      try {
+        // A delivery that still owns the pane defers the next claim, so loop
+        // on time until the episode spends its three attempts.
+        for (let round = 0; round < 10; round += 1) {
+          if ((sessions.get("api-1")?.runtimeRecovery?.attempts ?? 0) >= 3) break;
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          if (sessions.get("api-1")?.status === "running") {
+            advance(31_000);
+            await internals.tryDeliverQueuedMessage("api-1");
+            await service.settleBackgroundSpawns();
+            loseAgain();
+          }
+          advance(600_000);
+        }
+        for (let round = 0; round < 3; round += 1) {
+          await internals.tryDeliverQueuedMessage("api-1");
+        }
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+        expect(sent().filter((message) => message.includes("queued one"))).toHaveLength(1);
+        expect(sent().filter((message) => message.includes("queued two"))).toHaveLength(1);
+        expect(sent().filter((message) => message.includes("Original task"))).toHaveLength(1);
+        expect(sent()).toHaveLength(3);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["load", "memory", "admission", "budget"] as const)(
+      "skips under %s without spending an attempt or emitting",
+      async (gate) => {
+        enableRecovery();
+        const sessions = createSessionStore(lostRecord());
+        const { service, internals, tick } = await recoveryService();
+        const restore = spyRestore(service);
+        const { SessionAdmissionDeniedError } = await import("../../src/session-service.js");
+        let release: () => void;
+        if (gate === "load") {
+          const load = vi.mocked(internals.readHostLoadPerCpu).mockReturnValue(4.01);
+          release = () => load.mockReturnValue(3.9);
+        } else if (gate === "memory") {
+          internals.memoryHold.engaged = true;
+          release = () => {
+            internals.memoryHold.engaged = false;
+          };
+        } else if (gate === "admission") {
+          const admission = vi.spyOn(internals, "assertAdmissible").mockImplementation(() => {
+            throw new SessionAdmissionDeniedError("full", "cap");
+          });
+          release = () => admission.mockRestore();
+        } else {
+          const budget = vi.spyOn(internals, "tokenBudgetActivationError").mockReturnValue("over");
+          release = () => budget.mockRestore();
+        }
+        try {
+          const before = sessions.get("api-1");
+          await tick();
+          expect(restore).not.toHaveBeenCalled();
+          expect(sessions.get("api-1")).toEqual(before);
+          expect(recoveryEvents("attempt")).toHaveLength(0);
+          release();
+          await tick();
+          expect(restore).toHaveBeenCalledOnce();
+          expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(1);
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("caps automatic restores at 2 in flight and 10 per hour", async () => {
+      enableRecovery();
+      const ids = Array.from({ length: 12 }, (_, index) => `api-${index + 1}`);
+      createSessionStore(...ids.map((id) => lostRecord(id)));
+      const { service, internals, tick } = await recoveryService();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const restore = spyRestore(service).mockImplementation(async () => {
+        await gate;
+        return {} as Awaited<ReturnType<SessionServiceInstance["restore"]>>;
+      });
+      try {
+        await internals.runRuntimeRecoveryTick();
+        await internals.runRuntimeRecoveryTick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        release();
+        await service.settleBackgroundSpawns();
+        for (let i = 0; i < 10; i += 1) await tick();
+        expect(restore).toHaveBeenCalledTimes(10);
+        // An instant restore settles before the next claim, so only the hourly
+        // cap bounds this tick: 2 unclaimed plus 10 past backoff, 10 allowed.
+        advance(60 * 60_000);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(20);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("reports exhaustion once for a failed third attempt and for a failure that leaves the session errored", async () => {
+      enableRecovery();
+      const spent = new Date().toISOString();
+      const sessions = createSessionStore(
+        lostRecord("api-1", { attempts: 2, lastAttemptAt: spent, contextSentAt: spent }),
+        lostRecord("api-2"),
+        lostRecord("api-3", {
+          attempts: 1,
+          lastAttemptAt: spent,
+          contextSentAt: spent,
+          exhaustedAt: spent,
+        }),
+      );
+      const { service, tick } = await recoveryService();
+      advance(120_000);
+      spyRestore(service).mockImplementation(async (id) => {
+        const current = sessions.get(id);
+        if (id !== "api-1" && current) {
+          sessions.set(id, { ...current, status: "errored", error: "launch failed" });
+        }
+        throw new Error(`Failed to restore ${id}`);
+      });
+      try {
+        await tick();
+        for (let i = 0; i < 10; i += 1) {
+          advance(600_000);
+          await tick();
+        }
+        expect(
+          recoveryEvents("exhausted").map((entry) => [entry.sessionId, entry.details]),
+        ).toEqual([
+          ["api-1", { attempts: 3, reason: "max_attempts" }],
+          ["api-2", { attempts: 1, reason: "restore_failed" }],
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["lifecycle", "not_restorable", "changed_before"] as const)(
+      "refunds an attempt lost to another owner before launch (%s)",
+      async (shape) => {
+        enableRecovery();
+        const sessions = createSessionStore(lostRecord());
+        const { service, internals, tick } = await recoveryService();
+        const { SessionNotRestorableError } = await import("../../src/session-service.js");
+        const { SessionLifecycleError } = await import("../../src/session-lifecycle.js");
+        const error =
+          shape === "lifecycle"
+            ? new SessionLifecycleError("busy", 409, {
+                code: "session_lifecycle_conflict",
+                lifecycle: internals.lifecycle.snapshot("api-1"),
+              })
+            : shape === "not_restorable"
+              ? new SessionNotRestorableError("api-1", "not restorable", [])
+              : new Error("Session api-1 changed before restore");
+        spyRestore(service).mockRejectedValue(error);
+        const before = sessions.get("api-1")?.runtimeRecovery;
+        try {
+          await tick();
+          expect(sessions.get("api-1")?.runtimeRecovery).toEqual({
+            ...before,
+            lastAttemptAt: expect.any(String),
+            refundedAt: expect.any(String),
+          });
+          expect(recoveryEvents("attempt")).toHaveLength(1);
+          expect(recoveryEvents("exhausted")).toHaveLength(0);
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("refunds once per episode and keeps backoff on a repeated pre-launch loss", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const { SessionNotRestorableError } = await import("../../src/session-service.js");
+      const restore = spyRestore(service).mockRejectedValue(
+        new SessionNotRestorableError("api-1", "not restorable", []),
+      );
+      try {
+        await tick();
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
+        for (let i = 0; i < 5; i += 1) {
+          advance(11_999);
+          await tick();
+        }
+        expect(restore).toHaveBeenCalledOnce();
+        advance(5);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+          attempts: 1,
+          contextSentAt: expect.any(String),
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("counts a failure after the restore started and keeps the prompt spent", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const restore = spyRestore(service).mockRejectedValueOnce(
+        new Error("Session api-1 changed during restore"),
+      );
+      try {
+        await tick();
+        expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+          attempts: 1,
+          contextSentAt: expect.any(String),
+        });
+        advance(60_000);
+        await tick();
+        expect(restore.mock.calls.map(([, , options]) => options?.launchMessage)).toEqual([
+          "default",
+          "none",
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("claims nothing while warmup, a launch, a lifecycle op, a pane lock, or GC owns the session", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, internals, tick } = await recoveryService();
+      const restore = spyRestore(service);
+      try {
+        internals.restoreWarmupUntil.set("api-1", Date.now() + 10_000);
+        await tick();
+        internals.restoreWarmupUntil.delete("api-1");
+        internals.launchesInFlight.add("api-1");
+        await tick();
+        internals.launchesInFlight.delete("api-1");
+        internals.sessionGcRunning = true;
+        await tick();
+        internals.sessionGcRunning = false;
+        const owner = internals.lifecycle.begin("restore", ["api-1"]);
+        await tick();
+        internals.lifecycle.settle(
+          owner,
+          false,
+          () => "failed",
+          () => true,
+        );
+        await internals.withPaneWriteLock("api-1", async () => {
+          await internals.runRuntimeRecoveryTick();
+        });
+        expect(restore).not.toHaveBeenCalled();
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
+        expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+        await tick();
+        expect(restore).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    describe("budget reset", () => {
+      const T0 = Date.parse("2026-03-18T10:05:00.000Z");
+      const MINUTE = 60_000;
+
+      const AT = new Date(T0).toISOString();
+      const ATTEMPTED: RuntimeRecoveryRecord = {
+        lostAt: AT,
+        lostLaunchId: "launch-1",
+        attempts: 1,
+        lastAttemptAt: AT,
+        contextSentAt: AT,
+      };
+
+      async function survivalSetup(recovery = ATTEMPTED, launchId = "launch-2") {
+        enableRecovery();
+        const sessions = createSessionStore(
+          runningSession({ agentLaunchId: launchId, runtimeRecovery: recovery }),
+        );
+        const { service, internals } = await recoveryService();
+        const observe = (state: SessionState, source: string, activityMs: number) =>
+          internals.trackRuntimeRecoverySurvival({
+            session: sessions.get("api-1") ?? runningSession(),
+            state,
+            source,
+            agentActivityAt: new Date(activityMs),
+          });
+        return { sessions, service, internals, observe };
+      }
+
+      it("clears after working on the new launch and 30 min survival since the attempt", async () => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup();
+        try {
+          advance(5 * MINUTE);
+          await observe("working", "jsonl", Date.now());
+          advance(25 * MINUTE - 1);
+          await observe("waiting", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+          advance(1);
+          await observe("waiting", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeUndefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("clears a never-attempted episode 30 min after the loss on a manually restored launch", async () => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup({
+          lostAt: AT,
+          lostLaunchId: "launch-1",
+          attempts: 0,
+        });
+        try {
+          advance(30 * MINUTE);
+          await observe("working", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeUndefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it.each([
+        ["status-source working", "status", 5 * MINUTE],
+        ["activity before the attempt", "jsonl", -1],
+      ] as const)("keeps the budget for %s", async (_label, source, activityOffset) => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup();
+        try {
+          advance(5 * MINUTE);
+          await observe("working", source, T0 + activityOffset);
+          advance(25 * MINUTE);
+          await observe("waiting", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("keeps the budget on the lost launch itself", async () => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup(ATTEMPTED, "launch-1");
+        try {
+          advance(30 * MINUTE);
+          await observe("working", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("needs a fresh working observation after a restart", async () => {
+        vi.setSystemTime(T0);
+        const first = await survivalSetup();
+        advance(5 * MINUTE);
+        await first.observe("working", "jsonl", Date.now());
+        first.service.dispose();
+        const second = await recoveryService();
+        try {
+          advance(25 * MINUTE);
+          await second.internals.trackRuntimeRecoverySurvival({
+            session: first.sessions.get("api-1") ?? runningSession(),
+            state: "waiting",
+            source: "jsonl",
+            agentActivityAt: new Date(),
+          });
+          expect(first.sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+        } finally {
+          second.service.dispose();
+        }
+      });
+
+      it("runs from the attention sweep", async () => {
+        const { service, internals } = await survivalSetup();
+        const track = vi.spyOn(internals, "trackRuntimeRecoverySurvival");
+        try {
+          await internals.pollAttentionStates(false);
+          expect(track).toHaveBeenCalledWith(
+            expect.objectContaining({ session: expect.objectContaining({ id: "api-1" }) }),
+          );
+        } finally {
+          service.dispose();
+        }
+      });
+    });
+
+    it("never exposes runtimeRecovery in detail or dashboard views", async () => {
+      enableRecovery();
+      createSessionStore(lostRecord());
+      const { service, internals } = await recoveryService();
+      try {
+        expect(await service.get("api-1")).not.toHaveProperty("runtimeRecovery");
+        await internals.runDashboardCacheTick();
+        const [dashboard] = await service.list({ view: "dashboard" });
+        expect(dashboard?.id).toBe("api-1");
+        expect(dashboard).not.toHaveProperty("runtimeRecovery");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("stops on runtimeRecovery.enabled false and resumes on hot reload", async () => {
+      enableRecovery(false);
+      createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const restore = spyRestore(service);
+      try {
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+        service.applyConfig(
+          { ...baseConfig(), runtimeRecovery: { enabled: true } } as unknown as AppConfig,
+          [],
+        );
+        await tick();
+        expect(restore).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps an in-flight recovery out of session GC", async () => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        runtimeRecovery: { enabled: true },
+        sessionGc: { ...baseConfig().sessionGc, enabled: true, olderThanDays: 0 },
+      });
+      workspaceExistsMock.mockReturnValue(false);
+      createSessionStore(lostRecord("api-1"), lostRecord("api-2"));
+      const { service, internals } = await recoveryService();
+      try {
+        internals.lastSessionGcSweepAt = 0;
+        internals.runtimeRecoveryInFlight.add("api-1");
+        await internals.runSessionGcSweep();
+        const calls = archiveSessionsMock.mock.calls as unknown as [string, SessionRecord[]][];
+        const archived = calls.flatMap(([, members]) => members.map((member) => member.id));
+        expect(archived).toContain("api-2");
+        expect(archived).not.toContain("api-1");
+      } finally {
+        service.dispose();
+      }
     });
   });
 });

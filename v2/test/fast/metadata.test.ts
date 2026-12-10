@@ -1867,6 +1867,43 @@ describe("session workspaceId normalization", () => {
     expect(readSession(dataDir, "api-3")?.snapshotNudge).toBeUndefined();
   });
 
+  it("round-trips runtimeRecovery and drops a malformed episode", async () => {
+    const dataDir = await newDataDir();
+    const episode = {
+      lostAt: "2026-12-09T10:00:00.000Z",
+      lostLaunchId: "launch-1",
+      attempts: 2,
+      lastAttemptAt: "2026-12-09T10:01:00.000Z",
+      contextSentAt: "2026-12-09T10:00:30.000Z",
+      exhaustedAt: "2026-12-09T10:05:00.000Z",
+      refundedAt: "2026-12-09T10:00:45.000Z",
+    };
+    writeSession(dataDir, {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      runtimeRecovery: episode,
+    });
+    expect(readSession(dataDir, "api-2")?.runtimeRecovery).toEqual(episode);
+    for (const bad of [
+      { ...episode, attempts: 4 },
+      { ...episode, attempts: -1 },
+      { ...episode, attempts: 1.5 },
+      { ...episode, lostAt: "not a date" },
+      { ...episode, lastAttemptAt: "not a date" },
+      { ...episode, lostLaunchId: 7 },
+      { ...episode, refundedAt: "not a date" },
+    ]) {
+      writeSession(dataDir, {
+        ...legacyBase,
+        id: "api-3",
+        tmuxSession: "api-3",
+        runtimeRecovery: bad,
+      } as SessionRecord);
+      expect(readSession(dataDir, "api-3")?.runtimeRecovery).toBeUndefined();
+    }
+  });
+
   it("round-trips authChangePing and drops malformed claims", async () => {
     const dataDir = await newDataDir();
     const claim = { key: "2:backup", attempts: 2, pinged: false };
