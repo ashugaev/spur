@@ -85979,6 +85979,24 @@ describe("SessionService", () => {
         },
       );
 
+      it("alerts once for a launch hold across an interleaved working tick", async () => {
+        const { sessions, service } = await launchCeilingFixture("claude", "waiting", 1_000);
+        const events: unknown[] = [];
+        service.attentionEvents.subscribe((event) => events.push(event));
+        const internals = sessionServiceInternals(service);
+
+        await internals.pollAttentionStates(false);
+        mockAgentActivity("claude", beforeLaunchHold, "working");
+        await internals.pollAttentionStates(false);
+        mockAgentActivity("claude", beforeLaunchHold, "waiting");
+        await internals.pollAttentionStates(false);
+
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(events).toHaveLength(1);
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        service.dispose();
+      });
+
       it("keeps a launch hold under the ceiling waiting", async () => {
         const { service } = await launchCeilingFixture("claude", "waiting", -1_000);
 

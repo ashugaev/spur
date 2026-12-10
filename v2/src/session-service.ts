@@ -4293,6 +4293,10 @@ export class SessionService {
     { rateLimitedAt: string; unavailableTicks: number }
   >();
   private readonly attentionStates = new Map<string, AttentionEdge>();
+  // submitUnconfirmedAt of the launch hold already alerted, per session. A
+  // working tick drops the attention edge, so the edge alone would alert the
+  // same hold again when the session returns to needs_input.
+  private readonly launchHoldAlerted = new Map<string, string>();
   private readonly lastObservedRunStates = new Map<string, SessionState>();
   // Last live (scanPane:true) pane-scan confirmation of an active codex MCP
   // permission dialog, keyed by session id, value = expiry epoch ms. Lets the
@@ -9714,7 +9718,17 @@ export class SessionService {
           }
           const edge: AttentionEdge = `${attention}:${view.request?.id ?? ""}`;
           nextStates.set(view.id, edge);
-          if (!baseline && this.attentionStates.get(view.id) !== edge) {
+          const launchHoldAt =
+            attention === "needs_input" &&
+            classified.source === "status" &&
+            taskStatusView(classified.session).state === undefined &&
+            overdueLaunchHoldMinutes(classified.session, Date.now()) !== undefined
+              ? classified.session.submitUnconfirmedAt
+              : undefined;
+          const holdAlreadyAlerted =
+            launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
+          if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
+          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
             await this.notifyAttention(view, attention);
           } else if (view.request?.kind === "question") {
             // Baseline too: a question not yet posted (restart, crash between
@@ -9785,6 +9799,9 @@ export class SessionService {
     }
     for (const sessionId of this.scheduledWakeClaims.keys()) {
       if (!liveIds.has(sessionId)) this.scheduledWakeClaims.delete(sessionId);
+    }
+    for (const sessionId of this.launchHoldAlerted.keys()) {
+      if (!liveIds.has(sessionId)) this.launchHoldAlerted.delete(sessionId);
     }
     for (const sessionId of this.scheduledWakeLastFailure.keys()) {
       if (!liveIds.has(sessionId)) this.scheduledWakeLastFailure.delete(sessionId);
