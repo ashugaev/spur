@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { autoPingRouteFingerprint, type AutoPingService } from "./auto-ping.js";
 import { writeStderr } from "./io.js";
 import { allowsPrAlertBatch, isPrAlertEvent } from "./pr-alert-owner.js";
@@ -257,6 +258,24 @@ function dropWorkItemRetry(
   recordWorkItemLifecycle(dataDir, projectId, sourceId, rest);
 }
 
+function logWorkItemRetryExhausted(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  triggerId: string,
+  externalId: string,
+  attempts: number,
+): void {
+  logTriggerEvent(dataDir, "trigger.spawn.retry_exhausted", {
+    level: "warn",
+    projectId,
+    sourceId,
+    triggerId,
+    message: `Gave up on work item ${externalId} after ${attempts} retries`,
+    details: { externalId, attempts },
+  });
+}
+
 async function shouldClaimWorkItemSpawn(
   dataDir: string,
   service: SessionService,
@@ -395,6 +414,12 @@ async function shouldClaimWorkItemSpawn(
     }
   }
 
+  // The awaits above let an API spawn claim the item; never overwrite it.
+  const current = readWorkItemLifecycles(dataDir, projectId, sourceId).get(workItemData.externalId);
+  if (!isDeepStrictEqual(current, existing))
+    return current?.state === "running"
+      ? { kind: "suppressed", reason: "desk_active", ownerSessionId: current.sessionId }
+      : { kind: "suppressed", reason: "work_item_pending" };
   recordWorkItemLifecycle(dataDir, projectId, sourceId, {
     ...createWorkItemLifecycleBase(workItemData, autoClose),
     ...(existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
@@ -504,6 +529,30 @@ async function runSpawnTrigger(
         if (suppressed.reason === "owner_load_failed") {
           logger.warn(
             `[trigger:${projectId}/${triggerId}] suppressed work item ${workItemData.externalId}: ${suppressed.error}`,
+          );
+        }
+        // The last retry was suppressed: no finalize runs for it, so give up here.
+        const record = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
+          workItemData.externalId,
+        );
+        if (
+          (record?.state === "failed" || record?.state === "running") &&
+          record.retryAt !== undefined &&
+          (record.attempts ?? 0) >= WORK_ITEM_RETRY_LIMIT
+        ) {
+          const { retryAt: _retryAt, ...rest } = record;
+          recordWorkItemLifecycle(dataDir, projectId, sourceId, {
+            ...rest,
+            state: "failed",
+            error: `Retry suppressed: ${suppressed.reason}`,
+          });
+          logWorkItemRetryExhausted(
+            dataDir,
+            projectId,
+            sourceId,
+            triggerId,
+            workItemData.externalId,
+            record.attempts ?? 0,
           );
         }
         work.nextBlockIndex = work.blocks.length;
@@ -1814,14 +1863,14 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
                 },
           );
           if (failed && attempts >= WORK_ITEM_RETRY_LIMIT)
-            logTriggerEvent(deps.config.dataDir, "trigger.spawn.retry_exhausted", {
-              level: "warn",
-              projectId: work.projectId,
-              sourceId: work.sourceId,
-              triggerId: work.triggerId,
-              message: `Gave up on work item ${data.externalId} after ${attempts} retries`,
-              details: { externalId: data.externalId, attempts },
-            });
+            logWorkItemRetryExhausted(
+              deps.config.dataDir,
+              work.projectId,
+              work.sourceId,
+              work.triggerId,
+              data.externalId,
+              attempts,
+            );
         }
       }
       deletePendingSpawnWork(deps.config.dataDir, work.workId, work.revision);

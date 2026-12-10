@@ -515,7 +515,8 @@ describe("api idempotency key after a failed launch", () => {
 });
 
 describe("api work-item claim", () => {
-  it("API desk bound to a PR claims the work item so the trigger does not spawn", async () => {
+  // Birth-store fixture whose project has a github work_item.new spawn trigger.
+  const claimFixture = () => {
     const f = fixture();
     writeFileSync(
       join(f.dir, "spur.yaml"),
@@ -537,6 +538,58 @@ describe("api work-item claim", () => {
         },
       }),
     );
+    return f;
+  };
+
+  it.each([
+    { delivery: "background", idempotencyKey: "k" },
+    { delivery: "background", idempotencyKey: undefined },
+    { delivery: "foreground", idempotencyKey: undefined },
+  ] as const)(
+    "claims the work item from a $delivery spawn with key $idempotencyKey",
+    async ({ delivery, idempotencyKey }) => {
+      const f = claimFixture();
+      const service = f.fresh();
+      // Background: the real placeholder is the bound record; launch never starts.
+      vi.spyOn(
+        service as unknown as { startBackgroundSpawn(): Promise<SessionView> },
+        "startBackgroundSpawn",
+      ).mockReturnValue(new Promise(() => {}));
+      vi.spyOn(
+        service as unknown as { spawnOnce(request: SpawnSessionRequest): Promise<SessionView> },
+        "spawnOnce",
+      ).mockImplementation(async (fp) => {
+        writeSession(f.dataDir, {
+          ...f.record("running", fp, "api:unused"),
+          triggerBirthKey: undefined,
+          triggerBirthRequest: undefined,
+          slots: { links: fp.slots?.links ?? [] },
+        } as unknown as SessionRecord);
+        return { id: "test-birth", status: "running" } as SessionView;
+      });
+      const session = await service.spawnFromRequest(
+        {
+          project: "test",
+          prompt: "desk",
+          overrides: { worktree: false },
+          slots: { links: [{ label: "pr", url: "https://github.com/acme/api/pull/9" }] },
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        },
+        delivery,
+      );
+      expect(readWorkItemLifecycles(f.dataDir, "test", "gh-pr").get("acme/api#9")).toEqual(
+        expect.objectContaining({
+          state: "running",
+          sessionId: session.id,
+          url: "https://github.com/acme/api/pull/9",
+          autoClose: false,
+        }),
+      );
+    },
+  );
+
+  it("API desk bound to a PR claims the work item so the trigger does not spawn", async () => {
+    const f = claimFixture();
     const url = "https://github.com/acme/api/pull/7";
     const item = { externalId: "acme/api#7", url, number: 7, title: "PR", repo: "acme/api" };
     const base = { ...item, autoClose: true, createdAt: new Date().toISOString() };

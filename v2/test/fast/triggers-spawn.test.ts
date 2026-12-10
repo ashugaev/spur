@@ -14,7 +14,7 @@ import {
   writeSession,
 } from "../../src/metadata.js";
 import { emitWorkItemBacklog } from "../../src/event-sources/work-item-backlog.js";
-import { eventLogPath } from "../../src/event-log.js";
+import { eventLogPath, resetEventLogCollapse } from "../../src/event-log.js";
 import { SessionAdmissionDeniedError } from "../../src/session-service.js";
 import { startConfiguredTriggers } from "../../src/triggers.js";
 import { loadConfig } from "../../src/config.js";
@@ -703,6 +703,8 @@ type View = { id: string; status: string; state?: string; workspaceExists?: bool
 // Work-item trigger over `blocks`, a per-session view table behind get(), a
 // backlog poll that always lists the item, and disk readers.
 function workItemFixture(blocks = [{ prompt: "anchor {{url}}" }, { prompt: "sibling" }]) {
+  // Warn-level collapse state is process-global; a prior test's event would hide this one's.
+  resetEventLogCollapse();
   const f = fixture(blocks);
   Object.assign(f.config.projects.test.triggers.review, {
     event: "github:work_item.new",
@@ -1137,6 +1139,69 @@ describe("work-item desk intake", () => {
       }
     },
   );
+
+  it.each(["desk_anchor_not_ready", "owner_load_failed"] as const)(
+    "gives up once when the last retry is suppressed as %s",
+    async (reason) => {
+      const f = workItemFixture();
+      f.session("test-a", 0);
+      f.views.set("test-a", { id: "test-a", status: "spawning", workspaceExists: true });
+      if (reason === "owner_load_failed") f.get.mockRejectedValue(new Error("ps aborted"));
+      f.setRecord({
+        state: "running",
+        sessionId: "test-a",
+        attempts: 2,
+        retryAt: new Date(Date.now() - 1).toISOString(),
+      });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({ reason });
+        expect(f.record()).toMatchObject({ state: "failed", attempts: 3 });
+        expect(f.record()?.retryAt).toBeUndefined();
+        for (let index = 0; index < 3; index += 1) {
+          await vi.advanceTimersByTimeAsync(3_600_000);
+          f.poll();
+          f.emitItem();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(f.spawn).not.toHaveBeenCalled();
+        expect(f.events("trigger.spawn.retry_exhausted")).toHaveLength(1);
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
+  it("never overwrites an API claim written while the trigger claim awaits", async () => {
+    const f = workItemFixture();
+    f.session("test-old", 0);
+    f.get.mockImplementation(async (id: string) => {
+      recordWorkItemLifecycle(f.dataDir, "test", "tick", {
+        ...workItem,
+        autoClose: false,
+        createdAt: new Date().toISOString(),
+        state: "running",
+        sessionId: "test-api",
+      });
+      return { id, status: "killed", state: "killed" };
+    });
+    f.setRecord({ state: "failed", error: "boom" });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.get).toHaveBeenCalledWith("test-old");
+      expect(f.spawn).not.toHaveBeenCalled();
+      expect(f.record()).toMatchObject({ state: "running", sessionId: "test-api" });
+      expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({
+        reason: "desk_active",
+      });
+    } finally {
+      await controller.stop();
+    }
+  });
 
   it("retries block0 of a desk whose promoted block1 anchor is live", async () => {
     const f = workItemFixture();
