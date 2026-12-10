@@ -158,6 +158,7 @@ import {
   MockPreflightBranchValidationError,
   MockPreflightQuotaError,
   logSpurEventMock,
+  logSpurEventUncollapsedMock,
   flushEventLogCollapseMock,
   tryRotateMock,
   readClaudeJsonlStateMock,
@@ -38120,7 +38121,7 @@ describe("SessionService", () => {
     expect(second.status).toBe("running");
     expect(second.state).toBe("error");
     expect(second.error).toContain("runtime state unknown");
-    expect(logSpurEventMock).toHaveBeenCalledWith(
+    expect(logSpurEventUncollapsedMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
       expect.objectContaining({
         event: "session.runtime.probe_unresponsive",
@@ -38258,7 +38259,7 @@ describe("SessionService", () => {
           expect(after).toEqual(replacement);
           expect(writeSessionMock).not.toHaveBeenCalled();
           expect(
-            logSpurEventMock.mock.calls.filter(
+            logSpurEventUncollapsedMock.mock.calls.filter(
               ([, entry]) =>
                 entry.event === "session.runtime.probe_unresponsive" && entry.level === "error",
             ),
@@ -38484,14 +38485,147 @@ describe("SessionService", () => {
     expect(sessions.get("api-1")?.error).toContain("runtime state unknown");
     expect(killTmuxSessionMock).not.toHaveBeenCalled();
     expect(removeWorktreeMock).not.toHaveBeenCalled();
-    expect(logSpurEventMock).toHaveBeenCalledWith(
+    expect(logSpurEventUncollapsedMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
       expect.objectContaining({
         event: "session.runtime.probe_unresponsive",
+        level: "error",
         sessionId: "api-1",
       }),
     );
     service.dispose();
+  });
+
+  describe("probe_unresponsive log dedupe", () => {
+    const PROBE = "session.runtime.probe_unresponsive";
+    const COOLDOWN_MS = 60 * 60 * 1000;
+    const MAX_KEYS = 4096;
+    const probeLines = () =>
+      logSpurEventUncollapsedMock.mock.calls.filter(([, entry]) => entry.event === PROBE);
+
+    async function setup() {
+      const sessions = createSessionStore();
+      sessions.set("api-1", runningSession({ id: "api-1" }));
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      const retain = (diagnostic: string) => {
+        const current = sessions.get("api-1");
+        if (!current) throw new Error("missing api-1");
+        return internals.retainDetectionError(
+          current,
+          diagnostic,
+          "runtime_probe",
+          internals.lifecycle.snapshot("api-1").revision,
+        );
+      };
+      const clearError = () => {
+        const current = sessions.get("api-1");
+        if (!current) throw new Error("missing api-1");
+        const { error: _error, errorSource: _errorSource, ...cleared } = current;
+        sessions.set("api-1", cleared);
+      };
+      writeSessionMock.mockClear();
+      logSpurEventMock.mockClear();
+      logSpurEventUncollapsedMock.mockClear();
+      return { sessions, internals, retain, clearError };
+    }
+
+    function expectNoCollapsedProbeLines() {
+      expect(
+        logSpurEventMock.mock.calls.filter(
+          ([, entry]) => entry.event === PROBE && entry.level === "error",
+        ),
+      ).toHaveLength(0);
+      for (const [, entry] of [
+        ...logSpurEventMock.mock.calls,
+        ...logSpurEventUncollapsedMock.mock.calls,
+      ]) {
+        expect(entry.details?.suppressedCount).toBeUndefined();
+      }
+    }
+
+    it("writes the record on every re-error but logs one line per message within the cooldown", async () => {
+      const { sessions, retain, clearError } = await setup();
+
+      retain("ps failed: The operation was aborted");
+      expect(sessions.get("api-1")?.error).toBe(
+        "Session status detection failed: ps failed: The operation was aborted",
+      );
+      clearError();
+      retain("ps failed: The operation was aborted");
+      expect(sessions.get("api-1")?.error).toBe(
+        "Session status detection failed: ps failed: The operation was aborted",
+      );
+
+      expect(writeSessionMock).toHaveBeenCalledTimes(2);
+      expect(probeLines()).toHaveLength(1);
+      expect(probeLines()[0]?.[1]).toMatchObject({
+        level: "error",
+        sessionId: "api-1",
+        message: "Session status detection failed: ps failed: The operation was aborted",
+      });
+      expect(probeLines()[0]?.[1].details).toBeUndefined();
+
+      clearError();
+      retain("tmux list-windows failed: aborted");
+      expect(probeLines()).toHaveLength(2);
+      expect(probeLines()[1]?.[1]).toMatchObject({
+        message: "Session status detection failed: tmux list-windows failed: aborted",
+      });
+      expect(probeLines()[1]?.[1].details).toBeUndefined();
+      expectNoCollapsedProbeLines();
+    });
+
+    it("emits the same message again after the cooldown with the folded repeat count", async () => {
+      const { retain, clearError } = await setup();
+      const firstAt = new Date(Date.now()).toISOString();
+
+      retain("ps failed: The operation was aborted");
+      clearError();
+      retain("ps failed: The operation was aborted");
+      expect(probeLines()).toHaveLength(1);
+
+      vi.setSystemTime(Date.now() + COOLDOWN_MS);
+      clearError();
+      retain("ps failed: The operation was aborted");
+
+      expect(probeLines()).toHaveLength(2);
+      expect(probeLines()[1]?.[1]).toMatchObject({
+        level: "error",
+        message: "Session status detection failed: ps failed: The operation was aborted",
+        details: { repeatsSuppressed: 1, repeatsSince: firstAt },
+      });
+      expectNoCollapsedProbeLines();
+    });
+
+    it("forgets dedupe state for sessions pruned from the live set", async () => {
+      const { internals, retain, clearError } = await setup();
+
+      retain("ps failed: The operation was aborted");
+      internals.pruneSessionScopedState(new Set(["api-1"]));
+      expect(internals.probeUnresponsiveLogs.size).toBe(1);
+      internals.pruneSessionScopedState(new Set());
+      expect(internals.probeUnresponsiveLogs.size).toBe(0);
+      clearError();
+      retain("ps failed: The operation was aborted");
+
+      expect(probeLines()).toHaveLength(2);
+      expect(probeLines()[1]?.[1].details).toBeUndefined();
+    });
+
+    it("caps the dedupe map and evicts the oldest key first", async () => {
+      const { internals } = await setup();
+      const message = "Session status detection failed: ps failed: The operation was aborted";
+      for (let i = 0; i <= MAX_KEYS; i += 1)
+        internals.logProbeUnresponsive(runningSession({ id: `s-${i}` }), message);
+      expect(internals.probeUnresponsiveLogs.size).toBe(MAX_KEYS);
+      expect(probeLines()).toHaveLength(MAX_KEYS + 1);
+
+      internals.logProbeUnresponsive(runningSession({ id: `s-${MAX_KEYS}` }), message);
+      expect(probeLines()).toHaveLength(MAX_KEYS + 1);
+      internals.logProbeUnresponsive(runningSession({ id: "s-0" }), message);
+      expect(probeLines()).toHaveLength(MAX_KEYS + 2);
+    });
   });
 
   it.each([false, true])(
@@ -86847,7 +86981,7 @@ describe("SessionService", () => {
           slots: record.slots,
         });
         expect(
-          logSpurEventMock.mock.calls.filter(
+          logSpurEventUncollapsedMock.mock.calls.filter(
             ([, entry]) => entry.event === "session.runtime.probe_unresponsive",
           ),
         ).toHaveLength(1);
