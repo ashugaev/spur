@@ -97,6 +97,7 @@ vi.mock("../../src/agents/opencode.js", async (importOriginal) => {
 
 import {
   PreflightBranchValidationError,
+  PreflightQuotaError,
   parseClaudePreflightOutput,
   parseCodexPreflightUsage,
   parseCursorPreflightOutput,
@@ -1003,6 +1004,62 @@ describe("runSpawnPreflight", () => {
         prompt: "Fix login rate limiting for PR #42",
       }),
     ).rejects.toThrow(/claude preflight failed \(command not found: .*\): no output/);
+  });
+
+  it.each([
+    {
+      agent: "codex" as const,
+      stdout:
+        '{"type":"thread.started","thread_id":"trace"}\n{"type":"turn.failed","error":{"code":"usage_limit_exceeded"}}',
+      stderr: "A warning unrelated to quota",
+    },
+    {
+      agent: "claude" as const,
+      stdout: JSON.stringify({
+        type: "result",
+        is_error: true,
+        errors: ['API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}'],
+      }),
+      stderr: "",
+    },
+    { agent: "claude" as const, stdout: "", stderr: "You've hit your 5-hour limit" },
+  ])("classifies a $agent preflight provider quota refusal", async ({ agent, stdout, stderr }) => {
+    mockExecFileAsync.mockRejectedValueOnce(
+      Object.assign(new Error("Command failed"), { code: 1, stdout, stderr }),
+    );
+
+    await expect(
+      runSpawnPreflight({
+        agent,
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "Fix runtime regression",
+      }),
+    ).rejects.toBeInstanceOf(PreflightQuotaError);
+  });
+
+  it("keeps a generic nonzero exit even when Codex output mentions quota", async () => {
+    mockExecFileAsync.mockRejectedValueOnce(
+      Object.assign(new Error("Command failed: usage_limit_exceeded"), {
+        code: 1,
+        stderr: "Configuration error: increase limits for file descriptors",
+        stdout:
+          '{"type":"item.completed","item":{"type":"agent_message","text":"usage_limit_exceeded"}}',
+      }),
+    );
+
+    const error = runSpawnPreflight({
+      agent: "codex",
+      projectId: "api",
+      project: PROJECT,
+      baseBranch: "main",
+      worktree: true,
+      prompt: "Fix the usage_limit_exceeded message",
+    });
+    await expect(error).rejects.not.toBeInstanceOf(PreflightQuotaError);
+    await expect(error).rejects.toThrow("exit code 1");
   });
 
   it("normalizes a codex Buffer stderr into the failure message", async () => {

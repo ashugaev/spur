@@ -110,13 +110,12 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
   class ContractSessionService extends actual.SessionService {
     constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
       super(...args);
-      // Installed before startServer starts background loops or scheduled sources.
-      vi.spyOn(
-        this as unknown as {
-          sendWithAttempt: (id: string, request: SendMessageRequest) => Promise<unknown>;
+      // Installed before startup; restoreAllMocks cannot remove this delivery boundary.
+      Object.defineProperty(this, "sendWithAttempt", {
+        value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
+          throw new Error("Router contract has no agent delivery");
         },
-        "sendWithAttempt",
-      ).mockRejectedValue(new Error("Router contract has no agent delivery"));
+      });
     }
 
     override async recoverManagedAuthorization(): Promise<void> {}
@@ -132,10 +131,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "9258fbc075f1c8618e0f6c8dd5678c088f742db25f999a55b6b255da0f683ff6",
-  "types.ts": "23e43a3d7620450d2bf8b57e590cf7293f800446efda967781f407d137e4109c",
+  "server.ts": "ffacc6712241153e0d6d0c1c9b902bf41b45b47650f4ce31564819e4adff93fd",
+  "types.ts": "7ca2f50e211b8120597fa64ba57ab518bcd5089db455408da9a8b091b757b7d6",
   "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "b2a69aea0afe61b2e4a3a2ec8adae4b2ff999af80c2751c166127ab4a8251936",
+  "session-service.ts": "e59ff0c2a878374d951b62b31912dd10564486d8b46e72821232919a245c8a9a",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "bd9d1602625a2efbefb780519fe73839feee3aad96a27dbbd9e433e71827657a",
   "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
@@ -182,9 +181,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(128);
+    expect(routes).toHaveLength(129);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(128);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(129);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
@@ -608,7 +607,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(126);
+      expect(page.total).toBe(127);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",
@@ -680,6 +679,18 @@ describe("catalog examples at the real daemon router", () => {
     };
     return { server, request, configPath };
   }
+
+  it("keeps agent delivery blocked after restoring spies", async () => {
+    const { server } = await fixture();
+    try {
+      vi.restoreAllMocks();
+      await expect(
+        server.send("test-contract", { message: "Must not reach an agent", queue: false }),
+      ).rejects.toThrow("Router contract has no agent delivery");
+    } finally {
+      await server.stop();
+    }
+  });
 
   it("keeps default source info and exposes only opt-in routing diagnostics", async () => {
     const { server, request } = await fixture();
@@ -773,6 +784,40 @@ describe("catalog examples at the real daemon router", () => {
         },
       ]);
       expect((await request("get_latest_snapshots_by_link")).status).toBe(400);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("lists forceQuota on the override routes and the human-only clear-limit operation", () => {
+    for (const id of [
+      "spawn_session",
+      "spawn_background_session",
+      "send_message",
+      "restore_session",
+      "reopen_session",
+      "respawn_session",
+    ]) {
+      expect(
+        getDaemonOperation(id)?.body?.fields.find((entry) => entry.name === "forceQuota")
+          ?.description,
+        id,
+      ).toContain("403");
+    }
+    expect(getDaemonOperation("clear_auth_account_limit")).toMatchObject({
+      method: "POST",
+      path: "/auth-accounts/{accountId}/clear-limit",
+    });
+  });
+
+  it("denies a usage limit override sent through the MCP operation catalog", async () => {
+    const { server, request } = await fixture();
+    try {
+      const response = await request("clear_auth_account_limit", {}, { accountId: "work" });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({
+        error: "Agent session cannot override a usage limit",
+      });
     } finally {
       await server.stop();
     }
