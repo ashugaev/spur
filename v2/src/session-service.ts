@@ -976,6 +976,28 @@ export function overdueLaunchHoldMinutes(
   const ageMs = nowMs - Date.parse(holdAt);
   return ageMs >= SUBMIT_HOLD_CEILING_MS ? Math.floor(ageMs / 60_000) : undefined;
 }
+
+// Whole minutes of the forced launch-hold needs_input: status-sourced, no request,
+// no native dialog. A real agent prompt on the same hold is not this alert.
+function launchHoldAttentionMinutes(
+  view: Pick<
+    SessionView,
+    | "state"
+    | "stateSource"
+    | "request"
+    | "nativePrompt"
+    | "submitUnconfirmedAt"
+    | "queuedMessageTyped"
+  >,
+  nowMs: number,
+): number | undefined {
+  return view.state === "needs_input" &&
+    view.stateSource === "status" &&
+    !view.request &&
+    !view.nativePrompt
+    ? overdueLaunchHoldMinutes(view, nowMs)
+    : undefined;
+}
 const RESTORE_WARMUP_MS = 30_000;
 const RESTORE_SETTLE_MS = 2_000;
 const USAGE_LIMIT_MENU_CONFIRM_COOLDOWN_MS = 10_000;
@@ -9719,11 +9741,8 @@ export class SessionService {
           const edge: AttentionEdge = `${attention}:${view.request?.id ?? ""}`;
           nextStates.set(view.id, edge);
           const launchHoldAt =
-            attention === "needs_input" &&
-            classified.source === "status" &&
-            taskStatusView(classified.session).state === undefined &&
-            overdueLaunchHoldMinutes(classified.session, Date.now()) !== undefined
-              ? classified.session.submitUnconfirmedAt
+            launchHoldAttentionMinutes(view, Date.now()) !== undefined
+              ? view.submitUnconfirmedAt
               : undefined;
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
@@ -10903,11 +10922,7 @@ export class SessionService {
     attention: AttentionState,
   ): Promise<void> {
     const summary = session.slots?.title ? `${session.slots.title}\n` : "";
-    // Only the launch-hold force (stateSource "status", no request, no native prompt) owns this text.
-    const launchHoldMinutes =
-      session.request || session.nativePrompt || session.stateSource !== "status"
-        ? undefined
-        : overdueLaunchHoldMinutes(session, Date.now());
+    const launchHoldMinutes = launchHoldAttentionMinutes(session, Date.now());
     const title =
       attention === "error"
         ? `Spur error [${session.id}]`

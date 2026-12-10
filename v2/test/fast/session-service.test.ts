@@ -85997,6 +85997,49 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it("alerts a codex MCP permission dialog on an overdue hold after a launch-hold alert", async () => {
+        const { sessions, service } = await launchCeilingFixture("codex", "waiting", 1_000);
+        const internals = sessionServiceInternals(service);
+
+        await internals.pollAttentionStates(false);
+        mockAgentActivity("codex", beforeLaunchHold, "working");
+        await internals.pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+
+        mockAgentActivity("codex", beforeLaunchHold, "waiting");
+        // Hookless codex keeps status provenance under the dialog override.
+        readAgentHookStateMock.mockReturnValue(null);
+        captureTmuxPaneMock.mockResolvedValue(
+          [
+            "  Field 1/1",
+            '  Allow the playwright MCP server to run tool "browser_navigate"?',
+            "",
+            "  › 1. Allow                   Run the tool and continue.",
+            "    2. Allow for this session  Run the tool and remember this choice for this session.",
+            "    3. Always allow            Run the tool and remember this choice for future tool calls.",
+            "    4. Cancel                  Cancel this tool call",
+            "  enter to submit | esc to cancel",
+          ].join("\n"),
+        );
+        const scanned = await internals.classifySessionRecord(
+          sessions.get("api-1") as SessionRecord,
+          {
+            scanPane: true,
+          },
+        );
+        expect(scanned.state).toBe("needs_input");
+        expect(internals.codexMcpDialogOverrides.has("api-1")).toBe(true);
+        await internals.pollAttentionStates(false);
+
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(2);
+        expect(sendDesktopNotificationMock).toHaveBeenLastCalledWith({
+          title: "Spur needs input [api-1]",
+          message: "Agent is waiting for a reply or approval.\nRun `spur list` to respond.",
+          urgent: false,
+        });
+        service.dispose();
+      });
+
       it("keeps a launch hold under the ceiling waiting", async () => {
         const { service } = await launchCeilingFixture("claude", "waiting", -1_000);
 
