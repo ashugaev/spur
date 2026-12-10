@@ -52,10 +52,11 @@ export function runtimeRecoveryVerdict(
   if (recovery.attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS) {
     return recovery.exhaustedAt ? "exhausted_reported" : "exhausted";
   }
-  if (recovery.attempts > 0 && recovery.lastAttemptAt) {
+  // A refunded attempt keeps lastAttemptAt with attempts 0: base backoff.
+  if (recovery.lastAttemptAt) {
     const dueAtMs =
       Date.parse(recovery.lastAttemptAt) +
-      RUNTIME_RECOVERY_BACKOFF_BASE_MS * 2 ** (recovery.attempts - 1);
+      RUNTIME_RECOVERY_BACKOFF_BASE_MS * 2 ** Math.max(recovery.attempts - 1, 0);
     if (context.nowMs < dueAtMs) return "backoff";
   }
   return "eligible";

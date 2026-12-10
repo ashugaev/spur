@@ -1367,6 +1367,8 @@ export interface RuntimeRecoveryRecord {
   lastAttemptAt?: string;
   contextSentAt?: string;
   exhaustedAt?: string;
+  /** Set by the one pre-launch lost-race refund allowed per episode. */
+  refundedAt?: string;
 }
 
 export interface SessionRecord {

@@ -96,6 +96,11 @@ describe("runtimeRecoveryVerdict", () => {
     const one = lostRecord({ runtimeRecovery: { lostAt: LOST_AT, attempts: 1, lastAttemptAt } });
     expect(runtimeRecoveryVerdict(one, context(lastAttemptMs + 59_999))).toBe("backoff");
     expect(runtimeRecoveryVerdict(one, context(lastAttemptMs + 60_000))).toBe("eligible");
+    const refunded = lostRecord({
+      runtimeRecovery: { lostAt: LOST_AT, attempts: 0, lastAttemptAt },
+    });
+    expect(runtimeRecoveryVerdict(refunded, context(lastAttemptMs + 59_999))).toBe("backoff");
+    expect(runtimeRecoveryVerdict(refunded, context(lastAttemptMs + 60_000))).toBe("eligible");
     const two = lostRecord({ runtimeRecovery: { lostAt: LOST_AT, attempts: 2, lastAttemptAt } });
     expect(runtimeRecoveryVerdict(two, context(lastAttemptMs + 119_999))).toBe("backoff");
     expect(runtimeRecoveryVerdict(two, context(lastAttemptMs + 120_000))).toBe("eligible");

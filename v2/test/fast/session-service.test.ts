@@ -90151,6 +90151,57 @@ describe("SessionService", () => {
       }
     });
 
+    it("delivers each queued message once across three attempts in one episode", async () => {
+      enableRecovery();
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore({
+        ...lostRecord(),
+        queuedMessages: { messages: ["queued one", "queued two"], awaitingPrompt: false },
+      });
+      const { service, internals, tick } = await recoveryService();
+      const loseAgain = () => {
+        const current = sessions.get("api-1");
+        if (current)
+          sessions.set("api-1", { ...current, status: "stopped", stopReason: "runtime_lost" });
+      };
+      const sent = () => sendMessageToTmuxMock.mock.calls.map(([, message]) => String(message));
+      const classify = internals.classifySessionRecord.bind(internals);
+      vi.spyOn(internals, "classifySessionRecord").mockImplementation(async (session) => {
+        const classified = await classify(session);
+        return session.status === "running" ? { ...classified, state: "waiting" } : classified;
+      });
+      vi.spyOn(internals, "waitForSubmitAck").mockResolvedValue({
+        found: true,
+        lastScannedFile: null,
+      });
+      try {
+        // A delivery that still owns the pane defers the next claim, so loop
+        // on time until the episode spends its three attempts.
+        for (let round = 0; round < 10; round += 1) {
+          if ((sessions.get("api-1")?.runtimeRecovery?.attempts ?? 0) >= 3) break;
+          tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+          await tick();
+          if (sessions.get("api-1")?.status === "running") {
+            advance(31_000);
+            await internals.tryDeliverQueuedMessage("api-1");
+            await service.settleBackgroundSpawns();
+            loseAgain();
+          }
+          advance(600_000);
+        }
+        for (let round = 0; round < 3; round += 1) {
+          await internals.tryDeliverQueuedMessage("api-1");
+        }
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+        expect(sent().filter((message) => message.includes("queued one"))).toHaveLength(1);
+        expect(sent().filter((message) => message.includes("queued two"))).toHaveLength(1);
+        expect(sent().filter((message) => message.includes("Original task"))).toHaveLength(1);
+        expect(sent()).toHaveLength(3);
+      } finally {
+        service.dispose();
+      }
+    });
+
     it.each(["load", "memory", "admission", "budget"] as const)(
       "skips under %s without spending an attempt or emitting",
       async (gate) => {
@@ -90284,7 +90335,11 @@ describe("SessionService", () => {
         const before = sessions.get("api-1")?.runtimeRecovery;
         try {
           await tick();
-          expect(sessions.get("api-1")?.runtimeRecovery).toEqual(before);
+          expect(sessions.get("api-1")?.runtimeRecovery).toEqual({
+            ...before,
+            lastAttemptAt: expect.any(String),
+            refundedAt: expect.any(String),
+          });
           expect(recoveryEvents("attempt")).toHaveLength(1);
           expect(recoveryEvents("exhausted")).toHaveLength(0);
         } finally {
@@ -90292,6 +90347,34 @@ describe("SessionService", () => {
         }
       },
     );
+
+    it("refunds once per episode and keeps backoff on a repeated pre-launch loss", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const { SessionNotRestorableError } = await import("../../src/session-service.js");
+      const restore = spyRestore(service).mockRejectedValue(
+        new SessionNotRestorableError("api-1", "not restorable", []),
+      );
+      try {
+        await tick();
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
+        for (let i = 0; i < 5; i += 1) {
+          advance(11_999);
+          await tick();
+        }
+        expect(restore).toHaveBeenCalledOnce();
+        advance(5);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+          attempts: 1,
+          contextSentAt: expect.any(String),
+        });
+      } finally {
+        service.dispose();
+      }
+    });
 
     it("counts a failure after the restore started and keeps the prompt spent", async () => {
       enableRecovery();
@@ -90317,7 +90400,7 @@ describe("SessionService", () => {
       }
     });
 
-    it("claims nothing while restore warmup or a pane lock owns the session", async () => {
+    it("claims nothing while warmup, a launch, a lifecycle op, a pane lock, or GC owns the session", async () => {
       enableRecovery();
       const sessions = createSessionStore(lostRecord());
       const { service, internals, tick } = await recoveryService();
@@ -90326,6 +90409,20 @@ describe("SessionService", () => {
         internals.restoreWarmupUntil.set("api-1", Date.now() + 10_000);
         await tick();
         internals.restoreWarmupUntil.delete("api-1");
+        internals.launchesInFlight.add("api-1");
+        await tick();
+        internals.launchesInFlight.delete("api-1");
+        internals.sessionGcRunning = true;
+        await tick();
+        internals.sessionGcRunning = false;
+        const owner = internals.lifecycle.begin("restore", ["api-1"]);
+        await tick();
+        internals.lifecycle.settle(
+          owner,
+          false,
+          () => "failed",
+          () => true,
+        );
         await internals.withPaneWriteLock("api-1", async () => {
           await internals.runRuntimeRecoveryTick();
         });

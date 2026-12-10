@@ -963,7 +963,8 @@ function normalizeRuntimeRecovery(value: unknown): { runtimeRecovery?: RuntimeRe
   const record = value as Record<string, unknown>;
   const isoOrAbsent = (field: unknown): field is string | undefined =>
     field === undefined || (typeof field === "string" && Number.isFinite(Date.parse(field)));
-  const { lostAt, lostLaunchId, attempts, lastAttemptAt, contextSentAt, exhaustedAt } = record;
+  const { lostAt, lostLaunchId, attempts, lastAttemptAt, contextSentAt, exhaustedAt, refundedAt } =
+    record;
   if (
     typeof lostAt !== "string" ||
     !Number.isFinite(Date.parse(lostAt)) ||
@@ -974,7 +975,8 @@ function normalizeRuntimeRecovery(value: unknown): { runtimeRecovery?: RuntimeRe
     attempts > AUTOMATIC_REMINDER_MAX_ATTEMPTS ||
     !isoOrAbsent(lastAttemptAt) ||
     !isoOrAbsent(contextSentAt) ||
-    !isoOrAbsent(exhaustedAt)
+    !isoOrAbsent(exhaustedAt) ||
+    !isoOrAbsent(refundedAt)
   ) {
     return {};
   }
@@ -986,6 +988,7 @@ function normalizeRuntimeRecovery(value: unknown): { runtimeRecovery?: RuntimeRe
       ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
       ...(contextSentAt !== undefined ? { contextSentAt } : {}),
       ...(exhaustedAt !== undefined ? { exhaustedAt } : {}),
+      ...(refundedAt !== undefined ? { refundedAt } : {}),
     },
   };
 }

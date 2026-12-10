@@ -1889,6 +1889,7 @@ describe("session workspaceId normalization", () => {
       lastAttemptAt: "2026-12-09T10:01:00.000Z",
       contextSentAt: "2026-12-09T10:00:30.000Z",
       exhaustedAt: "2026-12-09T10:05:00.000Z",
+      refundedAt: "2026-12-09T10:00:45.000Z",
     };
     writeSession(dataDir, {
       ...legacyBase,
@@ -1904,6 +1905,7 @@ describe("session workspaceId normalization", () => {
       { ...episode, lostAt: "not a date" },
       { ...episode, lastAttemptAt: "not a date" },
       { ...episode, lostLaunchId: 7 },
+      { ...episode, refundedAt: "not a date" },
     ]) {
       writeSession(dataDir, {
         ...legacyBase,

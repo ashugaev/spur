@@ -1656,6 +1656,8 @@ type SessionServiceInternals = {
   runtimeObservedAlive: Map<string, string | undefined>;
   runtimeRecoveryWorkingSeen: Map<string, string>;
   memoryHold: { engaged: boolean };
+  launchesInFlight: Set<string>;
+  sessionGcRunning: boolean;
   runSessionGcSweep(): Promise<void>;
   lastSessionGcSweepAt: number;
   assertAdmissible(projectId: string, context: "spawn" | "restore" | "wake"): void;

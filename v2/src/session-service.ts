@@ -5135,14 +5135,19 @@ export class SessionService {
     this.runtimeRecoveryRunning = true;
     try {
       const candidates = listSessions(this.config.dataDir)
-        .filter((record) => record.runtimeRecovery && !this.runtimeRecoveryInFlight.has(record.id))
-        .map((record) => ({ record, verdict: this.runtimeRecoveryVerdictFor(record, nowMs) }))
+        .flatMap((record) =>
+          record.runtimeRecovery && !this.runtimeRecoveryInFlight.has(record.id)
+            ? [
+                {
+                  record,
+                  lostAtMs: Date.parse(record.runtimeRecovery.lostAt),
+                  verdict: this.runtimeRecoveryVerdictFor(record, nowMs),
+                },
+              ]
+            : [],
+        )
         .filter(({ verdict }) => verdict === "eligible" || verdict === "exhausted")
-        .sort(
-          (a, b) =>
-            Date.parse(a.record.runtimeRecovery?.lostAt ?? "") -
-            Date.parse(b.record.runtimeRecovery?.lostAt ?? ""),
-        );
+        .sort((a, b) => a.lostAtMs - b.lostAtMs);
       for (const { record, verdict } of candidates) {
         if (this.isDeliveryStopped() || !this.config.runtimeRecovery.enabled) return;
         if (verdict === "exhausted") {
@@ -5226,7 +5231,7 @@ export class SessionService {
       );
     } catch (error) {
       if (this.isDeliveryStopped()) return;
-      if (isRuntimeRecoveryLostRace(record.id, error)) {
+      if (!claim.before.refundedAt && isRuntimeRecoveryLostRace(record.id, error)) {
         await this.refundRuntimeRecovery(record, claim);
         return;
       }
@@ -5259,14 +5264,16 @@ export class SessionService {
       ) {
         return;
       }
-      const { lastAttemptAt: _lastAttemptAt, contextSentAt: _contextSentAt, ...rest } = current;
+      // lastAttemptAt stays so backoff still applies; refundedAt makes the
+      // next pre-launch loss in this episode count.
+      const { contextSentAt: _contextSentAt, ...rest } = current;
       writeSession(this.config.dataDir, {
         ...latest,
         runtimeRecovery: {
           ...rest,
           attempts: claim.before.attempts,
-          ...(claim.before.lastAttemptAt ? { lastAttemptAt: claim.before.lastAttemptAt } : {}),
           ...(claim.before.contextSentAt ? { contextSentAt: claim.before.contextSentAt } : {}),
+          refundedAt: nowIso(),
         },
       });
     });

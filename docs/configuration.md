@@ -166,7 +166,7 @@ The same pass also runs a detect-only step over one shared process-table snapsho
 
 ## Runtime recovery
 
-`runtimeRecovery.enabled` restores a `stopped`/`runtime_lost` session whose runtime this daemon saw alive, under 6h after the loss; never a page agent, a missing workspace, or a retained error. 3 attempts per loss episode, kept across restarts, 60s then 120s apart; daemon-wide 2 in flight, 10 per hour. Load per CPU over 4, memory hold, admission or token-budget refusal: skip, no attempt spent. First attempt sends the restore prompt, later ones none; a launch that dies before reading it leaves the session idle. Budget resets once the restored launch works and stays up 30 min. Events: `session.runtime.recovery.attempt` per attempt, `session.runtime.recovery.exhausted` once per episode. `v2/src/runtime-recovery.ts`, `v2/src/session-service.ts`.
+`runtimeRecovery.enabled` restores a session whose runtime died after daemon start, under 6h ago: at most 3 tries per session, 2 at once, 10 per hour, skipped at load per CPU above 4, one restore prompt per episode. A launch that dies before reading that prompt leaves the session idle. Events: `session.runtime.recovery.attempt` per try, `session.runtime.recovery.exhausted` once per episode.
 
 ## Disk budget
 
