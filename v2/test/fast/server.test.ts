@@ -2131,7 +2131,7 @@ describe("startServer", () => {
 
     const originalSend = SessionService.prototype.send;
     SessionService.prototype.send = async function mockSend(_sessionId, _body) {
-      throw new SessionRateLimitedError("Session demo-1 is rate limited");
+      throw new SessionRateLimitedError("Session demo-1 is rate limited", "demo-1");
     };
 
     const { server, port } = await startOnFreePort(
