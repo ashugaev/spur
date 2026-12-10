@@ -768,6 +768,10 @@ function readWorkItemLifecycleFile(path: string): Map<string, WorkItemLifecycleR
         ...(typeof raw.retryAt === "string" && Number.isFinite(Date.parse(raw.retryAt))
           ? { retryAt: raw.retryAt }
           : {}),
+        ...(Array.isArray(raw.occurrences) &&
+        raw.occurrences.every((occurrence) => typeof occurrence === "string")
+          ? { occurrences: raw.occurrences }
+          : {}),
       };
       const state = isWorkItemLifecycleState(raw.state) ? raw.state : "running";
       if (state === "pending") {

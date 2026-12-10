@@ -317,6 +317,8 @@ interface WorkItemLifecycleBase extends WorkItemEventData {
   attempts?: number;
   // Set while a failed or partial desk awaits its next source-poll retry.
   retryAt?: string;
+  // Spawn workIds of this claim's retry chain: the first claim plus each retry.
+  occurrences?: string[];
 }
 
 export type WorkItemLifecycleRecord = WorkItemLifecycleBase &

@@ -404,6 +404,7 @@ async function shouldClaimWorkItemSpawn(
       seed.set(block, record.id);
     }
   }
+  let chain: string[] = [];
   if (existing?.retryAt !== undefined) {
     const roots = live.filter(({ record }) => workspaceIdOf(record) === record.id);
     const root = deskGroup ? roots[0] : undefined;
@@ -420,26 +421,23 @@ async function shouldClaimWorkItemSpawn(
       }
     }
     // A completed own member satisfies its block: seeded, never respawned, never the anchor.
-    // Desk with a live root: only members in the root's workspace. Otherwise (non-desk, or a
-    // desk with no live member): only from the lifecycle owner's spawn occurrence; without an
-    // identifiable owner, none count. The first missing block then anchors a fresh desk.
+    // It counts when its spawn occurrence is in this claim's retry chain (any workspace) or
+    // it sits in the live root's workspace. A record without a chain falls back to the
+    // lifecycle owner's occurrence. With no live member, the first missing block anchors a
+    // fresh desk.
     const ownerRecord =
       existing.state === "running"
         ? bound.find((record) => record.id === existing.sessionId)
         : undefined;
     const ownerWorkId = parseTriggerBirth(ownerRecord?.triggerBirthKey)?.workId;
+    chain = existing.occurrences ?? (ownerWorkId !== undefined ? [ownerWorkId] : []);
     const seededCompleted: SessionRecord[] = [];
     for (const record of completed) {
       const block = ownBlock(record);
       if (block === undefined || seed.has(block)) continue;
-      if (
-        root
-          ? workspaceIdOf(record) !== root.record.id
-          : (deskGroup && live.length > 0) ||
-            ownerWorkId === undefined ||
-            parseTriggerBirth(record.triggerBirthKey)?.workId !== ownerWorkId
-      )
-        continue;
+      const workId = parseTriggerBirth(record.triggerBirthKey)?.workId;
+      const inChain = workId !== undefined && chain.includes(workId);
+      if (!inChain && workspaceIdOf(record) !== root?.record.id) continue;
       seed.set(block, record.id);
       seededCompleted.push(record);
     }
@@ -478,6 +476,10 @@ async function shouldClaimWorkItemSpawn(
   recordWorkItemLifecycle(dataDir, projectId, sourceId, {
     ...createWorkItemLifecycleBase(workItemData, autoClose),
     ...(existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
+    // A retry extends the chain; any other claim starts a new one.
+    ...(spawnWorkId !== undefined
+      ? { occurrences: [...chain, spawnWorkId].slice(-(WORK_ITEM_RETRY_LIMIT + 1)) }
+      : {}),
     state: "pending",
     ...(spawnWorkId !== undefined ? { spawnWorkId } : {}),
   });
@@ -689,12 +691,13 @@ async function runSpawnTrigger(
         }
         if (!queue.save()) return;
         if (workItemData) {
-          const attempts = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
+          const prior = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
             workItemData.externalId,
-          )?.attempts;
+          );
           recordWorkItemLifecycle(dataDir, projectId, sourceId, {
             ...createWorkItemLifecycleBase(workItemData, autoClose === true),
-            ...(attempts !== undefined ? { attempts } : {}),
+            ...(prior?.attempts !== undefined ? { attempts: prior.attempts } : {}),
+            ...(prior?.occurrences !== undefined ? { occurrences: prior.occurrences } : {}),
             state: "running",
             sessionId: session.id,
           });

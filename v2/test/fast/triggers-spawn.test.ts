@@ -1420,7 +1420,13 @@ describe("work-item desk intake", () => {
     async ({ workspace, spawns }) => {
       const f = workItemFixture();
       f.session("test-a", 0);
-      f.session("test-old-b", 1, { workspaceId: workspace });
+      // The other-workspace member is from an older desk instance (another occurrence).
+      f.session("test-old-b", 1, {
+        workspaceId: workspace,
+        ...(workspace === "test-a"
+          ? {}
+          : { triggerBirthKey: `${JSON.stringify(["test", "tick", "review", "older"])}:1` }),
+      });
       f.views.set("test-a", {
         id: "test-a",
         status: "running",
@@ -1452,6 +1458,74 @@ describe("work-item desk intake", () => {
           expect(f.record()).toMatchObject({ state: "running", sessionId: "test-a" });
         }
         expect(f.record()?.retryAt).toBeUndefined();
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
+  it.each(["completed", "live"] as const)(
+    "3-block retry chain with a %s promoted block1 spawns only block2",
+    async (promoted) => {
+      const f = workItemFixture([
+        { prompt: "anchor {{url}}" },
+        { prompt: "sibling" },
+        { prompt: "third" },
+      ]);
+      // Historical completed block2 from an older desk: outside the chain, never satisfies.
+      f.session("test-old-c", 2, {
+        workspaceId: "test-old-a",
+        triggerBirthKey: `${JSON.stringify(["test", "tick", "review", "older"])}:2`,
+      });
+      f.views.set("test-old-c", { id: "test-old-c", status: "completed", state: "completed" });
+      const failing = new Set<string>();
+      let spawned = 0;
+      f.spawn.mockImplementation(async (request, options) => {
+        if (failing.has(request.prompt)) throw new Error(`boom ${request.prompt}`);
+        spawned += 1;
+        const id = `test-new-${spawned}`;
+        f.session(id, undefined, {
+          triggerBirthKey: options.triggerBirthKey,
+          triggerBirthRequest: { project: "test" },
+          ...(request.reuseWorkspaceSessionId !== undefined
+            ? { workspaceId: request.reuseWorkspaceSessionId }
+            : {}),
+        });
+        f.views.set(id, { id, status: "running", state: "working", workspaceExists: true });
+        return f.views.get(id);
+      });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        // Block0 succeeds; block1 and block2 fail.
+        failing.add("sibling").add("third");
+        f.emitItem();
+        await vi.advanceTimersByTimeAsync(0);
+        f.views.set("test-new-1", { id: "test-new-1", status: "completed", state: "completed" });
+        // Retry 1: block0 retained, block1 promoted to anchor of a fresh desk, block2 fails.
+        failing.delete("sibling");
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn.mock.calls.slice(3).map(([request]) => request.prompt)).toEqual([
+          "sibling",
+          "third",
+        ]);
+        expect(f.record()?.occurrences).toHaveLength(2);
+        if (promoted === "completed")
+          f.views.set("test-new-2", { id: "test-new-2", status: "completed", state: "completed" });
+        // Retry 2: only block2 is missing.
+        failing.clear();
+        const before = f.spawn.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        const last = f.spawn.mock.calls.slice(before);
+        expect(last.map(([request]) => request.prompt)).toEqual(["third"]);
+        if (promoted === "live")
+          expect(last[0]?.[0]).toMatchObject({ reuseWorkspaceSessionId: "test-new-2" });
+        expect(f.record()).toMatchObject({ state: "running", attempts: 2 });
+        expect(f.record()?.retryAt).toBeUndefined();
+        expect(f.record()?.occurrences).toHaveLength(3);
       } finally {
         await controller.stop();
       }

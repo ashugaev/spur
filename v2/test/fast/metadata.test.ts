@@ -700,6 +700,7 @@ describe("work-item lifecycle registry", () => {
             autoComplete: false,
             attempts: 2,
             retryAt: "2026-05-11T10:04:00.000Z",
+            occurrences: ["w1", "w2"],
           },
           {
             ...legacy,
@@ -708,6 +709,7 @@ describe("work-item lifecycle registry", () => {
             error: "boom",
             attempts: -1,
             retryAt: "never",
+            occurrences: ["w1", 2],
           },
         ],
       }),
@@ -728,9 +730,11 @@ describe("work-item lifecycle registry", () => {
       autoClose: false,
       attempts: 2,
       retryAt: "2026-05-11T10:04:00.000Z",
+      occurrences: ["w1", "w2"],
     });
     expect(records.get("acme/api#9")).not.toHaveProperty("attempts");
     expect(records.get("acme/api#9")).not.toHaveProperty("retryAt");
+    expect(records.get("acme/api#9")).not.toHaveProperty("occurrences");
 
     const work: PersistedSpawnWork = {
       workId: "work",
