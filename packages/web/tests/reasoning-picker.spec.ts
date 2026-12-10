@@ -97,6 +97,8 @@ async function open(
       },
     }),
   );
+  if (surface === "Spawn")
+    await page.route("**/api/preflight", (route) => route.fulfill({ json: { branch: null } }));
   await page.goto(surface === "Spawn" ? "/" : "/sessions/reasoning-source");
   const opener =
     surface === "Spawn"
@@ -457,7 +459,6 @@ test.describe("Reasoning selector browser intent", () => {
   });
 
   test("fresh draft preserves explicit choice across reload", async ({ page }) => {
-    await page.route("**/api/preflight", (route) => route.fulfill({ json: { branch: null } }));
     const select = await open(page, "Spawn");
     await select.selectOption("medium");
     await expect
