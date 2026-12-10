@@ -1140,25 +1140,34 @@ describe("work-item desk intake", () => {
     },
   );
 
-  it.each(["desk_anchor_not_ready", "owner_load_failed"] as const)(
-    "gives up once when the last retry is suppressed as %s",
-    async (reason) => {
+  it.each([
+    { reason: "desk_anchor_not_ready", prior: "running" },
+    { reason: "owner_load_failed", prior: "running" },
+    { reason: "desk_anchor_not_ready", prior: "failed" },
+    { reason: "owner_load_failed", prior: "failed" },
+  ] as const)(
+    "gives up once when the last retry of a $prior record is suppressed as $reason",
+    async ({ reason, prior }) => {
       const f = workItemFixture();
       f.session("test-a", 0);
       f.views.set("test-a", { id: "test-a", status: "spawning", workspaceExists: true });
       if (reason === "owner_load_failed") f.get.mockRejectedValue(new Error("ps aborted"));
-      f.setRecord({
-        state: "running",
-        sessionId: "test-a",
-        attempts: 2,
-        retryAt: new Date(Date.now() - 1).toISOString(),
-      });
+      const retryAt = new Date(Date.now() - 1).toISOString();
+      f.setRecord(
+        prior === "running"
+          ? { state: "running", sessionId: "test-a", attempts: 2, retryAt }
+          : { state: "failed", error: "boom", attempts: 2, retryAt },
+      );
       const controller = startConfiguredTriggers(f.deps);
       try {
         f.poll();
         await vi.advanceTimersByTimeAsync(0);
         expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({ reason });
-        expect(f.record()).toMatchObject({ state: "failed", attempts: 3 });
+        expect(f.record()).toMatchObject(
+          prior === "running"
+            ? { state: "running", sessionId: "test-a", attempts: 3 }
+            : { state: "failed", attempts: 3 },
+        );
         expect(f.record()?.retryAt).toBeUndefined();
         for (let index = 0; index < 3; index += 1) {
           await vi.advanceTimersByTimeAsync(3_600_000);

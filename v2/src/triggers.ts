@@ -541,11 +541,8 @@ async function runSpawnTrigger(
           (record.attempts ?? 0) >= WORK_ITEM_RETRY_LIMIT
         ) {
           const { retryAt: _retryAt, ...rest } = record;
-          recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-            ...rest,
-            state: "failed",
-            error: `Retry suppressed: ${suppressed.reason}`,
-          });
+          // State kept: a running partial desk stays running, as finalize leaves it.
+          recordWorkItemLifecycle(dataDir, projectId, sourceId, rest);
           logWorkItemRetryExhausted(
             dataDir,
             projectId,
