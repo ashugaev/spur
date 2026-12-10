@@ -7445,7 +7445,7 @@ describe("telegram voice retry", () => {
       }),
     );
     await bot.emitVoice(voice);
-    await advanceUntil(() => voice.getFile.mock.calls.length > 0);
+    await advanceUntil(() => (voice.getFile as Mock).mock.calls.length > 0);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(voice.getFile).toHaveBeenCalledOnce();
     await advanceUntil(() => emit.mock.calls.length > 0);
