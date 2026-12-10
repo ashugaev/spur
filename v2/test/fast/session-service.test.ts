@@ -85900,6 +85900,222 @@ describe("SessionService", () => {
       });
     });
 
+    describe("launch hold past the ceiling", () => {
+      const LAUNCH_HOLD_DETAIL = "State: needs_input (launch prompt unconfirmed)";
+      const beforeLaunchHold = Date.parse(PENDING_LAUNCH_AT) - 1_000;
+
+      async function launchCeilingFixture(
+        agent: (typeof holdAgents)[number],
+        state: "waiting" | "working",
+        offsetMs: number,
+        options: { activityAtMs?: number; extra?: Partial<SessionRecord> } = {},
+      ) {
+        const sessions = createSessionStore();
+        sessions.set(
+          "api-1",
+          runningSession({
+            agent,
+            launchCommand: agentLaunchCommands[agent],
+            agentSessionId: "ses_1",
+            submitUnconfirmedAt: PENDING_LAUNCH_AT,
+            queuedMessages: { messages: ["later"], awaitingPrompt: true },
+            ...options.extra,
+          }),
+        );
+        mockAgentActivity(agent, options.activityAtMs ?? beforeLaunchHold, state);
+        const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + offsetMs);
+        return { sessions, service: await deferredService() };
+      }
+
+      const launchHoldDetails = () =>
+        eventsNamed("session.state.classified").filter(
+          (entry) => (entry as { message?: string }).message === LAUNCH_HOLD_DETAIL,
+        );
+      const classifiedMessages = () =>
+        logSpurEventMock.mock.calls
+          .map(([, entry]) => entry as { event: string; message?: string })
+          .filter((entry) => entry.event === "session.state.classified")
+          .map((entry) => entry.message);
+
+      it.each(holdAgents)(
+        "raises needs_input once for a %s launch hold past the ceiling",
+        async (agent) => {
+          const { sessions, service } = await launchCeilingFixture(agent, "waiting", 1_000);
+          const events: unknown[] = [];
+          service.attentionEvents.subscribe((event) => events.push(event));
+
+          const view = await service.get("api-1");
+          expect(view.state).toBe("needs_input");
+          expect(view.request).toBeUndefined();
+          expect(view.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+          expect(view).not.toHaveProperty("submitFailedMessage");
+          const internals = sessionServiceInternals(service);
+          for (let poll = 0; poll < 3; poll += 1) await internals.pollAttentionStates(false);
+
+          expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+          expect(sendDesktopNotificationMock).toHaveBeenLastCalledWith({
+            title: "Spur needs input [api-1]",
+            message:
+              "Launch prompt not confirmed after 10 min.\nPress Submit prompt in the web view, or pause and restore the session.",
+            urgent: false,
+          });
+          expect(events).toEqual([
+            expect.objectContaining({
+              kind: "attention",
+              attention: "needs_input",
+              origin: "detected",
+            }),
+          ]);
+          expect(events[0]).not.toHaveProperty("request");
+          expect(eventsNamed("session.submit.released")).toEqual([]);
+          expect(classifiedMessages().filter((message) => message === LAUNCH_HOLD_DETAIL)).toEqual([
+            LAUNCH_HOLD_DETAIL,
+          ]);
+          expect(tmuxTexts()).toEqual([]);
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["later"]);
+          expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+          service.dispose();
+        },
+      );
+
+      it("keeps a launch hold under the ceiling waiting", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", -1_000);
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("keeps a launch hold past the ceiling working while the agent works", async () => {
+        const { service } = await launchCeilingFixture("claude", "working", 1_000);
+
+        expect((await service.get("api-1")).state).toBe("working");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("clears a launch hold past the ceiling on transcript activity without raising needs_input", async () => {
+        const { sessions, service } = await launchCeilingFixture("claude", "waiting", 1_000, {
+          activityAtMs: Date.parse(PENDING_LAUNCH_AT) + 1_000,
+        });
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
+        expect(eventsNamed("session.submit.confirmed")).toHaveLength(1);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        service.dispose();
+      });
+
+      it("holds the next pipeline step past the ceiling while the launch prompt is pending", async () => {
+        mockTimerPromisesSleepWithFakeTimers();
+        mockClaudeJsonlState("waiting");
+        const sessions = createSessionStore();
+        sessions.set(
+          "api-1",
+          runningSession({
+            submitUnconfirmedAt: PENDING_LAUNCH_AT,
+            updatedAt: "2026-03-18T10:00:00.000Z",
+            pipeline: {
+              steps: ["research", "test"],
+              nextStepIndex: 1,
+              awaitingStepIndex: 0,
+              status: "running",
+            },
+          }),
+        );
+        const { SessionService, SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + 1_000);
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(tmuxTexts()).toEqual([]);
+        expect(sessions.get("api-1")?.pipeline?.awaitingStepIndex).toBe(0);
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        service.dispose();
+      });
+
+      it("refuses an immediate send past the ceiling naming the launch hold age and needs_input", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000);
+
+        // loadSessionServiceModule resets modules, so match the error by shape, not class.
+        await expect(
+          service.send("api-1", { message: "now", queue: false, interrupt: true }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          submitUnconfirmedAt: PENDING_LAUNCH_AT,
+          message: expect.stringMatching(
+            /^Agent has not confirmed the last prompt: api-1\. Waiting for its transcript activity; unconfirmed for 10 min and the session shows needs_input\./,
+          ),
+        });
+        expect(tmuxTexts()).toEqual([]);
+        service.dispose();
+      });
+
+      it("records one needs_input transition and wakes a needs_input subscriber once for a launch hold past the ceiling", async () => {
+        const { sessions, service } = await launchCeilingFixture("claude", "waiting", -1_000);
+        sessions.set("subscriber", runningSession({ id: "subscriber", tmuxSession: "subscriber" }));
+        const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        const subscriber = await service.get("subscriber");
+        const sent = vi.spyOn(service, "send").mockResolvedValue(subscriber);
+        service.subscribeToSessionStates("subscriber", {
+          targetSessionId: "api-1",
+          states: ["needs_input"],
+        });
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + 1_000);
+        for (let read = 0; read < 3; read += 1) await service.get("api-1");
+
+        await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+        for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
+        expect(sent).toHaveBeenCalledTimes(1);
+        const transitions = logSpurEventMock.mock.calls
+          .map(([, entry]) => entry as { event: string; sessionId?: string; details?: object })
+          .filter(
+            (entry) => entry.event === "session.state.transition" && entry.sessionId === "api-1",
+          );
+        expect(transitions).toHaveLength(1);
+        expect(transitions[0]?.details).toMatchObject({
+          fromState: "waiting",
+          toState: "needs_input",
+          source: "status",
+        });
+        const history = (
+          service as unknown as { stateHistory: Map<string, SessionStateTransition[]> }
+        ).stateHistory.get("api-1");
+        expect(history?.map((entry) => entry.state)).toEqual(["waiting", "needs_input"]);
+        service.dispose();
+      });
+
+      it("keeps a current task-status declaration over a launch hold past the ceiling", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000, {
+          extra: {
+            agentLaunchId: "launch-a",
+            taskStatusRevision: 1,
+            taskStatus: {
+              state: "completed",
+              revision: 1,
+              agentLaunchId: "launch-a",
+              updatedAt: PENDING_LAUNCH_AT,
+            },
+          },
+        });
+
+        const view = await service.get("api-1");
+        expect(view.state).toBe("completed");
+        expect(view.stateSource).toBe("task_status");
+        expect(view.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+    });
+
     it("a recovered trigger deliver() re-pastes its digest at most once, then releases", async () => {
       const sessions = createSessionStore();
       sessions.set(

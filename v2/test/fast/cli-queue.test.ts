@@ -142,6 +142,22 @@ describe("queue CLI", () => {
     expect(text).toContain("No queued messages for api-1.");
   });
 
+  it("list prints the launch hold age and needs_input past the ceiling", async () => {
+    const overdueAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    getJsonMock.mockResolvedValue({
+      ...sessionWithQueue(["first"]),
+      state: "needs_input",
+      submitUnconfirmedAt: overdueAt,
+    });
+
+    await parseQueue(["queue", "api-1", "list"]);
+
+    const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(text).toContain(
+      `Held behind the unconfirmed launch prompt sent at ${overdueAt}, unconfirmed for 11 min; the session shows needs_input`,
+    );
+  });
+
   it("list prints no hold line without submitUnconfirmedAt", async () => {
     getJsonMock.mockResolvedValue(sessionWithQueue(["first"]));
 

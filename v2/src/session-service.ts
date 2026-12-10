@@ -961,7 +961,21 @@ const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
 // Retry/Dismiss instead of holding the queue: over 2x the 300s ack window.
+// A launch prompt hold past it is never released: the session shows
+// needs_input instead (overdueLaunchHoldMinutes).
 export const SUBMIT_HOLD_CEILING_MS = 10 * 60_000;
+
+// Whole minutes a launch hold (no typed marker for it) has stood, once it is
+// at or past SUBMIT_HOLD_CEILING_MS; undefined otherwise.
+export function overdueLaunchHoldMinutes(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "queuedMessageTyped">,
+  nowMs: number,
+): number | undefined {
+  const holdAt = session.submitUnconfirmedAt;
+  if (!holdAt || session.queuedMessageTyped?.typedAt === holdAt) return undefined;
+  const ageMs = nowMs - Date.parse(holdAt);
+  return ageMs >= SUBMIT_HOLD_CEILING_MS ? Math.floor(ageMs / 60_000) : undefined;
+}
 const RESTORE_WARMUP_MS = 30_000;
 const RESTORE_SETTLE_MS = 2_000;
 const USAGE_LIMIT_MENU_CONFIRM_COOLDOWN_MS = 10_000;
@@ -10865,10 +10879,15 @@ export class SessionService {
       | "project"
       | "stateSource"
       | "request"
+      | "submitUnconfirmedAt"
+      | "queuedMessageTyped"
     >,
     attention: AttentionState,
   ): Promise<void> {
     const summary = session.slots?.title ? `${session.slots.title}\n` : "";
+    const launchHoldMinutes = session.request
+      ? undefined
+      : overdueLaunchHoldMinutes(session, Date.now());
     const title =
       attention === "error"
         ? `Spur error [${session.id}]`
@@ -10880,7 +10899,9 @@ export class SessionService {
         ? `${summary}${session.error ?? "Session errored."}\nRun \`spur list\` for details.`
         : attention === "rate_limited"
           ? `${summary}Agent hit a rate or usage limit.\nRun \`spur list\` for details.`
-          : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
+          : launchHoldMinutes !== undefined
+            ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
+            : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
     await sendDesktopNotification({
       title,
       message,
@@ -15753,6 +15774,8 @@ export class SessionService {
   //   miss for the same text releases the hold (session.submit.released). A
   //   typed hold older than SUBMIT_HOLD_CEILING_MS with the agent waiting
   //   releases at once, without a re-queue.
+  //   A launch hold is never released here; the classifier raises needs_input
+  //   once it is past the ceiling.
   private async settleSubmitHold(
     session: SessionRecord,
     state: SessionState,
@@ -21285,13 +21308,20 @@ export class SessionService {
     }
     this.assertTokenBudgetAllowsActivation(current);
     if (intent.kind !== "queued-drain" && submitPending(current)) {
-      const held = (await this.classifySessionRecord(current)).session;
+      const classified = await this.classifySessionRecord(current);
+      const held = classified.session;
       if (submitPending(held)) {
         const typedHold = held.queuedMessageTyped?.typedAt === held.submitUnconfirmedAt;
+        const overdueMinutes =
+          classified.state === "needs_input"
+            ? overdueLaunchHoldMinutes(held, Date.now())
+            : undefined;
         throw new LaunchPromptPendingError(
           typedHold
             ? `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript ack; an unacked send moves to Retry/Dismiss in the web view after ${SUBMIT_HOLD_CEILING_MS / 60_000} min at the prompt. Pause and restore the session to clear it now.`
-            : `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity. Pause and restore the session to clear it now.`,
+            : overdueMinutes !== undefined
+              ? `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity; unconfirmed for ${overdueMinutes} min and the session shows needs_input. Pause and restore the session to clear it now.`
+              : `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity. Pause and restore the session to clear it now.`,
           held.submitUnconfirmedAt,
         );
       }
@@ -32800,6 +32830,34 @@ export class SessionService {
       }
     }
 
+    if (
+      !runtime.probeUnresponsive ||
+      (matchesAckEntry(effectiveSession) &&
+        matchesAckEntry(readSession(this.config.dataDir, session.id)))
+    )
+      effectiveSession = await this.settleSubmitHold(
+        effectiveSession,
+        state,
+        agentActivityAt,
+        runtime.probeUnresponsive ? "ack-only" : "normal",
+      );
+
+    // A launch hold still standing past the ceiling: nothing else will surface it.
+    // Forced state is never parked as stale (shouldParkForStale parks only waiting).
+    if (
+      state === "waiting" &&
+      !runtime.probeUnresponsive &&
+      effectiveSession.status === "running" &&
+      taskStatusView(effectiveSession).state === undefined &&
+      overdueLaunchHoldMinutes(effectiveSession, Date.now()) !== undefined
+    ) {
+      state = "needs_input";
+      stateSource = "status";
+      historySourcePath = null;
+      pendingMenu = undefined;
+      classifiedDetail = "State: needs_input (launch prompt unconfirmed)";
+    }
+
     if (!readSession(this.config.dataDir, session.id) || classifiedDetail === undefined) {
       this.lastClassifiedLogStates.delete(session.id);
     } else {
@@ -32813,17 +32871,6 @@ export class SessionService {
       }
       this.lastClassifiedLogStates.set(session.id, state);
     }
-    if (
-      !runtime.probeUnresponsive ||
-      (matchesAckEntry(effectiveSession) &&
-        matchesAckEntry(readSession(this.config.dataDir, session.id)))
-    )
-      effectiveSession = await this.settleSubmitHold(
-        effectiveSession,
-        state,
-        agentActivityAt,
-        runtime.probeUnresponsive ? "ack-only" : "normal",
-      );
 
     return {
       session: effectiveSession,
