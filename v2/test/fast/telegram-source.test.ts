@@ -5757,6 +5757,11 @@ async function advanceUntil(done: () => boolean): Promise<void> {
   for (let step = 0; step < 40 && !done(); step += 1) await vi.advanceTimersByTimeAsync(500);
 }
 
+/** undici's rejection when a connection was never made, with the given cause code. */
+function fetchFailed(code: string): TypeError {
+  return new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
+}
+
 function repliedWith(mock: { mock: { calls: unknown[][] } }, text: string): boolean {
   return mock.mock.calls.some((call) => call.some((arg) => String(arg).includes(text)));
 }
@@ -7466,18 +7471,45 @@ describe("telegram voice retry", () => {
     );
   });
 
-  it("T4: retries a transcription whose Spur web fetch rejects, then delivers", async () => {
-    const { bot, emit } = await boundVoice();
-    const { transcribe } = voiceFetch();
-    transcribe.mockRejectedValueOnce(new TypeError("fetch failed"));
-    const voice = telegramVoiceContext();
-    await bot.emitVoice(voice);
+  it.each(["ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT", "ENOTFOUND", "EAI_AGAIN"])(
+    "T4: retries a transcription whose Spur web connect fails (%s), then delivers",
+    async (code) => {
+      const { bot, emit } = await boundVoice();
+      const { transcribe } = voiceFetch();
+      transcribe.mockRejectedValueOnce(fetchFailed(code));
+      const voice = telegramVoiceContext();
+      await bot.emitVoice(voice);
 
-    await advanceUntil(() => emit.mock.calls.length > 0);
-    expect(transcribe).toHaveBeenCalledTimes(2);
-    expect(emit).toHaveBeenCalledOnce();
-    expect(voice.api.editMessageText).toHaveBeenCalledWith(-1001, 55, 'Heard: "fix the sidecar"');
-  });
+      await advanceUntil(() => emit.mock.calls.length > 0);
+      expect(transcribe).toHaveBeenCalledTimes(2);
+      expect(emit).toHaveBeenCalledOnce();
+      expect(voice.api.editMessageText).toHaveBeenCalledWith(-1001, 55, 'Heard: "fix the sidecar"');
+    },
+  );
+
+  it.each([
+    ["UND_ERR_SOCKET", fetchFailed("UND_ERR_SOCKET")],
+    ["ECONNRESET", fetchFailed("ECONNRESET")],
+    ["no cause", new TypeError("fetch failed")],
+  ])(
+    "T4c: a transcription failing after the request went out (%s) is not retried, no button",
+    async (_kind, failure) => {
+      const { bot, emit, dataDir } = await boundVoice();
+      const { transcribe } = voiceFetch();
+      transcribe.mockRejectedValue(failure);
+      const voice = telegramVoiceContext();
+      await bot.emitVoice(voice);
+
+      await advanceUntil(() => voice.api.editMessageText.mock.calls.length > 0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(transcribe).toHaveBeenCalledOnce();
+      expect(emit).toHaveBeenCalledOnce();
+      expect(voice.api.editMessageText.mock.calls).toEqual([
+        [-1001, 55, "Voice transcription failed: fetch failed. Original file sent."],
+      ]);
+      expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
+    },
+  );
 
   it.each([502, 503])(
     "T4b/T5: does not retry transcription status %i; original sent, no button",
@@ -7509,7 +7541,7 @@ describe("telegram voice retry", () => {
   it("T5b: transcription unreachable after retries: original sent, then a button", async () => {
     const { bot, emit, dataDir } = await boundVoice();
     const { transcribe } = voiceFetch();
-    transcribe.mockRejectedValue(new TypeError("fetch failed"));
+    transcribe.mockRejectedValue(fetchFailed("ECONNREFUSED"));
     const voice = telegramVoiceContext();
     await bot.emitVoice(voice);
 
@@ -7542,7 +7574,7 @@ describe("telegram voice retry", () => {
       prepareSessionMessage: vi.fn().mockRejectedValue(new Error("artifacts full")),
     });
     const { transcribe } = voiceFetch();
-    transcribe.mockRejectedValue(new TypeError("fetch failed"));
+    transcribe.mockRejectedValue(fetchFailed("ECONNREFUSED"));
     const voice = telegramVoiceContext();
     await bot.emitVoice(voice);
 
@@ -7840,6 +7872,23 @@ describe("telegram voice retry", () => {
       expect(ctx.api.getFile).not.toHaveBeenCalled();
     });
 
+    it("T14b: a click for a missing session alerts and retires the offer", async () => {
+      const { bot, dataDir, offer, listSessions } = await failedVoice();
+      listSessions.mockResolvedValue([]);
+      const ctx = click(offer.token);
+      await bot.emitCallback(ctx);
+
+      expect(ctx.answerCallbackQuery).toHaveBeenCalledExactlyOnceWith({
+        text: "Session is no longer active.",
+        show_alert: true,
+      });
+      expect(ctx.editMessageReplyMarkup).toHaveBeenLastCalledWith({
+        reply_markup: { inline_keyboard: [] },
+      });
+      expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
+      expect(ctx.api.getFile).not.toHaveBeenCalled();
+    });
+
     it("T15: a permanent getFile error at click retires the offer with its reason", async () => {
       const { bot, emit, dataDir, offer } = await failedVoice();
       const ctx = click(offer.token);
@@ -7925,7 +7974,7 @@ describe("telegram voice retry", () => {
 
     it("T20a: transcription unreachable on a download-stage click: audio sent once, transcription offer", async () => {
       const { bot, emit, dataDir, offer, transcribe } = await failedVoice();
-      transcribe.mockRejectedValue(new TypeError("fetch failed"));
+      transcribe.mockRejectedValue(fetchFailed("ECONNREFUSED"));
       const ctx = click(offer.token);
       await bot.emitCallback(ctx);
 
@@ -7970,7 +8019,7 @@ describe("telegram voice retry", () => {
     it("a transcription-stage click delivers the transcript only, never the audio again", async () => {
       const { bot, emit, dataDir } = await boundVoice();
       const { transcribe } = voiceFetch();
-      transcribe.mockRejectedValue(new TypeError("fetch failed"));
+      transcribe.mockRejectedValue(fetchFailed("ECONNREFUSED"));
       const voice = telegramVoiceContext();
       await bot.emitVoice(voice);
       await advanceUntil(() => voice.api.editMessageText.mock.calls.length > 0);

@@ -65,9 +65,9 @@ Spur auto-detects `~/.spur/venvs/faster-whisper/bin/python` and uses `int8` by d
 
 Telegram voice notes deliver original file with transcript. Disabled, failed or empty transcription delivers original with a chat notice. Transcripts never parse as commands. Attachment limits and routing: [Telegram binding](configuration.md#telegram-binding).
 
-- Telegram file download: 3 attempts on network error, 5xx or 429 (1s, 4s backoff; `retry_after` up to 10s honored), 30s per attempt.
-- Transcription: 3 attempts only while `spur-web` is unreachable; any HTTP status fails at once.
-- Retries spent on a voice note to a bound agent: status message shows the failed stage and reason plus a `Повторить` button. A click re-downloads, transcribes and delivers to the same session; audio already delivered is not resent. Button stays clickable 30 days, across restarts and later agent replies.
+- Telegram file download retries a few times with backoff on network error, 5xx or 429; a long Telegram rate-limit wait stops retrying early.
+- Transcription retries only while `spur-web` refuses or never accepts the connection; any HTTP status or a failure after the request went out fails at once.
+- Retries spent or cut short by a rate limit, on a voice note to a bound agent: status message shows the failed stage and reason plus a `Повторить` button. A click re-downloads, transcribes and delivers to the same session; audio already delivered is not resent. Button stays clickable 30 days, across restarts and later agent replies.
 - Permanent error (Telegram 4xx other than 429, transcription HTTP status): reason only, no button.
 - Voice over 5 MB: `Voice message is too large (<size> MB, limit 5 MB). Send a shorter one.`, no download.
 - Spawn intake keeps `Attachment task failed: <reason>`.

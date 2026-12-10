@@ -1683,6 +1683,9 @@ async function handleAgentChoiceCallback(
     return;
   }
   if (!session) {
+    // A voice retry cannot outlive its session.
+    if (pending.voiceRetry)
+      takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
     await reject(choiceRejection("session-missing"), pending);
     return;
   }
@@ -1708,7 +1711,6 @@ async function handleAgentChoiceCallback(
     return;
   }
   if (session.inactive) {
-    // A voice retry cannot outlive its session.
     if (pending.voiceRetry)
       takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
     await reject(
@@ -2725,6 +2727,21 @@ function telegramDownloadRetry(error: unknown): RetryVerdict {
   return code === 429 && typeof retryAfter === "number" ? { afterMs: retryAfter * 1_000 } : {};
 }
 
+/** undici codes raised before a request is sent: lookup or connect never succeeded. */
+const CONNECT_FAILURE_CODES = new Set([
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+function isConnectFailure(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const cause = error.cause;
+  const code = isRecord(cause) ? cause.code : undefined;
+  return typeof code === "string" && CONNECT_FAILURE_CODES.has(code);
+}
+
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -2813,12 +2830,13 @@ async function transcribeTelegramVoice(
   const form = new FormData();
   form.set("audio", new File([audio], "voice.ogg", { type: "audio/ogg" }));
   // Only an unreachable Spur web is retried: any HTTP status comes after Spur
-  // web already retried the transcription provider.
+  // web already retried the transcription provider, and a failure after the
+  // request went out could repeat a billed transcription.
   const transcribeResponse = await retryTransient(
     () =>
       fetch(`${webBaseUrl}/api/runtime/voice/transcribe`, { method: "POST", body: form, signal }),
     signal,
-    (error) => error instanceof TypeError && {},
+    (error) => isConnectFailure(error) && {},
   );
   if (!transcribeResponse.ok) {
     throw new Error(`Voice transcription request failed with status ${transcribeResponse.status}`);
