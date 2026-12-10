@@ -404,15 +404,30 @@ async function shouldClaimWorkItemSpawn(
     }
   }
   if (existing?.retryAt !== undefined) {
+    const roots = live.filter(({ record }) => workspaceIdOf(record) === record.id);
+    const root = deskGroup ? roots[0] : undefined;
+    if (root) {
+      if (root.view.status !== "running" || !root.view.workspaceExists)
+        return {
+          kind: "suppressed",
+          reason: "desk_anchor_not_ready",
+          ownerSessionId: root.record.id,
+        };
+      if (roots.length > 1 || live.some(({ record }) => workspaceIdOf(record) !== root.record.id)) {
+        dropWorkItemRetry(dataDir, projectId, sourceId, existing);
+        return { kind: "suppressed", reason: "desk_active", ownerSessionId: root.record.id };
+      }
+    }
     // A completed own member satisfies its block: seeded, never respawned, never the anchor.
+    // With a live root, only members of the root's workspace count; older desks are ignored.
     const seededCompleted: SessionRecord[] = [];
     for (const record of completed) {
       const block = ownBlock(record);
       if (block === undefined || seed.has(block)) continue;
+      if (root && workspaceIdOf(record) !== root.record.id) continue;
       seed.set(block, record.id);
       seededCompleted.push(record);
     }
-    const roots = live.filter(({ record }) => workspaceIdOf(record) === record.id);
     // Nothing missing: stop retrying; the record follows a live member, else is completed.
     const liveOwner = (roots[0] ?? firstLive)?.record.id;
     const owner = liveOwner ?? seededCompleted[0]?.id;
@@ -434,21 +449,7 @@ async function shouldClaimWorkItemSpawn(
       return { kind: "suppressed", reason: "owner_completed", ownerSessionId: owner };
     }
     if (deskGroup && seed.size > 0) {
-      const root = roots[0];
-      if (!root || root.view.status !== "running" || !root.view.workspaceExists)
-        return {
-          kind: "suppressed",
-          reason: "desk_anchor_not_ready",
-          ...(root ? { ownerSessionId: root.record.id } : {}),
-        };
-      if (
-        roots.length > 1 ||
-        live.some(({ record }) => workspaceIdOf(record) !== root.record.id) ||
-        seededCompleted.some((record) => workspaceIdOf(record) !== root.record.id)
-      ) {
-        dropWorkItemRetry(dataDir, projectId, sourceId, existing);
-        return { kind: "suppressed", reason: "desk_active", ownerSessionId: root.record.id };
-      }
+      if (!root) return { kind: "suppressed", reason: "desk_anchor_not_ready" };
       anchorSessionId = root.record.id;
     }
   }

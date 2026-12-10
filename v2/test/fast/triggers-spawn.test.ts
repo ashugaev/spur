@@ -1319,6 +1319,52 @@ describe("work-item desk intake", () => {
     },
   );
 
+  it.each([
+    { workspace: "test-old-a", spawns: 1 },
+    { workspace: "test-a", spawns: 0 },
+  ] as const)(
+    "completed browser in workspace $workspace beside a live root spawns $spawns",
+    async ({ workspace, spawns }) => {
+      const f = workItemFixture();
+      f.session("test-a", 0);
+      f.session("test-old-b", 1, { workspaceId: workspace });
+      f.views.set("test-a", {
+        id: "test-a",
+        status: "running",
+        state: "working",
+        workspaceExists: true,
+      });
+      f.views.set("test-old-b", { id: "test-old-b", status: "completed", state: "completed" });
+      f.setRecord({
+        state: "running",
+        sessionId: "test-a",
+        retryAt: new Date(Date.now() - 1).toISOString(),
+      });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).toHaveBeenCalledTimes(spawns);
+        if (spawns === 1) {
+          // Ignores a completed member from another workspace and spawns the missing browser.
+          expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({
+            prompt: "sibling",
+            reuseWorkspaceSessionId: "test-a",
+          });
+          expect(f.record()).toMatchObject({ state: "running", attempts: 1 });
+        } else {
+          expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({
+            reason: "owner_completed",
+          });
+          expect(f.record()).toMatchObject({ state: "running", sessionId: "test-a" });
+        }
+        expect(f.record()?.retryAt).toBeUndefined();
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
   it("a dead seeded root fails only the missing block and finalize writes retryAt", async () => {
     const f = workItemFixture();
     f.session("test-b", 1);
