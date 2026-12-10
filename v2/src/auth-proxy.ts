@@ -4,14 +4,19 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { AuthorizationError, authProviderSchema, type AuthAccountsState } from "./auth-accounts.js";
+import {
+  AuthorizationCooldownError,
+  AuthorizationError,
+  authProviderSchema,
+  type AuthAccountsState,
+} from "./auth-accounts.js";
 import type { UsageEntry } from "./auth-quota.js";
 
 const statusSchema = z.enum(["ready", "sign-in-required", "pending", "failed"]);
 const loginStatusSchema = z.enum(["ready", "sign-in-required", "pending", "failed", "busy"]);
 export const authLoginMethodSchema = z.enum(["oauth", "device", "browser"]);
 export type AuthLoginMethod = z.infer<typeof authLoginMethodSchema>;
-const endpointSchema = z
+export const endpointSchema = z
   .string()
   .url()
   .refine((value) => {
@@ -38,8 +43,10 @@ export const authSessionSchema = z.object({
   accountId: z.string().nullable(),
   effectiveAccountId: z.string(),
   generation: z.number().int().nonnegative(),
+  // Lending daemon that issued the binding; absent for this daemon's own proxy.
+  leaseUrl: endpointSchema.optional(),
 });
-const registrationSchema = authSessionSchema.extend({
+export const registrationSchema = authSessionSchema.extend({
   endpoint: endpointSchema,
   token: z.string().min(1),
 });
@@ -74,6 +81,7 @@ const stateSchema = z.object({
       status: statusSchema,
       error: z.string().optional(),
       cooldownUntil: z.string().datetime().optional(),
+      cooldownSince: z.string().datetime().optional(),
       credential: z.enum(["oauth", "api_key"]).optional(),
       brokenAt: z.string().datetime().optional(),
       identity: z
@@ -108,9 +116,15 @@ const rotationSchema = z.object({
   toAccountId: z.string(),
   generation: z.number().int().nonnegative(),
 });
+const clearCooldownSchema = z.object({ cleared: z.boolean(), active: z.boolean() });
+const cooldownBlockedSchema = z.object({
+  event: z.literal("cooldownBlocked"),
+  accountId: z.string(),
+});
 const messageSchema = z.union([
   z.object({ event: z.literal("ready"), endpoint: endpointSchema }),
   rotationSchema,
+  cooldownBlockedSchema,
   z.object({ id: z.number(), ok: z.literal(true), result: z.unknown() }),
   z.object({
     id: z.number(),
@@ -141,11 +155,17 @@ type AuthControlRequest =
     }
   | { method: "getState"; params: object }
   | { method: "getUsage"; params: { accountIds: string[] } }
-  | { method: "clearCooldown"; params: { accountId: string; observedAt: string } }
   | {
       method: "registerSession";
-      params: { sessionId: string; provider: "claude" | "codex"; accountId: string | null };
+      params: {
+        sessionId: string;
+        provider: "claude" | "codex";
+        accountId: string | null;
+        quotaPreference?: { exhaustedDefaultId: string; eligibleAccountIds: string[] };
+        force?: true;
+      };
     }
+  | { method: "clearCooldown"; params: { accountId: string; observedAt: string | null } }
   | { method: "switchSession"; params: { sessionId: string; accountId: string | null } }
   | { method: "revokeSession"; params: { sessionId: string } }
   | {
@@ -198,6 +218,7 @@ export class AuthProxy {
     },
     private readonly binaryPath: () => string,
     private readonly onRotated: (rotation: AuthRotation) => void,
+    private readonly onCooldownBlocked: (accountId: string) => void,
   ) {}
 
   async recover(): Promise<void> {
@@ -271,6 +292,10 @@ export class AuthProxy {
           this.onRotated(rotation);
           return;
         }
+        if ("event" in message && message.event === "cooldownBlocked") {
+          this.onCooldownBlocked(message.accountId);
+          return;
+        }
         if ("event" in message) {
           ready = true;
           clearTimeout(timeout);
@@ -282,6 +307,8 @@ export class AuthProxy {
         this.pending.delete(message.id);
         clearTimeout(pending.timer);
         if (message.ok) pending.resolve(message.result);
+        else if (message.error.code === "account_cooldown")
+          pending.reject(new AuthorizationCooldownError(message.error.message));
         else pending.reject(new AuthorizationError(message.error.message));
       });
       child.once("close", () => {
@@ -367,19 +394,26 @@ export class AuthProxy {
     return usage;
   }
 
-  /** Ends a cooldown early for a usage read started at observedAt; a rejection since keeps it. */
-  async clearCooldown(accountId: string, observedAt: string): Promise<boolean> {
-    const { cleared } = await this.execute(
-      { method: "clearCooldown", params: { accountId, observedAt } },
-      z.object({ cleared: z.boolean() }),
+  /** Force binds the selected account past quota validation. */
+  registerSession(
+    params: Omit<Extract<AuthControlRequest, { method: "registerSession" }>["params"], "force">,
+    force = false,
+  ): Promise<AuthRegistration> {
+    return this.execute(
+      { method: "registerSession", params: force ? { ...params, force: true } : params },
+      registrationSchema,
     );
-    return cleared;
   }
 
-  registerSession(
-    params: Extract<AuthControlRequest, { method: "registerSession" }>["params"],
-  ): Promise<AuthRegistration> {
-    return this.execute({ method: "registerSession", params }, registrationSchema);
+  /** observedAt is the start of a usage read that showed headroom; null clears unconditionally. */
+  clearCooldown(
+    accountId: string,
+    observedAt: string | null,
+  ): Promise<z.infer<typeof clearCooldownSchema>> {
+    return this.execute(
+      { method: "clearCooldown", params: { accountId, observedAt } },
+      clearCooldownSchema,
+    );
   }
 
   switchSession(sessionId: string, accountId: string | null): Promise<AuthRegistration> {

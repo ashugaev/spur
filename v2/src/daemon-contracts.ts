@@ -40,6 +40,8 @@ export interface DaemonOperation {
   responses: readonly ContractResponse[];
   examples: readonly DaemonOperationExample[];
   sources: readonly string[];
+  /** Daemon-to-daemon route; never listed or dispatched as an agent MCP operation. */
+  agentHidden?: true;
 }
 
 const field = (
@@ -88,7 +90,7 @@ const storeLimit = field("limit", "integer 1..500", "Page size.", false, 100);
 const pageSummaryResponse =
   'PageSummary {id,title,icon?,agent,path,url,source?:{path:string},sync?:{state:"pending"|"syncing"|"synced"|"error",root?:string,lastSyncedAt?:string,error?:string}}. Sync appears only for sourced Pages; lastSyncedAt is the last successful reconciliation ISO time and is retained on errors; error appears only in error state.';
 const taskStatusResponse =
-  'TaskStatusView {revision:number,state?:"completed"|"needs_input"}. Revision is a nonnegative safe integer (0 on legacy records); state is present only for a current running launch and revision. Clearing omits state; runtime and artifacts remain.';
+  'TaskStatusView {revision:number,state?:"completed"|"needs_input",request?:{id:string,askedAt:string,questions:{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[],answers:({kind:"option",value:string}|{kind:"options",values:string[]}|{kind:"text",text:string})[]}}. answers.length is the current question index. Revision is a nonnegative safe integer (0 on legacy records); state and request are present only for a current running launch and revision. Clearing omits state; runtime and artifacts remain.';
 const storeTooLarge: ContractResponse = {
   status: 413,
   contentType: "application/json",
@@ -103,6 +105,13 @@ const overrides = field(
   "overrides",
   "{worktree?:boolean,defaultBranch?:string}",
   "Override project workspace settings.",
+);
+const forceQuota = field(
+  "forceQuota",
+  "boolean",
+  "Human override of a usage limit: clears the account cooldown or session limit that refuses the request. MCP origin or caller-session header: 403.",
+  false,
+  false,
 );
 const subscriptionFields = [
   field("targetSessionId", "string", "Session whose state transitions trigger delivery.", true),
@@ -165,6 +174,7 @@ const spawn = body("SpawnSessionRequest", [
     "string",
     "1-128 chars, no control characters. Same key and request returns the existing session with replayed:true (201); different request or project returns 409 idempotency_key_conflict {code,sessionId,error}. Global; kept until spur gc archives the session; a key whose spawn errored keeps returning that session.",
   ),
+  forceQuota,
 ]);
 const send = body("SendMessageRequest", [
   field("message", "string", "Message text; attachments may accompany the message.", true),
@@ -175,6 +185,7 @@ const send = body("SendMessageRequest", [
     "boolean",
     "Requires queue:false; interrupts active work, killing the tool call in flight. Repeats within 5 seconds queue at the tail; waiting sessions receive ordinary delivery.",
   ),
+  forceQuota,
 ]);
 const restore = body("RestoreSessionRequest", [
   field("operationId", "string", "Optional lifecycle operation ID for receipt reconciliation."),
@@ -193,6 +204,7 @@ const restore = body("RestoreSessionRequest", [
     false,
   ),
   field("overrideTokenBudget", "boolean", "Override token budget restriction.", false, false),
+  forceQuota,
 ]);
 const limit = field("limit", "integer", "Maximum returned entries.", false, 200);
 const project = field("configPath", "string", "Nonblank project configuration path.", true);
@@ -338,6 +350,16 @@ const requestBodies = {
       "Nonblank current launch identity; mismatched launch or non-running lifecycle returns 409 stale_task_status. Does not supply caller identity.",
       true,
     ),
+    field(
+      "questions",
+      "{question:string,options?:{text:string,value:string,description?:string}[],images?:string[],multiSelect?:true}[]",
+      "needs_input only; 1..10 questions answered in order, delivered together after the last. question trimmed 1..500; options at most 8, unique text 1..64, value 1..200, description 1..120; multiSelect needs 2+ options; images at most 10 artifact-relative PNG/JPEG/WebP ids and 10000000 bytes across the request. An identical re-declare keeps the request id and answers.",
+    ),
+    field(
+      "interfaceManifest",
+      '{version:1,repository:string,baseBranch:string,surfaces:{kind:"UI"|"CLI"|"config"|"API"|"prompt"|"workflow",id:string,before:string[],after:string[],constraints:string[]}[]}',
+      "Requires exactly one question without options: the request becomes interface consent; the question is its summary, cut to 300 characters. Repository/base/branch must match review policy. A pending request for the same manifest keeps its challenge.",
+    ),
   ]),
   snapshot: body("WriteSnapshotRequest", [
     field(
@@ -379,6 +401,7 @@ const requestBodies = {
     agent,
     model,
     nullableEffort,
+    forceQuota,
   ]),
   handoff: body("HandoffSessionRequest", [
     { ...agent, required: true },
@@ -412,6 +435,7 @@ interface OperationOptions {
   catchAllPathParams?: readonly string[];
   source?: string;
   extraResponses?: readonly ContractResponse[];
+  agentHidden?: true;
 }
 
 function operation(
@@ -519,6 +543,7 @@ function operation(
       ...example,
     })),
     sources: ["v2/src/server.ts", options.source ?? "v2/src/types.ts"],
+    ...(options.agentHidden ? { agentHidden: true as const } : {}),
   };
 }
 
@@ -588,6 +613,16 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "clear_auth_account_limit",
+    "POST",
+    "/auth-accounts/{accountId}/clear-limit",
+    "Human override: clear the account's quota cooldown; returns {accountId,cleared}. MCP origin or caller-session header: 403.",
+    {
+      body: body("ClearAuthAccountLimitRequest", []),
+      examples: [{ body: {} }],
+    },
+  ),
+  operation(
     "list_auth_alerts",
     "GET",
     "/auth-alerts",
@@ -648,6 +683,31 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("autoRotate", "boolean", "Rotate Auto sessions on quota."),
       ]),
     },
+  ),
+  operation(
+    "issue_auth_lease",
+    "POST",
+    "/auth-leases",
+    "Bind an isolated daemon's Codex session to this pool; response carries the routing token.",
+    {
+      body: body("IssueAuthLeaseRequest", [
+        field("provider", '"codex"', "Provider.", true),
+        field("leaseId", "string", "^lease_[0-9a-f]{32}$; never a session ID.", true),
+        field("ownerDir", "string", "Absolute directory holding the running owner.sock.", true),
+      ]),
+      status: 201,
+      response:
+        "AuthRegistration {sessionId,provider,mode,accountId,effectiveAccountId,generation,endpoint,token}",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "release_auth_lease",
+    "DELETE",
+    "/auth-leases/{leaseId}",
+    "Revoke an authorization lease binding; unknown lease IDs succeed.",
+    { examples: [], agentHidden: true },
   ),
   operation(
     "get_usage",
@@ -1183,7 +1243,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1225,12 +1285,51 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "answer_question",
     "POST",
     "/sessions/{sessionId}/answer",
-    "Choose provider question option.",
+    "Answer the session's pending request.",
     {
-      body: body("AnswerQuestionRequest", [
-        field("optionIndex", "nonnegative integer", "Zero-based option index.", true),
-      ]),
-      examples: [{ body: { optionIndex: 0 } }],
+      body: body(
+        "AnswerQuestionRequest",
+        [
+          field(
+            "optionIndex",
+            "nonnegative integer",
+            "Zero-based option index: alone selects the Claude menu option; with menuId it must be one of request.options.",
+          ),
+          field("menuId", "string", "request.id of kind menu; stale id returns 409."),
+          field("requestId", "string", "request.id of kind question; stale id returns 409."),
+          field(
+            "questionIndex",
+            "nonnegative integer",
+            "With requestId: request.current; another index returns 409 (reason index).",
+          ),
+          field("value", "string", "Single-choice question: one of its option values."),
+          field("values", "string[]", "multiSelect question: 1..n unique option values of it."),
+          field(
+            "text",
+            "string",
+            "Free-text answer to any question, trimmed 1..4000 characters; on a choice question it reads as Other.",
+          ),
+          field(
+            "challenge",
+            "string",
+            "request.id of kind consent; stale challenge returns 409, unreadable consent policy returns retryable 503.",
+          ),
+          field("decision", '"approved"|"rejected"', "Interface consent decision."),
+        ],
+        [
+          "{optionIndex}",
+          "{menuId,optionIndex}",
+          "{requestId,questionIndex,value}",
+          "{requestId,questionIndex,values}",
+          "{requestId,questionIndex,text}",
+          "{challenge,decision}",
+        ],
+      ),
+      examples: [
+        { body: { optionIndex: 0 } },
+        { body: { requestId: "3f1c", questionIndex: 0, value: "yes" } },
+        { body: { challenge: "9a2e", decision: "approved" } },
+      ],
     },
   ),
   operation(
@@ -1270,11 +1369,6 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           "At most 8 buttons; unique trimmed text 1..64 characters, trimmed value 1..200 characters.",
         ),
         field(
-          "requestInterfaceApproval",
-          '{version:1,repository:string,baseBranch:string,surfaces:{kind:"UI"|"CLI"|"config"|"API"|"prompt"|"workflow",id:string,before:string[],after:string[],constraints:string[]}[]}',
-          "InterfaceManifest; excludes buttons. Nonblank clauses, unique kind/id surfaces; repository/base/source must match native approval policy. Requesting approval never grants it.",
-        ),
-        field(
           "images",
           "{name:string,data:string}[]",
           "At most 4 base64 PNG/JPEG/WebP files named .png/.jpg/.jpeg/.webp, 10000000 decoded bytes total; each width+height at most 10000, side ratio at most 20. Sent as photos before the text.",
@@ -1291,25 +1385,6 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
                 data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
               },
             ],
-          },
-        },
-        {
-          body: {
-            message: "Approve interface",
-            requestInterfaceApproval: {
-              version: 1,
-              repository: "example/repo",
-              baseBranch: "main",
-              surfaces: [
-                {
-                  kind: "API",
-                  id: "example",
-                  before: [],
-                  after: ["Expose operation"],
-                  constraints: ["Loopback only"],
-                },
-              ],
-            },
           },
         },
       ],
@@ -1368,7 +1443,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "clear_session_rate_limit",
     "POST",
     "/sessions/{sessionId}/rate-limit/clear",
-    "Clear a live session's stale rate limit after checking provider quota.",
+    "Clear a live session's stale rate limit after checking provider quota; a managed session reads its account usage, which must start after the limit.",
     {
       body: body("RateLimitClearRequest", [
         field("force", "boolean", "Skip provider quota check.", false, false),
@@ -2003,8 +2078,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   ),
 ];
 
+/** Operations agents may list and dispatch through MCP. */
+export const AGENT_OPERATIONS: readonly DaemonOperation[] = DAEMON_OPERATIONS.filter(
+  (entry) => !entry.agentHidden,
+);
+
 export function getDaemonOperation(operationId: string): DaemonOperation | undefined {
-  return DAEMON_OPERATIONS.find((entry) => entry.operationId === operationId);
+  return AGENT_OPERATIONS.find((entry) => entry.operationId === operationId);
 }
 
 export type DaemonOperationSummary = Pick<
@@ -2054,10 +2134,10 @@ export function describeDaemonOperations(
   }
   const nextOffset = offset + pageLimit;
   return {
-    operations: DAEMON_OPERATIONS.slice(offset, nextOffset).map(
+    operations: AGENT_OPERATIONS.slice(offset, nextOffset).map(
       ({ operationId, method, path, summary }) => ({ operationId, method, path, summary }),
     ),
-    total: DAEMON_OPERATIONS.length,
-    ...(nextOffset < DAEMON_OPERATIONS.length ? { nextOffset } : {}),
+    total: AGENT_OPERATIONS.length,
+    ...(nextOffset < AGENT_OPERATIONS.length ? { nextOffset } : {}),
   };
 }

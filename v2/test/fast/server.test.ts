@@ -21,6 +21,7 @@ import {
   IdempotencyKeyConflictError,
   InvalidIdempotencyKeyError,
   LaunchPromptPendingError,
+  NativePromptActiveError,
   OpenPrActionRequiredError,
   QueueDeliveryInFlightError,
   RateLimitClearError,
@@ -35,6 +36,8 @@ import {
   SpawnBatchConflictError,
   SessionService,
 } from "../../src/session-service.js";
+import { RequestSupersededError, type RequestAnswer } from "../../src/session-request.js";
+import { ConsentRejectedError } from "../../src/review-interface-consent.js";
 import type {
   SessionRecord,
   SessionView,
@@ -2128,7 +2131,7 @@ describe("startServer", () => {
 
     const originalSend = SessionService.prototype.send;
     SessionService.prototype.send = async function mockSend(_sessionId, _body) {
-      throw new SessionRateLimitedError("Session demo-1 is rate limited");
+      throw new SessionRateLimitedError("Session demo-1 is rate limited", "demo-1");
     };
 
     const { server, port } = await startOnFreePort(
@@ -2317,6 +2320,136 @@ describe("startServer", () => {
       SessionService.prototype.send = originalSend;
       SessionService.prototype.flushQueuedMessage = originalFlush;
       SessionService.prototype.answerQuestion = originalAnswer;
+      await server.stop();
+    }
+  });
+
+  it("routes /answer by body shape, maps request errors, and marks human sends", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
+    const repoDir = join(root, "repo");
+    await mkdir(repoDir, { recursive: true });
+    const originalSend = SessionService.prototype.send;
+    const originalAnswer = SessionService.prototype.answerQuestion;
+    const originalRequest = SessionService.prototype.answerRequest;
+    const answers: unknown[] = [];
+    const sendOptions: unknown[] = [];
+    SessionService.prototype.send = async function mockSend(sessionId, _request, options) {
+      sendOptions.push(options);
+      throw new NativePromptActiveError(sessionId);
+    };
+    SessionService.prototype.answerQuestion = async function mockAnswer(_id, optionIndex) {
+      answers.push({ native: optionIndex });
+    };
+    SessionService.prototype.answerRequest = async function mockRequest(
+      _id,
+      answer: RequestAnswer,
+    ) {
+      answers.push(answer);
+      if (answer.kind === "text")
+        throw new RequestSupersededError("Question 2/2 is current", "index");
+      if (answer.kind === "consent_decision")
+        throw answer.challenge === "c-policy"
+          ? new ConsentRejectedError("policy-unavailable", "policy read failed")
+          : new ConsentRejectedError("decided", "Interface approval already decided");
+    };
+    const { server, port } = await startOnFreePort(
+      (_port, configPath) =>
+        startServer(configPath, { info: () => undefined, warn: () => undefined }),
+      async (port) => {
+        const configPath = join(root, "spur.yaml");
+        await writeFile(
+          configPath,
+          [
+            "server:",
+            "  host: 127.0.0.1",
+            `  port: ${port}`,
+            `dataDir: ${join(root, "data")}`,
+            `worktreeDir: ${join(root, "worktrees")}`,
+            "projects:",
+            "  demo:",
+            `    path: ${repoDir}`,
+          ].join("\n"),
+          "utf8",
+        );
+        return configPath;
+      },
+    );
+    const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+    try {
+      expect((await post("/sessions/demo-1/answer", { optionIndex: 1 })).status).toBe(200);
+      expect(
+        (
+          await post("/sessions/demo-1/answer", {
+            requestId: "r1",
+            questionIndex: 0,
+            values: ["web", "cli"],
+          })
+        ).status,
+      ).toBe(200);
+      const stale = await post("/sessions/demo-1/answer", {
+        requestId: "r1",
+        questionIndex: 0,
+        text: "late",
+      });
+      expect(stale.status).toBe(409);
+      await expect(stale.json()).resolves.toMatchObject({
+        code: "request_superseded",
+        reason: "index",
+      });
+      const mixed = await post("/sessions/demo-1/answer", { requestId: "r1", optionIndex: 0 });
+      expect(mixed.status).toBe(400);
+      const unindexed = await post("/sessions/demo-1/answer", { requestId: "r1", value: "x" });
+      expect(unindexed.status).toBe(400);
+      const decided = await post("/sessions/demo-1/answer", {
+        challenge: "c-decided",
+        decision: "approved",
+      });
+      expect(decided.status).toBe(409);
+      await expect(decided.json()).resolves.toMatchObject({
+        code: "request_superseded",
+        reason: "decided",
+      });
+      const unavailable = await post("/sessions/demo-1/answer", {
+        challenge: "c-policy",
+        decision: "approved",
+      });
+      expect(unavailable.status).toBe(503);
+      await expect(unavailable.json()).resolves.toMatchObject({
+        code: "consent_policy_unavailable",
+        reason: "policy-unavailable",
+        error: expect.stringMatching(/retry/i),
+      });
+      expect(answers).toEqual([
+        { native: 1 },
+        { kind: "options", requestId: "r1", questionIndex: 0, values: ["web", "cli"] },
+        { kind: "text", requestId: "r1", questionIndex: 0, text: "late" },
+        { kind: "consent_decision", challenge: "c-decided", decision: "approved" },
+        { kind: "consent_decision", challenge: "c-policy", decision: "approved" },
+      ]);
+
+      const human = await post(
+        "/sessions/demo-1/send",
+        { message: "hi" },
+        { "x-spur-origin": "ui" },
+      );
+      expect(human.status).toBe(409);
+      await expect(human.json()).resolves.toMatchObject({ code: "native_prompt_active" });
+      await post(
+        "/sessions/demo-1/send",
+        { message: "hi" },
+        { "x-spur-origin": "cli", "x-spur-caller-session": "demo-2" },
+      );
+      await post("/sessions/demo-1/send", { message: "hi" });
+      expect(sendOptions).toEqual([{ human: true }, undefined, undefined]);
+    } finally {
+      SessionService.prototype.send = originalSend;
+      SessionService.prototype.answerQuestion = originalAnswer;
+      SessionService.prototype.answerRequest = originalRequest;
       await server.stop();
     }
   });

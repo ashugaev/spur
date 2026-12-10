@@ -13,16 +13,17 @@ import type {
 import { EventBus } from "../../src/event-bus.js";
 import { normalizeSlotLinks } from "../../src/session-slots.js";
 import { projectTaskStatus } from "../../src/task-status.js";
-import type {
-  AutoPingRouteDescriptor,
-  PersistedPendingBatch,
-  PersistedSpawnWork,
-  ReviewSignal,
-  ReviewSnapshot,
-  SendBatchRetryEntry,
-  SessionRecord,
-  SessionState,
-  WorkItemLifecycleRecord,
+import {
+  DELIVERY_MAX_ATTEMPTS,
+  type AutoPingRouteDescriptor,
+  type PersistedPendingBatch,
+  type PersistedSpawnWork,
+  type ReviewSignal,
+  type ReviewSnapshot,
+  type SendBatchRetryEntry,
+  type SessionRecord,
+  type SessionState,
+  type WorkItemLifecycleRecord,
 } from "../../src/types.js";
 
 // Builds the on-disk/in-memory envelope shape `readGitHubSourceSnapshotMock`
@@ -783,6 +784,7 @@ async function loadTriggersModule() {
       sessionService.deliver = async (sessionId, message, options) =>
         deps.sessionService.deliver(sessionId, message, {
           ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
+          ...(options?.dismissNativePrompt ? { dismissNativePrompt: true } : {}),
         });
       const controller = module.startConfiguredTriggers({
         ...deps,
@@ -1656,7 +1658,7 @@ describe("startConfiguredTriggers", () => {
           await import("../../src/session-service.js");
         const error =
           reason === "rate_limit"
-            ? new SessionRateLimitedError("limited")
+            ? new SessionRateLimitedError("limited", "demo-1")
             : reason === "launch_pending"
               ? new LaunchPromptPendingError("Submit pending", "2026-03-18T10:04:00.000Z")
               : reason === "general"
@@ -4820,6 +4822,8 @@ describe("startConfiguredTriggers", () => {
         status: "running",
         state: "needs_input",
         stateSource,
+        // A non-interactive batch never dismisses a native prompt.
+        nativePrompt: "codex_mcp_permission",
         lastActivityAt: staleActivity(),
         workspaceExists: true,
       });
@@ -4998,22 +5002,13 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
-  it("delivers a previously-queued send trigger once the session leaves rate_limited", async () => {
-    const getMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        id: "api-1",
-        status: "running",
-        state: "rate_limited",
-        workspaceExists: true,
-      })
-      .mockResolvedValue({
-        id: "api-1",
-        status: "running",
-        state: "waiting",
-        lastActivityAt: staleActivity(),
-        workspaceExists: true,
-      });
+  it("delivers a quota-held trigger on the next drain after the session recovers", async () => {
+    const getMock = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "running",
+      state: "rate_limited",
+      workspaceExists: true,
+    });
     const deliverMock = vi.fn().mockResolvedValue(undefined);
     readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
     const { startConfiguredTriggers } = await loadTriggersModule();
@@ -5032,16 +5027,17 @@ describe("startConfiguredTriggers", () => {
 
     try {
       bus.emit(githubEvent());
-      await Promise.resolve();
+      await advanceSendWindow();
       expect(deliverMock).not.toHaveBeenCalled();
 
-      const readsBeforeNudge = getMock.mock.calls.length;
-      controller.nudgeSession("api-1");
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getMock.mock.calls.length).toBeGreaterThan(readsBeforeNudge);
-
-      await advanceSendWindow();
-
+      getMock.mockResolvedValue({
+        id: "api-1",
+        status: "running",
+        state: "waiting",
+        lastActivityAt: staleActivity(),
+        workspaceExists: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
       expect(deliverMock).toHaveBeenCalledOnce();
       expect(deliverMock).toHaveBeenCalledWith(
         "api-1",
@@ -7146,7 +7142,9 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValue(new SessionRateLimitedError("rate limited", "demo-1"));
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,
@@ -7190,7 +7188,9 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValue(new SessionRateLimitedError("rate limited", "demo-1"));
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,
@@ -8014,6 +8014,61 @@ describe("startConfiguredTriggers", () => {
         expect(deliverMock).toHaveBeenCalledWith("api-1", expect.stringContaining("hello there"), {
           interrupt: false,
         });
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it.each([
+      {
+        name: "cancels a codex MCP dialog before delivering",
+        session: { stateSource: "pane", nativePrompt: "codex_mcp_permission" },
+        options: { interrupt: false, dismissNativePrompt: true },
+      },
+      {
+        name: "delivers on a declared needs_input without dismissing",
+        session: { stateSource: "task_status" },
+        options: { interrupt: false },
+      },
+      { name: "holds on a detected claude needs_input", session: { stateSource: "jsonl" } },
+    ])("telegram on needs_input: $name", async ({ session, options }) => {
+      const getMock = vi
+        .fn()
+        .mockResolvedValue({ ...waitingSession(staleActivity(), "needs_input"), ...session });
+      const { bus, controller, deliverMock } = await startTelegram(getMock);
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(12_000);
+        if (options) {
+          expect(deliverMock).toHaveBeenCalledExactlyOnceWith(
+            "api-1",
+            expect.stringContaining("hello there"),
+            options,
+          );
+        } else {
+          expect(deliverMock).not.toHaveBeenCalled();
+          expect(readPendingSendBatchesMock().size).toBe(1);
+        }
+      } finally {
+        await controller.stop();
+      }
+    });
+
+    it("bounds Codex dialog cancel attempts by the delivery retry budget", async () => {
+      const getMock = vi.fn().mockResolvedValue({
+        ...waitingSession(staleActivity(), "needs_input"),
+        stateSource: "pane",
+        nativePrompt: "codex_mcp_permission",
+      });
+      const { bus, controller, deliverMock } = await startTelegram(getMock);
+      // Each deliver presses Cancel once, then throws: the dialog stays up.
+      deliverMock.mockRejectedValue(new Error("native permission prompt still shown"));
+      try {
+        bus.emit(telegramEvent(1, "hello there"));
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+        expect(deliverMock.mock.calls.length).toBeGreaterThan(0);
+        expect(deliverMock.mock.calls.length).toBeLessThanOrEqual(DELIVERY_MAX_ATTEMPTS);
+        expect(readPendingSendBatchesMock().size).toBe(0);
       } finally {
         await controller.stop();
       }

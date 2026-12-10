@@ -61,6 +61,28 @@ it("task-status routes validate caller/body and preserve stale-write conflict er
       expect((await post(request, "api-1")).status).toBe(200);
       expect(write).toHaveBeenLastCalledWith("api-1", request);
     }
+    const questions = [
+      {
+        question: "Deploy now?",
+        options: [{ text: "Yes", value: "deploy" }],
+        images: ["shot.png"],
+      },
+      { question: "Notes?", options: [], images: [] },
+    ];
+    const question = { ...body, questions };
+    const request = { id: "r1", askedAt: "2026-12-08T00:00:00.000Z", questions, answers: [] };
+    write.mockResolvedValueOnce({ revision: 4, state: "needs_input", request });
+    expect(await (await post(question, "api-1")).json()).toEqual({
+      revision: 4,
+      state: "needs_input",
+      request,
+    });
+    expect(write).toHaveBeenLastCalledWith("api-1", question);
+    for (const invalid of [
+      { ...body, question: "Deploy now?" },
+      { ...body, state: "completed", questions },
+    ])
+      expect((await post(invalid, "api-1")).status).toBe(400);
     write.mockRejectedValueOnce(new TaskStatusError("Task changed", 409, "stale_task_status"));
     const stale = await post(body, "api-1");
     expect(stale.status).toBe(409);

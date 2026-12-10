@@ -1,6 +1,7 @@
 import type { HostMemory } from "./host-memory.js";
 import type { CursorPersistedSubmitBaseline } from "./agents/cursor-submit-ack.js";
 import type { AuthSession } from "./auth-proxy.js";
+import type { QuestionRequest, RequestQuestion, SessionRequestView } from "./session-request.js";
 
 export type AgentName = "claude" | "codex" | "cursor" | "opencode";
 export const SPUR_DAEMON_API_VERSION = 3;
@@ -52,17 +53,26 @@ export interface TaskStatusDeclaration {
   revision: number;
   agentLaunchId: string;
   updatedAt: string;
+  /** Present only with state needs_input. */
+  request?: QuestionRequest;
+  /** Challenge of the interface consent this needs_input declaration requested. */
+  consentChallenge?: string;
 }
 
 export interface TaskStatusView {
   revision: number;
   state?: TaskStatusDeclaration["state"];
+  request?: QuestionRequest;
 }
 
 export interface TaskStatusRequest {
   state: TaskStatusDeclaration["state"] | "clear";
   revision: number;
   agentLaunchId: string;
+  /** Ordered questions of one request; images are artifact-relative ids. */
+  questions?: RequestQuestion[];
+  /** Interface manifest: the one question becomes an Approve/Reject interface consent request. */
+  interfaceManifest?: unknown;
 }
 
 export interface SessionStateTransition {
@@ -501,7 +511,14 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
+  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
+  /** Declared request id; a click answers question `questionIndex` with `value`. */
+  requestId?: string;
+  /** Present with requestId: the question of the request this choice answers. */
+  questionIndex?: number;
+  /** Claude menu; a click selects `optionIndex`. */
+  menu?: { id: string; optionIndex: number };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */
@@ -509,6 +526,8 @@ export interface TelegramMessageOwner {
   chatId: number;
   messageId: number;
   sessionId: string;
+  /** "<requestId>:<questionIndex>" when the message posted a declared question. */
+  question?: string;
 }
 
 export interface TelegramReplyTarget extends TelegramBinding {
@@ -517,6 +536,8 @@ export interface TelegramReplyTarget extends TelegramBinding {
   statusMessageId?: number;
   /** Last forum-topic name applied for this session; a rename happens only when the computed name differs. */
   topicName?: string;
+  /** "<requestId>:<questionIndex>" of the last declared question posted; claimed before the send. */
+  lastPostedQuestion?: string;
   lastInboundAt?: string;
   lastReplyAt?: string;
   updatedAt: string;
@@ -1178,6 +1199,8 @@ export interface AppConfig {
     maxRotationsPerEpisode: number;
     // Legacy Claude session-menu visibility; managed selection is always available.
     switchAuth: boolean;
+    // Loopback daemon whose Codex pool this instance leases from.
+    leaseUrl?: string;
   };
   diskRetention: {
     warnFreeGb: number;
@@ -1469,7 +1492,13 @@ export interface SessionRecord {
     paneLatched: boolean;
   };
   /** One continue ping per account change: key is `generation:effectiveAccountId`, written before the send. */
-  authChangePing?: { key: string; attempts: number; pinged: boolean };
+  authChangePing?: {
+    key: string;
+    attempts: number;
+    pinged: boolean;
+    /** Quota release has not completed its clear; no provider delivery has started. */
+    clearPending?: boolean;
+  };
   serverErrorAt?: string;
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
@@ -1611,8 +1640,10 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "authChangePing"
   | "pipeline"
 > {
+  authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
@@ -1621,6 +1652,10 @@ export interface SessionView extends Omit<
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  /** Pending question, Claude menu or interface consent the session waits on. */
+  request?: SessionRequestView;
+  /** Detected native dialog a human message cancels before delivery. */
+  nativePrompt?: "codex_mcp_permission";
   stateHistory?: SessionStateTransition[];
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
@@ -1684,15 +1719,19 @@ export type DashboardOmittedField =
   | "preflightTokenUsage"
   | "errorSource"
   | "terminalSlotsCaptured"
-  | "snapshotNudge";
+  | "snapshotNudge"
+  | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  request?: SessionRequestView;
+  nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;
   lastActivityAt: string;
   slots?: SessionSlots;
@@ -1797,6 +1836,8 @@ export interface SpawnSessionRequest {
   claudeAccountId?: string;
   subscriptions?: SubscribeSessionStatesRequest[];
   idempotencyKey?: string;
+  /** Human override: start on an account in quota cooldown and clear that cooldown. Never persisted. */
+  forceQuota?: boolean;
 }
 
 export interface SpawnSessionResponse extends SessionView {
@@ -1811,7 +1852,7 @@ export interface DurableSpawnReceipt {
 export interface DurableSpawnIntent {
   version: 1;
   phase: "queued" | "workspace_ready" | "launching" | "submitted";
-  request: Omit<SpawnSessionRequest, "attachments" | "configPath">;
+  request: Omit<SpawnSessionRequest, "attachments" | "configPath" | "forceQuota">;
   mode?: { name: string; skill: string };
   defaultBranch: string;
   preflightBatchId: string;
@@ -1855,6 +1896,8 @@ export interface SendMessageRequest {
   attachments?: SendMessageAttachment[];
   queue?: boolean;
   interrupt?: boolean;
+  /** Human override: clear the session usage limit before delivery. */
+  forceQuota?: boolean;
 }
 
 export interface TelegramBotIdentity {
@@ -1909,7 +1952,6 @@ export interface SourceReplyButton {
 export interface SourceReplyRequest {
   message: string;
   buttons?: SourceReplyButton[];
-  requestInterfaceApproval?: unknown;
   images?: SendMessageAttachment[];
 }
 
@@ -2159,6 +2201,8 @@ export interface RestoreSessionRequest {
   restart?: boolean;
   force?: boolean;
   overrideTokenBudget?: boolean;
+  /** Human override: bind on an account in quota cooldown and clear that cooldown. */
+  forceQuota?: boolean;
 }
 
 export interface OpenPrActionRequiredPayload {
@@ -2197,6 +2241,22 @@ export interface IdempotencyKeyConflictPayload {
   error: string;
 }
 
+/** 409: every candidate account of the provider is in quota cooldown. */
+export interface AccountCooldownPayload {
+  code: "account_cooldown";
+  error: string;
+  provider: "claude" | "codex" | null;
+  cooldownUntil: string | null;
+}
+
+/** 409: the session is latched on a usage limit. */
+export interface SessionRateLimitedPayload {
+  code: "session_rate_limited";
+  error: string;
+  sessionId: string;
+  resetAt: string | null;
+}
+
 export interface RespawnSessionRequest {
   prompt?: string;
   attachments?: SendMessageAttachment[];
@@ -2206,6 +2266,8 @@ export interface RespawnSessionRequest {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort | null;
+  /** Human override: start on an account in quota cooldown and clear that cooldown. */
+  forceQuota?: boolean;
 }
 
 export interface HandoffSessionRequest {
