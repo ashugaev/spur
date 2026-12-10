@@ -670,6 +670,7 @@ import {
   type TelegramSourceConfig,
   type TelegramSpawnOrigin,
   TELEGRAM_CHOICE_CALLBACK_PREFIX,
+  TELEGRAM_CHOICE_TTL_MS,
   TELEGRAM_MESSAGE_EVENT,
   type SharedMemoryEntryResponse,
   type SharedMemoryListResponse,
@@ -2698,8 +2699,6 @@ function isFresh(timestamp: Date, thresholdMs: number): boolean {
   return Date.now() - timestamp.getTime() <= thresholdMs;
 }
 
-/** Plain agent `--button` offers. */
-const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Request-bound offers: declared question, Claude menu, interface approval. */
 const TELEGRAM_REQUEST_CHOICE_TTL_MS = 24 * 60 * 60_000;
 const MAX_SOURCE_REPLY_IMAGES = 4;

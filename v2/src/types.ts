@@ -270,6 +270,8 @@ export const TELEGRAM_MESSAGE_EVENT = "telegram:message" as const;
 export const WEBHOOK_RECEIVED_EVENT = "webhook:received" as const;
 /** Callback-data prefix for an agent-offered inline button. */
 export const TELEGRAM_CHOICE_CALLBACK_PREFIX = "spur_choice:" as const;
+/** Lifetime of a plain (not request-bound) inline-button offer: agent `--button`, voice retry. */
+export const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 export const GITHUB_CI_RUN_COMPLETED_EVENT = "github-ci:run.completed" as const;
 export const JIRA_WORK_ITEM_NEW_EVENT = "jira:work_item.new" as const;
 export const SCRIPT_ITEM_NEW_EVENT = "script:item.new" as const;
@@ -511,7 +513,7 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
-  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
+  /** At most one of interfaceConsent, requestId, menu, voiceRetry binds the choice. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
   /** Declared request id; a click answers question `questionIndex` with `value`. */
   requestId?: string;
@@ -519,6 +521,18 @@ export interface TelegramChoice {
   questionIndex?: number;
   /** Claude menu; a click selects `optionIndex`. */
   menu?: { id: string; optionIndex: number };
+  /**
+   * Telegram voice note whose delivery failed after retries; a click re-runs
+   * it. `stage` "transcription": the original audio already reached the session.
+   */
+  voiceRetry?: {
+    stage: "download" | "transcription";
+    fileId: string;
+    fileUniqueId: string;
+    messageId: number;
+    duration: number;
+    fileSize?: number;
+  };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */

@@ -562,9 +562,22 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   const choice = value as Partial<TelegramChoice>;
   const purpose = (value as Record<string, unknown>).interfaceConsent;
   const menu = (value as Record<string, unknown>).menu;
-  const bindings = [purpose, choice.requestId, menu].filter((entry) => entry !== undefined);
+  const voice = (value as Record<string, unknown>).voiceRetry;
+  const bindings = [purpose, choice.requestId, menu, voice].filter((entry) => entry !== undefined);
   return (
     bindings.length <= 1 &&
+    (voice === undefined ||
+      (isRecord(voice) &&
+        (voice.stage === "download" || voice.stage === "transcription") &&
+        typeof voice.fileId === "string" &&
+        voice.fileId.length > 0 &&
+        typeof voice.fileUniqueId === "string" &&
+        typeof voice.messageId === "number" &&
+        Number.isSafeInteger(voice.messageId) &&
+        typeof voice.duration === "number" &&
+        Number.isFinite(voice.duration) &&
+        (voice.fileSize === undefined ||
+          (typeof voice.fileSize === "number" && Number.isSafeInteger(voice.fileSize))))) &&
     (choice.requestId === undefined
       ? choice.questionIndex === undefined
       : typeof choice.requestId === "string" &&

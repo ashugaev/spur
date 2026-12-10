@@ -988,6 +988,37 @@ describe("telegram source state", () => {
     expect(takeTelegramChoice(dataDir, "api", "tg", "stale", -1001)).toBeNull();
   });
 
+  it("round-trips a voice-retry choice and drops malformed or doubly bound ones", async () => {
+    const dataDir = await newDataDir();
+    const voiceRetry = {
+      stage: "download" as const,
+      fileId: "file-1",
+      fileUniqueId: "unique-1",
+      messageId: 10,
+      duration: 3,
+      fileSize: 4096,
+    };
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "voice", offerId: "o-voice", voiceRetry }),
+      choice({
+        token: "with-request",
+        offerId: "o-req",
+        voiceRetry,
+        requestId: "r",
+        questionIndex: 0,
+      }),
+      choice({ token: "no-file", offerId: "o-nofile", voiceRetry: { ...voiceRetry, fileId: "" } }),
+      {
+        ...choice({ token: "bad-stage", offerId: "o-stage" }),
+        voiceRetry: { ...voiceRetry, stage: "upload" },
+      } as unknown as TelegramChoice,
+    ]);
+
+    const stored = readTelegramChoices(dataDir, "api", "tg");
+    expect(stored.map((entry) => entry.token)).toEqual(["voice"]);
+    expect(stored[0]?.voiceRetry).toEqual(voiceRetry);
+  });
+
   it("caps at 1000 in eviction order", async () => {
     const dataDir = await newDataDir();
     for (let index = 0; index < 1000; index += 1) {
