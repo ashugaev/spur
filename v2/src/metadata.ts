@@ -463,7 +463,7 @@ const sessionIndexCache = new Map<string, CachedSessionIndex>();
 const EMPTY_INDEX: Readonly<Record<string, string>> = Object.freeze({});
 
 /** Cap on pending inline-button choices kept per Telegram source. */
-const MAX_TELEGRAM_CHOICES = 200;
+const MAX_TELEGRAM_CHOICES = 1000;
 
 /** Cap on bot-message owners kept per Telegram source; oldest evicted first. */
 const MAX_TELEGRAM_MESSAGES = 1000;
@@ -3243,9 +3243,18 @@ export function readTelegramChoices(
   );
 }
 
+function isRequestBoundChoice(choice: TelegramChoice): boolean {
+  return (
+    choice.interfaceConsent !== undefined ||
+    choice.requestId !== undefined ||
+    choice.menu !== undefined
+  );
+}
+
 /**
  * Evicts whole offers, oldest first: half an offer would leave live buttons
- * beside dead ones in the same Telegram message.
+ * beside dead ones in the same Telegram message. Plain agent offers go first;
+ * request-bound offers only once no plain offer remains. The newest offer stays.
  */
 function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   if (choices.length <= MAX_TELEGRAM_CHOICES) return choices;
@@ -3253,15 +3262,17 @@ function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   for (const choice of choices) {
     sizes.set(choice.offerId, (sizes.get(choice.offerId) ?? 0) + 1);
   }
+  const newest = choices[choices.length - 1]?.offerId;
   const evicted = new Set<string>();
   let remaining = choices.length;
-  for (const choice of choices) {
-    if (remaining <= MAX_TELEGRAM_CHOICES) break;
-    if (evicted.has(choice.offerId)) continue;
-    // Never evict the newest offer: it is the one the user is looking at.
-    if (sizes.size - evicted.size === 1) break;
-    evicted.add(choice.offerId);
-    remaining -= sizes.get(choice.offerId) ?? 0;
+  for (const requestBound of [false, true]) {
+    for (const choice of choices) {
+      if (remaining <= MAX_TELEGRAM_CHOICES) break;
+      if (evicted.has(choice.offerId) || choice.offerId === newest) continue;
+      if (isRequestBoundChoice(choice) !== requestBound) continue;
+      evicted.add(choice.offerId);
+      remaining -= sizes.get(choice.offerId) ?? 0;
+    }
   }
   return choices.filter((choice) => !evicted.has(choice.offerId));
 }
@@ -3278,34 +3289,34 @@ function writeTelegramChoices(
 }
 
 /**
- * Records one offer for a session in a chat, retiring that session's previous
- * offer there. Empty `choices` retires without recording: two live questions
- * would let a click answer the wrong one, since the reply carries the value
- * alone. `keepInterfaceConsent` spares request-bound choices (interface approval,
- * declared question, Claude menu): their click is bound to that request, not to
- * the latest question.
+ * Appends one offer (the choices of one Telegram message). Earlier offers stay
+ * clickable; a click spends only its own offer.
  */
 export function writeTelegramOffer(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  offer: {
-    sessionId: string;
-    chatId: number;
-    choices: TelegramChoice[];
-    keepInterfaceConsent: boolean;
-  },
+  choices: TelegramChoice[],
 ): void {
-  const kept = readTelegramChoices(dataDir, projectId, sourceId).filter(
-    (choice) =>
-      choice.sessionId !== offer.sessionId ||
-      choice.chatId !== offer.chatId ||
-      (offer.keepInterfaceConsent &&
-        (choice.interfaceConsent !== undefined ||
-          choice.requestId !== undefined ||
-          choice.menu !== undefined)),
+  writeTelegramChoices(dataDir, projectId, sourceId, [
+    ...readTelegramChoices(dataDir, projectId, sourceId),
+    ...choices,
+  ]);
+}
+
+/** Retires every choice of one session in one chat, request-bound included. */
+export function retireTelegramSessionChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  chatId: number,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) => choice.sessionId !== sessionId || choice.chatId !== chatId,
   );
-  writeTelegramChoices(dataDir, projectId, sourceId, [...kept, ...offer.choices]);
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }
 
 /**

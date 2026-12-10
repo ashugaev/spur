@@ -1625,6 +1625,10 @@ async function handleAgentChoiceCallback(
       details: {
         reason: rejection.reason,
         chatId,
+        messageId: message.message_id,
+        ...(message.message_thread_id !== undefined
+          ? { messageThreadId: message.message_thread_id }
+          : {}),
         userId: from.id,
         consent: pending?.interfaceConsent !== undefined,
         ...(rejection.error !== undefined
@@ -1773,7 +1777,7 @@ async function claimAgentChoice(
       alert: `${formatTelegramSessionLabel(session.id, session.title?.trim() || undefined)} is not active.`,
     };
   const choice = takeTelegramChoice(deps.dataDir, deps.projectId, deps.sourceId, token, chatId);
-  // Lost the race with a sibling click or a superseding reply.
+  // Lost the race with a sibling click.
   if (!choice) return choiceRejection("retired");
   return choice;
 }

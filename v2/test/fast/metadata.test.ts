@@ -46,6 +46,7 @@ import {
   readTelegramBindings,
   retireTelegramLegacyState,
   retireTelegramRequestChoices,
+  retireTelegramSessionChoices,
   readTelegramLastUpdateId,
   readTelegramChoices,
   readTelegramReplyTarget,
@@ -847,27 +848,14 @@ describe("telegram source state", () => {
       ],
       { lastUpdateId: 75 },
     );
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "legacy", chatId: 123 })], "api-1", 123),
-    );
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([
-        choice({ token: "old", messageThreadId: 22 }),
-        choice({ token: "current", messageThreadId: 23 }),
-      ]),
-    );
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "other", sessionId: "api-2", chatId: 456 })], "api-2", 456),
-    );
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "legacy", chatId: 123 })]);
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "old", messageThreadId: 22 }),
+      choice({ token: "current", messageThreadId: 23 }),
+    ]);
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "other", sessionId: "api-2", chatId: 456 }),
+    ]);
     retireTelegramLegacyState(dataDir, "api", "tg", "api-1", {
       chatId: -1001,
       messageThreadId: 23,
@@ -958,7 +946,7 @@ describe("telegram source state", () => {
 
   it("finds a pending choice without consuming it", async () => {
     const dataDir = await newDataDir();
-    writeTelegramOffer(dataDir, "api", "tg", offerOf([choice({ token: "t1" })]));
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "t1" })]);
 
     expect(findTelegramChoice(dataDir, "api", "tg", "t1", 999)).toBeNull();
     expect(findTelegramChoice(dataDir, "api", "tg", "t1", -1001)).toMatchObject({ token: "t1" });
@@ -967,16 +955,11 @@ describe("telegram source state", () => {
 
   it("consumes the whole offer on the first taken choice", async () => {
     const dataDir = await newDataDir();
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([
-        choice({ token: "t1", offerId: "offer-1", value: "yes" }),
-        choice({ token: "t2", offerId: "offer-1", value: "no" }),
-        choice({ token: "t3", offerId: "offer-2", value: "later" }),
-      ]),
-    );
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "t1", offerId: "offer-1", value: "yes" }),
+      choice({ token: "t2", offerId: "offer-1", value: "no" }),
+      choice({ token: "t3", offerId: "offer-2", value: "later" }),
+    ]);
 
     // A click from a chat the offer was not sent to consumes nothing.
     expect(takeTelegramChoice(dataDir, "api", "tg", "t1", 999)).toBeNull();
@@ -988,60 +971,59 @@ describe("telegram source state", () => {
     expect(takeTelegramChoice(dataDir, "api", "tg", "t2", -1001)).toBeNull();
   });
 
-  it("retires the session's previous offer in the same chat", async () => {
+  it("keeps the session's previous offer when a newer one is written", async () => {
     const dataDir = await newDataDir();
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([
-        choice({ token: "old-a", offerId: "offer-1" }),
-        choice({ token: "old-b", offerId: "offer-1" }),
-      ]),
-    );
-    // Another session's offer in the same chat is untouched.
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "other", offerId: "offer-other", sessionId: "api-2" })]),
-    );
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "new-a", offerId: "offer-2" })]),
-    );
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "old-a", offerId: "offer-1" }),
+      choice({ token: "old-b", offerId: "offer-1" }),
+    ]);
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "other", offerId: "offer-other", sessionId: "api-2" }),
+    ]);
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "new-a", offerId: "offer-2" })]);
 
+    for (const token of ["old-a", "old-b", "other", "new-a"]) {
+      expect(findTelegramChoice(dataDir, "api", "tg", token, -1001)).toMatchObject({ token });
+    }
+    // A click on the older offer spends only that offer.
+    expect(takeTelegramChoice(dataDir, "api", "tg", "old-a", -1001)).toMatchObject({
+      token: "old-a",
+    });
     expect(readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token)).toEqual([
       "other",
       "new-a",
     ]);
-    expect(takeTelegramChoice(dataDir, "api", "tg", "old-a", -1001)).toBeNull();
   });
 
-  it("retires the pending offer when a reply carries no buttons", async () => {
+  it("retireTelegramSessionChoices removes only that session's choices in that chat, request-bound included", async () => {
     const dataDir = await newDataDir();
-    writeTelegramOffer(dataDir, "api", "tg", offerOf([choice({ token: "t1" })]));
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "plain", offerId: "offer-1" })]);
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "ask", offerId: "offer-2", requestId: "r1", questionIndex: 0 }),
+    ]);
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "dm", offerId: "offer-3", chatId: 123 }),
+    ]);
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "other", offerId: "offer-4", sessionId: "api-2" }),
+    ]);
 
-    writeTelegramOffer(dataDir, "api", "tg", offerOf([], "api-1", -1001, true));
+    retireTelegramSessionChoices(dataDir, "api", "tg", "api-1", -1001);
 
-    expect(readTelegramChoices(dataDir, "api", "tg")).toHaveLength(0);
+    expect(readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token)).toEqual([
+      "dm",
+      "other",
+    ]);
   });
 
   it("retires one question's choices of a request, then the rest", async () => {
     const dataDir = await newDataDir();
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([
-        choice({ token: "q0", requestId: "r1", questionIndex: 0 }),
-        choice({ token: "q1", requestId: "r1", questionIndex: 1 }),
-        choice({ token: "other", requestId: "r2", questionIndex: 0 }),
-        choice({ token: "unindexed", requestId: "r1" }),
-      ]),
-    );
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "q0", requestId: "r1", questionIndex: 0 }),
+      choice({ token: "q1", requestId: "r1", questionIndex: 1 }),
+      choice({ token: "other", requestId: "r2", questionIndex: 0 }),
+      choice({ token: "unindexed", requestId: "r1" }),
+    ]);
     const tokens = () => readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token);
     expect(tokens()).toEqual(["q0", "q1", "other"]);
 
@@ -1082,112 +1064,115 @@ describe("telegram source state", () => {
 
   it("keeps a pending interface approval through later replies of the session", async () => {
     const dataDir = await newDataDir();
-    const consentOffer = (offerId: string, challenge: string) =>
-      offerOf(
-        ["approved", "rejected", "revoked"].map((decision) =>
-          choice({
-            token: `${offerId}-${decision}`,
-            offerId,
-            value: decision,
-            interfaceConsent: {
-              challenge,
-              decision: decision as "approved" | "rejected" | "revoked",
-            },
-          }),
-        ),
-      );
     const tokens = () => readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token);
     writeTelegramOffer(dataDir, "api", "tg", consentOffer("consent-1", "c1"));
 
-    // Buttonless reply and ordinary question keep the approval; the ordinary
-    // question is still retired by the next reply.
-    writeTelegramOffer(dataDir, "api", "tg", offerOf([], "api-1", -1001, true));
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "ask", offerId: "offer-ask" })], "api-1", -1001, true),
-    );
+    // A later plain offer keeps the approval; a click on it spends only itself.
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "ask", offerId: "offer-ask" })]);
     expect(tokens()).toEqual([
       "consent-1-approved",
       "consent-1-rejected",
       "consent-1-revoked",
       "ask",
     ]);
-    writeTelegramOffer(dataDir, "api", "tg", offerOf([], "api-1", -1001, true));
+    takeTelegramChoice(dataDir, "api", "tg", "ask", -1001);
     expect(tokens()).toEqual(["consent-1-approved", "consent-1-rejected", "consent-1-revoked"]);
 
-    // A new approval supersedes the old challenge.
-    writeTelegramOffer(dataDir, "api", "tg", consentOffer("consent-2", "c2"));
-    expect(tokens()).toEqual(["consent-2-approved", "consent-2-rejected", "consent-2-revoked"]);
-
-    // Retire-all (displacement) drops the approval too.
-    writeTelegramOffer(dataDir, "api", "tg", offerOf([]));
+    // Retire-all (unwatch) drops the approval too.
+    retireTelegramSessionChoices(dataDir, "api", "tg", "api-1", -1001);
     expect(tokens()).toEqual([]);
   });
 
-  it("drops expired choices and caps the store", async () => {
+  it("evicts oldest plain offers first and spares request-bound ones", async () => {
     const dataDir = await newDataDir();
+    writeTelegramOffer(dataDir, "api", "tg", consentOffer("consent-1", "c1"));
+    for (let index = 0; index < 500; index += 1) {
+      writeTelegramOffer(dataDir, "api", "tg", [
+        choice({ token: `p${index}-a`, offerId: `plain-${index}` }),
+        choice({ token: `p${index}-b`, offerId: `plain-${index}` }),
+      ]);
+    }
+
+    const stored = readTelegramChoices(dataDir, "api", "tg");
+    expect(stored.length).toBeLessThanOrEqual(1000);
+    expect(stored.filter((entry) => entry.offerId === "consent-1")).toHaveLength(3);
+    expect(stored.some((entry) => entry.offerId === "plain-0")).toBe(false);
+    expect(stored.filter((entry) => entry.offerId === "plain-499")).toHaveLength(2);
+  });
+
+  it("keeps the newest plain offer that alone crosses the cap over request-bound ones", async () => {
+    const dataDir = await newDataDir();
+    for (let index = 0; index < 333; index += 1) {
+      writeTelegramOffer(dataDir, "api", "tg", consentOffer(`consent-${index}`, `c${index}`));
+    }
     writeTelegramOffer(
       dataDir,
       "api",
       "tg",
-      offerOf([
-        choice({ token: "stale", expiresAt: new Date(Date.now() - 1_000).toISOString() }),
-        choice({ token: "fresh" }),
-      ]),
+      ["a", "b", "c"].map((suffix) => choice({ token: `last-${suffix}`, offerId: "offer-last" })),
     );
+
+    const stored = readTelegramChoices(dataDir, "api", "tg");
+    expect(stored.length).toBeLessThanOrEqual(1000);
+    expect(stored.filter((entry) => entry.offerId === "offer-last")).toHaveLength(3);
+    expect(stored.some((entry) => entry.offerId === "consent-0")).toBe(false);
+    expect(stored.filter((entry) => entry.offerId === "consent-1")).toHaveLength(3);
+  });
+
+  it("evicts request-bound offers only once no plain offer remains, never the newest", async () => {
+    const dataDir = await newDataDir();
+    for (let index = 0; index < 334; index += 1) {
+      writeTelegramOffer(dataDir, "api", "tg", consentOffer(`consent-${index}`, `c${index}`));
+    }
+
+    const stored = readTelegramChoices(dataDir, "api", "tg");
+    expect(stored.length).toBeLessThanOrEqual(1000);
+    expect(stored.some((entry) => entry.offerId === "consent-0")).toBe(false);
+    expect(stored.filter((entry) => entry.offerId === "consent-333")).toHaveLength(3);
+  });
+
+  it("drops expired choices", async () => {
+    const dataDir = await newDataDir();
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "stale", expiresAt: new Date(Date.now() - 1_000).toISOString() }),
+      choice({ token: "fresh" }),
+    ]);
 
     expect(readTelegramChoices(dataDir, "api", "tg").map((entry) => entry.token)).toEqual([
       "fresh",
     ]);
     expect(takeTelegramChoice(dataDir, "api", "tg", "stale", -1001)).toBeNull();
+  });
 
-    // One offer per session, so the cap is only reachable across sessions.
-    for (let index = 0; index < 199; index += 1) {
-      writeTelegramOffer(
-        dataDir,
-        "api",
-        "tg",
-        offerOf([
-          choice({ token: `t${index}`, offerId: `offer-${index}`, sessionId: `bulk-${index}` }),
-        ]),
-      );
+  it("caps at 1000 in eviction order", async () => {
+    const dataDir = await newDataDir();
+    for (let index = 0; index < 1000; index += 1) {
+      writeTelegramOffer(dataDir, "api", "tg", [
+        choice({ token: `t${index}`, offerId: `offer-${index}` }),
+      ]);
     }
-    // 199 singles + a 3-button offer crosses the 200 cap; the young offer must
+    // 1000 singles + a 3-button offer crosses the cap; the young offer must
     // survive intact, so whole old offers go instead of a partial slice.
     writeTelegramOffer(
       dataDir,
       "api",
       "tg",
-      offerOf(
-        ["a", "b", "c"].map((suffix) =>
-          choice({ token: `last-${suffix}`, offerId: "offer-last", sessionId: "api-last" }),
-        ),
-      ),
+      ["a", "b", "c"].map((suffix) => choice({ token: `last-${suffix}`, offerId: "offer-last" })),
     );
     const stored = readTelegramChoices(dataDir, "api", "tg");
-    expect(stored.length).toBeLessThanOrEqual(200);
+    expect(stored.length).toBeLessThanOrEqual(1000);
     expect(stored.filter((entry) => entry.offerId === "offer-last")).toHaveLength(3);
-    expect(stored.some((entry) => entry.token === "fresh")).toBe(false);
-    expect(stored.some((entry) => entry.token === "t0")).toBe(false);
-    expect(stored.some((entry) => entry.token === "t198")).toBe(true);
+    for (const token of ["t0", "t1", "t2"]) {
+      expect(stored.some((entry) => entry.token === token)).toBe(false);
+    }
+    expect(stored.some((entry) => entry.token === "t3")).toBe(true);
+    expect(stored.some((entry) => entry.token === "t999")).toBe(true);
   });
 
   it("removes a session's pending choices with the rest of its telegram state", async () => {
     const dataDir = await newDataDir();
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "mine", sessionId: "api-1" })]),
-    );
-    writeTelegramOffer(
-      dataDir,
-      "api",
-      "tg",
-      offerOf([choice({ token: "theirs", sessionId: "api-2" })], "api-2"),
-    );
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "mine", sessionId: "api-1" })]);
+    writeTelegramOffer(dataDir, "api", "tg", [choice({ token: "theirs", sessionId: "api-2" })]);
 
     deleteTelegramSourceStateForSession(dataDir, "api", "api-1");
 
@@ -1197,13 +1182,15 @@ describe("telegram source state", () => {
   });
 });
 
-function offerOf(
-  choices: TelegramChoice[],
-  sessionId = "api-1",
-  chatId = -1001,
-  keepInterfaceConsent = false,
-) {
-  return { sessionId, chatId, choices, keepInterfaceConsent };
+function consentOffer(offerId: string, challenge: string): TelegramChoice[] {
+  return (["approved", "rejected", "revoked"] as const).map((decision) =>
+    choice({
+      token: `${offerId}-${decision}`,
+      offerId,
+      value: decision,
+      interfaceConsent: { challenge, decision },
+    }),
+  );
 }
 
 function choice(
