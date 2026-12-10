@@ -389,6 +389,7 @@ class MockPreflightBranchValidationError extends Error {
   }
 }
 const logSpurEventMock: Mock = vi.fn();
+const logSpurEventUncollapsedMock: Mock = vi.fn();
 const flushEventLogCollapseMock: Mock = vi.fn();
 const tryRotateMock: Mock = vi.fn();
 const readClaudeJsonlStateMock: Mock = vi.fn();
@@ -844,6 +845,7 @@ vi.mock("../../src/event-log.js", async (importOriginal) => {
   return {
     ...actual,
     logSpurEvent: logSpurEventMock,
+    logSpurEventUncollapsed: logSpurEventUncollapsedMock,
     logUserInputEvent: (dataDir: string, input: Parameters<typeof actual.logUserInputEvent>[1]) => {
       const entry = actual.buildUserInputLogEntry(input);
       if (entry) logSpurEventMock(dataDir, entry);
@@ -1559,6 +1561,8 @@ type SessionServiceInternals = {
   claudeCompactingOverrides: Map<string, number>;
   cursorPaneReadyOverrides: Map<string, number>;
   lastClassifiedLogStates: Map<string, SessionState>;
+  logProbeUnresponsive(session: SessionRecord, message: string): void;
+  probeUnresponsiveLogs: Map<string, unknown>;
   paneWriteLocks: Map<string, Promise<void>>;
   sessionLifecycleLocks: Map<string, Promise<void>>;
   handoffsInFlight: Map<string, unknown>;
@@ -2136,6 +2140,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockReset()
     .mockImplementation(() => ({ exists: workspaceExistsMock(), missing: false }));
   logSpurEventMock.mockReset();
+  logSpurEventUncollapsedMock.mockReset();
   // Default: probe unavailable, matching `readFreeKb`'s own real "swallow
   // and return undefined" contract — no `host.disk.low` event unless a
   // test explicitly opts in, so the huge pre-existing spawn-event-sequence
@@ -2500,6 +2505,7 @@ export {
   MockPreflightBranchValidationError,
   MockPreflightQuotaError,
   logSpurEventMock,
+  logSpurEventUncollapsedMock,
   flushEventLogCollapseMock,
   tryRotateMock,
   readClaudeJsonlStateMock,
