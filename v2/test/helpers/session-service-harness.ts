@@ -1637,6 +1637,7 @@ type SessionServiceInternals = {
       enteredEventAt?: number;
       episodeLogged: boolean;
       persistentLogged: boolean;
+      readout: boolean;
     }
   >;
   retainDetectionError(

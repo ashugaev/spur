@@ -470,6 +470,7 @@ function seedProbeStreak(
   service: unknown,
   record: Pick<SessionRecord, "id" | "tmuxSession" | "agentLaunchId">,
   failures = 2,
+  readout = false,
 ): void {
   sessionServiceInternals(service).runtimeProbeStreaks.set(record.id, {
     tmuxSession: record.tmuxSession,
@@ -481,6 +482,7 @@ function seedProbeStreak(
     diagnostic: undefined,
     episodeLogged: false,
     persistentLogged: false,
+    readout,
   });
 }
 
@@ -32075,7 +32077,9 @@ describe("SessionService", () => {
         sidecarTmuxAliveMock.mockRejectedValueOnce(
           new TmuxProbeUnknownError("queued sidecar probe timed out"),
         );
-        expect((await service.get(accepted.id)).state).toBe("error");
+        // A first failed readout only opens the probe streak.
+        expect((await service.get(accepted.id)).state).not.toBe("error");
+        expect(sessions.get(accepted.id)?.error).toBeUndefined();
         const recovered = await service.get(accepted.id);
         expect(recovered).toMatchObject({ id: accepted.id, status: "spawning" });
         expect(sessions.get(accepted.id)).toMatchObject({
@@ -38550,6 +38554,112 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    describe("T13: a sidecar readout failure rides the probe streak", () => {
+      const READOUT_ERROR =
+        "Session status detection failed: Resource readout api-1--dev: tmux list-windows failed: exit 1";
+
+      async function readoutService() {
+        const ctx = await waitingCodexService(codexRecord({ sidecarNames: ["dev"] }));
+        logSpurEventMock.mockClear();
+        writeSessionMock.mockClear();
+        return ctx;
+      }
+
+      async function failReadout(timedOut = false): Promise<void> {
+        const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+        sidecarTmuxAliveMock
+          .mockReset()
+          .mockRejectedValue(
+            new TmuxProbeUnknownError(
+              timedOut
+                ? "tmux list-windows failed: The operation was aborted"
+                : "tmux list-windows failed: exit 1",
+              { timedOut },
+            ),
+          );
+      }
+
+      it("persists only on the third consecutive failed readout", async () => {
+        const { sessions, service, record } = await readoutService();
+        await failReadout();
+        for (let read = 1; read <= 2; read += 1) {
+          const view = await service.get(record.id);
+          expect(view.state).not.toBe("error");
+          expect(sessions.get(record.id)?.error).toBeUndefined();
+          expect(
+            sessionServiceInternals(service).runtimeProbeStreaks.get(record.id)?.failures,
+          ).toBe(read);
+          // Inside the backoff window the row reads the streak.
+          const stale = await service.get(record.id);
+          expect(stale.state).not.toBe("error");
+          expect(stale.runtimeAlive).toBe(true);
+          expect(stale.runtimeProbeStale?.failures).toBe(read);
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        await service.get(record.id);
+        expect(sessions.get(record.id)).toMatchObject({ status: "running", error: READOUT_ERROR });
+        expect((await service.get(record.id)).state).toBe("error");
+        // Only the streak phase events report the episode.
+        expect(
+          probeEvents().filter((entry) => entry.details?.["phase"] === undefined),
+        ).toHaveLength(0);
+        service.dispose();
+      });
+
+      it("a readable readout resets the streak", async () => {
+        const { sessions, service, record } = await readoutService();
+        for (let round = 0; round < 3; round += 1) {
+          await failReadout();
+          for (let read = 0; read < 2; read += 1) {
+            await service.get(record.id);
+            vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+          }
+          sidecarTmuxAliveMock.mockReset().mockResolvedValue(true);
+          await service.get(record.id);
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        service.dispose();
+      });
+
+      it("non-timeout readout flaps log at most 3 probe events per 10 minutes", async () => {
+        const { sessions, service, record } = await readoutService();
+        const started = Date.now();
+        for (let flap = 0; flap < 4; flap += 1) {
+          await failReadout();
+          for (let read = 0; read < 3; read += 1) {
+            await service.get(record.id);
+            vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+          }
+          expect(sessions.get(record.id)?.error).toBe(READOUT_ERROR);
+          sidecarTmuxAliveMock.mockReset().mockResolvedValue(true);
+          await service.get(record.id);
+          expect(sessions.get(record.id)?.error).toBeUndefined();
+          vi.setSystemTime(Date.now() + 1_000);
+        }
+        expect(Date.now() - started).toBeLessThan(10 * 60 * 1000);
+        expect(probeEvents().length).toBeLessThanOrEqual(3);
+        service.dispose();
+      });
+
+      it("a timed-out readout never persists", async () => {
+        const { sessions, service, record } = await readoutService();
+        await failReadout(true);
+        for (let read = 0; read < 5; read += 1) {
+          expect((await service.get(record.id)).state).not.toBe("error");
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(sessionServiceInternals(service).runtimeProbeStreaks.get(record.id)?.failures).toBe(
+          5,
+        );
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        expect(writeSessionMock).not.toHaveBeenCalled();
+        service.dispose();
+      });
+    });
+
     it("T10: runtimeProbeStale rides detail, list and dashboard rows during a streak only", async () => {
       const { sessions, service, record } = await waitingCodexService();
       const dashboardRow = async () =>
@@ -38831,6 +38941,8 @@ describe("SessionService", () => {
           // Counted fresh-read failure: the streak sits at the persist threshold.
           seedProbeStreak(service, record, 3);
         }
+        // Two failed reads already counted: this readout failure is the third.
+        if (boundary === "reporting") seedProbeStreak(service, record, 2);
         if (guard === "lifecycle") {
           const owner = internals.lifecycle.begin("complete", [record.id]);
           internals.lifecycle.settle(
@@ -38866,7 +38978,7 @@ describe("SessionService", () => {
           expect(after?.error).toBe(
             `Session status detection failed: ${boundary === "reporting" ? `Resource readout ${record.tmuxSession}: ` : ""}${diagnostic}`,
           );
-          expect(after?.errorSource).toBe(boundary === "reporting" ? "other" : "runtime_probe");
+          expect(after?.errorSource).toBe("runtime_probe");
           expect(writeSessionMock).toHaveBeenCalledTimes(1);
         } else {
           expect(after).toEqual(replacement);
@@ -41239,12 +41351,14 @@ describe("SessionService", () => {
           async (name: string) => name === "api-1--dev" && sidecar.paneDead,
         );
         try {
+          // Two failed readouts already counted: this one is the third.
+          seedProbeStreak(service, record, 2, true);
           const failed = await service.get(record.id);
           expect(failed.state).toBe("error");
           expect(sessions.get(record.id)).toMatchObject({
             error:
               "Session status detection failed: Resource readout api-1--dev: sidecar probe timed out",
-            errorSource: "other",
+            errorSource: "runtime_probe",
           });
           const recovered = await service.get(record.id);
           expect(recovered.sidecars.find((item) => item.name === "dev")?.alive).toBe(false);
@@ -41269,6 +41383,7 @@ describe("SessionService", () => {
         probeUnresponsive: false,
       });
       try {
+        seedProbeStreak(service, record, 2, true);
         expect((await service.get(record.id)).state).toBe("error");
         await service.send(record.id, { message: "held during readout error", queue: true });
         expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
@@ -41402,6 +41517,8 @@ describe("SessionService", () => {
           )
           .mockResolvedValue(healthy);
         try {
+          // A counted runtime failure persists at the third read; a workspace one at once.
+          if (kind === "runtime") seedProbeStreak(service, record, 2);
           await readSidecar(internals, record);
           expect(snapshot).toHaveBeenCalledOnce();
           expect(sessions.get(record.id)).toMatchObject({
@@ -41410,6 +41527,8 @@ describe("SessionService", () => {
             queuedMessages: record.queuedMessages,
           });
           expect(internals.deliveryRuns.has(record.id)).toBe(false);
+          // Re-probe after the streak backoff window.
+          vi.setSystemTime(Date.now() + 31_000);
           await internals.classifySessionRecord(sessions.get(record.id)!);
           await vi.waitFor(
             () => {
@@ -67758,6 +67877,10 @@ describe("SessionService", () => {
           sidecarTmuxAliveMock.mockRejectedValue(
             new TmuxProbeUnknownError("reporting probe failed"),
           );
+          // Two failed readouts already counted: this one is the third.
+          const current = records.get(original.id);
+          if (!current) throw new Error("missing record");
+          seedProbeStreak(service, current, 2, true);
         }
         const row = await service.get(original.id);
         expect(row.lifecycle).toMatchObject({
@@ -87208,6 +87331,8 @@ describe("SessionService", () => {
       });
       const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
       sidecarTmuxAliveMock.mockRejectedValue(new TmuxProbeUnknownError("resource unavailable"));
+      // Two failed readouts already counted: this tick's readout is the third.
+      seedProbeStreak(service, record, 2, true);
       const notify = vi
         .spyOn(
           service as unknown as {
@@ -87299,6 +87424,8 @@ describe("SessionService", () => {
         });
         sessions.set(record.id, record);
         sessions.set("api-2", runningSession({ id: "api-2" }));
+        // Two failed readouts already counted: the next one is the third.
+        seedProbeStreak(service, record, 2, true);
         const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
         const diagnostic = `${probe} snapshot unavailable`;
         const unknown = new TmuxProbeUnknownError(diagnostic);
@@ -87339,7 +87466,7 @@ describe("SessionService", () => {
         const detail = await service.get(record.id);
         expect(detail).toMatchObject({ state: "error", status: "running" });
         expect(detail.error).toContain(diagnostic);
-        expect(sessions.get(record.id)?.errorSource).toBe("other");
+        expect(sessions.get(record.id)?.errorSource).toBe("runtime_probe");
         expect("errorSource" in detail).toBe(false);
         expect(detail.sidecars[0]).toMatchObject({ name: "dev" });
         expect(detail.sidecars[0]?.deadPane).toBeUndefined();

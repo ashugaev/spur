@@ -108,7 +108,7 @@ import {
 import { TagsContext, type TagChange } from "@/components/TagsContext";
 import { useBackendConnection } from "@/lib/backend-connection-context";
 import { useVersionSwitch } from "@/lib/version-switch-context";
-import { useTagCatalog } from "@/hooks/useTagCatalog";
+import { tagCatalogQueryKey, useTagCatalog } from "@/hooks/useTagCatalog";
 import { CronJobsModal } from "@/components/CronJobsModal";
 
 const SESSIONS_POLL_INTERVAL_MS = 5_000;
@@ -1428,13 +1428,16 @@ export function Dashboard() {
   const { phase: backendPhase } = useBackendConnection();
 
   // Outage polls back off up to 8x; a recovered backend must not wait that
-  // out. The refetch succeeds, which also resets the failure baseline.
+  // out. The refetch succeeds, which also resets the failure baseline. The
+  // tag catalog reloads too, or tags render grey until the next page load.
   const previousBackendPhaseRef = useRef(backendPhase);
   useEffect(() => {
     const recovered =
       previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
     previousBackendPhaseRef.current = backendPhase;
-    if (recovered) void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+    if (!recovered) return;
+    void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+    void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
   }, [backendPhase, queryClient, sessionsQueryKey]);
 
   useEffect(() => {
