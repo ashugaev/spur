@@ -1528,14 +1528,10 @@ type SessionServiceInternals = {
   paneGenerationMatches(session: SessionRecord, expected: unknown): Promise<boolean>;
   retainLaunchedError(session: SessionRecord, error: unknown): Promise<SessionRecord>;
   sendAgentMessage(
-    session: {
-      id: string;
-      tmuxSession: string;
-      agent: "claude" | "codex" | "cursor";
-      launchCommand: string;
-      worktreePath: string;
-      agentSessionId?: string;
-    },
+    session: Pick<
+      SessionRecord,
+      "id" | "tmuxSession" | "agent" | "launchCommand" | "worktreePath" | "agentSessionId"
+    >,
     message: string,
     options?: { interrupt?: boolean; freshLaunch?: boolean; interactive?: boolean },
   ): Promise<AgentSendOutcome>;

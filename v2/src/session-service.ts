@@ -32088,12 +32088,14 @@ export class SessionService {
     const retained = { ...latest, error: message, errorSource, updatedAt: nowIso() };
     this.writeClassifiedSession(retained, journalPolicy);
     this.stateCache.delete(session.id);
-    this.logEvent("session.runtime.probe_unresponsive", {
-      level: "error",
-      sessionId: session.id,
-      projectId: session.project,
-      message,
-    });
+    // A streak threshold write is reported by the cooldown-gated streak phase events.
+    if (!(failure.counted && errorSource === "runtime_probe"))
+      this.logEvent("session.runtime.probe_unresponsive", {
+        level: "error",
+        sessionId: session.id,
+        projectId: session.project,
+        message,
+      });
     return retained;
   }
 
