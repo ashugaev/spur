@@ -231,6 +231,7 @@ import {
 } from "./rate-limit-detect.js";
 import { loadProjectSuggestions, loadSessionSuggestions } from "./agent-suggestions.js";
 import {
+  hasHostUsageSource,
   readFreshSessionQuota,
   readHostCredentialSources,
   type QuotaSourceResult,
@@ -7931,6 +7932,8 @@ export class SessionService {
    * session's latch is joined while running and for a minute after it settles.
    */
   private readHostUsage(session: SessionRecord): Promise<QuotaSourceResult | null> {
+    // Checked before the cache: another agent's key would join a Claude read.
+    if (!hasHostUsageSource(session.agent)) return Promise.resolve(null);
     const key =
       session.agent === "codex" ? "codex" : `claude:${session.claudeAccountId ?? "default"}`;
     const now = Date.now();
@@ -9540,7 +9543,7 @@ export class SessionService {
       );
       return cooled ? { kind: "declined" } : { kind: "account_headroom" };
     }
-    if (session.agent !== "claude" && session.agent !== "codex") return { kind: "no_usage_api" };
+    if (!hasHostUsageSource(session.agent)) return { kind: "no_usage_api" };
     const now = Date.now();
     if (now - (this.latchGateAt.get(session.id) ?? 0) < GATE_MIN_INTERVAL_MS)
       return { kind: "none" };

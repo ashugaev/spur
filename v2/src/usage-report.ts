@@ -497,12 +497,17 @@ export async function readHostCredentialSources(
   return Promise.all([...claude, codexSource(deps, fresh)]);
 }
 
+/** Agents whose host login has a usage source: Claude accounts and the Codex login. */
+export function hasHostUsageSource(agent: string): agent is "claude" | "codex" {
+  return agent === "claude" || agent === "codex";
+}
+
 export async function readFreshSessionQuota(
   deps: UsageReportDeps,
   session: { id: string; agent: string; claudeAccountId?: string },
 ): Promise<QuotaSourceResult | null> {
+  if (!hasHostUsageSource(session.agent)) return null;
   if (session.agent === "codex") return codexSource(deps, true);
-  if (session.agent !== "claude") return null;
   const accountId = session.claudeAccountId ?? "default";
   const account =
     claudeAccounts(deps.dataDir).find((item) => item.id === accountId) ??

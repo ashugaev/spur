@@ -1881,6 +1881,36 @@ describe("usage limit gates and automatic release", () => {
       created.dispose();
     });
 
+    it.each(["cursor", "opencode"] as const)(
+      "never lends a cached Claude headroom read to a %s session",
+      async (agent) => {
+        const sessions = createSessionStore(
+          runningSession({ id: "api-c", rateLimitedAt: LIMITED_AT }),
+          runningSession({ agent, rateLimitedAt: LIMITED_AT }),
+        );
+        readFreshSessionQuotaMock.mockResolvedValue(hostQuota(20));
+        const { service: created, internals, clear } = await service();
+        await expect(internals.freshQuotaForClear(sessions.get("api-c")!)).resolves.toMatchObject({
+          status: "ok",
+        });
+        expect(readFreshSessionQuotaMock).toHaveBeenCalledOnce();
+
+        await expect(internals.freshQuotaForClear(sessions.get("api-1")!)).resolves.toBeNull();
+        clear.mockRestore();
+        await expect(created.clearRateLimit("api-1", false, "cli")).rejects.toThrow(
+          "Quota unavailable",
+        );
+        vi.spyOn(internals, "sendWithAttempt").mockResolvedValue({ view: {}, attempt: null });
+        await created.sendFromRequest("api-1", { message: "continue please" });
+        expect(sessions.get("api-1")?.rateLimitedAt).toBe(LIMITED_AT);
+        expect(sessions.get("api-1")?.authChangePing).toBeUndefined();
+        await internals.probeLatch("api-1");
+        expect(sessions.get("api-1")?.rateLimitProbe).toMatchObject({ held: "no_usage_api" });
+        expect(readFreshSessionQuotaMock).toHaveBeenCalledOnce();
+        created.dispose();
+      },
+    );
+
     it("shares one host usage read across sessions on one account and with the send gate", async () => {
       const sessions = createSessionStore(
         runningSession({ rateLimitedAt: LIMITED_AT }),
