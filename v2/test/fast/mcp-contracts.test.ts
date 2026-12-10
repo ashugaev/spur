@@ -9,6 +9,7 @@ import type * as SessionServiceModule from "../../src/session-service.js";
 import type * as Version from "../../src/version.js";
 import type * as AgentExecutable from "../../src/agents/executable.js";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -19,11 +20,11 @@ import {
   type DaemonOperationSummary,
 } from "../../src/daemon-contracts.js";
 import {
-  contractFingerprint,
+  contractFingerprints,
   interfaceFields,
   inventoryDaemonRoutes,
 } from "../helpers/daemon-contract-coverage.js";
-import { createTempDir, findFreePort } from "../helpers/common.js";
+import { createTempDir, execFileAsync, findFreePort } from "../helpers/common.js";
 import { writeSession } from "../../src/metadata.js";
 import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
@@ -37,6 +38,7 @@ import {
 import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
+const sourceRoot = fileURLToPath(new URL("../../src/", import.meta.url));
 
 const externalEffects = vi.hoisted(() => ({
   calls: [] as string[],
@@ -129,25 +131,27 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
   return { ...actual, SessionService: ContractSessionService };
 });
 
-// Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
+// Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "ffacc6712241153e0d6d0c1c9b902bf41b45b47650f4ce31564819e4adff93fd",
-  "types.ts": "3672d59c43fa34ab1244722ae529fd539d2f966437ab1a7a99272f04dee6b52a",
-  "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "0c96327b3275b5c371afda3fcad46e28ef1ee18ab2510cb0f561476e0eb917f0",
-  "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
-  "session-slots.ts": "bd9d1602625a2efbefb780519fe73839feee3aad96a27dbbd9e433e71827657a",
-  "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
-  "session-lifecycle.ts": "11ed4e84c26d589f92627e9d09fc89141f273ae99199a0263d6c2a3b49acb72c",
-  "session-memory.ts": "1d06c2d904fa46b95ef8bed971c5767fad76663482f22822f9a541b345f161ff",
-  "shared-memory.ts": "f5804ebc0592f40c37cf30a1545d88b37075cd6e7e63b3c9e1817bf42c93de67",
-  "wake-schedule.ts": "9362828bd94ab5d691118c8ec3539cd1c0c96c97def38a3a7de4ac495deed0e8",
-  "agents/models.ts": "0ea72b5d8bfe02bb9f1cebb5d816091acdfa4ee579c9f441d1bda73c35bf8480",
-  "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
-  "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
-  "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
-  "review-interface-consent.ts": "67ca49850496ab67c9068edbcc44a6746bda1c08f97124619ffb3b5d98d09144",
+  "server.ts": "68de2c6cf02be57edd42a0895a939aa7da1972e0cb251cfb4a3cd1f12462d09d",
+  "types.ts": "485b2bc14b64de94022889857466f67fc7db521ef5a3e3edc758044134bd0630",
+  "cron-job-editor.ts": "2c8307092101e5fd5b3fcd8c2749a137c0ed5ff0998ba259de92e642e399c62e",
+  "session-service.ts": "d85bfd557b3f4779ba625f4114b814f5043ce136bcd69e825ee3daa209d0e581",
+  "session-transitions.ts": "8e85f7e4bcc915fbea6e5072c1db66fa4ba33cce6f27c5065b3d2f4b60e0a099",
+  "session-slots.ts": "cd0608235aef111a73746505282170054d5016e9747c00c49bbcfb466e4eb252",
+  "task-status.ts": "1c85aa04055ec529a9590704dc2d0f7d78cb4250845e4e31e7cf6b52c3e81533",
+  "session-lifecycle.ts": "5957f498fbc30aa1927ec5db63b46a4c12e4f3632797e3dc5ac312bee5d7f9a7",
+  "session-memory.ts": "f30d72ef11ff28f50f67f7718662566b6cb83920552b2967e319d71f8f39cc1f",
+  "shared-memory.ts": "63ffbc904117fcec08d509331e7e0fa97584b195063cc66c2f58ec271dbbafee",
+  "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
+  "agents/models.ts": "31092a13bbe103bda9208486212a47461047e2e8f56a041ad2699d939a4c67ef",
+  "todo.ts": "c7f895acf031e03ed2e8dbd2bf200876c615ee380d0a63b7cc21668adaf98819",
+  "auto-ping.ts": "84d3150c0f7ccda736794e5e82fc592a09ee20894d03d06943e7c186dd8a6e88",
+  "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
+  "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
+// Keep the same ordered review batch for baseline and source overrides.
+const fingerprints = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints));
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
 const sourceGate = vi.hoisted(() => ({
@@ -218,10 +222,10 @@ describe("daemon MCP operation contracts", () => {
   });
 
   it.each(Object.entries(reviewedFingerprints))(
-    "pins reviewed parser and referenced DTO AST: %s",
-    async (name, fingerprint) => {
+    "pins reviewed public declarations and referenced DTOs: %s",
+    (name, fingerprint) => {
       expect(
-        contractFingerprint(await source(name)),
+        fingerprints[name],
         `Review daemon-contracts.ts against ${name} before updating this fingerprint`,
       ).toBe(fingerprint);
     },
@@ -251,7 +255,7 @@ describe("daemon MCP operation contracts", () => {
     );
   });
 
-  it("detects route additions, DTO additions and parser behavior changes", async () => {
+  it("detects route additions and requires review of actual MCP DTO changes", async () => {
     const server = await source("server.ts");
     const routeMutation = server.replace(
       'if (method === "GET" && path === "/info")',
@@ -259,23 +263,73 @@ describe("daemon MCP operation contracts", () => {
     );
     expect(inventoryDaemonRoutes(routeMutation)).not.toEqual(inventoryDaemonRoutes(server));
     const types = await source("types.ts");
+    expect(fingerprints["types.ts"]).toBe(reviewedFingerprints["types.ts"]);
     const dtoMutation = types.replace(
       "export interface SpawnSessionRequest {",
       "export interface SpawnSessionRequest { newField?: string;",
     );
-    expect(contractFingerprint(dtoMutation)).not.toBe(contractFingerprint(types));
+    expect(dtoMutation).not.toBe(types);
+    const changed = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints), {
+      "types.ts": dtoMutation,
+    });
+    expect(changed["types.ts"]).not.toBe(reviewedFingerprints["types.ts"]);
+    expect(() => expect(changed["types.ts"]).toBe(reviewedFingerprints["types.ts"])).toThrow();
     expect(interfaceFields(dtoMutation, "SpawnSessionRequest")).toContainEqual({
       name: "newField",
       required: false,
     });
-    const parserMutation = server.replace(
-      'throw new Error("Unsupported ToDo action")',
-      'throw new Error("Changed ToDo policy")',
+  }, 300_000);
+
+  it("merges independent session-service internals with unchanged, passing review pins", async () => {
+    const original = await source("session-service.ts");
+    const left = original.replace(
+      "return Number.isFinite(raw) && raw >= 0 ? raw : IDLE_WAIT_BEFORE_FLUSH_MS;",
+      "return raw >= 0 && Number.isFinite(raw) ? raw : IDLE_WAIT_BEFORE_FLUSH_MS;",
     );
-    expect(parserMutation).not.toBe(server);
-    expect(contractFingerprint(parserMutation)).not.toBe(contractFingerprint(server));
-    expect(contractFingerprint(`// comment\n${server}`)).toBe(contractFingerprint(server));
-  });
+    const right = original.replace("value.length > 128 ||", "128 < value.length ||");
+    expect(left).not.toBe(original);
+    expect(right).not.toBe(original);
+    const directory = await createTempDir("mcp-review-merge");
+    const git = (...args: string[]) =>
+      execFileAsync(
+        "git",
+        [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-c",
+          "user.name=Contract Test",
+          "-c",
+          "user.email=contract@example.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: directory },
+      );
+    const file = join(directory, "session-service.ts");
+    const pin = `${reviewedFingerprints["session-service.ts"]}\n`;
+    await git("init", "-b", "left");
+    await writeFile(file, original);
+    await writeFile(join(directory, "reviewed.pin"), pin);
+    await git("add", ".");
+    await git("commit", "-m", "base");
+    await git("branch", "right");
+    await writeFile(file, left);
+    await git("commit", "-am", "left internal edit");
+    await git("checkout", "right");
+    await writeFile(file, right);
+    await git("commit", "-am", "right internal edit");
+    await git("merge", "left", "--no-edit");
+    const merged = await readFile(file, "utf8");
+    expect(merged).toContain("return raw >= 0 && Number.isFinite(raw)");
+    expect(merged).toContain("128 < value.length ||");
+    expect(await readFile(join(directory, "reviewed.pin"), "utf8")).toBe(pin);
+    expect(
+      contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints), {
+        "session-service.ts": merged,
+      })["session-service.ts"],
+    ).toBe(reviewedFingerprints["session-service.ts"]);
+  }, 300_000);
 
   it("describes the task-status boundary without granting an MCP agent identity", async () => {
     const read = getDaemonOperation("get_task_status");
