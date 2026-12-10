@@ -891,6 +891,8 @@ interface RuntimeProbeStreak {
   enteredEventAt?: number;
   episodeLogged: boolean;
   persistentLogged: boolean;
+  // The last counted failure came from a resource readout.
+  readout: boolean;
 }
 
 function runtimeProbeFailure(
@@ -31917,6 +31919,7 @@ export class SessionService {
   private noteProbeFailure(
     session: SessionRecord,
     failure: { diagnostic?: string; timedOut: boolean },
+    readout = false,
   ): RuntimeProbeStreak {
     const now = Date.now();
     let streak = this.matchingProbeStreak(session);
@@ -31931,6 +31934,7 @@ export class SessionService {
         diagnostic: failure.diagnostic,
         episodeLogged: false,
         persistentLogged: false,
+        readout,
       };
       this.runtimeProbeStreaks.set(session.id, streak);
     }
@@ -31943,6 +31947,7 @@ export class SessionService {
     streak.failures += 1;
     streak.timedOut = failure.timedOut;
     streak.diagnostic = failure.diagnostic;
+    streak.readout = readout;
     streak.nextProbeAt =
       now +
       Math.min(
@@ -31986,9 +31991,10 @@ export class SessionService {
     return streak;
   }
 
-  private noteProbeSuccess(session: SessionRecord): void {
+  // A readable runtime probe or resource readout ends only the streak its own kind leads.
+  private noteProbeSuccess(session: SessionRecord, readout = false): void {
     const streak = this.matchingProbeStreak(session);
-    if (!streak || streak.failures === 0) return;
+    if (!streak || streak.failures === 0 || streak.readout !== readout) return;
     if (streak.episodeLogged) {
       this.logEvent("session.runtime.probe_unresponsive", {
         level: "info",
@@ -33531,18 +33537,19 @@ export class SessionService {
       paneDead = exists && (await tmuxPaneDead(tmuxSession));
     } catch (error) {
       if (!(error instanceof TmuxProbeUnknownError)) throw error;
-      if (session && probeRevision !== undefined)
-        this.retainDetectionError(
-          session,
-          {
-            diagnostic: `Resource readout ${tmuxSession}: ${error.message}`,
-            timedOut: error.timedOut,
-          },
-          "other",
-          probeRevision,
-        );
+      if (session && probeRevision !== undefined) {
+        // Same streak as the runtime probe: persists only at the threshold.
+        const failure: ProbeFailure = {
+          diagnostic: `Resource readout ${tmuxSession}: ${error.message}`,
+          timedOut: error.timedOut,
+          counted: true,
+        };
+        if (isLiveSessionStatus(session.status)) this.noteProbeFailure(session, failure, true);
+        this.retainDetectionError(session, failure, "runtime_probe", probeRevision);
+      }
       return { exists: false, paneDead: false, diagnostic: error.message };
     }
+    if (session && isLiveSessionStatus(session.status)) this.noteProbeSuccess(session, true);
     if (session && probeRevision !== undefined) {
       const latest = readSession(this.config.dataDir, session.id);
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -33566,25 +33573,22 @@ export class SessionService {
           try {
             runtime = await this.readRuntimeSnapshot(cleared, { fresh: true });
           } catch (error) {
-            this.retainDetectionError(
-              cleared,
-              probeErrorFailure(error),
-              "runtime_probe",
-              probeRevision,
-            );
+            const failure: ProbeFailure = { ...probeErrorFailure(error), counted: true };
+            if (isLiveSessionStatus(cleared.status)) this.noteProbeFailure(cleared, failure);
+            this.retainDetectionError(cleared, failure, "runtime_probe", probeRevision);
             return { exists, paneDead };
           }
           const workspace = probeWorkspace(cleared.worktreePath);
           if (runtime.probeUnresponsive || workspace.diagnostic) {
-            this.retainDetectionError(
-              cleared,
-              {
-                diagnostic: runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
-                timedOut: runtime.probeTimedOut === true,
-              },
-              "runtime_probe",
-              probeRevision,
-            );
+            const counted = runtime.probeUnresponsive;
+            const failure: ProbeFailure = {
+              diagnostic: runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
+              timedOut: runtime.probeTimedOut === true,
+              ...(counted ? { counted } : {}),
+            };
+            if (counted && isLiveSessionStatus(cleared.status))
+              this.noteProbeFailure(cleared, failure);
+            this.retainDetectionError(cleared, failure, "runtime_probe", probeRevision);
           } else if (
             workspace.exists &&
             runtime.runtimeAlive &&
