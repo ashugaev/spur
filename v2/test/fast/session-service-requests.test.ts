@@ -26,6 +26,7 @@ import {
   sendMessageToTmuxMock,
   sendTelegramReplyMock,
   writeInterfaceConsentMock,
+  writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -888,6 +889,11 @@ describe("SessionService requests", () => {
         expect(readTelegramReplyTargetMock()).toMatchObject({
           lastPostedQuestion: `${request?.id}:0`,
         });
+        // Request-bound buttons keep the 24h expiry; plain agent buttons get 30 days.
+        const offered = writeTelegramOfferMock.mock.calls[0]?.[3] as { expiresAt: string }[];
+        const ttl = Date.parse(offered[0]?.expiresAt ?? "") - Date.now();
+        expect(ttl).toBeGreaterThan(24 * 60 * 60_000 - 60_000);
+        expect(ttl).toBeLessThanOrEqual(24 * 60 * 60_000);
 
         // Q1 answered by one source (a Telegram click), Q2 by another (HTTP).
         vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
