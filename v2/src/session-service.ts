@@ -31277,7 +31277,7 @@ export class SessionService {
       ...(streak ? { runtimeProbeStreak: { since: streak.since, failures: streak.failures } } : {}),
       state: "error",
       source: "status",
-      workspacePresent: false,
+      workspacePresent: streak ? probeWorkspace(session.worktreePath).exists : false,
       serverError: false,
       agentActivityAt: null,
     };

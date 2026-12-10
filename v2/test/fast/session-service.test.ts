@@ -38701,10 +38701,18 @@ describe("SessionService", () => {
             new TmuxProbeUnknownError(TIMED_OUT.diagnostic, { timedOut: true }),
           );
         }
+        // First read: the dashboard row reads workspaceExists from the classify result.
+        const row = (await sessionServiceInternals(service).enrichDashboard(
+          record,
+        )) as DashboardSessionView;
+        expect(row.state).toBe("error");
+        expect(row.runtimeAlive).toBe(true);
+        expect(row.workspaceExists).toBe(true);
         const view = await service.get(record.id);
         expect(view.status).toBe("running");
         expect(view.state).toBe("error");
         expect(view.runtimeAlive).toBe(true);
+        expect(view.workspaceExists).toBe(true);
         expect(view.runtimeProbeStale).toBeUndefined();
         service.dispose();
       },
