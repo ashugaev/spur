@@ -25,7 +25,13 @@ afterEach(async () => {
   await cleanupTrackedTempDirs();
 });
 
-async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {}): Promise<{
+async function bootServer(
+  options: {
+    runOnStart?: boolean;
+    prompt?: string;
+    sibling?: boolean;
+  } = {},
+): Promise<{
   port: number;
   configPath: string;
   dataDir: string;
@@ -65,6 +71,14 @@ async function bootServer(options: { runOnStart?: boolean; prompt?: string } = {
       "        spawn:",
       `          prompt: ${options.prompt ?? "audit sessions"}`,
       "          overrides: {worktree: true}",
+      ...(options.sibling
+        ? [
+            "      sibling:",
+            "        source: nightly",
+            "        event: cron:tick",
+            "        send: {prompt: sibling report}",
+          ]
+        : []),
       "  plain:",
       `    path: ${repoDir}`,
       "    sessionPrefix: plain",
@@ -334,6 +348,58 @@ describe("GET/PATCH /projects/cron/edit", () => {
       await vi.waitFor(() => expect(spawnedPrompts(spy)).toEqual(["first", "second", "third"]));
     } finally {
       await stop();
+    }
+  });
+
+  it("pauses a shared source across reload and restart, then resumes its startup tick", async () => {
+    const spy = spawnSpy();
+    const { port, configPath, stop } = await bootServer({ runOnStart: true, sibling: true });
+    const url = editUrl(port).replace("&trigger=audit", "");
+    const readDraft = async () => (await (await fetch(url)).json()) as CronJobEditDraft;
+    const readSource = async () => {
+      const response = await fetch(`http://127.0.0.1:${port}/projects/cron?project=demo`);
+      expect(response.status).toBe(200);
+      return ((await response.json()) as CronJobsResponse).projects[0]!.sources[0]!;
+    };
+    const setEnabled = async (enabled: boolean) => {
+      const { revision, schedule, blocks } = await readDraft();
+      const response = await fetch(url, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revision, schedule, blocks, enabled }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ enabled, activation: "applied" });
+    };
+    let ticks: string[];
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      ticks = (await readSource()).recentTicks;
+      await setEnabled(false);
+      expect(await readFile(configPath, "utf8")).toContain("enabled: false");
+      expect(await readDraft()).toMatchObject({ enabled: false, blocks: [] });
+      expect(await readSource()).toMatchObject({
+        enabled: false,
+        recentTicks: ticks,
+        triggers: [{ triggerId: "audit" }, { triggerId: "sibling" }],
+      });
+    } finally {
+      await stop();
+    }
+    const restarted = await startServer(configPath, {
+      info: () => undefined,
+      warn: () => undefined,
+    });
+    try {
+      expect(await readSource()).toMatchObject({ enabled: false, recentTicks: ticks });
+      expect(spy).toHaveBeenCalledTimes(1);
+      await setEnabled(true);
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+      const resumed = await readSource();
+      expect(resumed.enabled).toBe(true);
+      expect(resumed.recentTicks.slice(1)).toEqual(ticks);
+    } finally {
+      await restarted.stop();
     }
   });
 

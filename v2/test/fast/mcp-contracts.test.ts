@@ -132,9 +132,9 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
   "server.ts": "09bcab2099599604fb6fab94137bba76d9a93a6341afca22cbd58f0b328a2ae0",
-  "types.ts": "584a606101b312731d3395aa8755e4a633fcd1c9eaa426f71554d535543a3d30",
-  "cron-job-editor.ts": "44d5660bb35b1ea8fb6c9c7faf9979fbc630e033dbb0187252ec5e7198cbee7b",
-  "session-service.ts": "3da8f5f5209c7fce711fdc28a20a66af6c4cc27008bd13a4b60f7383eb27df5e",
+  "types.ts": "1a746a2e80b580a11a5a70fc541f42e90a801850e14c4258d9cdb0b3df141e8c",
+  "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
+  "session-service.ts": "c56f5f4a5cb0204dcfdd6405f75c5a11fb88b5cad773e637491e33fd6a0eb7eb",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "bd9d1602625a2efbefb780519fe73839feee3aad96a27dbbd9e433e71827657a",
   "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
@@ -526,7 +526,7 @@ describe("daemon MCP operation contracts", () => {
       expect(operation?.query.map(({ name, required }) => ({ name, required }))).toEqual([
         { name: "project", required: true },
         { name: "source", required: true },
-        { name: "trigger", required: true },
+        { name: "trigger", required: false },
       ]);
       expect(operation?.sources).toContain("v2/src/cron-job-editor.ts");
       expect(operation?.responses.map(({ status }) => status)).toContain(422);
@@ -536,6 +536,9 @@ describe("daemon MCP operation contracts", () => {
     expect(read?.body).toBeNull();
     const save = getDaemonOperation("save_cron_job_draft");
     expect(save?.method).toBe("PATCH");
+    expect(save?.body?.fields).toContainEqual(
+      expect.objectContaining({ name: "enabled", type: "boolean", required: false }),
+    );
     const definitions = save?.body?.definitions;
     if (!definitions) throw new Error("Missing editor block contract");
     expect(interfaceFields(definitions, "CronJobEditBlock")).toEqual(
@@ -969,7 +972,28 @@ describe("catalog examples at the real daemon router", () => {
       expect(server.config.projects["test"]).not.toEqual(loadedBefore);
       expect(server.config.projects["test"]?.sources["nightly"]).toMatchObject({
         schedule: "0 1 1 1 *",
+        enabled: true,
       });
+      const sourceQuery = { project: "test", source: "nightly" };
+      const sourceResponse = await request("get_cron_job_draft", undefined, {}, sourceQuery);
+      expect(sourceResponse.status).toBe(200);
+      const sourceDraft = (await sourceResponse.json()) as CronJobEditDraft;
+      expect(sourceDraft).toMatchObject({ enabled: true, blocks: [], sourceTriggerIds: ["audit"] });
+      expect(sourceDraft).not.toHaveProperty("triggerId");
+      const pause = await request(
+        "save_cron_job_draft",
+        {
+          revision: sourceDraft.revision,
+          schedule: sourceDraft.schedule,
+          blocks: [],
+          enabled: false,
+        },
+        {},
+        sourceQuery,
+      );
+      expect(pause.status).toBe(200);
+      expect(await pause.json()).toMatchObject({ enabled: false, activation: "applied" });
+      expect(server.config.projects["test"]?.sources["nightly"]).toMatchObject({ enabled: false });
       expect(await (await request("list_sessions")).json()).toEqual(sessionsBefore);
     } finally {
       await server.stop();
