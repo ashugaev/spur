@@ -313,7 +313,8 @@ async function shouldClaimWorkItemSpawn(
   if (existing?.state === "running") {
     try {
       const session = await service.get(existing.sessionId);
-      if (session.status === "completed") {
+      // Under retry a completed owner is one finished desk member; see seeding below.
+      if (session.status === "completed" && existing.retryAt === undefined) {
         recordWorkItemLifecycle(dataDir, projectId, sourceId, {
           ...existing,
           state: "completed",
@@ -356,6 +357,7 @@ async function shouldClaimWorkItemSpawn(
   // whoever spawned it. Only this trigger's own partial desk under retry is
   // completed, by its missing blocks.
   const live: { record: SessionRecord; view: SessionView }[] = [];
+  const completed: SessionRecord[] = [];
   for (const record of sessionsBoundToPr(dataDir, projectId, workItemData)) {
     let view: SessionView;
     try {
@@ -370,9 +372,18 @@ async function shouldClaimWorkItemSpawn(
         error: message,
       };
     }
-    if (!sessionAllowsWorkItemReplacement(view) && view.status !== "completed")
-      live.push({ record, view });
+    if (view.status === "completed") completed.push(record);
+    else if (!sessionAllowsWorkItemReplacement(view)) live.push({ record, view });
   }
+  const ownBlock = (record: SessionRecord): number | undefined => {
+    const birth = parseTriggerBirth(record.triggerBirthKey);
+    return birth?.projectId === projectId &&
+      birth.sourceId === sourceId &&
+      birth.triggerId === triggerId &&
+      birth.blockIndex < blockCount
+      ? birth.blockIndex
+      : undefined;
+  };
   const seed = new Map<number, string>();
   let anchorSessionId: string | undefined;
   const firstLive = live[0];
@@ -384,32 +395,60 @@ async function shouldClaimWorkItemSpawn(
     };
     if (existing?.retryAt === undefined) return deskActive;
     for (const { record } of live) {
-      const birth = parseTriggerBirth(record.triggerBirthKey);
-      if (
-        birth?.projectId !== projectId ||
-        birth.sourceId !== sourceId ||
-        birth.triggerId !== triggerId ||
-        birth.blockIndex >= blockCount ||
-        seed.has(birth.blockIndex)
-      ) {
+      const block = ownBlock(record);
+      if (block === undefined || seed.has(block)) {
         dropWorkItemRetry(dataDir, projectId, sourceId, existing);
         return deskActive;
       }
-      seed.set(birth.blockIndex, record.id);
+      seed.set(block, record.id);
     }
-    if (deskGroup) {
-      const roots = live.filter(({ record }) => workspaceIdOf(record) === record.id);
-      const root = roots.length === 1 ? roots[0] : undefined;
-      if (!root || live.some(({ record }) => workspaceIdOf(record) !== root.record.id)) {
-        dropWorkItemRetry(dataDir, projectId, sourceId, existing);
-        return deskActive;
-      }
-      if (root.view.status !== "running" || !root.view.workspaceExists)
+  }
+  if (existing?.retryAt !== undefined) {
+    // A completed own member satisfies its block: seeded, never respawned, never the anchor.
+    const seededCompleted: SessionRecord[] = [];
+    for (const record of completed) {
+      const block = ownBlock(record);
+      if (block === undefined || seed.has(block)) continue;
+      seed.set(block, record.id);
+      seededCompleted.push(record);
+    }
+    const roots = live.filter(({ record }) => workspaceIdOf(record) === record.id);
+    // Nothing missing: stop retrying; the record follows a live member, else is completed.
+    const liveOwner = (roots[0] ?? firstLive)?.record.id;
+    const owner = liveOwner ?? seededCompleted[0]?.id;
+    if (seed.size === blockCount && owner !== undefined) {
+      const { retryAt: _retryAt, ...rest } = existing;
+      recordWorkItemLifecycle(
+        dataDir,
+        projectId,
+        sourceId,
+        liveOwner !== undefined
+          ? { ...rest, state: "running", sessionId: owner }
+          : {
+              ...rest,
+              state: "completed",
+              sessionId: owner,
+              completedAt: new Date().toISOString(),
+            },
+      );
+      return { kind: "suppressed", reason: "owner_completed", ownerSessionId: owner };
+    }
+    if (deskGroup && seed.size > 0) {
+      const root = roots[0];
+      if (!root || root.view.status !== "running" || !root.view.workspaceExists)
         return {
           kind: "suppressed",
           reason: "desk_anchor_not_ready",
-          ownerSessionId: root.record.id,
+          ...(root ? { ownerSessionId: root.record.id } : {}),
         };
+      if (
+        roots.length > 1 ||
+        live.some(({ record }) => workspaceIdOf(record) !== root.record.id) ||
+        seededCompleted.some((record) => workspaceIdOf(record) !== root.record.id)
+      ) {
+        dropWorkItemRetry(dataDir, projectId, sourceId, existing);
+        return { kind: "suppressed", reason: "desk_active", ownerSessionId: root.record.id };
+      }
       anchorSessionId = root.record.id;
     }
   }

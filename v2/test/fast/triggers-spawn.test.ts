@@ -799,7 +799,7 @@ function workItemFixture(blocks = [{ prompt: "anchor {{url}}" }, { prompt: "sibl
     });
   };
   const events = (name: string) => {
-    let raw = "";
+    let raw: string;
     try {
       raw = readFileSync(eventLogPath(f.dataDir), "utf8");
     } catch {
@@ -1245,6 +1245,79 @@ describe("work-item desk intake", () => {
       await controller.stop();
     }
   });
+
+  it("retries the missing member when the lifecycle owner is a completed sibling", async () => {
+    const f = workItemFixture([
+      { prompt: "anchor {{url}}" },
+      { prompt: "sibling" },
+      { prompt: "third" },
+    ]);
+    f.session("test-a", 0);
+    f.session("test-b", 1, { workspaceId: "test-a" });
+    f.views.set("test-a", {
+      id: "test-a",
+      status: "running",
+      state: "working",
+      workspaceExists: true,
+    });
+    f.views.set("test-b", { id: "test-b", status: "completed", state: "completed" });
+    f.setRecord({
+      state: "running",
+      sessionId: "test-b",
+      retryAt: new Date(Date.now() - 1).toISOString(),
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.poll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({
+        prompt: "third",
+        reuseWorkspaceSessionId: "test-a",
+      });
+      expect(f.record()).toMatchObject({ state: "running", attempts: 1 });
+      expect(f.record()?.retryAt).toBeUndefined();
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it.each([
+    { root: "running", expected: { state: "running", sessionId: "test-a" } },
+    { root: "completed", expected: { state: "completed", sessionId: "test-a" } },
+  ] as const)(
+    "spawns nothing when every member is live or completed (root $root)",
+    async ({ root, expected }) => {
+      const f = workItemFixture();
+      f.session("test-a", 0);
+      f.session("test-b", 1, { workspaceId: "test-a" });
+      f.views.set(
+        "test-a",
+        root === "running"
+          ? { id: "test-a", status: "running", state: "working", workspaceExists: true }
+          : { id: "test-a", status: "completed", state: "completed" },
+      );
+      f.views.set("test-b", { id: "test-b", status: "completed", state: "completed" });
+      f.setRecord({
+        state: "running",
+        sessionId: "test-b",
+        retryAt: new Date(Date.now() - 1).toISOString(),
+      });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).not.toHaveBeenCalled();
+        expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({
+          reason: "owner_completed",
+        });
+        expect(f.record()).toMatchObject(expected);
+        expect(f.record()?.retryAt).toBeUndefined();
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
 
   it("a dead seeded root fails only the missing block and finalize writes retryAt", async () => {
     const f = workItemFixture();
