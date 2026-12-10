@@ -1532,14 +1532,10 @@ type SessionServiceInternals = {
   paneGenerationMatches(session: SessionRecord, expected: unknown): Promise<boolean>;
   retainLaunchedError(session: SessionRecord, error: unknown): Promise<SessionRecord>;
   sendAgentMessage(
-    session: {
-      id: string;
-      tmuxSession: string;
-      agent: "claude" | "codex" | "cursor";
-      launchCommand: string;
-      worktreePath: string;
-      agentSessionId?: string;
-    },
+    session: Pick<
+      SessionRecord,
+      "id" | "tmuxSession" | "agent" | "launchCommand" | "worktreePath" | "agentSessionId"
+    >,
     message: string,
     options?: { interrupt?: boolean; freshLaunch?: boolean; interactive?: boolean },
   ): Promise<AgentSendOutcome>;
@@ -1567,12 +1563,6 @@ type SessionServiceInternals = {
   claudeCompactingOverrides: Map<string, number>;
   cursorPaneReadyOverrides: Map<string, number>;
   lastClassifiedLogStates: Map<string, SessionState>;
-  retainDetectionError(
-    session: SessionRecord,
-    diagnostic: string,
-    errorSource: "runtime_probe" | "other",
-    probeRevision: number,
-  ): SessionRecord;
   logProbeUnresponsive(session: SessionRecord, message: string): void;
   probeUnresponsiveLogs: Map<string, unknown>;
   paneWriteLocks: Map<string, Promise<void>>;
@@ -1637,6 +1627,28 @@ type SessionServiceInternals = {
   requeueTypedMessageAtHead(sessionId: string, message: string): void;
   withPaneWriteLock<T>(paneKey: string, task: () => Promise<T>): Promise<T>;
   lifecycle: SessionLifecycleRegister;
+  runtimeProbeStreaks: Map<
+    string,
+    {
+      tmuxSession: string;
+      agentLaunchId: string | undefined;
+      since: number;
+      failures: number;
+      nextProbeAt: number;
+      timedOut: boolean;
+      diagnostic: string | undefined;
+      enteredEventAt?: number;
+      episodeLogged: boolean;
+      persistentLogged: boolean;
+      readout: boolean;
+    }
+  >;
+  retainDetectionError(
+    session: SessionRecord,
+    failure: { diagnostic: string; timedOut: boolean; counted?: boolean },
+    errorSource: "runtime_probe" | "other",
+    probeRevision: number,
+  ): SessionRecord;
 };
 
 function sessionServiceInternals(service: unknown): SessionServiceInternals {
