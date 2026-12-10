@@ -10343,3 +10343,83 @@ describe("SessionDetail snippets", () => {
     await waitFor(() => expect(removed).toEqual([prompt]));
   });
 });
+
+describe("SessionDetail usage limit override", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    pushMock.mockReset();
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/sessions/api-a1");
+  });
+
+  function mockFetch(
+    action: "send" | "restore",
+    session: ReturnType<typeof sessionFixture>,
+    refusal: Record<string, unknown>,
+  ) {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1") {
+        return new Response(JSON.stringify(session), { status: 200 });
+      }
+      if (url === "/api/sessions/api-a1/conversation") {
+        return new Response(JSON.stringify(conversationFixture()), { status: 200 });
+      }
+      if (url === "/api/runtime/voice") {
+        return new Response(JSON.stringify({ available: false, modelPath: "" }), { status: 200 });
+      }
+      if (url === `/api/sessions/api-a1/${action}` && init?.method === "POST") {
+        const body = init.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        bodies.push(body);
+        return body.forceQuota === true
+          ? new Response(JSON.stringify(session), { status: 200 })
+          : new Response(JSON.stringify(refusal), { status: 409 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    return bodies;
+  }
+
+  it("opens the usage limit dialog on a refused send and retries with forceQuota", async () => {
+    const bodies = mockFetch("send", sessionFixture(), {
+      code: "session_rate_limited",
+      error: "Session api-a1 is rate limited",
+      sessionId: "api-a1",
+      resetAt: null,
+    });
+    render(<SessionDetail sessionId="api-a1" />);
+    fireEvent.change(await screen.findByPlaceholderText(/^Message\.\.\./), {
+      target: { value: "continue" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+    const dialog = await screen.findByRole("dialog", { name: "Usage limit" });
+    expect(dialog).toHaveTextContent("Session api-a1 is rate limited");
+    fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Usage limit" })).not.toBeInTheDocument(),
+    );
+    expect(bodies.at(-1)).toMatchObject({ message: "continue", forceQuota: true });
+    expect(bodies[0]).not.toHaveProperty("forceQuota");
+  });
+
+  it("cancels the restore dialog without a second request", async () => {
+    const bodies = mockFetch(
+      "restore",
+      sessionFixture({ status: "stopped", state: "stopped", runtimeAlive: false }),
+      {
+        code: "account_cooldown",
+        error: "no account is ready outside the shared cooldown",
+        provider: "claude",
+        cooldownUntil: null,
+      },
+    );
+    render(<SessionDetail sessionId="api-a1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Restore" }));
+    await screen.findByRole("dialog", { name: "Usage limit" });
+    expect(screen.getByRole("button", { name: "Restore anyway" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Usage limit" })).not.toBeInTheDocument();
+    expect(bodies).toHaveLength(1);
+  });
+});

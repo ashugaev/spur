@@ -156,7 +156,7 @@ test.describe("Agent accounts menu", () => {
     await expect(popover.getByTestId("auth-section-claude")).toBeVisible();
   });
 
-  test("shows identity per account without quota", async ({ page }) => {
+  test("shows identity per account with percent left on the plan line", async ({ page }) => {
     await mockSessions(page, []);
     await mockAccounts(page);
     await page.goto("/");
@@ -165,10 +165,16 @@ test.describe("Agent accounts menu", () => {
     const work = page.getByTestId("auth-account-claude-work");
     await expect(work.getByText("alek@x.com")).toBeVisible();
     await expect(work.getByText("Intelas")).toBeVisible();
-    await expect(work.getByText("62% left")).toHaveCount(0);
+    await expect(page.getByTestId("auth-account-meta-claude-work")).toHaveText("Intelas·62% left");
+    await expect(page.getByTestId("auth-account-quota-claude-work")).toHaveAttribute(
+      "title",
+      /^5h 62% left · resets /,
+    );
     await expect(work.getByRole("img", { name: "In use" })).toBeVisible();
     const home = page.getByTestId("auth-account-claude-home");
-    await expect(home.getByText(/% left|resets/)).toHaveCount(0);
+    await expect(home.getByText("0% left")).toBeVisible();
+    await expect(home.getByText(/resets|until/)).toHaveCount(0);
+    await expect(home.getByRole("button", { name: /Clear/ })).toHaveCount(0);
     const signIn = page.getByRole("button", { name: "Sign in New Codex account" });
     await expect(signIn).toHaveClass(/bg-\[var\(--color-accent\)\]/);
     await expect(signIn).toHaveClass(/text-\[var\(--color-text-inverse\)\]/);

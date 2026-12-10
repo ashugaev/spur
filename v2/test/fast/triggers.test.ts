@@ -1658,7 +1658,7 @@ describe("startConfiguredTriggers", () => {
           await import("../../src/session-service.js");
         const error =
           reason === "rate_limit"
-            ? new SessionRateLimitedError("limited")
+            ? new SessionRateLimitedError("limited", "demo-1")
             : reason === "launch_pending"
               ? new LaunchPromptPendingError("Submit pending", "2026-03-18T10:04:00.000Z")
               : reason === "general"
@@ -5002,22 +5002,13 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
-  it("delivers a previously-queued send trigger once the session leaves rate_limited", async () => {
-    const getMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        id: "api-1",
-        status: "running",
-        state: "rate_limited",
-        workspaceExists: true,
-      })
-      .mockResolvedValue({
-        id: "api-1",
-        status: "running",
-        state: "waiting",
-        lastActivityAt: staleActivity(),
-        workspaceExists: true,
-      });
+  it("delivers a quota-held trigger on the next drain after the session recovers", async () => {
+    const getMock = vi.fn().mockResolvedValue({
+      id: "api-1",
+      status: "running",
+      state: "rate_limited",
+      workspaceExists: true,
+    });
     const deliverMock = vi.fn().mockResolvedValue(undefined);
     readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
     const { startConfiguredTriggers } = await loadTriggersModule();
@@ -5036,16 +5027,17 @@ describe("startConfiguredTriggers", () => {
 
     try {
       bus.emit(githubEvent());
-      await Promise.resolve();
+      await advanceSendWindow();
       expect(deliverMock).not.toHaveBeenCalled();
 
-      const readsBeforeNudge = getMock.mock.calls.length;
-      controller.nudgeSession("api-1");
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getMock.mock.calls.length).toBeGreaterThan(readsBeforeNudge);
-
-      await advanceSendWindow();
-
+      getMock.mockResolvedValue({
+        id: "api-1",
+        status: "running",
+        state: "waiting",
+        lastActivityAt: staleActivity(),
+        workspaceExists: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
       expect(deliverMock).toHaveBeenCalledOnce();
       expect(deliverMock).toHaveBeenCalledWith(
         "api-1",
@@ -7150,7 +7142,9 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValue(new SessionRateLimitedError("rate limited", "demo-1"));
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,
@@ -7194,7 +7188,9 @@ describe("startConfiguredTriggers", () => {
     // Import after loadTriggersModule()'s vi.resetModules() so this resolves to the same
     // session-service.js module instance triggers.ts uses internally for the instanceof check.
     const { SessionRateLimitedError } = await import("../../src/session-service.js");
-    const deliverMock = vi.fn().mockRejectedValue(new SessionRateLimitedError("rate limited"));
+    const deliverMock = vi
+      .fn()
+      .mockRejectedValue(new SessionRateLimitedError("rate limited", "demo-1"));
     const bus = new EventBus();
     const controller = startConfiguredTriggers({
       config: config() as never,

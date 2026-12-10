@@ -104,6 +104,7 @@ func run(ctx context.Context, cancel context.CancelFunc, dir string, input io.Re
 	started := make(chan struct{}, 1)
 	service, err := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(cfgPath).WithCoreAuthManager(manager).
 		WithAuthManager(sdkauth.NewManager(store, sdkauth.NewClaudeAuthenticator(), sdkauth.NewCodexAuthenticator())).
+		WithResultPolicy(coreauth.ResultPolicyFunc(applySharedQuotaPolicy)).
 		WithServerOptions(sdkapi.WithMiddleware(r.middleware(probeKey))).
 		WithHooks(cliproxy.Hooks{OnAfterStart: func(*cliproxy.Service) { started <- struct{}{} }}).Build()
 	if err != nil {

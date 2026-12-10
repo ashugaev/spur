@@ -14,6 +14,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 )
 
 const requestHeader = "X-Spur-Auth-Request"
@@ -25,6 +27,8 @@ type admission struct {
 	DispatchedEpoch  uint64
 	LastAccount      string
 	SelectedAccounts map[string]bool
+	// Selection names the router's latest pick for this request; only that attempt reaches upstream.
+	Selection string
 }
 
 func authFileID(id string) string    { return id + ".json" }
@@ -71,16 +75,36 @@ func (r *router) nextEligibleLocked(p provider, sessionID, exclude string, candi
 	return accounts[0].ID
 }
 
+// cooldownError is a refusal caused by an active quota cooldown; the control reply codes it account_cooldown.
+type cooldownError string
+
+func (e cooldownError) Error() string { return string(e) }
+
+const sharedCooldownRefusal = cooldownError("no account is ready outside the shared cooldown")
+
+// cooledReadyLocked reports whether a ready account of the provider is held only by its cooldown.
+func (r *router) cooledReadyLocked(p provider) bool {
+	for id := range r.accounts {
+		if r.accountReadyLocked(id, p) && r.state.Cooldowns[id].After(time.Now()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	current := b.Session.EffectiveAccountID
 	p := b.Session.Provider
 	auto := b.Session.Mode == "auto"
-	if current == "" || r.removing[current] || r.accounts[current].Provider != p || r.readyAccount == nil || !r.readyAccount(current, p) {
+	if !r.accountReadyLocked(current, p) {
 		if !auto {
 			return errors.New("selected account requires sign in")
 		}
 		// Auto leaves an account that needs sign-in without spending quota budget.
 		next := r.nextEligibleLocked(p, b.Session.SessionID, current, candidates)
+		if next == "" && r.cooledReadyLocked(p) {
+			return sharedCooldownRefusal
+		}
 		if next == "" {
 			return errors.New("no account is ready; sign in to an account")
 		}
@@ -96,9 +120,15 @@ func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	}
 	// Auto treats an account the SDK withheld from candidates as cooling.
 	if !auto || !r.pools[p].AutoRotate || b.Episode.Rotations >= r.policy.MaxRotationsPerEpisode {
+		if cooled {
+			return cooldownError("account quota exhausted; rotation unavailable")
+		}
 		return errors.New("account quota exhausted; rotation unavailable")
 	}
 	next := r.nextEligibleLocked(p, b.Session.SessionID, current, candidates)
+	if next == "" && cooled {
+		return sharedCooldownRefusal
+	}
 	if next == "" {
 		return errors.New("no account is ready outside the shared cooldown")
 	}
@@ -176,11 +206,49 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 	a.DispatchedEpoch = a.Binding.Episode.Epoch
 	for _, auth := range auths {
 		if auth.ID == authFileID(a.LastAccount) {
+			selection, err := randomKey()
+			if err != nil {
+				return nil, err
+			}
+			// The SDK clears the selection ID before every pick and binds it to the attempt's context.
+			opts.Metadata[coreexecutor.SelectionIDMetadataKey] = selection
+			a.Selection = selection
 			return auth, nil
 		}
 	}
 	return nil, errors.New("selected account unavailable")
 }
+
+// selectionGuard refuses an upstream request of an attempt the router did not pick. The service
+// swaps in its own selector on a config apply that changes routing, the first apply included, so a
+// request admitted before the swap can be picked by that selector; such an attempt carries no
+// selection of its admission and never leaves the process.
+type selectionGuard struct {
+	r         *router
+	requestID string
+	next      http.RoundTripper
+}
+
+func (g selectionGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	g.r.mu.Lock()
+	a := g.r.requests[g.requestID]
+	picked := a != nil && a.Selection != "" && a.Selection == coreusage.SelectionIDFromContext(req.Context())
+	g.r.mu.Unlock()
+	if !picked {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, unroutedError{}
+	}
+	return g.next.RoundTrip(req)
+}
+
+type unroutedError struct{}
+
+func (unroutedError) Error() string { return "request was not routed by the account router" }
+
+// IsRequestScoped keeps the SDK from retrying on, or cooling, the account another selector chose.
+func (unroutedError) IsRequestScoped() bool { return true }
 
 func (r *router) OnAuthRegistered(ctx context.Context, auth *coreauth.Auth) { r.observeAuth(ctx, auth) }
 func (r *router) OnAuthUpdated(ctx context.Context, auth *coreauth.Auth)    { r.observeAuth(ctx, auth) }
@@ -249,6 +317,21 @@ func (r *router) projectionDone(id string) bool {
 	return false
 }
 
+func sharedQuotaRefusal(result coreauth.Result) bool {
+	return !result.SkipQuotaObservation && result.Error != nil &&
+		result.Error.HTTPStatus == http.StatusTooManyRequests && result.Error.Code != coreauth.ErrorCodeTransientRateLimit
+}
+
+// Spur persists shared account cooldowns. Keep the SDK from also excluding those accounts
+// through a separate credential or model cooldown.
+func applySharedQuotaPolicy(_ context.Context, result coreauth.Result) coreauth.Result {
+	if sharedQuotaRefusal(result) {
+		quotaError := *result.Error
+		result.Error = quotaError.MarkRequestScoped()
+	}
+	return result
+}
+
 func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 	if result.SkipQuotaObservation {
 		return
@@ -260,9 +343,8 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		requestID = result.Options.Headers.Get(requestHeader)
 	}
 	a := r.requests[requestID]
-	quota := result.Error != nil && result.Error.HTTPStatus == http.StatusTooManyRequests && result.Error.Code != coreauth.ErrorCodeTransientRateLimit
 	changed := false
-	if quota {
+	if sharedQuotaRefusal(result) {
 		duration := time.Duration(r.policy.CooldownMinutes) * time.Minute
 		if result.RetryAfter != nil && *result.RetryAfter > 0 {
 			duration = *result.RetryAfter
@@ -314,6 +396,10 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		if token == "" {
 			token = c.GetHeader("X-Api-Key")
 		}
+		// Admission takes the selector slot back from a selector the service installed.
+		if r.manager != nil && r.manager.Selector() != r {
+			r.manager.SetSelector(r)
+		}
 		r.mu.Lock()
 		var sessionID string
 		for id, b := range r.state.Sessions {
@@ -337,6 +423,9 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		}
 		if err := r.rotateLocked(&b, nil); err != nil {
 			until := r.state.Cooldowns[b.Session.EffectiveAccountID]
+			if until.After(time.Now()) {
+				r.noteCooldownBlockedLocked(b.Session.EffectiveAccountID)
+			}
 			r.mu.Unlock()
 			if until.After(time.Now()) {
 				c.Header("Retry-After", until.UTC().Format(http.TimeFormat))
@@ -365,6 +454,9 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		c.Request.Header.Del("Authorization")
 		c.Request.Header.Del("X-Api-Key")
 		c.Request.Header.Set(requestHeader, requestID)
+		c.Request = c.Request.WithContext(httptransport.WithDecorator(c.Request.Context(), func(next http.RoundTripper) http.RoundTripper {
+			return selectionGuard{r: r, requestID: requestID, next: next}
+		}))
 		c.Writer = &strippingWriter{ResponseWriter: c.Writer}
 		c.Next()
 	}

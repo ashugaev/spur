@@ -30,6 +30,7 @@ import type * as agentsIndexModule from "../../src/agents/index.js";
 import type * as claudeModule from "../../src/agents/claude.js";
 import type * as codexModule from "../../src/agents/codex.js";
 import type * as authAccountsModule from "../../src/auth-accounts.js";
+import type * as authLeaseModule from "../../src/auth-lease.js";
 import type { AuthAccountsState } from "../../src/auth-accounts.js";
 import type { AuthRegistration, AuthRotation } from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
@@ -338,6 +339,7 @@ const getSidecarTmuxPresenceMock = vi.fn(
 );
 const waitForTmuxReadyMock: Mock = vi.fn();
 const createWorktreeMock: Mock = vi.fn();
+const branchStatusMock: Mock = vi.fn();
 const findWorktreePathForBranchMock: Mock = vi.fn();
 const hasUncommittedChangesMock: Mock = vi.fn();
 const isGitWorktreeMock: Mock = vi.fn();
@@ -376,6 +378,7 @@ const setSharedMemoryMock: Mock = vi.fn();
 const removeSharedMemoryMock: Mock = vi.fn();
 const withSharedMemoryInstructionsMock: Mock = vi.fn();
 const runSpawnPreflightMock: Mock = vi.fn();
+class MockPreflightQuotaError extends Error {}
 class MockPreflightBranchValidationError extends Error {
   constructor(
     readonly branch: string,
@@ -407,7 +410,6 @@ const authAccountsRecordIdentitiesMock: Mock = vi.fn();
 const authProxyConfigureMock: Mock = vi.fn();
 const authProxyGetStateMock: Mock = vi.fn();
 const authProxyGetUsageMock: Mock = vi.fn();
-const authProxyClearCooldownMock: Mock = vi.fn();
 const authProxySetApiKeyMock: Mock = vi.fn();
 const authProxyRegisterSessionMock: Mock = vi.fn();
 const authProxySwitchSessionMock: Mock = vi.fn();
@@ -419,6 +421,12 @@ const authProxyLoginStatusMock: Mock = vi.fn();
 const authProxyCancelLoginMock: Mock = vi.fn();
 const authProxyRemoveAccountMock: Mock = vi.fn();
 const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
+const authProxyClearCooldownMock: Mock = vi.fn();
+const authProxyCooldownBlockedHandler: { current?: (accountId: string) => void } = {};
+const authLeaseConstructorMock: Mock = vi.fn();
+const authLeaseRegisterMock: Mock = vi.fn();
+const authLeaseRevokeMock: Mock = vi.fn();
+const ownerAliveMock: Mock = vi.fn();
 
 interface TestAccount {
   id: string;
@@ -469,7 +477,6 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
   authAccountsRecordIdentitiesMock.mockReset();
   authProxyConfigureMock.mockReset().mockResolvedValue(undefined);
   authProxyGetUsageMock.mockReset().mockResolvedValue([]);
-  authProxyClearCooldownMock.mockReset().mockResolvedValue(false);
   authProxySetApiKeyMock.mockReset();
   authProxyGetStateMock.mockReset().mockImplementation(async () => ({
     accounts: accounts().map(({ id, authenticated }) => ({
@@ -510,6 +517,23 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
     .mockReset()
     .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
   authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue({ cleared: false, active: false });
+  authLeaseConstructorMock.mockReset();
+  authLeaseRegisterMock.mockReset().mockImplementation(
+    async (sessionId: string): Promise<AuthRegistration> => ({
+      sessionId,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "host-primary",
+      generation: 1,
+      endpoint: "http://127.0.0.1:9911",
+      token: "lease-routing-key",
+      leaseUrl: "http://127.0.0.1:4320",
+    }),
+  );
+  authLeaseRevokeMock.mockReset().mockResolvedValue(undefined);
+  ownerAliveMock.mockReset().mockResolvedValue("alive");
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -524,7 +548,7 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
+const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
 let TEST_HOME = join(TEST_DATA_DIR, "home");
@@ -632,6 +656,22 @@ vi.mock("../../src/claude-accounts.js", () => ({
   sessionClaudeHome: (sessionToolDir: string) => `${sessionToolDir}/claude-home`,
 }));
 
+vi.mock("../../src/auth-lease.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof authLeaseModule>()),
+  ownerAlive: ownerAliveMock,
+  AuthLease: class {
+    constructor(
+      readonly leaseUrl: string,
+      ...rest: unknown[]
+    ) {
+      authLeaseConstructorMock(leaseUrl, ...rest);
+    }
+    leaseIdFor = (sessionId: string) => `lease_${sessionId}`;
+    register = authLeaseRegisterMock;
+    revoke = authLeaseRevokeMock;
+  },
+}));
+
 vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
   ...(await importOriginal<typeof authAccountsModule>()),
   AuthAccounts: class {
@@ -651,13 +691,15 @@ vi.mock("../../src/auth-proxy.js", () => ({
       _configuration: unknown,
       _binaryPath: unknown,
       onRotated: (rotation: AuthRotation) => void,
+      onCooldownBlocked: (accountId: string) => void,
     ) {
       authProxyRotationHandler.current = onRotated;
+      authProxyCooldownBlockedHandler.current = onCooldownBlocked;
     }
+    clearCooldown = authProxyClearCooldownMock;
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
-    clearCooldown = authProxyClearCooldownMock;
     setApiKey = authProxySetApiKeyMock;
     registerSession = authProxyRegisterSessionMock;
     switchSession = authProxySwitchSessionMock;
@@ -771,6 +813,7 @@ vi.mock("../../src/config.js", () => ({
 
 vi.mock("../../src/preflight.js", () => ({
   PreflightBranchValidationError: MockPreflightBranchValidationError,
+  PreflightQuotaError: MockPreflightQuotaError,
   runSpawnPreflight: runSpawnPreflightMock,
 }));
 
@@ -1184,6 +1227,7 @@ vi.mock("../../src/shared-memory.js", async (importOriginal) => {
 
 vi.mock("../../src/workspace.js", () => ({
   branchRefsExist: branchRefsExistMock,
+  branchStatus: branchStatusMock,
   createWorktree: createWorktreeMock,
   findWorktreePathForBranch: findWorktreePathForBranchMock,
   hasUncommittedChanges: hasUncommittedChangesMock,
@@ -2050,6 +2094,9 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   waitForTmuxReadyMock.mockReset().mockResolvedValue(undefined);
   createWorktreeMock.mockReset().mockResolvedValue("/tmp/spur-worktrees/api/api-1");
   branchRefsExistMock.mockReset().mockResolvedValue({ exists: true, remote: true });
+  branchStatusMock
+    .mockReset()
+    .mockResolvedValue({ exists: false, remote: false, checkedOutAt: null });
   findWorktreePathForBranchMock.mockReset().mockResolvedValue(null);
   hasUncommittedChangesMock.mockReset().mockResolvedValue(false);
   hasUnpushedCommitsMock.mockReset().mockResolvedValue(false);
@@ -2399,6 +2446,7 @@ export {
   getSidecarTmuxPresenceMock,
   waitForTmuxReadyMock,
   createWorktreeMock,
+  branchStatusMock,
   findWorktreePathForBranchMock,
   hasUncommittedChangesMock,
   isGitWorktreeMock,
@@ -2435,6 +2483,7 @@ export {
   withSharedMemoryInstructionsMock,
   runSpawnPreflightMock,
   MockPreflightBranchValidationError,
+  MockPreflightQuotaError,
   logSpurEventMock,
   flushEventLogCollapseMock,
   tryRotateMock,
@@ -2454,7 +2503,6 @@ export {
   authAccountsRecordIdentitiesMock,
   authProxyGetStateMock,
   authProxyGetUsageMock,
-  authProxyClearCooldownMock,
   authProxySetApiKeyMock,
   authProxyRegisterSessionMock,
   authProxySwitchSessionMock,
@@ -2466,6 +2514,12 @@ export {
   authProxyCancelLoginMock,
   authProxyRemoveAccountMock,
   authProxyRotationHandler,
+  authProxyClearCooldownMock,
+  authProxyCooldownBlockedHandler,
+  authLeaseConstructorMock,
+  authLeaseRegisterMock,
+  authLeaseRevokeMock,
+  ownerAliveMock,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,

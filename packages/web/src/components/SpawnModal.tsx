@@ -10,7 +10,7 @@ import { IconCloseButton } from "@/components/IconCloseButton";
 import { InputHistoryButton } from "@/components/InputHistory";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
-import { INPUT_CLASS } from "@/design/classes";
+import { DANGER_BUTTON_CLASS, INPUT_CLASS } from "@/design/classes";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 import type { AgentName } from "@/lib/agents";
@@ -114,7 +114,12 @@ interface SpawnModalProps {
   submitBusyAriaLabel: string;
   submitDisabled: boolean;
   showCancel: boolean;
-  error?: { message: string; onDismiss: () => void };
+  error?: {
+    message: string;
+    onDismiss: () => void;
+    /** Retry past the error, e.g. "Create anyway" on a usage-limit refusal. */
+    action?: { label: string; onClick: () => void; busy: boolean };
+  };
   // Agent
   agent: AgentName;
   onAgentChange: (next: AgentName) => void;
@@ -470,7 +475,23 @@ export function SpawnModal({
             role="alert"
           >
             <span className="min-w-0 flex-1 break-words">{error.message}</span>
-            <IconCloseButton label="Dismiss spawn error" onClick={error.onDismiss} />
+            {error.action ? (
+              <button
+                aria-busy={error.action.busy || undefined}
+                aria-label={error.action.busy ? error.action.label : undefined}
+                className={`${DANGER_BUTTON_CLASS} shrink-0`}
+                disabled={submitting}
+                onClick={error.action.onClick}
+                type="button"
+              >
+                <BusyContent busy={error.action.busy}>{error.action.label}</BusyContent>
+              </button>
+            ) : null}
+            <IconCloseButton
+              disabled={submitting}
+              label="Dismiss spawn error"
+              onClick={error.onDismiss}
+            />
           </div>
         ) : null}
         <div className="mt-3 flex shrink-0 items-center justify-between">
