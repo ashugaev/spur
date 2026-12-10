@@ -908,6 +908,25 @@ describe("telegram source state", () => {
     expect(stored.filter((entry) => entry.offerId === "plain-499")).toHaveLength(2);
   });
 
+  it("keeps the newest plain offer that alone crosses the cap over request-bound ones", async () => {
+    const dataDir = await newDataDir();
+    for (let index = 0; index < 333; index += 1) {
+      writeTelegramOffer(dataDir, "api", "tg", consentOffer(`consent-${index}`, `c${index}`));
+    }
+    writeTelegramOffer(
+      dataDir,
+      "api",
+      "tg",
+      ["a", "b", "c"].map((suffix) => choice({ token: `last-${suffix}`, offerId: "offer-last" })),
+    );
+
+    const stored = readTelegramChoices(dataDir, "api", "tg");
+    expect(stored.length).toBeLessThanOrEqual(1000);
+    expect(stored.filter((entry) => entry.offerId === "offer-last")).toHaveLength(3);
+    expect(stored.some((entry) => entry.offerId === "consent-0")).toBe(false);
+    expect(stored.filter((entry) => entry.offerId === "consent-1")).toHaveLength(3);
+  });
+
   it("evicts request-bound offers only once no plain offer remains, never the newest", async () => {
     const dataDir = await newDataDir();
     for (let index = 0; index < 334; index += 1) {
