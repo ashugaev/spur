@@ -5752,6 +5752,15 @@ function mockTranscribeFetch(text: string): ReturnType<typeof vi.fn> {
   });
 }
 
+/** Steps fake setTimeout through retry backoff until `done` holds or 20s pass. */
+async function advanceUntil(done: () => boolean): Promise<void> {
+  for (let step = 0; step < 40 && !done(); step += 1) await vi.advanceTimersByTimeAsync(500);
+}
+
+function repliedWith(mock: { mock: { calls: unknown[][] } }, text: string): boolean {
+  return mock.mock.calls.some((call) => call.some((arg) => String(arg).includes(text)));
+}
+
 describe("telegramSourceModule photo tasks", () => {
   beforeEach(() => {
     botInstances.splice(0);
@@ -5876,9 +5885,10 @@ describe("telegramSourceModule photo tasks", () => {
       await beginWizard(required(bot));
       const photo = telegramPhotoContext({ caption: "do not submit alone" });
       if (failure === "missing-path") photo.getFile.mockResolvedValue({ file_path: "" });
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
       const fetchMock = vi.fn().mockImplementation(async () => {
         if (failure === "network")
-          throw new Error("failed https://api.telegram.org/file/bottoken-123/photo.jpg");
+          throw new TypeError("fetch failed https://api.telegram.org/file/bottoken-123/photo.jpg");
         return new Response(
           failure === "oversize"
             ? new Uint8Array(MAX_ATTACHMENT_BYTES + 1)
@@ -5890,11 +5900,13 @@ describe("telegramSourceModule photo tasks", () => {
       });
       vi.stubGlobal("fetch", fetchMock);
       await required(bot).emitPhoto(photo);
-      await vi.waitFor(() =>
-        expect(photo.reply).toHaveBeenCalledWith(
-          expect.stringContaining("Attachment task failed:"),
-        ),
+      await advanceUntil(() => repliedWith(photo.reply, "Attachment task failed:"));
+      expect(photo.reply).toHaveBeenCalledWith(expect.stringContaining("Attachment task failed:"));
+      expect(fetchMock).toHaveBeenCalledTimes(
+        failure === "network" ? 3 : failure === "missing-path" ? 0 : 1,
       );
+      expect(photo.getFile).toHaveBeenCalledTimes(failure === "network" ? 3 : 1);
+      expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
       expect(spawnSession).not.toHaveBeenCalled();
       expect(emit).not.toHaveBeenCalled();
       expect(JSON.stringify(photo.reply.mock.calls)).not.toContain("token-123");
@@ -6351,6 +6363,7 @@ describe("telegramSourceModule voice notes", () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
@@ -6735,15 +6748,16 @@ describe("telegramSourceModule voice notes", () => {
     if (!bot) throw new Error("missing bot");
     await bot.emitText(telegramContext({ text: "/watch api-1" }));
 
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
+    vi.stubGlobal("fetch", fetchMock);
     const voiceCtx = telegramVoiceContext();
     await bot.emitVoice(voiceCtx);
 
-    await vi.waitFor(() =>
-      expect(voiceCtx.reply).toHaveBeenCalledWith(
-        expect.stringContaining("Attachment task failed: network down"),
-      ),
-    );
+    await advanceUntil(() => repliedWith(voiceCtx.reply, "Attachment task failed"));
+    expect(voiceCtx.reply).toHaveBeenCalledWith("Attachment task failed: fetch failed");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(voiceCtx.getFile).toHaveBeenCalledTimes(3);
     expect(emit).not.toHaveBeenCalled();
     expect(spawnSession).not.toHaveBeenCalled();
   });
@@ -7094,7 +7108,9 @@ describe("telegramSourceModule voice notes", () => {
     if (!bot) throw new Error("missing bot");
     await bot.emitText(telegramContext({ text: "/watch api-1" }));
 
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down token-123")));
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError("fetch failed token-123"));
+    vi.stubGlobal("fetch", fetchMock);
     const voiceCtx = telegramVoiceContext();
     voiceCtx.api.editMessageText.mockRejectedValue(new Error("edit failed"));
     voiceCtx.reply.mockImplementation((text: string) => {
@@ -7109,14 +7125,11 @@ describe("telegramSourceModule voice notes", () => {
     process.once("unhandledRejection", onUnhandled);
     try {
       await bot.emitVoice(voiceCtx);
-      await vi.waitFor(() =>
-        expect(logger.warn).toHaveBeenCalledWith(
-          "[source:api/telegram] telegram attachment notice failed: reply failed <telegram-token>",
-        ),
-      );
+      await advanceUntil(() => repliedWith(logger.warn, "attachment notice failed"));
       await new Promise((resolve) => setImmediate(resolve));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(logger.warn.mock.calls).toEqual([
-        ["[source:api/telegram] telegram attachment failed: network down <telegram-token>"],
+        ["[source:api/telegram] telegram attachment failed: fetch failed <telegram-token>"],
         ["[source:api/telegram] telegram attachment notice failed: reply failed <telegram-token>"],
       ]);
       expect(logger.warn.mock.calls.flat().join("\n")).not.toContain("token-123");
@@ -7232,6 +7245,252 @@ describe("telegramSourceModule voice notes", () => {
 
     expect(emit).not.toHaveBeenCalled();
     expect(spawnSession).not.toHaveBeenCalled();
+  });
+});
+
+describe("telegram voice retry", () => {
+  const OVERSIZE = 6 * 1024 * 1024;
+
+  beforeEach(() => {
+    botInstances.splice(0);
+    runMock.mockReset();
+  });
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  async function boundVoice(overrides: Parameters<typeof startSource>[3] = {}) {
+    const dataDir = await createTempDir("spur-telegram-voice-retry-");
+    tempDirs.push(dataDir);
+    const started = await startSource(dataDir, vi.fn(), vi.fn(), overrides);
+    const bot = required(started.bot);
+    await bot.emitText(telegramContext({ text: "/watch api-1" }));
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    return { ...started, bot, dataDir };
+  }
+
+  /** Routes the file GET to `download` and the Spur web transcribe POST to `transcribe`. */
+  function voiceFetch(transcript = "fix the sidecar") {
+    const download = vi.fn<() => Promise<unknown>>(async () => new Response(new Uint8Array(4)));
+    const transcribe = vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ text: transcript }),
+    }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: unknown) =>
+        String(url).includes("api.telegram.org") ? download() : transcribe(),
+      ),
+    );
+    return { download, transcribe };
+  }
+
+  const transientDownloads: [
+    string,
+    (voice: ReturnType<typeof telegramVoiceContext>, download: Mock) => void,
+  ][] = [
+    [
+      "fetch TypeError",
+      (_voice, download) => download.mockRejectedValueOnce(new TypeError("fetch failed")),
+    ],
+    [
+      "getFile HttpError",
+      (voice) =>
+        (voice.getFile as Mock).mockRejectedValueOnce(
+          new Error("Network request for 'getFile' failed!"),
+        ),
+    ],
+    [
+      "getFile 502",
+      (voice) =>
+        (voice.getFile as Mock).mockRejectedValueOnce(
+          Object.assign(new Error("Bad Gateway"), { error_code: 502 }),
+        ),
+    ],
+    [
+      "getFile 429 retry_after",
+      (voice) =>
+        (voice.getFile as Mock).mockRejectedValueOnce(
+          Object.assign(new Error("Too Many Requests"), {
+            error_code: 429,
+            parameters: { retry_after: 3 },
+          }),
+        ),
+    ],
+    [
+      "file 503",
+      (_voice, download) => download.mockResolvedValueOnce(new Response("", { status: 503 })),
+    ],
+    [
+      "file 429 Retry-After",
+      (_voice, download) =>
+        download.mockResolvedValueOnce(
+          new Response("", { status: 429, headers: { "retry-after": "2" } }),
+        ),
+    ],
+  ];
+
+  it.each(transientDownloads)(
+    "T1/T2: retries a %s download and delivers once without a button",
+    async (_kind, fail) => {
+      const { bot, emit, dataDir } = await boundVoice();
+      const { download } = voiceFetch();
+      const voice = telegramVoiceContext();
+      fail(voice, download);
+      await bot.emitVoice(voice);
+
+      await advanceUntil(() => emit.mock.calls.length > 0);
+      expect(emit).toHaveBeenCalledExactlyOnceWith(
+        "telegram:message",
+        expect.objectContaining({
+          sessionId: "api-1",
+          text: expect.stringContaining("fix the sidecar"),
+        }),
+      );
+      expect(voice.getFile).toHaveBeenCalledTimes(2);
+      expect(voice.api.editMessageText).toHaveBeenCalledWith(-1001, 55, 'Heard: "fix the sidecar"');
+      expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["T3b plain Error", new Error("network down")],
+    ["T3 file 404", new Response("", { status: 404 })],
+    ["getFile 400", Object.assign(new Error("Bad Request"), { error_code: 400 })],
+    [
+      "getFile 429 retry_after 60",
+      Object.assign(new Error("Too Many Requests"), {
+        error_code: 429,
+        parameters: { retry_after: 60 },
+      }),
+    ],
+  ])("%s: one download attempt, nothing delivered", async (kind, failure) => {
+    const { bot, emit, logger } = await boundVoice();
+    const { download } = voiceFetch();
+    const voice = telegramVoiceContext();
+    if (failure instanceof Response) download.mockResolvedValue(failure);
+    else if (kind.startsWith("getFile")) (voice.getFile as Mock).mockRejectedValue(failure);
+    else download.mockRejectedValue(failure);
+    await bot.emitVoice(voice);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(repliedWith(logger.warn, "telegram attachment failed")).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(voice.getFile).toHaveBeenCalledOnce();
+    expect(download).toHaveBeenCalledTimes(kind.startsWith("getFile") ? 0 : 1);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("waits out the Telegram retry_after before the next attempt", async () => {
+    const { bot, emit } = await boundVoice();
+    voiceFetch();
+    const voice = telegramVoiceContext();
+    (voice.getFile as Mock).mockRejectedValueOnce(
+      Object.assign(new Error("Too Many Requests"), {
+        error_code: 429,
+        parameters: { retry_after: 3 },
+      }),
+    );
+    await bot.emitVoice(voice);
+    await advanceUntil(() => voice.getFile.mock.calls.length > 0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(voice.getFile).toHaveBeenCalledOnce();
+    await advanceUntil(() => emit.mock.calls.length > 0);
+    expect(voice.getFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs the undici cause code of a failed download, token redacted", async () => {
+    const { bot, logger } = await boundVoice();
+    const { download } = voiceFetch();
+    download.mockRejectedValue(
+      new TypeError("fetch failed token-123", {
+        cause: Object.assign(new Error("Connect Timeout Error"), {
+          code: "UND_ERR_CONNECT_TIMEOUT",
+        }),
+      }),
+    );
+    await bot.emitVoice(telegramVoiceContext());
+
+    await advanceUntil(() => repliedWith(logger.warn, "telegram attachment failed"));
+    expect(download).toHaveBeenCalledTimes(3);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "[source:api/telegram] telegram attachment failed: fetch failed <telegram-token> (cause UND_ERR_CONNECT_TIMEOUT)",
+    );
+  });
+
+  it("T4: retries a transcription whose Spur web fetch rejects, then delivers", async () => {
+    const { bot, emit } = await boundVoice();
+    const { transcribe } = voiceFetch();
+    transcribe.mockRejectedValueOnce(new TypeError("fetch failed"));
+    const voice = telegramVoiceContext();
+    await bot.emitVoice(voice);
+
+    await advanceUntil(() => emit.mock.calls.length > 0);
+    expect(transcribe).toHaveBeenCalledTimes(2);
+    expect(emit).toHaveBeenCalledOnce();
+    expect(voice.api.editMessageText).toHaveBeenCalledWith(-1001, 55, 'Heard: "fix the sidecar"');
+  });
+
+  it("T4b: does not retry a transcription HTTP status", async () => {
+    const { bot, emit, dataDir } = await boundVoice();
+    const { transcribe } = voiceFetch();
+    transcribe.mockResolvedValue({ ok: false, status: 503 });
+    const voice = telegramVoiceContext();
+    await bot.emitVoice(voice);
+
+    await advanceUntil(() => emit.mock.calls.length > 0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(transcribe).toHaveBeenCalledOnce();
+    expect(emit).toHaveBeenCalledOnce();
+    expect(repliedWith(voice.api.editMessageText, "Voice transcription failed")).toBe(true);
+    expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
+  });
+
+  it("T16: an oversize voice gets the size message, no download, no button", async () => {
+    const { bot, emit, dataDir } = await boundVoice();
+    const { download } = voiceFetch();
+    const voice = telegramVoiceContext({
+      voice: { file_id: "file-1", file_unique_id: "unique-1", duration: 400, file_size: OVERSIZE },
+    });
+    await bot.emitVoice(voice);
+
+    await vi.waitFor(() =>
+      expect(voice.api.editMessageText).toHaveBeenCalledWith(
+        -1001,
+        55,
+        "Voice message is too large (6.0 MB, limit 5 MB). Send a shorter one.",
+      ),
+    );
+    expect(voice.getFile).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
+  });
+
+  it("T18: a stop during backoff ends the retries with no reply", async () => {
+    const controller = new AbortController();
+    const { bot, emit, logger } = await boundVoice({ signal: controller.signal });
+    const { download } = voiceFetch();
+    download.mockRejectedValue(new TypeError("fetch failed"));
+    const voice = telegramVoiceContext();
+    await bot.emitVoice(voice);
+
+    await advanceUntil(() => download.mock.calls.length > 0);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() =>
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("telegram attachment failed"),
+      ),
+    );
+    expect(download).toHaveBeenCalledOnce();
+    expect(voice.reply).toHaveBeenCalledOnce();
+    expect(voice.api.editMessageText).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
   });
 });
 

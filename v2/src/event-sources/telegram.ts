@@ -2463,6 +2463,129 @@ function redactedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: u
   return redactTelegramToken(deps, errorText(error));
 }
 
+/**
+ * Log form: the message plus the underlying code, e.g. undici's
+ * UND_ERR_CONNECT_TIMEOUT behind "fetch failed" (`cause`) or behind grammy's
+ * "Network request for 'getFile' failed!" (`error`).
+ */
+function loggedErrorText(deps: SourceStartDeps<TelegramSourceConfig>, error: unknown): string {
+  const inner = isRecord(error) ? (error.cause ?? error.error) : undefined;
+  const code = isRecord(inner) ? inner.code : undefined;
+  const detail =
+    typeof code === "string" ? code : inner instanceof Error ? inner.message : undefined;
+  return redactTelegramToken(
+    deps,
+    detail ? `${errorText(error)} (cause ${detail})` : errorText(error),
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+const MEDIA_RETRY_DELAYS_MS = [1_000, 4_000] as const;
+const MEDIA_ATTEMPT_TIMEOUT_MS = 30_000;
+const MAX_RETRY_AFTER_MS = 10_000;
+
+/** A non-2xx Telegram file download; 429 carries its Retry-After. */
+class TelegramFileStatusError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterMs?: number,
+  ) {
+    super(`Telegram file download failed with status ${status}`);
+  }
+}
+
+/** false: fail now. Otherwise retry, after `afterMs` when the server named a wait. */
+type RetryVerdict = false | { afterMs?: number };
+
+/** Errors a retry loop gave up on while they were still transient. */
+const transientFailures = new WeakSet<object>();
+
+function isTransientFailure(error: unknown): boolean {
+  return isRecord(error) && transientFailures.has(error);
+}
+
+/**
+ * Classified by shape, not class: grammy's GrammyError carries a numeric
+ * `error_code`, its HttpError a "Network request for '<method>' failed!"
+ * message; undici rejects with TypeError("fetch failed").
+ */
+function telegramDownloadRetry(error: unknown): RetryVerdict {
+  if (error instanceof TypeError) return {};
+  if (error instanceof TelegramFileStatusError)
+    return error.status === 429
+      ? error.retryAfterMs !== undefined
+        ? { afterMs: error.retryAfterMs }
+        : {}
+      : error.status >= 500 && {};
+  if (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.message.startsWith("Network request for '"))
+  )
+    return {};
+  if (!isRecord(error)) return false;
+  const code = error.error_code;
+  const parameters = error.parameters;
+  if (typeof code !== "number" || (code < 500 && code !== 429)) return false;
+  const retryAfter = isRecord(parameters) ? parameters.retry_after : undefined;
+  return code === 429 && typeof retryAfter === "number" ? { afterMs: retryAfter * 1_000 } : {};
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Runs `run` up to 1 + MEDIA_RETRY_DELAYS_MS.length times while `retry`
+ * classifies the failure as transient; `stop` ends the loop at once.
+ */
+async function retryTransient<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  stop: AbortSignal,
+  retry: (error: unknown) => RetryVerdict,
+  attemptTimeoutMs?: number,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    const signal =
+      attemptTimeoutMs === undefined
+        ? stop
+        : AbortSignal.any([stop, AbortSignal.timeout(attemptTimeoutMs)]);
+    try {
+      return await run(signal);
+    } catch (error) {
+      if (stop.aborted) throw error;
+      const verdict = retry(error);
+      if (verdict === false) throw error;
+      const delay = verdict.afterMs ?? MEDIA_RETRY_DELAYS_MS[attempt];
+      if (
+        attempt >= MEDIA_RETRY_DELAYS_MS.length ||
+        delay === undefined ||
+        delay > MAX_RETRY_AFTER_MS
+      ) {
+        if (isRecord(error)) transientFailures.add(error);
+        throw error;
+      }
+      await abortableDelay(delay, stop);
+    }
+  }
+}
+
 function extractMessageId(message: TelegramSentMessage | undefined): number | undefined {
   return message && typeof message.message_id === "number" ? message.message_id : undefined;
 }
@@ -2497,11 +2620,14 @@ async function transcribeTelegramVoice(
   ]);
   const form = new FormData();
   form.set("audio", new File([audio], "voice.ogg", { type: "audio/ogg" }));
-  const transcribeResponse = await fetch(`${webBaseUrl}/api/runtime/voice/transcribe`, {
-    method: "POST",
-    body: form,
+  // Only an unreachable Spur web is retried: any HTTP status comes after Spur
+  // web already retried the transcription provider.
+  const transcribeResponse = await retryTransient(
+    () =>
+      fetch(`${webBaseUrl}/api/runtime/voice/transcribe`, { method: "POST", body: form, signal }),
     signal,
-  });
+    (error) => error instanceof TypeError && {},
+  );
   if (!transcribeResponse.ok) {
     throw new Error(`Voice transcription request failed with status ${transcribeResponse.status}`);
   }
@@ -2512,6 +2638,11 @@ async function transcribeTelegramVoice(
     throw new Error("Voice transcription response did not include text");
   }
   return text;
+}
+
+function voiceTooLargeText(bytes: number): string {
+  const limit = MAX_ATTACHMENT_BYTES / 1024 / 1024;
+  return `Voice message is too large (${(bytes / 1024 / 1024).toFixed(1)} MB, limit ${limit} MB). Send a shorter one.`;
 }
 
 type TelegramIntake =
@@ -2690,25 +2821,45 @@ function telegramMediaMember(
   return null;
 }
 
+type TelegramFileResolver = (signal: AbortSignal) => Promise<{ file_path?: string }>;
+
+/**
+ * getFile plus the file GET form one attempt, retried on transient failure: a
+ * fresh file_path per attempt, each attempt bounded by its own timeout.
+ */
 async function downloadTelegramMedia(
   runtime: TelegramRuntime,
-  member: TelegramMediaMember,
+  file: Pick<TelegramFile, "file_size">,
+  getFile: TelegramFileResolver | undefined,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if ((member.file.file_size ?? 0) > MAX_ATTACHMENT_BYTES)
-    throw new Error("Attachment exceeds 5MB");
-  if (!member.ctx.getFile) throw new Error("Telegram file API unavailable");
-  const signal = AbortSignal.any([
-    runtime.deps.signal,
-    runtime.mediaAbort.signal,
-    AbortSignal.timeout(60_000),
-  ]);
-  const file = await member.ctx.getFile(signal);
+  if ((file.file_size ?? 0) > MAX_ATTACHMENT_BYTES) throw new Error("Attachment exceeds 5MB");
+  if (!getFile) throw new Error("Telegram file API unavailable");
+  return retryTransient(
+    (signal) => downloadTelegramFile(runtime, getFile, signal),
+    AbortSignal.any([runtime.deps.signal, runtime.mediaAbort.signal]),
+    telegramDownloadRetry,
+    MEDIA_ATTEMPT_TIMEOUT_MS,
+  );
+}
+
+async function downloadTelegramFile(
+  runtime: TelegramRuntime,
+  getFile: TelegramFileResolver,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const file = await getFile(signal);
   if (!file.file_path) throw new Error("Telegram returned no file path for this attachment");
   const response = await fetch(
     `https://api.telegram.org/file/bot${runtime.deps.config.token}/${file.file_path}`,
     { signal },
   );
-  if (!response.ok) throw new Error(`Telegram file download failed with status ${response.status}`);
+  if (!response.ok) {
+    const retryAfter = Number(response.headers.get("retry-after") ?? NaN);
+    throw new TelegramFileStatusError(
+      response.status,
+      Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1_000 : undefined,
+    );
+  }
   if (!response.body) throw new Error("Telegram returned an empty attachment");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -2765,8 +2916,21 @@ async function runMediaTask(
           );
         }
         await requireCurrent();
+        if ((member.file.file_size ?? 0) > MAX_ATTACHMENT_BYTES) {
+          await editOrReply(
+            ctx,
+            message.chat.id,
+            statusMessageId,
+            voiceTooLargeText(member.file.file_size ?? 0),
+          );
+          return;
+        }
       }
-      const bytes = await downloadTelegramMedia(runtime, member);
+      const bytes = await downloadTelegramMedia(
+        runtime,
+        member.file,
+        member.ctx.getFile?.bind(member.ctx),
+      );
       await requireCurrent();
       attachments.push({ name: member.name, data: Buffer.from(bytes).toString("base64") });
       if (member.message.caption?.trim()) captions.push(member.message.caption.trim());
@@ -2792,7 +2956,7 @@ async function runMediaTask(
           }
         } catch (error) {
           deps.logger.warn?.(
-            `[source:${deps.projectId}/${deps.sourceId}] telegram voice transcription failed: ${redactedErrorText(deps, error)}`,
+            `[source:${deps.projectId}/${deps.sourceId}] telegram voice transcription failed: ${loggedErrorText(deps, error)}`,
           );
           await requireCurrent();
           notice = `Voice transcription failed: ${redactedErrorText(deps, error)}. Sending original file.`;
@@ -2868,7 +3032,7 @@ async function runMediaTask(
     }
   } catch (error) {
     deps.logger.warn?.(
-      `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${redactedErrorText(deps, error)}`,
+      `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${loggedErrorText(deps, error)}`,
     );
     if (!mediaIsAborted(runtime))
       await ctx.reply(`Attachment task failed: ${redactedErrorText(deps, error)}`);
@@ -3081,7 +3245,7 @@ async function startTelegramSource(
         await handleTelegramMedia(ctx as TelegramTextContext, runtime);
       } catch (error) {
         deps.logger.warn?.(
-          `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${redactedErrorText(deps, error)}`,
+          `[source:${deps.projectId}/${deps.sourceId}] telegram attachment failed: ${loggedErrorText(deps, error)}`,
         );
         if (!mediaIsAborted(runtime)) await noticeUndelivered(deps, ctx as TelegramTextContext);
       }
