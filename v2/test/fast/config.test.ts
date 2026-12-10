@@ -36,6 +36,28 @@ const initialSpurConfig = process.env["SPUR_CONFIG"];
 const WORKTREE_PATH_SHELL_TOKEN = "$" + "{worktreePathShell}";
 const WORKTREE_PATH_URL_TOKEN = "$" + "{worktreePathUrl}";
 
+describe("cron source enabled state", () => {
+  const read = (field: string) =>
+    parseConfigText(
+      "/tmp/spur.yaml",
+      `projects:
+  api:
+    path: /tmp
+    sources:
+      check: {type: cron, schedule: "*/5 * * * *"${field}}`,
+    ).projects["api"]?.sources["check"];
+
+  it("defaults to enabled and preserves an explicit boolean", () => {
+    expect(read("")).toMatchObject({ enabled: true });
+    expect(read(", enabled: true")).toEqual(read(""));
+    expect(read(", enabled: false")).toMatchObject({ enabled: false });
+  });
+
+  it.each(['"false"', "null"])("rejects enabled: %s", (value) => {
+    expect(() => read(`, enabled: ${value}`)).toThrow("projects.api.sources.check.enabled");
+  });
+});
+
 describe("script source configuration", () => {
   async function scriptConfig(fields: string, trigger = "") {
     return loadConfig(
