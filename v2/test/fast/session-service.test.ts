@@ -86114,6 +86114,87 @@ describe("SessionService", () => {
         expect(launchHoldDetails()).toEqual([]);
         service.dispose();
       });
+
+      it("does not force needs_input past the ceiling while the runtime probe is unresponsive", async () => {
+        const { service } = await launchCeilingFixture("codex", "waiting", 1_000, {
+          extra: { agentLaunchId: "launch-codex-1" },
+        });
+        readAgentHookStateMock.mockReturnValue(null);
+        const rolloutAt = (ageMs: number) => ({
+          rollout: {
+            state: "waiting" as const,
+            timestamp: new Date(Date.now() - ageMs).toISOString(),
+            timestampMs: Date.now() - ageMs,
+            filePath: "/tmp/ses_1/rollout.jsonl",
+            reason: "task_complete",
+          },
+          rateLimit: null,
+          threadId: "ses_1",
+        });
+        vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+          runtimeAlive: false,
+          paneUsable: false,
+          processAlive: false,
+          probeUnresponsive: true,
+          diagnostic: "ps failed: The operation was aborted",
+        });
+
+        // A stale rollout leaves the probe error; a fresh one recovers the state to waiting.
+        readCodexRolloutStateMock.mockResolvedValue(rolloutAt(61_000));
+        expect((await service.get("api-1")).state).toBe("error");
+        readCodexRolloutStateMock.mockResolvedValue(rolloutAt(5_000));
+        const view = await service.get("api-1");
+        expect(view.state).toBe("waiting");
+        expect(view.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("does not force needs_input past the ceiling once the session is no longer running", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000);
+        vi.spyOn(sessionServiceInternals(service), "settleSubmitHold").mockImplementation(
+          async (session) => ({ ...session, status: "stopped" }),
+        );
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("keeps the generic alert text when an authentication failure coincides with an overdue launch hold", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000);
+        readClaudeJsonlStateMock.mockResolvedValue({
+          state: "needs_input",
+          serverError: false,
+          reader: {
+            filePath: "test.jsonl",
+            lastOffset: 0,
+            lastMtimeMs: beforeLaunchHold,
+            tailRecords: [
+              {
+                type: "assistant",
+                role: "assistant",
+                stopReason: "stop_sequence",
+                authenticationFailed: true,
+                timestampMs: beforeLaunchHold,
+              },
+            ],
+          },
+        });
+
+        expect((await service.get("api-1")).state).toBe("needs_input");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenLastCalledWith({
+          title: "Spur needs input [api-1]",
+          message: "Agent is waiting for a reply or approval.\nRun `spur list` to respond.",
+          urgent: false,
+        });
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
     });
 
     it("a recovered trigger deliver() re-pastes its digest at most once, then releases", async () => {

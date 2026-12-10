@@ -10879,15 +10879,18 @@ export class SessionService {
       | "project"
       | "stateSource"
       | "request"
+      | "nativePrompt"
       | "submitUnconfirmedAt"
       | "queuedMessageTyped"
     >,
     attention: AttentionState,
   ): Promise<void> {
     const summary = session.slots?.title ? `${session.slots.title}\n` : "";
-    const launchHoldMinutes = session.request
-      ? undefined
-      : overdueLaunchHoldMinutes(session, Date.now());
+    // Only the launch-hold force (stateSource "status", no request, no native prompt) owns this text.
+    const launchHoldMinutes =
+      session.request || session.nativePrompt || session.stateSource !== "status"
+        ? undefined
+        : overdueLaunchHoldMinutes(session, Date.now());
     const title =
       attention === "error"
         ? `Spur error [${session.id}]`
