@@ -1891,6 +1891,88 @@ describe("session workspaceId normalization", () => {
       } as SessionRecord);
       expect(readSession(dataDir, "api-3")?.authChangePing).toBeUndefined();
     }
+    const releasedAt = "2026-03-18T10:05:00.000Z";
+    for (const key of ["quota:2026-03-18T10:00:00.000Z@2026-03-18T10:05:00.000Z", "2:backup"]) {
+      for (const chain of [
+        { releaseAttempt: 1, releasedAt },
+        { releaseAttempt: 5, releasedAt },
+        { unknownAttempt: 10, releasedAt },
+        { releaseAttempt: 3, unknownAttempt: 1, releasedAt },
+      ]) {
+        const counted = { ...claim, key, clearPending: true, ...chain };
+        writeSession(dataDir, {
+          ...legacyBase,
+          id: "api-4",
+          tmuxSession: "api-4",
+          authChangePing: counted,
+        });
+        expect(readSession(dataDir, "api-4")?.authChangePing).toEqual(counted);
+      }
+    }
+    for (const chain of [
+      { releaseAttempt: 0, releasedAt },
+      { releaseAttempt: 6, releasedAt },
+      { releaseAttempt: 1.5, releasedAt },
+      { releaseAttempt: "2", releasedAt },
+      { unknownAttempt: 11, releasedAt },
+      { releaseAttempt: 1, unknownAttempt: 0, releasedAt },
+      { releaseAttempt: 2 },
+      { unknownAttempt: 2 },
+      { releasedAt },
+      { releaseAttempt: 2, releasedAt: "soon" },
+    ]) {
+      writeSession(dataDir, {
+        ...legacyBase,
+        id: "api-5",
+        tmuxSession: "api-5",
+        authChangePing: { ...claim, ...chain },
+      } as SessionRecord);
+      expect(readSession(dataDir, "api-5")?.authChangePing).toEqual(claim);
+    }
+  });
+
+  it("round-trips rateLimitProbe and drops malformed probes", async () => {
+    const dataDir = await newDataDir();
+    const base = {
+      ...legacyBase,
+      id: "api-2",
+      tmuxSession: "api-2",
+      status: "running" as const,
+      rateLimitedAt: "2026-03-18T10:00:00.000Z",
+    };
+    for (const probe of [
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0 },
+      {
+        rateLimitedAt: "2026-03-18T10:00:00.000Z",
+        reads: 5,
+        nextReadAt: "2026-03-18T10:10:00.000Z",
+        resetAt: "2026-03-18T11:00:00.000Z",
+        held: "reads_exhausted" as const,
+        lastOutcome: "exhausted_no_reset" as const,
+      },
+      {
+        rateLimitedAt: "2026-03-18T10:00:00.000Z",
+        reads: 1,
+        held: "no_usage_api" as const,
+        lastOutcome: "failed" as const,
+      },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0, lastOutcome: "declined" as const },
+    ]) {
+      writeSession(dataDir, { ...base, rateLimitProbe: probe });
+      expect(readSession(dataDir, "api-2")?.rateLimitProbe).toEqual(probe);
+    }
+    for (const bad of [
+      { rateLimitedAt: "later", reads: 0 },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 6 },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: -1 },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0, nextReadAt: "soon" },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0, resetAt: 5 },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0, held: "forever" },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0, lastOutcome: "maybe" },
+    ]) {
+      writeSession(dataDir, { ...base, rateLimitProbe: bad } as SessionRecord);
+      expect(readSession(dataDir, "api-2")?.rateLimitProbe).toBeUndefined();
+    }
   });
 
   it("drops a malformed ToDo reminder fingerprint", async () => {
