@@ -492,6 +492,17 @@ import {
   resolveSessionCleanupContext,
   type SessionCleanupContext,
 } from "./session-gc.js";
+import {
+  hostLoadPerCpu,
+  RUNTIME_RECOVERY_MAX_IN_FLIGHT,
+  RUNTIME_RECOVERY_MAX_LOAD_PER_CPU,
+  RUNTIME_RECOVERY_MAX_PER_HOUR,
+  RUNTIME_RECOVERY_TICK_MS,
+  runtimeRecoveryAnchorMs,
+  runtimeRecoveryResetDue,
+  runtimeRecoveryVerdict,
+  type RuntimeRecoveryVerdict,
+} from "./runtime-recovery.js";
 import { readDiskBudgetReport } from "./disk-budget.js";
 import {
   deleteWorkspaceState,
@@ -677,6 +688,7 @@ import {
   type SharedMemoryScope,
   type StartSidecarRequest,
   type SessionRecord,
+  type RuntimeRecoveryRecord,
   type ClaudeStatusOwner,
   type RateLimitClearResult,
   type PrAlertTransfer,
@@ -1433,6 +1445,15 @@ export class HandoffTargetNotStalledError extends Error {
   }
 }
 
+/** Restore prompt policy: "default" keeps today's behavior, "none" sends nothing. */
+type RestoreLaunchMessage = "default" | "none";
+
+interface RuntimeRecoveryClaim {
+  before: RuntimeRecoveryRecord;
+  after: RuntimeRecoveryRecord;
+  launchMessage: RestoreLaunchMessage;
+}
+
 export class SessionNotRestorableError extends Error {
   readonly statusCode = 409;
   readonly payload: SessionNotRestorablePayload;
@@ -1450,6 +1471,16 @@ export class SessionNotRestorableError extends Error {
       availableActions,
     };
   }
+}
+
+// Pre-launch losses to another owner, matched by class or exact message. Every
+// other restore failure counts as an attempt.
+function isRuntimeRecoveryLostRace(sessionId: string, error: unknown): boolean {
+  return (
+    (error instanceof SessionLifecycleError && error.statusCode === 409) ||
+    error instanceof SessionNotRestorableError ||
+    (error instanceof Error && error.message === `Session ${sessionId} changed before restore`)
+  );
 }
 
 const SPAWN_BATCH_CONFLICT_MESSAGES: Record<SpawnBatchConflictPayload["code"], string> = {
@@ -4534,6 +4565,19 @@ export class SessionService {
     engagedAtMs: number | null;
     engagedCause: MemoryDenialCause | null;
   } = { engaged: false, clearTicks: 0, engagedAtMs: null, engagedCause: null };
+  // Automatic restore of runtimes lost while this process runs. A loss is
+  // stamped only for a launch this process saw all-alive, and only after
+  // serviceStartedAtMs, so sessions that died before boot are never restored.
+  private readonly serviceStartedAtMs = Date.now();
+  private runtimeRecoveryTimer: NodeJS.Timeout | null = null;
+  private runtimeRecoveryRunning = false;
+  private readonly runtimeRecoveryInFlight = new Set<string>();
+  private runtimeRecoveryStarts: number[] = [];
+  private readonly runtimeRecoveryAbort = new AbortController();
+  // sessionId -> agentLaunchId last probed with tmux, pane and agent alive.
+  private readonly runtimeObservedAlive = new Map<string, string | undefined>();
+  // sessionId -> restored agentLaunchId seen working from an agent source.
+  private readonly runtimeRecoveryWorkingSeen = new Map<string, string>();
   private readonly stateCache = new Map<string, { state: SessionState; classifiedAt: number }>();
   private journalWritePolicy: SessionJournalPolicy = "strict";
   private transitionsBinding:
@@ -4938,6 +4982,7 @@ export class SessionService {
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
+    this.startRuntimeRecoveryLoop();
   }
 
   /**
@@ -5025,7 +5070,275 @@ export class SessionService {
       clearInterval(this.quotaRecheckTimer);
       this.quotaRecheckTimer = null;
     }
+    if (this.runtimeRecoveryTimer) {
+      clearInterval(this.runtimeRecoveryTimer);
+      this.runtimeRecoveryTimer = null;
+    }
+    this.runtimeRecoveryAbort.abort();
+    this.runtimeObservedAlive.clear();
+    this.runtimeRecoveryWorkingSeen.clear();
     this.stopDashboardCacheLoop();
+  }
+
+  private startRuntimeRecoveryLoop(): void {
+    if (this.runtimeRecoveryTimer) return;
+    this.runtimeRecoveryTimer = setInterval(() => {
+      void this.trackBackgroundLoop(this.runRuntimeRecoveryTick());
+    }, RUNTIME_RECOVERY_TICK_MS);
+    this.runtimeRecoveryTimer.unref();
+  }
+
+  private readHostLoadPerCpu(): number {
+    return hostLoadPerCpu();
+  }
+
+  private runtimeRecoveryVerdictFor(record: SessionRecord, nowMs: number): RuntimeRecoveryVerdict {
+    return runtimeRecoveryVerdict(record, {
+      nowMs,
+      daemonStartedAtMs: this.serviceStartedAtMs,
+      workspacePresent: workspaceExists(record.worktreePath),
+      blockingError: blocksAutomaticRecovery(record),
+    });
+  }
+
+  // Same guards as reconcileUnexpectedStop's protectedRuntime: another owner
+  // is launching, restoring, or holding the pane.
+  private runtimeRecoveryBusy(record: SessionRecord): boolean {
+    return (
+      this.isInRestoreWarmup(record.id) ||
+      this.launchesInFlight.has(record.id) ||
+      this.spawnsInFlight.has(record.id) ||
+      this.paneWriteLocks.has(record.tmuxSession) ||
+      this.lifecycle.snapshot(record.id).operation?.phase === "pending"
+    );
+  }
+
+  // Skips (disabled, load, memory hold, caps, GC, budget, admission) spend no
+  // attempt and emit nothing.
+  private async runRuntimeRecoveryTick(): Promise<void> {
+    if (
+      !this.config.runtimeRecovery.enabled ||
+      this.isDeliveryStopped() ||
+      this.runtimeRecoveryRunning ||
+      this.sessionGcRunning ||
+      this.memoryHold.engaged ||
+      this.runtimeRecoveryInFlight.size >= RUNTIME_RECOVERY_MAX_IN_FLIGHT ||
+      this.readHostLoadPerCpu() > RUNTIME_RECOVERY_MAX_LOAD_PER_CPU
+    ) {
+      return;
+    }
+    const nowMs = Date.now();
+    this.runtimeRecoveryStarts = this.runtimeRecoveryStarts.filter(
+      (startedAt) => nowMs - startedAt < 60 * 60_000,
+    );
+    if (this.runtimeRecoveryStarts.length >= RUNTIME_RECOVERY_MAX_PER_HOUR) return;
+    this.runtimeRecoveryRunning = true;
+    try {
+      const candidates = listSessions(this.config.dataDir)
+        .filter((record) => record.runtimeRecovery && !this.runtimeRecoveryInFlight.has(record.id))
+        .map((record) => ({ record, verdict: this.runtimeRecoveryVerdictFor(record, nowMs) }))
+        .filter(({ verdict }) => verdict === "eligible" || verdict === "exhausted")
+        .sort(
+          (a, b) =>
+            Date.parse(a.record.runtimeRecovery?.lostAt ?? "") -
+            Date.parse(b.record.runtimeRecovery?.lostAt ?? ""),
+        );
+      for (const { record, verdict } of candidates) {
+        if (this.isDeliveryStopped() || !this.config.runtimeRecovery.enabled) return;
+        if (verdict === "exhausted") {
+          await this.reportRuntimeRecoveryExhausted(record, "max_attempts");
+          continue;
+        }
+        if (
+          this.runtimeRecoveryInFlight.size >= RUNTIME_RECOVERY_MAX_IN_FLIGHT ||
+          this.runtimeRecoveryStarts.length >= RUNTIME_RECOVERY_MAX_PER_HOUR
+        ) {
+          return;
+        }
+        await this.claimRuntimeRecovery(record);
+      }
+    } finally {
+      this.runtimeRecoveryRunning = false;
+    }
+  }
+
+  private async claimRuntimeRecovery(record: SessionRecord): Promise<void> {
+    if (this.tokenBudgetActivationError(record) || this.runtimeRecoveryBusy(record)) return;
+    try {
+      this.assertAdmissible(record.project, "restore", { quiet: true });
+    } catch (error) {
+      if (error instanceof SessionAdmissionDeniedError) return;
+      throw error;
+    }
+    this.runtimeRecoveryInFlight.add(record.id);
+    let claim: RuntimeRecoveryClaim | null = null;
+    try {
+      claim = await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+        const latest = readSession(this.config.dataDir, record.id);
+        const before = latest?.runtimeRecovery;
+        if (
+          !latest ||
+          !before ||
+          this.runtimeRecoveryBusy(latest) ||
+          this.runtimeRecoveryVerdictFor(latest, Date.now()) !== "eligible"
+        ) {
+          return null;
+        }
+        const now = nowIso();
+        const after: RuntimeRecoveryRecord = {
+          ...before,
+          attempts: before.attempts + 1,
+          lastAttemptAt: now,
+          contextSentAt: before.contextSentAt ?? now,
+        };
+        writeSession(this.config.dataDir, { ...latest, runtimeRecovery: after });
+        return { before, after, launchMessage: before.contextSentAt ? "none" : "default" };
+      });
+    } finally {
+      if (!claim) this.runtimeRecoveryInFlight.delete(record.id);
+    }
+    if (!claim) return;
+    this.runtimeRecoveryStarts.push(Date.now());
+    this.logEvent("session.runtime.recovery.attempt", {
+      level: "info",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Restoring lost runtime of ${record.id} (attempt ${claim.after.attempts}/${AUTOMATIC_REMINDER_MAX_ATTEMPTS})`,
+      details: {
+        attempt: claim.after.attempts,
+        maxAttempts: AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+        lostAt: claim.after.lostAt,
+        contextAllowed: claim.launchMessage === "default",
+      },
+    });
+    void this.trackBackgroundLoop(this.runRuntimeRecoveryAttempt(record, claim));
+  }
+
+  private async runRuntimeRecoveryAttempt(
+    record: SessionRecord,
+    claim: RuntimeRecoveryClaim,
+  ): Promise<void> {
+    try {
+      await this.restore(
+        record.id,
+        {},
+        { signal: this.runtimeRecoveryAbort.signal, launchMessage: claim.launchMessage },
+      );
+    } catch (error) {
+      if (this.isDeliveryStopped()) return;
+      if (isRuntimeRecoveryLostRace(record.id, error)) {
+        await this.refundRuntimeRecovery(record, claim);
+        return;
+      }
+      const latest = readSession(this.config.dataDir, record.id);
+      const capped = claim.after.attempts >= AUTOMATIC_REMINDER_MAX_ATTEMPTS;
+      if (latest && (capped || latest.status === "errored" || blocksAutomaticRecovery(latest))) {
+        await this.reportRuntimeRecoveryExhausted(
+          latest,
+          capped ? "max_attempts" : "restore_failed",
+        );
+      }
+    } finally {
+      this.runtimeRecoveryInFlight.delete(record.id);
+    }
+  }
+
+  // A pre-launch lost race (another owner won) gives the attempt back.
+  private async refundRuntimeRecovery(
+    record: SessionRecord,
+    claim: RuntimeRecoveryClaim,
+  ): Promise<void> {
+    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+      const latest = readSession(this.config.dataDir, record.id);
+      const current = latest?.runtimeRecovery;
+      if (
+        !latest ||
+        !current ||
+        current.attempts !== claim.after.attempts ||
+        current.lastAttemptAt !== claim.after.lastAttemptAt
+      ) {
+        return;
+      }
+      const { lastAttemptAt: _lastAttemptAt, contextSentAt: _contextSentAt, ...rest } = current;
+      writeSession(this.config.dataDir, {
+        ...latest,
+        runtimeRecovery: {
+          ...rest,
+          attempts: claim.before.attempts,
+          ...(claim.before.lastAttemptAt ? { lastAttemptAt: claim.before.lastAttemptAt } : {}),
+          ...(claim.before.contextSentAt ? { contextSentAt: claim.before.contextSentAt } : {}),
+        },
+      });
+    });
+  }
+
+  // exhaustedAt is written before the event and gates it: one event per episode.
+  private async reportRuntimeRecoveryExhausted(
+    record: SessionRecord,
+    reason: "max_attempts" | "restore_failed",
+  ): Promise<void> {
+    const exhausted = await this.withSessionLifecycleLocks(
+      this.lifecycleIdsFor(record),
+      async () => {
+        const latest = readSession(this.config.dataDir, record.id);
+        const current = latest?.runtimeRecovery;
+        if (!latest || !current || current.exhaustedAt) return null;
+        const updated: RuntimeRecoveryRecord = { ...current, exhaustedAt: nowIso() };
+        writeSession(this.config.dataDir, { ...latest, runtimeRecovery: updated });
+        return updated;
+      },
+    );
+    if (!exhausted) return;
+    this.logEvent("session.runtime.recovery.exhausted", {
+      level: "warn",
+      sessionId: record.id,
+      projectId: record.project,
+      message: `Stopped restoring lost runtime of ${record.id} after ${exhausted.attempts} attempt(s)`,
+      details: { attempts: exhausted.attempts, reason },
+    });
+  }
+
+  // Budget reset: the restored launch was seen working from an agent source
+  // after the attempt and is still running on that launch 30 min later.
+  private async trackRuntimeRecoverySurvival(classified: SessionStateResult): Promise<void> {
+    const { session } = classified;
+    const recovery = session.runtimeRecovery;
+    const launchId = session.agentLaunchId;
+    if (
+      !recovery ||
+      session.status !== "running" ||
+      launchId === undefined ||
+      launchId === recovery.lostLaunchId
+    ) {
+      return;
+    }
+    if (
+      classified.state === "working" &&
+      classified.source !== "status" &&
+      classified.agentActivityAt !== null &&
+      classified.agentActivityAt.getTime() > runtimeRecoveryAnchorMs(recovery)
+    ) {
+      this.runtimeRecoveryWorkingSeen.set(session.id, launchId);
+    }
+    if (
+      this.runtimeRecoveryWorkingSeen.get(session.id) !== launchId ||
+      !runtimeRecoveryResetDue(recovery, Date.now())
+    ) {
+      return;
+    }
+    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(session), async () => {
+      const latest = readSession(this.config.dataDir, session.id);
+      if (
+        !latest?.runtimeRecovery ||
+        latest.status !== "running" ||
+        latest.agentLaunchId !== launchId
+      ) {
+        return;
+      }
+      const { runtimeRecovery: _runtimeRecovery, ...cleared } = latest;
+      writeSession(this.config.dataDir, cleared);
+    });
+    this.runtimeRecoveryWorkingSeen.delete(session.id);
   }
 
   private startSidecarReaper(): void {
@@ -7029,6 +7342,8 @@ export class SessionService {
       this.claudeRateLimitReconfirmOverrides.clear();
       this.codexPaneLimitObservedAt.clear();
       this.runtimeProbeStreaks.clear();
+      this.runtimeObservedAlive.clear();
+      this.runtimeRecoveryWorkingSeen.clear();
       this.claudeCompactingOverrides.clear();
       this.codexMcpDialogOverrides.clear();
       this.cursorPaneReadyOverrides.clear();
@@ -9745,6 +10060,7 @@ export class SessionService {
             if (previousRunState !== undefined) nextRunStates.set(view.id, previousRunState);
             continue;
           }
+          await this.trackRuntimeRecoverySurvival(classified);
           const prevRunState = this.lastObservedRunStates.get(view.id);
           nextRunStates.set(view.id, view.state);
           if (!baseline && prevRunState === "working" && view.state === "waiting") {
@@ -9919,6 +10235,12 @@ export class SessionService {
     }
     for (const sessionId of this.codexPaneLimitObservedAt.keys()) {
       if (!liveIds.has(sessionId)) this.codexPaneLimitObservedAt.delete(sessionId);
+    }
+    for (const sessionId of this.runtimeObservedAlive.keys()) {
+      if (!liveIds.has(sessionId)) this.runtimeObservedAlive.delete(sessionId);
+    }
+    for (const sessionId of this.runtimeRecoveryWorkingSeen.keys()) {
+      if (!liveIds.has(sessionId)) this.runtimeRecoveryWorkingSeen.delete(sessionId);
     }
     for (const sessionId of this.claudeCompactingOverrides.keys()) {
       if (!liveIds.has(sessionId)) {
@@ -10518,11 +10840,12 @@ export class SessionService {
       const sessions = listSessions(this.config.dataDir);
       const plan = planSessionGc({
         sessions,
-        protectedSessionIds: new Set(
-          sessions
+        protectedSessionIds: new Set([
+          ...sessions
             .filter((session) => this.isLiveSessionRecord(session))
             .map((session) => session.id),
-        ),
+          ...this.runtimeRecoveryInFlight,
+        ]),
         worktreeDir: this.config.worktreeDir,
         now: new Date(),
         olderThanDays: gcConfig.olderThanDays,
@@ -10544,7 +10867,10 @@ export class SessionService {
         // correctly does NOT hold a live slot.
         createGcDeps(
           this.config,
-          (session) => this.isLiveSessionRecord(session) || isStaleParked(session),
+          (session) =>
+            this.isLiveSessionRecord(session) ||
+            isStaleParked(session) ||
+            this.runtimeRecoveryInFlight.has(session.id),
         ),
         {
           dryRun: false,
@@ -26604,7 +26930,7 @@ export class SessionService {
   async restore(
     sessionId: string,
     request: RestoreSessionRequest = {},
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; launchMessage?: RestoreLaunchMessage },
   ): Promise<SessionView> {
     if (!readSession(this.config.dataDir, sessionId)) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -26612,7 +26938,9 @@ export class SessionService {
     const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
     const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
     try {
-      const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
+      const result = await operation.wait(
+        this.restoreWithPaneLock(sessionId, request, operation, options?.launchMessage),
+      );
       operation.assertActive();
       const settled = this.settleLifecycle(owner, true);
       return { ...result, lifecycle: settled };
@@ -26629,6 +26957,7 @@ export class SessionService {
     sessionId: string,
     request: RestoreSessionRequest,
     operation?: RestoreOperationContext,
+    launchMessage: RestoreLaunchMessage = "default",
   ): Promise<SessionView> {
     // No lock held here. A failed taking spawn gives closeout back before it
     // settles, so the launch below reads the final flag.
@@ -26697,6 +27026,7 @@ export class SessionService {
             claim,
             operation,
             preparedAuthorization,
+            launchMessage,
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
@@ -26712,6 +27042,7 @@ export class SessionService {
     claim: SessionLifecycleStamp,
     operation?: RestoreOperationContext,
     preparedAuthorization?: RestoreAuthorizationPlan,
+    launchMessage: RestoreLaunchMessage = "default",
   ): Promise<SessionView> {
     operation?.assertActive();
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
@@ -27019,8 +27350,11 @@ export class SessionService {
       // stale_timeout, which isStaleParked does not cover.
       // A page agent never gets the restore prompt: native resume stays silent,
       // a fresh launch gets its spawn prompt back (gated below on freshLaunchFallback).
+      // launchMessage "none" (automatic recovery after its one prompt) keeps the
+      // resume plan, the fresh-launch command, and the launch send all empty.
       const isPageSession = isPageProjectId(current.project);
       const shouldSendRestoreMessage =
+        launchMessage !== "none" &&
         current.status !== "paused" &&
         current.stopReason !== "manual_pause" &&
         current.stopReason !== "stale_timeout" &&
@@ -31533,10 +31867,26 @@ export class SessionService {
     // for the existing sidecar reaper; reconciliation performs no teardown.
     let updated: SessionRecord;
     if (terminalUnavailable) {
+      // Only a launch this process saw alive opens or extends a recovery
+      // episode; attempts, contextSentAt and exhaustedAt carry over.
+      const observedAlive =
+        reason === "runtime_check" &&
+        this.runtimeObservedAlive.has(session.id) &&
+        this.runtimeObservedAlive.get(session.id) === base.agentLaunchId;
       updated = {
         ...base,
         status: "stopped",
         stopReason: "runtime_lost",
+        ...(observedAlive
+          ? {
+              runtimeRecovery: {
+                ...base.runtimeRecovery,
+                attempts: base.runtimeRecovery?.attempts ?? 0,
+                lostAt: updatedAt,
+                ...(base.agentLaunchId !== undefined ? { lostLaunchId: base.agentLaunchId } : {}),
+              },
+            }
+          : {}),
         updatedAt,
       };
     } else {
@@ -32423,6 +32773,15 @@ export class SessionService {
     let tokenUsage: ProviderTokenUsageSample | undefined;
     let tokenUsages: ProviderTokenUsageSample[] | undefined;
     let codexProbeRecovery: Awaited<ReturnType<SessionService["classifyCodexState"]>> | undefined;
+    if (
+      (effectiveSession.status === "running" || effectiveSession.status === "spawning") &&
+      !runtime.probeUnresponsive &&
+      runtime.runtimeAlive &&
+      runtime.paneUsable &&
+      runtime.processAlive
+    ) {
+      this.runtimeObservedAlive.set(effectiveSession.id, effectiveSession.agentLaunchId);
+    }
     if (
       options?.reconcileRuntime !== false &&
       (effectiveSession.status === "running" || effectiveSession.status === "spawning")
@@ -33327,6 +33686,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      runtimeRecovery: _runtimeRecovery,
       authChangePing: _authChangePing,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
@@ -33837,6 +34197,7 @@ export class SessionService {
       prAlertTransfer: _prAlertTransfer,
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
+      runtimeRecovery: _runtimeRecovery,
       authChangePing: _authChangePing,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields

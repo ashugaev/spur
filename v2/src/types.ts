@@ -1227,6 +1227,9 @@ export interface AppConfig {
     idleTtlMinutes: number;
     maxAgeWarnMinutes: number;
   };
+  runtimeRecovery: {
+    enabled: boolean;
+  };
   diskBudget: {
     enabled: boolean;
     intervalMinutes: number;
@@ -1355,6 +1358,15 @@ export interface ClaudeStatusOwner {
   agentSessionId: string;
   pid: number;
   procStart?: string;
+}
+
+export interface RuntimeRecoveryRecord {
+  lostAt: string;
+  lostLaunchId?: string;
+  attempts: number;
+  lastAttemptAt?: string;
+  contextSentAt?: string;
+  exhaustedAt?: string;
 }
 
 export interface SessionRecord {
@@ -1503,6 +1515,8 @@ export interface SessionRecord {
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
   snapshotNudge?: { fingerprint: string; attempts: number };
+  /** Automatic restore episode for a runtime this daemon saw alive, then lost. */
+  runtimeRecovery?: RuntimeRecoveryRecord;
   stateSubscriptions?: SessionStateSubscription[];
   error?: string;
   /** Internal provenance for a retained session error; absent on legacy records. */
@@ -1648,6 +1662,7 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
   | "authChangePing"
   | "pipeline"
 > {
@@ -1729,6 +1744,7 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "runtimeRecovery"
   | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {

@@ -6380,6 +6380,54 @@ projects:
   });
 });
 
+describe("runtimeRecovery", () => {
+  it("defaults to enabled true when absent", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(loadConfig(configPath).runtimeRecovery).toEqual({ enabled: true });
+  });
+
+  it("parses runtimeRecovery.enabled false in instance mode", async () => {
+    const configPath = await writeConfig(`
+runtimeRecovery:
+  enabled: false
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(loadConfig(configPath).runtimeRecovery).toEqual({ enabled: false });
+  });
+
+  it("rejects a non-boolean runtimeRecovery.enabled", async () => {
+    const configPath = await writeConfig(`
+runtimeRecovery:
+  enabled: "nope"
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(/runtimeRecovery\.enabled/);
+  });
+
+  it("ignores a project-level runtimeRecovery block", async () => {
+    const configPath = await writeConfig(`
+runtimeRecovery:
+  enabled: false
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(loadProjectConfig(configPath).runtimeRecovery).toEqual({ enabled: true });
+  });
+});
+
 describe("sidecarGc", () => {
   it("defaults to enabled true / 120 / 360 when absent (AC10)", async () => {
     const configPath = await writeConfig(`

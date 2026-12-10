@@ -1293,6 +1293,9 @@ function baseConfig() {
       idleTtlMinutes: 120,
       maxAgeWarnMinutes: 360,
     },
+    // Off by default here: suites opt in so unrelated fake-timer advances
+    // never trigger an automatic restore.
+    runtimeRecovery: { enabled: false },
     diskBudget: {
       enabled: false,
       intervalMinutes: 360,
@@ -1646,6 +1649,22 @@ type SessionServiceInternals = {
     errorSource: "runtime_probe" | "other",
     probeRevision: number,
   ): SessionRecord;
+  runRuntimeRecoveryTick(): Promise<void>;
+  readHostLoadPerCpu(): number;
+  runtimeRecoveryInFlight: Set<string>;
+  runtimeRecoveryStarts: number[];
+  runtimeObservedAlive: Map<string, string | undefined>;
+  runtimeRecoveryWorkingSeen: Map<string, string>;
+  memoryHold: { engaged: boolean };
+  runSessionGcSweep(): Promise<void>;
+  lastSessionGcSweepAt: number;
+  assertAdmissible(projectId: string, context: "spawn" | "restore" | "wake"): void;
+  trackRuntimeRecoverySurvival(classified: {
+    session: SessionRecord;
+    state: SessionState;
+    source: string;
+    agentActivityAt: Date | null;
+  }): Promise<void>;
 };
 
 function sessionServiceInternals(service: unknown): SessionServiceInternals {

@@ -2353,6 +2353,21 @@ function parseSidecarGc(value: unknown): AppConfig["sidecarGc"] {
   };
 }
 
+export const DEFAULT_RUNTIME_RECOVERY: AppConfig["runtimeRecovery"] = { enabled: true };
+
+// Instance-only like sidecarGc: a per-project runtimeRecovery block is ignored.
+function parseRuntimeRecovery(value: unknown): AppConfig["runtimeRecovery"] {
+  if (value === undefined) {
+    return DEFAULT_RUNTIME_RECOVERY;
+  }
+  const root = asObject(value, "runtimeRecovery");
+  return {
+    enabled:
+      asOptionalBoolean(root["enabled"], "runtimeRecovery.enabled") ??
+      DEFAULT_RUNTIME_RECOVERY.enabled,
+  };
+}
+
 // Destructive (T2 profile/revision dirs, T3 build caches, npm per-key clean)
 // like sessionGc, so it ships off — installing this change changes no host
 // behavior until an operator opts in.
@@ -2831,6 +2846,10 @@ function parseConfigDocument(
         ? parseArtifactRetention(root["artifactRetention"])
         : DEFAULT_ARTIFACT_RETENTION,
     sidecarGc: mode === "instance" ? parseSidecarGc(root["sidecarGc"]) : DEFAULT_SIDECAR_GC,
+    runtimeRecovery:
+      mode === "instance"
+        ? parseRuntimeRecovery(root["runtimeRecovery"])
+        : DEFAULT_RUNTIME_RECOVERY,
     diskBudget: mode === "instance" ? parseDiskBudget(root["diskBudget"]) : DEFAULT_DISK_BUDGET,
     admission: parseAdmission(root["admission"], mode),
     staleAfterMinutes:

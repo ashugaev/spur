@@ -295,6 +295,7 @@ function baseConfig(): AppConfig {
       idleTtlMinutes: 120,
       maxAgeWarnMinutes: 360,
     },
+    runtimeRecovery: { enabled: false },
     diskBudget: {
       enabled: false,
       intervalMinutes: 360,

@@ -318,6 +318,7 @@ import {
   type ScheduleSessionWakeRequest,
   type SendMessageRequest,
   type SessionMemoryRecord,
+  type RuntimeRecoveryRecord,
   type SessionRecord,
   type SessionSidecarView,
   type SessionState,
@@ -87062,13 +87063,14 @@ describe("SessionService", () => {
       });
       service.startBackgroundLoops();
 
-      // AC10: `startBackgroundLoops` registers exactly the eight pre-existing
+      // AC10: `startBackgroundLoops` registers exactly the nine pre-existing
       // loops (attention, scheduled wake, sidecar reaper, memory shed,
-      // dashboard cache, reaper, session gc, usage recheck) — no extra timer
-      // for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
-      // SESSION_GC_TICK_MS coincidentally shares the same 5-minute period, so
-      // two calls legitimately carry that same ms argument already.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(8);
+      // dashboard cache, reaper, session gc, usage recheck, runtime recovery)
+      // — no extra timer for this feature. Not asserted by filtering on
+      // REAP_INTERVAL_MS's value alone: SESSION_GC_TICK_MS coincidentally
+      // shares the same 5-minute period, so two calls legitimately carry that
+      // same ms argument already.
+      expect(setIntervalSpy).toHaveBeenCalledTimes(9);
       const reaperIntervalCalls = setIntervalSpy.mock.calls.filter(
         (call) => call[1] === REAP_INTERVAL_MS,
       );
@@ -89883,6 +89885,640 @@ describe("SessionService", () => {
 
       expect(removeSessionSlotToolMock).toHaveBeenCalledExactlyOnceWith(TEST_DATA_DIR, "api-5", []);
       service.dispose();
+    });
+  });
+
+  describe("runtime recovery of lost runtimes", () => {
+    const live = {
+      runtimeAlive: true,
+      paneUsable: true,
+      processAlive: true,
+      probeUnresponsive: false,
+    };
+    const dead = {
+      runtimeAlive: false,
+      paneUsable: false,
+      processAlive: false,
+      probeUnresponsive: false,
+    };
+    const WINDOW_MS = 6 * 60 * 60_000;
+
+    function enableRecovery(enabled = true) {
+      loadConfigMock.mockReturnValue({ ...baseConfig(), runtimeRecovery: { enabled } });
+    }
+
+    function advance(ms: number) {
+      vi.setSystemTime(Date.now() + ms);
+    }
+
+    function recoveryEvents(name: "attempt" | "exhausted") {
+      return logSpurEventMock.mock.calls
+        .map(([, entry]) => entry)
+        .filter((entry) => entry.event === `session.runtime.recovery.${name}`);
+    }
+
+    function lostRecord(id = "api-1", recovery: Partial<RuntimeRecoveryRecord> = {}) {
+      return runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        agentLaunchId: "launch-1",
+        runtimeRecovery: {
+          lostAt: new Date().toISOString(),
+          lostLaunchId: "launch-1",
+          attempts: 0,
+          ...recovery,
+        },
+      });
+    }
+
+    async function recoveryService() {
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      vi.spyOn(internals, "readHostLoadPerCpu").mockReturnValue(0);
+      const tick = async () => {
+        await internals.runRuntimeRecoveryTick();
+        await service.settleBackgroundSpawns();
+      };
+      return { service, internals, tick };
+    }
+
+    function spyRestore(service: { restore: SessionServiceInstance["restore"] }) {
+      return vi
+        .spyOn(service, "restore")
+        .mockResolvedValue({} as Awaited<ReturnType<SessionServiceInstance["restore"]>>);
+    }
+
+    type SessionServiceInstance = Awaited<ReturnType<typeof createDisposedSessionService>>;
+
+    it("stamps a loss only for a launch this process saw alive, never on boot reconcile", async () => {
+      enableRecovery();
+      const record = runningSession({ agentLaunchId: "launch-1" });
+      const sessions = createSessionStore(record);
+      const { service, internals, tick } = await recoveryService();
+      const probe = vi.spyOn(internals, "readRuntimeSnapshot");
+      const restore = spyRestore(service);
+      try {
+        probe.mockResolvedValue(dead);
+        await service.get(record.id);
+        expect(sessions.get(record.id)).toMatchObject({
+          status: "stopped",
+          stopReason: "runtime_lost",
+        });
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+
+        sessions.set(record.id, record);
+        probe.mockResolvedValue(live);
+        await service.get(record.id);
+        probe.mockResolvedValue(dead);
+        await service.reconcileStoppedSessions();
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+
+        sessions.set(record.id, record);
+        probe.mockResolvedValue(live);
+        await service.get(record.id);
+        sessions.set(record.id, { ...record, agentLaunchId: "launch-2" });
+        probe.mockResolvedValue(dead);
+        await service.get(record.id);
+        expect(sessions.get(record.id)?.runtimeRecovery).toBeUndefined();
+
+        sessions.set(record.id, record);
+        probe.mockResolvedValue(live);
+        await service.get(record.id);
+        probe.mockResolvedValue(dead);
+        await service.get(record.id);
+        expect(sessions.get(record.id)?.runtimeRecovery).toEqual({
+          lostAt: expect.any(String),
+          lostLaunchId: "launch-1",
+          attempts: 0,
+        });
+        await tick();
+        expect(restore).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("never restores a loss from before daemon start or 6h old", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(
+        lostRecord("api-1", { lostAt: new Date(Date.now() - 1).toISOString() }),
+      );
+      const { service, tick } = await recoveryService();
+      const restore = spyRestore(service);
+      try {
+        sessions.set("api-2", lostRecord("api-2"));
+        const before = [...sessions.values()];
+        advance(WINDOW_MS);
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+        expect(recoveryEvents("attempt")).toHaveLength(0);
+        expect([...sessions.values()]).toEqual(before);
+        advance(-1);
+        await tick();
+        expect(restore.mock.calls.map(([id]) => id)).toEqual(["api-2"]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("claims at most 3 attempts 60s then 120s apart with one restore prompt and one exhausted event", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const atCall: Array<RuntimeRecoveryRecord | undefined> = [];
+      const restore = spyRestore(service).mockImplementation(async (id) => {
+        atCall.push(sessions.get(id)?.runtimeRecovery);
+        return {} as Awaited<ReturnType<SessionServiceInstance["restore"]>>;
+      });
+      try {
+        await tick();
+        expect(atCall[0]).toMatchObject({ attempts: 1, contextSentAt: expect.any(String) });
+        for (let i = 0; i < 10; i += 1) {
+          advance(5_999);
+          await tick();
+        }
+        expect(restore).toHaveBeenCalledTimes(1);
+        advance(60_000 - 59_990);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        advance(119_999);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        advance(1);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(3);
+        for (let i = 0; i < 10; i += 1) {
+          advance(600_000);
+          await tick();
+        }
+        expect(restore).toHaveBeenCalledTimes(3);
+        expect(restore.mock.calls.map(([, , options]) => options?.launchMessage)).toEqual([
+          "default",
+          "none",
+          "none",
+        ]);
+        expect(recoveryEvents("attempt")).toHaveLength(3);
+        expect(recoveryEvents("exhausted").map((entry) => entry.details)).toEqual([
+          { attempts: 3, reason: "max_attempts" },
+        ]);
+        expect(sessions.get("api-1")?.runtimeRecovery?.exhaustedAt).toEqual(expect.any(String));
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps the attempt budget and the spent prompt across a daemon restart", async () => {
+      enableRecovery();
+      const record = runningSession({ agentLaunchId: "launch-1" });
+      const sessions = createSessionStore(record);
+      const first = await recoveryService();
+      const firstProbe = vi.spyOn(first.internals, "readRuntimeSnapshot");
+      const firstRestore = spyRestore(first.service);
+      firstProbe.mockResolvedValue(live);
+      await first.service.get(record.id);
+      firstProbe.mockResolvedValue(dead);
+      await first.service.get(record.id);
+      await first.tick();
+      advance(60_000);
+      await first.tick();
+      expect(firstRestore).toHaveBeenCalledTimes(2);
+      first.service.dispose();
+
+      const second = await recoveryService();
+      const secondProbe = vi.spyOn(second.internals, "readRuntimeSnapshot");
+      const secondRestore = spyRestore(second.service);
+      try {
+        const { stopReason: _stopReason, ...stopped } = sessions.get(record.id) ?? record;
+        sessions.set(record.id, { ...stopped, status: "running", agentLaunchId: "launch-2" });
+        secondProbe.mockResolvedValue(live);
+        await second.service.get(record.id);
+        secondProbe.mockResolvedValue(dead);
+        await second.service.get(record.id);
+        expect(sessions.get(record.id)?.runtimeRecovery).toMatchObject({
+          attempts: 2,
+          lostLaunchId: "launch-2",
+          contextSentAt: expect.any(String),
+        });
+        advance(120_000);
+        await second.tick();
+        advance(240_000);
+        await second.tick();
+        await second.tick();
+        expect(secondRestore).toHaveBeenCalledOnce();
+        expect(secondRestore.mock.calls[0]?.[2]?.launchMessage).toBe("none");
+        expect(firstRestore.mock.calls.length + secondRestore.mock.calls.length).toBe(3);
+        expect(recoveryEvents("exhausted")).toHaveLength(1);
+      } finally {
+        second.service.dispose();
+      }
+    });
+
+    it("sends the restore prompt on the first automatic restore only", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const loseAgain = () => {
+        const current = sessions.get("api-1");
+        if (current)
+          sessions.set("api-1", { ...current, status: "stopped", stopReason: "runtime_lost" });
+      };
+      try {
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await tick();
+        expect(sessions.get("api-1")?.status).toBe("running");
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        loseAgain();
+        advance(60_000);
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await tick();
+        expect(sessions.get("api-1")?.status).toBe("running");
+        expect(buildAgentRestorePlanMock.mock.calls.at(-1)?.[2]).toBe("");
+        loseAgain();
+        advance(120_000);
+        findAgentSessionIdMock.mockResolvedValue(null);
+        buildAgentRestorePlanMock.mockResolvedValue(null);
+        mockTimerPromisesSleepWithFakeTimers();
+        tmuxSessionExistsMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+        await tick();
+        expect(buildAgentLaunchPlanMock.mock.calls.at(-1)?.[1]).toBe("");
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(3);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["load", "memory", "admission", "budget"] as const)(
+      "skips under %s without spending an attempt or emitting",
+      async (gate) => {
+        enableRecovery();
+        const sessions = createSessionStore(lostRecord());
+        const { service, internals, tick } = await recoveryService();
+        const restore = spyRestore(service);
+        const { SessionAdmissionDeniedError } = await import("../../src/session-service.js");
+        let release: () => void;
+        if (gate === "load") {
+          const load = vi.mocked(internals.readHostLoadPerCpu).mockReturnValue(4.01);
+          release = () => load.mockReturnValue(3.9);
+        } else if (gate === "memory") {
+          internals.memoryHold.engaged = true;
+          release = () => {
+            internals.memoryHold.engaged = false;
+          };
+        } else if (gate === "admission") {
+          const admission = vi.spyOn(internals, "assertAdmissible").mockImplementation(() => {
+            throw new SessionAdmissionDeniedError("full", "cap");
+          });
+          release = () => admission.mockRestore();
+        } else {
+          const budget = vi.spyOn(internals, "tokenBudgetActivationError").mockReturnValue("over");
+          release = () => budget.mockRestore();
+        }
+        try {
+          const before = sessions.get("api-1");
+          await tick();
+          expect(restore).not.toHaveBeenCalled();
+          expect(sessions.get("api-1")).toEqual(before);
+          expect(recoveryEvents("attempt")).toHaveLength(0);
+          release();
+          await tick();
+          expect(restore).toHaveBeenCalledOnce();
+          expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(1);
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("caps automatic restores at 2 in flight and 10 per hour", async () => {
+      enableRecovery();
+      const ids = Array.from({ length: 12 }, (_, index) => `api-${index + 1}`);
+      createSessionStore(...ids.map((id) => lostRecord(id)));
+      const { service, internals, tick } = await recoveryService();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const restore = spyRestore(service).mockImplementation(async () => {
+        await gate;
+        return {} as Awaited<ReturnType<SessionServiceInstance["restore"]>>;
+      });
+      try {
+        await internals.runRuntimeRecoveryTick();
+        await internals.runRuntimeRecoveryTick();
+        expect(restore).toHaveBeenCalledTimes(2);
+        release();
+        await service.settleBackgroundSpawns();
+        for (let i = 0; i < 10; i += 1) await tick();
+        expect(restore).toHaveBeenCalledTimes(10);
+        // An instant restore settles before the next claim, so only the hourly
+        // cap bounds this tick: 2 unclaimed plus 10 past backoff, 10 allowed.
+        advance(60 * 60_000);
+        await tick();
+        expect(restore).toHaveBeenCalledTimes(20);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("reports exhaustion once for a failed third attempt and for a failure that leaves the session errored", async () => {
+      enableRecovery();
+      const spent = new Date().toISOString();
+      const sessions = createSessionStore(
+        lostRecord("api-1", { attempts: 2, lastAttemptAt: spent, contextSentAt: spent }),
+        lostRecord("api-2"),
+        lostRecord("api-3", {
+          attempts: 1,
+          lastAttemptAt: spent,
+          contextSentAt: spent,
+          exhaustedAt: spent,
+        }),
+      );
+      const { service, tick } = await recoveryService();
+      advance(120_000);
+      spyRestore(service).mockImplementation(async (id) => {
+        const current = sessions.get(id);
+        if (id !== "api-1" && current) {
+          sessions.set(id, { ...current, status: "errored", error: "launch failed" });
+        }
+        throw new Error(`Failed to restore ${id}`);
+      });
+      try {
+        await tick();
+        for (let i = 0; i < 10; i += 1) {
+          advance(600_000);
+          await tick();
+        }
+        expect(
+          recoveryEvents("exhausted").map((entry) => [entry.sessionId, entry.details]),
+        ).toEqual([
+          ["api-1", { attempts: 3, reason: "max_attempts" }],
+          ["api-2", { attempts: 1, reason: "restore_failed" }],
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["lifecycle", "not_restorable", "changed_before"] as const)(
+      "refunds an attempt lost to another owner before launch (%s)",
+      async (shape) => {
+        enableRecovery();
+        const sessions = createSessionStore(lostRecord());
+        const { service, internals, tick } = await recoveryService();
+        const { SessionNotRestorableError } = await import("../../src/session-service.js");
+        const { SessionLifecycleError } = await import("../../src/session-lifecycle.js");
+        const error =
+          shape === "lifecycle"
+            ? new SessionLifecycleError("busy", 409, {
+                code: "session_lifecycle_conflict",
+                lifecycle: internals.lifecycle.snapshot("api-1"),
+              })
+            : shape === "not_restorable"
+              ? new SessionNotRestorableError("api-1", "not restorable", [])
+              : new Error("Session api-1 changed before restore");
+        spyRestore(service).mockRejectedValue(error);
+        const before = sessions.get("api-1")?.runtimeRecovery;
+        try {
+          await tick();
+          expect(sessions.get("api-1")?.runtimeRecovery).toEqual(before);
+          expect(recoveryEvents("attempt")).toHaveLength(1);
+          expect(recoveryEvents("exhausted")).toHaveLength(0);
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("counts a failure after the restore started and keeps the prompt spent", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const restore = spyRestore(service).mockRejectedValueOnce(
+        new Error("Session api-1 changed during restore"),
+      );
+      try {
+        await tick();
+        expect(sessions.get("api-1")?.runtimeRecovery).toMatchObject({
+          attempts: 1,
+          contextSentAt: expect.any(String),
+        });
+        advance(60_000);
+        await tick();
+        expect(restore.mock.calls.map(([, , options]) => options?.launchMessage)).toEqual([
+          "default",
+          "none",
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("claims nothing while restore warmup or a pane lock owns the session", async () => {
+      enableRecovery();
+      const sessions = createSessionStore(lostRecord());
+      const { service, internals, tick } = await recoveryService();
+      const restore = spyRestore(service);
+      try {
+        internals.restoreWarmupUntil.set("api-1", Date.now() + 10_000);
+        await tick();
+        internals.restoreWarmupUntil.delete("api-1");
+        await internals.withPaneWriteLock("api-1", async () => {
+          await internals.runRuntimeRecoveryTick();
+        });
+        expect(restore).not.toHaveBeenCalled();
+        expect(sessions.get("api-1")?.runtimeRecovery?.attempts).toBe(0);
+        expect(internals.runtimeRecoveryInFlight.size).toBe(0);
+        await tick();
+        expect(restore).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    describe("budget reset", () => {
+      const T0 = Date.parse("2026-03-18T10:05:00.000Z");
+      const MINUTE = 60_000;
+
+      const AT = new Date(T0).toISOString();
+      const ATTEMPTED: RuntimeRecoveryRecord = {
+        lostAt: AT,
+        lostLaunchId: "launch-1",
+        attempts: 1,
+        lastAttemptAt: AT,
+        contextSentAt: AT,
+      };
+
+      async function survivalSetup(recovery = ATTEMPTED, launchId = "launch-2") {
+        enableRecovery();
+        const sessions = createSessionStore(
+          runningSession({ agentLaunchId: launchId, runtimeRecovery: recovery }),
+        );
+        const { service, internals } = await recoveryService();
+        const observe = (state: SessionState, source: string, activityMs: number) =>
+          internals.trackRuntimeRecoverySurvival({
+            session: sessions.get("api-1") ?? runningSession(),
+            state,
+            source,
+            agentActivityAt: new Date(activityMs),
+          });
+        return { sessions, service, internals, observe };
+      }
+
+      it("clears after working on the new launch and 30 min survival since the attempt", async () => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup();
+        try {
+          advance(5 * MINUTE);
+          await observe("working", "jsonl", Date.now());
+          advance(25 * MINUTE - 1);
+          await observe("waiting", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+          advance(1);
+          await observe("waiting", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeUndefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("clears a never-attempted episode 30 min after the loss on a manually restored launch", async () => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup({
+          lostAt: AT,
+          lostLaunchId: "launch-1",
+          attempts: 0,
+        });
+        try {
+          advance(30 * MINUTE);
+          await observe("working", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeUndefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it.each([
+        ["status-source working", "status", 5 * MINUTE],
+        ["activity before the attempt", "jsonl", -1],
+      ] as const)("keeps the budget for %s", async (_label, source, activityOffset) => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup();
+        try {
+          advance(5 * MINUTE);
+          await observe("working", source, T0 + activityOffset);
+          advance(25 * MINUTE);
+          await observe("waiting", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("keeps the budget on the lost launch itself", async () => {
+        vi.setSystemTime(T0);
+        const { sessions, service, observe } = await survivalSetup(ATTEMPTED, "launch-1");
+        try {
+          advance(30 * MINUTE);
+          await observe("working", "jsonl", Date.now());
+          expect(sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+        } finally {
+          service.dispose();
+        }
+      });
+
+      it("needs a fresh working observation after a restart", async () => {
+        vi.setSystemTime(T0);
+        const first = await survivalSetup();
+        advance(5 * MINUTE);
+        await first.observe("working", "jsonl", Date.now());
+        first.service.dispose();
+        const second = await recoveryService();
+        try {
+          advance(25 * MINUTE);
+          await second.internals.trackRuntimeRecoverySurvival({
+            session: first.sessions.get("api-1") ?? runningSession(),
+            state: "waiting",
+            source: "jsonl",
+            agentActivityAt: new Date(),
+          });
+          expect(first.sessions.get("api-1")?.runtimeRecovery).toBeDefined();
+        } finally {
+          second.service.dispose();
+        }
+      });
+
+      it("runs from the attention sweep", async () => {
+        const { service, internals } = await survivalSetup();
+        const track = vi.spyOn(internals, "trackRuntimeRecoverySurvival");
+        try {
+          await internals.pollAttentionStates(false);
+          expect(track).toHaveBeenCalledWith(
+            expect.objectContaining({ session: expect.objectContaining({ id: "api-1" }) }),
+          );
+        } finally {
+          service.dispose();
+        }
+      });
+    });
+
+    it("never exposes runtimeRecovery in detail or dashboard views", async () => {
+      enableRecovery();
+      createSessionStore(lostRecord());
+      const { service, internals } = await recoveryService();
+      try {
+        expect(await service.get("api-1")).not.toHaveProperty("runtimeRecovery");
+        await internals.runDashboardCacheTick();
+        const [dashboard] = await service.list({ view: "dashboard" });
+        expect(dashboard?.id).toBe("api-1");
+        expect(dashboard).not.toHaveProperty("runtimeRecovery");
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("stops on runtimeRecovery.enabled false and resumes on hot reload", async () => {
+      enableRecovery(false);
+      createSessionStore(lostRecord());
+      const { service, tick } = await recoveryService();
+      const restore = spyRestore(service);
+      try {
+        await tick();
+        expect(restore).not.toHaveBeenCalled();
+        service.applyConfig(
+          { ...baseConfig(), runtimeRecovery: { enabled: true } } as unknown as AppConfig,
+          [],
+        );
+        await tick();
+        expect(restore).toHaveBeenCalledOnce();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps an in-flight recovery out of session GC", async () => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        runtimeRecovery: { enabled: true },
+        sessionGc: { ...baseConfig().sessionGc, enabled: true, olderThanDays: 0 },
+      });
+      workspaceExistsMock.mockReturnValue(false);
+      createSessionStore(lostRecord("api-1"), lostRecord("api-2"));
+      const { service, internals } = await recoveryService();
+      try {
+        internals.lastSessionGcSweepAt = 0;
+        internals.runtimeRecoveryInFlight.add("api-1");
+        await internals.runSessionGcSweep();
+        const calls = archiveSessionsMock.mock.calls as unknown as [string, SessionRecord[]][];
+        const archived = calls.flatMap(([, members]) => members.map((member) => member.id));
+        expect(archived).toContain("api-2");
+        expect(archived).not.toContain("api-1");
+      } finally {
+        service.dispose();
+      }
     });
   });
 });
