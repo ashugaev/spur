@@ -38676,6 +38676,70 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it.each([
+      { name: "legacy probe error, timed-out snapshot", evidence: "legacy", path: "snapshot" },
+      { name: "legacy probe error, thrown timeout", evidence: "legacy", path: "thrown" },
+      { name: "serverErrorAt, timed-out snapshot", evidence: "serverErrorAt", path: "snapshot" },
+    ] as const)(
+      "T12: a running record with $name keeps runtimeAlive true in error state",
+      async ({ evidence, path }) => {
+        const record = codexRecord(
+          evidence === "legacy"
+            ? {
+                error: "Session status detection failed: tmux list-windows failed: exit 1",
+                errorSource: "runtime_probe",
+              }
+            : { serverErrorAt: "2026-03-18T10:00:00.000Z" },
+        );
+        createSessionStore(record);
+        const service = await createDisposedSessionService();
+        if (path === "snapshot") {
+          timeOutTmux();
+        } else {
+          const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+          vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockRejectedValue(
+            new TmuxProbeUnknownError(TIMED_OUT.diagnostic, { timedOut: true }),
+          );
+        }
+        const view = await service.get(record.id);
+        expect(view.status).toBe("running");
+        expect(view.state).toBe("error");
+        expect(view.runtimeAlive).toBe(true);
+        expect(view.runtimeProbeStale).toBeUndefined();
+        service.dispose();
+      },
+    );
+
+    it("T12: boot reconcile persists no first-read non-timeout diagnostic", async () => {
+      const record = codexRecord();
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: true,
+        diagnostic: "tmux list-windows failed: exit 1",
+      });
+      writeSessionMock.mockClear();
+      await service.reconcileStoppedSessions();
+      expect(sessions.get(record.id)?.status).toBe("running");
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("T12: a record that left live status restarts its streak from zero failures", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      seedProbeStreak(service, record, 2);
+      sessions.set(record.id, { ...record, status: "stopped", stopReason: "manual_pause" });
+      await service.get(record.id);
+      sessions.set(record.id, record);
+      timeOutTmux();
+      expect((await service.get(record.id)).runtimeProbeStale?.failures).toBe(1);
+      service.dispose();
+    });
+
     // Same service as the caller: the module (and its error classes) reload per service.
     async function processProbeError(service: unknown, unresponsive: boolean): Promise<unknown> {
       probeTmuxProcessMatchMock.mockResolvedValue({
@@ -38848,6 +38912,8 @@ describe("SessionService", () => {
         await probing;
         if (boundary === "classification" || boundary === "boot") {
           expect(probe).toHaveBeenNthCalledWith(2, record, { fresh: true });
+          // Counted fresh-read failure: the streak sits at the persist threshold.
+          seedProbeStreak(service, record, 3);
         }
         if (guard === "lifecycle") {
           const owner = internals.lifecycle.begin("complete", [record.id]);
@@ -38880,9 +38946,7 @@ describe("SessionService", () => {
         const after = sessions.get(record.id);
         expect(after?.queuedMessages).toEqual(replacement.queuedMessages);
         expect(after?.scheduledWake).toEqual(replacement.scheduledWake);
-        // A classify fresh-read failure after a readable first read is the
-        // streak's first failure: below the persist threshold, no write.
-        if (guard === "current" && boundary !== "classification") {
+        if (guard === "current") {
           expect(after?.error).toBe(
             `Session status detection failed: ${boundary === "reporting" ? `Resource readout ${record.tmuxSession}: ` : ""}${diagnostic}`,
           );

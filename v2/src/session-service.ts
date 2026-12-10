@@ -923,11 +923,14 @@ function viewRuntimeAlive(
     : classified.runtime.runtimeAlive;
 }
 
-function runtimeProbeStaleView(classified: Pick<SessionStateResult, "runtimeProbeStreak">): {
+// An error state reports recorded evidence, not a last known state.
+function runtimeProbeStaleView(
+  classified: Pick<SessionStateResult, "runtimeProbeStreak" | "state">,
+): {
   runtimeProbeStale?: RuntimeProbeStale;
 } {
   const streak = classified.runtimeProbeStreak;
-  return streak
+  return streak && classified.state !== "error"
     ? {
         runtimeProbeStale: {
           since: new Date(streak.since).toISOString(),
@@ -9181,7 +9184,10 @@ export class SessionService {
           }
           await this.checkPrForSession(session, classified.state);
           if (this.isDeliveryStopped()) return;
-          if (detectionOnlyError || classified.runtimeProbeStreak) {
+          if (
+            detectionOnlyError ||
+            (classified.runtimeProbeStreak && classified.state !== "error")
+          ) {
             const previousAttention = this.attentionStates.get(view.id);
             if (previousAttention !== undefined) nextStates.set(view.id, previousAttention);
             const previousRunState = this.lastObservedRunStates.get(view.id);
@@ -30784,7 +30790,7 @@ export class SessionService {
           {
             diagnostic: runtime.diagnostic ?? UNKNOWN_RUNTIME_DIAGNOSTIC,
             timedOut: runtime.probeTimedOut === true,
-            counted: reason === "runtime_check",
+            counted: true,
           },
           "runtime_probe",
           probeRevision,
@@ -30810,7 +30816,7 @@ export class SessionService {
           const failure = probeErrorFailure(error);
           const retained = this.retainDetectionError(
             session,
-            { ...failure, counted: reason === "runtime_check" },
+            { ...failure, counted: true },
             "runtime_probe",
             probeRevision,
             journalPolicy,
@@ -30880,7 +30886,7 @@ export class SessionService {
           {
             diagnostic: confirmedRuntime.diagnostic ?? UNKNOWN_RUNTIME_DIAGNOSTIC,
             timedOut: confirmedRuntime.probeTimedOut === true,
-            counted: reason === "runtime_check",
+            counted: true,
           },
           "runtime_probe",
           probeRevision,
@@ -31265,8 +31271,10 @@ export class SessionService {
         processAlive: false,
         tmuxActivityAt: null,
         probeUnresponsive: true,
+        ...(failure.timedOut ? { probeTimedOut: true } : {}),
         diagnostic,
       },
+      ...(streak ? { runtimeProbeStreak: { since: streak.since, failures: streak.failures } } : {}),
       state: "error",
       source: "status",
       workspacePresent: false,
@@ -31642,6 +31650,7 @@ export class SessionService {
       probeUnresponsive: false,
     };
     const liveStatus = isLiveSessionStatus(session.status);
+    if (!liveStatus) this.runtimeProbeStreaks.delete(session.id);
     const backoffStreak = liveStatus ? this.probeStreakInBackoff(session) : undefined;
     if (backoffStreak) {
       runtime = {
@@ -31936,6 +31945,17 @@ export class SessionService {
     }
     let runtimeProbeStreak: SessionStateResult["runtimeProbeStreak"];
     if (
+      runtime.probeUnresponsive &&
+      codexProbeRecovery === undefined &&
+      isLiveSessionStatus(effectiveSession.status)
+    ) {
+      const streak = this.noteProbeFailure(effectiveSession, {
+        timedOut: runtime.probeTimedOut === true,
+        ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
+      });
+      runtimeProbeStreak = { since: streak.since, failures: streak.failures };
+    }
+    if (
       workspace.diagnostic ||
       (hasRetainedSessionError(effectiveSession) && codexProbeRecovery === undefined)
     ) {
@@ -31946,13 +31966,8 @@ export class SessionService {
       if (effectiveSession.serverErrorAt) {
         state = "error";
         classifiedDetail = "State: error";
-      } else if (isLiveSessionStatus(effectiveSession.status)) {
+      } else if (runtimeProbeStreak) {
         state = this.lastKnownState(effectiveSession);
-        const streak = this.noteProbeFailure(effectiveSession, {
-          timedOut: runtime.probeTimedOut === true,
-          ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
-        });
-        runtimeProbeStreak = { since: streak.since, failures: streak.failures };
       } else {
         state = statusFallbackState(effectiveSession);
       }
