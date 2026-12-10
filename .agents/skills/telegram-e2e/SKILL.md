@@ -51,7 +51,7 @@ SCENARIOS
   Each passes within 60s of the user action, with no duplicate prompt in the agent pane.
 
   1. Agent send: request Telegram buttons X/Y. Forum answer starts with body, keyboard renders, topic title precedes session id. Later answers omit session label; forum binding confirmations omit identity.
-  2. Click: keyboard turns "Sending: X…" then single "Selected: X" button, message text unchanged, toast "Sent: X", agent answers.
+  2. Click: keyboard turns "Sending: X…" then single "Selected: X" button, message text unchanged, toast "Sent: X", agent answers. Then agent sends buttons X/Y, a buttonless reply, buttons Z/W; click X on the first message: delivered, Z/W stay live.
   3. Topic reply: reply-to agent message; placeholder "Received. <label> is thinking..." becomes answer.
   4. DM spawn: unbound autoSpawn or `/spawn` wizard creates canonical topic before launch; DM acknowledgment links it. Second agent owns separate topic; body/buttons/attention stay there.
   5. Legacy DM/group-main/foreign-topic text/reply/buttons: migrate and redirect without delivery/consent decision. Preserve other owners; exact-topic continuation succeeds. Legacy General/DM binding: stop isolated daemon, add `{chatId, sessionId}` entries without `messageThreadId` (forum id; tester DM id) to `<dataDir>/source-state/telegram/<project>/<source>.json` `bindings`, start daemon, send there.

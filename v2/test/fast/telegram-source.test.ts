@@ -1020,12 +1020,7 @@ describe("telegramSourceModule", () => {
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
           ...entry,
         }));
-        writeTelegramOffer(dataDir, "api", "telegram", {
-          sessionId: "api-1",
-          chatId: -1001,
-          choices,
-          keepInterfaceConsent: false,
-        });
+        writeTelegramOffer(dataDir, "api", "telegram", choices);
         return {
           inline_keyboard: choices.map((choice) => [
             { text: choice.text, callback_data: `spur_choice:${choice.token}` },
@@ -1977,23 +1972,18 @@ describe("telegramSourceModule", () => {
     tempDirs.push(dataDir);
     const { bot, emit, logger } = await startSource(dataDir);
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
 
     await bot.emitCallback({
       callbackQuery: {
@@ -2030,33 +2020,28 @@ describe("telegramSourceModule", () => {
     tempDirs.push(dataDir);
     const { bot, emit } = await startSource(dataDir);
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes, deploy",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-        {
-          token: "tok1",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Later",
-          value: "wait",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes, deploy",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      {
+        token: "tok1",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Later",
+        value: "wait",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
     const editMessageText = vi.fn().mockResolvedValue(undefined);
     const editMessageReplyMarkup = vi.fn().mockResolvedValue(undefined);
@@ -2152,23 +2137,18 @@ describe("telegramSourceModule", () => {
       const { bot, emit } = await startSource(dataDir);
       if (!bot) throw new Error("missing bot");
       // A stale thread on the stored choice must lose to the clicked message's own.
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: -1001,
-        choices: [
-          {
-            token: "tok0",
-            offerId: "offer-1",
-            sessionId: "api-1",
-            chatId: -1001,
-            messageThreadId: 11,
-            text: "Yes",
-            value: "yes",
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          },
-        ],
-        keepInterfaceConsent: false,
-      });
+      writeTelegramOffer(dataDir, "api", "telegram", [
+        {
+          token: "tok0",
+          offerId: "offer-1",
+          sessionId: "api-1",
+          chatId: -1001,
+          messageThreadId: 11,
+          text: "Yes",
+          value: "yes",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ]);
       const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
 
       await bot.emitCallback({
@@ -2196,23 +2176,18 @@ describe("telegramSourceModule", () => {
     tempDirs.push(dataDir);
     const { bot, emit } = await startSource(dataDir);
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          ...(threadId !== undefined ? { messageThreadId: threadId } : {}),
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        ...(threadId !== undefined ? { messageThreadId: threadId } : {}),
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     await bot.emitCallback({
       callbackQuery: {
         data: "spur_choice:tok0",
@@ -2232,6 +2207,134 @@ describe("telegramSourceModule", () => {
     expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
   });
 
+  it("delivers a click on an older offer after newer offers", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot, emit } = await startSource(dataDir);
+    if (!bot) throw new Error("missing bot");
+    const choice = (token: string, offerId: string, value: string) => ({
+      token,
+      offerId,
+      sessionId: "api-1",
+      chatId: -1001,
+      messageThreadId: 22,
+      text: value,
+      value,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      choice("old-a", "offer-1", "pr12:merge"),
+      choice("old-b", "offer-1", "pr12:hold"),
+    ]);
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      choice("new-a", "offer-2", "host:update"),
+      choice("new-b", "offer-2", "host:hold"),
+    ]);
+    const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
+
+    await bot.emitCallback({
+      callbackQuery: {
+        data: "spur_choice:old-a",
+        message: {
+          message_id: 90,
+          message_thread_id: 22,
+          is_topic_message: true,
+          chat: { id: -1001 },
+        },
+        from: { id: 123, username: "alek" },
+      },
+      answerCallbackQuery,
+    });
+
+    expect(answerCallbackQuery).toHaveBeenCalledWith("Sent: pr12:merge");
+    expect(emit).toHaveBeenCalledWith(
+      "telegram:message",
+      expect.objectContaining({ sessionId: "api-1", messageId: 90, text: "pr12:merge" }),
+    );
+    expect(readTelegramChoices(dataDir, "api", "telegram").map((entry) => entry.token)).toEqual([
+      "new-a",
+      "new-b",
+    ]);
+  });
+
+  it("delivers a stored choice after source restart", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
+    const first = await startSource(dataDir);
+    await first.handle.stop();
+    const second = await startSource(dataDir);
+    const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
+
+    await required(botInstances.at(-1)).emitCallback({
+      callbackQuery: {
+        data: "spur_choice:tok0",
+        message: {
+          message_id: 90,
+          message_thread_id: 22,
+          is_topic_message: true,
+          chat: { id: -1001 },
+        },
+        from: { id: 123, username: "alek" },
+      },
+      answerCallbackQuery,
+    });
+
+    expect(answerCallbackQuery).toHaveBeenCalledWith("Sent: Yes");
+    expect(second.emit).toHaveBeenCalledWith(
+      "telegram:message",
+      expect.objectContaining({ sessionId: "api-1", text: "yes" }),
+    );
+    expect(first.emit).not.toHaveBeenCalled();
+    await second.handle.stop();
+  });
+
+  it("delivers a click on an inaccessible message to the stored thread", async () => {
+    const dataDir = await createTempDir("spur-telegram-source-");
+    tempDirs.push(dataDir);
+    const { bot, emit } = await startSource(dataDir);
+    if (!bot) throw new Error("missing bot");
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 29 * 24 * 60 * 60_000).toISOString(),
+      },
+    ]);
+    const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
+
+    // Telegram sends date 0 and no thread for a message older than 48 hours.
+    await bot.emitCallback({
+      callbackQuery: {
+        data: "spur_choice:tok0",
+        message: { message_id: 90, date: 0, chat: { id: -1001 } },
+        from: { id: 123 },
+      },
+      answerCallbackQuery,
+    });
+
+    expect(emit).toHaveBeenCalledOnce();
+    expect(emit.mock.calls[0]?.[1]).toMatchObject({ messageThreadId: 22, text: "yes" });
+    expect(answerCallbackQuery).toHaveBeenCalledWith("Sent: Yes");
+    expect(readTelegramChoices(dataDir, "api", "telegram")).toEqual([]);
+  });
+
   it("carries an unconsumed status message across a click", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
@@ -2247,23 +2350,18 @@ describe("telegramSourceModule", () => {
       statusMessageId: 77,
       lastReplyAt: "2026-03-18T10:02:00.000Z",
     });
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
 
     await bot.emitCallback({
       callbackQuery: {
@@ -2289,36 +2387,36 @@ describe("telegramSourceModule", () => {
   it("tells a click that lost the race the choice is gone", async () => {
     const dataDir = await createTempDir("spur-telegram-source-");
     tempDirs.push(dataDir);
-    // A buttonless reply retiring the offer between the peek and the take is the
-    // only way the take loses; listSessions is the await that opens the window.
+    // A sibling click spending the offer between the peek and the take makes the
+    // take lose; listSessions is the await that opens the window.
     const listSessions = vi.fn().mockImplementation(() => {
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: -1001,
-        choices: [],
-        keepInterfaceConsent: true,
-      });
+      metadataModule.takeTelegramChoice(dataDir, "api", "telegram", "tok1", -1001);
       return Promise.resolve([{ id: "api-1", project: "api", agent: "codex", state: "waiting" }]);
     });
     const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), { listSessions });
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      {
+        token: "tok1",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "No",
+        value: "no",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
     const editMessageReplyMarkup = vi.fn().mockResolvedValue(undefined);
 
@@ -2355,23 +2453,18 @@ describe("telegramSourceModule", () => {
     tempDirs.push(dataDir);
     const { bot, emit } = await startSource(dataDir);
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
 
     await bot.emitCallback({
       callbackQuery: {
@@ -2401,25 +2494,20 @@ describe("telegramSourceModule", () => {
       const dataDir = await createTempDir("spur-telegram-legacy-choice-");
       tempDirs.push(dataDir);
       const { bot, emit } = await startSource(dataDir);
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: 123,
-        choices: [
-          {
-            token: "legacy",
-            offerId: "legacy",
-            sessionId: "api-1",
-            chatId: 123,
-            text: "Approve",
-            value: "approved",
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            ...(kind === "consent"
-              ? { interfaceConsent: { challenge: "legacy", decision: "approved" as const } }
-              : {}),
-          },
-        ],
-        keepInterfaceConsent: false,
-      });
+      writeTelegramOffer(dataDir, "api", "telegram", [
+        {
+          token: "legacy",
+          offerId: "legacy",
+          sessionId: "api-1",
+          chatId: 123,
+          text: "Approve",
+          value: "approved",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          ...(kind === "consent"
+            ? { interfaceConsent: { challenge: "legacy", decision: "approved" as const } }
+            : {}),
+        },
+      ]);
       const take = vi.spyOn(metadataModule, "takeTelegramChoice");
       const decide = vi.spyOn(consentModule, "decideConsent");
       const policy = vi.spyOn(consentModule, "consentPolicy");
@@ -2489,34 +2577,40 @@ describe("telegramSourceModule", () => {
     const listSessions = vi.fn().mockResolvedValue([]);
     const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), { listSessions });
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
     const inactive = { text: "This choice is no longer active.", show_alert: true };
 
     await bot.emitCallback({
       callbackQuery: {
         data: "spur_choice:missing",
-        message: { message_id: 90, chat: { id: -1001 } },
+        message: {
+          message_id: 90,
+          message_thread_id: 22,
+          is_topic_message: true,
+          chat: { id: -1001 },
+        },
         from: { id: 123, username: "alek" },
       },
       answerCallbackQuery,
     });
     expect(answerCallbackQuery).toHaveBeenLastCalledWith(inactive);
+    // The rejection names the clicked message, so a dead click maps to its offer.
+    expect(
+      readEventLog(dataDir).find((entry) => entry.event === "source.telegram.choice_rejected"),
+    ).toMatchObject({
+      details: { reason: "inactive", chatId: -1001, messageId: 90, messageThreadId: 22 },
+    });
 
     // A token from another chat must not fire, and stays unconsumed.
     await bot.emitCallback({
@@ -4391,23 +4485,18 @@ describe("telegramSourceModule", () => {
     tempDirs.push(dataDir);
     const { bot } = await startSource(dataDir);
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     const editMessageText = vi.fn().mockResolvedValue(undefined);
     const editMessageReplyMarkup = vi.fn().mockResolvedValue(undefined);
 
@@ -4456,23 +4545,18 @@ describe("telegramSourceModule", () => {
     });
     const dm = telegramContext({ chat: { id: 123 } });
     expect(readTelegramReplyTarget(dataDir, "api-1")?.statusMessageId).toBe(77);
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
 
     await bot.emitCallback({
       callbackQuery: {
@@ -4596,23 +4680,18 @@ describe("telegramSourceModule", () => {
         chatId: -1001,
         ...(isTopic ? { messageThreadId: 22 } : {}),
       });
-      writeTelegramOffer(dataDir, "api", "telegram", {
-        sessionId: "api-1",
-        chatId: -1001,
-        choices: [
-          {
-            token: "tok0",
-            offerId: "offer-1",
-            sessionId: "api-1",
-            chatId: -1001,
-            text: "Yes",
-            value: "yes",
-            expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            interfaceConsent: { challenge: "c1", decision: "approved" },
-          },
-        ],
-        keepInterfaceConsent: false,
-      });
+      writeTelegramOffer(dataDir, "api", "telegram", [
+        {
+          token: "tok0",
+          offerId: "offer-1",
+          sessionId: "api-1",
+          chatId: -1001,
+          text: "Yes",
+          value: "yes",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          interfaceConsent: { challenge: "c1", decision: "approved" },
+        },
+      ]);
       recordTelegramMessages(
         dataDir,
         "api",
@@ -4685,18 +4764,8 @@ describe("telegramSourceModule", () => {
       value: "yes",
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [offer(-1001, "here")],
-      keepInterfaceConsent: false,
-    });
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -2002,
-      choices: [offer(-2002, "elsewhere")],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [offer(-1001, "here")]);
+    writeTelegramOffer(dataDir, "api", "telegram", [offer(-2002, "elsewhere")]);
 
     await bot.emitText(telegramContext({ text: "/spawn claude do X" }));
 
@@ -4885,23 +4954,18 @@ describe("telegramSourceModule", () => {
       ]);
     const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), { listSessions });
     if (!bot) throw new Error("missing bot");
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     const answerCallbackQuery = vi.fn().mockResolvedValue(undefined);
     const editMessageReplyMarkup = vi.fn().mockResolvedValue(undefined);
     const offerMarkup = {
@@ -7418,23 +7482,18 @@ describe("telegramSourceModule inbound delivery under lookup failure", () => {
   it("alerts once and keeps the offer clickable when a choice callback fails", async () => {
     const error = new Error("lookup failed");
     const { bot, dataDir } = await startBound(vi.fn().mockRejectedValue(error));
-    writeTelegramOffer(dataDir, "api", "telegram", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [
-        {
-          token: "tok0",
-          offerId: "offer-1",
-          sessionId: "api-1",
-          chatId: -1001,
-          messageThreadId: 22,
-          text: "Yes",
-          value: "yes",
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-      keepInterfaceConsent: false,
-    });
+    writeTelegramOffer(dataDir, "api", "telegram", [
+      {
+        token: "tok0",
+        offerId: "offer-1",
+        sessionId: "api-1",
+        chatId: -1001,
+        messageThreadId: 22,
+        text: "Yes",
+        value: "yes",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ]);
     const offerMarkup = {
       inline_keyboard: [[{ text: "Yes", callback_data: "spur_choice:tok0" }]],
     };
@@ -7475,6 +7534,8 @@ describe("telegramSourceModule inbound delivery under lookup failure", () => {
       {
         reason: "internal",
         chatId: -1001,
+        messageId: 90,
+        messageThreadId: 22,
         userId: 123,
         consent: false,
         error: "lookup failed",
