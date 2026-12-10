@@ -7549,13 +7549,7 @@ describe("telegram voice retry", () => {
     expect(transcribe).toHaveBeenCalledTimes(3);
     expect(emit).toHaveBeenCalledOnce();
     const [offer] = readTelegramChoices(dataDir, "api", "telegram");
-    expect(offer?.voiceRetry).toEqual({
-      stage: "transcription",
-      fileId: "file-1",
-      fileUniqueId: "unique-1",
-      messageId: 10,
-      duration: 3,
-    });
+    expect(offer?.voiceRetry).toEqual({ stage: "transcription", fileId: "file-1", messageId: 10 });
     expect(offer?.token).toMatch(/^[0-9a-f]{16}$/);
     expect(voice.api.editMessageText).toHaveBeenCalledExactlyOnceWith(
       -1001,
@@ -7943,9 +7937,7 @@ describe("telegram voice retry", () => {
           voiceRetry: {
             stage: "transcription",
             fileId: "file-1",
-            fileUniqueId: "unique-1",
             messageId: 10,
-            duration: 3,
           },
         },
       ]);

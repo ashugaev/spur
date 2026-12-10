@@ -528,9 +528,7 @@ export interface TelegramChoice {
   voiceRetry?: {
     stage: "download" | "transcription";
     fileId: string;
-    fileUniqueId: string;
     messageId: number;
-    duration: number;
     fileSize?: number;
   };
 }

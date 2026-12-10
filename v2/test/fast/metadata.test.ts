@@ -993,9 +993,7 @@ describe("telegram source state", () => {
     const voiceRetry = {
       stage: "download" as const,
       fileId: "file-1",
-      fileUniqueId: "unique-1",
       messageId: 10,
-      duration: 3,
       fileSize: 4096,
     };
     writeTelegramOffer(dataDir, "api", "tg", [

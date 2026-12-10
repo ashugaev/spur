@@ -571,11 +571,8 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
         (voice.stage === "download" || voice.stage === "transcription") &&
         typeof voice.fileId === "string" &&
         voice.fileId.length > 0 &&
-        typeof voice.fileUniqueId === "string" &&
         typeof voice.messageId === "number" &&
         Number.isSafeInteger(voice.messageId) &&
-        typeof voice.duration === "number" &&
-        Number.isFinite(voice.duration) &&
         (voice.fileSize === undefined ||
           (typeof voice.fileSize === "number" && Number.isSafeInteger(voice.fileSize))))) &&
     (choice.requestId === undefined

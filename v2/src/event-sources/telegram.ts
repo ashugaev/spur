@@ -1852,12 +1852,11 @@ async function retryVoiceNote(
   const deps = runtime.deps;
   const { chatId } = choice;
   const thread = click.threadId !== undefined ? { message_thread_id: click.threadId } : {};
+  // Replies on this path carry at most a reply_markup option (editOrReply).
   const ctx: Pick<TelegramTextContext, "reply" | "api"> = {
-    reply: (text, options) =>
-      api.sendMessage(chatId, text, {
-        ...thread,
-        ...(options as { reply_markup?: TelegramInlineMarkup } | undefined),
-      }),
+    reply(text: string, options?: { reply_markup?: TelegramInlineMarkup }) {
+      return api.sendMessage(chatId, text, { ...thread, ...options });
+    },
     api,
   };
   const retire = (): void => {
@@ -3224,9 +3223,7 @@ async function runMediaTask(
           ? {
               stage: "download",
               fileId: member.file.file_id,
-              fileUniqueId: member.file.file_unique_id,
               messageId: member.message.message_id,
-              duration: member.message.voice?.duration ?? 0,
               ...(member.file.file_size !== undefined ? { fileSize: member.file.file_size } : {}),
             }
           : undefined;
