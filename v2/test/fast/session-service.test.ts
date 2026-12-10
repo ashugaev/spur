@@ -38183,7 +38183,7 @@ describe("SessionService", () => {
     };
     const PAST_BACKOFF_MS = 31_000;
     const probeEvents = () =>
-      logSpurEventMock.mock.calls
+      [...logSpurEventMock.mock.calls, ...logSpurEventUncollapsedMock.mock.calls]
         .map(([, entry]) => entry)
         .filter((entry) => entry.event === "session.runtime.probe_unresponsive");
     const phaseCount = (phase: string) =>
@@ -38208,6 +38208,7 @@ describe("SessionService", () => {
       const service = await createDisposedSessionService();
       expect((await service.get(record.id)).state).toBe("waiting");
       logSpurEventMock.mockClear();
+      logSpurEventUncollapsedMock.mockClear();
       writeSessionMock.mockClear();
       return { sessions, service, record };
     }
@@ -38309,6 +38310,10 @@ describe("SessionService", () => {
         error: "Session status detection failed: tmux list-windows failed: exit 1",
         errorSource: "runtime_probe",
       });
+      // Only the streak phase events report the episode.
+      expect(probeEvents().filter((entry) => entry.details?.["phase"] === undefined)).toHaveLength(
+        0,
+      );
       service.dispose();
     });
 
@@ -38561,6 +38566,7 @@ describe("SessionService", () => {
       async function readoutService() {
         const ctx = await waitingCodexService(codexRecord({ sidecarNames: ["dev"] }));
         logSpurEventMock.mockClear();
+        logSpurEventUncollapsedMock.mockClear();
         writeSessionMock.mockClear();
         return ctx;
       }
@@ -38641,6 +38647,9 @@ describe("SessionService", () => {
         }
         expect(Date.now() - started).toBeLessThan(10 * 60 * 1000);
         expect(probeEvents().length).toBeLessThanOrEqual(3);
+        expect(
+          probeEvents().filter((entry) => entry.details?.["phase"] === undefined),
+        ).toHaveLength(0);
         service.dispose();
       });
 
