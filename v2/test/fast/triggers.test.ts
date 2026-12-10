@@ -6529,6 +6529,61 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  it("does not replace a stopped owner while another live session is bound to the PR", async () => {
+    const spawnMock = vi.fn().mockResolvedValue({ id: "api-10" });
+    const getMock = vi
+      .fn()
+      .mockImplementation((sessionId: string) =>
+        Promise.resolve(
+          sessionId === "api-9"
+            ? { id: "api-9", status: "stopped", state: "stopped", workspaceExists: true }
+            : { id: sessionId, status: "running", state: "working", workspaceExists: true },
+        ),
+      );
+    useWorkItemLifecycleStore([runningWorkItemLifecycle()]);
+    const { startConfiguredTriggers } = await loadTriggersModule();
+    const { writeSession } = await import("../../src/metadata.js");
+    const dataDir = mkdtempSync(join(tmpdir(), "spur-work-item-owner-"));
+    writeSession(dataDir, {
+      id: "api-foreign",
+      project: "api",
+      agent: "claude",
+      prompt: "review",
+      branch: "main",
+      worktree: false,
+      worktreePath: ".",
+      tmuxSession: "api-foreign",
+      launchCommand: "claude",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      pr: { number: 42, repo: "acme/api", url: "https://github.com/acme/api/pull/42" },
+    });
+    const bus = new EventBus();
+    const controller = startConfiguredTriggers({
+      config: { ...workItemSpawnConfig(), dataDir } as never,
+      bus,
+      sessionService: { get: getMock, spawn: spawnMock } as never,
+      logger: { warn: vi.fn() },
+    });
+
+    try {
+      bus.emit(workItemEvent());
+      await vi.waitFor(() => {
+        expect(
+          logSpurEventMock.mock.calls.some(
+            ([, entry]) =>
+              entry.event === "trigger.spawn.suppressed" && entry.details?.reason === "desk_active",
+          ),
+        ).toBe(true);
+      });
+      expect(spawnMock).not.toHaveBeenCalled();
+    } finally {
+      await controller.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("never spawns a second session for a stale-parked work-item owner (still owns the work, wakes silently instead)", async () => {
     const spawnMock = vi.fn().mockResolvedValue({ id: "api-10" });
     const getMock = vi.fn().mockResolvedValue({

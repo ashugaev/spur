@@ -9,8 +9,11 @@ import {
   listSessions,
   readPendingSpawnWork,
   readSession,
+  readWorkItemLifecycles,
+  recordWorkItemLifecycle,
   writeSession,
 } from "../../src/metadata.js";
+import { emitWorkItemBacklog } from "../../src/event-sources/work-item-backlog.js";
 import {
   IdempotencyKeyConflictError,
   InvalidIdempotencyKeyError,
@@ -508,5 +511,142 @@ describe("api idempotency key after a failed launch", () => {
       service.spawnFromRequest({ ...request, idempotencyKey: "k" }, "background"),
     ).resolves.toMatchObject({ id: created?.id, status: "errored", replayed: true });
     expect(listSessions(f.dataDir)).toHaveLength(1);
+  });
+});
+
+describe("api work-item claim", () => {
+  it("API desk bound to a PR claims the work item so the trigger does not spawn", async () => {
+    const f = fixture();
+    writeFileSync(
+      join(f.dir, "spur.yaml"),
+      JSON.stringify({
+        dataDir: f.dataDir,
+        worktreeDir: join(f.dir, "worktrees"),
+        projects: {
+          test: {
+            path: f.dir,
+            sources: { "gh-pr": { type: "github", query: "repo:acme/api" } },
+            triggers: {
+              review: {
+                source: "gh-pr",
+                event: "github:work_item.new",
+                spawn: { prompt: "Review {{url}}", overrides: { worktree: false } },
+              },
+            },
+          },
+        },
+      }),
+    );
+    const url = "https://github.com/acme/api/pull/7";
+    const item = { externalId: "acme/api#7", url, number: 7, title: "PR", repo: "acme/api" };
+    const base = { ...item, autoClose: true, createdAt: new Date().toISOString() };
+    recordWorkItemLifecycle(f.dataDir, "test", "gh-pr", {
+      ...base,
+      state: "failed",
+      error: "boom",
+      attempts: 2,
+      retryAt: new Date(Date.now() - 1).toISOString(),
+    });
+    recordWorkItemLifecycle(f.dataDir, "test", "gh-pr", {
+      ...base,
+      externalId: "acme/api#8",
+      number: 8,
+      url: "https://github.com/acme/api/pull/8",
+      state: "pending",
+      spawnWorkId: "trigger-work",
+    });
+    const service = f.fresh();
+    let launched = 0;
+    vi.spyOn(
+      service as unknown as { spawnOnce(request: SpawnSessionRequest): Promise<SessionView> },
+      "spawnOnce",
+    ).mockImplementation(async (fp) => {
+      launched += 1;
+      writeSession(f.dataDir, {
+        ...f.record("running", fp, `api:k${launched}`),
+        id: `test-api-${launched}`,
+        ...(fp.slots?.links ? { slots: { links: fp.slots.links } } : {}),
+      });
+      return { id: `test-api-${launched}`, status: "running" } as SessionView;
+    });
+    vi.spyOn(service, "get").mockImplementation(
+      async (id: string) =>
+        ({ id, status: "running", state: "working", workspaceExists: true }) as SessionView,
+    );
+    await service.spawnFromRequest(
+      {
+        project: "test",
+        prompt: "desk",
+        overrides: { worktree: false },
+        slots: { links: [{ label: "pr", url }] },
+        idempotencyKey: "k1",
+      },
+      "foreground",
+    );
+    const claim = readWorkItemLifecycles(f.dataDir, "test", "gh-pr").get(item.externalId);
+    expect(claim).toMatchObject({
+      state: "running",
+      sessionId: "test-api-1",
+      autoClose: false,
+      attempts: 2,
+    });
+    expect(claim).not.toHaveProperty("retryAt");
+    await service.spawnFromRequest(
+      {
+        project: "test",
+        prompt: "desk",
+        overrides: { worktree: false },
+        slots: { links: [{ label: "pr", url: "https://github.com/acme/api/pull/8" }] },
+      },
+      "foreground",
+    );
+    expect(readWorkItemLifecycles(f.dataDir, "test", "gh-pr").get("acme/api#8")).toMatchObject({
+      state: "pending",
+      spawnWorkId: "trigger-work",
+    });
+
+    const bus = new EventBus();
+    const spawn = vi.spyOn(service, "spawn");
+    const controller = startConfiguredTriggers({
+      config: service.config,
+      bus,
+      sessionService: service,
+      autoPing: { setConfiguredRouteAuthorities: vi.fn() } as never,
+    });
+    try {
+      const emit = vi.fn((name: string, data: unknown) =>
+        bus.emit({ projectId: "test", sourceId: "gh-pr", name, occurrenceId: "poll", data }),
+      );
+      emitWorkItemBacklog(
+        {
+          dataDir: f.dataDir,
+          projectId: "test",
+          sourceId: "gh-pr",
+          config: { type: "github", intervalMs: 1, emitExisting: true, runOnStart: false },
+          emit,
+        } as never,
+        "github:work_item.new",
+        new Set([item.externalId]),
+        [{ repo: item.repo, externalId: item.externalId, data: item }],
+      );
+      expect(emit).not.toHaveBeenCalled();
+      bus.emit({
+        projectId: "test",
+        sourceId: "gh-pr",
+        name: "github:work_item.new",
+        occurrenceId: "fresh",
+        data: item,
+      });
+      await vi.waitFor(() => expect(readPendingSpawnWork(f.dataDir).size).toBe(0));
+      expect(spawn).not.toHaveBeenCalled();
+      expect(readWorkItemLifecycles(f.dataDir, "test", "gh-pr").get(item.externalId)).toMatchObject(
+        {
+          state: "running",
+          sessionId: "test-api-1",
+        },
+      );
+    } finally {
+      await controller.stop();
+    }
   });
 });

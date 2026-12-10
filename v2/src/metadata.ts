@@ -760,6 +760,14 @@ function readWorkItemLifecycleFile(path: string): Map<string, WorkItemLifecycleR
         createdAt: raw.createdAt,
         // Either explicit false wins; absent/malformed legacy policy historically enables closing.
         autoClose: raw.autoClose !== false && raw.autoComplete !== false,
+        ...(typeof raw.attempts === "number" &&
+        Number.isSafeInteger(raw.attempts) &&
+        raw.attempts >= 0
+          ? { attempts: raw.attempts }
+          : {}),
+        ...(typeof raw.retryAt === "string" && Number.isFinite(Date.parse(raw.retryAt))
+          ? { retryAt: raw.retryAt }
+          : {}),
       };
       const state = isWorkItemLifecycleState(raw.state) ? raw.state : "running";
       if (state === "pending") {
@@ -2871,13 +2879,16 @@ export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpaw
         work.blocks.some(
           (block, index) =>
             block.birthKey !== `${work.workId}:${index}` ||
-            index < work.nextBlockIndex === (block.state === "pending"),
+            // A retry seeds still-live desk members as succeeded at any index.
+            (index < work.nextBlockIndex ? block.state === "pending" : block.state === "failed"),
         )
       )
         continue;
       const successful = work.blocks.filter((block) => block.state === "succeeded");
       if (
-        work.lastSessionId !== successful.at(-1)?.sessionId ||
+        (successful.length === 0
+          ? work.lastSessionId !== undefined
+          : !successful.some((block) => block.sessionId === work.lastSessionId)) ||
         (work.anchorSessionId !== undefined &&
           !successful.some((block) => block.sessionId === work.anchorSessionId))
       )

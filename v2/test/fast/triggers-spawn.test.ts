@@ -4,18 +4,23 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventBus } from "../../src/event-bus.js";
 import { AutoPingService } from "../../src/auto-ping.js";
+import { randomUUID } from "node:crypto";
 import {
   readPendingSpawnWork,
   writePendingSpawnWork,
   recordWorkItemLifecycle,
   readWorkItemLifecycles,
   readPendingSendBatches,
+  writeSession,
 } from "../../src/metadata.js";
+import { emitWorkItemBacklog } from "../../src/event-sources/work-item-backlog.js";
+import { eventLogPath } from "../../src/event-log.js";
 import { SessionAdmissionDeniedError } from "../../src/session-service.js";
 import { startConfiguredTriggers } from "../../src/triggers.js";
 import { loadConfig } from "../../src/config.js";
 import { projectTaskStatus } from "../../src/task-status.js";
-import type { SessionRecord } from "../../src/types.js";
+import { nextWorkItemRetryAt } from "../../src/work-item-ownership.js";
+import type { SessionRecord, WorkItemLifecycleRecord } from "../../src/types.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -679,4 +684,523 @@ describe("durable spawn admission", () => {
       }
     },
   );
+});
+
+const workItem = {
+  externalId: "acme/api#7",
+  url: "https://github.com/acme/api/pull/7",
+  number: 7,
+  title: "PR",
+  repo: "acme/api",
+};
+const ownWorkId = JSON.stringify(["test", "tick", "review", "earlier"]);
+
+type View = { id: string; status: string; state?: string; workspaceExists?: boolean } & Record<
+  string,
+  unknown
+>;
+
+// Work-item trigger over `blocks`, a per-session view table behind get(), a
+// backlog poll that always lists the item, and disk readers.
+function workItemFixture(blocks = [{ prompt: "anchor {{url}}" }, { prompt: "sibling" }]) {
+  const f = fixture(blocks);
+  Object.assign(f.config.projects.test.triggers.review, {
+    event: "github:work_item.new",
+    ...(blocks.length > 1 ? { spawnDeskGroup: true } : {}),
+  });
+  const views = new Map<string, View>();
+  f.get.mockImplementation(async (id: string) => {
+    const view = views.get(id);
+    if (!view) throw new Error(`Session not found: ${id}`);
+    return view;
+  });
+  let spawned = 0;
+  f.spawn.mockImplementation(async () => {
+    spawned += 1;
+    const id = `test-new-${spawned}`;
+    views.set(id, { id, status: "running", state: "working", workspaceExists: true });
+    return views.get(id);
+  });
+  const seen = new Set([workItem.externalId]);
+  const poll = () =>
+    emitWorkItemBacklog(
+      {
+        dataDir: f.dataDir,
+        projectId: "test",
+        sourceId: "tick",
+        config: { type: "github", intervalMs: 1, emitExisting: true, runOnStart: false },
+        emit: (name: string, data: unknown) =>
+          f.deps.bus.emit({
+            projectId: "test",
+            sourceId: "tick",
+            name,
+            occurrenceId: randomUUID(),
+            data,
+          }),
+        signal: new AbortController().signal,
+        logger: {},
+        resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:1"),
+      } as never,
+      "github:work_item.new",
+      seen,
+      [{ repo: workItem.repo, externalId: workItem.externalId, data: workItem }],
+    );
+  const emitItem = (occurrenceId = randomUUID()) =>
+    f.deps.bus.emit({
+      projectId: "test",
+      sourceId: "tick",
+      name: "github:work_item.new",
+      occurrenceId,
+      data: workItem,
+    });
+  const record = () => readWorkItemLifecycles(f.dataDir, "test", "tick").get(workItem.externalId);
+  const setRecord = (
+    fields: Partial<WorkItemLifecycleRecord> & Pick<WorkItemLifecycleRecord, "state">,
+  ) =>
+    recordWorkItemLifecycle(f.dataDir, "test", "tick", {
+      ...workItem,
+      autoClose: false,
+      createdAt: new Date().toISOString(),
+      ...fields,
+    } as WorkItemLifecycleRecord);
+  // A PR-bound session record on disk, owned by this trigger when `block` is set.
+  const session = (
+    id: string,
+    block: number | "api" | undefined,
+    extra: Partial<SessionRecord> = {},
+  ) => {
+    const now = new Date().toISOString();
+    const birthKey =
+      block === "api"
+        ? "api:pr7-desk-block0"
+        : block === undefined
+          ? undefined
+          : `${ownWorkId}:${block}`;
+    writeSession(f.dataDir, {
+      id,
+      project: "test",
+      agent: "codex",
+      prompt: "review",
+      branch: "main",
+      worktree: false,
+      worktreePath: f.dataDir,
+      tmuxSession: id,
+      launchCommand: "codex",
+      status: "running",
+      createdAt: now,
+      updatedAt: now,
+      slots: { links: [{ label: "pr", url: workItem.url }] },
+      ...(birthKey !== undefined
+        ? { triggerBirthKey: birthKey, triggerBirthRequest: { project: "test" } }
+        : {}),
+      ...extra,
+    });
+  };
+  const events = (name: string) => {
+    let raw = "";
+    try {
+      raw = readFileSync(eventLogPath(f.dataDir), "utf8");
+    } catch {
+      return [];
+    }
+    return raw
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { event: string; details?: Record<string, unknown> })
+      .filter((entry) => entry.event === name);
+  };
+  return { ...f, views, poll, emitItem, record, setRecord, session, events };
+}
+
+describe("work-item desk intake", () => {
+  it("suppresses a work item while a live API desk is bound to the PR", async () => {
+    const f = workItemFixture();
+    f.session("test-api", "api");
+    f.views.set("test-api", {
+      id: "test-api",
+      status: "running",
+      state: "working",
+      workspaceExists: true,
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).not.toHaveBeenCalled();
+      expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({
+        reason: "desk_active",
+      });
+      expect(f.record()).toBeUndefined();
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+      // A due trigger retry stops for good once a foreign desk owns the PR.
+      f.setRecord({
+        state: "failed",
+        error: "boom",
+        attempts: 1,
+        retryAt: new Date(0).toISOString(),
+      });
+      f.poll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).not.toHaveBeenCalled();
+      expect(f.record()).toMatchObject({ state: "failed", attempts: 2 });
+      expect(f.record()?.retryAt).toBeUndefined();
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("retries only the missing desk member after an anchor failure", async () => {
+    const f = workItemFixture();
+    f.spawn.mockImplementationOnce(async (_request, options) => {
+      f.session("test-a", Number(options.triggerBirthKey.split(":").at(-1)));
+      f.views.set("test-a", { id: "test-a", status: "spawning", workspaceExists: true });
+      return { id: "test-a", status: "running" };
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      expect(f.record()).toMatchObject({ state: "running", sessionId: "test-a" });
+      expect(f.record()?.retryAt).toBe(nextWorkItemRetryAt(0, Date.now()));
+      // The anchor finished launching; the retry seeds it and spawns block 1 only.
+      f.views.set("test-a", {
+        id: "test-a",
+        status: "running",
+        state: "working",
+        workspaceExists: true,
+      });
+      f.poll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(120_000);
+      f.poll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      expect(f.spawn.mock.calls[1]?.[0]).toMatchObject({
+        prompt: "sibling",
+        reuseWorkspaceSessionId: "test-a",
+      });
+      expect(f.record()).toMatchObject({ state: "running", attempts: 1 });
+      expect(f.record()?.retryAt).toBeUndefined();
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("repeated emits during a pending retry claim spawn nothing extra", async () => {
+    const f = workItemFixture();
+    f.spawn.mockImplementationOnce(async (_request, options) => {
+      f.session("test-a", Number(options.triggerBirthKey.split(":").at(-1)));
+      f.views.set("test-a", { id: "test-a", status: "spawning", workspaceExists: true });
+      return { id: "test-a", status: "running" };
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      f.views.set("test-a", {
+        id: "test-a",
+        status: "running",
+        state: "working",
+        workspaceExists: true,
+      });
+      let finish!: (view: View) => void;
+      f.spawn.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(120_000);
+      f.poll();
+      f.poll();
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      for (let index = 0; index < 3; index += 1) {
+        await vi.advanceTimersByTimeAsync(600_000);
+        f.poll();
+        f.emitItem();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      f.views.set("test-b", {
+        id: "test-b",
+        status: "running",
+        state: "working",
+        workspaceExists: true,
+      });
+      finish({ id: "test-b", status: "running" });
+      await vi.advanceTimersByTimeAsync(0);
+      for (let index = 0; index < 3; index += 1) {
+        await vi.advanceTimersByTimeAsync(600_000);
+        f.poll();
+      }
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      expect(f.record()).toMatchObject({ state: "running", sessionId: "test-b", attempts: 1 });
+      expect(f.record()?.retryAt).toBeUndefined();
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("resumes a stopped desk spawn without spending retry budget", async () => {
+    const f = workItemFixture();
+    f.views.set("test-a", {
+      id: "test-a",
+      status: "running",
+      state: "working",
+      workspaceExists: true,
+    });
+    f.spawn.mockResolvedValueOnce({ id: "test-a", status: "running" });
+    let finish!: (view: View) => void;
+    f.spawn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const controller = startConfiguredTriggers(f.deps);
+    f.emitItem();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.spawn).toHaveBeenCalledTimes(2);
+    const stopping = controller.stop();
+    finish({ id: "test-b", status: "running" });
+    await stopping;
+    const pending = [...readPendingSpawnWork(f.dataDir).values()][0];
+    expect(pending?.nextBlockIndex).toBe(1);
+    expect(f.record()).toMatchObject({ state: "running", sessionId: "test-a" });
+    expect(f.record()?.attempts).toBeUndefined();
+    f.spawn.mockResolvedValue({ id: "test-b", status: "running" });
+    const replacement = startConfiguredTriggers(f.deps);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(3);
+      expect(f.spawn.mock.calls[2]?.[0]).toMatchObject({ prompt: "sibling" });
+      expect(f.spawn.mock.calls[2]?.[1]).toEqual(f.spawn.mock.calls[1]?.[1]);
+      expect(f.record()).toMatchObject({ state: "running", sessionId: "test-b" });
+      expect(f.record()?.attempts).toBeUndefined();
+      expect(f.record()?.retryAt).toBeUndefined();
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await replacement.stop();
+    }
+  });
+
+  it("dispose-window failure resumes at start without spending retry budget", async () => {
+    const f = workItemFixture();
+    let closed = false;
+    f.views.set("test-a", {
+      id: "test-a",
+      status: "running",
+      state: "working",
+      workspaceExists: true,
+    });
+    f.spawn.mockResolvedValueOnce({ id: "test-a", status: "running" });
+    f.spawn.mockImplementationOnce(async () => {
+      closed = true;
+      throw new Error("Spawn admission cancelled: disposed");
+    });
+    const controller = startConfiguredTriggers({ ...f.deps, admissionClosed: () => closed });
+    f.emitItem();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.spawn).toHaveBeenCalledTimes(2);
+    const before = f.record();
+    expect(before).toMatchObject({ state: "running", sessionId: "test-a" });
+    expect(before?.retryAt).toBeUndefined();
+    const pending = [...readPendingSpawnWork(f.dataDir).values()][0];
+    expect(pending?.nextBlockIndex).toBe(1);
+    expect(pending?.blocks[1]?.state).toBe("pending");
+    expect(f.events("trigger.spawn.failed")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.spawn).toHaveBeenCalledTimes(2);
+    await controller.stop();
+    closed = false;
+    f.spawn.mockResolvedValue({ id: "test-b", status: "running" });
+    const replacement = startConfiguredTriggers({ ...f.deps, admissionClosed: () => closed });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(3);
+      expect(f.spawn.mock.calls[2]?.[0]).toMatchObject({
+        prompt: "sibling",
+        reuseWorkspaceSessionId: "test-a",
+      });
+      expect(f.spawn.mock.calls[2]?.[1]).toEqual(f.spawn.mock.calls[1]?.[1]);
+      expect(f.record()).toMatchObject({ state: "running", sessionId: "test-b" });
+      expect(f.record()?.attempts).toBeUndefined();
+      expect(f.record()?.retryAt).toBeUndefined();
+    } finally {
+      await replacement.stop();
+    }
+  });
+
+  it("retry budget survives controller restart", async () => {
+    const f = workItemFixture([{ prompt: "review {{url}}" }]);
+    f.setRecord({
+      state: "failed",
+      error: "boom",
+      attempts: 1,
+      retryAt: new Date(Date.now() - 1).toISOString(),
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.poll();
+      expect(f.record()).toMatchObject({ attempts: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      expect(f.record()).toMatchObject({ state: "running", sessionId: "test-new-1", attempts: 2 });
+      expect(f.record()?.retryAt).toBeUndefined();
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("stops after three retries and logs exhaustion once", async () => {
+    const f = workItemFixture([{ prompt: "review {{url}}" }]);
+    f.spawn.mockRejectedValue(new Error("boom"));
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      for (let index = 0; index < 10; index += 1) {
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(f.spawn).toHaveBeenCalledTimes(4);
+      expect(f.record()).toMatchObject({ state: "failed", attempts: 3 });
+      expect(f.record()?.retryAt).toBeUndefined();
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(f.spawn).toHaveBeenCalledTimes(4);
+      expect(f.events("trigger.spawn.retry_exhausted")).toHaveLength(1);
+      expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({
+        reason: "retry_exhausted",
+      });
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it.each(["spawning", "stale-parked"] as const)(
+    "does not seed a %s desk root",
+    async (rootState) => {
+      const f = workItemFixture();
+      const deliver = vi.fn();
+      Object.assign(f.deps.sessionService as object, { deliver, wake: vi.fn() });
+      f.session("test-a", 0);
+      f.views.set(
+        "test-a",
+        rootState === "spawning"
+          ? { id: "test-a", status: "spawning", workspaceExists: true }
+          : {
+              id: "test-a",
+              status: "stopped",
+              stopReason: "stale_timeout",
+              state: "stopped",
+              workspaceExists: true,
+            },
+      );
+      f.setRecord({
+        state: "running",
+        sessionId: "test-a",
+        retryAt: new Date(Date.now() - 1).toISOString(),
+      });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.poll();
+        const retryAt = f.record()?.retryAt;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).not.toHaveBeenCalled();
+        expect(f.events("trigger.spawn.suppressed").at(-1)?.details).toMatchObject({
+          reason: "desk_anchor_not_ready",
+        });
+        expect(f.record()).toMatchObject({ state: "running", sessionId: "test-a", retryAt });
+        expect(deliver).not.toHaveBeenCalled();
+        f.views.set("test-a", {
+          id: "test-a",
+          status: "running",
+          state: "working",
+          workspaceExists: true,
+        });
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).toHaveBeenCalledTimes(1);
+        expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({
+          prompt: "sibling",
+          reuseWorkspaceSessionId: "test-a",
+        });
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
+  it("retries block0 of a desk whose promoted block1 anchor is live", async () => {
+    const f = workItemFixture();
+    f.session("test-a", 0);
+    f.session("test-b", 1);
+    f.views.set("test-a", { id: "test-a", status: "killed", state: "killed" });
+    f.views.set("test-b", {
+      id: "test-b",
+      status: "running",
+      state: "working",
+      workspaceExists: true,
+    });
+    f.setRecord({
+      state: "running",
+      sessionId: "test-b",
+      retryAt: new Date(Date.now() - 1).toISOString(),
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.poll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(1);
+      expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({
+        prompt: `anchor ${workItem.url}`,
+        reuseWorkspaceSessionId: "test-b",
+      });
+      expect(f.spawn.mock.calls[0]?.[1].triggerBirthKey).not.toBe(`${ownWorkId}:0`);
+      expect(f.record()).toMatchObject({ state: "running", attempts: 1 });
+      expect(f.record()?.retryAt).toBeUndefined();
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
+
+  it("a dead seeded root fails only the missing block and finalize writes retryAt", async () => {
+    const f = workItemFixture();
+    f.session("test-b", 1);
+    // Live while the claim is decided; gone once the claim is pending.
+    f.get.mockImplementation(async (id: string) =>
+      f.record()?.state === "pending"
+        ? { id, status: "stopped", state: "stopped" }
+        : { id, status: "running", state: "working", workspaceExists: true },
+    );
+    f.setRecord({
+      state: "running",
+      sessionId: "test-b",
+      attempts: 1,
+      retryAt: new Date(Date.now() - 1).toISOString(),
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.emitItem();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).not.toHaveBeenCalled();
+      expect(f.record()).toMatchObject({
+        state: "running",
+        sessionId: "test-b",
+        attempts: 1,
+        retryAt: nextWorkItemRetryAt(1, Date.now()),
+      });
+      expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+    } finally {
+      await controller.stop();
+    }
+  });
 });

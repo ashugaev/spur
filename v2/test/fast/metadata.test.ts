@@ -673,6 +673,162 @@ describe("work-item lifecycle registry", () => {
 
     expect(readWorkItemLifecycles(dataDir, "api", "pr-watch").size).toBe(0);
   });
+
+  it("loads legacy work-item lifecycle and pending spawn records", async () => {
+    const dataDir = await newDataDir();
+    const dir = join(dataDir, "source-state", "work-item-lifecycle", "api");
+    await mkdir(dir, { recursive: true });
+    const legacy = {
+      externalId: "acme/api#7",
+      url: "https://github.com/acme/api/pull/7",
+      number: 7,
+      title: "Review me",
+      repo: "acme/api",
+      createdAt: "2026-05-11T10:00:00.000Z",
+    };
+    await writeFile(
+      join(dir, "pr-watch.json"),
+      JSON.stringify({
+        records: [
+          { ...legacy, state: "failed", error: "boom", autoComplete: false },
+          {
+            ...legacy,
+            externalId: "acme/api#8",
+            state: "running",
+            sessionId: "api-1",
+            autoComplete: false,
+            attempts: 2,
+            retryAt: "2026-05-11T10:04:00.000Z",
+          },
+          {
+            ...legacy,
+            externalId: "acme/api#9",
+            state: "failed",
+            error: "boom",
+            attempts: -1,
+            retryAt: "never",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const records = readWorkItemLifecycles(dataDir, "api", "pr-watch");
+    expect(records.get("acme/api#7")).toEqual({
+      ...legacy,
+      state: "failed",
+      error: "boom",
+      autoClose: false,
+    });
+    expect(records.get("acme/api#8")).toEqual({
+      ...legacy,
+      externalId: "acme/api#8",
+      state: "running",
+      sessionId: "api-1",
+      autoClose: false,
+      attempts: 2,
+      retryAt: "2026-05-11T10:04:00.000Z",
+    });
+    expect(records.get("acme/api#9")).not.toHaveProperty("attempts");
+    expect(records.get("acme/api#9")).not.toHaveProperty("retryAt");
+
+    const work: PersistedSpawnWork = {
+      workId: "work",
+      revision: 3,
+      projectId: "api",
+      triggerId: "review",
+      sourceId: "pr-watch",
+      eventName: "github:work_item.new",
+      occurrenceId: "event",
+      routeFingerprint: "route",
+      eventData: legacy,
+      createdAt: legacy.createdAt,
+      nextBlockIndex: 3,
+      anchorSessionId: "api-1",
+      lastSessionId: "api-2",
+      failures: ["boom"],
+      admissionDenials: 0,
+      notBeforeAt: 0,
+      blocks: [
+        { birthKey: "work:0", state: "succeeded", sessionId: "api-1" },
+        { birthKey: "work:1", state: "succeeded", sessionId: "api-2" },
+        { birthKey: "work:2", state: "failed", error: "boom" },
+      ],
+    };
+    writeFileSync(join(dataDir, "pending-spawn-work.json"), JSON.stringify([work]));
+    expect(readPendingSpawnWork(dataDir).get("work")).toEqual(work);
+    // Main's validator rejects these; this change keeps rejecting them.
+    for (const invalid of [
+      { ...work, lastSessionId: "api-3" },
+      { ...work, nextBlockIndex: 1, lastSessionId: "api-1" },
+      { ...work, nextBlockIndex: 0, anchorSessionId: undefined, lastSessionId: undefined },
+    ]) {
+      writeFileSync(join(dataDir, "pending-spawn-work.json"), JSON.stringify([invalid]));
+      expect(readPendingSpawnWork(dataDir).size).toBe(0);
+    }
+  });
+
+  it("prefix-seeded pending work passes the validator", async () => {
+    const dataDir = await newDataDir();
+    const work: PersistedSpawnWork = {
+      workId: "work",
+      revision: 1,
+      projectId: "api",
+      triggerId: "review",
+      sourceId: "pr-watch",
+      eventName: "github:work_item.new",
+      occurrenceId: "event",
+      routeFingerprint: "route",
+      eventData: {},
+      createdAt: new Date().toISOString(),
+      nextBlockIndex: 1,
+      anchorSessionId: "api-1",
+      lastSessionId: "api-1",
+      failures: [],
+      admissionDenials: 0,
+      notBeforeAt: 0,
+      blocks: [
+        { birthKey: "work:0", state: "succeeded", sessionId: "api-1" },
+        { birthKey: "work:1", state: "pending" },
+      ],
+    };
+    writeFileSync(join(dataDir, "pending-spawn-work.json"), JSON.stringify([work]));
+    expect(readPendingSpawnWork(dataDir).get("work")).toEqual(work);
+  });
+
+  it("non-prefix seeded pending work loads", async () => {
+    const dataDir = await newDataDir();
+    const work: PersistedSpawnWork = {
+      workId: "work",
+      revision: 1,
+      projectId: "api",
+      triggerId: "review",
+      sourceId: "pr-watch",
+      eventName: "github:work_item.new",
+      occurrenceId: "event",
+      routeFingerprint: "route",
+      eventData: {},
+      createdAt: new Date().toISOString(),
+      nextBlockIndex: 0,
+      anchorSessionId: "api-2",
+      lastSessionId: "api-2",
+      failures: [],
+      admissionDenials: 0,
+      notBeforeAt: 0,
+      blocks: [
+        { birthKey: "work:0", state: "pending" },
+        { birthKey: "work:1", state: "succeeded", sessionId: "api-2" },
+      ],
+    };
+    writeFileSync(join(dataDir, "pending-spawn-work.json"), JSON.stringify([work]));
+    expect(readPendingSpawnWork(dataDir).get("work")).toEqual(work);
+    for (const invalid of [
+      { ...work, blocks: [work.blocks[0], { birthKey: "work:1", state: "failed", error: "x" }] },
+      { ...work, lastSessionId: undefined },
+    ]) {
+      writeFileSync(join(dataDir, "pending-spawn-work.json"), JSON.stringify([invalid]));
+      expect(readPendingSpawnWork(dataDir).size).toBe(0);
+    }
+  });
 });
 
 describe("telegram source state", () => {

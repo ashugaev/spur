@@ -1132,6 +1132,7 @@ export async function startServer(
       sessionService: service,
       autoPing,
       memoryHoldEngaged: () => service.memoryHoldEngaged(),
+      admissionClosed: () => service.admissionClosed(),
       noticeBlockedTrigger: (sessionId, triggerId) =>
         service.noticeBlockedTrigger(sessionId, triggerId),
       logger: {
