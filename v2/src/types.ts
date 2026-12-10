@@ -7,6 +7,12 @@ export type AgentName = "claude" | "codex" | "cursor" | "opencode";
 export const SPUR_DAEMON_API_VERSION = 3;
 export const AUTOMATIC_REMINDER_MAX_ATTEMPTS = 3;
 export const AUTH_CHANGE_PING_MAX_ATTEMPTS = 2;
+/** Automatic usage-limit releases on a known reset or usage read, per limit chain. */
+export const QUOTA_RELEASE_MAX_ATTEMPTS = 5;
+/** Automatic usage-limit releases with unknown usage and no reset time, per limit chain. */
+export const QUOTA_UNKNOWN_MAX_RELEASES = 10;
+/** Usage reads spent on one latch before the probe holds. */
+export const QUOTA_PROBE_MAX_READS = 5;
 
 export const SESSION_STATUSES = [
   "spawning",
@@ -1499,6 +1505,24 @@ export interface SessionRecord {
     pinged: boolean;
     /** Quota release has not completed its clear; no provider delivery has started. */
     clearPending?: boolean;
+    /** Releases on a known reset or usage read in the current limit chain. */
+    releaseAttempt?: number;
+    /** Releases with unknown usage in the current limit chain. */
+    unknownAttempt?: number;
+    /** Last automatic release of the chain, ISO UTC; present whenever a counter is. */
+    releasedAt?: string;
+  };
+  /** Usage probe of the latch `rateLimitedAt`; ignored once the record latches again. */
+  rateLimitProbe?: {
+    rateLimitedAt: string;
+    /** Usage reads spent on this latch, 0..QUOTA_PROBE_MAX_READS. */
+    reads: number;
+    /** Earliest next read; absent: due now. */
+    nextReadAt?: string;
+    /** Known reset of this latch: transcript reset or the latest exhausted window reset. */
+    resetAt?: string;
+    held?: "no_usage_api" | "reads_exhausted";
+    lastOutcome?: "failed" | "exhausted_no_reset";
   };
   serverErrorAt?: string;
   serverErrorReactivationAttempts?: number;
@@ -1642,9 +1666,13 @@ export interface SessionView extends Omit<
   | "terminalSlotsCaptured"
   | "snapshotNudge"
   | "authChangePing"
+  | "rateLimitProbe"
   | "pipeline"
 > {
-  authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
+  authChangePing?: Omit<
+    NonNullable<SessionRecord["authChangePing"]>,
+    "clearPending" | "releaseAttempt" | "unknownAttempt" | "releasedAt"
+  >;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
@@ -1721,7 +1749,8 @@ export type DashboardOmittedField =
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
-  | "authChangePing";
+  | "authChangePing"
+  | "rateLimitProbe";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
   authChangePing?: SessionView["authChangePing"];

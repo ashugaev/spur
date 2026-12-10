@@ -234,6 +234,7 @@ import {
   readFreshSessionQuota,
   readHostCredentialSources,
   type QuotaSourceResult,
+  type QuotaWindow,
   type UsageReportDeps,
 } from "./usage-report.js";
 import {
@@ -716,6 +717,9 @@ import {
   type TodoActor,
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
+  QUOTA_PROBE_MAX_READS,
+  QUOTA_RELEASE_MAX_ATTEMPTS,
+  QUOTA_UNKNOWN_MAX_RELEASES,
   type TodoMutationRequest,
   type TodoProjection,
   type LatestSnapshotEntry,
@@ -919,6 +923,62 @@ const QUOTA_RELEASE_PING_MESSAGE = "Usage limit reset. Continue.";
 const QUOTA_CLAIM_PREFIX = "quota:";
 /** Fallback usage recheck of blocked accounts and latched sessions. */
 const QUOTA_RECHECK_INTERVAL_MS = 600_000;
+/** Base step of the re-latch release delay and of the probe read retry. */
+const QUOTA_RELEASE_BACKOFF_BASE_MS = QUOTA_RECHECK_INTERVAL_MS;
+/** Release delay after the latch per unknown-usage attempt, 1..QUOTA_UNKNOWN_MAX_RELEASES. */
+const QUOTA_UNKNOWN_RELEASE_DELAYS_MS = [1, 2, 4, 8, 16, 24, 24, 24, 24, 24].map(
+  (hours) => hours * 3_600_000,
+);
+/** Longest timer delay setTimeout honors; a later reset re-arms on fire. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+export type QuotaReleaseBasis = "usage" | "reset" | "unknown";
+
+const QUOTA_RELEASE_REASONS: Record<QuotaReleaseBasis, string> = {
+  usage: "fresh usage under 100%",
+  reset: "reset time passed",
+  unknown: "usage unknown, scheduled retry",
+};
+
+/**
+ * Delay after the latch before release attempt `attempt` of `basis`; null past the cap.
+ * usage/reset: 0, then 10, 20, 40, 80 min for re-latches; unknown: 1h, 2h, 4h, 8h, 16h, then daily.
+ */
+export function quotaReleaseDelayMs(attempt: number, basis: QuotaReleaseBasis): number | null {
+  if (!Number.isInteger(attempt) || attempt < 1) return null;
+  if (basis === "unknown")
+    return attempt > QUOTA_UNKNOWN_MAX_RELEASES
+      ? null
+      : (QUOTA_UNKNOWN_RELEASE_DELAYS_MS[attempt - 1] ?? null);
+  if (attempt > QUOTA_RELEASE_MAX_ATTEMPTS) return null;
+  return attempt === 1 ? 0 : QUOTA_RELEASE_BACKOFF_BASE_MS * 2 ** (attempt - 2);
+}
+
+/** Wait before the next usage read after `reads` failed ones: 10, 20, 40, 80 min. */
+function quotaProbeReadDelayMs(reads: number): number {
+  return reads === 0 ? 0 : QUOTA_RELEASE_BACKOFF_BASE_MS * 2 ** (reads - 1);
+}
+
+type QuotaReleaseAttempt =
+  | { kind: "due"; attempt: number }
+  | { kind: "wait"; attempt: number; dueAt: number }
+  | { kind: "spent" };
+
+type UsageEvidence =
+  | { kind: "headroom" }
+  | { kind: "exhausted"; resetAt: string | null }
+  | { kind: "unknown" };
+
+function usageEvidence(windows: QuotaWindow[] | undefined, now: number): UsageEvidence {
+  if (!windows || windows.length === 0) return { kind: "unknown" };
+  const exhausted = windows.filter((window) => quotaWindowExhausted(window, now));
+  if (exhausted.length === 0) return { kind: "headroom" };
+  const resets = exhausted.map((window) => Date.parse(window.resetsAt ?? ""));
+  return {
+    kind: "exhausted",
+    resetAt: resets.every(Number.isFinite) ? new Date(Math.max(...resets)).toISOString() : null,
+  };
+}
 /** Daemon bound on gate reads started by companion cooldownBlocked events, per account. */
 const COOLDOWN_BLOCKED_MIN_INTERVAL_MS = 60_000;
 const SIDECAR_REAPER_INTERVAL_MS = 60_000;
@@ -4124,7 +4184,13 @@ const TELEGRAM_TYPING_MAX_MS = 10 * 60_000;
 function publicAuthChangePing(
   claim: NonNullable<SessionRecord["authChangePing"]>,
 ): NonNullable<SessionView["authChangePing"]> {
-  const { clearPending: _clearPending, ...visible } = claim;
+  const {
+    clearPending: _clearPending,
+    releaseAttempt: _releaseAttempt,
+    unknownAttempt: _unknownAttempt,
+    releasedAt: _releasedAt,
+    ...visible
+  } = claim;
   return visible;
 }
 
@@ -4193,6 +4259,17 @@ export class SessionService {
   private readonly latchGateAt = new Map<string, number>();
   /** Sessions whose latch a user send is releasing; automatic release skips them. */
   private readonly latchReleaseOwners = new Set<string>();
+  /** Last host usage read per account key; joined by latches older than its start for a minute. */
+  private readonly hostUsageReads = new Map<
+    string,
+    { startedAt: number; settled: boolean; run: Promise<QuotaSourceResult | null> }
+  >();
+  private readonly latchProbesInFlight = new Set<string>();
+  /** One timer per session at the next known reset of its latch. */
+  private readonly latchResetTimers = new Map<
+    string,
+    { at: number; timer: ReturnType<typeof setTimeout> }
+  >();
   private readonly authAlerts: AuthAlerts;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
@@ -4933,6 +5010,8 @@ export class SessionService {
       clearInterval(this.quotaRecheckTimer);
       this.quotaRecheckTimer = null;
     }
+    for (const { timer } of this.latchResetTimers.values()) clearTimeout(timer);
+    this.latchResetTimers.clear();
     this.stopDashboardCacheLoop();
   }
 
@@ -7798,7 +7877,7 @@ export class SessionService {
   }
 
   private async freshQuotaForClear(session: SessionRecord): Promise<QuotaSourceResult | null> {
-    if (!session.auth) return readFreshSessionQuota(this.usageReportDeps(), session);
+    if (!session.auth) return this.readHostUsage(session);
     // A managed session reads its proxy account: the read must start after the latch, and an
     // account cooldown that stays active would refuse the next request.
     const accountId = session.auth.effectiveAccountId;
@@ -7829,6 +7908,34 @@ export class SessionService {
       plan: null,
       windows: checked.quota.windows,
     };
+  }
+
+  /**
+   * Host usage read of the session's Claude account or the Codex login. A read started after the
+   * session's latch is joined while running and for a minute after it settles.
+   */
+  private readHostUsage(session: SessionRecord): Promise<QuotaSourceResult | null> {
+    const key =
+      session.agent === "codex" ? "codex" : `claude:${session.claudeAccountId ?? "default"}`;
+    const now = Date.now();
+    const last = this.hostUsageReads.get(key);
+    if (
+      last &&
+      last.startedAt > Date.parse(session.rateLimitedAt ?? "") &&
+      (!last.settled || now - last.startedAt < GATE_MIN_INTERVAL_MS)
+    )
+      return last.run;
+    const entry = {
+      startedAt: now,
+      settled: false,
+      run: readFreshSessionQuota(this.usageReportDeps(), session),
+    };
+    const settle = () => {
+      entry.settled = true;
+    };
+    void entry.run.then(settle, settle);
+    this.hostUsageReads.set(key, entry);
+    return entry.run;
   }
 
   private usageReportDeps(): UsageReportDeps {
@@ -7907,7 +8014,12 @@ export class SessionService {
           paneText.trim() === "" ||
           Boolean(scanTmuxRateLimit(paneText)) ||
           (latest.agent === "claude" && Boolean(detectClaudeUsageLimitMenu(paneText)));
-        const { rateLimitedAt: _rateLimitedAt, rateLimitResetAt: _reset, ...base } = latest;
+        const {
+          rateLimitedAt: _rateLimitedAt,
+          rateLimitResetAt: _reset,
+          rateLimitProbe: _probe,
+          ...base
+        } = latest;
         const cleared: SessionRecord = {
           ...base,
           rateLimitClearFence: {
@@ -7955,6 +8067,7 @@ export class SessionService {
         );
         const deliveryScheduled = state !== "rate_limited";
         if (deliveryScheduled) this.ensureDeliveryRunner(sessionId);
+        else this.stampPostClearLatch(sessionId, classified.rateLimitResetAt);
         logCleared();
         return { sessionId, state, deliveryScheduled };
       } finally {
@@ -7962,6 +8075,22 @@ export class SessionService {
         release();
       }
     });
+  }
+
+  /**
+   * Under the clear's lifecycle lock: a limit past the fence keeps the session rate limited while
+   * updateStateHistory saw no state entry, so the record has no latch time. Stamps a new latch.
+   */
+  private stampPostClearLatch(sessionId: string, resetAt: string | undefined): void {
+    const current = readSession(this.config.dataDir, sessionId);
+    if (!current || current.status !== "running" || current.rateLimitedAt) return;
+    writeSession(this.config.dataDir, {
+      ...current,
+      rateLimitedAt: nowIso(),
+      ...(resetAt && Date.parse(resetAt) > Date.now() ? { rateLimitResetAt: resetAt } : {}),
+      updatedAt: nowIso(),
+    });
+    void this.trackBackgroundLoop(this.probeLatch(sessionId));
   }
 
   private async confirmClaudeUsageLimitMenu(
@@ -8373,7 +8502,21 @@ export class SessionService {
     )
       return undefined;
     const key = `${next.generation}:${next.effectiveAccountId}`;
-    return current.authChangePing?.key === key ? undefined : { key, attempts: 0, pinged: false };
+    const previous = current.authChangePing;
+    if (previous?.key === key) return undefined;
+    // The release chain survives an account switch.
+    return {
+      key,
+      attempts: 0,
+      pinged: false,
+      ...(previous?.releaseAttempt !== undefined
+        ? { releaseAttempt: previous.releaseAttempt }
+        : {}),
+      ...(previous?.unknownAttempt !== undefined
+        ? { unknownAttempt: previous.unknownAttempt }
+        : {}),
+      ...(previous?.releasedAt !== undefined ? { releasedAt: previous.releasedAt } : {}),
+    };
   }
 
   /**
@@ -8404,8 +8547,14 @@ export class SessionService {
    * Sends the one continue ping for a claimed account change, at most AUTH_CHANGE_PING_MAX_ATTEMPTS
    * tries. Sends only when the forced rate-limit clear succeeds and leaves the agent waiting at its
    * prompt. Quota claims retain pending clears across failures, but spend delivery before sending.
+   * Quota claims send nothing when held input will resume the agent. skipClear: the latch already
+   * ended at its reset; pings only a waiting agent that did not work since the reset.
    */
-  private async sendAuthChangePing(sessionId: string, key: string): Promise<void> {
+  private async sendAuthChangePing(
+    sessionId: string,
+    key: string,
+    options: { heldInput?: boolean; skipClear?: { resetAt: string } } = {},
+  ): Promise<void> {
     const quotaClaim = key.startsWith(QUOTA_CLAIM_PREFIX);
     const spend = () =>
       this.updateAuthChangePing(sessionId, key, (claim) => ({
@@ -8422,13 +8571,18 @@ export class SessionService {
       });
       if (!counted) return;
       try {
-        const cleared = await this.clearRateLimit(sessionId, true, "auth-change").catch(
-          (error: unknown) => {
-            if (!quotaClaim && error instanceof RateLimitClearError) return null;
-            throw error;
-          },
-        );
-        if (cleared?.state !== "waiting") {
+        const state =
+          quotaClaim && options.skipClear
+            ? await this.stateAfterExpiredLatch(sessionId, options.skipClear.resetAt)
+            : (
+                await this.clearRateLimit(sessionId, true, "auth-change").catch(
+                  (error: unknown) => {
+                    if (!quotaClaim && error instanceof RateLimitClearError) return null;
+                    throw error;
+                  },
+                )
+              )?.state;
+        if (state !== "waiting" || (quotaClaim && options.heldInput)) {
           await spend();
           return;
         }
@@ -8454,6 +8608,21 @@ export class SessionService {
         if (quotaClaim) return;
       }
     }
+  }
+
+  /** Classified state of a session whose latch ended at `resetAt`; undefined once it worked since. */
+  private async stateAfterExpiredLatch(
+    sessionId: string,
+    resetAt: string,
+  ): Promise<SessionState | undefined> {
+    const current = readSession(this.config.dataDir, sessionId);
+    if (!current || current.status !== "running") return undefined;
+    const resetMs = Date.parse(resetAt);
+    const resumed = (this.stateHistory.get(sessionId) ?? []).some(
+      (entry) => entry.state === "working" && Date.parse(entry.at) >= resetMs,
+    );
+    if (resumed) return undefined;
+    return (await this.classifySessionRecord(current, { reconcileRuntime: false })).state;
   }
 
   /** Persists a companion-reported effective-account change and logs it once. */
@@ -8704,26 +8873,59 @@ export class SessionService {
   }
 
   /**
-   * Whether an automatic or send-gate release may clear the session latch: pending clears may retry,
-   * completed episodes cannot; none while an account-change ping is owed, none for a latch within
-   * QUOTA_RELEASE_DISPUTE_MS after the last release.
+   * Releases already made in the limit chain the latch continues. A latch within
+   * QUOTA_RELEASE_DISPUTE_MS after the chain's last release continues it; any other latch, or a
+   * provider reset observed during the latch, starts a new chain.
    */
-  private quotaLatchReleasable(
+  private quotaReleaseChain(
+    claim: SessionRecord["authChangePing"],
+    latchedAt: string,
+    resetDuringLatch: boolean,
+  ): { releaseAttempt: number; unknownAttempt: number } {
+    const fresh = { releaseAttempt: 0, unknownAttempt: 0 };
+    if (!claim || resetDuringLatch) return fresh;
+    const quotaKey = claim.key.startsWith(QUOTA_CLAIM_PREFIX);
+    const releasedAt = claim.releasedAt ?? (quotaKey ? claim.key.split("@")[1] : undefined);
+    const gap = Date.parse(latchedAt) - Date.parse(releasedAt ?? "");
+    if (!(gap >= 0 && gap <= QUOTA_RELEASE_DISPUTE_MS)) return fresh;
+    return {
+      // A claim written before the counters existed records one usage release.
+      releaseAttempt:
+        claim.releaseAttempt ?? (quotaKey && claim.unknownAttempt === undefined ? 1 : 0),
+      unknownAttempt: claim.unknownAttempt ?? 0,
+    };
+  }
+
+  /**
+   * Next automatic or send-gate release of the latch on `basis`: due, waiting for its delay after
+   * the latch (quotaReleaseDelayMs) or an owed account-change ping, or spent (cap reached, or this
+   * latch already released). A pending clear of the same latch may retry.
+   */
+  private quotaReleaseAttempt(
     session: SessionRecord,
-    retryPendingClear = false,
-    resetDuringLatch = false,
-  ): boolean {
-    const latchedAt = session.rateLimitedAt;
-    if (!latchedAt) return false;
+    latchedAt: string,
+    options: { basis: QuotaReleaseBasis; retryPendingClear?: boolean; resetDuringLatch?: boolean },
+  ): QuotaReleaseAttempt {
     const claim = session.authChangePing;
-    if (!claim) return true;
-    if (!claim.key.startsWith(QUOTA_CLAIM_PREFIX))
-      return claim.pinged || claim.attempts >= AUTH_CHANGE_PING_MAX_ATTEMPTS;
-    const [claimLatch, releasedIso] = claim.key.slice(QUOTA_CLAIM_PREFIX.length).split("@");
-    if (claimLatch === latchedAt)
-      return retryPendingClear && claim.clearPending === true && !claim.pinged;
-    const gap = Date.parse(latchedAt) - Date.parse(releasedIso ?? "");
-    return resetDuringLatch || !(gap >= 0 && gap <= QUOTA_RELEASE_DISPUTE_MS);
+    const counter = options.basis === "unknown" ? "unknownAttempt" : "releaseAttempt";
+    if (claim?.key.startsWith(`${QUOTA_CLAIM_PREFIX}${latchedAt}@`))
+      return options.retryPendingClear && claim.clearPending && !claim.pinged
+        ? { kind: "due", attempt: claim[counter] ?? 1 }
+        : { kind: "spent" };
+    const attempt =
+      this.quotaReleaseChain(claim, latchedAt, options.resetDuringLatch ?? false)[counter] + 1;
+    const delay = quotaReleaseDelayMs(attempt, options.basis);
+    if (delay === null) return { kind: "spent" };
+    const now = Date.now();
+    const dueAt = Date.parse(latchedAt) + delay;
+    const pingOwed =
+      claim !== undefined &&
+      !claim.key.startsWith(QUOTA_CLAIM_PREFIX) &&
+      !claim.pinged &&
+      claim.attempts < AUTH_CHANGE_PING_MAX_ATTEMPTS;
+    return pingOwed || now < dueAt
+      ? { kind: "wait", attempt, dueAt: Math.max(now, dueAt) }
+      : { kind: "due", attempt };
   }
 
   /** Releases latches of running sessions on the account that latched before the usage read. */
@@ -8743,9 +8945,8 @@ export class SessionService {
       )
         continue;
       await this.releaseQuotaLatch(session.id, latchedAt, {
-        accountId,
-        readStartedAt,
-        resetObservedAt,
+        basis: "usage",
+        observation: { accountId, readStartedAt, resetObservedAt },
       }).catch((error: unknown) =>
         this.logEvent("session.rate_limit.release_failed", {
           level: "warn",
@@ -8757,13 +8958,26 @@ export class SessionService {
     }
   }
 
-  /** Claims the latch episode under the lifecycle lock, then clears it and pings the agent once. */
+  /**
+   * Claims the latch episode under the lifecycle lock, then clears it and pings the agent once.
+   * The claim write drops the latch probe. expired: the classifier already ended the latch at
+   * this passed reset; no clear runs.
+   */
   private async releaseQuotaLatch(
     sessionId: string,
     latchedAt: string,
-    observation?: { accountId: string; readStartedAt: number; resetObservedAt: number | undefined },
+    release: {
+      basis: QuotaReleaseBasis;
+      observation?: {
+        accountId: string;
+        readStartedAt: number;
+        resetObservedAt: number | undefined;
+      };
+      expired?: { resetAt: string };
+    },
   ): Promise<void> {
-    const key = await this.withSessionLifecycleLock(sessionId, async () => {
+    const { basis, observation, expired } = release;
+    const claimed = await this.withSessionLifecycleLock(sessionId, async () => {
       const current = readSession(this.config.dataDir, sessionId);
       const latchTime = Date.parse(latchedAt);
       const resetDuringLatch =
@@ -8771,44 +8985,77 @@ export class SessionService {
       if (
         !current ||
         current.status !== "running" ||
-        current.rateLimitedAt !== latchedAt ||
+        (expired
+          ? current.rateLimitedAt !== undefined ||
+            this.isLiveStateRateLimited(current) ||
+            current.rateLimitProbe?.rateLimitedAt !== latchedAt ||
+            current.rateLimitProbe.resetAt !== expired.resetAt
+          : current.rateLimitedAt !== latchedAt || !this.isLiveStateRateLimited(current)) ||
         (observation &&
           (current.auth?.effectiveAccountId !== observation.accountId ||
             !(observation.readStartedAt > latchTime))) ||
-        this.latchReleaseOwners.has(sessionId) ||
-        !this.isLiveStateRateLimited(current) ||
-        !this.quotaLatchReleasable(current, true, resetDuringLatch)
+        this.latchReleaseOwners.has(sessionId)
       )
         return null;
-      if (
-        current.authChangePing?.clearPending &&
-        current.authChangePing.key.startsWith(`${QUOTA_CLAIM_PREFIX}${latchedAt}@`)
-      ) {
+      const gate = this.quotaReleaseAttempt(current, latchedAt, {
+        basis,
+        retryPendingClear: true,
+        resetDuringLatch,
+      });
+      if (gate.kind !== "due") return null;
+      const heldInput = this.hasHeldInput(current);
+      const pending = current.authChangePing;
+      if (pending?.clearPending && pending.key.startsWith(`${QUOTA_CLAIM_PREFIX}${latchedAt}@`)) {
         this.latchReleaseOwners.add(sessionId);
-        return current.authChangePing.key;
+        return { key: pending.key, attempt: gate.attempt, heldInput };
       }
+      const chain = this.quotaReleaseChain(current.authChangePing, latchedAt, resetDuringLatch);
+      const counts =
+        basis === "unknown"
+          ? { ...chain, unknownAttempt: gate.attempt }
+          : { ...chain, releaseAttempt: gate.attempt };
+      const releasedAt = nowIso();
       const claim = {
-        key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${nowIso()}`,
+        key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${releasedAt}`,
         attempts: 0,
         pinged: false,
         clearPending: true,
+        ...(counts.releaseAttempt > 0 ? { releaseAttempt: counts.releaseAttempt } : {}),
+        ...(counts.unknownAttempt > 0 ? { unknownAttempt: counts.unknownAttempt } : {}),
+        releasedAt,
       };
-      writeSession(this.config.dataDir, { ...current, authChangePing: claim });
+      const { rateLimitProbe, ...withoutProbe } = current;
+      writeSession(this.config.dataDir, {
+        ...(rateLimitProbe?.rateLimitedAt === latchedAt ? withoutProbe : current),
+        authChangePing: claim,
+      });
       this.latchReleaseOwners.add(sessionId);
-      return claim.key;
+      return { key: claim.key, attempt: gate.attempt, heldInput };
     });
-    if (!key) return;
+    if (!claimed) return;
     this.logEvent("session.rate_limit.quota_released", {
       level: "info",
       sessionId,
-      message: `Usage limit of ${sessionId} released: fresh usage under 100%`,
-      details: { rateLimitedAt: latchedAt },
+      message: `Usage limit of ${sessionId} released: ${QUOTA_RELEASE_REASONS[basis]}`,
+      details: { rateLimitedAt: latchedAt, releaseAttempt: claimed.attempt, basis },
     });
     try {
-      await this.sendAuthChangePing(sessionId, key);
+      await this.sendAuthChangePing(sessionId, claimed.key, {
+        heldInput: claimed.heldInput,
+        ...(expired ? { skipClear: expired } : {}),
+      });
     } finally {
       this.latchReleaseOwners.delete(sessionId);
     }
+  }
+
+  /** Queued messages or persisted trigger batches that resume the agent once it is free. */
+  private hasHeldInput(session: SessionRecord): boolean {
+    return (
+      hasQueuedMessages(session) ||
+      hasPendingTelegramSend(this.config.dataDir, session.id) ||
+      pendingTriggerSendWorkIds(this.config.dataDir, session.id).length > 0
+    );
   }
 
   /**
@@ -8836,8 +9083,12 @@ export class SessionService {
     }
     if (!this.isLiveStateRateLimited(session)) return;
     const latchedAt = session.rateLimitedAt;
+    const gate =
+      forceQuota || !latchedAt
+        ? undefined
+        : this.quotaReleaseAttempt(session, latchedAt, { basis: "usage" });
     if (!forceQuota) {
-      if (!this.quotaLatchReleasable(session)) return;
+      if (gate?.kind !== "due") return;
       const now = Date.now();
       if (now - (this.latchGateAt.get(sessionId) ?? 0) < GATE_MIN_INTERVAL_MS) return;
       this.latchGateAt.set(sessionId, now);
@@ -8870,12 +9121,26 @@ export class SessionService {
           current.auth?.effectiveAccountId !== session.auth?.effectiveAccountId
         )
           return;
+        const releasedAt = nowIso();
+        // A usage release continues the chain; a human override ends it.
+        const unknownAttempt = this.quotaReleaseChain(
+          session.authChangePing,
+          latchedAt,
+          false,
+        ).unknownAttempt;
         writeSession(this.config.dataDir, {
           ...current,
           authChangePing: {
-            key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${nowIso()}`,
+            key: `${QUOTA_CLAIM_PREFIX}${latchedAt}@${releasedAt}`,
             attempts: AUTH_CHANGE_PING_MAX_ATTEMPTS,
             pinged: true,
+            ...(gate?.kind === "due"
+              ? {
+                  releaseAttempt: gate.attempt,
+                  ...(unknownAttempt > 0 ? { unknownAttempt } : {}),
+                  releasedAt,
+                }
+              : {}),
           },
         });
       });
@@ -8893,16 +9158,19 @@ export class SessionService {
   }
 
   /**
-   * Fallback recheck: reads usage of cooled accounts and of accounts under latched managed
-   * sessions, and of latched host Claude sessions. No read when nothing is blocked.
+   * Fallback recheck: stamps latch-less rate-limited sessions, reads usage of cooled accounts and
+   * of accounts under latched managed sessions, finishes interrupted reset pings, then probes
+   * every latch. No account read when nothing is blocked.
    */
   private async runQuotaRecheckTick(): Promise<void> {
     if (this.quotaRecheckRunning) return;
     this.quotaRecheckRunning = true;
     try {
-      const latched = listSessions(this.config.dataDir).filter(
-        (session) => session.status === "running" && this.isLiveStateRateLimited(session),
+      await this.stampLatchlessSessions();
+      const running = listSessions(this.config.dataDir).filter(
+        (session) => session.status === "running",
       );
+      const latched = running.filter((session) => this.isLiveStateRateLimited(session));
       const blocked = new Map<string, AuthQuotaAccount>();
       if (this.authAccounts.read().accounts.length > 0) {
         for (const account of (await this.readAuthorizationState()).accounts) {
@@ -8915,22 +9183,14 @@ export class SessionService {
         }
       }
       if (blocked.size > 0) await this.authQuota.check([...blocked.values()]);
-      for (const session of latched) {
-        const latchedAt = session.rateLimitedAt;
-        if (session.auth || session.agent !== "claude" || !latchedAt) continue;
-        if (!this.quotaLatchReleasable(session, true)) continue;
-        const now = Date.now();
-        if (now - (this.latchGateAt.get(session.id) ?? 0) < GATE_MIN_INTERVAL_MS) continue;
-        this.latchGateAt.set(session.id, now);
-        const quota = await this.freshQuotaForClear(session);
-        const observedAt = Date.now();
-        if (
-          quota?.status === "ok" &&
-          quota.windows.length > 0 &&
-          quota.windows.every((window) => !quotaWindowExhausted(window, observedAt))
-        )
-          await this.releaseQuotaLatch(session.id, latchedAt);
-      }
+      await Promise.all(running.map((session) => this.resumeExpiredReleasePing(session)));
+      await Promise.all(
+        running
+          .filter(
+            (session) => latched.includes(session) || session.rateLimitProbe?.resetAt !== undefined,
+          )
+          .map((session) => this.probeLatch(session.id)),
+      );
     } catch (error) {
       this.logEvent("auth.quota.recheck_failed", {
         level: "warn",
@@ -8939,6 +9199,330 @@ export class SessionService {
     } finally {
       this.quotaRecheckRunning = false;
     }
+  }
+
+  /**
+   * Stamps a latch time on running sessions the live classification holds rate limited without
+   * one, so release paths see them. Off while rate-limit reactivation owns such sessions.
+   */
+  private async stampLatchlessSessions(): Promise<void> {
+    if (this.config.rateLimitReactivation.afterHours > 0) return;
+    const limitedNow = (sessionId: string) =>
+      this.stateHistory.get(sessionId)?.at(-1)?.state === "rate_limited";
+    for (const session of listSessions(this.config.dataDir)) {
+      if (session.status !== "running" || session.rateLimitedAt || !limitedNow(session.id))
+        continue;
+      await this.withSessionLifecycleLock(session.id, async () => {
+        const current = readSession(this.config.dataDir, session.id);
+        if (
+          !current ||
+          current.status !== "running" ||
+          current.rateLimitedAt ||
+          !limitedNow(session.id)
+        )
+          return;
+        writeSession(this.config.dataDir, {
+          ...current,
+          rateLimitedAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+      });
+    }
+  }
+
+  /** Sends a reset ping whose claim was written but never completed because its latch ended. */
+  private async resumeExpiredReleasePing(session: SessionRecord): Promise<void> {
+    const claim = session.authChangePing;
+    if (!claim?.clearPending || claim.pinged || !claim.key.startsWith(QUOTA_CLAIM_PREFIX)) return;
+    const [latchedAt, releasedIso] = claim.key.slice(QUOTA_CLAIM_PREFIX.length).split("@");
+    const resetAt = claim.releasedAt ?? releasedIso;
+    if (session.rateLimitedAt === latchedAt || !resetAt || this.latchReleaseOwners.has(session.id))
+      return;
+    this.latchReleaseOwners.add(session.id);
+    try {
+      const heldInput = await this.withSessionLifecycleLock(session.id, async () => {
+        const current = readSession(this.config.dataDir, session.id);
+        return current ? this.hasHeldInput(current) : false;
+      });
+      await this.sendAuthChangePing(session.id, claim.key, {
+        heldInput,
+        skipClear: { resetAt },
+      });
+    } finally {
+      this.latchReleaseOwners.delete(session.id);
+    }
+  }
+
+  /** One evaluation of a session's latch; latch events, reset timers and the tick call it. */
+  private async probeLatch(sessionId: string): Promise<void> {
+    if (this.isDeliveryStopped() || this.latchProbesInFlight.has(sessionId)) return;
+    this.latchProbesInFlight.add(sessionId);
+    try {
+      await this.runLatchProbe(sessionId);
+    } catch (error) {
+      this.logEvent("session.rate_limit.release_failed", {
+        level: "warn",
+        sessionId,
+        message: `Usage limit release failed for ${sessionId}`,
+        details: { error: error instanceof Error ? error.message : String(error) },
+      });
+    } finally {
+      this.latchProbesInFlight.delete(sessionId);
+    }
+  }
+
+  /**
+   * Releases a latch only on knowledge, in this order: a known reset (transcript, exhausted window,
+   * account cooldown) releases at its time; a usage read with headroom releases now; otherwise the
+   * unknown-usage schedule releases, held while the latest read shows an exhausted window without
+   * a reset and reads remain.
+   */
+  private async runLatchProbe(sessionId: string): Promise<void> {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (!session || session.status !== "running") return;
+    const latchedAt = session.rateLimitedAt;
+    if (!latchedAt) return this.releaseExpiredLatch(session);
+    if (!this.isLiveStateRateLimited(session)) return;
+    const pending = session.authChangePing;
+    if (
+      pending?.clearPending &&
+      pending.key.startsWith(`${QUOTA_CLAIM_PREFIX}${latchedAt}@`) &&
+      Date.now() - Date.parse(pending.releasedAt ?? pending.key.split("@")[1] ?? "") <
+        GATE_MIN_INTERVAL_MS
+    )
+      return; // A failed clear retries at most once a minute.
+    let probe = session.rateLimitProbe;
+    if (probe?.rateLimitedAt !== latchedAt) {
+      // A repeat limit defers its first read by its release delay.
+      const deferral = this.quotaReleaseAttempt(session, latchedAt, { basis: "usage" });
+      probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => current, {
+        reads: 0,
+        ...(deferral.kind === "wait" && deferral.dueAt > Date.now()
+          ? { nextReadAt: new Date(deferral.dueAt).toISOString() }
+          : {}),
+      });
+      if (!probe) return;
+    }
+
+    const transcriptReset = session.rateLimitResetAt;
+    if (
+      transcriptReset &&
+      Date.parse(transcriptReset) > Date.now() &&
+      probe.resetAt !== transcriptReset
+    ) {
+      probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
+        ...current,
+        resetAt: transcriptReset,
+      }));
+      if (!probe) return;
+    }
+    const cooldownUntil = await this.accountCooldownUntil(session);
+    const resetAt = transcriptReset ?? probe.resetAt ?? cooldownUntil;
+    if (resetAt !== undefined) {
+      const resetMs = Date.parse(resetAt);
+      if (resetMs > Date.now()) {
+        this.armLatchResetTimer(sessionId, resetMs);
+        return;
+      }
+      const gate = this.quotaReleaseAttempt(session, latchedAt, {
+        basis: "reset",
+        retryPendingClear: true,
+      });
+      if (gate.kind === "due") {
+        await this.releaseQuotaLatch(sessionId, latchedAt, { basis: "reset" });
+        return;
+      }
+      if (gate.kind === "wait") return;
+      if (probe.resetAt !== undefined) {
+        // Reset chain spent: reads and the unknown-usage schedule decide.
+        probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => {
+          const { resetAt: _resetAt, ...rest } = current;
+          return rest;
+        });
+        if (!probe) return;
+      }
+    }
+
+    if (
+      !probe.held &&
+      probe.reads < QUOTA_PROBE_MAX_READS &&
+      !(Date.parse(probe.nextReadAt ?? "") > Date.now())
+    ) {
+      const read = await this.readLatchUsage(session, latchedAt);
+      if (read.kind === "headroom") {
+        const gate = this.quotaReleaseAttempt(session, latchedAt, {
+          basis: "usage",
+          retryPendingClear: true,
+        });
+        if (gate.kind === "due") {
+          await this.releaseQuotaLatch(sessionId, latchedAt, { basis: "usage" });
+          return;
+        }
+        if (gate.kind === "wait") return;
+      } else if (read.kind === "exhausted" && read.resetAt !== null) {
+        const windowReset = read.resetAt;
+        if (
+          await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
+            ...current,
+            resetAt: windowReset,
+          }))
+        )
+          this.armLatchResetTimer(sessionId, Date.parse(windowReset));
+        return;
+      } else if (read.kind === "declined") {
+        probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
+          ...current,
+          nextReadAt: new Date(Date.now() + quotaProbeReadDelayMs(current.reads + 1)).toISOString(),
+        }));
+      } else if (read.kind === "no_usage_api") {
+        probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
+          ...current,
+          held: "no_usage_api",
+        }));
+      } else if (read.kind !== "none") {
+        const lastOutcome = read.kind === "exhausted" ? "exhausted_no_reset" : "failed";
+        probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => {
+          const reads = current.reads + 1;
+          const { nextReadAt: _nextReadAt, ...rest } = current;
+          return reads >= QUOTA_PROBE_MAX_READS
+            ? { ...rest, reads, lastOutcome, held: "reads_exhausted" }
+            : {
+                ...rest,
+                reads,
+                lastOutcome,
+                nextReadAt: new Date(Date.now() + quotaProbeReadDelayMs(reads)).toISOString(),
+              };
+        });
+      }
+      if (!probe) return;
+    }
+
+    if (probe.lastOutcome === "exhausted_no_reset" && probe.reads < QUOTA_PROBE_MAX_READS) return;
+    const gate = this.quotaReleaseAttempt(session, latchedAt, {
+      basis: "unknown",
+      retryPendingClear: true,
+    });
+    if (gate.kind === "due")
+      await this.releaseQuotaLatch(sessionId, latchedAt, { basis: "unknown" });
+  }
+
+  /** Expired shape: the classifier ended the latch at its known reset; ping once, or drop a spent probe. */
+  private async releaseExpiredLatch(session: SessionRecord): Promise<void> {
+    const probe = session.rateLimitProbe;
+    if (
+      !probe?.resetAt ||
+      Date.parse(probe.resetAt) > Date.now() ||
+      this.isLiveStateRateLimited(session)
+    )
+      return;
+    const gate = this.quotaReleaseAttempt(session, probe.rateLimitedAt, { basis: "reset" });
+    if (gate.kind === "due") {
+      await this.releaseQuotaLatch(session.id, probe.rateLimitedAt, {
+        basis: "reset",
+        expired: { resetAt: probe.resetAt },
+      });
+      return;
+    }
+    if (gate.kind === "wait") return;
+    await this.withSessionLifecycleLock(session.id, async () => {
+      const current = readSession(this.config.dataDir, session.id);
+      if (!current || current.rateLimitedAt || !isDeepStrictEqual(current.rateLimitProbe, probe))
+        return;
+      const { rateLimitProbe: _probe, ...withoutProbe } = current;
+      writeSession(this.config.dataDir, withoutProbe);
+    });
+  }
+
+  /**
+   * Under the lifecycle lock: writes the probe of latch `latchedAt` (created from `initial` when the
+   * record has none for it). Undefined, writing nothing, once the session latched again or stopped.
+   */
+  private updateLatchProbe(
+    sessionId: string,
+    latchedAt: string,
+    update: (
+      probe: NonNullable<SessionRecord["rateLimitProbe"]>,
+    ) => NonNullable<SessionRecord["rateLimitProbe"]>,
+    initial: Omit<NonNullable<SessionRecord["rateLimitProbe"]>, "rateLimitedAt"> = { reads: 0 },
+  ): Promise<SessionRecord["rateLimitProbe"]> {
+    return this.withSessionLifecycleLock(sessionId, async () => {
+      const current = readSession(this.config.dataDir, sessionId);
+      if (!current || current.status !== "running" || current.rateLimitedAt !== latchedAt)
+        return undefined;
+      const probe = update(
+        current.rateLimitProbe?.rateLimitedAt === latchedAt
+          ? current.rateLimitProbe
+          : { rateLimitedAt: latchedAt, ...initial },
+      );
+      writeSession(this.config.dataDir, { ...current, rateLimitProbe: probe });
+      return probe;
+    });
+  }
+
+  /** Active cooldown end of a managed session's account, ISO; undefined when none is in the future. */
+  private async accountCooldownUntil(session: SessionRecord): Promise<string | undefined> {
+    if (!session.auth || session.auth.leaseUrl !== undefined) return undefined;
+    const accountId = session.auth.effectiveAccountId;
+    const until = (await this.readAuthorizationState()).accounts.find(
+      (entry) => entry.id === accountId,
+    )?.cooldownUntil;
+    return until !== undefined && Date.parse(until) > Date.now() ? until : undefined;
+  }
+
+  /**
+   * One usage read of the latched session's account. none: no read ran (gated) or a managed
+   * headroom read the companion headroom path releases; declined: headroom while the account
+   * cooldown stays.
+   */
+  private async readLatchUsage(
+    session: SessionRecord,
+    latchedAt: string,
+  ): Promise<UsageEvidence | { kind: "no_usage_api" } | { kind: "declined" } | { kind: "none" }> {
+    if (session.auth) {
+      if (session.auth.leaseUrl !== undefined) return { kind: "no_usage_api" };
+      const accountId = session.auth.effectiveAccountId;
+      const account = (await this.readAuthorizationState()).accounts.find(
+        (entry) => entry.id === accountId,
+      );
+      if (!account || account.status !== "ready" || account.credential !== "oauth")
+        return { kind: "no_usage_api" };
+      const checked = (await this.authQuota.check([this.quotaAccount(account, true)])).get(
+        accountId,
+      );
+      if (!(checked?.readStartedAt !== undefined && checked.readStartedAt > Date.parse(latchedAt)))
+        return { kind: "unknown" };
+      const evidence = usageEvidence(checked.quota?.windows, Date.now());
+      if (evidence.kind !== "headroom") return evidence;
+      this.authSnapshot = undefined;
+      const cooled = (await this.readAuthorizationState()).accounts.some(
+        (entry) => entry.id === accountId && entry.cooldownUntil !== undefined,
+      );
+      return cooled ? { kind: "declined" } : { kind: "none" };
+    }
+    if (session.agent !== "claude" && session.agent !== "codex") return { kind: "no_usage_api" };
+    const now = Date.now();
+    if (now - (this.latchGateAt.get(session.id) ?? 0) < GATE_MIN_INTERVAL_MS)
+      return { kind: "none" };
+    this.latchGateAt.set(session.id, now);
+    const result = await this.readHostUsage(session);
+    if (!result || (result.status === "error" && result.error === "no_credentials"))
+      return { kind: "no_usage_api" };
+    return usageEvidence(result.status === "ok" ? result.windows : undefined, Date.now());
+  }
+
+  private armLatchResetTimer(sessionId: string, at: number): void {
+    const armed = this.latchResetTimers.get(sessionId);
+    if (armed?.at === at) return;
+    if (armed) clearTimeout(armed.timer);
+    const timer = setTimeout(
+      () => {
+        this.latchResetTimers.delete(sessionId);
+        void this.trackBackgroundLoop(this.probeLatch(sessionId));
+      },
+      Math.min(MAX_TIMER_DELAY_MS, Math.max(0, at - Date.now())),
+    );
+    timer.unref();
+    this.latchResetTimers.set(sessionId, { at, timer });
   }
 
   /** Human override: clears one managed account cooldown. */
@@ -9765,6 +10349,11 @@ export class SessionService {
     this.codexRateLimitPoller.prune(liveIds);
     for (const sessionId of this.latchGateAt.keys()) {
       if (!liveIds.has(sessionId)) this.latchGateAt.delete(sessionId);
+    }
+    for (const [sessionId, { timer }] of this.latchResetTimers) {
+      if (liveIds.has(sessionId)) continue;
+      clearTimeout(timer);
+      this.latchResetTimers.delete(sessionId);
     }
     for (const sessionId of this.rateLimitClearRevisions.keys()) {
       if (!liveIds.has(sessionId)) this.rateLimitClearRevisions.delete(sessionId);
@@ -31080,6 +31669,7 @@ export class SessionService {
     )
       return history;
     let current = readSession(this.config.dataDir, session.id);
+    let probeDue = false;
     if (current) {
       const limitedAt =
         state === "rate_limited"
@@ -31093,17 +31683,34 @@ export class SessionService {
               : undefined))
           : undefined;
       if (current.rateLimitedAt !== limitedAt || current.rateLimitResetAt !== reset) {
-        const { rateLimitedAt: _oldLimit, rateLimitResetAt: _oldReset, ...base } = current;
+        const {
+          rateLimitedAt: oldLimit,
+          rateLimitResetAt: oldReset,
+          rateLimitProbe: probe,
+          ...base
+        } = current;
+        // A latch ending before its known reset, or with none, owes no reset ping.
+        const ended = limitedAt === undefined && oldLimit !== undefined;
+        const keepProbe =
+          probe !== undefined &&
+          (!ended ||
+            probe.rateLimitedAt !== oldLimit ||
+            Date.parse(probe.resetAt ?? "") <= Date.now());
         this.writeClassifiedSession(
           {
             ...base,
             ...(limitedAt ? { rateLimitedAt: limitedAt } : {}),
             ...(reset ? { rateLimitResetAt: reset } : {}),
+            ...(keepProbe ? { rateLimitProbe: probe } : {}),
             updatedAt: nowIso(),
           },
           journalPolicy,
         );
         current = readSession(this.config.dataDir, session.id);
+        probeDue =
+          (limitedAt !== undefined &&
+            (limitedAt !== oldLimit || (reset !== undefined && reset !== oldReset))) ||
+          (ended && keepProbe);
       }
       if (current) {
         const observed = current;
@@ -31115,7 +31722,10 @@ export class SessionService {
         );
       }
     }
-    return this.recordStateHistory(session, state, stateSource, historySourcePath);
+    const recorded = await this.recordStateHistory(session, state, stateSource, historySourcePath);
+    // After the history entry: the probe reads the live state from it.
+    if (probeDue) void this.trackBackgroundLoop(this.probeLatch(session.id));
+    return recorded;
   }
 
   // Reads the in-memory history at call time: the marker writes above fire the
@@ -32934,6 +33544,7 @@ export class SessionService {
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
       authChangePing: _authChangePing,
+      rateLimitProbe: _rateLimitProbe,
       rateLimitedAt: _oldLimit,
       rateLimitResetAt: _oldReset,
       ...dashboardSession
@@ -33437,6 +34048,7 @@ export class SessionService {
       terminalSlotsCaptured: _terminalSlotsCaptured,
       snapshotNudge: _snapshotNudge,
       authChangePing: _authChangePing,
+      rateLimitProbe: _rateLimitProbe,
       pipeline: _pipeline,
       ...sessionWithoutDetailFields
     } = session;

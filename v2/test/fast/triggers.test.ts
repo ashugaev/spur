@@ -8002,6 +8002,41 @@ describe("startConfiguredTriggers", () => {
       return { bus, controller, deliverMock };
     }
 
+    it("holds a telegram message while rate_limited and delivers it once after recovery and restart", async () => {
+      const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity(), "rate_limited"));
+      const deliverMock = vi.fn().mockResolvedValue(undefined);
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const deps = {
+        config: telegramConfig() as never,
+        sessionService: { get: getMock, deliver: deliverMock } as never,
+        logger: { warn: vi.fn() },
+      };
+      const bus = new EventBus();
+      let controller = startConfiguredTriggers({ ...deps, bus });
+      try {
+        bus.emit(telegramEvent(1, "still there?"));
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(deliverMock).not.toHaveBeenCalled();
+        expect(readPendingSendBatchesMock().size).toBe(1);
+
+        await controller.stop();
+        controller = startConfiguredTriggers({ ...deps, bus: new EventBus() });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(deliverMock).not.toHaveBeenCalled();
+
+        getMock.mockResolvedValue(waitingSession(staleActivity()));
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(deliverMock).toHaveBeenCalledExactlyOnceWith(
+          "api-1",
+          expect.stringContaining("still there?"),
+          { interrupt: false },
+        );
+        expect(readPendingSendBatchesMock().size).toBe(0);
+      } finally {
+        await controller.stop();
+      }
+    });
+
     it("delivers a telegram message to a waiting agent 2s after it arrives", async () => {
       const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity()));
       const { bus, controller, deliverMock } = await startTelegram(getMock);

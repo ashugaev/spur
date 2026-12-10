@@ -22,6 +22,9 @@ import {
   AUTH_CHANGE_PING_MAX_ATTEMPTS,
   AUTOMATIC_REMINDER_MAX_ATTEMPTS,
   DELIVERY_MAX_ATTEMPTS,
+  QUOTA_PROBE_MAX_READS,
+  QUOTA_RELEASE_MAX_ATTEMPTS,
+  QUOTA_UNKNOWN_MAX_RELEASES,
   type AvailableBacklogItem,
   type PersistedPendingBatch,
   type PersistedSpawnWork,
@@ -1553,6 +1556,71 @@ function normalizeRateLimitClearFence(value: unknown): SessionRecord["rateLimitC
   };
 }
 
+function isIsoTime(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isCount(value: unknown, min: number, max: number): value is number {
+  return Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+}
+
+/** Release counters ride only with releasedAt; a malformed set drops all three, keeping the claim. */
+function normalizeAuthChangePing(value: unknown): SessionRecord["authChangePing"] {
+  if (
+    !isRecord(value) ||
+    typeof value["key"] !== "string" ||
+    value["key"] === "" ||
+    typeof value["pinged"] !== "boolean" ||
+    !isCount(value["attempts"], 0, AUTH_CHANGE_PING_MAX_ATTEMPTS)
+  )
+    return undefined;
+  const claim: NonNullable<SessionRecord["authChangePing"]> = {
+    key: value["key"],
+    attempts: value["attempts"],
+    pinged: value["pinged"],
+    ...(typeof value["clearPending"] === "boolean" ? { clearPending: value["clearPending"] } : {}),
+  };
+  const { releaseAttempt, unknownAttempt, releasedAt } = value;
+  if (releaseAttempt === undefined && unknownAttempt === undefined) return claim;
+  if (
+    !isIsoTime(releasedAt) ||
+    (releaseAttempt !== undefined && !isCount(releaseAttempt, 1, QUOTA_RELEASE_MAX_ATTEMPTS)) ||
+    (unknownAttempt !== undefined && !isCount(unknownAttempt, 1, QUOTA_UNKNOWN_MAX_RELEASES))
+  )
+    return claim;
+  return {
+    ...claim,
+    ...(typeof releaseAttempt === "number" ? { releaseAttempt } : {}),
+    ...(typeof unknownAttempt === "number" ? { unknownAttempt } : {}),
+    releasedAt,
+  };
+}
+
+function normalizeRateLimitProbe(value: unknown): SessionRecord["rateLimitProbe"] {
+  if (
+    !isRecord(value) ||
+    !isIsoTime(value["rateLimitedAt"]) ||
+    !isCount(value["reads"], 0, QUOTA_PROBE_MAX_READS) ||
+    (value["nextReadAt"] !== undefined && !isIsoTime(value["nextReadAt"])) ||
+    (value["resetAt"] !== undefined && !isIsoTime(value["resetAt"])) ||
+    (value["held"] !== undefined &&
+      value["held"] !== "no_usage_api" &&
+      value["held"] !== "reads_exhausted") ||
+    (value["lastOutcome"] !== undefined &&
+      value["lastOutcome"] !== "failed" &&
+      value["lastOutcome"] !== "exhausted_no_reset")
+  )
+    return undefined;
+  return {
+    rateLimitedAt: value["rateLimitedAt"],
+    reads: value["reads"],
+    ...(value["nextReadAt"] !== undefined ? { nextReadAt: value["nextReadAt"] } : {}),
+    ...(value["resetAt"] !== undefined ? { resetAt: value["resetAt"] } : {}),
+    ...(value["held"] !== undefined ? { held: value["held"] } : {}),
+    ...(value["lastOutcome"] !== undefined ? { lastOutcome: value["lastOutcome"] } : {}),
+  };
+}
+
 function normalizeClaudeStatusOwner(value: unknown): SessionRecord["claudeStatusOwner"] {
   if (
     !isRecord(value) ||
@@ -1617,6 +1685,8 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const tokenUsage = normalizeTokenUsage(normalizedSession.tokenUsage);
   const preflightTokenUsage = normalizePreflightTokenUsage(normalizedSession.preflightTokenUsage);
   const rateLimitClearFence = normalizeRateLimitClearFence(normalizedSession.rateLimitClearFence);
+  const authChangePing = normalizeAuthChangePing(normalizedSession.authChangePing);
+  const rateLimitProbe = normalizeRateLimitProbe(normalizedSession.rateLimitProbe);
   const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
   const parsedAuth =
     normalizedSession.auth === undefined
@@ -1805,14 +1875,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.serverErrorReactivationAttempts <= AUTOMATIC_REMINDER_MAX_ATTEMPTS
       ? { serverErrorReactivationAttempts: normalizedSession.serverErrorReactivationAttempts }
       : {}),
-    ...(normalizedSession.authChangePing &&
-    typeof normalizedSession.authChangePing.key === "string" &&
-    normalizedSession.authChangePing.key !== "" &&
-    typeof normalizedSession.authChangePing.pinged === "boolean" &&
-    Number.isInteger(normalizedSession.authChangePing.attempts) &&
-    normalizedSession.authChangePing.attempts >= 0 &&
-    normalizedSession.authChangePing.attempts <= AUTH_CHANGE_PING_MAX_ATTEMPTS
-      ? { authChangePing: normalizedSession.authChangePing }
+    ...(authChangePing ? { authChangePing } : {}),
+    ...(!isTerminalSessionStatus(normalizedSession.status) && rateLimitProbe
+      ? { rateLimitProbe }
       : {}),
     ...(normalizedSession.todoNudge &&
     typeof normalizedSession.todoNudge.fingerprint === "string" &&

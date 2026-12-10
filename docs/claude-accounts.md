@@ -63,6 +63,9 @@ Policy defaults and constraints: [configuration](configuration.md#field-referenc
 
 Usage limit release: start a usage read after the account's last quota refusal. If every unexpired window is below 100%, clear its cooldown and the limit of running sessions on it.
 Reads run when a blocked spawn, restore, reopen, send or switch needs one (at most once a minute per account), after a proxy refusal, and every 10 minutes while an account or session stays blocked; none while nothing is blocked.
-A released session limit gets one `Usage limit reset. Continue.` ping; a send that releases it delivers only the sent message.
-A refusal within an hour of an automatic release holds the limit until fresh reset evidence, expiry, or manual override.
+Session limit without a reset time: read its account usage at once (host Claude or Codex login, ready OAuth account); failed reads retry after 10, 20, 40, 80 minutes, 5 reads max.
+Headroom releases at once; an exhausted window reset, a transcript reset or an active account cooldown releases at that time.
+Unknown usage (leased, Cursor, OpenCode, API-key account, failed reads): release 1, 2, 4, 8, 16 hours after the limit, then daily, 10 max per chain; held while the latest read shows an exhausted window without a reset and reads remain.
+A limit within an hour of the last automatic release continues its chain: next read or release 10, 20, 40, 80 minutes after the limit, 5 usage or reset releases max; an account switch keeps the count, a reset observed during the limit starts a new chain.
+A release sends one `Usage limit reset. Continue.` ping, none when queued messages or held trigger batches resume the session; a send that releases it delivers only the sent message.
 Manual override: [`spur spawn --force`](commands.md#spawn), [`--force-quota`, `spur auth clear-limit`](commands.md#usage); UI Create anyway, Send/Restore/Reopen/Respawn anyway.

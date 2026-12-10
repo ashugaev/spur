@@ -1060,6 +1060,30 @@ describe("parseJsonlRecord rate_limit reset detection", () => {
     expect(record?.rateLimitResetAtMs).toBeUndefined();
   });
 
+  it("flags a 429 no-body record as rate limited with no reset", () => {
+    // Shape of a Claude 2.1.337 record, identifiers stripped.
+    const record = parseJsonlRecord(
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-10T06:40:12.345Z",
+        isApiErrorMessage: true,
+        apiErrorStatus: 429,
+        error: "rate_limit",
+        message: {
+          model: "<synthetic>",
+          role: "assistant",
+          stop_reason: "stop_sequence",
+          content: [
+            { type: "text", text: "API Error: Request rejected (429) · status code (no body)" },
+          ],
+        },
+      }),
+      0,
+    );
+    expect(record?.rateLimited).toBe(true);
+    expect(record?.rateLimitResetAtMs).toBeUndefined();
+  });
+
   it("anchors the parse to the record's own timestamp when present", () => {
     const record = parseJsonlRecord(RATE_LIMIT_LINE_WITH_TIMESTAMP, 0);
     expect(record?.rateLimited).toBe(true);

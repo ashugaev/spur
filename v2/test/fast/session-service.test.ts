@@ -72398,6 +72398,7 @@ describe("SessionService", () => {
       );
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      expect((await service.get("api-1")).state).toBe("rate_limited");
 
       expect(await service.clearRateLimit("api-1", true, "cli")).toMatchObject({
         state: "rate_limited",
@@ -72405,6 +72406,9 @@ describe("SessionService", () => {
       });
       expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["do not send"]);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      // The limit past the fence opens a new latch that release paths can see.
+      expect(sessions.get("api-1")?.rateLimitedAt).toBeDefined();
+      expect(sessions.get("api-1")?.rateLimitedAt).not.toBe("2026-03-18T10:00:00.000Z");
       service.dispose();
     });
 
