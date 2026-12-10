@@ -85979,64 +85979,81 @@ describe("SessionService", () => {
         },
       );
 
-      it("alerts once for a launch hold across an interleaved working tick", async () => {
-        const { sessions, service } = await launchCeilingFixture("claude", "waiting", 1_000);
+      type HoldPollStep = "hold" | "working" | "dialog" | "clear" | "newhold";
+      const HOLD_ALERT_TEXT =
+        "Launch prompt not confirmed after 10 min.\nPress Submit prompt in the web view, or pause and restore the session.";
+      const DIALOG_ALERT_TEXT =
+        "Agent is waiting for a reply or approval.\nRun `spur list` to respond.";
+      const CODEX_MCP_DIALOG = [
+        "  Field 1/1",
+        '  Allow the playwright MCP server to run tool "browser_navigate"?',
+        "",
+        "  › 1. Allow                   Run the tool and continue.",
+        "    2. Allow for this session  Run the tool and remember this choice for this session.",
+        "    3. Always allow            Run the tool and remember this choice for future tool calls.",
+        "    4. Cancel                  Cancel this tool call",
+        "  enter to submit | esc to cancel",
+      ].join("\n");
+
+      it.each<[string, HoldPollStep[], string[]]>([
+        ["hold,hold,hold", ["hold", "hold", "hold"], [HOLD_ALERT_TEXT]],
+        ["hold,working,hold (same hold)", ["hold", "working", "hold"], [HOLD_ALERT_TEXT]],
+        ["hold,dialog", ["hold", "dialog"], [HOLD_ALERT_TEXT, DIALOG_ALERT_TEXT]],
+        [
+          "hold,working,dialog",
+          ["hold", "working", "dialog"],
+          [HOLD_ALERT_TEXT, DIALOG_ALERT_TEXT],
+        ],
+        ["dialog,hold", ["dialog", "hold"], [DIALOG_ALERT_TEXT, HOLD_ALERT_TEXT]],
+        [
+          "hold, cleared, new hold",
+          ["hold", "clear", "newhold"],
+          [HOLD_ALERT_TEXT, HOLD_ALERT_TEXT],
+        ],
+      ])("alerts per launch hold edge: %s", async (_name, steps, expectedTexts) => {
+        const { sessions, service } = await launchCeilingFixture("codex", "waiting", 1_000);
         const events: unknown[] = [];
         service.attentionEvents.subscribe((event) => events.push(event));
         const internals = sessionServiceInternals(service);
 
-        await internals.pollAttentionStates(false);
-        mockAgentActivity("claude", beforeLaunchHold, "working");
-        await internals.pollAttentionStates(false);
-        mockAgentActivity("claude", beforeLaunchHold, "waiting");
-        await internals.pollAttentionStates(false);
+        for (const step of steps) {
+          if (step === "dialog") {
+            // Hookless codex keeps status provenance under the dialog override.
+            readAgentHookStateMock.mockReturnValue(null);
+            captureTmuxPaneMock.mockResolvedValue(CODEX_MCP_DIALOG);
+            const scanned = await internals.classifySessionRecord(
+              sessions.get("api-1") as SessionRecord,
+              { scanPane: true },
+            );
+            expect(scanned.state).toBe("needs_input");
+            expect(internals.codexMcpDialogOverrides.has("api-1")).toBe(true);
+          } else {
+            internals.codexMcpDialogOverrides.delete("api-1");
+            captureTmuxPaneMock.mockResolvedValue("");
+            mockAgentActivity(
+              "codex",
+              beforeLaunchHold,
+              step === "working" ? "working" : "waiting",
+            );
+            if (step === "clear") {
+              const { submitUnconfirmedAt: _cleared, ...rest } = sessions.get(
+                "api-1",
+              ) as SessionRecord;
+              sessions.set("api-1", rest);
+            } else if (step === "newhold") {
+              sessions.set("api-1", {
+                ...(sessions.get("api-1") as SessionRecord),
+                submitUnconfirmedAt: new Date(Date.parse(PENDING_LAUNCH_AT) + 500).toISOString(),
+              });
+            }
+          }
+          await internals.pollAttentionStates(false);
+        }
 
-        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
-        expect(events).toHaveLength(1);
-        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
-        service.dispose();
-      });
-
-      it("alerts a codex MCP permission dialog on an overdue hold after a launch-hold alert", async () => {
-        const { sessions, service } = await launchCeilingFixture("codex", "waiting", 1_000);
-        const internals = sessionServiceInternals(service);
-
-        await internals.pollAttentionStates(false);
-        mockAgentActivity("codex", beforeLaunchHold, "working");
-        await internals.pollAttentionStates(false);
-        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
-
-        mockAgentActivity("codex", beforeLaunchHold, "waiting");
-        // Hookless codex keeps status provenance under the dialog override.
-        readAgentHookStateMock.mockReturnValue(null);
-        captureTmuxPaneMock.mockResolvedValue(
-          [
-            "  Field 1/1",
-            '  Allow the playwright MCP server to run tool "browser_navigate"?',
-            "",
-            "  › 1. Allow                   Run the tool and continue.",
-            "    2. Allow for this session  Run the tool and remember this choice for this session.",
-            "    3. Always allow            Run the tool and remember this choice for future tool calls.",
-            "    4. Cancel                  Cancel this tool call",
-            "  enter to submit | esc to cancel",
-          ].join("\n"),
+        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.message)).toEqual(
+          expectedTexts,
         );
-        const scanned = await internals.classifySessionRecord(
-          sessions.get("api-1") as SessionRecord,
-          {
-            scanPane: true,
-          },
-        );
-        expect(scanned.state).toBe("needs_input");
-        expect(internals.codexMcpDialogOverrides.has("api-1")).toBe(true);
-        await internals.pollAttentionStates(false);
-
-        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(2);
-        expect(sendDesktopNotificationMock).toHaveBeenLastCalledWith({
-          title: "Spur needs input [api-1]",
-          message: "Agent is waiting for a reply or approval.\nRun `spur list` to respond.",
-          urgent: false,
-        });
+        expect(events).toHaveLength(expectedTexts.length);
         service.dispose();
       });
 

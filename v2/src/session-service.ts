@@ -9738,12 +9738,18 @@ export class SessionService {
           if (!attention) {
             continue;
           }
-          const edge: AttentionEdge = `${attention}:${view.request?.id ?? ""}`;
-          nextStates.set(view.id, edge);
+          // The launch-hold alert has its own edge, so a real needs_input on the
+          // same session is never read as a continuation of it. The map covers
+          // the working tick that drops the edge mid-hold.
           const launchHoldAt =
             launchHoldAttentionMinutes(view, Date.now()) !== undefined
               ? view.submitUnconfirmedAt
               : undefined;
+          const edge: AttentionEdge =
+            launchHoldAt !== undefined
+              ? `${attention}:launch-hold:${launchHoldAt}`
+              : `${attention}:${view.request?.id ?? ""}`;
+          nextStates.set(view.id, edge);
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
