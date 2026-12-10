@@ -197,6 +197,7 @@ import {
   TEST_DATA_DIR,
   TEST_HOME,
   writeTelegramOfferMock,
+  retireTelegramSessionChoicesMock,
   writeInterfaceConsentMock,
   readTelegramBindingsMock,
   readTelegramReplyTargetMock,
@@ -353,7 +354,7 @@ const TELEGRAM_PROMPT = [
   "Telegram: the user reads this session in Telegram. Your terminal output is invisible to them.",
   '- Send them a message: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"`.',
   '- Offer choices: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me"`. Each `--button <label>` or `--button <label>=<value>` renders one inline button.',
-  "- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value.",
+  '- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value. Buttons on older messages stay clickable, so give each button a value naming its question: `--button "Merge=pr12:merge"`.',
   "- Need a decision that blocks the task: declare `needs_input --question` (Task status); it reaches Telegram one question at a time with its options as buttons. Do not wait silently. Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.",
   "- Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.",
   '- When the user asks to be notified or sent something in Telegram, send it with `"$SPUR_SESSION_TOOL_DIR/spur" source reply`.',
@@ -13217,6 +13218,13 @@ describe("SessionService", () => {
         chatId: -1009,
         messageThreadId: 55,
       });
+      expect(retireTelegramSessionChoicesMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        "api",
+        "agentChat",
+        "api-1",
+        -1009,
+      );
       writeTelegramBindingsMock.mockClear();
       writeTelegramReplyTargetMock.mockClear();
       finish?.();
@@ -13777,22 +13785,22 @@ describe("SessionService", () => {
     expect(choices?.[0]).toBe(TEST_DATA_DIR);
     expect(choices?.[1]).toBe("api");
     expect(choices?.[2]).toBe("agentChat");
-    const offer = choices?.[3] as {
+    const stored = choices?.[3] as {
+      token: string;
+      offerId: string;
       sessionId: string;
       chatId: number;
-      choices: {
-        token: string;
-        offerId: string;
-        sessionId: string;
-        chatId: number;
-        messageThreadId?: number;
-        value: string;
-      }[];
-    };
-    expect(offer.sessionId).toBe("api-1");
-    expect(offer.chatId).toBe(-1001);
-    const stored = offer.choices;
+      messageThreadId?: number;
+      value: string;
+      expiresAt: string;
+    }[];
     expect(stored).toHaveLength(2);
+    // Plain agent buttons stay clickable for 30 days.
+    expect(
+      stored.every(
+        (choice) => Date.parse(choice.expiresAt) - Date.now() >= 30 * 24 * 60 * 60_000 - 60_000,
+      ),
+    ).toBe(true);
     expect(new Set(stored.map((choice) => choice.offerId)).size).toBe(1);
     expect(new Set(stored.map((choice) => choice.token)).size).toBe(2);
     expect(stored.map((choice) => choice.value)).toEqual(["yes", "wait for me"]);
@@ -13813,7 +13821,7 @@ describe("SessionService", () => {
     );
   });
 
-  it("retires the pending offer when a reply carries no buttons", async () => {
+  it("a buttonless reply leaves earlier offers live", async () => {
     const config = baseConfig();
     config.projects.api.sources = {
       agentChat: {
@@ -13840,16 +13848,9 @@ describe("SessionService", () => {
 
     await service.replyToSource("api-1", { message: "never mind" });
 
-    expect(writeTelegramOfferMock).toHaveBeenCalledWith(TEST_DATA_DIR, "api", "agentChat", {
-      sessionId: "api-1",
-      chatId: -1001,
-      choices: [],
-      keepInterfaceConsent: true,
-    });
-    // Retired only once the send landed: a throw would leave the keyboard up.
-    expect(sendTelegramReplyMock.mock.invocationCallOrder[0]).toBeLessThan(
-      writeTelegramOfferMock.mock.invocationCallOrder[0] ?? 0,
-    );
+    expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+    expect(writeTelegramOfferMock).not.toHaveBeenCalled();
+    expect(retireTelegramSessionChoicesMock).not.toHaveBeenCalled();
   });
 
   it("rejects malformed choice buttons before sending", async () => {
