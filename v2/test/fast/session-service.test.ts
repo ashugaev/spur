@@ -38336,6 +38336,35 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it("T4b: a non-timeout streak plus flaps inside the cooldown logs at most 3 probe events", async () => {
+      const { sessions, service, record } = await waitingCodexService();
+      const started = Date.now();
+      const failRead = () =>
+        getTmuxSessionPresenceMock.mockReset().mockResolvedValue({
+          present: false,
+          unresponsive: false,
+          diagnostic: "tmux list-windows failed: exit 1",
+        });
+      for (let flap = 0; flap < 4; flap += 1) {
+        failRead();
+        for (let read = 0; read < 3; read += 1) {
+          await service.get(record.id);
+          vi.setSystemTime(Date.now() + PAST_BACKOFF_MS);
+        }
+        expect(sessions.get(record.id)?.error).toBe(
+          "Session status detection failed: tmux list-windows failed: exit 1",
+        );
+        restoreTmux();
+        await service.get(record.id);
+        // Recovery clears the persisted error, so the next flap writes it again.
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        vi.setSystemTime(Date.now() + 1_000);
+      }
+      expect(Date.now() - started).toBeLessThan(10 * 60 * 1000);
+      expect(probeEvents().length).toBeLessThanOrEqual(3);
+      service.dispose();
+    });
+
     it("T5: re-probes only after the backoff window, capped at 30 seconds", async () => {
       const { service, record } = await waitingCodexService();
       timeOutTmux();
@@ -87478,13 +87507,12 @@ describe("SessionService", () => {
           slots: record.slots,
           error: first.session.error,
         });
-        // The persisted error logs once; streak phases log separately.
-        expect(
-          logSpurEventMock.mock.calls.filter(
-            ([, entry]) =>
-              entry.event === "session.runtime.probe_unresponsive" && !entry.details?.["phase"],
-          ),
-        ).toHaveLength(1);
+        // The persisted error is reported by the streak phases, never a separate event.
+        const probePhases = logSpurEventMock.mock.calls
+          .filter(([, entry]) => entry.event === "session.runtime.probe_unresponsive")
+          .map(([, entry]) => entry.details?.["phase"]);
+        // The restarted service opens its own streak.
+        expect(probePhases).toEqual(["unknown_entered", "unknown_persistent", "unknown_entered"]);
         expect(killTmuxSessionMock).not.toHaveBeenCalled();
         expect(createTmuxSessionMock).not.toHaveBeenCalled();
         expect(removeWorktreeMock).not.toHaveBeenCalled();
