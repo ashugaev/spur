@@ -121,6 +121,7 @@ import {
   getSidecarTmuxPresenceMock,
   waitForTmuxReadyMock,
   createWorktreeMock,
+  branchStatusMock,
   findWorktreePathForBranchMock,
   hasUncommittedChangesMock,
   isGitWorktreeMock,
@@ -155,6 +156,7 @@ import {
   withSharedMemoryInstructionsMock,
   runSpawnPreflightMock,
   MockPreflightBranchValidationError,
+  MockPreflightQuotaError,
   logSpurEventMock,
   flushEventLogCollapseMock,
   tryRotateMock,
@@ -169,7 +171,6 @@ import {
   authAccountsRecordIdentitiesMock,
   authProxyGetStateMock,
   authProxyGetUsageMock,
-  authProxyClearCooldownMock,
   authProxySetApiKeyMock,
   authProxyRegisterSessionMock,
   authProxySwitchSessionMock,
@@ -25346,129 +25347,6 @@ describe("SessionService", () => {
         service.dispose();
       });
 
-      it("ends a cooldown the proxy still holds once the account's usage shows headroom", async () => {
-        const until = "2026-03-24T08:53:15Z";
-        authAccountsReadMock.mockReturnValue({
-          schema: 1,
-          accounts: [
-            { id: "cooled", provider: "codex", createdAt: "2026-03-18T09:00:00.000Z" },
-            { id: "spent", provider: "codex", createdAt: "2026-03-18T09:00:00.000Z" },
-          ],
-          pools: {},
-        });
-        authProxyGetStateMock.mockResolvedValue({
-          accounts: [
-            {
-              id: "cooled",
-              provider: "codex",
-              status: "ready",
-              credential: "oauth",
-              cooldownUntil: until,
-            },
-            {
-              id: "spent",
-              provider: "codex",
-              status: "ready",
-              credential: "oauth",
-              cooldownUntil: until,
-            },
-          ],
-          sessions: [],
-        });
-        const usedPercent = { cooled: 0, spent: 100 };
-        authProxyGetUsageMock.mockImplementation(async (ids: ("cooled" | "spent")[]) =>
-          ids.map((accountId) => ({
-            accountId,
-            status: "ok",
-            httpStatus: 200,
-            body: JSON.stringify({
-              rate_limit: {
-                secondary_window: { used_percent: usedPercent[accountId], reset_at: 4_000_000_000 },
-              },
-            }),
-          })),
-        );
-        authProxyClearCooldownMock.mockResolvedValue(true);
-        const { SessionService } = await loadSessionServiceModule();
-        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-        await service.listAuthorizationAccounts("codex", { quota: true });
-        await vi.waitFor(() =>
-          expect(logSpurEventMock).toHaveBeenCalledWith(
-            expect.any(String),
-            expect.objectContaining({
-              event: "auth.cooldown.cleared",
-              details: { accountId: "cooled", observedAt: expect.any(String) },
-            }),
-          ),
-        );
-        expect(authProxyClearCooldownMock).toHaveBeenCalledExactlyOnceWith(
-          "cooled",
-          expect.any(String),
-        );
-        service.dispose();
-      });
-
-      it("reads usage on the reaper tick only while an account cools", async () => {
-        authAccountsReadMock.mockReturnValue({
-          schema: 1,
-          accounts: [{ id: "c", provider: "codex", createdAt: "2026-03-18T09:00:00.000Z" }],
-          pools: {},
-        });
-        const ready = { id: "c", provider: "codex", status: "ready", credential: "oauth" };
-        authProxyGetStateMock.mockResolvedValue({ accounts: [ready], sessions: [] });
-        authProxyGetUsageMock.mockReturnValue(new Promise(() => undefined));
-        const { SessionService } = await loadSessionServiceModule();
-        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-        const tick = service as unknown as {
-          refreshCooledAuthQuota(): Promise<void>;
-          authSnapshot: unknown;
-        };
-        await tick.refreshCooledAuthQuota();
-        expect(authProxyGetUsageMock).not.toHaveBeenCalled();
-        authProxyGetStateMock.mockResolvedValue({
-          accounts: [{ ...ready, cooldownUntil: "2026-03-24T08:53:15Z" }],
-          sessions: [],
-        });
-        tick.authSnapshot = undefined;
-        await tick.refreshCooledAuthQuota();
-        expect(authProxyGetUsageMock).toHaveBeenCalledExactlyOnceWith(["c"]);
-        service.dispose();
-      });
-
-      it("runs the cooled-account quota refresh on every reaper tick", async () => {
-        const { SessionService } = await loadSessionServiceModule();
-        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
-          deferBackgroundLoops: true,
-        });
-        const tick = service as unknown as { refreshCooledAuthQuota(): Promise<void> };
-        const refresh = vi.spyOn(tick, "refreshCooledAuthQuota").mockResolvedValue(undefined);
-        service.startBackgroundLoops();
-        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
-        expect(refresh).toHaveBeenCalledTimes(1);
-        service.dispose();
-      });
-
-      it("logs a failed cooldown clear and reports it as not cleared", async () => {
-        authProxyClearCooldownMock.mockRejectedValue(new Error("companion down"));
-        const { SessionService } = await loadSessionServiceModule();
-        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-        const clear = service as unknown as {
-          clearStaleAuthCooldown(accountId: string, observedAt: string): Promise<boolean>;
-        };
-        await expect(clear.clearStaleAuthCooldown("c", "2026-03-18T10:00:00.000Z")).resolves.toBe(
-          false,
-        );
-        expect(logSpurEventMock).toHaveBeenCalledWith(
-          expect.any(String),
-          expect.objectContaining({
-            event: "auth.cooldown.clear_failed",
-            message: "Could not end an account cooldown: companion down",
-            details: { accountId: "c" },
-          }),
-        );
-        service.dispose();
-      });
-
       it("labels a sign-in alert with the display name", async () => {
         stored("claude", ["a"]);
         authProxyGetStateMock.mockResolvedValue({
@@ -46987,6 +46865,104 @@ describe("SessionService", () => {
           branch: "feature/runtime-preflight",
         }),
       }),
+    );
+  });
+
+  describe("spawn preflight quota fallback", () => {
+    const branchRule = "^feature/[a-z]+(-[a-z]+){0,3}$";
+    const expectedBranch = /^feature\/session-[a-p]+$/;
+    const request = { project: "api", prompt: "Fix runtime regression" };
+
+    function configureQuotaFailure(regex = branchRule) {
+      createSessionStore();
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          api: {
+            ...config.projects.api,
+            branchNaming: { regex },
+            preflight: { prompt: "Suggest a branch name from the task context." },
+          },
+        },
+      });
+      runSpawnPreflightMock.mockRejectedValue(new MockPreflightQuotaError("Usage limit reached"));
+      branchRefsExistMock.mockResolvedValue({ exists: false, remote: false });
+    }
+
+    it("starts two foreground spawns with distinct branches after one attempt each", async () => {
+      configureQuotaFailure();
+      reserveNextSessionIdMock.mockResolvedValueOnce("api-1").mockResolvedValueOnce("api-2");
+      createWorktreeMock.mockImplementation(
+        async ({ sessionId }: { sessionId: string }) => `/tmp/spur-worktrees/api/${sessionId}`,
+      );
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      const [first, second] = await Promise.all([service.spawn(request), service.spawn(request)]);
+
+      expect(first.branch).not.toBe(second.branch);
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(2);
+      for (const session of [first, second]) {
+        expect(session.branch).toMatch(expectedBranch);
+        expect(createWorktreeMock).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: session.id, branch: session.branch }),
+        );
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          TEST_DATA_DIR,
+          expect.objectContaining({
+            event: "session.preflight.completed",
+            sessionId: session.id,
+            level: "warn",
+            details: { outcome: "quota-fallback", branch: session.branch },
+          }),
+        );
+      }
+    });
+
+    it("starts a background spawn with a derived branch and no preflight retry", async () => {
+      configureQuotaFailure();
+      mockClaudeJsonlState("waiting");
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      await service.spawnInBackground(request);
+
+      await vi.waitFor(() => expect(createTmuxSessionMock).toHaveBeenCalledTimes(1));
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+      expect(createWorktreeMock).toHaveBeenCalledWith(
+        expect.objectContaining({ branch: expect.stringMatching(expectedBranch) }),
+      );
+    });
+
+    it.each(["local", "remote", "checked out", "late checkout", "namespace", "length", "regex"])(
+      "uses the session ID when the derived quota branch fails the %s check",
+      async (constraint) => {
+        configureQuotaFailure(constraint === "regex" ? "^only-this-branch$" : branchRule);
+        const sessionId = constraint === "length" ? `api-${"a".repeat(126)}` : "api-1";
+        reserveNextSessionIdMock.mockResolvedValue(sessionId);
+        branchStatusMock.mockResolvedValue({
+          exists: constraint === "local",
+          remote: constraint === "remote",
+          checkedOutAt: constraint === "checked out" ? "/tmp/occupied" : null,
+        });
+        if (constraint === "late checkout")
+          findWorktreePathForBranchMock.mockResolvedValue("/tmp/occupied");
+        if (constraint === "namespace")
+          branchRefsExistMock.mockResolvedValue({ exists: true, remote: false });
+        const { SessionService } = await loadSessionServiceModule();
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+        await expect(service.spawn(request)).resolves.toMatchObject({ branch: sessionId });
+
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+        expect(createWorktreeMock).toHaveBeenCalledWith(
+          expect.objectContaining({ branch: sessionId }),
+        );
+        if (constraint === "length" || constraint === "regex") {
+          expect(branchStatusMock).not.toHaveBeenCalled();
+        }
+      },
     );
   });
 
@@ -86725,13 +86701,13 @@ describe("SessionService", () => {
       });
       service.startBackgroundLoops();
 
-      // AC10: `startBackgroundLoops` registers exactly the seven pre-existing
+      // AC10: `startBackgroundLoops` registers exactly the eight pre-existing
       // loops (attention, scheduled wake, sidecar reaper, memory shed,
-      // dashboard cache, reaper, session gc) — no eighth timer for this
-      // feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
+      // dashboard cache, reaper, session gc, usage recheck) — no extra timer
+      // for this feature. Not asserted by filtering on REAP_INTERVAL_MS's value alone:
       // SESSION_GC_TICK_MS coincidentally shares the same 5-minute period, so
       // two calls legitimately carry that same ms argument already.
-      expect(setIntervalSpy).toHaveBeenCalledTimes(7);
+      expect(setIntervalSpy).toHaveBeenCalledTimes(8);
       const reaperIntervalCalls = setIntervalSpy.mock.calls.filter(
         (call) => call[1] === REAP_INTERVAL_MS,
       );

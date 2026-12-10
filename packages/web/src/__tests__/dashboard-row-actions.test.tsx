@@ -293,6 +293,45 @@ describe("Dashboard row actions", () => {
     expect(within(dialog).getByRole("button", { name: /force kill/i })).toBeInTheDocument();
   });
 
+  it("opens the usage limit dialog for a cooled restore and retries with forceQuota", async () => {
+    let rows: SpurSessionView[] = [
+      { ...running, status: "stopped", state: "stopped", runtimeAlive: false },
+    ];
+    const bodies: Array<Record<string, unknown>> = [];
+    mount(async (url, init) => {
+      if (url === "/api/sessions") return list(rows);
+      if (url.endsWith("/restore")) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        bodies.push(body);
+        if (body.forceQuota === true) {
+          rows = [running];
+          return json(running);
+        }
+        return json(
+          {
+            code: "account_cooldown",
+            error: "account quota exhausted; rotation unavailable",
+            provider: "claude",
+            cooldownUntil: null,
+          },
+          409,
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Restore");
+    const dialog = await screen.findByRole("dialog", { name: "Usage limit" });
+    expect(dialog).toHaveTextContent("account quota exhausted; rotation unavailable");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore anyway" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Usage limit" })).not.toBeInTheDocument(),
+    );
+    expect(bodies).toEqual([
+      { operationId: expect.any(String) },
+      { forceQuota: true, operationId: expect.any(String) },
+    ]);
+  });
+
   it("opens Recover for a not-restorable restore and force-kills from it", async () => {
     let rows: SpurSessionView[] = [
       { ...running, status: "stopped", state: "stopped", runtimeAlive: false },
