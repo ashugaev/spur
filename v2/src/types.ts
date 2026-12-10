@@ -1522,7 +1522,8 @@ export interface SessionRecord {
     /** Known reset of this latch: transcript reset or the latest exhausted window reset. */
     resetAt?: string;
     held?: "no_usage_api" | "reads_exhausted";
-    lastOutcome?: "failed" | "exhausted_no_reset";
+    /** Latest read; exhausted_no_reset and declined (headroom, cooldown kept) hold the unknown-usage release. */
+    lastOutcome?: "failed" | "exhausted_no_reset" | "declined";
   };
   serverErrorAt?: string;
   serverErrorReactivationAttempts?: number;

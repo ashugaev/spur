@@ -73046,6 +73046,35 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it("drops the latch probe with the reactivation clear", async () => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        rateLimitReactivation: { afterHours: 0.001 },
+      });
+      const sessions = createSessionStore();
+      sessions.set("api-1", runningSession());
+      mockRateLimited();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      await service.get("api-1");
+      const latch = sessions.get("api-1")!;
+      sessions.set("api-1", {
+        ...latch,
+        rateLimitProbe: {
+          rateLimitedAt: latch.rateLimitedAt!,
+          reads: 0,
+          resetAt: "2026-03-18T12:00:00.000Z",
+        },
+      });
+      await advanceSeconds(5);
+
+      expect(reactivationEventCount()).toBe(1);
+      expect(sessions.get("api-1")?.rateLimitedAt).toBeUndefined();
+      expect(sessions.get("api-1")?.rateLimitProbe).toBeUndefined();
+      service.dispose();
+    });
+
     function autoRotatedEventCount(): number {
       return logSpurEventMock.mock.calls.filter(
         ([, entry]) => entry.event === "session.auth.auto_rotated",

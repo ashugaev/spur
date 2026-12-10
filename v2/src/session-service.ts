@@ -4265,6 +4265,7 @@ export class SessionService {
     { startedAt: number; settled: boolean; run: Promise<QuotaSourceResult | null> }
   >();
   private readonly latchProbesInFlight = new Set<string>();
+  private readonly latchProbeRerunRequested = new Set<string>();
   /** One timer per session at the next known reset of its latch. */
   private readonly latchResetTimers = new Map<
     string,
@@ -6644,6 +6645,7 @@ export class SessionService {
                   const {
                     rateLimitedAt: _rateLimitedAt,
                     rateLimitResetAt: _reset,
+                    rateLimitProbe: _probe,
                     ...base
                   } = current;
                   writeSession(this.config.dataDir, { ...base, updatedAt: nowIso() });
@@ -9255,7 +9257,11 @@ export class SessionService {
 
   /** One evaluation of a session's latch; latch events, reset timers and the tick call it. */
   private async probeLatch(sessionId: string): Promise<void> {
-    if (this.isDeliveryStopped() || this.latchProbesInFlight.has(sessionId)) return;
+    if (this.isDeliveryStopped()) return;
+    if (this.latchProbesInFlight.has(sessionId)) {
+      this.latchProbeRerunRequested.add(sessionId);
+      return;
+    }
     this.latchProbesInFlight.add(sessionId);
     try {
       await this.runLatchProbe(sessionId);
@@ -9269,6 +9275,8 @@ export class SessionService {
     } finally {
       this.latchProbesInFlight.delete(sessionId);
     }
+    // A trigger that arrived mid-probe runs once more on the state it saw.
+    if (this.latchProbeRerunRequested.delete(sessionId)) await this.probeLatch(sessionId);
   }
 
   /**
@@ -9359,6 +9367,13 @@ export class SessionService {
           return;
         }
         if (gate.kind === "wait") return;
+      } else if (read.kind === "account_headroom") {
+        // Released by the companion headroom path; only a spent usage chain falls through.
+        const gate = this.quotaReleaseAttempt(session, latchedAt, {
+          basis: "usage",
+          retryPendingClear: true,
+        });
+        if (gate.kind !== "spent") return;
       } else if (read.kind === "exhausted" && read.resetAt !== null) {
         const windowReset = read.resetAt;
         if (
@@ -9370,10 +9385,12 @@ export class SessionService {
           this.armLatchResetTimer(sessionId, Date.parse(windowReset));
         return;
       } else if (read.kind === "declined") {
-        probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
+        await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
           ...current,
+          lastOutcome: "declined",
           nextReadAt: new Date(Date.now() + quotaProbeReadDelayMs(current.reads + 1)).toISOString(),
         }));
+        return;
       } else if (read.kind === "no_usage_api") {
         probe = await this.updateLatchProbe(sessionId, latchedAt, (current) => ({
           ...current,
@@ -9397,7 +9414,11 @@ export class SessionService {
       if (!probe) return;
     }
 
-    if (probe.lastOutcome === "exhausted_no_reset" && probe.reads < QUOTA_PROBE_MAX_READS) return;
+    if (
+      (probe.lastOutcome === "exhausted_no_reset" || probe.lastOutcome === "declined") &&
+      probe.reads < QUOTA_PROBE_MAX_READS
+    )
+      return;
     const gate = this.quotaReleaseAttempt(session, latchedAt, {
       basis: "unknown",
       retryPendingClear: true,
@@ -9470,14 +9491,20 @@ export class SessionService {
   }
 
   /**
-   * One usage read of the latched session's account. none: no read ran (gated) or a managed
-   * headroom read the companion headroom path releases; declined: headroom while the account
-   * cooldown stays.
+   * One usage read of the latched session's account. none: no read ran (gated);
+   * account_headroom: managed headroom, released only by the companion headroom path;
+   * declined: headroom while the account cooldown stays.
    */
   private async readLatchUsage(
     session: SessionRecord,
     latchedAt: string,
-  ): Promise<UsageEvidence | { kind: "no_usage_api" } | { kind: "declined" } | { kind: "none" }> {
+  ): Promise<
+    | UsageEvidence
+    | { kind: "no_usage_api" }
+    | { kind: "declined" }
+    | { kind: "account_headroom" }
+    | { kind: "none" }
+  > {
     if (session.auth) {
       if (session.auth.leaseUrl !== undefined) return { kind: "no_usage_api" };
       const accountId = session.auth.effectiveAccountId;
@@ -9497,7 +9524,7 @@ export class SessionService {
       const cooled = (await this.readAuthorizationState()).accounts.some(
         (entry) => entry.id === accountId && entry.cooldownUntil !== undefined,
       );
-      return cooled ? { kind: "declined" } : { kind: "none" };
+      return cooled ? { kind: "declined" } : { kind: "account_headroom" };
     }
     if (session.agent !== "claude" && session.agent !== "codex") return { kind: "no_usage_api" };
     const now = Date.now();

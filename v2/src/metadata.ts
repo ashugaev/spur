@@ -1608,7 +1608,8 @@ function normalizeRateLimitProbe(value: unknown): SessionRecord["rateLimitProbe"
       value["held"] !== "reads_exhausted") ||
     (value["lastOutcome"] !== undefined &&
       value["lastOutcome"] !== "failed" &&
-      value["lastOutcome"] !== "exhausted_no_reset")
+      value["lastOutcome"] !== "exhausted_no_reset" &&
+      value["lastOutcome"] !== "declined")
   )
     return undefined;
   return {

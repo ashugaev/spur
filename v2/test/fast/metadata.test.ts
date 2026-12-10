@@ -1969,6 +1969,7 @@ describe("session workspaceId normalization", () => {
         held: "no_usage_api" as const,
         lastOutcome: "failed" as const,
       },
+      { rateLimitedAt: "2026-03-18T10:00:00.000Z", reads: 0, lastOutcome: "declined" as const },
     ]) {
       writeSession(dataDir, { ...base, rateLimitProbe: probe });
       expect(readSession(dataDir, "api-2")?.rateLimitProbe).toEqual(probe);
