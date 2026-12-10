@@ -91,6 +91,7 @@ describe("parseTriggerBirth", () => {
   it("parses trigger birth keys and rejects api or malformed keys", () => {
     const workId = JSON.stringify(["sp-review", "gh-pr-review", "gh-pr-review-spawn", "u-1"]);
     expect(parseTriggerBirth(`${workId}:1`)).toEqual({
+      workId,
       projectId: "sp-review",
       sourceId: "gh-pr-review",
       triggerId: "gh-pr-review-spawn",

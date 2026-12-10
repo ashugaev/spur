@@ -58,6 +58,8 @@ export function sessionsBoundToPr(
 }
 
 export interface TriggerBirth {
+  // The spawn occurrence: one workId per emitted event.
+  workId: string;
   projectId: string;
   sourceId: string;
   triggerId: string;
@@ -86,7 +88,7 @@ export function parseTriggerBirth(key: string | undefined): TriggerBirth | undef
   )
     return undefined;
   const [projectId, sourceId, triggerId] = parsed as [string, string, string, string];
-  return { projectId, sourceId, triggerId, blockIndex };
+  return { workId: key.slice(0, split), projectId, sourceId, triggerId, blockIndex };
 }
 
 // An API spawn bound to a GitHub PR claims the work item for every

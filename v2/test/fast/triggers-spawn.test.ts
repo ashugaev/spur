@@ -1282,21 +1282,86 @@ describe("work-item desk intake", () => {
     }
   });
 
+  it("respawns the full desk when no live root remains, ignoring older completed members", async () => {
+    const f = workItemFixture();
+    f.session("test-a", 0);
+    f.session("test-old-b", 1, { workspaceId: "test-old-a" });
+    f.views.set("test-a", { id: "test-a", status: "killed", state: "killed" });
+    f.views.set("test-old-b", { id: "test-old-b", status: "completed", state: "completed" });
+    f.setRecord({
+      state: "running",
+      sessionId: "test-a",
+      retryAt: new Date(Date.now() - 1).toISOString(),
+    });
+    const controller = startConfiguredTriggers(f.deps);
+    try {
+      f.poll();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.spawn).toHaveBeenCalledTimes(2);
+      expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({ prompt: `anchor ${workItem.url}` });
+      expect(f.spawn.mock.calls[0]?.[0]).not.toHaveProperty("reuseWorkspaceSessionId");
+      expect(f.spawn.mock.calls[1]?.[0]).toMatchObject({
+        prompt: "sibling",
+        reuseWorkspaceSessionId: "test-new-1",
+      });
+      expect(f.record()).toMatchObject({ state: "running", attempts: 1 });
+      expect(f.record()?.retryAt).toBeUndefined();
+    } finally {
+      await controller.stop();
+    }
+  });
+
   it.each([
-    { root: "running", expected: { state: "running", sessionId: "test-a" } },
-    { root: "completed", expected: { state: "completed", sessionId: "test-a" } },
+    { occurrence: "owner", spawns: 0 },
+    { occurrence: "older", spawns: 1 },
   ] as const)(
+    "non-desk retry counts a completed member only from the owner's occurrence ($occurrence)",
+    async ({ occurrence, spawns }) => {
+      const f = workItemFixture();
+      Object.assign(f.config.projects.test.triggers.review, { spawnDeskGroup: false });
+      f.session("test-a", 0);
+      f.session(
+        "test-b",
+        1,
+        occurrence === "owner"
+          ? {}
+          : {
+              triggerBirthKey: `${JSON.stringify(["test", "tick", "review", "older"])}:1`,
+            },
+      );
+      f.views.set("test-a", { id: "test-a", status: "completed", state: "completed" });
+      f.views.set("test-b", { id: "test-b", status: "completed", state: "completed" });
+      f.setRecord({
+        state: "running",
+        sessionId: "test-a",
+        retryAt: new Date(Date.now() - 1).toISOString(),
+      });
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).toHaveBeenCalledTimes(spawns);
+        if (spawns === 1) expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({ prompt: "sibling" });
+        else expect(f.record()).toMatchObject({ state: "completed", sessionId: "test-a" });
+        expect(f.record()?.retryAt).toBeUndefined();
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
+  it.each([{ root: "running", expected: { state: "running", sessionId: "test-a" } }] as const)(
     "spawns nothing when every member is live or completed (root $root)",
     async ({ root, expected }) => {
       const f = workItemFixture();
       f.session("test-a", 0);
       f.session("test-b", 1, { workspaceId: "test-a" });
-      f.views.set(
-        "test-a",
-        root === "running"
-          ? { id: "test-a", status: "running", state: "working", workspaceExists: true }
-          : { id: "test-a", status: "completed", state: "completed" },
-      );
+      f.views.set("test-a", {
+        id: `test-a`,
+        status: root,
+        state: "working",
+        workspaceExists: true,
+      });
       f.views.set("test-b", { id: "test-b", status: "completed", state: "completed" });
       f.setRecord({
         state: "running",

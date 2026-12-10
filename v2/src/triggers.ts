@@ -419,12 +419,26 @@ async function shouldClaimWorkItemSpawn(
       }
     }
     // A completed own member satisfies its block: seeded, never respawned, never the anchor.
-    // With a live root, only members of the root's workspace count; older desks are ignored.
+    // Desk: only through a validated live root, in its workspace. Non-desk: only from the
+    // spawn occurrence of the lifecycle owner; without an identifiable owner, none count.
+    const ownerRecord =
+      existing.state === "running"
+        ? [...live.map(({ record }) => record), ...completed].find(
+            (record) => record.id === existing.sessionId,
+          )
+        : undefined;
+    const ownerWorkId = parseTriggerBirth(ownerRecord?.triggerBirthKey)?.workId;
     const seededCompleted: SessionRecord[] = [];
     for (const record of completed) {
       const block = ownBlock(record);
       if (block === undefined || seed.has(block)) continue;
-      if (root && workspaceIdOf(record) !== root.record.id) continue;
+      if (
+        deskGroup
+          ? !root || workspaceIdOf(record) !== root.record.id
+          : ownerWorkId === undefined ||
+            parseTriggerBirth(record.triggerBirthKey)?.workId !== ownerWorkId
+      )
+        continue;
       seed.set(block, record.id);
       seededCompleted.push(record);
     }
