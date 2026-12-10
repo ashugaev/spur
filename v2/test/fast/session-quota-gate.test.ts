@@ -3,6 +3,7 @@ import type { AuthorizationCooldownError } from "../../src/auth-accounts.js";
 import type { AuthRegistration } from "../../src/auth-proxy.js";
 import type { AuthQuotaAccount, AuthQuotaCheck } from "../../src/auth-quota.js";
 import type { SessionRecord } from "../../src/types.js";
+import type * as UsageReportModule from "../../src/usage-report.js";
 import {
   authAccountsReadMock,
   authProxyClearCooldownMock,
@@ -27,7 +28,7 @@ import {
 const { readFreshSessionQuotaMock } = vi.hoisted(() => ({ readFreshSessionQuotaMock: vi.fn() }));
 
 vi.mock("../../src/usage-report.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../src/usage-report.js")>()),
+  ...(await importOriginal<typeof UsageReportModule>()),
   readFreshSessionQuota: readFreshSessionQuotaMock,
 }));
 
