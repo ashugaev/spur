@@ -17,13 +17,40 @@ import {
   writeCloseoutArchive,
 } from "./closeout-archive.js";
 import {
+  CONSENT_TTL_MS,
+  ConsentRejectedError,
   consentPolicy,
+  consentStillPending,
+  consentSummary,
+  consentSurfaceNames,
+  decideConsent,
+  presentConsentRequest,
   proposeConsent,
   presentConsent,
   repositoryOf,
   reconcileInterfaceConsent,
   type InterfaceConsent,
 } from "./review-interface-consent.js";
+import {
+  currentQuestion,
+  formatRequestAnswer,
+  imageContentType,
+  InvalidRequestAnswerError,
+  MAX_IMAGE_BYTES,
+  MAX_REQUEST_IMAGES,
+  parseChoiceOptions,
+  parseImages,
+  requestAnswerValue,
+  RequestSupersededError,
+  queuedEntryCarries,
+  retiredAnswersBlock,
+  type QuestionRequest,
+  type RequestAnswer,
+  type AttentionKind,
+  type SessionAttentionEvent,
+  type SessionRequestView,
+} from "./session-request.js";
+import { EventBus } from "./event-bus.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   annotateLifecycleError,
@@ -45,16 +72,26 @@ import {
 } from "./auth-accounts.js";
 import { AuthQuota } from "./auth-quota.js";
 import {
+  AUTH_LEASE_ID_PATTERN,
+  AuthLease,
+  MAX_AUTH_LEASES,
+  ownerAlive,
+  readAuthLeaseStore,
+  withoutAuthLeases,
+  writeAuthLeaseStore,
+} from "./auth-lease.js";
+import {
   AuthProxy,
   authProxyBinaryPath,
   type AuthRegistration,
+  type AuthSession,
   type AuthLogin,
   type AuthLoginMethod,
   type AuthProxyState,
   type AuthRotation,
 } from "./auth-proxy.js";
 import { managedAuthLaunch, publicAuthSession, scrubManagedClaudeHome } from "./auth-launch.js";
-import { isAbsolute, join, resolve as resolvePath } from "node:path";
+import { basename, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
   agentBusyQueuedSendAwaitsPrompt,
@@ -208,8 +245,10 @@ import {
   readClaudeJsonlState,
   hasClaudeRecoveryAfter,
   hasTrailingClaudeAuthenticationFailure,
+  pendingClaudeMenu,
   type ClaudeConversationReaderState,
   type ClaudeJsonlReaderState,
+  type ClaudePendingMenu,
 } from "./claude-jsonl-state.js";
 import { readClaudeSessionStatus } from "./claude-session-status.js";
 import { redactAutoPingHandles } from "./auto-ping.js";
@@ -330,6 +369,7 @@ import {
   writeInterfaceConsent,
   recordTelegramMessages,
   writeTelegramOffer,
+  retireTelegramRequestChoices,
   readTelegramReplyTarget,
   telegramBindingKey,
   writeTelegramBindings,
@@ -687,6 +727,7 @@ import {
 } from "./types.js";
 import {
   clearTaskStatus,
+  currentConsentChallenge,
   projectTaskStatus,
   readTaskStatus as taskStatusView,
   TaskStatusError,
@@ -1448,6 +1489,21 @@ export class QueueDeliveryInFlightError extends Error {
   readonly statusCode = 409;
 }
 
+// Option 4 of the Codex MCP permission dialog is "Cancel" (rate-limit-detect.ts).
+const CODEX_MCP_DIALOG_CANCEL_INDEX = 3;
+const NATIVE_PROMPT_DISMISS_TIMEOUT_MS = 5_000;
+const NATIVE_PROMPT_DISMISS_POLL_MS = 250;
+
+// A Codex MCP permission dialog stayed up after Cancel; the text was not typed.
+export class NativePromptActiveError extends Error {
+  readonly statusCode = 409;
+  readonly payload = { code: "native_prompt_active" } as const;
+
+  constructor(sessionId: string) {
+    super(`Session ${sessionId} still shows a native permission prompt; message not delivered`);
+  }
+}
+
 // The agent process was gone right before the pane write, so the text would
 // have landed in the pane's shell instead of the agent.
 export class AgentExitedBeforeSendError extends Error {
@@ -1541,7 +1597,9 @@ type RestoreAuthorizationPlan = {
   selection: AuthorizationSelection | undefined;
   checkedCodexResumeId: string | null | undefined;
 };
-type AttentionState = "needs_input" | "error" | "rate_limited";
+type AttentionState = AttentionKind;
+/** `<attention>:<request id>`: a new question while already needs_input is a new edge. */
+type AttentionEdge = `${AttentionState}:${string}`;
 type BackgroundSpawnAttemptResult = "completed" | "retry";
 /**
  * `submit_unconfirmed` marks the one send path that resolves without knowing the
@@ -1793,6 +1851,8 @@ interface SessionStateResult {
   // reads classification already performed, so it costs no extra I/O.
   agentActivityAt: Date | null;
   liveModel?: string;
+  /** Claude single-select AskUserQuestion the trailing transcript record waits on. */
+  pendingMenu?: ClaudePendingMenu;
   tokenUsage?: ProviderTokenUsageSample;
   tokenUsages?: ProviderTokenUsageSample[];
   // Epoch ms of the parsed claude rate-limit reset instant, set on every
@@ -2601,168 +2661,122 @@ function isFresh(timestamp: Date, thresholdMs: number): boolean {
   return Date.now() - timestamp.getTime() <= thresholdMs;
 }
 
-const MAX_SOURCE_REPLY_BUTTONS = 8;
-const MAX_SOURCE_REPLY_BUTTON_TEXT = 64;
-const MAX_SOURCE_REPLY_BUTTON_VALUE = 200;
 const TELEGRAM_CHOICE_TTL_MS = 24 * 60 * 60_000;
+const MAX_SOURCE_REPLY_IMAGES = 4;
+
+const failSourceReply = (message: string): never => {
+  throw new InvalidSourceReplyInputError(message);
+};
 
 // Reached straight from the HTTP body, so every field is validated here.
 function parseSourceReplyButtons(raw: unknown): SourceReplyButton[] {
-  if (raw === undefined) return [];
-  if (!Array.isArray(raw)) {
-    throw new InvalidSourceReplyInputError("buttons must be an array");
-  }
-  if (raw.length > MAX_SOURCE_REPLY_BUTTONS) {
-    throw new InvalidSourceReplyInputError(
-      `buttons must hold at most ${MAX_SOURCE_REPLY_BUTTONS} entries`,
-    );
-  }
-  const buttons: SourceReplyButton[] = [];
-  const seen = new Set<string>();
-  for (const entry of raw) {
-    const record = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
-    const text = typeof record["text"] === "string" ? record["text"].trim() : "";
-    if (!text || text.length > MAX_SOURCE_REPLY_BUTTON_TEXT) {
-      throw new InvalidSourceReplyInputError(
-        `button text must be 1-${MAX_SOURCE_REPLY_BUTTON_TEXT} characters`,
-      );
-    }
-    const value = typeof record["value"] === "string" ? record["value"].trim() : "";
-    if (!value || value.length > MAX_SOURCE_REPLY_BUTTON_VALUE) {
-      throw new InvalidSourceReplyInputError(
-        `button value must be 1-${MAX_SOURCE_REPLY_BUTTON_VALUE} characters`,
-      );
-    }
-    if (seen.has(text)) {
-      throw new InvalidSourceReplyInputError(`button text must be unique: ${text}`);
-    }
-    seen.add(text);
-    buttons.push({ text, value });
-  }
-  return buttons;
-}
-
-const MAX_SOURCE_REPLY_IMAGES = 4;
-const MAX_SOURCE_REPLY_IMAGE_BYTES = 10_000_000;
-const MAX_SOURCE_REPLY_IMAGE_SIDES = 10_000;
-const MAX_SOURCE_REPLY_IMAGE_RATIO = 20;
-const SOURCE_REPLY_IMAGE_TYPES = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-} as const satisfies Record<string, TelegramPhoto["contentType"]>;
-
-/** Width and height from the format header, or null when the bytes are not that format. */
-function imageDimensions(
-  bytes: Buffer,
-  contentType: TelegramPhoto["contentType"],
-): { width: number; height: number } | null {
-  const ascii = (start: number, end: number): string => bytes.toString("latin1", start, end);
-  if (contentType === "image/png") {
-    if (bytes.length < 24 || ascii(0, 8) !== "\x89PNG\r\n\x1a\n" || ascii(12, 16) !== "IHDR") {
-      return null;
-    }
-    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
-  }
-  if (contentType === "image/webp") {
-    if (bytes.length < 30 || ascii(0, 4) !== "RIFF" || ascii(8, 12) !== "WEBP") return null;
-    const chunk = ascii(12, 16);
-    if (chunk === "VP8 " && bytes.readUIntBE(23, 3) === 0x9d012a) {
-      return { width: bytes.readUInt16LE(26) & 0x3fff, height: bytes.readUInt16LE(28) & 0x3fff };
-    }
-    if (chunk === "VP8L" && bytes[20] === 0x2f) {
-      const bits = bytes.readUInt32LE(21);
-      return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
-    }
-    if (chunk === "VP8X") {
-      return { width: bytes.readUIntLE(24, 3) + 1, height: bytes.readUIntLE(27, 3) + 1 };
-    }
-    return null;
-  }
-  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
-  // JPEG: walk the marker segments to the first start-of-frame.
-  let offset = 2;
-  while (offset + 4 <= bytes.length) {
-    if (bytes[offset] !== 0xff) return null;
-    const marker = bytes[offset + 1] as number;
-    if (marker === 0xff) {
-      offset += 1;
-      continue;
-    }
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-      offset += 2;
-      continue;
-    }
-    if (marker === 0xd9 || marker === 0xda) return null;
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      if (offset + 9 > bytes.length) return null;
-      return { height: bytes.readUInt16BE(offset + 5), width: bytes.readUInt16BE(offset + 7) };
-    }
-    const length = bytes.readUInt16BE(offset + 2);
-    if (length < 2) return null;
-    offset += 2 + length;
-  }
-  return null;
+  return parseChoiceOptions(raw, failSourceReply);
 }
 
 // Reached straight from the HTTP body, so every field is validated here.
 function parseSourceReplyImages(raw: unknown): TelegramPhoto[] {
   if (raw === undefined) return [];
-  if (!Array.isArray(raw)) {
-    throw new InvalidSourceReplyInputError("images must be an array");
-  }
-  if (raw.length > MAX_SOURCE_REPLY_IMAGES) {
-    throw new InvalidSourceReplyInputError(
-      `images must hold at most ${MAX_SOURCE_REPLY_IMAGES} entries`,
-    );
-  }
-  const photos: TelegramPhoto[] = [];
-  let totalBytes = 0;
-  for (const entry of raw) {
-    const record = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
-    const name = typeof record["name"] === "string" ? record["name"].trim() : "";
-    const extension = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
-    const contentType = Object.hasOwn(SOURCE_REPLY_IMAGE_TYPES, extension)
-      ? SOURCE_REPLY_IMAGE_TYPES[extension as keyof typeof SOURCE_REPLY_IMAGE_TYPES]
-      : undefined;
-    if (!name.includes(".") || !contentType) {
-      throw new InvalidSourceReplyInputError(
-        `image name must end in .png, .jpg, .jpeg or .webp: ${name}`,
-      );
-    }
-    const data = record["data"];
-    if (
-      typeof data !== "string" ||
-      !data ||
-      data.length % 4 !== 0 ||
-      !/^[A-Za-z0-9+/]*={0,2}$/u.test(data)
-    ) {
-      throw new InvalidSourceReplyInputError(`image data must be non-empty base64: ${name}`);
-    }
-    const bytes = Buffer.from(data, "base64");
-    totalBytes += bytes.length;
-    if (totalBytes > MAX_SOURCE_REPLY_IMAGE_BYTES) {
-      throw new InvalidSourceReplyInputError(
-        `images must total at most ${MAX_SOURCE_REPLY_IMAGE_BYTES} bytes`,
-      );
-    }
-    const size = imageDimensions(bytes, contentType);
-    if (!size || size.width === 0 || size.height === 0) {
-      throw new InvalidSourceReplyInputError(`image is not a readable ${extension} file: ${name}`);
-    }
-    if (
-      size.width + size.height > MAX_SOURCE_REPLY_IMAGE_SIDES ||
-      Math.max(size.width, size.height) / Math.min(size.width, size.height) >
-        MAX_SOURCE_REPLY_IMAGE_RATIO
-    ) {
-      throw new InvalidSourceReplyInputError(
-        `image ${name} is ${size.width}x${size.height}; width+height must be at most ${MAX_SOURCE_REPLY_IMAGE_SIDES} and the side ratio at most ${MAX_SOURCE_REPLY_IMAGE_RATIO}`,
-      );
-    }
-    photos.push({ name, contentType, data: bytes });
-  }
-  return photos;
+  if (!Array.isArray(raw)) return failSourceReply("images must be an array");
+  return parseImages(
+    raw,
+    { maxCount: MAX_SOURCE_REPLY_IMAGES, maxBytes: MAX_IMAGE_BYTES },
+    (entry: unknown) => {
+      const record = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+      const name = typeof record["name"] === "string" ? record["name"].trim() : "";
+      if (!imageContentType(name))
+        return failSourceReply(`image name must end in .png, .jpg, .jpeg or .webp: ${name}`);
+      const data = record["data"];
+      if (
+        typeof data !== "string" ||
+        !data ||
+        data.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/u.test(data)
+      )
+        return failSourceReply(`image data must be non-empty base64: ${name}`);
+      return { name, bytes: Buffer.from(data, "base64") };
+    },
+    failSourceReply,
+  );
+}
+
+/** Size of each request image in the session's workspace artifacts, null once gone. */
+function requestImageBytes(
+  dataDir: string,
+  session: SessionRecord,
+  ids: readonly string[],
+): (number | null)[] {
+  return ids.map((id) => readSessionArtifact(dataDir, workspaceIdOf(session), id)?.size ?? null);
+}
+
+/** A question request as views show it, each image with its current size. */
+function questionRequestView(
+  dataDir: string,
+  session: SessionRecord,
+  request: QuestionRequest,
+): Extract<SessionRequestView, { kind: "question" }> {
+  return {
+    kind: "question",
+    ...request,
+    current: request.answers.length,
+    questions: request.questions.map((question) => ({
+      ...question,
+      imageBytes: requestImageBytes(dataDir, session, question.images),
+    })),
+  };
+}
+
+/**
+ * Reads request images through the artifact reader (realpath containment, regular
+ * file) and re-checks type, size and dimensions on the bytes read.
+ */
+function readRequestImages(
+  dataDir: string,
+  session: SessionRecord,
+  ids: readonly string[],
+  fail: (message: string) => never,
+): TelegramPhoto[] {
+  let budget = MAX_IMAGE_BYTES;
+  return parseImages(
+    ids,
+    { maxCount: MAX_REQUEST_IMAGES, maxBytes: MAX_IMAGE_BYTES },
+    (id) => {
+      const file = readSessionArtifact(dataDir, workspaceIdOf(session), id);
+      if (!file) return fail(`image is not a session artifact: ${id}`);
+      if (file.size > budget) return fail(`images must total at most ${MAX_IMAGE_BYTES} bytes`);
+      budget -= file.size;
+      try {
+        return { name: basename(file.name), bytes: readFileSync(file.path) };
+      } catch {
+        return fail(`image is not readable: ${id}`);
+      }
+    },
+    fail,
+  );
+}
+
+/** A request notice button: label, value, and the one request it answers. */
+type TelegramRequestButton = SourceReplyButton &
+  Pick<TelegramChoice, "requestId" | "questionIndex" | "menu" | "interfaceConsent">;
+
+/**
+ * A delivery that retires a declared request holding answers carries them:
+ * the answers block, a blank line, then the delivered text.
+ */
+function withRetiredAnswers(session: SessionRecord, message: string): string {
+  const block = retiredAnswersBlock(taskStatusView(session).request);
+  return block ? `${block}\n\n${message}` : message;
+}
+
+/** Numbered option lines under a Telegram question; a typed number picks the option. */
+function optionLines(options: readonly { text: string; description?: string }[]): string[] {
+  if (options.length === 0) return [];
+  return [
+    "",
+    ...options.map(
+      (option, index) =>
+        `${index + 1}. ${option.text}${option.description ? ` — ${option.description}` : ""}`,
+    ),
+  ];
 }
 
 function buildTelegramChoices(
@@ -2827,7 +2841,9 @@ function telegramAgentInstructions(
     '- Offer choices: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me"`. Each `--button <label>` or `--button <label>=<value>` renders one inline button.',
     "- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value.",
     ...(hasInbound
-      ? ["- Ask this way when you need a decision from the user; do not wait silently."]
+      ? [
+          "- Need a decision that blocks the task: declare `needs_input --question` (Task status); it reaches Telegram one question at a time with its options as buttons. Do not wait silently. Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.",
+        ]
       : []),
     "- Format with Markdown (**bold**, `code`, ``` blocks, [text](url)), never HTML tags: they show literally.",
     '- When the user asks to be notified or sent something in Telegram, send it with `"$SPUR_SESSION_TOOL_DIR/spur" source reply`.',
@@ -3278,7 +3294,6 @@ function sidecarStartupError(sidecarName: string, tail: string): Error {
   const detail = tail ? `\nLast output:\n${tail}` : "";
   return new Error(`Sidecar "${sidecarName}" exited immediately after launch.${detail}`);
 }
-const ATTENTION_PANE_TAIL_LINES = 15;
 
 /**
  * Detection-only pass over one shared `ps` snapshot: finds every leaked
@@ -4061,6 +4076,7 @@ interface TelegramReplyTargetChanges {
   /** Topic name applied to the existing assignment. */
   topicName?: string;
   lastReplyAt?: string;
+  lastPostedQuestion?: string;
 }
 
 interface ResolvedTelegramNotice {
@@ -4094,6 +4110,9 @@ export class SessionService {
   private readonly authAlerts: AuthAlerts;
   private readonly authTerminals: AuthTerminalLogins;
   private authSnapshot: { at: number; run: Promise<AuthProxyState> } | undefined;
+  private authLeaseClient: AuthLease | undefined;
+  // Serializes auth-leases.json writes and lease sweeps; not reentrant.
+  private authLeaseChain: Promise<void> = Promise.resolve();
   readonly bootstrapConfigPath: string;
   readonly startedAt: string;
   config: AppConfig;
@@ -4173,13 +4192,17 @@ export class SessionService {
     string,
     { rateLimitedAt: string; unavailableTicks: number }
   >();
-  private readonly attentionStates = new Map<string, AttentionState>();
+  private readonly attentionStates = new Map<string, AttentionEdge>();
   private readonly lastObservedRunStates = new Map<string, SessionState>();
   // Last live (scanPane:true) pane-scan confirmation of an active codex MCP
   // permission dialog, keyed by session id, value = expiry epoch ms. Lets the
   // scanPane:false dashboard tick apply the same needs_input demotion without
   // forking a capture-pane (the tick's whole reason for existing).
   private readonly codexMcpDialogOverrides = new Map<string, number>();
+  /** Attention and answer events; sources (Telegram today) subscribe to render requests. */
+  readonly attentionEvents = new EventBus<SessionAttentionEvent>();
+  /** Claude menu ids already answered this daemon run: a second click is stale. */
+  private readonly answeredMenus = new Set<string>();
   private readonly codexPaneLimitObservedAt = new Map<string, number>();
   private readonly codexRateLimitPoller = new CodexRateLimitPoller();
   // Same pattern for an active claude compaction spinner. Compaction never
@@ -4592,6 +4615,11 @@ export class SessionService {
     const bootstrap = buildMergedConfig(configPath ?? process.env["SPUR_CONFIG"], [], {
       skipInvalid: false,
     });
+    this.attentionEvents.subscribe((event) => {
+      void this.telegramAttention(event).catch((error: unknown) => {
+        this.logTelegramNoticeFailure(event.sessionId, "attention", error);
+      });
+    });
     this.bootstrapConfigPath = bootstrap.config.configPath;
     this.sidecarSnapshotOverride = options.sidecarSnapshot;
     this.startedAt = startedAt;
@@ -4660,6 +4688,7 @@ export class SessionService {
           level: "warn",
           message: `Account quota cache failed: ${error instanceof Error ? error.message : String(error)}`,
         }),
+      onHeadroom: (accountId, observedAt) => this.clearStaleAuthCooldown(accountId, observedAt),
     });
     this.authAlerts = new AuthAlerts({
       dataDir: this.config.dataDir,
@@ -7836,6 +7865,141 @@ export class SessionService {
   async recoverManagedAuthorization(): Promise<void> {
     await this.authTerminals.sweep(this.authAccounts.read().accounts.map((account) => account.id));
     await this.authProxy.recover();
+    try {
+      await this.withAuthLeaseLock(() => this.sweepAuthLeasesLocked());
+    } catch (error) {
+      this.logEvent("auth.lease.sweep_failed", {
+        level: "warn",
+        message: `Authorization lease sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  /** Client for the lending daemon; undefined unless authRotation.leaseUrl is set. */
+  private get authLease(): AuthLease | undefined {
+    const leaseUrl = this.config.authRotation.leaseUrl;
+    return leaseUrl === undefined ? undefined : this.authLeaseFor(leaseUrl);
+  }
+
+  private authLeaseFor(leaseUrl: string): AuthLease {
+    if (this.authLeaseClient?.leaseUrl !== leaseUrl) {
+      this.authLeaseClient = new AuthLease(leaseUrl, this.config.dataDir, this.config.configPath);
+    }
+    return this.authLeaseClient;
+  }
+
+  private withAuthLeaseLock<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.authLeaseChain.then(run);
+    this.authLeaseChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  /** Host side: binds an isolated daemon's Codex session to this pool under a lease id. */
+  async leaseAuthorization(
+    provider: "codex",
+    leaseId: string,
+    ownerDir: string,
+  ): Promise<AuthRegistration> {
+    if (!AUTH_LEASE_ID_PATTERN.test(leaseId) || readSession(this.config.dataDir, leaseId)) {
+      throw new AuthorizationError("leaseId must match lease_<32 hex>", 400);
+    }
+    if (!isAbsolute(ownerDir) || resolvePath(ownerDir) !== ownerDir) {
+      throw new AuthorizationError("ownerDir must be an absolute normalized path", 400);
+    }
+    return this.withAuthLeaseLock(async () => {
+      await this.sweepAuthLeasesLocked();
+      if ((await ownerAlive(ownerDir)) !== "alive") {
+        throw new AuthorizationError("Lease owner not running", 400);
+      }
+      const store = readAuthLeaseStore(this.config.dataDir) ?? { schema: 1, leases: {} };
+      if (!store.leases[leaseId] && Object.keys(store.leases).length >= MAX_AUTH_LEASES) {
+        throw new AuthorizationError(`At most ${MAX_AUTH_LEASES} authorization leases`, 409);
+      }
+      const accounts = this.authAccounts.read();
+      const ready =
+        accounts.pools[provider] !== undefined &&
+        accounts.accounts.some((account) => account.provider === provider) &&
+        (await this.authProxy.getState()).accounts.some(
+          (account) => account.provider === provider && account.status === "ready",
+        );
+      if (!ready) throw new AuthorizationError(`No ready ${provider} account to lease`, 409);
+      store.leases[leaseId] = { provider, ownerDir, createdAt: new Date().toISOString() };
+      writeAuthLeaseStore(this.config.dataDir, store);
+      let registration: AuthRegistration;
+      try {
+        registration = await this.authProxy.registerSession({
+          sessionId: leaseId,
+          provider,
+          accountId: null,
+        });
+      } catch (error) {
+        writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, [leaseId]));
+        throw error;
+      }
+      this.logEvent("auth.lease.issued", {
+        level: "info",
+        message: `Leased ${provider} authorization`,
+        details: { leaseId, provider, ownerDir },
+      });
+      return registration;
+    });
+  }
+
+  /** Host side: drops a lease binding; unknown ids are a no-op. */
+  async releaseAuthorization(leaseId: string): Promise<void> {
+    if (!AUTH_LEASE_ID_PATTERN.test(leaseId)) {
+      throw new AuthorizationError("leaseId must match lease_<32 hex>", 400);
+    }
+    await this.withAuthLeaseLock(async () => {
+      const store = readAuthLeaseStore(this.config.dataDir);
+      const entry = store?.leases[leaseId];
+      if (!store || !entry) return;
+      await this.authProxy.revokeSession(leaseId);
+      writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, [leaseId]));
+      this.logEvent("auth.lease.released", {
+        level: "info",
+        message: `Released ${entry.provider} authorization lease`,
+        details: { leaseId, provider: entry.provider },
+      });
+    });
+  }
+
+  /** Revokes leases whose owner is gone and lease bindings missing from the store. Lock held. */
+  private async sweepAuthLeasesLocked(): Promise<void> {
+    const store = readAuthLeaseStore(this.config.dataDir);
+    if (!store) return;
+    const entries = Object.entries(store.leases);
+    const owners = await Promise.all(entries.map(([, entry]) => ownerAlive(entry.ownerDir)));
+    const orphans = (await this.authProxy.getState()).sessions
+      .map((binding) => binding.sessionId)
+      .filter((id) => AUTH_LEASE_ID_PATTERN.test(id) && !store.leases[id]);
+    const dead = entries.filter((_entry, index) => owners[index] === "dead");
+    const reaped: string[] = [];
+    for (const leaseId of [...dead.map(([id]) => id), ...orphans]) {
+      const entry = store.leases[leaseId];
+      try {
+        await this.authProxy.revokeSession(leaseId);
+      } catch (error) {
+        this.logEvent("auth.lease.reap_failed", {
+          level: "warn",
+          message: `Could not revoke authorization lease: ${error instanceof Error ? error.message : String(error)}`,
+          details: { leaseId },
+        });
+        continue;
+      }
+      if (entry) reaped.push(leaseId);
+      this.logEvent("auth.lease.reaped", {
+        level: "info",
+        message: "Revoked an authorization lease whose owner is gone",
+        details: { leaseId, provider: "codex", ...(entry ? { ownerDir: entry.ownerDir } : {}) },
+      });
+    }
+    if (reaped.length > 0) {
+      writeAuthLeaseStore(this.config.dataDir, withoutAuthLeases(store, reaped));
+    }
   }
 
   private readAuthorizationState(): Promise<AuthProxyState> {
@@ -7873,7 +8037,31 @@ export class SessionService {
       accountId,
       managedBinding,
     );
-    return selection ? this.authProxy.registerSession(selection) : undefined;
+    return selection ? this.registerAuthorization(selection, managedBinding) : undefined;
+  }
+
+  /** A failed lease launches a new session with host authorization; a leased binding fails loudly. */
+  private async registerAuthorization(
+    selection: AuthorizationSelection,
+    managedBinding: boolean,
+  ): Promise<AuthRegistration | undefined> {
+    const lease = selection.provider === "codex" ? this.authLease : undefined;
+    if (!lease) return this.authProxy.registerSession(selection);
+    try {
+      return await lease.register(selection.sessionId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (managedBinding) {
+        throw error instanceof AuthorizationError ? error : new AuthorizationError(message);
+      }
+      this.logEvent("session.auth.direct", {
+        level: "warn",
+        sessionId: selection.sessionId,
+        message: "Leased codex authorization unavailable; launching with host authorization",
+        details: { error: message },
+      });
+      return undefined;
+    }
   }
 
   private async selectSessionAuthorization(
@@ -7889,8 +8077,14 @@ export class SessionService {
       }
       return undefined;
     }
+    const leased = agent === "codex" && this.authLease !== undefined;
+    if (leased && accountId !== null && accountId !== undefined) {
+      throw new AuthorizationError("Saved accounts belong to the host pool", 400);
+    }
     const state = this.authAccounts.read();
-    if (!state.pools[agent] && (accountId === null || accountId === undefined)) return undefined;
+    if (!leased && !state.pools[agent] && (accountId === null || accountId === undefined)) {
+      return undefined;
+    }
     if (
       agent === "codex" &&
       (codexArgsSelectProvider(project.codexArgs ?? []) ||
@@ -7909,7 +8103,11 @@ export class SessionService {
       if (!account || account.provider !== agent) {
         throw new AuthorizationError(`Unknown ${agent} authorization account: ${accountId}`, 400);
       }
-    } else if (!managedBinding && !(await this.hasReadyAuthorizationAccount(sessionId, agent))) {
+    } else if (
+      !leased &&
+      !managedBinding &&
+      !(await this.hasReadyAuthorizationAccount(sessionId, agent))
+    ) {
       // No ready managed account: launch with host authorization, as before managed pools.
       return undefined;
     }
@@ -7927,15 +8125,19 @@ export class SessionService {
   ): Promise<RestoreAuthorizationPlan> {
     const wait = <T>(pending: Promise<T>): Promise<T> => operation?.wait(pending) ?? pending;
     try {
-      const selection = await wait(
-        this.selectSessionAuthorization(
-          current.id,
-          current.agent,
-          project,
-          current.auth ? current.auth.accountId : current.claudeAccountId,
-          current.auth !== undefined,
-        ),
-      );
+      // Under a lease a direct Codex session stays direct: its thread cannot move to spur_managed.
+      const selection =
+        current.agent === "codex" && this.authLease && current.auth === undefined
+          ? undefined
+          : await wait(
+              this.selectSessionAuthorization(
+                current.id,
+                current.agent,
+                project,
+                current.auth ? current.auth.accountId : current.claudeAccountId,
+                current.auth !== undefined,
+              ),
+            );
       operation?.assertActive();
       let checkedCodexResumeId: string | null | undefined;
       if (selection && current.agent === "codex") {
@@ -7986,8 +8188,26 @@ export class SessionService {
   }
 
   /** Revokes the routing key and drops host config copies from the session's managed home. */
-  private async revokeManagedAuthorization(sessionId: string): Promise<void> {
-    await this.authProxy.revokeSession(sessionId);
+  private async revokeManagedAuthorization(
+    sessionId: string,
+    auth: Pick<AuthSession, "leaseUrl">,
+  ): Promise<void> {
+    // The binding's origin decides, not the current config: a reload may toggle leaseUrl.
+    const lease = auth.leaseUrl === undefined ? undefined : this.authLeaseFor(auth.leaseUrl);
+    if (lease) {
+      try {
+        await lease.revoke(sessionId);
+      } catch (error) {
+        // After this daemon's owner stops, the lender revokes it on its next lease issue,
+        // account removal or start; no timer.
+        this.logEvent("auth.lease.release_failed", {
+          level: "warn",
+          sessionId,
+          message: `Could not release leased authorization: ${error instanceof Error ? error.message : String(error)}`,
+          details: { leaseId: lease.leaseIdFor(sessionId) },
+        });
+      }
+    } else await this.authProxy.revokeSession(sessionId);
     scrubManagedClaudeHome(slotToolDir(this.config.dataDir, sessionId));
   }
 
@@ -8077,6 +8297,42 @@ export class SessionService {
           details: { error: error instanceof Error ? error.message : String(error), attempt },
         });
       }
+    }
+  }
+
+  /** Reads quota while an account cools, so a lifted limit reopens it without a usage viewer open. */
+  private async refreshCooledAuthQuota(): Promise<void> {
+    try {
+      if (this.authAccounts.read().accounts.length === 0) return;
+      const { accounts } = await this.readAuthorizationState();
+      if (!accounts.some((account) => account.cooldownUntil !== undefined)) return;
+      await this.listAuthorizationAccounts(undefined, { quota: true });
+    } catch (error) {
+      this.logEvent("auth.quota.refresh_failed", {
+        level: "warn",
+        message: `Cooled account quota refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  /** A provider can lift a limit before the Retry-After its cooldown came from; usage headroom ends it. */
+  private async clearStaleAuthCooldown(accountId: string, observedAt: string): Promise<boolean> {
+    try {
+      if (!(await this.authProxy.clearCooldown(accountId, observedAt))) return false;
+      this.authSnapshot = undefined;
+      this.logEvent("auth.cooldown.cleared", {
+        level: "info",
+        message: "Ended an account cooldown early: its usage shows headroom",
+        details: { accountId, observedAt },
+      });
+      return true;
+    } catch (error) {
+      this.logEvent("auth.cooldown.clear_failed", {
+        level: "warn",
+        message: `Could not end an account cooldown: ${error instanceof Error ? error.message : String(error)}`,
+        details: { accountId },
+      });
+      return false;
     }
   }
 
@@ -8791,7 +9047,7 @@ export class SessionService {
     this.attentionMonitorSuppressedTicks = 0;
 
     try {
-      const nextStates = new Map<string, AttentionState>();
+      const nextStates = new Map<string, AttentionEdge>();
       const nextRunStates = new Map<string, SessionState>();
       const allSessions = listSessions(this.config.dataDir);
       const liveSessions = allSessions.filter(
@@ -8891,9 +9147,14 @@ export class SessionService {
           if (!attention) {
             continue;
           }
-          nextStates.set(view.id, attention);
-          if (!baseline && this.attentionStates.get(view.id) !== attention) {
+          const edge: AttentionEdge = `${attention}:${view.request?.id ?? ""}`;
+          nextStates.set(view.id, edge);
+          if (!baseline && this.attentionStates.get(view.id) !== edge) {
             await this.notifyAttention(view, attention);
+          } else if (view.request?.kind === "question") {
+            // Baseline too: a question not yet posted (restart, crash between
+            // answer and post) posts once; the marker skips a posted one.
+            await this.postTelegramQuestion(view.id, view);
           }
         } catch (error) {
           if (
@@ -9307,6 +9568,7 @@ export class SessionService {
       this.compactTerminalSessionLogs();
       flushEventLogCollapse(this.config.dataDir);
       void this.runAutoUpdateTick();
+      void this.refreshCooledAuthQuota();
     }, REAP_INTERVAL_MS);
     this.reaperTimer.unref();
   }
@@ -10041,7 +10303,15 @@ export class SessionService {
   private async notifyAttention(
     session: Pick<
       SessionView,
-      "id" | "slots" | "error" | "tmuxSession" | "state" | "agent" | "project"
+      | "id"
+      | "slots"
+      | "error"
+      | "tmuxSession"
+      | "state"
+      | "agent"
+      | "project"
+      | "stateSource"
+      | "request"
     >,
     attention: AttentionState,
   ): Promise<void> {
@@ -10063,20 +10333,126 @@ export class SessionService {
       message,
       urgent: attention === "error",
     });
-
-    const paneTail =
-      attention === "error" ? await this.buildPaneTail(session.tmuxSession).catch(() => "") : "";
-    const label = telegramSessionLabel(session);
-    const text =
-      attention === "needs_input"
-        ? `${telegramStatusEmoji("needs_input")} ${label} needs input`
-        : attention === "error"
-          ? `${telegramStatusEmoji("error")} ${label} error`
-          : `${telegramStatusEmoji("rate_limited")} ${label} rate limited`;
-    await this.pushTelegramNotice(session.id, session, text, {
-      updateTopicName: true,
-      ...(paneTail ? { preformatted: paneTail } : {}),
+    const { stateSource: _stateSource, request, ...view } = session;
+    this.attentionEvents.emit({
+      kind: "attention",
+      sessionId: session.id,
+      attention,
+      origin: session.stateSource === "task_status" ? "declared" : "detected",
+      ...(request ? { request } : {}),
+      view,
     });
+  }
+
+  /**
+   * Telegram adapter of the attention bus. Status shows only in the topic
+   * title; a pending request (question, Claude menu, interface consent) is
+   * content and posts one message with its buttons and photos.
+   */
+  private async telegramAttention(event: SessionAttentionEvent): Promise<void> {
+    if (event.kind === "request_answered" || event.kind === "request_progress") {
+      const target = this.resolveTelegramNotice(event.sessionId)?.target;
+      if (target)
+        retireTelegramRequestChoices(
+          this.config.dataDir,
+          target.projectId,
+          target.sourceId,
+          event.sessionId,
+          event.requestId,
+          event.kind === "request_progress" ? event.questionIndex : undefined,
+        );
+      if (event.kind === "request_progress") await this.postTelegramQuestion(event.sessionId);
+      return;
+    }
+    const { request, view } = event;
+    if (!request) {
+      await this.syncTelegramTopicName(event.sessionId, view);
+      return;
+    }
+    if (request.kind === "question") {
+      await this.postTelegramQuestion(event.sessionId, view);
+      return;
+    }
+    const buttons: TelegramRequestButton[] =
+      request.kind === "menu"
+        ? request.options.map((option) => ({
+            text: option.text,
+            value: option.text,
+            menu: { id: request.id, optionIndex: option.index },
+          }))
+        : (["approved", "rejected"] as const).map((decision) => ({
+            text: decision === "approved" ? "Approve interface" : "Reject interface",
+            value: decision,
+            interfaceConsent: { challenge: request.id, decision },
+          }));
+    const body =
+      request.kind === "consent"
+        ? presentConsentRequest(request.summary, request.surfaces, request.manifestArtifact)
+        : request.question;
+    const imageIds = request.kind === "menu" ? [] : request.images;
+    await this.pushTelegramNotice(event.sessionId, view, body, {
+      updateTopicName: true,
+      buttons,
+      images: this.telegramRequestImages(event.sessionId, imageIds),
+    });
+  }
+
+  /**
+   * Posts the current question of the session's declared request once: the
+   * "<requestId>:<index>" marker on the reply target is claimed before the
+   * send, so ticks, restarts and repeated events never post it twice.
+   */
+  private async postTelegramQuestion(
+    sessionId: string,
+    view?: Pick<SessionView, "id" | "agent" | "state" | "slots">,
+  ): Promise<void> {
+    const session = readSession(this.config.dataDir, sessionId);
+    const request = session ? taskStatusView(session).request : undefined;
+    const question = request ? currentQuestion(request) : undefined;
+    if (!session || !request || !question) return;
+    const questionIndex = request.answers.length;
+    const marker = `${request.id}:${questionIndex}`;
+    if (readTelegramReplyTarget(this.config.dataDir, sessionId)?.lastPostedQuestion === marker)
+      return;
+    const count = request.questions.length;
+    const body = [
+      ...(count > 1 ? [`Question ${questionIndex + 1}/${count}`, ""] : []),
+      question.question,
+      ...optionLines(question.options),
+    ].join("\n");
+    const topicSession = view ?? { id: sessionId, agent: session.agent, state: "needs_input" };
+    await this.pushTelegramNotice(sessionId, topicSession, body, {
+      updateTopicName: view !== undefined,
+      questionMarker: marker,
+      buttons: question.multiSelect
+        ? []
+        : question.options.map((option) => ({
+            text: option.text,
+            value: option.value,
+            requestId: request.id,
+            questionIndex,
+          })),
+      images: this.telegramRequestImages(sessionId, question.images),
+    });
+  }
+
+  /** Request photos, or none when any image is gone or invalid (logged). */
+  private telegramRequestImages(sessionId: string, imageIds: string[]): TelegramPhoto[] {
+    const session = readSession(this.config.dataDir, sessionId);
+    if (!session) return [];
+    try {
+      return readRequestImages(this.config.dataDir, session, imageIds, (message) => {
+        throw new Error(message);
+      });
+    } catch (error) {
+      this.logEvent("source.telegram.request_images_skipped", {
+        level: "warn",
+        sessionId,
+        message: `Request images skipped for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+        details: { count: imageIds.length },
+      });
+      return [];
+    }
   }
 
   private resolveTelegramNotice(sessionId: string): ResolvedTelegramNotice | null {
@@ -10469,9 +10845,11 @@ export class SessionService {
     text: string,
     options: {
       updateTopicName?: boolean;
-      /** Raw pane tail, shown verbatim in a code block after the text. */
-      preformatted?: string;
-      onlyUnanswered?: boolean;
+      /** Request-bound buttons; their choices are persisted before the send. */
+      buttons?: TelegramRequestButton[];
+      images?: TelegramPhoto[];
+      /** Declared-question marker: skip when already posted, else claim it before the send. */
+      questionMarker?: string;
     } = {},
   ): Promise<void> {
     try {
@@ -10480,30 +10858,48 @@ export class SessionService {
       const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
         const current = this.resolveTelegramNotice(sessionId);
         if (!current || !this.telegramAssignmentMatches(sessionId, assignment)) return null;
+        if (options.questionMarker !== undefined) {
+          if (current.target.lastPostedQuestion === options.questionMarker) return null;
+          this.patchTelegramReplyTarget(sessionId, { lastPostedQuestion: options.questionMarker });
+        }
         const { target } = current;
-        if (
-          options.onlyUnanswered &&
-          ((target.lastReplyAt !== undefined &&
-            (target.lastInboundAt === undefined || target.lastReplyAt >= target.lastInboundAt)) ||
-            hasPendingTelegramSend(this.config.dataDir, sessionId, { unclaimedOnly: true }))
-        )
-          return null;
+        const buttons = options.buttons ?? [];
+        const choices = buildTelegramChoices(sessionId, target, buttons).map((choice, index) => {
+          const { text: _text, value: _value, ...binding } = buttons[index] ?? {};
+          return { ...choice, ...binding };
+        });
+        if (choices.length > 0)
+          writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, {
+            sessionId,
+            chatId: target.chatId,
+            choices,
+            keepInterfaceConsent: true,
+          });
         this.claimTelegramPlaceholder(sessionId, target);
-        return current;
+        return { ...current, choices };
       });
       if (!resolved) return;
-      const { target, source } = resolved;
+      const { target, source, choices } = resolved;
       let result: TelegramReplySendResult | undefined;
       try {
         result = await sendTelegramReply(source, target, text, {
-          ...(options.preformatted ? { preformatted: options.preformatted } : {}),
+          ...(choices.length > 0
+            ? {
+                buttons: choices.map((choice) => ({
+                  text: choice.text,
+                  callbackData: `${TELEGRAM_CHOICE_CALLBACK_PREFIX}${choice.token}`,
+                })),
+              }
+            : {}),
+          ...(options.images?.length ? { images: options.images } : {}),
         });
       } finally {
         await this.withWorkspaceLifecycleLocks(sessionId, async () => {
           if (!this.telegramAssignmentMatches(sessionId, target)) return;
-          if (result) this.recordTelegramSend(sessionId, target, result);
-          if (options.onlyUnanswered)
-            this.patchTelegramReplyTarget(sessionId, { lastReplyAt: nowIso() });
+          if (result)
+            this.recordTelegramSend(sessionId, target, result, {
+              ...(options.questionMarker !== undefined ? { question: options.questionMarker } : {}),
+            });
         });
       }
       if (options.updateTopicName) {
@@ -10558,6 +10954,9 @@ export class SessionService {
       ...(keptStatus !== undefined ? { statusMessageId: keptStatus } : {}),
       ...(changes.topicName !== undefined ? { topicName: changes.topicName } : {}),
       ...(changes.lastReplyAt !== undefined ? { lastReplyAt: changes.lastReplyAt } : {}),
+      ...(changes.lastPostedQuestion !== undefined
+        ? { lastPostedQuestion: changes.lastPostedQuestion }
+        : {}),
     };
     writeTelegramReplyTarget(this.config.dataDir, merged);
     return { ...merged, updatedAt: nowIso() };
@@ -10582,13 +10981,17 @@ export class SessionService {
     sessionId: string,
     target: TelegramReplyTarget,
     result: TelegramReplySendResult,
-    options: { lastReplyAt?: string } = {},
+    options: { lastReplyAt?: string; question?: string } = {},
   ): TelegramReplyTarget | null {
     recordTelegramMessages(
       this.config.dataDir,
       target.projectId,
       target.sourceId,
-      { sessionId, chatId: target.chatId },
+      {
+        sessionId,
+        chatId: target.chatId,
+        ...(options.question !== undefined ? { question: options.question } : {}),
+      },
       result.messageIds,
     );
     const changes: TelegramReplyTargetChanges = {
@@ -10598,10 +11001,6 @@ export class SessionService {
       ...(options.lastReplyAt !== undefined ? { lastReplyAt: options.lastReplyAt } : {}),
     };
     return this.patchTelegramReplyTarget(sessionId, changes);
-  }
-
-  private async buildPaneTail(tmuxSession: string): Promise<string> {
-    return (await captureTmuxPaneOrEmpty(tmuxSession, ATTENTION_PANE_TAIL_LINES)).trim();
   }
 
   /**
@@ -10641,12 +11040,19 @@ export class SessionService {
       // The user's message has not reached the agent yet: "waiting" would be a
       // lie. No stamp either, so the first edge after delivery still nudges.
       if (hasPendingTelegramSend(this.config.dataDir, view.id, { unclaimedOnly: true })) return;
-      await this.pushTelegramNotice(
-        view.id,
-        view,
-        `${telegramStatusEmoji("waiting")} ${telegramSessionLabel(view)} is waiting.`,
-        { updateTopicName: true, onlyUnanswered: true },
-      );
+      // Status shows in the topic title only; the stamp ends the typing indicator.
+      const unanswered = await this.withWorkspaceLifecycleLocks(view.id, async () => {
+        const target = this.resolveTelegramNotice(view.id)?.target;
+        if (
+          !target ||
+          (target.lastReplyAt !== undefined &&
+            (target.lastInboundAt === undefined || target.lastReplyAt >= target.lastInboundAt))
+        )
+          return false;
+        this.patchTelegramReplyTarget(view.id, { lastReplyAt: nowIso() });
+        return true;
+      });
+      if (unanswered) await this.syncTelegramTopicName(view.id, view);
     } catch (error) {
       this.logTelegramNoticeFailure(view.id, "forgotten-reply nudge", error);
     }
@@ -15872,7 +16278,7 @@ export class SessionService {
             excludePanePids: [],
           });
           if (processes.status === "ok" && processes.pids.length === 0) {
-            await this.revokeManagedAuthorization(sessionId);
+            await this.revokeManagedAuthorization(sessionId, authRegistration);
             authorizationRollbackWarning = undefined;
           }
         } catch {
@@ -16976,9 +17382,17 @@ export class SessionService {
       );
       ownedClaimBatchId = undefined;
       if (options.telegramOrigin) {
+        const previous = readTelegramReplyTarget(this.config.dataDir, sessionId);
+        const posted =
+          previous &&
+          previous.chatId === options.telegramOrigin.chatId &&
+          previous.messageThreadId === options.telegramOrigin.messageThreadId
+            ? previous.lastPostedQuestion
+            : undefined;
         writeTelegramReplyTarget(this.config.dataDir, {
           sessionId,
           ...options.telegramOrigin,
+          ...(posted !== undefined ? { lastPostedQuestion: posted } : {}),
           lastInboundAt: nowIso(),
         });
       }
@@ -19257,21 +19671,13 @@ export class SessionService {
     if (!message) {
       throw new InvalidSourceReplyInputError("message must be a non-empty string");
     }
-    let buttons = parseSourceReplyButtons(request.buttons);
+    const buttons = parseSourceReplyButtons(request.buttons);
     const images = parseSourceReplyImages(request.images);
     const assignment = await this.ensureTelegramTopic(sessionId);
     if (assignment.kind === "disabled")
       throw new InvalidSourceReplyInputError(
         `Telegram conversation unavailable for ${sessionId}: configure a forum chatId`,
       );
-    await reconcileInterfaceConsent(this.config.dataDir, sessionId).catch(() => {
-      this.logEvent("source.interface-consent.blocked", {
-        level: "warn",
-        sessionId,
-        projectId: session.project,
-        message: "Interface consent publication blocked; decision retained locally",
-      });
-    });
 
     const target = this.telegramReplyTarget(session);
     if (!target) {
@@ -19284,96 +19690,40 @@ export class SessionService {
       );
     }
 
-    let consent: InterfaceConsent | undefined;
-    if (request.requestInterfaceApproval !== undefined) {
-      if (buttons.length > 0)
-        throw new InvalidSourceReplyInputError("Interface approval owns its buttons");
-      const policy = await consentPolicy(source.allowedUsers);
-      const project = this.config.projects[session.project];
-      if (!project || target.projectId !== session.project)
-        throw new InvalidSourceReplyInputError("Interface approval source/project mismatch");
-      const repository = await repositoryOf(session.worktreePath);
-      const branch = await readCurrentBranch(session.worktreePath);
-      if (!policy.repositories.includes(repository) || branch !== session.branch)
-        throw new InvalidSourceReplyInputError("Interface approval repository/branch mismatch");
-      consent = proposeConsent(
-        {
-          session: sessionId,
-          authority: workspaceIdOf(session),
-          repository,
-          branch,
-          baseBranch: project.defaultBranch,
-          projectId: target.projectId,
-          sourceId: target.sourceId,
-          chatId: target.chatId,
-          approverUserId: policy.approverUserId,
-          manifest: request.requestInterfaceApproval as InterfaceConsent["manifest"],
-        },
-        readInterfaceConsent(this.config.dataDir, sessionId),
-      );
-      buttons = [
-        { text: "Approve interface", value: "approved" },
-        { text: "Reject interface", value: "rejected" },
-        { text: "Revoke interface approval", value: "revoked" },
-      ];
-    }
     const view = await this.enrich(session);
     const choices = buildTelegramChoices(sessionId, target, buttons);
-    if (consent)
-      for (const choice of choices)
-        choice.interfaceConsent = {
-          challenge: consent.challenge,
-          decision: choice.value as "approved" | "rejected" | "revoked",
-        };
     // Persisted before the send: a click can only arrive once Telegram has the
     // keyboard, and the row must already be there when it does.
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       if (!this.telegramAssignmentMatches(sessionId, target))
         throw new InvalidSourceReplyInputError("Telegram conversation changed before reply");
-      if (consent) writeInterfaceConsent(this.config.dataDir, consent);
       if (choices.length > 0)
         writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, {
           sessionId,
           chatId: target.chatId,
           choices,
-          keepInterfaceConsent: consent === undefined,
+          keepInterfaceConsent: true,
         });
       this.claimTelegramPlaceholder(sessionId, target);
     });
-    const result = await sendTelegramReply(
-      source,
-      target,
-      `${message}${consent ? `\n\n${presentConsent(consent)}` : ""}`,
-      {
-        sessionLabel: telegramSessionLabel(view),
-        ...(choices.length > 0
-          ? {
-              buttons: choices.map((choice) => ({
-                text: choice.text,
-                callbackData: `${TELEGRAM_CHOICE_CALLBACK_PREFIX}${choice.token}`,
-              })),
-            }
-          : {}),
-        ...(images.length > 0 ? { images } : {}),
-      },
-    ).catch((error: unknown) => {
-      if (consent) {
-        const current = readInterfaceConsent(this.config.dataDir, sessionId);
-        if (current?.challenge === consent.challenge)
-          writeInterfaceConsent(this.config.dataDir, { ...current, delivery: "failed" });
-      }
-      throw error;
+    const result = await sendTelegramReply(source, target, message, {
+      sessionLabel: telegramSessionLabel(view),
+      ...(choices.length > 0
+        ? {
+            buttons: choices.map((choice) => ({
+              text: choice.text,
+              callbackData: `${TELEGRAM_CHOICE_CALLBACK_PREFIX}${choice.token}`,
+            })),
+          }
+        : {}),
+      ...(images.length > 0 ? { images } : {}),
     });
     const settledTarget = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       if (!this.telegramAssignmentMatches(sessionId, target)) return null;
-      if (consent) {
-        const current = readInterfaceConsent(this.config.dataDir, sessionId);
-        if (current?.challenge === consent.challenge)
-          writeInterfaceConsent(this.config.dataDir, { ...current, delivery: "sent" });
-      }
       // A buttonless reply supersedes the question it answers, so it retires the
       // pending offer — after the send, since a throw leaves the keyboard up. A
-      // pending interface approval stays: its click is bound to its challenge.
+      // pending request (interface approval, declared question, Claude menu)
+      // stays: its click is bound to that request.
       if (choices.length === 0) {
         writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, {
           sessionId,
@@ -19509,7 +19859,24 @@ export class SessionService {
     );
   }
 
-  async send(sessionId: string, request: SendMessageRequest): Promise<SessionView> {
+  /**
+   * `human` marks a CLI or web send with no agent caller: on a live Codex MCP
+   * permission dialog it cancels the dialog and types the text directly,
+   * bypassing the queue so held automatic messages stay held.
+   */
+  async send(
+    sessionId: string,
+    request: SendMessageRequest,
+    options?: { human: true },
+  ): Promise<SessionView> {
+    if (options?.human && request.queue !== false) {
+      const session = readSession(this.config.dataDir, sessionId);
+      if (session?.status === "running" && (await this.dismissCodexMcpPrompt(session))) {
+        return (
+          await this.sendWithAttempt(sessionId, { ...request, queue: false, interrupt: false })
+        ).view;
+      }
+    }
     const appended =
       request.queue !== false ? this.appendBehindTypingDelivery(sessionId, request) : null;
     if (appended) {
@@ -19810,7 +20177,7 @@ export class SessionService {
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
     const latestQueued = queuedMessages(latest);
-    if (latestQueued.includes(message)) {
+    if (latestQueued.some((entry) => queuedEntryCarries(entry, message))) {
       this.logEvent("session.message.duplicate_ignored", {
         level: "info",
         sessionId: base.id,
@@ -19839,7 +20206,7 @@ export class SessionService {
         ),
         updatedAt: nowIso(),
       },
-      [...latestQueued, message],
+      [...latestQueued, withRetiredAnswers(latest, message)],
       awaitingPrompt,
     );
     writeSession(this.config.dataDir, record);
@@ -19978,6 +20345,168 @@ export class SessionService {
     this.recordPaneWrite(session, writeStartedAt);
   }
 
+  /**
+   * Cancels a live Codex MCP permission dialog (option 4, Cancel) so typed
+   * text lands as a user turn. No dialog on a fresh capture: no key. Dialog
+   * still up after the window: throws NativePromptActiveError, nothing typed.
+   * Resolves true when a dialog was cancelled.
+   */
+  private async dismissCodexMcpPrompt(session: SessionRecord): Promise<boolean> {
+    if (session.agent !== "codex") return false;
+    const dialogShown = async () =>
+      detectCodexMcpPermissionDialog(
+        await captureTmuxPaneOrEmpty(session.tmuxSession, 200, { fresh: true }),
+      );
+    if (!(await dialogShown())) return false;
+    const writeStartedAt = Date.now();
+    await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
+    this.recordPaneWrite(session, writeStartedAt);
+    const deadline = Date.now() + NATIVE_PROMPT_DISMISS_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      await sleep(NATIVE_PROMPT_DISMISS_POLL_MS);
+      if (!(await dialogShown())) {
+        this.codexMcpDialogOverrides.delete(session.id);
+        return true;
+      }
+    }
+    throw new NativePromptActiveError(session.id);
+  }
+
+  /**
+   * The one answer path for every source. A question or consent is retired
+   * under the session lock before delivery, so racing answers deliver once;
+   * the agent receives formatRequestAnswer text naming no source.
+   */
+  async answerRequest(sessionId: string, answer: RequestAnswer): Promise<void> {
+    if (answer.kind === "menu") {
+      const view = await this.get(sessionId);
+      const request = view.request;
+      if (
+        request?.kind !== "menu" ||
+        request.id !== answer.menuId ||
+        this.answeredMenus.has(answer.menuId)
+      )
+        throw new RequestSupersededError("Question already answered or changed");
+      if (!request.options.some((option) => option.index === answer.optionIndex))
+        throw new InvalidRequestAnswerError("optionIndex is not an option of this menu");
+      this.answeredMenus.add(answer.menuId);
+      this.attentionEvents.emit({ kind: "request_answered", sessionId, requestId: answer.menuId });
+      await this.answerQuestion(sessionId, answer.optionIndex);
+      return;
+    }
+    const validated =
+      answer.kind === "consent_decision" ? await this.validateConsentAnswer(sessionId) : undefined;
+    const settled = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const session = readSession(this.config.dataDir, sessionId);
+      if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+      assertSendableStatus(session);
+      if (answer.kind === "consent_decision") {
+        const current = readInterfaceConsent(this.config.dataDir, sessionId);
+        // Only the current needs_input declaration that requested it accepts an answer.
+        if (currentConsentChallenge(session) !== answer.challenge)
+          throw new ConsentRejectedError("superseded", "Interface approval request retired");
+        if (
+          !current ||
+          !validated ||
+          current.challenge !== validated.challenge ||
+          current.generation !== validated.generation ||
+          session.project !== current.projectId ||
+          session.branch !== current.branch ||
+          session.worktreePath !== validated.worktreePath ||
+          workspaceIdOf(session) !== current.authority
+        )
+          throw new ConsentRejectedError("superseded", "Interface approval superseded");
+        const decided = decideConsent(current, {
+          session: sessionId,
+          projectId: session.project,
+          challenge: answer.challenge,
+          decision: answer.decision,
+        });
+        writeInterfaceConsent(this.config.dataDir, decided);
+        this.patchDashboardRequest(sessionId, undefined);
+        return {
+          requestId: answer.challenge,
+          message: formatRequestAnswer({ kind: "consent", decision: answer.decision }),
+        };
+      }
+      const declaration = session.taskStatus;
+      const request = taskStatusView(session).request;
+      if (!declaration || !request || request.id !== answer.requestId)
+        throw new RequestSupersededError("Question already answered or changed");
+      const question = currentQuestion(request);
+      if (!question || answer.questionIndex !== request.answers.length)
+        throw new RequestSupersededError(
+          `Question ${request.answers.length + 1}/${request.questions.length} is current`,
+          "index",
+        );
+      const answered: QuestionRequest = {
+        ...request,
+        answers: [...request.answers, requestAnswerValue(question, answer)],
+      };
+      // A non-final answer only advances the request; nothing reaches the agent.
+      if (answered.answers.length < answered.questions.length) {
+        writeSession(this.config.dataDir, {
+          ...session,
+          taskStatus: { ...declaration, request: answered },
+        });
+        this.patchDashboardRequest(
+          sessionId,
+          questionRequestView(this.config.dataDir, session, answered),
+        );
+        return { requestId: request.id, questionIndex: answer.questionIndex };
+      }
+      writeSession(this.config.dataDir, clearTaskStatus(session, true));
+      this.patchDashboardRequest(sessionId, undefined);
+      return {
+        requestId: request.id,
+        message: formatRequestAnswer({ kind: "questions", request: answered }),
+      };
+    });
+    if (!("message" in settled)) {
+      this.attentionEvents.emit({ kind: "request_progress", sessionId, ...settled });
+      return;
+    }
+    this.attentionEvents.emit({
+      kind: "request_answered",
+      sessionId,
+      requestId: settled.requestId,
+    });
+    await this.send(sessionId, { message: settled.message });
+    // Publication calls GitHub: the answerer's ack never waits on it.
+    if (answer.kind === "consent_decision") void this.reconcileConsentBestEffort(sessionId);
+  }
+
+  /** Repository policy and task binding of a consent answer, read before the lock. */
+  private async validateConsentAnswer(
+    sessionId: string,
+  ): Promise<Pick<InterfaceConsent, "challenge" | "generation"> & { worktreePath: string }> {
+    const policy = await consentPolicy().catch((error: unknown) => {
+      throw new ConsentRejectedError(
+        "policy-unavailable",
+        error instanceof Error ? error.message : String(error),
+      );
+    });
+    const record = readInterfaceConsent(this.config.dataDir, sessionId);
+    if (!record) throw new ConsentRejectedError("superseded", "No interface approval is pending");
+    if (!policy.repositories.includes(record.repository))
+      throw new ConsentRejectedError("policy-changed", "Interface approval policy changed");
+    const session = readSession(this.config.dataDir, sessionId);
+    if (
+      !session ||
+      session.project !== record.projectId ||
+      session.branch !== record.branch ||
+      workspaceIdOf(session) !== record.authority ||
+      (await readCurrentBranch(session.worktreePath)) !== record.branch ||
+      (await repositoryOf(session.worktreePath)) !== record.repository
+    )
+      throw new ConsentRejectedError("task-changed", "Interface approval task changed");
+    return {
+      challenge: record.challenge,
+      generation: record.generation,
+      worktreePath: session.worktreePath,
+    };
+  }
+
   // Every pane write that submits input to the agent: any state read before
   // it (this service's classification cache, the agent's own state cache)
   // predates the turn the write starts, so a queued message must never act on
@@ -20019,6 +20548,7 @@ export class SessionService {
       sensitive?: true;
       allowDelivery?: () => boolean;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
+      dismissNativePrompt?: true;
     },
   ): Promise<SessionView> {
     const session = readSession(this.config.dataDir, sessionId);
@@ -20031,6 +20561,7 @@ export class SessionService {
     if (!isRestorableStatus(session.status)) {
       throw new Error(`Session is not running: ${sessionId}`);
     }
+    if (options?.dismissNativePrompt) await this.dismissCodexMcpPrompt(session);
 
     return this.deliverPrepared(sessionId, message, {
       ...(options?.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
@@ -20238,9 +20769,12 @@ export class SessionService {
     };
   }
 
+  // `message` is the queue entry; `typedMessage` is the text typed into the
+  // pane (answers block included), which the typed marker and acks name.
   private async commitPreparedDelivery(
     prepared: PreparedDelivery,
     message: string,
+    typedMessage: string,
     typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null,
     recovered: SubmitAckTimeoutError | null,
     allowWrite?: () => boolean,
@@ -20273,7 +20807,7 @@ export class SessionService {
       const { queuedMessageTyped: persistedTyped, ...withoutTyped } = latest;
       const ownsTyped =
         typed !== null &&
-        persistedTyped?.message === message &&
+        persistedTyped?.message === typedMessage &&
         persistedTyped.typedAt === typed.typedAt;
       const fresh = ownsTyped ? withoutTyped : latest;
       const base =
@@ -20282,10 +20816,10 @@ export class SessionService {
           : { ...fresh, updatedAt: nowIso() };
       const { submitRequeuedMessage: requeued, ...acked } = base;
       const kept = withoutFailedSubmit(
-        requeued !== undefined && (recovered || requeued !== message)
+        requeued !== undefined && (recovered || requeued !== typedMessage)
           ? { ...acked, submitRequeuedMessage: requeued }
           : acked,
-        recovered ? null : message,
+        recovered ? null : typedMessage,
       );
       const delivered = withQueuedMessages(
         kept,
@@ -20297,7 +20831,7 @@ export class SessionService {
         typed &&
         generationMatches &&
         lifecycleMatches &&
-        unconfirmedSubmitHolds(message)
+        unconfirmedSubmitHolds(typedMessage)
           ? this.withSubmitUnconfirmed(delivered, typed)
           : delivered;
       writeSession(this.config.dataDir, updated);
@@ -20602,12 +21136,18 @@ export class SessionService {
             (await this.paneGenerationMatches(current, prepared.generation)),
           );
         });
+      // The delivered text carries the answers of the request it retires: read
+      // here, checked unchanged under the lock at retire.
+      const answersAtPrepare = retiredAnswersBlock(taskStatusView(prepared.session).request);
+      const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
       let taskRevisionRetired = false;
-      const retireTaskRevision = (current: SessionRecord): void => {
-        if (taskRevisionRetired) return;
+      const retireTaskRevision = (current: SessionRecord): boolean => {
+        if (taskRevisionRetired) return true;
+        if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
         writeSession(this.config.dataDir, clearTaskStatus(current, true));
-        this.dashboardCache.delete(sessionId);
+        this.patchDashboardRequest(sessionId, undefined);
         taskRevisionRetired = true;
+        return true;
       };
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
@@ -20620,7 +21160,7 @@ export class SessionService {
             return false;
           }
           if (options?.allowDelivery?.() === false) return false;
-          retireTaskRevision(current);
+          if (!retireTaskRevision(current)) return false;
           options?.observeDelivery?.("input-started");
           await send();
           return true;
@@ -20632,7 +21172,7 @@ export class SessionService {
         written: boolean;
       } = { typed: null, written: false };
       try {
-        const submission = await this.beginAgentMessage(prepared.session, message, {
+        const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
           ...(options?.interruptRequestedAt !== undefined
             ? {
@@ -20649,7 +21189,7 @@ export class SessionService {
             pane.written = true;
             if (options?.sensitive) return;
             const typed = {
-              message,
+              message: typedMessage,
               typedAt: new Date(pastedAt).toISOString(),
               ...(ackBaseline ? { ackBaseline } : {}),
             };
@@ -20685,7 +21225,7 @@ export class SessionService {
                 return false;
               }
               if (options?.allowDelivery?.() === false) return false;
-              retireTaskRevision(current);
+              if (!retireTaskRevision(current)) return false;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -20726,7 +21266,7 @@ export class SessionService {
                 latest.agentLaunchId !== prepared.session.agentLaunchId ||
                 (intent.kind === "queued-drain" &&
                   (latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
-                    latest.queuedMessageTyped.message !== message))
+                    latest.queuedMessageTyped.message !== typedMessage))
               ) {
                 return;
               }
@@ -20746,9 +21286,9 @@ export class SessionService {
               if (
                 latest?.queuedMessageTyped &&
                 latest.queuedMessageTyped.typedAt === pane.typed?.typedAt &&
-                latest.queuedMessageTyped.message === message
+                latest.queuedMessageTyped.message === typedMessage
               ) {
-                this.requeueTypedMessageAtHead(sessionId, message);
+                this.requeueTypedMessageAtHead(sessionId, typedMessage);
               }
             });
           }
@@ -20762,6 +21302,7 @@ export class SessionService {
       const record = await this.commitPreparedDelivery(
         prepared,
         message,
+        typedMessage,
         pane.typed,
         recovered,
         options?.allowDelivery,
@@ -20815,7 +21356,10 @@ export class SessionService {
     const latest = readSession(this.config.dataDir, readySession.id) ?? readySession;
     const record = withQueuedMessages(
       { ...clearTaskStatus(latest, true), status: "running", updatedAt: nowIso() },
-      [message, ...removeFirstOccurrence(queuedMessages(latest), message)],
+      [
+        withRetiredAnswers(latest, message),
+        ...removeFirstOccurrence(queuedMessages(latest), message),
+      ],
       true,
     );
     writeSession(this.config.dataDir, record);
@@ -21929,15 +22473,38 @@ export class SessionService {
   }
 
   async writeTaskStatus(sessionId: string, request: TaskStatusRequest): Promise<TaskStatusView> {
+    const view = await this.writeTaskStatusLocked(sessionId, request);
+    // Publication calls GitHub: never under the session lock.
+    if (request.interfaceManifest !== undefined) await this.reconcileConsentBestEffort(sessionId);
+    return view;
+  }
+
+  private async reconcileConsentBestEffort(sessionId: string): Promise<void> {
+    await reconcileInterfaceConsent(this.config.dataDir, sessionId).catch(() => {
+      this.logEvent("source.interface-consent.blocked", {
+        level: "warn",
+        sessionId,
+        message: "Interface consent publication blocked; decision retained locally",
+      });
+    });
+  }
+
+  private writeTaskStatusLocked(
+    sessionId: string,
+    request: TaskStatusRequest,
+  ): Promise<TaskStatusView> {
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
       let session = readSession(this.config.dataDir, sessionId);
       if (!session) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-      if (
-        session.status !== "running" ||
-        session.agentLaunchId !== request.agentLaunchId ||
-        (session.taskStatusRevision ?? 0) !== request.revision
-      ) {
+      if (session.status !== "running" || session.agentLaunchId !== request.agentLaunchId) {
         throw new TaskStatusError("Task or agent launch changed", 409, "stale_task_status");
+      }
+      if ((session.taskStatusRevision ?? 0) !== request.revision) {
+        throw new TaskStatusError(
+          `Task revision ${request.revision} is stale: newer work arrived. Handle it first, then read the current revision with "$SPUR_STATUS_COMMAND" --json`,
+          409,
+          "stale_task_status",
+        );
       }
       if (request.state === "completed") {
         const projection = ensureTodoLedger(this.config.dataDir, session);
@@ -21947,6 +22514,41 @@ export class SessionService {
         // ensureTodoLedger can install its version marker; retain that write.
         session = readSession(this.config.dataDir, sessionId) ?? session;
       }
+      const previous = taskStatusView(session);
+      const questions = request.questions;
+      // One count and byte cap across every question of the request.
+      if (questions)
+        readRequestImages(
+          this.config.dataDir,
+          session,
+          questions.flatMap((question) => question.images),
+          (message) => {
+            throw new TaskStatusError(message, 400, "invalid_task_status");
+          },
+        );
+      const [summary] = questions ?? [];
+      const consentChallenge =
+        summary && request.interfaceManifest !== undefined
+          ? await this.requestInterfaceConsent(session, {
+              summary: summary.question,
+              images: summary.images,
+              manifest: request.interfaceManifest,
+            })
+          : undefined;
+      // An identical re-declare keeps the request id, askedAt and answers, so
+      // sources never notify twice and progress survives.
+      if (
+        !consentChallenge &&
+        questions &&
+        previous.state === "needs_input" &&
+        previous.request &&
+        isDeepStrictEqual(previous.request.questions, questions)
+      )
+        return previous;
+      const questionRequest: QuestionRequest | undefined =
+        questions && request.interfaceManifest === undefined
+          ? { id: randomUUID(), askedAt: nowIso(), questions, answers: [] }
+          : undefined;
       const record =
         request.state === "clear"
           ? clearTaskStatus(session)
@@ -21957,13 +22559,71 @@ export class SessionService {
                 revision: request.revision,
                 agentLaunchId: request.agentLaunchId,
                 updatedAt: nowIso(),
+                ...(questionRequest ? { request: questionRequest } : {}),
+                ...(consentChallenge ? { consentChallenge } : {}),
               },
             };
       writeSession(this.config.dataDir, record);
-      this.dashboardCache.delete(sessionId);
       await this.refreshDashboardCacheEntry(record);
       return taskStatusView(record);
     });
+  }
+
+  /**
+   * Interface consent on the universal ask path: needs no source. A still-pending
+   * request for the same manifest on the same branch keeps its challenge, so no
+   * source renders it twice. The full manifest goes to a session artifact.
+   * Resolves the challenge the declaration binds to.
+   */
+  private async requestInterfaceConsent(
+    session: SessionRecord,
+    input: { summary: string; images: string[]; manifest: unknown },
+  ): Promise<string> {
+    const fail = (error: unknown): never => {
+      throw new TaskStatusError(
+        error instanceof Error ? error.message : String(error),
+        400,
+        "invalid_task_status",
+      );
+    };
+    const project = this.config.projects[session.project];
+    if (!project) return fail("Interface approval needs a configured project");
+    const policy = await consentPolicy().catch(fail);
+    const repository = await repositoryOf(session.worktreePath).catch(fail);
+    const branch = await readCurrentBranch(session.worktreePath);
+    if (!policy.repositories.includes(repository) || branch !== session.branch)
+      return fail("Interface approval repository/branch mismatch");
+    const binding = {
+      session: session.id,
+      authority: workspaceIdOf(session),
+      repository,
+      branch,
+      baseBranch: project.defaultBranch,
+      projectId: session.project,
+      manifest: input.manifest as InterfaceConsent["manifest"],
+    };
+    const previous = readInterfaceConsent(this.config.dataDir, session.id);
+    let base: InterfaceConsent;
+    try {
+      base = consentStillPending(previous, binding) ? previous : proposeConsent(binding, previous);
+    } catch (error) {
+      return fail(error);
+    }
+    const manifestArtifact = `interface-manifest-g${base.generation}.md`;
+    writeFileSync(
+      join(
+        ensureSessionArtifactsDir(this.config.dataDir, workspaceIdOf(session)),
+        manifestArtifact,
+      ),
+      `${presentConsent(base)}\n`,
+    );
+    writeInterfaceConsent(this.config.dataDir, {
+      ...base,
+      summary: consentSummary(input.summary),
+      manifestArtifact,
+      images: input.images,
+    });
+    return base.challenge;
   }
 
   async mutateTodo(
@@ -21985,7 +22645,7 @@ export class SessionService {
       if (request.action === "add" || request.action === "resume") {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
         writeSession(this.config.dataDir, clearTaskStatus(latest));
-        this.dashboardCache.delete(sessionId);
+        this.patchDashboardRequest(sessionId, undefined);
       }
       return projection;
     });
@@ -23955,7 +24615,7 @@ export class SessionService {
         }));
         await this.cleanupSessionServices(session);
         if (targetStatus === "completed" && session.auth) {
-          await this.revokeManagedAuthorization(session.id);
+          await this.revokeManagedAuthorization(session.id, session.auth);
         }
       }
       if (targetStatus === "completed") {
@@ -24124,7 +24784,7 @@ export class SessionService {
       await this.killAgentPaneAndConfirmExit(session, { failOnSurvivors: false });
       await this.terminateDetachedSessionProcesses(session);
       await this.cleanupSessionServices(session);
-      if (session.auth) await this.revokeManagedAuthorization(session.id);
+      if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
       if (currentSession.status !== "killed") terminalSlots = this.captureTerminalSlots(session);
       this.removeSessionArtifacts(session, { preserveStartup: true });
       if (closeoutTakenFrom) {
@@ -25565,7 +26225,7 @@ export class SessionService {
     let authRegistration: AuthRegistration | undefined;
     try {
       authRegistration = authorization.selection
-        ? await wait(this.authProxy.registerSession(authorization.selection))
+        ? await wait(this.registerAuthorization(authorization.selection, true))
         : undefined;
       operation?.assertActive();
     } catch (error) {
@@ -26442,6 +27102,9 @@ export class SessionService {
         "Direct authorization cannot switch in place; restore or respawn with a managed account",
       );
     }
+    if (session.auth.leaseUrl !== undefined) {
+      throw new AuthorizationError("Leased authorization cannot switch", 409);
+    }
     if (accountId !== null) {
       const account = this.authAccounts.read().accounts.find((entry) => entry.id === accountId);
       if (!account || account.provider !== session.agent) {
@@ -26529,6 +27192,7 @@ export class SessionService {
             provider: account.provider,
             status: account.status,
             ...(account.credential ? { credential: account.credential } : {}),
+            ...(account.cooldownUntil ? { cooldownUntil: account.cooldownUntil } : {}),
           })),
         )
       : undefined;
@@ -26574,9 +27238,28 @@ export class SessionService {
     return pool;
   }
 
-  async removeAuthorizationAccount(accountId: string): Promise<void> {
+  /** Holds the lease lock throughout, so no lease can bind the account mid-removal. */
+  removeAuthorizationAccount(accountId: string): Promise<void> {
+    return this.withAuthLeaseLock(async () => {
+      await this.sweepAuthLeasesLocked();
+      await this.removeAuthorizationAccountLocked(accountId);
+    });
+  }
+
+  private async removeAuthorizationAccountLocked(accountId: string): Promise<void> {
     const proxyState = await this.authProxy.getState();
     const bindings = proxyState.sessions;
+    if (
+      bindings.some(
+        (binding) =>
+          AUTH_LEASE_ID_PATTERN.test(binding.sessionId) &&
+          (binding.accountId === accountId || binding.effectiveAccountId === accountId),
+      )
+    ) {
+      throw new AuthorizationError(
+        `Cannot remove account ${accountId}: leased by a running isolated daemon`,
+      );
+    }
     const readyIds = new Set(
       proxyState.accounts.filter((entry) => entry.status === "ready").map((entry) => entry.id),
     );
@@ -26635,7 +27318,7 @@ export class SessionService {
           sessions.push(session);
         }
         for (const session of sessions) {
-          if (session.auth) await this.revokeManagedAuthorization(session.id);
+          if (session.auth) await this.revokeManagedAuthorization(session.id, session.auth);
         }
         await this.authProxy.removeAccount(accountId);
         for (const session of sessions) {
@@ -29554,6 +30237,70 @@ export class SessionService {
     };
   }
 
+  /**
+   * Swaps the request on the session's cached dashboard row in place: the row
+   * stays listed, and the next dashboard tick rebuilds it from the written record.
+   */
+  private patchDashboardRequest(sessionId: string, request: SessionRequestView | undefined): void {
+    const row = this.dashboardCache.get(sessionId);
+    if (!row) return;
+    const { request: _request, ...rest } = row;
+    this.dashboardCache.set(sessionId, request ? { ...rest, request } : rest);
+  }
+
+  /** The request a needs_input view shows: consent > declared question > Claude menu. */
+  private sessionRequestView(
+    session: SessionRecord,
+    state: SessionState,
+    stateSource: StateSource,
+    pendingMenu: ClaudePendingMenu | undefined,
+  ): SessionRequestView | undefined {
+    if (state !== "needs_input") return undefined;
+    if (stateSource !== "task_status")
+      return session.agent === "claude" && pendingMenu
+        ? { kind: "menu", ...pendingMenu }
+        : undefined;
+    const challenge = currentConsentChallenge(session);
+    // Only the declaration that requested the consent shows it.
+    const consent = challenge ? readInterfaceConsent(this.config.dataDir, session.id) : null;
+    if (
+      consent &&
+      consent.challenge === challenge &&
+      consent.decision === "pending" &&
+      Date.parse(consent.expiresAt) > Date.now() &&
+      consent.summary !== undefined &&
+      consent.manifestArtifact !== undefined
+    )
+      return {
+        kind: "consent",
+        id: consent.challenge,
+        askedAt: new Date(Date.parse(consent.expiresAt) - CONSENT_TTL_MS).toISOString(),
+        summary: consent.summary,
+        surfaces: consentSurfaceNames(consent),
+        manifestArtifact: consent.manifestArtifact,
+        images: consent.images ?? [],
+        imageBytes: requestImageBytes(this.config.dataDir, session, consent.images ?? []),
+      };
+    const request = taskStatusView(session).request;
+    return request && questionRequestView(this.config.dataDir, session, request);
+  }
+
+  /** Set while a fresh pane scan saw a Codex MCP permission dialog. */
+  private nativePromptOf(
+    session: Pick<SessionRecord, "id" | "agent">,
+    state: SessionState,
+    stateSource: StateSource,
+  ): "codex_mcp_permission" | undefined {
+    const expiresAt = this.codexMcpDialogOverrides.get(session.id);
+    return session.agent === "codex" &&
+      state === "needs_input" &&
+      stateSource !== "task_status" &&
+      expiresAt !== undefined &&
+      expiresAt > Date.now()
+      ? "codex_mcp_permission"
+      : undefined;
+  }
+
   private stabilizeState(sessionId: string, nextState: SessionState): SessionState {
     const cached = this.stateCache.get(sessionId);
     const now = Date.now();
@@ -30702,6 +31449,7 @@ export class SessionService {
     let stateSource: StateSource = "status";
     let historySourcePath: string | null = null;
     let liveModel: string | undefined;
+    let pendingMenu: ClaudePendingMenu | undefined;
     let tokenUsage: ProviderTokenUsageSample | undefined;
     let tokenUsages: ProviderTokenUsageSample[] | undefined;
     let codexProbeRecovery: Awaited<ReturnType<SessionService["classifyCodexState"]>> | undefined;
@@ -30904,6 +31652,7 @@ export class SessionService {
             // The reader already stat()ed the pinned transcript; reuse its mtime.
             agentActivityAt: result ? activityAtFromMs(result.reader.lastMtimeMs) : null,
             liveModel: result?.liveModel,
+            pendingMenu: result ? pendingClaudeMenu(result.reader.tailRecords) : undefined,
             tokenUsage: result?.tokenUsage,
           };
         };
@@ -30917,6 +31666,7 @@ export class SessionService {
             serverErrorJsonlPath,
             agentActivityAt,
             liveModel,
+            pendingMenu,
             tokenUsage,
           } = claudeJsonlFields(jsonlResult, session));
         }
@@ -30979,6 +31729,7 @@ export class SessionService {
             serverErrorJsonlPath,
             agentActivityAt,
             liveModel,
+            pendingMenu,
             tokenUsage,
           } = claudeJsonlFields(jsonlResult, rotated));
           this.logEvent("session.agent_session_id.rotated", {
@@ -31492,6 +32243,7 @@ export class SessionService {
         ? { rateLimitResetAt: activeRateLimitResetAt }
         : {}),
       ...(liveModel ? { liveModel } : {}),
+      ...(state === "needs_input" && pendingMenu ? { pendingMenu } : {}),
       ...(tokenUsage ? { tokenUsage } : {}),
       ...(tokenUsages ? { tokenUsages } : {}),
     };
@@ -31620,6 +32372,8 @@ export class SessionService {
       return current ? this.assembleDashboard(current) : undefined;
     }
     this.guardSidecarViews(session.id, sidecars);
+    const request = this.sessionRequestView(session, state, stateSource, classified.pendingMenu);
+    const nativePrompt = this.nativePromptOf(session, state, stateSource);
     return {
       source,
       view: {
@@ -31642,6 +32396,8 @@ export class SessionService {
         workspaceExists: workspacePresent,
         state,
         stateSource,
+        ...(request ? { request } : {}),
+        ...(nativePrompt ? { nativePrompt } : {}),
         hasUnseenAttention: hasUnseenAttention(session, state, lastActivityAt),
         lastActivityAt,
         ...(hasServiceIssues ? { hasServiceIssues: true } : {}),
@@ -32082,6 +32838,8 @@ export class SessionService {
       ...sessionWithoutDetailFields
     } = session;
 
+    const request = this.sessionRequestView(session, state, stateSource, classified.pendingMenu);
+    const nativePrompt = this.nativePromptOf(session, state, stateSource);
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
       ...(session.spawnIntent ? { spawnIntent: publicSpawnIntent(session.spawnIntent) } : {}),
@@ -32095,6 +32853,8 @@ export class SessionService {
       runtimeAlive: classified.runtime.runtimeAlive,
       state,
       stateSource,
+      ...(request ? { request } : {}),
+      ...(nativePrompt ? { nativePrompt } : {}),
       hasUnseenAttention: hasUnseenAttention(session, state, lastActivityAt),
       lastActivityAt,
       services,
@@ -32143,7 +32903,8 @@ export class SessionService {
         : [];
     let effectiveAuth = session.auth;
     let authError: string | undefined;
-    if (session.auth) {
+    // A leased binding lives in the lending daemon's proxy; the record is the local view.
+    if (session.auth && session.auth.leaseUrl === undefined) {
       try {
         effectiveAuth =
           (await this.readAuthorizationState()).sessions.find(

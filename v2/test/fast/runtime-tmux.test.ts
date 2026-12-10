@@ -1781,6 +1781,39 @@ describe("runtime-tmux", () => {
     expect(sleepMock).not.toHaveBeenCalled();
   });
 
+  it.each(["claude", "cursor", undefined] as const)(
+    "pastes a multiline %s send as one bracketed paste, then one Enter",
+    async (agent) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await sendMessageToTmux(
+        "api-1",
+        "Answer to your question: Pick?\na",
+        agent ? { agent } : undefined,
+      );
+
+      expect(execFileAsyncMock.mock.calls.some(([, args]) => args.includes("-l"))).toBe(false);
+      const pasteCall = execFileAsyncMock.mock.calls.find(([, args]) => args[0] === "paste-buffer");
+      expect(pasteCall?.[1]).toContain("-p");
+      expect(
+        execFileAsyncMock.mock.calls.filter(([, args]) => args.includes("Enter")),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("pastes a multiline sensitive claude send as one bracketed paste", async () => {
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+    const { sendSensitiveMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+    await sendSensitiveMessageToTmux("api-1", "Telegram message\nline two", { agent: "claude" });
+
+    const pasteCall = execFileAsyncMock.mock.calls.find(([, args]) => args[0] === "paste-buffer");
+    expect(pasteCall?.[1]).toContain("-p");
+  });
+
   it("keeps multiline codex payloads inside bracketed paste before submit", async () => {
     execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
 

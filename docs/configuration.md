@@ -11,7 +11,7 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: reviewer App config with private `consent.approverUserId`; `v2/src/review-interface-consent.ts`.
+`SPUR_REVIEW_APP_CONFIG`: reviewer App config; `repositories` scopes interface consent requests; `v2/src/review-interface-consent.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
 
 ## Config registry
@@ -64,7 +64,8 @@ Failed inbound update from an allowed user answers `Message not delivered. Send 
 Recorded bot-message owners: 1000 per source, oldest evicted first — `v2/src/metadata.ts`.
 Pending button choices: 200 per source, oldest offers evicted first; session cleanup retires its choices — `v2/src/metadata.ts`.
 Assigned-topic placeholders: `Received. <label> is thinking...`, `is busy; your message is queued.`, `needs input in its terminal; your message is queued.`; next agent send edits placeholder; a reply with images deletes it after the text lands — `v2/src/event-sources/telegram.ts`, `v2/src/session-service.ts`, `v2/src/telegram-source-state.ts`.
-Queued Telegram sends suppress `is waiting.` notices and ToDo nudges — `v2/src/session-service.ts`.
+Agent status: topic name only, no message; a declared request posts its current question ("Question i/n" when several) with photos, numbered options and buttons (none for multi-select), an interface approval with Approve/Reject buttons; a click, a typed number list or typed text answers the current question; a click leaves "Selected: X", a typed answer takes the keyboard down; a reply to another question's message gets "Answer Question i/n" — `v2/src/session-service.ts`, `v2/src/event-sources/telegram.ts`.
+Queued Telegram sends suppress the waiting rename and ToDo nudges — `v2/src/session-service.ts`.
 Assigned-topic typing: delivered, unanswered messages while session works; 10 min cap — `v2/src/session-service.ts`.
 Agent Markdown: bold, strike, inline/fenced code, HTTP(S) links and headings render as HTML; Telegram parse rejection retries plain text — `v2/src/telegram-markdown.ts`, `v2/src/telegram-source-state.ts`.
 Forum topic names: status emoji, title, session id, agent; names capped at 128 UTF-16 units, title truncation preserves identity when it fits — `v2/src/session-service.ts`.
@@ -89,6 +90,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `authRotation.autoRotateOnRateLimit` (`true`, instance only): seeds new provider pools; existing pool choices persist independently; a pool with no ready account launches with host authorization; `v2/src/config.ts`, `v2/src/auth-accounts.ts`.
 - `authRotation.{cooldownMinutes 60, maxRotationsPerEpisode 2}` (non-negative integers, instance only): shared account cooldown and session episode limits; `v2/src/config.ts`, `v2/src/auth-proxy.ts`.
 - `authRotation.switchAuth` (`false`, instance only): legacy Claude session-switch UI only; managed switching stays available; `v2/src/session-service.ts`, [accounts](claude-accounts.md).
+- `authRotation.leaseUrl` (unset, instance only, `http://127.0.0.1:<port>` only): lease accounts from that daemon's pool; needs a daemon started by the isolated owner; [leased sessions](claude-accounts.md#per-session-switch); `v2/src/auth-lease.ts`.
 - `diskRetention.warnFreeGb` (`10`, instance only, drives `doctor`'s `home-disk-headroom`).
 - `rateLimitReactivation.afterHours` (`0`, instance only).
 - `staleAfterMinutes` (`720`, instance/per-project). See [Stale mode](#stale-mode).
@@ -109,6 +111,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - Repository `isolated` reserves daemon/frontend ports for one owned stand; standalone entries remain available; `spur.yaml`, `scripts/spur-isolated.sh`, [Sidecars](commands.md#sidecars).
 - Isolated Telegram: retained `TELEGRAM_TEST_BOT_TOKEN`, `TELEGRAM_TEST_CHAT_ID`, `TELEGRAM_TEST_ALLOWED_USERS`, `TELEGRAM_TEST_ALLOWED_CHATS` string fields; reject known resolved supplied-project Telegram token collisions before seed/attachment, unresolved/undisclosed tokens unchecked, one local poller per bot, no production fallback; `v2/src/config.ts`, `v2/src/isolated-telegram.ts`, [Sidecars](commands.md#sidecars).
 - `SPUR_ISOLATED_TELEGRAM`: `test` (default) or `off` (no TEST fixture, lease, or Telegram source); empty/invalid reject launch; set on daemon sidecar `env`, UI env does not propagate to dependency; `scripts/spur-isolated-daemon.sh`.
+- `SPUR_ISOLATED_AUTH`: `local` (default, empty pool) or `host` (sets `authRotation.leaseUrl` to `127.0.0.1` and user config `server.port`, default `4310`); empty/invalid reject launch; `scripts/spur-isolated-daemon.sh`.
 - `TMPDIR` isolated `owner.sock` full pathname: Linux107/Darwin103 UTF-8 bytes, checked before TEST setup; `v2/bin/isolated-daemon-owner.mjs`.
 - Isolated voice: current daemon-owner readiness precedes private UI receipt; fail-closed discovery without parent helper or production fallback; `v2/src/ports.ts`, [Session tools](commands.md#session-tools-and-environment).
 - Native Telegram call sidecars: `voice-daemon`, `voice-call` require configured integration inputs; direct agent tools and isolated child config: [prototype workflow](telegram-calls.md), `scripts/telegram-call/bridge.py`, `scripts/spur-isolated-daemon.sh`, `spur.yaml`.

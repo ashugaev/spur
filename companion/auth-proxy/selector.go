@@ -14,6 +14,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 )
 
 const requestHeader = "X-Spur-Auth-Request"
@@ -25,6 +27,8 @@ type admission struct {
 	DispatchedEpoch  uint64
 	LastAccount      string
 	SelectedAccounts map[string]bool
+	// Selection names the router's latest pick for this request; only that attempt reaches upstream.
+	Selection string
 }
 
 func authFileID(id string) string    { return id + ".json" }
@@ -137,12 +141,17 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 		requestID, _ = opts.Metadata[requestMetadata].(string)
 	}
 	a := r.requests[requestID]
-	if a == nil || !r.configured || r.fatal != nil || string(a.Binding.Session.Provider) != requestedProvider {
+	if a == nil || !r.configured || r.fatal != nil {
+		return nil, errors.New("unknown authorization scope")
+	}
+	// The SDK's multi-provider path asks for "mixed"; the admitted session fixes the provider.
+	sessionProvider := string(a.Binding.Session.Provider)
+	if requestedProvider != sessionProvider && requestedProvider != "mixed" {
 		return nil, errors.New("unknown authorization scope")
 	}
 	available := make(map[string]bool, len(auths))
 	for _, auth := range auths {
-		if auth.Provider == requestedProvider {
+		if auth.Provider == sessionProvider {
 			available[profileID(auth.ID)] = true
 		}
 	}
@@ -171,11 +180,49 @@ func (r *router) Pick(_ context.Context, requestedProvider, _ string, opts coree
 	a.DispatchedEpoch = a.Binding.Episode.Epoch
 	for _, auth := range auths {
 		if auth.ID == authFileID(a.LastAccount) {
+			selection, err := randomKey()
+			if err != nil {
+				return nil, err
+			}
+			// The SDK clears the selection ID before every pick and binds it to the attempt's context.
+			opts.Metadata[coreexecutor.SelectionIDMetadataKey] = selection
+			a.Selection = selection
 			return auth, nil
 		}
 	}
 	return nil, errors.New("selected account unavailable")
 }
+
+// selectionGuard refuses an upstream request of an attempt the router did not pick. The service
+// swaps in its own selector on a config apply that changes routing, the first apply included, so a
+// request admitted before the swap can be picked by that selector; such an attempt carries no
+// selection of its admission and never leaves the process.
+type selectionGuard struct {
+	r         *router
+	requestID string
+	next      http.RoundTripper
+}
+
+func (g selectionGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	g.r.mu.Lock()
+	a := g.r.requests[g.requestID]
+	picked := a != nil && a.Selection != "" && a.Selection == coreusage.SelectionIDFromContext(req.Context())
+	g.r.mu.Unlock()
+	if !picked {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, unroutedError{}
+	}
+	return g.next.RoundTrip(req)
+}
+
+type unroutedError struct{}
+
+func (unroutedError) Error() string { return "request was not routed by the account router" }
+
+// IsRequestScoped keeps the SDK from retrying on, or cooling, the account another selector chose.
+func (unroutedError) IsRequestScoped() bool { return true }
 
 func (r *router) OnAuthRegistered(ctx context.Context, auth *coreauth.Auth) { r.observeAuth(ctx, auth) }
 func (r *router) OnAuthUpdated(ctx context.Context, auth *coreauth.Auth)    { r.observeAuth(ctx, auth) }
@@ -262,8 +309,10 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		if result.RetryAfter != nil && *result.RetryAfter > 0 {
 			duration = *result.RetryAfter
 		}
-		until := time.Now().Add(duration)
+		now := time.Now()
+		until := now.Add(duration)
 		id := profileID(result.AuthID)
+		r.quotaSeen[id] = now
 		if until.After(r.state.Cooldowns[id]) {
 			r.state.Cooldowns[id] = until
 			changed = true
@@ -306,6 +355,10 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		token := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
 		if token == "" {
 			token = c.GetHeader("X-Api-Key")
+		}
+		// Admission takes the selector slot back from a selector the service installed.
+		if r.manager != nil && r.manager.Selector() != r {
+			r.manager.SetSelector(r)
 		}
 		r.mu.Lock()
 		var sessionID string
@@ -358,6 +411,9 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		c.Request.Header.Del("Authorization")
 		c.Request.Header.Del("X-Api-Key")
 		c.Request.Header.Set(requestHeader, requestID)
+		c.Request = c.Request.WithContext(httptransport.WithDecorator(c.Request.Context(), func(next http.RoundTripper) http.RoundTripper {
+			return selectionGuard{r: r, requestID: requestID, next: next}
+		}))
 		c.Writer = &strippingWriter{ResponseWriter: c.Writer}
 		c.Next()
 	}

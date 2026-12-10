@@ -24,7 +24,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readJson } from "./github-app.js";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface as createPromptInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -40,6 +40,7 @@ import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
@@ -555,17 +556,80 @@ function renderSourceReplyResponse(response: SourceReplyResponse): string {
 }
 
 /** `<label>` or `<label>=<value>`; the value defaults to the label. */
-function parseButtonOption(
-  raw: string,
-  previous: SourceReplyButton[] | undefined,
-): SourceReplyButton[] {
+function parseChoiceFlag(flag: "--button" | "--option", raw: string): SourceReplyButton {
   const separator = raw.indexOf("=");
   const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
   const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
   if (!text || !value) {
-    throw new Error("--button takes <label> or <label>=<value>");
+    throw new Error(`${flag} takes <label> or <label>=<value>`);
   }
-  return [...(previous ?? []), { text, value }];
+  return { text, value };
+}
+
+function choiceFlag(
+  flag: "--button" | "--option",
+): (raw: string, previous: SourceReplyButton[] | undefined) => SourceReplyButton[] {
+  return (raw, previous) => [...(previous ?? []), parseChoiceFlag(flag, raw)];
+}
+
+/**
+ * Repeatable --question groups: commander runs option parsers in argv order,
+ * so each --option, --option-desc, --image and --multi binds to the nearest
+ * preceding --question (and --option-desc to its nearest --option).
+ */
+function questionFlags(): {
+  questions: RequestQuestion[];
+  question: (raw: string) => true;
+  option: (raw: string) => true;
+  optionDesc: (raw: string) => true;
+  image: (raw: string) => true;
+  multi: () => true;
+} {
+  const questions: RequestQuestion[] = [];
+  const last = (flag: string): RequestQuestion => {
+    const current = questions.at(-1);
+    if (!current) throw new Error(`${flag} follows a --question`);
+    return current;
+  };
+  return {
+    questions,
+    question: (raw) => {
+      questions.push({ question: raw, options: [], images: [] });
+      return true;
+    },
+    option: (raw) => {
+      last("--option").options.push(parseChoiceFlag("--option", raw));
+      return true;
+    },
+    optionDesc: (raw) => {
+      const options = last("--option-desc").options;
+      const option = options.at(-1);
+      if (!option) throw new Error("--option-desc follows an --option of the same --question");
+      if (option.description !== undefined)
+        throw new Error("--option-desc is given once per --option");
+      options[options.length - 1] = { ...option, description: raw };
+      return true;
+    },
+    image: (raw) => {
+      last("--image").images.push(raw);
+      return true;
+    },
+    multi: () => {
+      const current = last("--multi");
+      questions[questions.length - 1] = { ...current, multiSelect: true };
+      return true;
+    },
+  };
+}
+
+/** An image path under $SPUR_SESSION_ARTIFACTS_DIR as an artifact-relative id. */
+function requestImageId(path: string): string {
+  const root = process.env["SPUR_SESSION_ARTIFACTS_DIR"]?.trim();
+  if (!root) throw new Error("--image requires SPUR_SESSION_ARTIFACTS_DIR");
+  const id = relative(resolve(root), resolve(path));
+  if (!id || id.startsWith("..") || isAbsolute(id))
+    throw new Error(`--image must be under $SPUR_SESSION_ARTIFACTS_DIR: ${path}`);
+  return id.split(sep).join("/");
 }
 
 function renderSourcePollEnableResponse(response: SourcePollEnableResponse): string {
@@ -4233,16 +4297,49 @@ export function createProgram(cliEntrypoint: string): Command {
       });
     });
 
+  const questionFlag = questionFlags();
   program
     .command("task-status")
     .description("Read or declare the current task outcome without closing its session.")
     .argument("[state]", "Task outcome: completed, needs_input, or clear")
     .requiredOption("--session <id>", "Session id")
     .option("--revision <integer>", "Revision retained at task start")
+    .option(
+      "--question <text>",
+      "needs_input only: question a human answers; repeat to ask several in one request",
+      questionFlag.question,
+    )
+    .option(
+      "--option <label[=value]>",
+      "Answer option of the preceding --question; repeatable. The value defaults to the label.",
+      questionFlag.option,
+    )
+    .option(
+      "--option-desc <text>",
+      "Description of the preceding --option, up to 120 characters",
+      questionFlag.optionDesc,
+    )
+    .option("--multi", "The preceding --question accepts several options", questionFlag.multi)
+    .option(
+      "--image <path>",
+      "Image under $SPUR_SESSION_ARTIFACTS_DIR shown with the preceding --question; repeatable",
+      questionFlag.image,
+    )
+    .option(
+      "--request-interface-approval <manifest-file>",
+      "With one --question as summary: ask for Approve/Reject of an interface manifest",
+    )
     .option("--json", "Print raw JSON")
     .action(async (state: string | undefined, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const path = `/sessions/${encodeURIComponent(options.session as string)}/task-status`;
+      const questions = questionFlag.questions.map((question) => ({
+        ...question,
+        images: question.images.map(requestImageId),
+      }));
+      const manifestFile = options.requestInterfaceApproval as string | undefined;
+      const interfaceManifest =
+        manifestFile === undefined ? undefined : await readJson(manifestFile);
       const view =
         state === undefined
           ? await getJson<TaskStatusView>(cliEntrypoint, path, configPath)
@@ -4253,12 +4350,84 @@ export function createProgram(cliEntrypoint: string): Command {
                 state,
                 revision: options.revision === undefined ? undefined : Number(options.revision),
                 agentLaunchId: process.env["SPUR_AGENT_LAUNCH_ID"],
+                ...(questions.length > 0 ? { questions } : {}),
+                ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
               }),
               configPath,
             );
       if (options.json) printJson(view);
-      else writeStdout(`revision ${view.revision}${view.state ? ` ${view.state}` : ""}\n`);
+      else
+        writeStdout(
+          `revision ${view.revision}${view.state ? ` ${view.state}` : ""}${view.request ? ` request ${view.request.id}` : ""}\n`,
+        );
     });
+
+  program
+    .command("answer")
+    .description("Answer the session's pending question, Claude menu or interface approval.")
+    .argument("[text...]", "Free-text answer to a question")
+    .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option(
+      "--option <value>",
+      "Option value of the current question (repeat on a multi-select question), menu option label, or approved/rejected for interface approval",
+      (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
+    )
+    .option("--json", "Print raw JSON")
+    .action(
+      async (
+        words: string[],
+        options: { session?: string; option?: string[]; json?: boolean },
+        command: Command,
+      ) => {
+        const configPath = prepareInstanceConfig(command.parent as Command).configPath;
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("answer requires --session or SPUR_SESSION");
+        const text = words.join(" ").trim();
+        if ((options.option === undefined) === !text)
+          throw new Error("answer takes either text or --option <value>");
+        const path = `/sessions/${encodeURIComponent(sessionId)}`;
+        const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+        if (!request) throw new Error(`No pending question for ${sessionId}`);
+        const picked = options.option ?? [];
+        const question = request.kind === "question" ? currentQuestion(request) : undefined;
+        if (!question?.multiSelect && picked.length > 1)
+          throw new Error("--option repeats only on a multi-select question");
+        const [option] = picked;
+        let body: Record<string, string | number | string[]>;
+        if (request.kind === "question") {
+          const target = { requestId: request.id, questionIndex: request.current };
+          body =
+            option === undefined
+              ? { ...target, text }
+              : question?.multiSelect
+                ? { ...target, values: picked }
+                : { ...target, value: option };
+        } else if (option === undefined) {
+          throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
+        } else if (request.kind === "menu") {
+          const match = request.options.find((entry) => entry.text === option);
+          if (!match) throw new Error(`No menu option labeled ${option}`);
+          body = { menuId: request.id, optionIndex: match.index };
+        } else {
+          if (option !== "approved" && option !== "rejected")
+            throw new Error("Interface approval takes --option approved or --option rejected");
+          body = { challenge: request.id, decision: option };
+        }
+        const result = await postJson<{ ok: true }>(
+          cliEntrypoint,
+          `${path}/answer`,
+          body,
+          configPath,
+        );
+        if (options.json) printJson(result);
+        else
+          writeStdout(
+            request.kind === "question" && request.questions.length > 1
+              ? `Answered question ${request.current + 1}/${request.questions.length} for ${sessionId}\n`
+              : `Answered ${request.kind} for ${sessionId}\n`,
+          );
+      },
+    );
 
   const todoCommand = program
     .command("todo")
@@ -5863,13 +6032,9 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<message...>", "Message to send")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .option(
-      "--request-interface-approval <manifest-file>",
-      "Request designated human approval of a semantic interface manifest",
-    )
-    .option(
       "--button <label[=value]>",
       "Inline choice button; repeatable. A click arrives as a user message carrying the value.",
-      parseButtonOption,
+      choiceFlag("--button"),
     )
     .option(
       "--image <path>",
@@ -5885,7 +6050,6 @@ export function createProgram(cliEntrypoint: string): Command {
           json?: boolean;
           button?: SourceReplyButton[];
           image?: string[];
-          requestInterfaceApproval?: string;
         },
         command: Command,
       ) => {
@@ -5906,9 +6070,6 @@ export function createProgram(cliEntrypoint: string): Command {
         const payload: SourceReplyRequest = {
           message: messageParts.join(" "),
           ...(buttons.length > 0 ? { buttons } : {}),
-          ...(options.requestInterfaceApproval
-            ? { requestInterfaceApproval: await readJson(options.requestInterfaceApproval) }
-            : {}),
           ...(images.length > 0 ? { images } : {}),
         };
         await outputResult({

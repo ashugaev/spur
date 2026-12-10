@@ -30,6 +30,7 @@ import type * as agentsIndexModule from "../../src/agents/index.js";
 import type * as claudeModule from "../../src/agents/claude.js";
 import type * as codexModule from "../../src/agents/codex.js";
 import type * as authAccountsModule from "../../src/auth-accounts.js";
+import type * as authLeaseModule from "../../src/auth-lease.js";
 import type { AuthAccountsState } from "../../src/auth-accounts.js";
 import type { AuthRegistration, AuthRotation } from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
@@ -407,6 +408,7 @@ const authAccountsRecordIdentitiesMock: Mock = vi.fn();
 const authProxyConfigureMock: Mock = vi.fn();
 const authProxyGetStateMock: Mock = vi.fn();
 const authProxyGetUsageMock: Mock = vi.fn();
+const authProxyClearCooldownMock: Mock = vi.fn();
 const authProxySetApiKeyMock: Mock = vi.fn();
 const authProxyRegisterSessionMock: Mock = vi.fn();
 const authProxySwitchSessionMock: Mock = vi.fn();
@@ -418,6 +420,10 @@ const authProxyLoginStatusMock: Mock = vi.fn();
 const authProxyCancelLoginMock: Mock = vi.fn();
 const authProxyRemoveAccountMock: Mock = vi.fn();
 const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
+const authLeaseConstructorMock: Mock = vi.fn();
+const authLeaseRegisterMock: Mock = vi.fn();
+const authLeaseRevokeMock: Mock = vi.fn();
+const ownerAliveMock: Mock = vi.fn();
 
 interface TestAccount {
   id: string;
@@ -468,6 +474,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
   authAccountsRecordIdentitiesMock.mockReset();
   authProxyConfigureMock.mockReset().mockResolvedValue(undefined);
   authProxyGetUsageMock.mockReset().mockResolvedValue([]);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue(false);
   authProxySetApiKeyMock.mockReset();
   authProxyGetStateMock.mockReset().mockImplementation(async () => ({
     accounts: accounts().map(({ id, authenticated }) => ({
@@ -508,6 +515,22 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
     .mockReset()
     .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
   authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
+  authLeaseConstructorMock.mockReset();
+  authLeaseRegisterMock.mockReset().mockImplementation(
+    async (sessionId: string): Promise<AuthRegistration> => ({
+      sessionId,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "host-primary",
+      generation: 1,
+      endpoint: "http://127.0.0.1:9911",
+      token: "lease-routing-key",
+      leaseUrl: "http://127.0.0.1:4320",
+    }),
+  );
+  authLeaseRevokeMock.mockReset().mockResolvedValue(undefined);
+  ownerAliveMock.mockReset().mockResolvedValue("alive");
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -529,6 +552,7 @@ let TEST_HOME = join(TEST_DATA_DIR, "home");
 let hostHome: string | undefined;
 
 const writeTelegramOfferMock: Mock = vi.fn();
+const retireTelegramRequestChoicesMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
 const writeInterfaceConsentMock: Mock = vi.fn();
 const consentPolicyMock: Mock = vi.fn();
@@ -628,6 +652,22 @@ vi.mock("../../src/claude-accounts.js", () => ({
   sessionClaudeHome: (sessionToolDir: string) => `${sessionToolDir}/claude-home`,
 }));
 
+vi.mock("../../src/auth-lease.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof authLeaseModule>()),
+  ownerAlive: ownerAliveMock,
+  AuthLease: class {
+    constructor(
+      readonly leaseUrl: string,
+      ...rest: unknown[]
+    ) {
+      authLeaseConstructorMock(leaseUrl, ...rest);
+    }
+    leaseIdFor = (sessionId: string) => `lease_${sessionId}`;
+    register = authLeaseRegisterMock;
+    revoke = authLeaseRevokeMock;
+  },
+}));
+
 vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
   ...(await importOriginal<typeof authAccountsModule>()),
   AuthAccounts: class {
@@ -653,6 +693,7 @@ vi.mock("../../src/auth-proxy.js", () => ({
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
+    clearCooldown = authProxyClearCooldownMock;
     setApiKey = authProxySetApiKeyMock;
     registerSession = authProxyRegisterSessionMock;
     switchSession = authProxySwitchSessionMock;
@@ -860,6 +901,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readInterfaceConsent: readInterfaceConsentMock,
     writeInterfaceConsent: writeInterfaceConsentMock,
     writeTelegramOffer: writeTelegramOfferMock,
+    retireTelegramRequestChoices: retireTelegramRequestChoicesMock,
     retireTelegramLegacyState: vi.fn(),
     telegramBindingKey: (chatId: number, messageThreadId?: number) =>
       `${chatId}:${messageThreadId ?? "main"}`,
@@ -1560,7 +1602,8 @@ type SessionServiceInternals = {
   pollAttentionStates(baseline: boolean): Promise<void>;
   attentionMonitorRunning: boolean;
   attentionMonitorSuppressedTicks: number;
-  attentionStates: Map<string, "needs_input" | "error" | "rate_limited">;
+  /** Edge key: `${attention}:${request id or ""}`. */
+  attentionStates: Map<string, `${"needs_input" | "error" | "rate_limited"}:${string}`>;
   lastObservedRunStates: Map<string, SessionState>;
   todoNudgeDisabled: Map<string, { kind: "ledger_corrupt" | "target_gone"; reason: string }>;
   todoNudgeBackoff: Map<string, { failures: number; nextRetryAtMs: number }>;
@@ -1830,6 +1873,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readCursorTokenUsageMock.mockReset().mockResolvedValue(undefined);
   loadConfigMock.mockReset().mockReturnValue(baseConfig());
   writeTelegramOfferMock.mockReset();
+  retireTelegramRequestChoicesMock.mockReset();
   readInterfaceConsentMock.mockReset().mockReturnValue(null);
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
@@ -2444,6 +2488,7 @@ export {
   authAccountsRecordIdentitiesMock,
   authProxyGetStateMock,
   authProxyGetUsageMock,
+  authProxyClearCooldownMock,
   authProxySetApiKeyMock,
   authProxyRegisterSessionMock,
   authProxySwitchSessionMock,
@@ -2455,6 +2500,10 @@ export {
   authProxyCancelLoginMock,
   authProxyRemoveAccountMock,
   authProxyRotationHandler,
+  authLeaseConstructorMock,
+  authLeaseRegisterMock,
+  authLeaseRevokeMock,
+  ownerAliveMock,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,
@@ -2468,6 +2517,7 @@ export {
   TEST_DATA_DIR,
   TEST_HOME,
   writeTelegramOfferMock,
+  retireTelegramRequestChoicesMock,
   readInterfaceConsentMock,
   writeInterfaceConsentMock,
   consentPolicyMock,

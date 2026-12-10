@@ -11,7 +11,7 @@ const statusSchema = z.enum(["ready", "sign-in-required", "pending", "failed"]);
 const loginStatusSchema = z.enum(["ready", "sign-in-required", "pending", "failed", "busy"]);
 export const authLoginMethodSchema = z.enum(["oauth", "device", "browser"]);
 export type AuthLoginMethod = z.infer<typeof authLoginMethodSchema>;
-const endpointSchema = z
+export const endpointSchema = z
   .string()
   .url()
   .refine((value) => {
@@ -38,8 +38,10 @@ export const authSessionSchema = z.object({
   accountId: z.string().nullable(),
   effectiveAccountId: z.string(),
   generation: z.number().int().nonnegative(),
+  // Lending daemon that issued the binding; absent for this daemon's own proxy.
+  leaseUrl: endpointSchema.optional(),
 });
-const registrationSchema = authSessionSchema.extend({
+export const registrationSchema = authSessionSchema.extend({
   endpoint: endpointSchema,
   token: z.string().min(1),
 });
@@ -141,6 +143,7 @@ type AuthControlRequest =
     }
   | { method: "getState"; params: object }
   | { method: "getUsage"; params: { accountIds: string[] } }
+  | { method: "clearCooldown"; params: { accountId: string; observedAt: string } }
   | {
       method: "registerSession";
       params: { sessionId: string; provider: "claude" | "codex"; accountId: string | null };
@@ -364,6 +367,15 @@ export class AuthProxy {
       usageSchema,
     );
     return usage;
+  }
+
+  /** Ends a cooldown early for a usage read started at observedAt; a rejection since keeps it. */
+  async clearCooldown(accountId: string, observedAt: string): Promise<boolean> {
+    const { cleared } = await this.execute(
+      { method: "clearCooldown", params: { accountId, observedAt } },
+      z.object({ cleared: z.boolean() }),
+    );
+    return cleared;
   }
 
   registerSession(
