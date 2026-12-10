@@ -1532,6 +1532,86 @@ describe("work-item desk intake", () => {
     },
   );
 
+  it.each(["pending", "running"] as const)(
+    "a %s retry claim with unsaved seeds spawns only the missing block on restart",
+    async (claim) => {
+      const f = workItemFixture([
+        { prompt: "anchor {{url}}" },
+        { prompt: "sibling" },
+        { prompt: "third" },
+      ]);
+      const occurrence = (id: string) => JSON.stringify(["test", "tick", "review", id]);
+      const [w1, w2, w3] = [occurrence("o1"), occurrence("o2"), occurrence("o3")];
+      f.session("test-a", 0, { triggerBirthKey: `${w1}:0` });
+      f.session("test-b", 1, { triggerBirthKey: `${w2}:1` });
+      f.views.set("test-a", { id: "test-a", status: "completed", state: "completed" });
+      f.views.set("test-b", {
+        id: "test-b",
+        status: "running",
+        state: "working",
+        workspaceExists: true,
+      });
+      if (claim === "pending") {
+        // Crash after the claim write, before the seeded work checkpoint: the work on disk is
+        // the unseeded one written at intake.
+        f.setRecord({ state: "pending", spawnWorkId: w3, attempts: 2, occurrences: [w1, w2, w3] });
+        writePendingSpawnWork(f.dataDir, {
+          workId: w3,
+          revision: 0,
+          projectId: "test",
+          triggerId: "review",
+          sourceId: "tick",
+          eventName: "github:work_item.new",
+          occurrenceId: "o3",
+          routeFingerprint: JSON.stringify({
+            projectId: "test",
+            sourceId: "tick",
+            sourceType: "cron",
+            triggerId: "review",
+            trigger: f.config.projects.test.triggers.review,
+          }),
+          eventData: workItem,
+          createdAt: new Date().toISOString(),
+          nextBlockIndex: 0,
+          failures: [],
+          admissionDenials: 0,
+          notBeforeAt: 0,
+          blocks: [0, 1, 2].map((index) => ({
+            birthKey: `${w3}:${index}`,
+            state: "pending" as const,
+          })),
+        });
+      } else {
+        f.setRecord({
+          state: "running",
+          sessionId: "test-b",
+          attempts: 1,
+          retryAt: new Date(Date.now() - 1).toISOString(),
+          occurrences: [w1, w2],
+        });
+      }
+      const controller = startConfiguredTriggers(f.deps);
+      try {
+        if (claim === "running") f.poll();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.spawn).toHaveBeenCalledTimes(1);
+        expect(f.spawn.mock.calls[0]?.[0]).toMatchObject({
+          prompt: "third",
+          reuseWorkspaceSessionId: "test-b",
+        });
+        if (claim === "pending") {
+          expect(f.spawn.mock.calls[0]?.[1]).toEqual({ triggerBirthKey: `${w3}:2` });
+          // The resumed claim is kept, never rewritten: the chain is not extended twice.
+          expect(f.record()?.occurrences).toEqual([w1, w2, w3]);
+        }
+        expect(f.record()).toMatchObject({ state: "running", attempts: 2 });
+        expect(readPendingSpawnWork(f.dataDir).size).toBe(0);
+      } finally {
+        await controller.stop();
+      }
+    },
+  );
+
   it("a dead seeded root fails only the missing block and finalize writes retryAt", async () => {
     const f = workItemFixture();
     f.session("test-b", 1);

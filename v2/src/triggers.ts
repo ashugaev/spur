@@ -291,7 +291,14 @@ async function shouldClaimWorkItemSpawn(
   const existing = readWorkItemLifecycles(dataDir, projectId, sourceId).get(
     workItemData.externalId,
   );
-  if (existing?.state === "pending") {
+  // Own retry claim resumed before its seeds were saved (crash between the claim write and
+  // the work checkpoint): re-run the seeding below instead of spawning every block.
+  const resumingRetry =
+    existing?.state === "pending" &&
+    spawnWorkId !== undefined &&
+    existing.spawnWorkId === spawnWorkId &&
+    (existing.occurrences?.length ?? 0) > 1;
+  if (existing?.state === "pending" && !resumingRetry) {
     if (spawnWorkId !== undefined && existing.spawnWorkId === spawnWorkId)
       return { kind: "claimed", seed: new Map() };
     return { kind: "suppressed", reason: "work_item_pending" };
@@ -394,7 +401,7 @@ async function shouldClaimWorkItemSpawn(
       reason: "desk_active",
       ownerSessionId: firstLive.record.id,
     };
-    if (existing?.retryAt === undefined) return deskActive;
+    if (existing?.retryAt === undefined && !resumingRetry) return deskActive;
     for (const { record } of live) {
       const block = ownBlock(record);
       if (block === undefined || seed.has(block)) {
@@ -405,7 +412,7 @@ async function shouldClaimWorkItemSpawn(
     }
   }
   let chain: string[] = [];
-  if (existing?.retryAt !== undefined) {
+  if (existing && (existing.retryAt !== undefined || resumingRetry)) {
     const roots = live.filter(({ record }) => workspaceIdOf(record) === record.id);
     const root = deskGroup ? roots[0] : undefined;
     if (root) {
@@ -473,16 +480,17 @@ async function shouldClaimWorkItemSpawn(
     return current?.state === "running"
       ? { kind: "suppressed", reason: "desk_active", ownerSessionId: current.sessionId }
       : { kind: "suppressed", reason: "work_item_pending" };
-  recordWorkItemLifecycle(dataDir, projectId, sourceId, {
-    ...createWorkItemLifecycleBase(workItemData, autoClose),
-    ...(existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
-    // A retry extends the chain; any other claim starts a new one.
-    ...(spawnWorkId !== undefined
-      ? { occurrences: [...chain, spawnWorkId].slice(-(WORK_ITEM_RETRY_LIMIT + 1)) }
-      : {}),
-    state: "pending",
-    ...(spawnWorkId !== undefined ? { spawnWorkId } : {}),
-  });
+  if (!resumingRetry)
+    recordWorkItemLifecycle(dataDir, projectId, sourceId, {
+      ...createWorkItemLifecycleBase(workItemData, autoClose),
+      ...(existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
+      // A retry extends the chain; any other claim starts a new one.
+      ...(spawnWorkId !== undefined
+        ? { occurrences: [...chain, spawnWorkId].slice(-(WORK_ITEM_RETRY_LIMIT + 1)) }
+        : {}),
+      state: "pending",
+      ...(spawnWorkId !== undefined ? { spawnWorkId } : {}),
+    });
   return {
     kind: "claimed",
     seed,
