@@ -379,6 +379,7 @@ import {
   writeInterfaceConsent,
   recordTelegramMessages,
   writeTelegramOffer,
+  retireTelegramSessionChoices,
   retireTelegramRequestChoices,
   readTelegramReplyTarget,
   telegramBindingKey,
@@ -2764,7 +2765,10 @@ function isFresh(timestamp: Date, thresholdMs: number): boolean {
   return Date.now() - timestamp.getTime() <= thresholdMs;
 }
 
-const TELEGRAM_CHOICE_TTL_MS = 24 * 60 * 60_000;
+/** Plain agent `--button` offers. */
+const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
+/** Request-bound offers: declared question, Claude menu, interface approval. */
+const TELEGRAM_REQUEST_CHOICE_TTL_MS = 24 * 60 * 60_000;
 const MAX_SOURCE_REPLY_IMAGES = 4;
 
 const failSourceReply = (message: string): never => {
@@ -2886,13 +2890,14 @@ function buildTelegramChoices(
   sessionId: string,
   target: Pick<TelegramReplyTarget, "chatId" | "messageThreadId">,
   buttons: SourceReplyButton[],
+  ttlMs: number,
 ): TelegramChoice[] {
   if (buttons.length === 0) return [];
   const offerId = randomUUID();
   // One random base per offer plus the button index: unique by construction,
   // and short enough for Telegram's 64-byte callback_data with the prefix.
   const tokenBase = offerId.replaceAll("-", "").slice(0, 15);
-  const expiresAt = new Date(Date.now() + TELEGRAM_CHOICE_TTL_MS).toISOString();
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   return buttons.map((button, index) => ({
     token: `${tokenBase}${index}`,
     offerId,
@@ -2942,7 +2947,7 @@ function telegramAgentInstructions(
       : "Telegram: send when the user requests a Telegram message.",
     '- Send them a message: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"`.',
     '- Offer choices: `"$SPUR_SESSION_TOOL_DIR/spur" source reply "Deploy now?" --button "Yes" --button "Later=wait for me"`. Each `--button <label>` or `--button <label>=<value>` renders one inline button.',
-    "- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value.",
+    '- A click and a typed reply both arrive as an ordinary user message in this session — a click carries the button value. Buttons on older messages stay clickable, so give each button a value naming its question: `--button "Merge=pr12:merge"`.',
     ...(hasInbound
       ? [
           "- Need a decision that blocks the task: declare `needs_input --question` (Task status); it reaches Telegram one question at a time with its options as buttons. Do not wait silently. Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.",
@@ -12053,17 +12058,17 @@ export class SessionService {
         }
         const { target } = current;
         const buttons = options.buttons ?? [];
-        const choices = buildTelegramChoices(sessionId, target, buttons).map((choice, index) => {
+        const choices = buildTelegramChoices(
+          sessionId,
+          target,
+          buttons,
+          TELEGRAM_REQUEST_CHOICE_TTL_MS,
+        ).map((choice, index) => {
           const { text: _text, value: _value, ...binding } = buttons[index] ?? {};
           return { ...choice, ...binding };
         });
         if (choices.length > 0)
-          writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, {
-            sessionId,
-            chatId: target.chatId,
-            choices,
-            keepInterfaceConsent: true,
-          });
+          writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
         this.claimTelegramPlaceholder(sessionId, target);
         return { ...current, choices };
       });
@@ -20816,12 +20821,13 @@ export class SessionService {
         origin.sourceId,
         bindings.values(),
       );
-      writeTelegramOffer(this.config.dataDir, origin.projectId, origin.sourceId, {
+      retireTelegramSessionChoices(
+        this.config.dataDir,
+        origin.projectId,
+        origin.sourceId,
         sessionId,
-        chatId: origin.chatId,
-        choices: [],
-        keepInterfaceConsent: false,
-      });
+        origin.chatId,
+      );
       const target = readTelegramReplyTarget(this.config.dataDir, sessionId);
       if (
         target &&
@@ -20876,19 +20882,14 @@ export class SessionService {
     }
 
     const view = await this.enrich(session);
-    const choices = buildTelegramChoices(sessionId, target, buttons);
+    const choices = buildTelegramChoices(sessionId, target, buttons, TELEGRAM_CHOICE_TTL_MS);
     // Persisted before the send: a click can only arrive once Telegram has the
     // keyboard, and the row must already be there when it does.
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       if (!this.telegramAssignmentMatches(sessionId, target))
         throw new InvalidSourceReplyInputError("Telegram conversation changed before reply");
       if (choices.length > 0)
-        writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, {
-          sessionId,
-          chatId: target.chatId,
-          choices,
-          keepInterfaceConsent: true,
-        });
+        writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
       this.claimTelegramPlaceholder(sessionId, target);
     });
     const result = await sendTelegramReply(source, target, message, {
@@ -20905,18 +20906,6 @@ export class SessionService {
     });
     const settledTarget = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       if (!this.telegramAssignmentMatches(sessionId, target)) return null;
-      // A buttonless reply supersedes the question it answers, so it retires the
-      // pending offer — after the send, since a throw leaves the keyboard up. A
-      // pending request (interface approval, declared question, Claude menu)
-      // stays: its click is bound to that request.
-      if (choices.length === 0) {
-        writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, {
-          sessionId,
-          chatId: target.chatId,
-          choices: [],
-          keepInterfaceConsent: true,
-        });
-      }
       // Never recreate published routing removed mid-send by unwatch or takeover.
       return this.recordTelegramSend(sessionId, target, result, { lastReplyAt: nowIso() });
     });
