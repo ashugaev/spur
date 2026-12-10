@@ -481,6 +481,7 @@ import {
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
 import { sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { recordApiWorkItemClaim } from "./work-item-ownership.js";
 import {
   createArtifactRetentionDeps,
   executeArtifactRetention,
@@ -5139,6 +5140,10 @@ export class SessionService {
 
   memoryHoldEngaged(): boolean {
     return this.memoryHold.engaged;
+  }
+
+  admissionClosed(): boolean {
+    return this.admissionStopped;
   }
 
   private async runSidecarReaper(): Promise<void> {
@@ -16031,9 +16036,12 @@ export class SessionService {
   ): Promise<SpawnSessionResponse> {
     const { idempotencyKey, ...rest } = request;
     if (idempotencyKey === undefined) {
-      return delivery === "foreground"
-        ? this.spawn(rest, { acceptQueued: true })
-        : this.spawnInBackground(rest);
+      const session =
+        delivery === "foreground"
+          ? await this.spawn(rest, { acceptQueued: true })
+          : await this.spawnInBackground(rest);
+      recordApiWorkItemClaim(this.config, session.id);
+      return session;
     }
     const triggerBirthKey = `api:${parseIdempotencyKey(idempotencyKey)}`;
     const { session, replayed } = await this.spawnWithBirthKey(
@@ -16047,6 +16055,7 @@ export class SessionService {
               triggerBirthRequest: fingerprint,
             }).then(({ session: accepted }) => accepted),
     );
+    recordApiWorkItemClaim(this.config, session.id);
     return replayed ? { ...session, replayed: true } : session;
   }
 

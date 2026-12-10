@@ -313,6 +313,12 @@ export type WorkItemLifecycleState = "pending" | "running" | "failed" | "complet
 interface WorkItemLifecycleBase extends WorkItemEventData {
   autoClose: boolean;
   createdAt: string;
+  // Desk retries spent; see work-item-ownership.ts WORK_ITEM_RETRY_LIMIT.
+  attempts?: number;
+  // Set while a failed or partial desk awaits its next source-poll retry.
+  retryAt?: string;
+  // Spawn workIds of this claim's retry chain: the first claim plus each retry.
+  occurrences?: string[];
 }
 
 export type WorkItemLifecycleRecord = WorkItemLifecycleBase &

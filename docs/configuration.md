@@ -192,7 +192,7 @@ Cursor input correlation: [send, queue](commands.md#send-queue); retained baseli
 
 Sources emit events; triggers `spawn` or `send`. Auto-ping mute modes: [commands.md#auto-ping](commands.md#auto-ping). Until-change mutes need `github` or `gitlab` pings; `telegram` and `service` pings offer `--for` and `--forever` only. `cron`, `github-ci`, `sentry`, `jira`, `script` carry no auto-ping controls at all (spawn-only sources). Retry/backoff and poll-cost mechanics: `v2/src/event-sources/*.ts`.
 
-Trigger spawn retry: cap/memory denials persist across restarts, preserve successful desk members; source-type/trigger changes or removal discard pending work (`v2/src/triggers.ts`).
+Trigger spawn retry: cap/memory denials persist across restarts, preserve successful desk members; source-type/trigger changes or removal discard pending work (`v2/src/triggers.ts`). `work_item.new` spawn: skipped while a live session in the project is bound to the PR (`trigger.spawn.suppressed` reason `desk_active`); a failed or partial desk retries missing members up to 3 times, only while the item stays in the source poll, then logs `trigger.spawn.retry_exhausted` once (`v2/src/work-item-ownership.ts`).
 
 Event names by source:
 

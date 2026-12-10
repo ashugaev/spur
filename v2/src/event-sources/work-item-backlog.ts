@@ -1,7 +1,13 @@
 import { clearInterval, setInterval as startInterval } from "node:timers";
 import { logSpurEvent } from "../event-log.js";
-import { readWorkItemRegistry, recordWorkItem } from "../metadata.js";
-import type { SourceConfig } from "../types.js";
+import {
+  readWorkItemLifecycles,
+  readWorkItemRegistry,
+  recordWorkItem,
+  recordWorkItemLifecycle,
+} from "../metadata.js";
+import type { SourceConfig, WorkItemLifecycleRecord } from "../types.js";
+import { isWorkItemRetryDue, nextWorkItemRetryAt } from "../work-item-ownership.js";
 import type { SourceHandle, SourceStartDeps } from "./types.js";
 
 type WorkItemSourceConfig = Extract<SourceConfig, { emitExisting: boolean }>;
@@ -21,6 +27,8 @@ export interface WorkItemCandidate<TData> {
 // repo's first-poll backlog (a repo with no prior seen entries). Such backlog
 // items are recorded but suppressed unless `emitExisting` is set, in which case
 // they are emitted up to WORK_ITEM_FIRST_POLL_EMIT_CAP per repo.
+// A seen candidate still in this poll is re-emitted once when its trigger desk
+// has a due retry; the attempt is counted on disk before the emit.
 export function emitWorkItemBacklog<TData>(
   deps: SourceStartDeps<WorkItemSourceConfig>,
   eventName: string,
@@ -29,8 +37,20 @@ export function emitWorkItemBacklog<TData>(
 ): void {
   const reposWithSeenEntries = new Set([...seen].map((id) => id.split("#")[0]));
   const firstPollEmitCounts = new Map<string, number>();
+  let lifecycles: Map<string, WorkItemLifecycleRecord> | undefined;
   for (const candidate of candidates) {
-    if (seen.has(candidate.externalId)) continue;
+    if (seen.has(candidate.externalId)) {
+      lifecycles ??= readWorkItemLifecycles(deps.dataDir, deps.projectId, deps.sourceId);
+      const record = lifecycles.get(candidate.externalId);
+      const now = Date.now();
+      if (!record || !isWorkItemRetryDue(record, now)) continue;
+      const attempts = (record.attempts ?? 0) + 1;
+      const next = { ...record, attempts, retryAt: nextWorkItemRetryAt(attempts, now) };
+      recordWorkItemLifecycle(deps.dataDir, deps.projectId, deps.sourceId, next);
+      lifecycles.set(candidate.externalId, next);
+      deps.emit<TData>(eventName, candidate.data);
+      continue;
+    }
     recordWorkItem(deps.dataDir, deps.projectId, deps.sourceId, candidate.externalId);
     seen.add(candidate.externalId);
     if (!reposWithSeenEntries.has(candidate.repo)) {
