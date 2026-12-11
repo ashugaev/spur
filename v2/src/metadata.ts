@@ -1611,6 +1611,11 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     receipt.movedTodoItems >= 0
       ? { handoffIdempotency: receipt }
       : {};
+  const handoffSourceId =
+    typeof normalizedSession.handoffSourceId === "string" &&
+    normalizedSession.handoffSourceId.length > 0
+      ? { handoffSourceId: normalizedSession.handoffSourceId }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
@@ -1675,6 +1680,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     project: normalizedSession.project,
     ...triggerBirth,
     ...handoffIdempotency,
+    ...handoffSourceId,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself
