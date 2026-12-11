@@ -1475,8 +1475,9 @@ describe("snapshot hook tool", () => {
   });
 
   it("writes a no-op hook tool when snapshots are disabled", async () => {
-    const { dataDir, toolDir } = await setup({ snapshotAgoMs: stale });
+    const { dataDir, toolDir, claimPath } = await setup({ snapshotAgoMs: stale });
     expect(runHook(toolDir, { hook_event_name: "Stop" })).not.toBe("");
+    writeFileSync(claimPath(-1), "");
     ensureSessionSlotTool({
       dataDir,
       sessionId: "api-1",
@@ -1484,8 +1485,29 @@ describe("snapshot hook tool", () => {
       agent: "claude",
       snapshotHook: { enabled: false },
     });
+    const readState = () =>
+      readdirSync(dataDir, { recursive: true, encoding: "utf8" })
+        .sort()
+        .map((entry) => {
+          const path = join(dataDir, entry);
+          return [entry, statSync(path).isDirectory() ? null : readFileSync(path)];
+        });
+    const state = readState();
     expect(runHook(toolDir, { hook_event_name: "Stop" })).toBe("");
     expect(runHook(toolDir, { hook_event_name: "PostToolUse", tool_name: "Edit" })).toBe("");
+    const result = spawnSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
+      input: JSON.stringify({
+        hook_event_name: "UserPromptSubmit",
+        prompt: "x".repeat(1024 * 1024),
+      }),
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("");
+    expect(readState()).toEqual(state);
   });
 
   it("exits 0 silently on malformed input or unreadable snapshots", async () => {
