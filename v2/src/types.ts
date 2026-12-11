@@ -1378,6 +1378,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: source session of the handoff that created this one; set at placeholder write. */
+  handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1642,6 +1644,7 @@ export interface SessionView extends Omit<
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1724,6 +1727,7 @@ export type DashboardOmittedField =
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"

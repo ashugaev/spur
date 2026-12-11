@@ -1854,6 +1854,7 @@ type PreparedHandoff = {
     closeoutOwnerTransfer: boolean;
     validatedLaunchSelection: AgentLaunchSelection;
     receiptToken: symbol;
+    handoffSourceId: string;
     inheritedTodo?: HandoffTodoItem[];
   };
 };
@@ -3781,6 +3782,8 @@ interface SessionSpawnOptions {
   receiptToken?: symbol;
   /** Handoff only: source ToDo items written into the successor ledger before launch. */
   inheritedTodo?: HandoffTodoItem[];
+  /** Handoff only: the source session, recorded on the placeholder. */
+  handoffSourceId?: string;
   /** HTTP accepts a spawning identity when admission must wait. */
   acceptQueued?: boolean;
   /** Set by source adapters, never from the HTTP body. */
@@ -15290,10 +15293,12 @@ export class SessionService {
           if (persisted.status === "missing") continue;
         }
         drifted += 1;
+        // A never-launched handoff successor is not restored: the source still owns the items.
         if (
-          reconciled.session.status === "stopped" ||
-          (reconciled.session.errorSource === "inferred_runtime_exit" &&
-            !reconciled.session.serverErrorAt)
+          (reconciled.session.status === "stopped" ||
+            (reconciled.session.errorSource === "inferred_runtime_exit" &&
+              !reconciled.session.serverErrorAt)) &&
+          !(this.isUnlaunchedSpawn(current) && current.handoffSourceId !== undefined)
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
         }
@@ -16440,6 +16445,7 @@ export class SessionService {
         ...(restrictWrites ? { restrictWrites: true } : {}),
         closeoutOwner,
         ...(options?.prAlertOwnerTransfer ? { prAlertTransfer: options.prAlertOwnerTransfer } : {}),
+        ...(options?.handoffSourceId ? { handoffSourceId: options.handoffSourceId } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
         prompt,
@@ -28837,6 +28843,14 @@ export class SessionService {
     }
   }
 
+  // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
+  // it may own live work, so it keeps its copies and stays restorable after boot.
+  private isUnlaunchedSpawn(record: SessionRecord): boolean {
+    return (
+      record.status === "spawning" && !record.agentLaunchId && !this.spawnsInFlight.has(record.id)
+    );
+  }
+
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -28873,15 +28887,7 @@ export class SessionService {
   // nothing else writes a spawning record's ledger, so no lifecycle lock is needed.
   private rollbackUnlaunchedHandoffCopies(sessions: readonly SessionRecord[]): void {
     for (const successor of sessions) {
-      // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
-      // it may own live work, so it keeps its copies (a restorable stopped session after boot).
-      if (
-        successor.status !== "spawning" ||
-        successor.agentLaunchId ||
-        this.spawnsInFlight.has(successor.id)
-      ) {
-        continue;
-      }
+      if (!this.isUnlaunchedSpawn(successor)) continue;
       try {
         this.neutralizeUnlaunchedHandoffCopies(successor);
       } catch (error) {
@@ -29175,6 +29181,7 @@ export class SessionService {
           ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
           validatedLaunchSelection: launchSelection,
           receiptToken,
+          handoffSourceId: session.id,
           ...(inheritedTodo.length > 0 ? { inheritedTodo } : {}),
         },
       };
@@ -33042,6 +33049,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -33540,6 +33548,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
