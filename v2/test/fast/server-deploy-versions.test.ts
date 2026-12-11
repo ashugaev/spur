@@ -677,7 +677,6 @@ vi.mock("node:http", async (importOriginal) => {
     Response extends typeof HttpModule.ServerResponse<InstanceType<Request>> =
       typeof HttpModule.ServerResponse,
   >(
-    this: unknown,
     requestListener?: HttpModule.RequestListener<Request, Response>,
   ): HttpModule.Server<Request, Response>;
   function createServer<
@@ -685,7 +684,6 @@ vi.mock("node:http", async (importOriginal) => {
     Response extends typeof HttpModule.ServerResponse<InstanceType<Request>> =
       typeof HttpModule.ServerResponse,
   >(
-    this: unknown,
     options: HttpModule.ServerOptions<Request, Response>,
     requestListener?: HttpModule.RequestListener<Request, Response>,
   ): HttpModule.Server<Request, Response>;
@@ -694,26 +692,16 @@ vi.mock("node:http", async (importOriginal) => {
     Response extends typeof HttpModule.ServerResponse<InstanceType<Request>> =
       typeof HttpModule.ServerResponse,
   >(
-    this: unknown,
-    ...args:
-      | [requestListener?: HttpModule.RequestListener<Request, Response>]
-      | [
-          options: HttpModule.ServerOptions<Request, Response>,
-          requestListener?: HttpModule.RequestListener<Request, Response>,
-        ]
+    optionsOrListener?:
+      | HttpModule.ServerOptions<Request, Response>
+      | HttpModule.RequestListener<Request, Response>,
+    requestListener?: HttpModule.RequestListener<Request, Response>,
   ): HttpModule.Server<Request, Response> {
-    const forward = actual.createServer.bind(this);
     let server: HttpModule.Server<Request, Response>;
-    if (args.length === 0) {
-      server = forward<Request, Response>();
-    } else if (args.length === 1) {
-      const first = args[0];
-      server =
-        typeof first === "function" || first === undefined
-          ? forward<Request, Response>(first)
-          : forward<Request, Response>(first);
+    if (typeof optionsOrListener === "function" || optionsOrListener === undefined) {
+      server = actual.createServer<Request, Response>(optionsOrListener);
     } else {
-      server = forward<Request, Response>(args[0], args[1]);
+      server = actual.createServer<Request, Response>(optionsOrListener, requestListener);
     }
     const capture = httpCapture.active;
     if (capture) {
@@ -738,7 +726,7 @@ vi.mock("node:http", async (importOriginal) => {
         forbidden: 0,
       };
       const isCallback = (value: unknown): value is () => void => typeof value === "function";
-      function listen(
+      const listen = function (
         this: HttpModule.Server<Request, Response>,
         ...listenArgs: readonly unknown[]
       ): HttpModule.Server<Request, Response> {
@@ -786,7 +774,7 @@ vi.mock("node:http", async (importOriginal) => {
           throw new Error("HTTP fixture listen changed server identity");
         }
         return listening;
-      }
+      };
       bind.value = listen;
       const close: typeof server.close = function (
         this: HttpModule.Server<Request, Response>,
@@ -827,7 +815,7 @@ async function startFixture(
   occupied: { squatter: Server; port: number } | null = null,
 ) {
   if (httpCapture.active !== null) throw new Error("Nested HTTP fixture capture");
-  const window: NonNullable<typeof httpCapture.active> = {
+  const window: NonNullable<(typeof httpCapture)["active"]> = {
     servers: [],
     binds: [],
     service: null,
