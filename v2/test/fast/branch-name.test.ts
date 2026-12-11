@@ -73,6 +73,8 @@ describe("normalizeBranchName", () => {
     ["a~b^c", "a-b-c"],
     [`feat${String.fromCharCode(9)}b`, "feat-b"],
     ["?*:", ""],
+    [`?${String.fromCharCode(160)}ab`, "ab"],
+    ["- ab", "ab"],
     ["-x", "x"],
     ["@", ""],
     ["HEAD", ""],
