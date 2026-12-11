@@ -16232,6 +16232,10 @@ export class SessionService {
         throw new Error("branch must be a non-empty string when provided");
       }
 
+      // An explicit branch that cleans to empty behaves like an omitted one.
+      const explicitBranch = request.branch
+        ? resolveExplicitBranch(request.branch, project.branchNaming)
+        : undefined;
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
@@ -16246,10 +16250,10 @@ export class SessionService {
           this.config.models.codexHome,
         ));
       resolvedModel = launchSelection.model;
-      if (request.branch && !reuseCtx) {
+      if (explicitBranch && !reuseCtx) {
         await resolveSpawnBranch({
           repoPath: project.path,
-          requestBranch: request.branch,
+          requestBranch: explicitBranch,
           requestBranchSource: "explicit",
           worktree,
           fallbackBranch: "",
@@ -16277,16 +16281,16 @@ export class SessionService {
       this.consumeSpawnAdmission(admissionReservation);
       if (
         request.preflightBatchId ||
-        (!reuseCtx && !request.branch && worktree && project.preflight && prompt)
+        (!reuseCtx && !explicitBranch && worktree && project.preflight && prompt)
       ) {
         preflightBatchId = await this.preflightUsageStore.resolve(
           request.project,
           request.preflightBatchId,
         );
       }
-      let effectiveBranch = request.branch;
+      let effectiveBranch = explicitBranch;
       let effectiveBranchSource: Extract<BranchSource, "explicit" | "preflight"> | undefined =
-        request.branch ? "explicit" : undefined;
+        explicitBranch ? "explicit" : undefined;
       if (!reuseCtx && !effectiveBranch && worktree && project.preflight && prompt) {
         stage = "preflight";
         if (!preflightBatchId) throw new Error("missing pre-flight batch");
@@ -17846,7 +17850,10 @@ export class SessionService {
       ) {
         throw new Error("branch must be a non-empty string when provided");
       }
-      explicitBranch = request.branch?.trim() || undefined;
+      // An explicit branch that cleans to empty behaves like an omitted one.
+      explicitBranch = request.branch
+        ? resolveExplicitBranch(request.branch, project.branchNaming)
+        : undefined;
 
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
@@ -17862,10 +17869,10 @@ export class SessionService {
           this.config.models.codexHome,
         ));
       resolvedModel = launchSelection.model;
-      if (worktree && request.branch && !reuseCtx) {
+      if (worktree && explicitBranch && !reuseCtx) {
         await resolveSpawnBranch({
           repoPath: project.path,
-          requestBranch: request.branch,
+          requestBranch: explicitBranch,
           requestBranchSource: "explicit",
           worktree,
           fallbackBranch: "",
@@ -17896,8 +17903,8 @@ export class SessionService {
         stage = "branch.resolve";
         resolvedBranch = await resolveSpawnBranch({
           repoPath: project.path,
-          requestBranch: request.branch,
-          ...(request.branch ? { requestBranchSource: "explicit" as const } : {}),
+          requestBranch: explicitBranch,
+          ...(explicitBranch ? { requestBranchSource: "explicit" as const } : {}),
           worktree,
           fallbackBranch: sessionId,
           project,
@@ -18217,9 +18224,11 @@ export class SessionService {
       let preflightBranch: string | undefined;
       let preflightAttempts: number | undefined;
       if (!resolvedBranch) {
-        let effectiveBranch = request.branch;
+        let effectiveBranch = request.branch
+          ? resolveExplicitBranch(request.branch, project.branchNaming)
+          : undefined;
         let effectiveBranchSource: Extract<BranchSource, "explicit" | "preflight"> | undefined =
-          request.branch ? "explicit" : undefined;
+          effectiveBranch ? "explicit" : undefined;
         if (!effectiveBranch && prepared.worktree && project.preflight && prompt) {
           const preflight = await runSpawnPreflightForSpawn({
             agent,

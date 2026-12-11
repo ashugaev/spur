@@ -7175,6 +7175,32 @@ describe("SessionService", () => {
     },
   );
 
+  it.each(["spawn", "background"] as const)(
+    "runs preflight when an explicit branch cleans to empty (%s path)",
+    async (path) => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        projects: {
+          api: { ...baseConfig().projects.api, preflight: { prompt: "Choose a branch" } },
+        },
+      });
+      runSpawnPreflightMock.mockResolvedValueOnce({ branch: "feature/from-preflight" });
+      const sessions = createSessionStore();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      const request = { project: "api", prompt: "hello", branch: "HEAD" };
+      const result =
+        path === "spawn" ? await service.spawn(request) : await service.spawnInBackground(request);
+      await vi.waitFor(() => expect(sessions.get(result.id)?.status).toBe("running"));
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get(result.id)).toMatchObject({
+        branch: "feature/from-preflight",
+        branchSource: "preflight",
+      });
+      service.dispose();
+    },
+  );
+
   it("rejects an unavailable explicit OpenCode model before preparing a background spawn", async () => {
     validateOpenCodeModelMock.mockRejectedValueOnce(
       new Error('OpenCode model "openai/missing" is not available'),
