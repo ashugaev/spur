@@ -434,6 +434,37 @@ describe("session slots", () => {
     expect(bad.stderr).toContain("Usage: spur-snapshot");
   });
 
+  it("self-destruct helper takes no arguments and never forwards --help", async () => {
+    const dataDir = await createTempDir("spur-slots-fast-");
+    tempDirs.push(dataDir);
+    const toolDir = ensureSessionSlotTool({
+      dataDir,
+      sessionId: "api-1",
+      configPath: "/tmp/spur.yaml",
+    });
+    const wrapper = join(toolDir, SELF_DESTRUCT_TOOL_NAME);
+    writeFileSync(join(toolDir, "spur"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', {
+      mode: 0o755,
+    });
+    for (const flag of ["--help", "-h"]) {
+      const help = spawnSync(wrapper, [flag], { encoding: "utf8" });
+      expect(help.status).toBe(0);
+      expect(help.stdout).toContain("Usage: spur-self-destruct");
+      expect(help.stdout).not.toContain("self-destruct\napi-1");
+    }
+    for (const bad of [["--force"], ["extra"], ["--help", "extra"]]) {
+      const res = spawnSync(wrapper, bad, { encoding: "utf8" });
+      expect(res.status).toBe(2);
+      expect(res.stderr).toContain("Usage: spur-self-destruct");
+      expect(res.stdout).toBe("");
+    }
+    expect(execFileSync(wrapper, [], { encoding: "utf8" }).trim().split("\n")).toEqual([
+      "self-destruct",
+      "api-1",
+      "--json",
+    ]);
+  });
+
   it("rewrites tool wrappers atomically via rename", async () => {
     const dataDir = await createTempDir("spur-slots-fast-");
     tempDirs.push(dataDir);
