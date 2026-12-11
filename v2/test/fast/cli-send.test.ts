@@ -150,6 +150,23 @@ describe("send CLI", () => {
     expect(outputText()).not.toContain("Retry/Dismiss");
   });
 
+  it("prints the launch hold age and needs_input past the ceiling", async () => {
+    const overdueAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    postJsonMock.mockResolvedValue(
+      baseSession({
+        state: "needs_input",
+        queuedMessages: { messages: ["hello"], awaitingPrompt: true },
+        submitUnconfirmedAt: overdueAt,
+      }),
+    );
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    expect(outputText()).toContain(
+      `Held behind the unconfirmed launch prompt sent at ${overdueAt}, unconfirmed for 11 min; the session shows needs_input; press Submit prompt in the web view to submit it.`,
+    );
+  });
+
   it("treats a typed marker from an older send as a launch hold", async () => {
     postJsonMock.mockResolvedValue(
       baseSession({

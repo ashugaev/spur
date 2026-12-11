@@ -156,7 +156,7 @@ class QualityHostLock(unittest.TestCase):
     def live(self, pid):
         try:
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False
 
     def test_retains_waiter_status_and_inode(self):

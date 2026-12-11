@@ -103,6 +103,7 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
+  overdueLaunchHoldMinutes,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
@@ -439,10 +440,14 @@ function submitHoldLine(session: SessionView): string | undefined {
   if (!heldAt) {
     return undefined;
   }
+  const overdueMinutes =
+    session.state === "needs_input" ? overdueLaunchHoldMinutes(session, Date.now()) : undefined;
   const hold =
     session.queuedMessageTyped?.typedAt === heldAt
       ? `Held behind an unconfirmed message typed at ${heldAt}`
-      : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+      : overdueMinutes !== undefined
+        ? `Held behind the unconfirmed launch prompt sent at ${heldAt}, unconfirmed for ${overdueMinutes} min; the session shows needs_input`
+        : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
   return session.runtimeAlive
     ? `${hold}; press Submit prompt in the web view to submit it.`
     : `${hold}.`;

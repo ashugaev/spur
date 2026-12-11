@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NeedsInputDialog } from "@/components/NeedsInputDialog";
 import type { DashboardSession, SessionRequest } from "@/lib/types";
@@ -87,7 +87,8 @@ describe("request image lightbox focus", () => {
       { timeout: 15_000 },
     );
     expect(viewer).toHaveAttribute("aria-modal", "true");
-    expect(viewer).toHaveFocus();
+    // findBy resolves on the commit; the focus effect can run after it.
+    await waitFor(() => expect(viewer).toHaveFocus());
 
     const inside = Array.from(
       viewer.querySelectorAll<HTMLElement>("button:not([disabled]), [href]"),
