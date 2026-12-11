@@ -7329,6 +7329,21 @@ describe("SessionService", () => {
       },
     );
 
+    it.each(["spawn", "spawnInBackground"] as const)(
+      "%s inherits the shared checkout when an explicit branch cleans to empty",
+      async (path) => {
+        const sessions = seedWorkspace({ branch: "Feature-Foo" });
+        reserveNextSessionIdMock.mockResolvedValueOnce("api-3").mockResolvedValueOnce("api-4");
+        const service = await newService();
+
+        await reuseSpawn(service, path, { branch: "HEAD" });
+        expect(sessions.get("api-3")?.branch).toBe("Feature-Foo");
+
+        await reuseSpawn(service, path, { branch: "Feature Foo" });
+        expect(sessions.get("api-4")?.branch).toBe("Feature-Foo");
+      },
+    );
+
     it.each([
       ["completed", {}],
       ["killed", {}],

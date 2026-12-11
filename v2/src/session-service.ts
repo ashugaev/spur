@@ -3996,6 +3996,19 @@ function resolveExplicitBranch(
   return normalizeBranchName(trimmed) || undefined;
 }
 
+// Resolve request.branch once at the spawn boundary so workspace reuse,
+// preflight gates and branch resolution all see the cleaned value; a branch
+// that cleans to empty is dropped and behaves like an omitted one.
+function withResolvedExplicitBranch(
+  request: SpawnSessionRequest,
+  branchNaming: ProjectBranchNamingConfig | undefined,
+): SpawnSessionRequest {
+  if (!request.branch) return request;
+  const { branch: requestBranch, ...rest } = request;
+  const branch = resolveExplicitBranch(requestBranch, branchNaming);
+  return branch ? { ...rest, branch } : rest;
+}
+
 async function resolveQuotaFallbackBranch(
   repoPath: string,
   sessionId: string,
@@ -16232,10 +16245,7 @@ export class SessionService {
         throw new Error("branch must be a non-empty string when provided");
       }
 
-      // An explicit branch that cleans to empty behaves like an omitted one.
-      const explicitBranch = request.branch
-        ? resolveExplicitBranch(request.branch, project.branchNaming)
-        : undefined;
+      request = withResolvedExplicitBranch(request, project.branchNaming);
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
@@ -16250,10 +16260,10 @@ export class SessionService {
           this.config.models.codexHome,
         ));
       resolvedModel = launchSelection.model;
-      if (explicitBranch && !reuseCtx) {
+      if (request.branch && !reuseCtx) {
         await resolveSpawnBranch({
           repoPath: project.path,
-          requestBranch: explicitBranch,
+          requestBranch: request.branch,
           requestBranchSource: "explicit",
           worktree,
           fallbackBranch: "",
@@ -16281,16 +16291,16 @@ export class SessionService {
       this.consumeSpawnAdmission(admissionReservation);
       if (
         request.preflightBatchId ||
-        (!reuseCtx && !explicitBranch && worktree && project.preflight && prompt)
+        (!reuseCtx && !request.branch && worktree && project.preflight && prompt)
       ) {
         preflightBatchId = await this.preflightUsageStore.resolve(
           request.project,
           request.preflightBatchId,
         );
       }
-      let effectiveBranch = explicitBranch;
+      let effectiveBranch = request.branch;
       let effectiveBranchSource: Extract<BranchSource, "explicit" | "preflight"> | undefined =
-        explicitBranch ? "explicit" : undefined;
+        request.branch ? "explicit" : undefined;
       if (!reuseCtx && !effectiveBranch && worktree && project.preflight && prompt) {
         stage = "preflight";
         if (!preflightBatchId) throw new Error("missing pre-flight batch");
@@ -17834,7 +17844,6 @@ export class SessionService {
     let launchSelection: AgentLaunchSelection;
     let authRegistration: AuthRegistration | undefined;
     let resolvedBranch: ResolvedSpawnBranch | undefined;
-    let explicitBranch: string | undefined;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -17850,10 +17859,7 @@ export class SessionService {
       ) {
         throw new Error("branch must be a non-empty string when provided");
       }
-      // An explicit branch that cleans to empty behaves like an omitted one.
-      explicitBranch = request.branch
-        ? resolveExplicitBranch(request.branch, project.branchNaming)
-        : undefined;
+      request = withResolvedExplicitBranch(request, project.branchNaming);
 
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
@@ -17869,10 +17875,10 @@ export class SessionService {
           this.config.models.codexHome,
         ));
       resolvedModel = launchSelection.model;
-      if (worktree && explicitBranch && !reuseCtx) {
+      if (worktree && request.branch && !reuseCtx) {
         await resolveSpawnBranch({
           repoPath: project.path,
-          requestBranch: explicitBranch,
+          requestBranch: request.branch,
           requestBranchSource: "explicit",
           worktree,
           fallbackBranch: "",
@@ -17903,17 +17909,17 @@ export class SessionService {
         stage = "branch.resolve";
         resolvedBranch = await resolveSpawnBranch({
           repoPath: project.path,
-          requestBranch: explicitBranch,
-          ...(explicitBranch ? { requestBranchSource: "explicit" as const } : {}),
+          requestBranch: request.branch,
+          ...(request.branch ? { requestBranchSource: "explicit" as const } : {}),
           worktree,
           fallbackBranch: sessionId,
           project,
         });
       }
       createdAt = nowIso();
-      const placeholderBranch = resolvedBranch?.branch ?? explicitBranch ?? sessionId;
+      const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
       const placeholderBranchSource =
-        resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+        resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
       const placeholderWorktreePath = reuseCtx
         ? reuseCtx.workspacePath
         : worktree
@@ -18118,7 +18124,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
         });
         const erroredBranchSource =
-          resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+          resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
         const failedRecord: SessionRecord = {
           id: sessionId,
           project: request.project,
@@ -18131,7 +18137,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
-          branch: resolvedBranch?.branch ?? explicitBranch ?? sessionId,
+          branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
           ...(erroredBranchSource ? { branchSource: erroredBranchSource } : {}),
           worktree,
           worktreePath: reuseCtx
@@ -18224,11 +18230,9 @@ export class SessionService {
       let preflightBranch: string | undefined;
       let preflightAttempts: number | undefined;
       if (!resolvedBranch) {
-        let effectiveBranch = request.branch
-          ? resolveExplicitBranch(request.branch, project.branchNaming)
-          : undefined;
+        let effectiveBranch = request.branch;
         let effectiveBranchSource: Extract<BranchSource, "explicit" | "preflight"> | undefined =
-          effectiveBranch ? "explicit" : undefined;
+          request.branch ? "explicit" : undefined;
         if (!effectiveBranch && prepared.worktree && project.preflight && prompt) {
           const preflight = await runSpawnPreflightForSpawn({
             agent,
