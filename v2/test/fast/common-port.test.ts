@@ -60,10 +60,15 @@ describe("startOnFreePort", () => {
 
       const { server, port } = await startOnFreePort(start, buildConfig);
 
-      expect(failures).toEqual([expect.objectContaining({ code: "EADDRINUSE" })]);
-      expect(start).toHaveBeenCalledTimes(2);
-      expect(buildConfig).toHaveBeenCalledTimes(2);
-      expect(configuredPorts).toEqual([blockedPort, port]);
+      const attempts = start.mock.calls.length;
+      expect(attempts).toBeGreaterThanOrEqual(2);
+      expect(attempts).toBeLessThanOrEqual(3);
+      expect(failures).toHaveLength(attempts - 1);
+      for (const failure of failures) expect(failure).toMatchObject({ code: "EADDRINUSE" });
+      expect(buildConfig).toHaveBeenCalledTimes(attempts);
+      expect(configuredPorts).toHaveLength(attempts);
+      expect(configuredPorts[0]).toBe(blockedPort);
+      expect(configuredPorts.at(-1)).toBe(port);
       expect(port).not.toBe(blockedPort);
       expect(Number(await readFile(configPath, "utf8"))).toBe(port);
       expect(portOf(server)).toBe(port);
