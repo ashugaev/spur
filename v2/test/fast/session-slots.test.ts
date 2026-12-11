@@ -1496,7 +1496,10 @@ describe("snapshot hook tool", () => {
     expect(runHook(toolDir, { hook_event_name: "Stop" })).toBe("");
     expect(runHook(toolDir, { hook_event_name: "PostToolUse", tool_name: "Edit" })).toBe("");
     const result = spawnSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
-      input: JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "x".repeat(1024 * 1024) }),
+      input: JSON.stringify({
+        hook_event_name: "UserPromptSubmit",
+        prompt: "x".repeat(1024 * 1024),
+      }),
       encoding: "utf8",
       timeout: 5_000,
     });
