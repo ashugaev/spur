@@ -12288,6 +12288,35 @@ describe("SessionService", () => {
     );
   });
 
+  it("runs request spawn steps when the project has no default steps (isolated config)", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          spawn: {},
+        },
+      },
+    });
+    const { SessionService } = await loadSessionServiceModule();
+    createSessionStore();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "ship the task",
+      steps: ["review"],
+    });
+
+    expect(result.pipeline).toMatchObject({ steps: ["review"] });
+    expect(sendMessageToTmuxMock).toHaveBeenNthCalledWith(
+      1,
+      "api-1",
+      expect.stringContaining("[Spur step 1/1: review]"),
+      { agent: "claude" },
+    );
+  });
+
   it("disables request spawn steps in plan mode and sends the planning prompt", async () => {
     const { SessionService } = await loadSessionServiceModule();
     createSessionStore();
