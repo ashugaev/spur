@@ -267,7 +267,9 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parse as parseYaml } from "yaml";
 import { resolveBootstrapConfigReferencePath } from "../../src/bootstrap-prompt.js";
+import { buildIsolatedProjectConfig } from "../../src/isolated-project-config.js";
 import { readPrAlertOwnership, writeWorkspaceState } from "../../src/workspace-store.js";
 import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
@@ -12288,16 +12290,40 @@ describe("SessionService", () => {
     );
   });
 
-  it("runs request spawn steps when the project has no default steps (isolated config)", async () => {
-    loadConfigMock.mockReturnValue({
+  function isolatedApiSpawnConfig(): ReturnType<typeof baseConfig> {
+    const isolated = parseYaml(
+      buildIsolatedProjectConfig(
+        "projects:\n  api:\n    path: /tmp/api\n    spawn:\n      steps: [research, test]\n",
+        "/tmp/not-the-api-repo",
+      ),
+    ) as { projects: { api: { spawn?: Record<string, unknown> } } };
+    return {
       ...baseConfig(),
       projects: {
         api: {
           ...baseConfig().projects.api,
-          spawn: {},
+          spawn: isolated.projects.api.spawn,
         },
       },
-    });
+    } as ReturnType<typeof baseConfig>;
+  }
+
+  it("sends a prompt-only spawn without a pipeline when the isolated config dropped default spawn steps", async () => {
+    loadConfigMock.mockReturnValue(isolatedApiSpawnConfig());
+    const { SessionService } = await loadSessionServiceModule();
+    createSessionStore();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({ project: "api", prompt: "ship the task" });
+
+    expect(result.pipeline).toBeUndefined();
+    const firstMessage = String(sendMessageToTmuxMock.mock.calls[0]?.[1]);
+    expect(firstMessage).toContain("ship the task");
+    expect(firstMessage).not.toContain("[Spur step");
+  });
+
+  it("runs request spawn steps when the project has no default steps (isolated config)", async () => {
+    loadConfigMock.mockReturnValue(isolatedApiSpawnConfig());
     const { SessionService } = await loadSessionServiceModule();
     createSessionStore();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
