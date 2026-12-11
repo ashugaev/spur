@@ -46898,9 +46898,63 @@ describe("SessionService", () => {
       projectId: "api",
       sessionId: "api-1",
       defaultBranch: "main",
-      branch: "feature-foo",
+      branch: "Feature-Foo",
       symlinks: [".env"],
     });
+  });
+
+  it("keeps the case and punctuation of an explicit worktree branch without branchNaming", async () => {
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "hello",
+      branch: "claude-PROJ_5542",
+    });
+
+    expect(createWorktreeMock).toHaveBeenCalledWith({
+      repoPath: "/repo/api",
+      worktreeBaseDir: "/tmp/spur-worktrees",
+      projectId: "api",
+      sessionId: "api-1",
+      defaultBranch: "main",
+      branch: "claude-PROJ_5542",
+      symlinks: [".env"],
+    });
+    expect(result.branchSource).toBe("explicit");
+  });
+
+  it("keeps a preflight-style uppercase branch that matches a case-sensitive branchNaming", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          branchNaming: { regex: "^claude-[A-Z]+-\\d+$" },
+        },
+      },
+    });
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "hello",
+      branch: "claude-PROJ-5542",
+    });
+
+    expect(createWorktreeMock).toHaveBeenCalledWith({
+      repoPath: "/repo/api",
+      worktreeBaseDir: "/tmp/spur-worktrees",
+      projectId: "api",
+      sessionId: "api-1",
+      defaultBranch: "main",
+      branch: "claude-PROJ-5542",
+      symlinks: [".env"],
+    });
+    expect(result.branch).toBe("claude-PROJ-5542");
+    expect(result.branchSource).toBe("explicit");
   });
 
   it("rejects implicit fallback worktree branches that do not match project branch naming", async () => {
