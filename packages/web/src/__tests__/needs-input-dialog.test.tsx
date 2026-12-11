@@ -186,7 +186,10 @@ describe("NeedsInputDialog questions", () => {
     release();
     expect(await within(dialog).findByText("3 of 3")).toBeInTheDocument();
     expect(onAnswered).toHaveBeenCalledOnce();
-    expect(within(dialog).getByRole("checkbox", { name: /Task/ })).toHaveFocus();
+    // findBy resolves on the commit; the focus effect can run after it.
+    await waitFor(() =>
+      expect(within(dialog).getByRole("checkbox", { name: /Task/ })).toHaveFocus(),
+    );
   });
 
   it("failed send keeps the choice and Retry resends without a toast", async () => {
@@ -265,7 +268,9 @@ describe("NeedsInputDialog questions", () => {
     expect(answers).toHaveTextContent("Tabs in pane bar");
     expect(answers).toHaveTextContent("Task, Outputs");
     expect(within(answers).getAllByText("Answered earlier")).toHaveLength(2);
-    expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus();
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus(),
+    );
     expect(within(dialog).getByRole("button", { name: "Close dialog" })).toBeInTheDocument();
   });
 
@@ -394,7 +399,7 @@ describe("NeedsInputDialog questions", () => {
     ).not.toBeInTheDocument();
     expect(onAnswered).toHaveBeenCalledOnce();
     const close = within(dialog).getByRole("button", { name: "Close" });
-    expect(close).toHaveFocus();
+    await waitFor(() => expect(close).toHaveFocus());
     fireEvent.click(close);
     expect(onClose).toHaveBeenCalledOnce();
     expect(bodies).toHaveLength(1);
