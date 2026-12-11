@@ -62576,6 +62576,66 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it("reboot restore skips an unlaunched handoff successor and leaves the source items open", async () => {
+        const { service: seeder, sessions } = await seedCrashWindow("spawning");
+        seeder.dispose();
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+        });
+        const service = await createDisposedSessionService();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+
+        const pending = service.reconcileStoppedSessions();
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await pending;
+        await service.restoreRebootedSessions(result.driftedSessions);
+
+        expect(result.scanned).toBe(1);
+        expect(result.drifted).toBe(1);
+        expect(result.driftedSessions).toEqual([]);
+        expect(restoreSpy).not.toHaveBeenCalled();
+        expect(sessions.get("api-2")).toMatchObject({
+          status: "stopped",
+          stopReason: "runtime_lost",
+        });
+        expect((await service.readTodo("api-1")).items.map((item) => item.status)).toEqual([
+          "open",
+          "held",
+        ]);
+        service.dispose();
+      });
+
+      it("reboot restore still relaunches a handoff successor that began its launch", async () => {
+        const { service: seeder, sessions } = await seedCrashWindow(
+          "spawning",
+          { status: "stopped", stopReason: "manual_pause" },
+          { agentLaunchId: "launch-1" },
+        );
+        seeder.dispose();
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+        });
+        const service = await createDisposedSessionService();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+
+        const pending = service.reconcileStoppedSessions();
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await pending;
+        await service.restoreRebootedSessions(result.driftedSessions);
+
+        expect(result.driftedSessions).toEqual([{ id: "api-2", project: "api" }]);
+        expect(restoreSpy).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledWith("api-2");
+        expect(sessions.get("api-2")).toMatchObject({ status: "stopped" });
+        service.dispose();
+      });
+
       it("recovery re-reads a successor killed while it waited for the lock", async () => {
         const { service, sessions } = await seedCrashWindow();
         const internals = service as unknown as {

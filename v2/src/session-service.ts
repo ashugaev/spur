@@ -15290,10 +15290,12 @@ export class SessionService {
           if (persisted.status === "missing") continue;
         }
         drifted += 1;
+        // A never-launched handoff successor is not restored: the source still owns the items.
         if (
-          reconciled.session.status === "stopped" ||
-          (reconciled.session.errorSource === "inferred_runtime_exit" &&
-            !reconciled.session.serverErrorAt)
+          (reconciled.session.status === "stopped" ||
+            (reconciled.session.errorSource === "inferred_runtime_exit" &&
+              !reconciled.session.serverErrorAt)) &&
+          !(this.isUnlaunchedSpawn(current) && this.holdsHandoffCopies(current.id))
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
         }
@@ -28837,6 +28839,27 @@ export class SessionService {
     }
   }
 
+  // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
+  // it may own live work, so it keeps its copies and stays restorable after boot.
+  private isUnlaunchedSpawn(record: SessionRecord): boolean {
+    return (
+      record.status === "spawning" && !record.agentLaunchId && !this.spawnsInFlight.has(record.id)
+    );
+  }
+
+  private holdsHandoffCopies(sessionId: string): boolean {
+    try {
+      return (
+        readTodoIfPresent(this.config.dataDir, sessionId)?.items.some(
+          (item) => item.handoffFrom !== undefined,
+        ) ?? false
+      );
+    } catch (error) {
+      if (error instanceof TodoLedgerCorruptError) return false;
+      throw error;
+    }
+  }
+
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -28873,15 +28896,7 @@ export class SessionService {
   // nothing else writes a spawning record's ledger, so no lifecycle lock is needed.
   private rollbackUnlaunchedHandoffCopies(sessions: readonly SessionRecord[]): void {
     for (const successor of sessions) {
-      // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
-      // it may own live work, so it keeps its copies (a restorable stopped session after boot).
-      if (
-        successor.status !== "spawning" ||
-        successor.agentLaunchId ||
-        this.spawnsInFlight.has(successor.id)
-      ) {
-        continue;
-      }
+      if (!this.isUnlaunchedSpawn(successor)) continue;
       try {
         this.neutralizeUnlaunchedHandoffCopies(successor);
       } catch (error) {
