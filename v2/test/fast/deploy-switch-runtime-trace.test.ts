@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { createServer, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { EventEmitter } from "node:events";
@@ -10,7 +10,7 @@ import type * as ChildProcess from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { __resetReleasesCacheForTest } from "../../src/releases-cache.js";
-import { findFreePort, listenOnHostPort, startOnFreePort } from "../helpers/common.js";
+import { listenOnHostPort, startOnFreePort } from "../helpers/common.js";
 
 const CURRENT_VERSION = "0.2.0";
 const RECONNECT_DELAY_MS = 1_000;
@@ -106,6 +106,7 @@ async function setupConfig(port: number): Promise<string> {
       "server:",
       "  host: 127.0.0.1",
       `  port: ${port}`,
+      `tmux: {socketName: ${basename(root)}}`,
       `dataDir: ${dataDir}`,
       `worktreeDir: ${worktreeDir}`,
       "projects:",
@@ -117,10 +118,10 @@ async function setupConfig(port: number): Promise<string> {
   return configPath;
 }
 
-async function startTraceWsServer(
-  port: number,
+async function bindTraceWsServer(
   trace: DeploySwitchRuntimeTrace,
-): Promise<StoppableServer> {
+  port = 0,
+): Promise<{ server: StoppableServer; port: number }> {
   const sockets = new Set<Duplex>();
   const server = createServer();
   server.on("upgrade", (request, socket) => {
@@ -147,13 +148,18 @@ async function startTraceWsServer(
     socket.once("close", () => sockets.delete(socket));
   });
   await listenOnHostPort(server, port, "127.0.0.1");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing WebSocket listener port");
   traceEvent(trace, { kind: "ws.server.up" });
   return {
-    stop: async () => {
-      for (const socket of sockets) socket.destroy();
-      sockets.clear();
-      await closeHttpServer(server);
-      traceEvent(trace, { kind: "ws.server.down" });
+    port: address.port,
+    server: {
+      stop: async () => {
+        for (const socket of sockets) socket.destroy();
+        sockets.clear();
+        await closeHttpServer(server);
+        traceEvent(trace, { kind: "ws.server.down" });
+      },
     },
   };
 }
@@ -163,14 +169,6 @@ async function closeHttpServer(server: HttpServer): Promise<void> {
   await new Promise<void>((resolve) => {
     server.close(() => resolve());
   });
-}
-
-async function bindTraceWsServer(
-  trace: DeploySwitchRuntimeTrace,
-  preferredPort?: number,
-): Promise<{ server: StoppableServer; port: number }> {
-  const port = preferredPort ?? (await findFreePort());
-  return { server: await startTraceWsServer(port, trace), port };
 }
 
 function startTraceWsClient(port: number, trace: DeploySwitchRuntimeTrace): { stop(): void } {
