@@ -185,8 +185,8 @@ describe("armShutdownBackstop", () => {
   });
 
   it("disposes the server-owned auto-ping timer once", async () => {
-    const dispose = vi.spyOn(AutoPingService.prototype, "dispose");
     const { server } = await startDaemon();
+    const dispose = vi.spyOn(AutoPingService.prototype, "dispose");
 
     await server.stop();
 
