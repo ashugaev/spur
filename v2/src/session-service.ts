@@ -1854,6 +1854,7 @@ type PreparedHandoff = {
     closeoutOwnerTransfer: boolean;
     validatedLaunchSelection: AgentLaunchSelection;
     receiptToken: symbol;
+    handoffSourceId: string;
     inheritedTodo?: HandoffTodoItem[];
   };
 };
@@ -3781,6 +3782,8 @@ interface SessionSpawnOptions {
   receiptToken?: symbol;
   /** Handoff only: source ToDo items written into the successor ledger before launch. */
   inheritedTodo?: HandoffTodoItem[];
+  /** Handoff only: the source session, recorded on the placeholder. */
+  handoffSourceId?: string;
   /** HTTP accepts a spawning identity when admission must wait. */
   acceptQueued?: boolean;
   /** Set by source adapters, never from the HTTP body. */
@@ -15295,7 +15298,7 @@ export class SessionService {
           (reconciled.session.status === "stopped" ||
             (reconciled.session.errorSource === "inferred_runtime_exit" &&
               !reconciled.session.serverErrorAt)) &&
-          !(this.isUnlaunchedSpawn(current) && this.holdsHandoffCopies(current.id))
+          !(this.isUnlaunchedSpawn(current) && current.handoffSourceId !== undefined)
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
         }
@@ -16442,6 +16445,7 @@ export class SessionService {
         ...(restrictWrites ? { restrictWrites: true } : {}),
         closeoutOwner,
         ...(options?.prAlertOwnerTransfer ? { prAlertTransfer: options.prAlertOwnerTransfer } : {}),
+        ...(options?.handoffSourceId ? { handoffSourceId: options.handoffSourceId } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
         prompt,
@@ -28847,19 +28851,6 @@ export class SessionService {
     );
   }
 
-  private holdsHandoffCopies(sessionId: string): boolean {
-    try {
-      return (
-        readTodoIfPresent(this.config.dataDir, sessionId)?.items.some(
-          (item) => item.handoffFrom !== undefined,
-        ) ?? false
-      );
-    } catch (error) {
-      if (error instanceof TodoLedgerCorruptError) return false;
-      throw error;
-    }
-  }
-
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -29190,6 +29181,7 @@ export class SessionService {
           ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
           validatedLaunchSelection: launchSelection,
           receiptToken,
+          handoffSourceId: session.id,
           ...(inheritedTodo.length > 0 ? { inheritedTodo } : {}),
         },
       };
@@ -33057,6 +33049,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -33555,6 +33548,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,

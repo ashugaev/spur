@@ -62310,11 +62310,13 @@ describe("SessionService", () => {
       }
 
       it("moves open and held items to the successor before launch and cancels source items after finalize", async () => {
-        const { service, sourceIds } = await seedHandoff();
+        const { service, sessions, sourceIds } = await seedHandoff();
         const actualTodo = await vi.importActual<typeof todoModule>("../../src/todo.js");
+        let markerAtLaunch: string | undefined;
         let ledgerAtLaunch: TodoProjection | null | undefined;
         sendMessageToTmuxMock.mockImplementation(async (name: string) => {
           if (name === "api-2" && ledgerAtLaunch === undefined) {
+            markerAtLaunch = sessions.get("api-2")?.handoffSourceId;
             ledgerAtLaunch = actualTodo.readTodoIfPresent(TEST_DATA_DIR, "api-2");
           }
         });
@@ -62322,6 +62324,7 @@ describe("SessionService", () => {
         const response = await service.handoff("api-1", { agent: "cursor" });
 
         expect(response.movedTodoItems).toBe(2);
+        expect(markerAtLaunch).toBe("api-1");
         expect(ledgerAtLaunch?.items).toHaveLength(2);
         const successor = await service.readTodo("api-2");
         expect(successor.items.map((item) => [item.text, item.status])).toEqual([
@@ -62577,7 +62580,9 @@ describe("SessionService", () => {
       });
 
       it("reboot restore skips an unlaunched handoff successor and leaves the source items open", async () => {
-        const { service: seeder, sessions } = await seedCrashWindow("spawning");
+        const { service: seeder, sessions } = await seedCrashWindow("spawning", undefined, {
+          handoffSourceId: "api-1",
+        });
         seeder.dispose();
         const config = baseConfig();
         loadConfigMock.mockReturnValue({
@@ -62608,11 +62613,46 @@ describe("SessionService", () => {
         service.dispose();
       });
 
+      it("reboot restore skips an unlaunched handoff successor with no ledger copies", async () => {
+        const { service: seeder, sessions } = await seedHandoff(
+          { status: "stopped", stopReason: "manual_pause" },
+          { items: false },
+        );
+        sessions.set(
+          "api-2",
+          sessionRecord({
+            id: "api-2",
+            workspaceId: "api-1",
+            status: "spawning",
+            worktreePath: "/tmp/spur-worktrees/api/api-1",
+            handoffSourceId: "api-1",
+          }),
+        );
+        seeder.dispose();
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+        });
+        const service = await createDisposedSessionService();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+
+        const pending = service.reconcileStoppedSessions();
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await pending;
+        await service.restoreRebootedSessions(result.driftedSessions);
+
+        expect(result.driftedSessions).toEqual([]);
+        expect(restoreSpy).not.toHaveBeenCalled();
+        service.dispose();
+      });
+
       it("reboot restore still relaunches a handoff successor that began its launch", async () => {
         const { service: seeder, sessions } = await seedCrashWindow(
           "spawning",
           { status: "stopped", stopReason: "manual_pause" },
-          { agentLaunchId: "launch-1" },
+          { agentLaunchId: "launch-1", handoffSourceId: "api-1" },
         );
         seeder.dispose();
         const config = baseConfig();
