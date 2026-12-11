@@ -5,6 +5,13 @@ import type {
   TaskStatusRequest,
   TaskStatusView,
 } from "./types.js";
+import {
+  parseRequestDeclaration,
+  requestAnswerValue,
+  type QuestionRequest,
+  type RequestAnswerValue,
+  type RequestQuestion,
+} from "./session-request.js";
 
 export class TaskStatusError extends Error {
   constructor(
@@ -33,12 +40,96 @@ export function parseTaskStatusRequest(value: unknown): TaskStatusRequest {
     !value.agentLaunchId.trim()
   ) {
     throw new TaskStatusError(
-      "Expected state, nonnegative integer revision and agentLaunchId",
+      'Expected state, nonnegative integer revision and agentLaunchId; retain the revision "$SPUR_STATUS_COMMAND" --json reads at task start',
       400,
       "invalid_task_status",
     );
   }
-  return { state: value.state, revision: value.revision, agentLaunchId: value.agentLaunchId };
+  const request = parseRequestDeclaration(value, (message) => {
+    throw new TaskStatusError(message, 400, "invalid_task_status");
+  });
+  return {
+    state: value.state,
+    revision: value.revision,
+    agentLaunchId: value.agentLaunchId,
+    ...(request
+      ? {
+          questions: request.questions,
+          ...(request.interfaceManifest !== undefined
+            ? { interfaceManifest: request.interfaceManifest }
+            : {}),
+        }
+      : {}),
+  };
+}
+
+function normalizeAnswer(
+  question: RequestQuestion,
+  value: unknown,
+): RequestAnswerValue | undefined {
+  if (!isRecord(value)) return undefined;
+  try {
+    if (value.kind === "text" && typeof value.text === "string" && value.text)
+      return requestAnswerValue(question, {
+        kind: "text",
+        requestId: "",
+        questionIndex: 0,
+        text: value.text,
+      });
+    if (value.kind === "option" && typeof value.value === "string")
+      return requestAnswerValue(question, {
+        kind: "option",
+        requestId: "",
+        questionIndex: 0,
+        value: value.value,
+      });
+    if (
+      value.kind === "options" &&
+      Array.isArray(value.values) &&
+      value.values.length > 0 &&
+      value.values.every((entry) => typeof entry === "string")
+    )
+      return requestAnswerValue(question, {
+        kind: "options",
+        requestId: "",
+        questionIndex: 0,
+        values: value.values,
+      });
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function normalizeQuestionRequest(value: unknown): QuestionRequest | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    !value.id ||
+    typeof value.askedAt !== "string" ||
+    !Number.isFinite(Date.parse(value.askedAt)) ||
+    !Array.isArray(value.answers)
+  )
+    return undefined;
+  try {
+    const parsed = parseRequestDeclaration(
+      { state: "needs_input", questions: value.questions },
+      (message): never => {
+        throw new Error(message);
+      },
+    );
+    if (!parsed || value.answers.length >= parsed.questions.length) return undefined;
+    const answers: RequestAnswerValue[] = [];
+    for (const [index, raw] of value.answers.entries()) {
+      const question = parsed.questions[index];
+      const answer = question ? normalizeAnswer(question, raw) : undefined;
+      if (!answer) return undefined;
+      answers.push(answer);
+    }
+    return { id: value.id, askedAt: value.askedAt, questions: parsed.questions, answers };
+  } catch {
+    return undefined;
+  }
 }
 
 export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | undefined {
@@ -52,11 +143,22 @@ export function normalizeTaskStatus(value: unknown): TaskStatusDeclaration | und
     !Number.isFinite(Date.parse(value.updatedAt))
   )
     return undefined;
+  const request =
+    value.state === "needs_input" ? normalizeQuestionRequest(value.request) : undefined;
+  const consentChallenge =
+    value.state === "needs_input" &&
+    !request &&
+    typeof value.consentChallenge === "string" &&
+    value.consentChallenge
+      ? value.consentChallenge
+      : undefined;
   return {
     state: value.state,
     revision: value.revision,
     agentLaunchId: value.agentLaunchId,
     updatedAt: value.updatedAt,
+    ...(request ? { request } : {}),
+    ...(consentChallenge ? { consentChallenge } : {}),
   };
 }
 
@@ -65,18 +167,34 @@ type TaskStatusRecord = Pick<
   "status" | "agentLaunchId" | "taskStatusRevision" | "taskStatus"
 >;
 
-export function readTaskStatus(session: TaskStatusRecord): TaskStatusView {
-  const revision = session.taskStatusRevision ?? 0;
+/** The declaration while it binds the running launch at the current revision. */
+function currentDeclaration(session: TaskStatusRecord): TaskStatusDeclaration | undefined {
   const declaration = session.taskStatus;
-  return {
-    revision,
-    ...(session.status === "running" &&
+  return session.status === "running" &&
     declaration &&
     declaration.agentLaunchId === session.agentLaunchId &&
-    declaration.revision === revision
-      ? { state: declaration.state }
+    declaration.revision === (session.taskStatusRevision ?? 0)
+    ? declaration
+    : undefined;
+}
+
+export function readTaskStatus(session: TaskStatusRecord): TaskStatusView {
+  const declaration = currentDeclaration(session);
+  return {
+    revision: session.taskStatusRevision ?? 0,
+    ...(declaration
+      ? {
+          state: declaration.state,
+          ...(declaration.request ? { request: declaration.request } : {}),
+        }
       : {}),
   };
+}
+
+/** Challenge of the interface consent the current needs_input declaration requested. */
+export function currentConsentChallenge(session: TaskStatusRecord): string | undefined {
+  const declaration = currentDeclaration(session);
+  return declaration?.state === "needs_input" ? declaration.consentChallenge : undefined;
 }
 
 export function clearTaskStatus(session: SessionRecord, advanceRevision = false): SessionRecord {

@@ -24,7 +24,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { readJson } from "./github-app.js";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface as createPromptInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -39,8 +39,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
-import { registerReviewGate } from "./review-gate.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import { currentQuestion, type RequestQuestion } from "./session-request.js";
+import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
   connectProjectConfig,
   deleteJson,
@@ -242,15 +243,23 @@ const SESSION_LOG_EVENT_LIMIT = 16;
 const SESSION_LOG_LOCAL_LIMIT = 8;
 const RUNTIME_LOGS_UNAVAILABLE = "(runtime log capture unavailable)";
 
-/** LEFT column of `auth accounts`: "" without quota, "62%", or "0% HH:MM" (local) when limited or empty. */
+/**
+ * LEFT column of `auth accounts`: "" without quota, "62%", "limited HH:MM" (local, cooldown end)
+ * when limited with quota left, or "0% HH:MM" when limited or empty.
+ */
 function authQuotaLeft(account: AuthAccountSummary): string {
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const clock = (iso: string | null | undefined): string => {
+    const at = iso ? new Date(iso) : undefined;
+    return at && !Number.isNaN(at.getTime())
+      ? ` ${pad(at.getHours())}:${pad(at.getMinutes())}`
+      : "";
+  };
+  if (account.limited && (account.quota?.leftPercent ?? 0) > 0)
+    return `limited${clock(account.cooldownUntil)}`;
   const exhausted = account.limited || account.quota?.leftPercent === 0;
   if (!exhausted) return account.quota ? `${Math.round(account.quota.leftPercent)}%` : "";
-  const resetsAt = account.quota?.resetsAt ?? account.cooldownUntil;
-  const reset = resetsAt ? new Date(resetsAt) : undefined;
-  if (!reset || Number.isNaN(reset.getTime())) return "0%";
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `0% ${pad(reset.getHours())}:${pad(reset.getMinutes())}`;
+  return `0%${clock(account.quota?.resetsAt ?? account.cooldownUntil)}`;
 }
 
 function enableTmuxMouse(sessionName: string): void {
@@ -425,14 +434,30 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
   return lines.join("\n");
 }
 
+function submitHoldLine(session: SessionView): string | undefined {
+  const heldAt = session.submitUnconfirmedAt;
+  if (!heldAt) {
+    return undefined;
+  }
+  const hold =
+    session.queuedMessageTyped?.typedAt === heldAt
+      ? `Held behind an unconfirmed message typed at ${heldAt}`
+      : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+  return session.runtimeAlive
+    ? `${hold}; press Submit prompt in the web view to submit it.`
+    : `${hold}.`;
+}
+
 // 1-based numbered queue: real entries only (the ones remove/flush can act
 // on); pipeline steps render separately, unnumbered, since they are not a
 // valid remove/flush target.
 function renderQueuedMessages(sessionId: string, session: SessionView): string {
+  const holdLine = submitHoldLine(session);
+  const withHold = (body: string): string => (holdLine ? `${holdLine}\n${body}` : body);
   const messages = session.queuedMessages?.messages ?? [];
   const pipelineMessages = session.queuedMessages?.pipelineMessages ?? [];
   if (messages.length === 0 && pipelineMessages.length === 0) {
-    return dimText(`No queued messages for ${sessionId}.`);
+    return withHold(dimText(`No queued messages for ${sessionId}.`));
   }
   const lines: string[] = [];
   messages.forEach((message, index) => {
@@ -447,7 +472,7 @@ function renderQueuedMessages(sessionId: string, session: SessionView): string {
       lines.push(dimText(`- ${stepMessage}`));
     }
   }
-  return lines.join("\n");
+  return withHold(lines.join("\n"));
 }
 
 function resolveQueuedMessageByIndex(
@@ -539,17 +564,80 @@ function renderSourceReplyResponse(response: SourceReplyResponse): string {
 }
 
 /** `<label>` or `<label>=<value>`; the value defaults to the label. */
-function parseButtonOption(
-  raw: string,
-  previous: SourceReplyButton[] | undefined,
-): SourceReplyButton[] {
+function parseChoiceFlag(flag: "--button" | "--option", raw: string): SourceReplyButton {
   const separator = raw.indexOf("=");
   const text = (separator === -1 ? raw : raw.slice(0, separator)).trim();
   const value = (separator === -1 ? raw : raw.slice(separator + 1)).trim();
   if (!text || !value) {
-    throw new Error("--button takes <label> or <label>=<value>");
+    throw new Error(`${flag} takes <label> or <label>=<value>`);
   }
-  return [...(previous ?? []), { text, value }];
+  return { text, value };
+}
+
+function choiceFlag(
+  flag: "--button" | "--option",
+): (raw: string, previous: SourceReplyButton[] | undefined) => SourceReplyButton[] {
+  return (raw, previous) => [...(previous ?? []), parseChoiceFlag(flag, raw)];
+}
+
+/**
+ * Repeatable --question groups: commander runs option parsers in argv order,
+ * so each --option, --option-desc, --image and --multi binds to the nearest
+ * preceding --question (and --option-desc to its nearest --option).
+ */
+function questionFlags(): {
+  questions: RequestQuestion[];
+  question: (raw: string) => true;
+  option: (raw: string) => true;
+  optionDesc: (raw: string) => true;
+  image: (raw: string) => true;
+  multi: () => true;
+} {
+  const questions: RequestQuestion[] = [];
+  const last = (flag: string): RequestQuestion => {
+    const current = questions.at(-1);
+    if (!current) throw new Error(`${flag} follows a --question`);
+    return current;
+  };
+  return {
+    questions,
+    question: (raw) => {
+      questions.push({ question: raw, options: [], images: [] });
+      return true;
+    },
+    option: (raw) => {
+      last("--option").options.push(parseChoiceFlag("--option", raw));
+      return true;
+    },
+    optionDesc: (raw) => {
+      const options = last("--option-desc").options;
+      const option = options.at(-1);
+      if (!option) throw new Error("--option-desc follows an --option of the same --question");
+      if (option.description !== undefined)
+        throw new Error("--option-desc is given once per --option");
+      options[options.length - 1] = { ...option, description: raw };
+      return true;
+    },
+    image: (raw) => {
+      last("--image").images.push(raw);
+      return true;
+    },
+    multi: () => {
+      const current = last("--multi");
+      questions[questions.length - 1] = { ...current, multiSelect: true };
+      return true;
+    },
+  };
+}
+
+/** An image path under $SPUR_SESSION_ARTIFACTS_DIR as an artifact-relative id. */
+function requestImageId(path: string): string {
+  const root = process.env["SPUR_SESSION_ARTIFACTS_DIR"]?.trim();
+  if (!root) throw new Error("--image requires SPUR_SESSION_ARTIFACTS_DIR");
+  const id = relative(resolve(root), resolve(path));
+  if (!id || id.startsWith("..") || isAbsolute(id))
+    throw new Error(`--image must be under $SPUR_SESSION_ARTIFACTS_DIR: ${path}`);
+  return id.split(sep).join("/");
 }
 
 function renderSourcePollEnableResponse(response: SourcePollEnableResponse): string {
@@ -819,6 +907,19 @@ function postSessionAction<T extends SessionView = SessionView>(
   body: object = {},
 ): Promise<T> {
   return postJson<T>(cliEntrypoint, `/sessions/${sessionId}/${action}`, body, configPath);
+}
+
+const FORCE_QUOTA_HELP =
+  "Start or deliver past a usage limit: clears the account cooldown or session limit";
+
+type SessionActionOptions = { force?: boolean; forceQuota?: boolean; json?: boolean };
+
+/** Restore and reopen body: --force and --force-quota stay separate overrides. */
+function sessionActionBody(options: SessionActionOptions): { force?: true; forceQuota?: true } {
+  return {
+    ...(options.force ? { force: true } : {}),
+    ...(options.forceQuota ? { forceQuota: true } : {}),
+  };
 }
 
 function resolveAutoPingSessionId(explicitSession: string | undefined): string {
@@ -1965,14 +2066,14 @@ function helpNotes(command: Command): string[] {
     return [
       "Dry run by default: prints every group with its age, size, and the action it would take. Nothing is touched without `--execute`.",
       "Never collects a group with uncommitted changes, unpushed commits, an open PR, or any non-terminal member; blocked groups list their reason.",
-      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick.",
-      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo.",
+      "Worktrees go through `git worktree remove` plus a repo prune; records move to `sessions-archive/` and leave the daemon's 2s tick; the daemon's hourly sweep deletes their `session-tools/<id>` once the dir's mtime is over 24h old.",
+      "A collected `stopped` session can no longer be restored — `mv` its record back out of `sessions-archive/` to undo (Codex: only before its tool dir is deleted).",
     ];
   }
   if (command.name() === "disk") {
     return [
       "Read-only: reports every Spur-attributable store plus host caches and worktree build caches, and writes `<dataDir>/disk-budget.json` for the daemon's warn sweep.",
-      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `none` is never reclaimed by this host.",
+      "`reclaimedBy` names which command owns each root's deletion: `spur cache` owns ~/.npm/*, `disk-gc` owns playwright MCP profiles and worktree build caches, `artifacts-gc` owns `session-artifacts`, `spur gc` owns worktrees, `daemon` owns `session-tools` (its hourly sweep deletes a dir with no session record once the dir's mtime is over 24h old, not 24h after the record went; completed sessions keep only Codex conversation files; where process environments cannot be read, e.g. off Linux, nothing is trimmed or deleted), `none` is never reclaimed by this host.",
     ];
   }
   if (command.name() === "disk-gc") {
@@ -2872,7 +2973,6 @@ async function ensureCliSpawnSubscriptionTargetsExist(
 export function createProgram(cliEntrypoint: string): Command {
   const program = new Command();
   registerReviewApp(program);
-  registerReviewGate(program);
 
   program
     .name("spur")
@@ -3558,6 +3658,27 @@ export function createProgram(cliEntrypoint: string): Command {
           `${sessionId}\t${session.auth?.mode ?? "direct"}\t${session.auth?.effectiveAccountId ?? "host"}`,
         );
     });
+  auth
+    .command("clear-limit")
+    .description("Clear a managed profile's usage-limit cooldown by hand.")
+    .argument("<accountId>")
+    .option("--json", "Print raw JSON")
+    .action(async (accountId: string, options, command) => {
+      const configPath = prepareInstanceConfig(command.parent?.parent as Command).configPath;
+      const result = await postJson<{ accountId: string; cleared: boolean }>(
+        cliEntrypoint,
+        `/auth-accounts/${encodeURIComponent(accountId)}/clear-limit`,
+        {},
+        configPath,
+      );
+      if (options.json) printJson(result);
+      else
+        writeStdout(
+          result.cleared
+            ? `Cleared usage limit of ${accountId}`
+            : `${accountId} had no usage limit`,
+        );
+    });
 
   async function runAuthLogin(
     accountId: string,
@@ -3670,6 +3791,8 @@ export function createProgram(cliEntrypoint: string): Command {
       "--idempotency-key <key>",
       "Retry-safe key: a repeat with the same key and request returns the existing session",
     )
+    .option("--force", FORCE_QUOTA_HELP)
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (project: string, promptParts: string[] | undefined, options, command) => {
       const parentProgram = command.parent as Command;
@@ -3768,6 +3891,7 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(subscriptions ? { subscriptions } : {}),
         ...(links.length > 0 ? { slots: { links } } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(options.force || options.forceQuota ? { forceQuota: true } : {}),
       };
       await outputResult({
         json: Boolean(options.json),
@@ -4036,6 +4160,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<sessionId>", "Session id")
     .argument("<message...>", "Message to send")
     .option("--interrupt", "Interrupt active work; kills the tool call in flight")
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, messageParts: string[], options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4044,6 +4169,7 @@ export function createProgram(cliEntrypoint: string): Command {
         payload.queue = false;
         payload.interrupt = true;
       }
+      if (options.forceQuota) payload.forceQuota = true;
       await outputResult({
         json: Boolean(options.json),
         label: "sending message",
@@ -4069,9 +4195,15 @@ export function createProgram(cliEntrypoint: string): Command {
                     ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                     : `Delivered message to ${session.id}.`;
           const failed = session.submitFailedMessage;
-          return failed
-            ? `${line}\nAgent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
-            : line;
+          return [
+            line,
+            submitHoldLine(session),
+            failed
+              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
+              : undefined,
+          ]
+            .filter((part) => part !== undefined)
+            .join("\n");
         },
         render: renderSessionCard,
       });
@@ -4212,16 +4344,49 @@ export function createProgram(cliEntrypoint: string): Command {
       });
     });
 
+  const questionFlag = questionFlags();
   program
     .command("task-status")
     .description("Read or declare the current task outcome without closing its session.")
     .argument("[state]", "Task outcome: completed, needs_input, or clear")
     .requiredOption("--session <id>", "Session id")
     .option("--revision <integer>", "Revision retained at task start")
+    .option(
+      "--question <text>",
+      "needs_input only: question a human answers; repeat to ask several in one request",
+      questionFlag.question,
+    )
+    .option(
+      "--option <label[=value]>",
+      "Answer option of the preceding --question; repeatable. The value defaults to the label.",
+      questionFlag.option,
+    )
+    .option(
+      "--option-desc <text>",
+      "Description of the preceding --option, up to 120 characters",
+      questionFlag.optionDesc,
+    )
+    .option("--multi", "The preceding --question accepts several options", questionFlag.multi)
+    .option(
+      "--image <path>",
+      "Image under $SPUR_SESSION_ARTIFACTS_DIR shown with the preceding --question; repeatable",
+      questionFlag.image,
+    )
+    .option(
+      "--request-interface-approval <manifest-file>",
+      "With one --question as summary: ask for Approve/Reject of an interface manifest",
+    )
     .option("--json", "Print raw JSON")
     .action(async (state: string | undefined, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
       const path = `/sessions/${encodeURIComponent(options.session as string)}/task-status`;
+      const questions = questionFlag.questions.map((question) => ({
+        ...question,
+        images: question.images.map(requestImageId),
+      }));
+      const manifestFile = options.requestInterfaceApproval as string | undefined;
+      const interfaceManifest =
+        manifestFile === undefined ? undefined : await readJson(manifestFile);
       const view =
         state === undefined
           ? await getJson<TaskStatusView>(cliEntrypoint, path, configPath)
@@ -4232,12 +4397,84 @@ export function createProgram(cliEntrypoint: string): Command {
                 state,
                 revision: options.revision === undefined ? undefined : Number(options.revision),
                 agentLaunchId: process.env["SPUR_AGENT_LAUNCH_ID"],
+                ...(questions.length > 0 ? { questions } : {}),
+                ...(interfaceManifest !== undefined ? { interfaceManifest } : {}),
               }),
               configPath,
             );
       if (options.json) printJson(view);
-      else writeStdout(`revision ${view.revision}${view.state ? ` ${view.state}` : ""}\n`);
+      else
+        writeStdout(
+          `revision ${view.revision}${view.state ? ` ${view.state}` : ""}${view.request ? ` request ${view.request.id}` : ""}\n`,
+        );
     });
+
+  program
+    .command("answer")
+    .description("Answer the session's pending question, Claude menu or interface approval.")
+    .argument("[text...]", "Free-text answer to a question")
+    .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option(
+      "--option <value>",
+      "Option value of the current question (repeat on a multi-select question), menu option label, or approved/rejected for interface approval",
+      (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
+    )
+    .option("--json", "Print raw JSON")
+    .action(
+      async (
+        words: string[],
+        options: { session?: string; option?: string[]; json?: boolean },
+        command: Command,
+      ) => {
+        const configPath = prepareInstanceConfig(command.parent as Command).configPath;
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("answer requires --session or SPUR_SESSION");
+        const text = words.join(" ").trim();
+        if ((options.option === undefined) === !text)
+          throw new Error("answer takes either text or --option <value>");
+        const path = `/sessions/${encodeURIComponent(sessionId)}`;
+        const { request } = await getJson<SessionView>(cliEntrypoint, path, configPath);
+        if (!request) throw new Error(`No pending question for ${sessionId}`);
+        const picked = options.option ?? [];
+        const question = request.kind === "question" ? currentQuestion(request) : undefined;
+        if (!question?.multiSelect && picked.length > 1)
+          throw new Error("--option repeats only on a multi-select question");
+        const [option] = picked;
+        let body: Record<string, string | number | string[]>;
+        if (request.kind === "question") {
+          const target = { requestId: request.id, questionIndex: request.current };
+          body =
+            option === undefined
+              ? { ...target, text }
+              : question?.multiSelect
+                ? { ...target, values: picked }
+                : { ...target, value: option };
+        } else if (option === undefined) {
+          throw new Error(`${sessionId} waits on a ${request.kind}; answer with --option`);
+        } else if (request.kind === "menu") {
+          const match = request.options.find((entry) => entry.text === option);
+          if (!match) throw new Error(`No menu option labeled ${option}`);
+          body = { menuId: request.id, optionIndex: match.index };
+        } else {
+          if (option !== "approved" && option !== "rejected")
+            throw new Error("Interface approval takes --option approved or --option rejected");
+          body = { challenge: request.id, decision: option };
+        }
+        const result = await postJson<{ ok: true }>(
+          cliEntrypoint,
+          `${path}/answer`,
+          body,
+          configPath,
+        );
+        if (options.json) printJson(result);
+        else
+          writeStdout(
+            request.kind === "question" && request.questions.length > 1
+              ? `Answered question ${request.current + 1}/${request.questions.length} for ${sessionId}\n`
+              : `Answered ${request.kind} for ${sessionId}\n`,
+          );
+      },
+    );
 
   const todoCommand = program
     .command("todo")
@@ -4681,6 +4918,7 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<sessionId>", "Session id")
     .addOption(reasoningEffortOption())
     .option("--force", "Replace respawn source even with dirty worktree or unpushed commits")
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
     .action(async (sessionId: string, options, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
@@ -4696,6 +4934,7 @@ export function createProgram(cliEntrypoint: string): Command {
               ...(options.reasoningEffort !== undefined
                 ? { reasoningEffort: options.reasoningEffort as ProviderReasoningEffort }
                 : {}),
+              ...(options.forceQuota ? { forceQuota: true } : {}),
             },
             configPath,
           ),
@@ -4713,13 +4952,11 @@ export function createProgram(cliEntrypoint: string): Command {
       "--force",
       "Restore even if a live agent process for this session id already exists outside its pane",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
-    .action(async (sessionId: string, options: { force?: boolean; json?: boolean }, command) => {
+    .action(async (sessionId: string, options: SessionActionOptions, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
-      const body: { force?: true } = {};
-      if (options.force) {
-        body.force = true;
-      }
+      const body = sessionActionBody(options);
       await outputResult({
         json: Boolean(options.json),
         label: "restoring session",
@@ -4737,13 +4974,11 @@ export function createProgram(cliEntrypoint: string): Command {
       "--force",
       "Reopen even if a live agent process for this session id already exists outside its pane",
     )
+    .option("--force-quota", FORCE_QUOTA_HELP)
     .option("--json", "Print raw JSON")
-    .action(async (sessionId: string, options: { force?: boolean; json?: boolean }, command) => {
+    .action(async (sessionId: string, options: SessionActionOptions, command) => {
       const configPath = prepareInstanceConfig(command.parent as Command).configPath;
-      const body: { force?: true } = {};
-      if (options.force) {
-        body.force = true;
-      }
+      const body = sessionActionBody(options);
       await outputResult({
         json: Boolean(options.json),
         label: "reopening session",
@@ -5799,21 +6034,42 @@ export function createProgram(cliEntrypoint: string): Command {
     .command("info")
     .description("Read the associated chat and cached bot identity without sending.")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
+    .option("--diagnostics", "Read redacted routing diagnostics instead of topic identity")
     .option("--json", "Print raw JSON")
-    .action(async (options: { session?: string; json?: boolean }, command: Command) => {
-      const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
-      if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
-      await outputResult({
-        json: Boolean(options.json),
-        label: "reading source association",
-        action: () =>
-          getExistingJson<SourceInfoResponse>(
-            `/sessions/${encodeURIComponent(sessionId)}/source-info`,
-            getConfigPath(command.parent?.parent as Command),
-          ),
-        render: renderSourceInfo,
-      });
-    });
+    .action(
+      async (
+        options: { session?: string; json?: boolean; diagnostics?: boolean },
+        command: Command,
+      ) => {
+        const sessionId = options.session?.trim() || process.env["SPUR_SESSION"]?.trim();
+        if (!sessionId) throw new Error("source info requires --session or SPUR_SESSION");
+        const path = `/sessions/${encodeURIComponent(sessionId)}/source-info`;
+        const configPath = getConfigPath(command.parent?.parent as Command);
+        if (options.diagnostics) {
+          await outputResult({
+            json: Boolean(options.json),
+            label: "reading source diagnostics",
+            action: async () => {
+              try {
+                return parseSourceInfoDiagnostics(
+                  await getExistingJson<unknown>(`${path}?diagnostics=1`, configPath),
+                );
+              } catch {
+                throw new Error("Source diagnostics unavailable");
+              }
+            },
+            render: (diagnostics) => JSON.stringify(diagnostics, null, 2),
+          });
+          return;
+        }
+        await outputResult({
+          json: Boolean(options.json),
+          label: "reading source association",
+          action: () => getExistingJson<SourceInfoResponse>(path, configPath),
+          render: renderSourceInfo,
+        });
+      },
+    );
 
   source
     .command("reply")
@@ -5821,13 +6077,9 @@ export function createProgram(cliEntrypoint: string): Command {
     .argument("<message...>", "Message to send")
     .option("--session <id>", "Session id; defaults to SPUR_SESSION")
     .option(
-      "--request-interface-approval <manifest-file>",
-      "Request designated human approval of a semantic interface manifest",
-    )
-    .option(
       "--button <label[=value]>",
       "Inline choice button; repeatable. A click arrives as a user message carrying the value.",
-      parseButtonOption,
+      choiceFlag("--button"),
     )
     .option(
       "--image <path>",
@@ -5843,7 +6095,6 @@ export function createProgram(cliEntrypoint: string): Command {
           json?: boolean;
           button?: SourceReplyButton[];
           image?: string[];
-          requestInterfaceApproval?: string;
         },
         command: Command,
       ) => {
@@ -5864,9 +6115,6 @@ export function createProgram(cliEntrypoint: string): Command {
         const payload: SourceReplyRequest = {
           message: messageParts.join(" "),
           ...(buttons.length > 0 ? { buttons } : {}),
-          ...(options.requestInterfaceApproval
-            ? { requestInterfaceApproval: await readJson(options.requestInterfaceApproval) }
-            : {}),
           ...(images.length > 0 ? { images } : {}),
         };
         await outputResult({

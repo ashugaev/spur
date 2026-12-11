@@ -34,6 +34,7 @@ interface StartConfiguredSourcesDeps {
   getSession(sessionId: string): Promise<SourceSessionListItem | null>;
   spawnSession?(request: SourceSpawnSessionRequest): Promise<SourceSessionListItem>;
   prepareSessionMessage?: SourceStartDeps["prepareSessionMessage"];
+  answerRequest?: SourceStartDeps["answerRequest"];
   listProjects?(): Promise<SourceProjectListItem[]>;
   workbench?: SourceWorkbench;
   telegramConversations?: SourceStartDeps["telegramConversations"];
@@ -131,6 +132,7 @@ export async function startConfiguredSources(
       }
       for (const [sourceId, source] of Object.entries(project.sources)) {
         if (isConnectionOnlySource(source)) continue;
+        if (source.type === "cron" && source.enabled === false) continue;
         const module = SOURCE_MODULES[source.type] as SourceModule;
         const abortController = new AbortController();
         const handle = await module.start({
@@ -149,6 +151,7 @@ export async function startConfiguredSources(
           ...(deps.prepareSessionMessage
             ? { prepareSessionMessage: deps.prepareSessionMessage }
             : {}),
+          ...(deps.answerRequest ? { answerRequest: deps.answerRequest } : {}),
           ...(deps.listProjects ? { listProjects: deps.listProjects } : {}),
           emit(name: string, data?: unknown): void {
             const sessionId = extractSessionId(data);

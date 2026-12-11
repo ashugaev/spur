@@ -429,10 +429,14 @@ describe("buildUsageReport quotas", () => {
       [stalePath, homePath].map(async (p) => [await readFile(p, "utf8"), (await stat(p)).mtimeMs]),
     );
     const fetchMock = vi.fn(async () => json(CLAUDE_BODY));
-    const report = await buildUsageReport(s.deps(fetchMock as unknown as typeof fetch));
+    const result = await readFreshSessionQuota(s.deps(fetchMock as unknown as typeof fetch), {
+      id: "sess-1",
+      agent: "claude",
+      claudeAccountId: "a",
+    });
     const init = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1];
     expect(init.headers).toMatchObject({ Authorization: "Bearer fresh-token" });
-    expect(report.quotas[0]).toMatchObject({
+    expect(result).toMatchObject({
       source: "a",
       label: "Acct A",
       status: "ok",
@@ -464,16 +468,61 @@ describe("buildUsageReport quotas", () => {
     writeSession(s.dataDir, session("sess-2", { claudeAccountId: "b" }));
     writeSession(s.dataDir, session("sess-3", { claudeAccountId: "b" }));
     const fetchMock = vi.fn(async () => json(CLAUDE_BODY));
-    await buildUsageReport(s.deps(fetchMock as unknown as typeof fetch));
-    const init = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1];
-    expect(init.headers).toMatchObject({ Authorization: "Bearer dated-token" });
     await readFreshSessionQuota(s.deps(fetchMock as unknown as typeof fetch), {
       id: "sess-3",
       agent: "claude",
       claudeAccountId: "b",
     });
-    const freshInit = (fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1];
+    const freshInit = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1];
     expect(freshInit.headers).toMatchObject({ Authorization: "Bearer dated-token" });
+  });
+
+  it("lists no rows from the legacy Claude account store", async () => {
+    const s = await setup();
+    await writeClaudeCreds(join(s.home, ".claude"), FUTURE);
+    const legacyDir = join(s.dataDir, "claude-accounts", "orphan");
+    await writeClaudeCreds(legacyDir, FUTURE, "legacy-token");
+    await writeFile(
+      join(s.dataDir, "claude-accounts.json"),
+      JSON.stringify([
+        { id: "orphan", configDir: legacyDir, createdAt: "2026-01-01T00:00:00Z" },
+        { id: "home", configDir: join(s.home, ".claude"), createdAt: "2026-01-01T00:00:00Z" },
+      ]),
+    );
+    const fetchMock = vi.fn(async (url: string | URL | Request) =>
+      String(url).includes("anthropic") ? json(CLAUDE_BODY) : json(CODEX_BODY),
+    );
+    const f = fetchMock as unknown as typeof fetch;
+    const host = await buildUsageReport(s.deps(f));
+    expect(host.quotas.map((q) => [q.provider, q.source, q.label])).toEqual([
+      ["claude", "default", "default"],
+      ["codex", "codex", "codex"],
+    ]);
+    const quota = {
+      windows: [{ label: "5h", usedPercent: 10, remainingPercent: 90, resetsAt: null }],
+      fetchedAt: "2026-11-06T11:59:00.000Z",
+    };
+    const managed = await buildUsageReport({
+      ...s.deps(f),
+      managedAccounts: [
+        {
+          id: "acc-1",
+          provider: "claude",
+          displayName: "a@example.com",
+          credential: "oauth",
+          status: "ready",
+          quota,
+        },
+      ],
+    });
+    expect(managed.quotas.map((q) => [q.provider, q.source])).toEqual([
+      ["codex", "codex"],
+      ["claude", "acc-1"],
+    ]);
+    const headers = fetchMock.mock.calls.map(
+      (c) => (c as unknown as [string, RequestInit])[1].headers,
+    );
+    expect(JSON.stringify(headers)).not.toContain("legacy-token");
   });
 
   it("caches within 180 s, shares in-flight requests, holds 429 per Retry-After", async () => {

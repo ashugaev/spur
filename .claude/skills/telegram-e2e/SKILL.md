@@ -6,6 +6,7 @@ description: Live end-to-end test of the Telegram source on a dedicated test bot
 TELEGRAM LIVE E2E
 
 Report each scenario verdict and message ids.
+Run every scenario the change touches, 100%; changed behavior missing from SCENARIOS: add scenario, run it. Partial run fails close-out.
 
 
 COMMAND MENU
@@ -39,7 +40,7 @@ SETUP
   1. Compile: `env -u SPUR_BUILD_RESTART pnpm --dir v2 build`.
   2. Seed dedicated TEST JSON through stdin once per repository; docs/commands.md Sidecars. Never pass secrets in argv. Existing differing fixture refuses overwrite.
   3. Start `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --name isolated-ui`; dependency starts daemon, retained fixture attaches current checkout/project. No clone or manual connect. Backend-only `isolated-daemon` lacks voice UI; voice needs configured provider.
-  4. Check own isolated `source.started`, no registry/source error or 409. Missing fixture or busy bot: `Telegram NOT_CONNECTED`, source-free daemon; stop test. Retire only owned poller before another start. Restart complete stand: stop UI, stop daemon, start UI.
+  4. Check own isolated `source.started`, no registry/source error or 409. Missing fixture or busy bot: `Telegram NOT_CONNECTED`, source-free daemon; stop test, report blocker, resolve, rerun. Retire only owned poller before another start. Restart complete stand: stop UI, stop daemon, start UI.
   5. Fresh isolated data dir: claude shows a folder-trust dialog for its shepherd dir, and the launch Enter picks "No, exit". Open claude there once by hand and accept.
 
   Bare `spur` inside a test agent can resolve to the production install. Test prompts tell agents to do the work themselves and spawn nothing. After the run, check production events.jsonl for no spawn or session of the test project.
@@ -50,18 +51,19 @@ SCENARIOS
   Each passes within 60s of the user action, with no duplicate prompt in the agent pane.
 
   1. Agent send: request Telegram buttons X/Y. Forum answer starts with body, keyboard renders, topic title precedes session id. Later answers omit session label; forum binding confirmations omit identity.
-  2. Click: keyboard turns "Sending: X…" then single "Selected: X" button, message text unchanged, toast "Sent: X", agent answers.
+  2. Click: keyboard turns "Sending: X…" then single "Selected: X" button, message text unchanged, toast "Sent: X", agent answers. Then agent sends buttons X/Y, a buttonless reply, buttons Z/W; click X on the first message: delivered, Z/W stay live.
   3. Topic reply: reply-to agent message; placeholder "Received. <label> is thinking..." becomes answer.
   4. DM spawn: unbound autoSpawn or `/spawn` wizard creates canonical topic before launch; DM acknowledgment links it. Second agent owns separate topic; body/buttons/attention stay there.
-  5. Legacy DM/group-main/foreign-topic text/reply/buttons: migrate and redirect without delivery/consent decision. Preserve other owners; exact-topic continuation succeeds.
-  6. Voice: legacy input redirects before download/transcription/echo; canonical input delivers. DM wizard/autoSpawn receives task without transcript echo; changed wizard/ownership aborts stale intake.
+  5. Legacy DM/group-main/foreign-topic text/reply/buttons: migrate and redirect without delivery/consent decision. Preserve other owners; exact-topic continuation succeeds. Legacy General/DM binding: stop isolated daemon, add `{chatId, sessionId}` entries without `messageThreadId` (forum id; tester DM id) to `<dataDir>/source-state/telegram/<project>/<source>.json` `bindings`, start daemon, send there.
+  6. Voice: legacy input redirects before download/transcription/echo; canonical input delivers. DM wizard/autoSpawn receives task without transcript echo; changed wizard/ownership aborts stale intake. Method: own `isolated-ui`, `openai_compatible` `whisper-1` (docs/voice.md); copy key into isolated env file without printing it; voice notes from TTS audio converted to OGG/Opus.
   7. No forum: spawn/manual operations work; reply unavailable, notices/buttons/typing silent. `source info` returns `source:null` without allocation. Legacy inspection/typing never allocates; typing requires existing canonical assignment.
-  8. Inactive: `pause` an agent, reply-to its message: "<label> is not active. Message not delivered." Nothing delivered.
+  8. Paused: `pause` an agent, reply-to its message: placeholder "Received. <label> is thinking...", message stays queued, no "not active". `spur restore` the agent: queued message delivered, placeholder edited to answer. A session `dropsQueuedSend` (`v2/src/triggers.ts`) drops gets "<label> is not active. Message not delivered." instead.
   9. Complete/kill: delete owned topics, clear routing/offers, report General outcome; no DM farewell. Preserve other owners; empty repeat sends/deletes nothing; late settlement never recreates topic.
   10. Command menu: after final-build source start/restart, compare dedicated TEST `getMyCommands` with TELEGRAM_COMMANDS; verify `getChatMenuButton` commands type. Record build/start identity; report overrides without deleting scopes.
-  11. Failure: rejected create blocks launch/content fallback; ambiguous create never retried. Failed delete/send preserves terminal state, reports/logs outcome within `v2/src/telegram-source-state.ts` bounds.
-  12. Images: forum agent runs `spur source reply` with 2 `--image` PNGs and 2 buttons. MTProto read: album in the session topic, never General; album ids below text id; keyboard on text. Repeat with 1 image and `--request-interface-approval`: photo, then approval text with Before/After. Reply-to in the topic, agent answers with 1 image: placeholder deleted, photo then text in that topic. Record message ids.
-  13. Interface approval in a forum topic: daemon env `SPUR_REVIEW_APP_CONFIG` names the approver. Agent sends `"$SPUR_SESSION_TOOL_DIR/spur" source reply "..." --request-interface-approval <manifest>`, then a buttonless follow-up. Approver click still approves: "Sending" then "Selected", agent gets `approved` once. Non-approver click: keyboard restored, alert names the approver, events.jsonl `source.telegram.choice_rejected` reason `not-approver`. Spent button click: alert "This choice is no longer active.", no second delivery.
+  11. Failure: rejected create blocks launch/content fallback; ambiguous create never retried. Failed delete/send preserves terminal state, reports/logs outcome within `v2/src/telegram-source-state.ts` bounds. Method: tester account (forum creator) revokes test bot admin right "Manage topics", runs DM spawn and CLI `source reply`; revokes "Delete messages", kills an agent. Record original rights first; restore them exactly after.
+  12. Images: forum agent runs `spur source reply` with 2 `--image` PNGs and 2 buttons. MTProto read: album in the session topic, never General; album ids below text id; keyboard on text. Reply-to in the topic, agent answers with 1 image: placeholder deleted, photo then text in that topic. Record message ids.
+  13. Question: agent runs `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "Deploy?" --option Yes --option No --image <png> --question "Targets?" --multi --option web --option cli --question "Notes?"`. Photo, then "Question 1/3" text with Yes/No buttons; only the current question posts. Click: keyboard "Selected: Yes", "Question 2/3" posts with numbered options and no buttons; spent click alerts "This choice is no longer active.". Typed "1,2" answers Q2 and posts Q3; typed reply-to an older question's message gets "Answer Question 3/3", nothing recorded. Typed answer to a question with buttons removes its keyboard. Last answer: one agent turn `Answers to your questions:` with every question and answer. Daemon restart mid-request reposts nothing. Status changes (needs input, waiting, error) rename topic only, no message.
+  14. Interface approval: daemon env `SPUR_REVIEW_APP_CONFIG` lists repository. Agent adds `--request-interface-approval <manifest>` to question call. Summary, surfaces and artifact name with Approve/Reject buttons; any allowed user's click approves once; same decision via `spur answer --option approved` with Telegram stopped. Spent button click: alert, no second delivery.
 
   Voice needs isolated-ui/provider and existing process `SPUR_CONFIG` dir; stale path selects default provider, returns502 `missing_model`. Restart sidecar; check `/api/runtime/voice/transcribe` with `curl -F audio=@<file>`.
 

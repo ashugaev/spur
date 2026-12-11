@@ -54,6 +54,25 @@ async function mockVersionMenu(
   });
 }
 
+/** A token's computed colour in the page's current theme, read from a probe element. */
+function tokenColor(
+  page: Page,
+  token: string,
+  property: "color" | "background-color",
+): Promise<string> {
+  return page.evaluate(
+    ([name, cssProperty]) => {
+      const probe = document.createElement("div");
+      probe.style.setProperty(cssProperty, `var(${name})`);
+      document.body.append(probe);
+      const value = getComputedStyle(probe).getPropertyValue(cssProperty);
+      probe.remove();
+      return value;
+    },
+    [token, property] as const,
+  );
+}
+
 test.describe("Version menu Auto checkbox", () => {
   test("live version chip takes content width up to 24ch", async ({ page }) => {
     const versions: VersionsFixture = {
@@ -72,7 +91,7 @@ test.describe("Version menu Auto checkbox", () => {
         body: JSON.stringify({ version: versions.current }),
       });
     });
-    await page.setViewportSize({ width: 520, height: 500 });
+    await page.setViewportSize({ width: 640, height: 500 });
     await page.clock.install();
 
     await page.goto("/");
@@ -148,21 +167,25 @@ test.describe("Version menu Auto checkbox", () => {
     await expect(label).toHaveCSS("animation-name", "none");
   });
 
-  test("header keeps name+version and Auto on one row at 320px, no wrap", async ({ page }) => {
+  test("header keeps name+version and Auto on one row at 640px, no wrap", async ({ page }) => {
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(page, {
       current: "1.4.2",
       autoUpdate: false,
       available: [{ tag: "1.4.2", publishedAt: "2026-05-30T00:00:00.000Z" }],
     });
-    await page.setViewportSize({ width: 320, height: 800 });
+    await page.setViewportSize({ width: 640, height: 800 });
 
     await page.goto("/");
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
 
     const autoLabel = page.getByRole("checkbox", { name: "Auto update" }).locator("..");
     const headerRow = autoLabel.locator("..");
-    const nameGroup = headerRow.getByText("Spur", { exact: true }).locator("..");
+    const nameGroup = headerRow.locator("> span").first();
+    // Shown as drawn: "v" prefix, uppercased by the footer type ("SPUR V1.4.2").
+    await expect(nameGroup).toHaveText("Spur v1.4.2");
+    await expect(nameGroup.locator("b")).toHaveCSS("text-transform", "uppercase");
+    await expect(autoLabel).toContainText("Auto-update");
     const [nameBox, autoBox] = await Promise.all([
       nameGroup.boundingBox(),
       autoLabel.boundingBox(),
@@ -174,7 +197,7 @@ test.describe("Version menu Auto checkbox", () => {
     expect(Math.abs(nameBox.y - autoBox.y)).toBeLessThanOrEqual(1);
   });
 
-  test("off state: dimmed label, unchecked box", async ({ page }) => {
+  test("off state: tertiary OFF word, unchecked box", async ({ page }) => {
     await page.emulateMedia({ colorScheme: "dark" });
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(page, {
@@ -189,12 +212,13 @@ test.describe("Version menu Auto checkbox", () => {
     const checkbox = page.getByRole("checkbox", { name: "Auto update" });
     await expect(checkbox).not.toBeChecked();
     await expect(checkbox).toBeEnabled();
-    const label = page.getByText("Auto", { exact: true });
-    await expect(label).toHaveClass(/text-\[var\(--color-text-tertiary\)\]/);
-    await expect(label).toHaveCSS("color", "rgb(139, 139, 144)");
+    const word = page.getByTestId("version-auto-word");
+    await expect(word).toHaveText("off");
+    await expect(word).toHaveClass(/text-\[var\(--color-text-tertiary\)\]/);
+    await expect(word).toHaveCSS("color", "rgb(139, 139, 144)");
   });
 
-  test("on state: bold primary label, checked box", async ({ page }) => {
+  test("on state: bold ready ON word, checked box", async ({ page }) => {
     await page.emulateMedia({ colorScheme: "dark" });
     await mockSessions(page, [], DEFAULT_PROJECTS);
     await mockVersionMenu(page, {
@@ -208,9 +232,10 @@ test.describe("Version menu Auto checkbox", () => {
 
     const checkbox = page.getByRole("checkbox", { name: "Auto update" });
     await expect(checkbox).toBeChecked();
-    const label = page.getByText("Auto", { exact: true });
-    await expect(label).toHaveCSS("color", "rgb(225, 225, 225)");
-    await expect(label).toHaveCSS("font-weight", "700");
+    const word = page.getByTestId("version-auto-word");
+    await expect(word).toHaveText("on");
+    await expect(word).toHaveCSS("color", "rgb(63, 185, 80)");
+    await expect(word).toHaveCSS("font-weight", "700");
   });
 
   test("Auto label carries a non-empty tooltip", async ({ page }) => {
@@ -338,8 +363,18 @@ test.describe("Version menu Auto checkbox", () => {
 
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
     const notice = page.getByTestId("version-update-failure");
-    await expect(notice).toHaveText(
-      "Update to 1.5.0 failed, an automatic rollback happened, auto-update is suspended",
+    await expect(notice).toHaveRole("alert");
+    await expect(notice.locator("> b")).toHaveText("Update to v1.5.0 failed");
+    await expect(notice.locator("> span")).toHaveText(
+      "An automatic rollback happened. Auto-update paused.",
+    );
+    await expect(notice).toHaveCSS(
+      "background-color",
+      await tokenColor(page, "--color-status-error-bg", "background-color"),
+    );
+    await expect(notice.locator("> span")).toHaveCSS(
+      "color",
+      await tokenColor(page, "--color-text-secondary", "color"),
     );
     const checkbox = page.getByRole("checkbox", { name: "Auto update" });
     const headerRow = checkbox.locator("..").locator("..");
@@ -350,8 +385,15 @@ test.describe("Version menu Auto checkbox", () => {
     expect(noticeBox).not.toBeNull();
     expect(headerBox).not.toBeNull();
     if (!noticeBox || !headerBox) throw new Error("unreachable");
-    expect(noticeBox.y).toBeLessThan(headerBox.y);
+    // Board 06: the notice sits under the Spur / Auto-update header.
+    expect(noticeBox.y).toBeGreaterThan(headerBox.y);
     await expect(checkbox).not.toBeChecked();
+    await expect(page.getByTestId("version-auto-word")).toHaveText("paused");
+    const failedRow = page.locator("li", { has: page.getByText("v1.5.0", { exact: true }) });
+    await expect(failedRow.getByText("failed", { exact: true })).toHaveCSS(
+      "color",
+      await tokenColor(page, "--color-status-error", "color"),
+    );
   });
 
   test("an installed-but-not-restarted update asks for a restart", async ({ page }) => {
@@ -368,9 +410,9 @@ test.describe("Version menu Auto checkbox", () => {
 
     await page.goto("/");
 
-    const glyph = page.getByTestId("version-rollback-icon");
-    await expect(glyph).toBeVisible();
-    await expect(page.getByTestId("version-alert-icon")).toHaveCount(0);
+    // Installed and only waiting on a restart: attention triangle, not the rollback glyph.
+    await expect(page.getByTestId("version-alert-icon")).toBeVisible();
+    await expect(page.getByTestId("version-rollback-icon")).toHaveCount(0);
 
     await page
       .getByRole("button", {
@@ -378,10 +420,15 @@ test.describe("Version menu Auto checkbox", () => {
       })
       .click();
     const notice = page.getByTestId("version-update-failure");
-    await expect(notice).toHaveText(
-      "Update to 1.5.0 installed but the services were not restarted — restart Spur to finish",
+    await expect(notice.locator("> b")).toHaveText("v1.5.0 installed, restart required");
+    await expect(notice.locator("> span")).toHaveText(
+      "Services were not restarted. Restart Spur to finish.",
     );
+    await expect(notice).toHaveClass(/bg-\[var\(--color-status-attention-bg\)\]/);
     await expect(page.getByRole("checkbox", { name: "Auto update" })).toBeChecked();
+    const installedRow = page.locator("li", { has: page.getByText("v1.5.0", { exact: true }) });
+    await expect(installedRow.getByText("installed", { exact: true })).toBeVisible();
+    await expect(installedRow.getByRole("button")).toHaveCount(0);
   });
 
   test("re-enabling Auto clears the notice", async ({ page }) => {
@@ -419,9 +466,10 @@ test.describe("Version menu Auto checkbox", () => {
     await page.goto("/");
     await page.getByRole("button", { name: /Show Spur version information/ }).click();
 
-    await expect(page.getByTestId("version-update-failure")).toHaveText(
-      "Update to 1.5.0 failed, an automatic rollback happened",
-    );
+    const notice = page.getByTestId("version-update-failure");
+    await expect(notice.locator("> b")).toHaveText("Update to v1.5.0 failed");
+    await expect(notice.locator("> span")).toHaveText("An automatic rollback happened.");
+    await expect(page.getByTestId("version-auto-word")).toHaveText("off");
   });
 
   test("a refused Auto write says why instead of silently snapping back", async ({ page }) => {

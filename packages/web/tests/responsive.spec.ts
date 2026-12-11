@@ -176,11 +176,12 @@ test.describe("R1: Mobile viewport", () => {
     const footer = page.getByRole("contentinfo");
     await expect(footer).toBeVisible();
     const className = await footer.getAttribute("class");
-    expect(className).not.toContain("env(safe-area-inset-bottom)");
+    expect(className).not.toContain("pb-[");
 
-    // env() resolves to 0 in a normal browser, so the max() falls back to the
-    // base padding. A non-zero value proves the arbitrary-value calc() is valid
-    // CSS and the declaration was not silently dropped.
+    // The --safe-* tokens resolve to 0 in a normal browser, so the
+    // max(var(--safe-gap-min,0.5rem), side, bottom) recipe falls back to its
+    // floor. A non-zero value proves the declaration is valid CSS and was not
+    // silently dropped.
     const padding = await footer.evaluate((el) => {
       const style = window.getComputedStyle(el);
       return {
@@ -191,8 +192,60 @@ test.describe("R1: Mobile viewport", () => {
     });
     expect(padding.left).toBeGreaterThanOrEqual(8);
     expect(padding.right).toBeGreaterThanOrEqual(8);
-    expect(padding.bottom).toBe(4);
+    expect(padding.bottom).toBe(0);
   });
+
+  const LONG_VERSION = "10.10.10-beta.1-build-2026";
+  for (const width of [320, 375, 390, 744, 1440]) {
+    for (const safeBottom of [0, 34]) {
+      test(`footer stays on one row at ${width}px with ${safeBottom}px bottom inset`, async ({
+        page,
+      }) => {
+        await page.setViewportSize({ width, height: 800 });
+        await mockSessions(page, [makeWorkingSession({ id: `mob-row-${width}-${safeBottom}` })]);
+        if (width === 320) {
+          // A 24-char version label must truncate, never push ⋮ off screen.
+          await page.route("**/api/runtime/info", (route) =>
+            route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ version: LONG_VERSION }),
+            }),
+          );
+        }
+        await page.goto("/");
+        // Browsers report env() insets as 0; override the token the footer reads.
+        await page.evaluate((inset) => {
+          document.documentElement.style.setProperty("--safe-bottom", `${inset}px`);
+        }, safeBottom);
+
+        const footer = page.getByRole("contentinfo");
+        await expect(footer).toBeVisible();
+        // Design: 16px from sm (StatusBar --safe-gap-min); 20px below sm (pending A2, design-recommended interim).
+        const floor = width >= 640 ? 16 : 20;
+        await expect(footer).toHaveCSS("padding-left", `${Math.max(floor, safeBottom)}px`);
+        await expect(footer).toHaveCSS("padding-right", `${Math.max(floor, safeBottom)}px`);
+        await expect(footer).toHaveCSS("height", "24px");
+        await expect(footer.getByTestId("status-bar-version")).toBeVisible();
+        if (width === 320) {
+          await expect(footer.getByTestId("version-slot")).toContainText(LONG_VERSION);
+        }
+
+        // Status, quota, version, ⋮.
+        const buttons = footer.getByRole("button");
+        await expect(buttons).toHaveCount(4);
+        const boxes = await buttons.evaluateAll((nodes) =>
+          nodes.map((node) => {
+            const rect = node.getBoundingClientRect();
+            return { top: rect.top, right: rect.right };
+          }),
+        );
+        const tops = boxes.map((box) => box.top);
+        expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(0.5);
+        expect(boxes.at(-1)!.right).toBeLessThanOrEqual(width - Math.max(floor, safeBottom) + 0.5);
+      });
+    }
+  }
 
   test("no horizontal scroll on mobile", async ({ page }) => {
     await mockSessions(page, [makeWorkingSession({ id: "mob-scroll-1" })]);

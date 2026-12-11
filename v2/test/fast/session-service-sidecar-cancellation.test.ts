@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readSession, writeSession } from "../../src/metadata.js";
 import { SessionService } from "../../src/session-service.js";
 import {
@@ -17,10 +17,13 @@ import {
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
 import { isHostPortFree } from "../../src/port-probe.js";
 import type * as portProbeModule from "../../src/port-probe.js";
+import { awaitSidecarStartup } from "../../src/sidecars/startup.js";
+import type * as startupModule from "../../src/sidecars/startup.js";
 import type { ProjectConfig, SessionRecord, SidecarConfig } from "../../src/types.js";
 
 vi.mock("../../src/runtime-tmux.js", async (importOriginal) => ({
   ...(await importOriginal<typeof runtimeTmuxModule>()),
+  captureTmuxPaneOrEmpty: vi.fn(async () => ""),
   createTmuxSidecarSession: vi.fn(async () => {}),
   getSidecarTmuxPresence: vi.fn(async () => ({ present: false })),
   getTmuxPanePid: vi.fn(async () => null),
@@ -32,7 +35,33 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => ({
 vi.mock("../../src/port-probe.js", async (importOriginal) => ({
   ...(await importOriginal<typeof portProbeModule>()),
   isHostPortFree: vi.fn(async () => true),
+  snapshotListeners: vi.fn(async () => ({ ok: false as const })),
 }));
+
+vi.mock("../../src/sidecars/startup.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof startupModule>()),
+  awaitSidecarStartup: vi.fn(),
+}));
+
+// Default startup watch: the real loop on a virtual clock, so a launching
+// start finishes its window instantly instead of sleeping 5 s.
+async function virtualStartup(
+  probe: Parameters<typeof startupModule.awaitSidecarStartup>[0],
+): ReturnType<typeof startupModule.awaitSidecarStartup> {
+  const actual = await vi.importActual<typeof startupModule>("../../src/sidecars/startup.js");
+  let virtualNow = 0;
+  return actual.awaitSidecarStartup({
+    ...probe,
+    now: () => virtualNow,
+    sleep: async (ms) => {
+      virtualNow += ms;
+    },
+  });
+}
+
+beforeEach(() => {
+  vi.mocked(awaitSidecarStartup).mockReset().mockImplementation(virtualStartup);
+});
 
 interface StartArgs {
   session: SessionRecord;
@@ -110,6 +139,7 @@ function fixture(): {
     config: { dataDir, projects: {} },
     registryPaths: [],
     sidecarPortLock: Promise.resolve(),
+    sidecarStartupVerdicts: new Map(),
     pruneLegacySidecarLinks: (record: SessionRecord) => record,
     invalidateSidecarEndpoint: vi.fn(),
     allowSidecarEndpoint: vi.fn(),
@@ -540,5 +570,125 @@ describe("restore-owned sidecar cancellation", () => {
     controller.abort();
     await rejected;
     expect(internal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sidecar startup window", () => {
+  type Verdict = "dead" | "alive" | "listening";
+  const DIED = /Sidecar "dev" exited immediately after launch/;
+
+  function deferredVerdict(): { promise: Promise<Verdict>; resolve: (value: Verdict) => void } {
+    let resolve!: (value: Verdict) => void;
+    const promise = new Promise<Verdict>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  function startDev(
+    service: SidecarHarness,
+    session: SessionRecord,
+    project: ProjectConfig,
+    context: RestoreOperationContext,
+  ): Promise<SessionRecord> {
+    return service.startSidecarInternalLocked({
+      session,
+      project,
+      sidecarName: "dev",
+      sidecar: { command: "serve", autoStart: true },
+      sidecarDepth: 0,
+      operation: context,
+    });
+  }
+
+  async function settleMicrotasks(): Promise<void> {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  it("does not hold the sidecar port lock during the startup wait", async () => {
+    const { service, session, project } = fixture();
+    const held = deferredVerdict();
+    vi.mocked(awaitSidecarStartup).mockImplementationOnce(() => held.promise);
+    const starting = startDev(service, session, project, operation());
+    await vi.waitFor(() => expect(awaitSidecarStartup).toHaveBeenCalledTimes(1));
+    const task = vi.fn(async () => "ran");
+    await expect(service.withSidecarPortLock(task)).resolves.toBe("ran");
+    held.resolve("alive");
+    await starting;
+  });
+
+  it.each(["dead", "alive"] as const)(
+    "concurrent start waits for the open startup verdict (%s)",
+    async (result) => {
+      const { service, session, project } = fixture();
+      const reap = vi.fn();
+      const allow = vi.fn();
+      Object.assign(service, { reapSidecarByName: reap, allowSidecarEndpoint: allow });
+      const held = deferredVerdict();
+      vi.mocked(awaitSidecarStartup).mockImplementationOnce(() => held.promise);
+      const launcher = startDev(service, session, project, operation());
+      const launcherSettled = launcher.then(
+        () => "resolved",
+        (error: unknown) => error,
+      );
+      await vi.waitFor(() => expect(awaitSidecarStartup).toHaveBeenCalledTimes(1));
+
+      vi.mocked(getSidecarTmuxPresence).mockResolvedValue({ present: true, unresponsive: false });
+      vi.mocked(getTmuxPanePresence).mockResolvedValue({ dead: false, unresponsive: false });
+      const waiter = startDev(service, session, project, operation());
+      const waiterSettled = waiter.then(
+        () => "resolved",
+        (error: unknown) => error,
+      );
+      await vi.waitFor(() => expect(getSidecarTmuxPresence).toHaveBeenCalledTimes(2));
+      await settleMicrotasks();
+      expect(createTmuxSidecarSession).toHaveBeenCalledTimes(1);
+      expect(allow).not.toHaveBeenCalled();
+
+      if (result === "dead") {
+        vi.mocked(getTmuxPanePresence).mockResolvedValue({ dead: true, unresponsive: false });
+      }
+      held.resolve(result);
+      const [launcherOutcome, waiterOutcome] = await Promise.all([launcherSettled, waiterSettled]);
+      if (result === "dead") {
+        expect(String((launcherOutcome as Error).message)).toMatch(DIED);
+        expect(String((waiterOutcome as Error).message)).toMatch(DIED);
+        expect(reap).toHaveBeenCalledTimes(1);
+        expect(allow).not.toHaveBeenCalled();
+      } else {
+        expect(launcherOutcome).toBe("resolved");
+        expect(waiterOutcome).toBe("resolved");
+        expect(reap).not.toHaveBeenCalled();
+        expect(allow).toHaveBeenCalledTimes(2);
+      }
+      expect(awaitSidecarStartup).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("launcher cancellation leaves the startup verdict to waiters", async () => {
+    const { service, session, project } = fixture();
+    const reap = vi.fn();
+    Object.assign(service, { reapSidecarByName: reap });
+    const held = deferredVerdict();
+    vi.mocked(awaitSidecarStartup).mockImplementationOnce(() => held.promise);
+    const controller = new AbortController();
+    const launcher = startDev(service, session, project, operation(controller.signal));
+    const launcherRejected = expect(launcher).rejects.toThrow("cancelled");
+    await vi.waitFor(() => expect(awaitSidecarStartup).toHaveBeenCalledTimes(1));
+
+    vi.mocked(getSidecarTmuxPresence).mockResolvedValue({ present: true, unresponsive: false });
+    vi.mocked(getTmuxPanePresence).mockResolvedValue({ dead: false, unresponsive: false });
+    const waiter = startDev(service, session, project, operation());
+    const waiterRejected = expect(waiter).rejects.toThrow(DIED);
+    await vi.waitFor(() => expect(getSidecarTmuxPresence).toHaveBeenCalledTimes(2));
+    await settleMicrotasks();
+
+    controller.abort();
+    await launcherRejected;
+    expect(reap).not.toHaveBeenCalled();
+
+    held.resolve("dead");
+    await waiterRejected;
+    expect(reap).not.toHaveBeenCalled();
   });
 });

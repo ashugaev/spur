@@ -13,6 +13,8 @@ import {
   type LaneState,
 } from "../../src/review-state.js";
 
+import { nativeReviewBody, parseRequest } from "../../src/review-app.js";
+
 type Stage =
   | "quality"
   | "playwright"
@@ -810,6 +812,8 @@ type Workflow = {
       with?: { stage?: Stage };
       steps?: {
         id?: string;
+        name?: string;
+        shell?: string;
         uses?: string;
         run?: string;
         env?: { SPUR_TEST_DEPLOY_EXPORT_DIR?: string };
@@ -817,6 +821,8 @@ type Workflow = {
           script?: string;
           ref?: string;
           "persist-credentials"?: boolean;
+          "go-version-file"?: string;
+          cache?: boolean;
           name?: string;
           path?: string;
           "if-no-files-found"?: string;
@@ -903,7 +909,7 @@ test("required jobs retain admission, fan out after Quality and preserve readonl
       (id) => present(ci.jobs[id]).name,
     ),
   ).toEqual(["Quality", "Playwright E2E", "Runtime Integration", "Real-Agent Smoke"]);
-  for (const name of ["release.yml", "review-approval.yml"])
+  for (const name of ["release.yml"])
     expect(JSON.stringify(await workflow(name))).not.toContain("ci-ready-admission");
 });
 
@@ -948,11 +954,25 @@ test("PR install artifact follows Quality admission and binds the canonical expo
   expect(job["timeout-minutes"]).toBe(20);
   expect(job.env).toEqual({ SPUR_BUILD_RESTART: "0" });
   const steps = present(job.steps);
-  expect(steps[0]).toEqual({
+  const initializer = present(steps[0]);
+  expect(initializer).toEqual({
+    name: "Isolate Go caches",
+    shell: "bash",
+    run: 'cache_root="$RUNNER_TEMP/spur-install-candidate-go-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"\nprintf \'GOCACHE=%s/build\\nGOMODCACHE=%s/mod\\n\' "$cache_root" "$cache_root" >> "$GITHUB_ENV"\n',
+  });
+  expect(steps[1]).toEqual({
     uses: "actions/checkout@v5",
     with: { ref: "${{ github.event.pull_request.head.sha }}", "persist-credentials": false },
   });
+  expect(steps.findIndex((step) => step.uses === "actions/setup-go@v6")).toBeGreaterThan(1);
+  expect(steps.filter((step) => step.uses === "actions/setup-go@v6")).toEqual([
+    {
+      uses: "actions/setup-go@v6",
+      with: { "go-version-file": "companion/auth-proxy/go.mod", cache: false },
+    },
+  ]);
   expect(steps.filter((step) => step.run).map((step) => step.run)).toEqual([
+    initializer.run,
     "pnpm install --frozen-lockfile",
     'bash scripts/test-deploy.sh\nprintf \'directory=%s\\n\' "$SPUR_TEST_DEPLOY_EXPORT_DIR" >> "$GITHUB_OUTPUT"\n',
   ]);
@@ -1123,4 +1143,31 @@ test("actual wrappers charge source setup across concurrent CI/Security invocati
   expect(await realChild("success", "pull_request", true)).toBe(false);
   expect(await realChild("skipped", "push", false)).toBe(true);
   expect(await realChild("success", "pull_request", false, "failure")).toBe(false);
+});
+
+test("review-app native review body is accepted by the ready class", () => {
+  const f = fixture();
+  const states = f.comments.slice(0, 2).map((comment) => readStateBody(present(comment).body));
+  states.forEach((state, index) => {
+    const row = present(f.reviews[index]);
+    row.body = nativeReviewBody(
+      parseRequest({
+        repo: state.repo,
+        pr: state.pr,
+        lane: state.lane,
+        session: state.session,
+        attempt: state.attempt,
+        H: state.H,
+        B: state.B,
+        contractDigest: policy.contractDigest,
+        receipt: "r",
+        assessment: state.assessment,
+        body: "No blockers. Verdict: APPROVE.",
+        verdict: "APPROVED",
+        rows: [{ status: "passed", evidence: "proof" }],
+      }),
+      state.session,
+    );
+  });
+  expect(controller.reviewReadiness(policy, actors, f).ready).toBe(true);
 });

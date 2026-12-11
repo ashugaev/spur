@@ -36,6 +36,28 @@ const initialSpurConfig = process.env["SPUR_CONFIG"];
 const WORKTREE_PATH_SHELL_TOKEN = "$" + "{worktreePathShell}";
 const WORKTREE_PATH_URL_TOKEN = "$" + "{worktreePathUrl}";
 
+describe("cron source enabled state", () => {
+  const read = (field: string) =>
+    parseConfigText(
+      "/tmp/spur.yaml",
+      `projects:
+  api:
+    path: /tmp
+    sources:
+      check: {type: cron, schedule: "*/5 * * * *"${field}}`,
+    ).projects["api"]?.sources["check"];
+
+  it("defaults to enabled and preserves an explicit boolean", () => {
+    expect(read("")).toMatchObject({ enabled: true });
+    expect(read(", enabled: true")).toEqual(read(""));
+    expect(read(", enabled: false")).toMatchObject({ enabled: false });
+  });
+
+  it.each(['"false"', "null"])("rejects enabled: %s", (value) => {
+    expect(() => read(`, enabled: ${value}`)).toThrow("projects.api.sources.check.enabled");
+  });
+});
+
 describe("script source configuration", () => {
   async function scriptConfig(fields: string, trigger = "") {
     return loadConfig(
@@ -5787,6 +5809,42 @@ projects:
       expect(() => loadConfig(configPath)).toThrow("must be a non-negative integer");
     },
   );
+
+  it("parses a loopback authRotation.leaseUrl in instance mode only", async () => {
+    const configPath = await writeConfig(`
+authRotation:
+  leaseUrl: http://127.0.0.1:4320
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(loadConfig(configPath).authRotation.leaseUrl).toBe("http://127.0.0.1:4320");
+    expect(loadProjectConfig(configPath).authRotation).not.toHaveProperty("leaseUrl");
+  });
+
+  it.each([
+    "https://127.0.0.1:4320",
+    "http://localhost:4310",
+    "http://100.1.2.3:4310",
+    "http://127.0.0.1",
+    "http://127.0.0.1:4310/api",
+    "http://127.0.0.1:4310/?x=1",
+    "ftp://127.0.0.1:4310",
+    "not a url",
+  ])("rejects authRotation.leaseUrl %s", async (leaseUrl) => {
+    const configPath = await writeConfig(`
+authRotation:
+  leaseUrl: "${leaseUrl}"
+projects:
+  backend:
+    path: $REPO_PATH
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "authRotation.leaseUrl must be http://127.0.0.1:<port>",
+    );
+  });
 
   it("ignores authRotation in project mode", async () => {
     const configPath = await writeConfig(`

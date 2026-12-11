@@ -72,7 +72,7 @@ import {
   DEFAULT_USER_ACTION_LOG_RETAIN_ARCHIVES,
   DEFAULT_USER_ACTION_LOG_SHARD_HOT_BYTES,
 } from "./user-action-log.js";
-import { DEFAULT_MCP_PORT, DEFAULT_UI_PORT, defaultMcpPort } from "./ports.js";
+import { DEFAULT_MCP_PORT, DEFAULT_SERVER_PORT, DEFAULT_UI_PORT, defaultMcpPort } from "./ports.js";
 import { readInstalledInstancePath } from "./installed-instance.js";
 import { DEFAULT_PROJECT_PREFLIGHT_PROMPT } from "./preflight-contract.js";
 import { parseSpawnOverrides } from "./spawn-overrides.js";
@@ -82,11 +82,11 @@ import { normalizeSelfDestructConfig } from "./self-destruct.js";
 import { SHEPHERD_PROJECT_ID } from "./shepherd.js";
 import { assertProjectIdentityNotReserved } from "./page-identity.js";
 import { BUILTIN_SIDECARS } from "./sidecars/builtins.js";
+import { endpointSchema } from "./auth-proxy.js";
 
 export const DEFAULT_PROJECT_CONFIG_FILES = ["spur.yaml", "spur.yml"] as const;
 const DEFAULT_INSTANCE_CONFIG_PATH = join(homedir(), ".spur", "config.yaml");
 const DEFAULT_SERVER_HOST = "127.0.0.1";
-const DEFAULT_SERVER_PORT = 4310;
 const DEFAULT_DATA_DIR = "~/.spur";
 const DEFAULT_WORKTREE_DIR = "~/.spur/worktrees";
 const DEFAULT_VOICE_MODEL_PATH = "~/.cache/whisper.cpp/ggml-base.bin";
@@ -744,6 +744,7 @@ function parseCronSource(
     type: "cron",
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
     schedule: asString(raw["schedule"], `${label}.schedule`),
+    enabled: asOptionalBoolean(raw["enabled"], `${label}.enabled`) ?? true,
   };
 }
 
@@ -2179,6 +2180,10 @@ function parseAuthRotation(value: unknown): AppConfig["authRotation"] {
     return DEFAULT_AUTH_ROTATION;
   }
   const root = asObject(value, "authRotation");
+  const leaseUrl = asOptionalString(root["leaseUrl"], "authRotation.leaseUrl");
+  if (leaseUrl !== undefined && !endpointSchema.safeParse(leaseUrl).success) {
+    throw new Error("authRotation.leaseUrl must be http://127.0.0.1:<port>");
+  }
   return {
     autoRotateOnRateLimit:
       asOptionalBoolean(root["autoRotateOnRateLimit"], "authRotation.autoRotateOnRateLimit") ??
@@ -2192,6 +2197,7 @@ function parseAuthRotation(value: unknown): AppConfig["authRotation"] {
     switchAuth:
       asOptionalBoolean(root["switchAuth"], "authRotation.switchAuth") ??
       DEFAULT_AUTH_ROTATION.switchAuth,
+    ...(leaseUrl !== undefined ? { leaseUrl } : {}),
   };
 }
 

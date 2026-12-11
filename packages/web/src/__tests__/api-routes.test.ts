@@ -734,6 +734,95 @@ describe("Spur web API routes", () => {
     },
   );
 
+  it("POST /api/spawn forwards forceQuota and an account_cooldown payload unchanged", async () => {
+    const cooldown = {
+      code: "account_cooldown",
+      error: "no account is ready outside the shared cooldown",
+      provider: "claude",
+      cooldownUntil: "2026-12-01T19:41:00Z",
+    };
+    mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError(cooldown.error, 409, cooldown));
+    const response = await spawnSession(
+      new NextRequest("http://localhost:3000/api/spawn", {
+        method: "POST",
+        body: JSON.stringify({ projectId: "api", prompt: "x", forceQuota: true }),
+      }),
+    );
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(cooldown);
+    expect(
+      JSON.parse((mockedSpurRequestJson.mock.calls[0]?.[1] as { body: string }).body),
+    ).toMatchObject({ forceQuota: true });
+  });
+
+  it("POST /api/sessions/:id/respawn forwards forceQuota and an account_cooldown payload", async () => {
+    const cooldown = {
+      code: "account_cooldown",
+      error: "account quota exhausted; rotation unavailable",
+      provider: "codex",
+      cooldownUntil: null,
+    };
+    mockedSpurRequestJson.mockRejectedValue(new SpurDaemonError(cooldown.error, 409, cooldown));
+    const response = await respawnSession(
+      new Request("http://localhost:3000/api/sessions/api-a1/respawn", {
+        method: "POST",
+        body: JSON.stringify({ forceQuota: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(cooldown);
+    expect(JSON.parse((mockedSpurRequestJson.mock.calls[0]?.[1] as { body: string }).body)).toEqual(
+      { forceQuota: true },
+    );
+  });
+
+  it("POST /api/sessions/:id/send forwards forceQuota and a session_rate_limited payload", async () => {
+    const limited = {
+      code: "session_rate_limited",
+      error: "Session api-a1 is rate limited",
+      sessionId: "api-a1",
+      resetAt: null,
+    };
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify(limited), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const response = await sendMessage(
+      new NextRequest("http://localhost:3000/api/sessions/api-a1/send", {
+        method: "POST",
+        body: JSON.stringify({ message: "go", queue: false, forceQuota: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(limited);
+    expect(
+      JSON.parse((mockedSpurRequest.mock.calls[0]?.[1] as { body: string }).body),
+    ).toMatchObject({ forceQuota: true });
+  });
+
+  it("POST /api/sessions/:id/restore forwards forceQuota", async () => {
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify(sessionFixture({})), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await restoreSession(
+      new Request("http://localhost:3000/api/sessions/api-a1/restore", {
+        method: "POST",
+        body: JSON.stringify({ forceQuota: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(JSON.parse((mockedSpurRequest.mock.calls[0]?.[1] as { body: string }).body)).toEqual({
+      forceQuota: true,
+    });
+  });
+
   // ── POST /api/diagnose-update ────────────────────────────────────────────
 
   it("POST /api/diagnose-update returns 400 when target is missing", async () => {
@@ -1087,46 +1176,31 @@ describe("Spur web API routes", () => {
 
   // ── POST /api/sessions/:id/answer ──────────────────────────────────────
 
-  it("POST /api/sessions/:id/answer rejects a non-integer optionIndex", async () => {
-    const response = await answerQuestion(
-      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
-        method: "POST",
-        body: JSON.stringify({ optionIndex: 1.5 }),
-      }),
-      { params: Promise.resolve({ id: "api-a1" }) },
-    );
+  it.each([["not json"], [JSON.stringify([1])], [JSON.stringify("text")], ["null"]])(
+    "POST /api/sessions/:id/answer rejects the non-object body %s",
+    async (body) => {
+      const response = await answerQuestion(
+        new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
+          method: "POST",
+          body,
+        }),
+        { params: Promise.resolve({ id: "api-a1" }) },
+      );
 
-    expect(response.status).toBe(400);
-    expect(mockedSpurRequest).not.toHaveBeenCalled();
-  });
+      expect(response.status).toBe(400);
+      expect(mockedSpurRequest).not.toHaveBeenCalled();
+    },
+  );
 
-  it("POST /api/sessions/:id/answer rejects a negative optionIndex", async () => {
-    const response = await answerQuestion(
-      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
-        method: "POST",
-        body: JSON.stringify({ optionIndex: -1 }),
-      }),
-      { params: Promise.resolve({ id: "api-a1" }) },
-    );
-
-    expect(response.status).toBe(400);
-    expect(mockedSpurRequest).not.toHaveBeenCalled();
-  });
-
-  it("POST /api/sessions/:id/answer rejects a missing optionIndex", async () => {
-    const response = await answerQuestion(
-      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
-        method: "POST",
-        body: JSON.stringify({}),
-      }),
-      { params: Promise.resolve({ id: "api-a1" }) },
-    );
-
-    expect(response.status).toBe(400);
-    expect(mockedSpurRequest).not.toHaveBeenCalled();
-  });
-
-  it("POST /api/sessions/:id/answer proxies a valid optionIndex to the daemon", async () => {
+  it.each([
+    [{ optionIndex: 2 }],
+    [{ menuId: "toolu_1", optionIndex: 1 }],
+    [{ requestId: "q-1", questionIndex: 0, value: "utc" }],
+    [{ requestId: "q-1", questionIndex: 1, values: ["web", "cli"] }],
+    [{ requestId: "q-1", questionIndex: 2, text: "Use UTC" }],
+    [{ challenge: "c-1", decision: "approved" }],
+    [{ challenge: "c-1", decision: "rejected" }],
+  ])("POST /api/sessions/:id/answer proxies %j to the daemon verbatim", async (answer) => {
     mockedSpurRequest.mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), {
         status: 200,
@@ -1137,7 +1211,7 @@ describe("Spur web API routes", () => {
     const response = await answerQuestion(
       new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
         method: "POST",
-        body: JSON.stringify({ optionIndex: 2 }),
+        body: JSON.stringify(answer),
       }),
       { params: Promise.resolve({ id: "api-a1" }) },
     );
@@ -1147,9 +1221,30 @@ describe("Spur web API routes", () => {
       "/sessions/api-a1/answer",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ optionIndex: 2 }),
+        body: JSON.stringify(answer),
       }),
     );
+  });
+
+  it("answer forwards a daemon 409 for a superseded request", async () => {
+    const conflict = { error: "Question already answered or changed", code: "request_superseded" };
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify(conflict), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const response = await answerQuestion(
+      new NextRequest("http://localhost:3000/api/sessions/api-a1/answer", {
+        method: "POST",
+        body: JSON.stringify({ requestId: "q-old", questionIndex: 0, value: "utc" }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual(conflict);
   });
 
   it("answer forwards a non-2xx status and body verbatim", async () => {
@@ -5283,6 +5378,21 @@ describe("Spur web API routes", () => {
       );
       expect(await result.json()).toEqual({ saved: true });
     });
+
+    it.each(["", "&trigger="])(
+      "GET /api/cron/edit forwards the source settings identity%s",
+      async (suffix) => {
+        mockedSpurRequestJson.mockResolvedValue({ enabled: false });
+        const query = `?project=api&source=nightly${suffix}`;
+        const result = await getCronDraft(
+          new NextRequest(`http://localhost:3000/api/cron/edit${query}`),
+        );
+        expect(mockedSpurRequestJson).toHaveBeenCalledWith(`/projects/cron/edit${query}`, {
+          timeoutMs: 10_000,
+        });
+        expect(await result.json()).toEqual({ enabled: false });
+      },
+    );
 
     it.each([409, 422])(
       "PATCH /api/cron/edit preserves %s and validation fields",

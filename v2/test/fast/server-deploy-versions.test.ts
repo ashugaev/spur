@@ -7,6 +7,8 @@ import type * as BuiltinsModule from "../../src/sidecars/builtins.js";
 import type * as AgentProcessesModule from "../../src/agent-processes.js";
 import type * as ServiceModule from "../../src/session-service.js";
 import type * as ServerModule from "../../src/server.js";
+import type * as AutoPingModule from "../../src/auto-ping.js";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -14,6 +16,7 @@ import { __resetReleasesCacheForTest } from "../../src/releases-cache.js";
 import { startServer } from "../../src/server.js";
 import { getVersion } from "../../src/version.js";
 import { listSessions } from "../../src/metadata.js";
+import { startOnFreePort } from "../helpers/common.js";
 
 const fixtureIsolation = vi.hoisted(() => {
   type WorkMethod = "spawn" | "sendWithAttempt" | "deliverPrepared" | "runAutoUpdateTick";
@@ -77,8 +80,15 @@ const fixtureIsolation = vi.hoisted(() => {
     stopSettled: boolean;
     stopRejected: boolean;
     stopError: unknown;
+    lifecycle: "pending" | "started" | "expected-bind-failed";
+    startupEvents: string[];
+    failedListener: Pick<HttpModule.Server, "listening"> | null;
+    autoPing: { disposed: boolean; timer: unknown } | null;
+    disposeMethod: ServiceModule.SessionService["dispose"];
+    autoPingDispose: AutoPingModule.AutoPingService["dispose"] | null;
   }
   const records = new Map<ServiceModule.SessionService, RecordEntry>();
+  const autoPings = new Map<object, RecordEntry>();
   const dataDirs = new Set<string>();
   const counters = { observations: 0, authExcluded: 0, builtinExcluded: 0, forbidden: 0 };
   const reject = (): Promise<never> => {
@@ -86,6 +96,15 @@ const fixtureIsolation = vi.hoisted(() => {
     return Promise.reject(new Error("Deploy fixture forbids external control"));
   };
   const verify = (record: RecordEntry): void => {
+    if (
+      record.service.dispose !== record.disposeMethod ||
+      Object.getOwnPropertyDescriptor(record.service, "dispose") !== undefined ||
+      (record.autoPing !== null &&
+        ((record.autoPing as unknown as AutoPingModule.AutoPingService).dispose !==
+          record.autoPingDispose ||
+          Object.getOwnPropertyDescriptor(record.autoPing, "dispose") !== undefined))
+    )
+      throw new Error("Deploy cleanup observer identity changed");
     for (const shadow of record.shadows) {
       const descriptor = Object.getOwnPropertyDescriptor(shadow.target, shadow.name);
       if (
@@ -130,6 +149,12 @@ const fixtureIsolation = vi.hoisted(() => {
         stopSettled: false,
         stopRejected: false,
         stopError: undefined,
+        lifecycle: "pending",
+        startupEvents: [],
+        failedListener: null,
+        autoPing: null,
+        disposeMethod: service.dispose,
+        autoPingDispose: null,
       };
       records.set(service, record);
       if (!dataDirs.has(record.dataDir)) throw new Error("Deploy fixture data root not registered");
@@ -205,6 +230,66 @@ const fixtureIsolation = vi.hoisted(() => {
         throw new Error("Deploy raw instance mismatch");
       verify(record);
       record.stop = server.stop.bind(server);
+      record.lifecycle = "started";
+    },
+    disposeService(service: ServiceModule.SessionService, dispose: () => void): void {
+      const record = records.get(service);
+      if (!record) throw new Error("Unregistered deploy service disposal");
+      dispose();
+      if (record.lifecycle === "pending") record.startupEvents.push("service.dispose");
+    },
+    installAutoPing(ping: AutoPingModule.AutoPingService, dataDir: string): void {
+      const matches = [...records.values()].filter((record) => record.dataDir === dataDir);
+      const record = matches[0];
+      if (matches.length !== 1 || !record || record.autoPing !== null || autoPings.has(ping))
+        throw new Error("Ambiguous deploy AutoPing identity");
+      record.autoPing = ping as unknown as NonNullable<RecordEntry["autoPing"]>;
+      record.autoPingDispose = ping.dispose;
+      autoPings.set(ping, record);
+    },
+    disposeAutoPing(ping: AutoPingModule.AutoPingService, dispose: () => void): void {
+      const record = autoPings.get(ping);
+      if (!record) throw new Error("Unregistered deploy AutoPing disposal");
+      dispose();
+      if (record.lifecycle === "pending") record.startupEvents.push("autoPing.dispose");
+    },
+    closedStartupListener(
+      service: ServiceModule.SessionService,
+      listener: Pick<HttpModule.Server, "listening">,
+    ): void {
+      const record = records.get(service);
+      if (!record) throw new Error("Unregistered deploy listener close");
+      if (record.lifecycle === "pending") {
+        if (record.failedListener !== null) throw new Error("Duplicate startup close callback");
+        record.failedListener = listener;
+        record.startupEvents.push("http.close.callback");
+      }
+    },
+    async expectedBindFailure(
+      service: ServiceModule.SessionService,
+      listener: Pick<HttpModule.Server, "listening">,
+    ): Promise<void> {
+      const record = records.get(service);
+      if (!record) throw new Error("Missing failed startup record");
+      const deadline = Date.now() + 5_000;
+      while (!drained(record)) {
+        if (Date.now() >= deadline) throw new Error("Failed startup background work did not drain");
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      if (
+        !record ||
+        record.lifecycle !== "pending" ||
+        record.stop !== null ||
+        record.failedListener !== listener ||
+        listener.listening ||
+        record.startupEvents.join(",") !== "service.dispose,autoPing.dispose,http.close.callback" ||
+        record.autoPing?.disposed !== true ||
+        record.autoPing.timer !== null ||
+        !drained(record)
+      )
+        throw new Error("Failed bind did not complete its real startup cleanup");
+      verify(record);
+      record.lifecycle = "expected-bind-failed";
     },
     excludeBuiltin(ownedPorts: ReadonlySet<number>): Promise<number> {
       if (
@@ -224,6 +309,19 @@ const fixtureIsolation = vi.hoisted(() => {
     async teardown(): Promise<void> {
       const errors: unknown[] = [];
       for (const record of records.values()) {
+        if (record.lifecycle === "expected-bind-failed") {
+          if (
+            record.stop !== null ||
+            record.failedListener?.listening !== false ||
+            record.startupEvents.join(",") !==
+              "service.dispose,autoPing.dispose,http.close.callback" ||
+            record.autoPing?.disposed !== true ||
+            record.autoPing.timer !== null ||
+            !drained(record)
+          )
+            errors.push(new Error("Expected failed startup remains active"));
+          continue;
+        }
         if (record.stop === null) {
           errors.push(new Error("Deploy startup lacks real stop"));
           continue;
@@ -245,7 +343,13 @@ const fixtureIsolation = vi.hoisted(() => {
         }
       }
       const deadline = Date.now() + 5_000;
-      while ([...records.values()].some((record) => !record.stopSettled || !drained(record))) {
+      while (
+        [...records.values()].some(
+          (record) =>
+            (record.lifecycle !== "expected-bind-failed" && !record.stopSettled) ||
+            !drained(record),
+        )
+      ) {
         if (Date.now() >= deadline) {
           errors.push(new Error("Deploy stop or complete drain unresolved"));
           break;
@@ -254,7 +358,12 @@ const fixtureIsolation = vi.hoisted(() => {
       }
       for (const record of records.values()) {
         if (record.stopRejected) errors.push(record.stopError);
-        if (!record.stopSettled || !drained(record))
+        if (record.autoPing?.disposed !== true || record.autoPing.timer !== null)
+          errors.push(new Error("Deploy AutoPing timer remains active"));
+        if (
+          (record.lifecycle !== "expected-bind-failed" && !record.stopSettled) ||
+          !drained(record)
+        )
           errors.push(new Error("Deploy fixture remains active"));
         if (record.forbidden) errors.push(new Error("Deploy fixture attempted forbidden work"));
       }
@@ -282,6 +391,7 @@ const fixtureIsolation = vi.hoisted(() => {
         }
         records.delete(service);
       }
+      autoPings.clear();
       httpCapture.retire();
     },
   };
@@ -449,6 +559,30 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
       constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
         super(...args);
         fixtureIsolation.install(this);
+        const capture = httpCapture.active;
+        if (!capture || capture.service !== null) throw new Error("Missing unique startup window");
+        capture.service = this;
+      }
+
+      override dispose(): void {
+        fixtureIsolation.disposeService(this, () => super.dispose());
+      }
+    },
+  } satisfies typeof actual;
+});
+
+vi.mock("../../src/auto-ping.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AutoPingModule>();
+  return {
+    ...actual,
+    AutoPingService: class extends actual.AutoPingService {
+      constructor(...args: ConstructorParameters<typeof actual.AutoPingService>) {
+        super(...args);
+        fixtureIsolation.installAutoPing(this, args[0]);
+      }
+
+      override dispose(): void {
+        fixtureIsolation.disposeAutoPing(this, () => super.dispose());
       }
     },
   } satisfies typeof actual;
@@ -460,8 +594,15 @@ const httpCapture = vi.hoisted(() => {
     server: Listener;
     original: PropertyDescriptor | undefined;
     value: unknown;
-    configuredPort: 1;
-    delegatedPort: 0;
+    configuredPort: number;
+    delegatedPort: number;
+    occupied: { squatter: Server; port: number } | null;
+    occupiedLiveAtListen: boolean;
+    error: unknown;
+    originalClose: PropertyDescriptor | undefined;
+    closeValue: unknown;
+    closeCalls: number;
+    closeCallbacks: number;
     host: "127.0.0.1";
     listenCalls: number;
     forbidden: number;
@@ -469,7 +610,12 @@ const httpCapture = vi.hoisted(() => {
   const records = new Set<Bind>();
   return {
     configPort: 1 as const,
-    active: null as { servers: Listener[]; binds: Bind[] } | null,
+    active: null as {
+      servers: Listener[];
+      binds: Bind[];
+      service: ServiceModule.SessionService | null;
+      occupied: { squatter: Server; port: number } | null;
+    } | null,
     failed: [] as Listener[][],
     records,
     forbidden: 0,
@@ -477,17 +623,33 @@ const httpCapture = vi.hoisted(() => {
       if (this.forbidden) throw new Error("HTTP fixture attempted unexpected listen");
       for (const record of records) {
         const descriptor = Object.getOwnPropertyDescriptor(record.server, "listen");
+        const closeDescriptor = Object.getOwnPropertyDescriptor(record.server, "close");
         if (
           record.listenCalls !== 1 ||
           record.forbidden ||
-          record.configuredPort !== 1 ||
-          record.delegatedPort !== 0 ||
+          (record.occupied === null
+            ? record.configuredPort !== 1 || record.delegatedPort !== 0
+            : record.configuredPort !== record.occupied.port ||
+              record.delegatedPort !== record.occupied.port ||
+              !record.occupiedLiveAtListen ||
+              record.closeCalls !== 1 ||
+              record.closeCallbacks !== 1 ||
+              record.server.listening ||
+              typeof record.error !== "object" ||
+              record.error === null ||
+              !("code" in record.error) ||
+              record.error.code !== "EADDRINUSE") ||
           record.host !== "127.0.0.1" ||
           !descriptor ||
           descriptor.value !== record.value ||
           descriptor.writable !== false ||
           descriptor.configurable !== true ||
-          descriptor.enumerable !== false
+          descriptor.enumerable !== false ||
+          !closeDescriptor ||
+          closeDescriptor.value !== record.closeValue ||
+          closeDescriptor.writable !== false ||
+          closeDescriptor.configurable !== true ||
+          closeDescriptor.enumerable !== false
         ) {
           throw new Error("HTTP fixture bind guard changed");
         }
@@ -498,6 +660,10 @@ const httpCapture = vi.hoisted(() => {
         if (record.original) Object.defineProperty(record.server, "listen", record.original);
         else if (!Reflect.deleteProperty(record.server, "listen"))
           throw new Error("HTTP listen retirement failed");
+        if (record.originalClose)
+          Object.defineProperty(record.server, "close", record.originalClose);
+        else if (!Reflect.deleteProperty(record.server, "close"))
+          throw new Error("HTTP close retirement failed");
         records.delete(record);
       }
     },
@@ -553,12 +719,20 @@ vi.mock("node:http", async (importOriginal) => {
     if (capture) {
       capture.servers.push(server);
       const originalListen = server.listen.bind(server);
+      const originalClose = server.close.bind(server);
       const bind = {
         server,
         original: Object.getOwnPropertyDescriptor(server, "listen"),
         value: undefined as unknown,
-        configuredPort: httpCapture.configPort,
-        delegatedPort: 0 as const,
+        configuredPort: capture.occupied?.port ?? httpCapture.configPort,
+        delegatedPort: capture.occupied?.port ?? 0,
+        occupied: capture.occupied,
+        occupiedLiveAtListen: false,
+        error: undefined as unknown,
+        originalClose: Object.getOwnPropertyDescriptor(server, "close"),
+        closeValue: undefined as unknown,
+        closeCalls: 0,
+        closeCallbacks: 0,
         host: "127.0.0.1" as const,
         listenCalls: 0,
         forbidden: 0,
@@ -574,7 +748,7 @@ vi.mock("node:http", async (importOriginal) => {
           !capture.servers.includes(server) ||
           !capture.binds.includes(bind) ||
           listenArgs.length !== 3 ||
-          listenArgs[0] !== httpCapture.configPort ||
+          listenArgs[0] !== bind.configuredPort ||
           listenArgs[1] !== bind.host ||
           !isCallback(listenArgs[2]) ||
           bind.listenCalls !== 0
@@ -583,8 +757,29 @@ vi.mock("node:http", async (importOriginal) => {
           httpCapture.forbidden++;
           throw new Error("HTTP fixture rejects unexpected listen");
         }
+        if (bind.occupied !== null) {
+          const address = bind.occupied.squatter.address();
+          if (
+            !bind.occupied.squatter.listening ||
+            !address ||
+            typeof address === "string" ||
+            address.address !== bind.host ||
+            address.port !== bind.occupied.port ||
+            bind.occupied.port <= 1
+          ) {
+            bind.forbidden++;
+            throw new Error("Occupied bind lacks the exact live owned squatter");
+          }
+          bind.occupiedLiveAtListen = true;
+          server.once("error", (error) => {
+            bind.error = error;
+          });
+        }
         bind.listenCalls++;
-        const listening = originalListen({ port: 0, host: bind.host }, listenArgs[2]);
+        const listening = originalListen(
+          { port: bind.delegatedPort, host: bind.host },
+          listenArgs[2],
+        );
         if (listening !== server) {
           bind.forbidden++;
           httpCapture.forbidden++;
@@ -593,10 +788,30 @@ vi.mock("node:http", async (importOriginal) => {
         return listening;
       }
       bind.value = listen;
+      const close: typeof server.close = function (
+        this: HttpModule.Server<Request, Response>,
+        callback,
+      ) {
+        if (this !== server) throw new Error("HTTP fixture close changed receiver");
+        bind.closeCalls++;
+        return originalClose((error) => {
+          bind.closeCallbacks++;
+          if (!capture.service) throw new Error("Closing listener lacks its raw service");
+          fixtureIsolation.closedStartupListener(capture.service, server);
+          callback?.(error);
+        });
+      };
+      bind.closeValue = close;
       httpCapture.records.add(bind);
       capture.binds.push(bind);
       Object.defineProperty(server, "listen", {
         value: listen,
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      });
+      Object.defineProperty(server, "close", {
+        value: close,
         writable: false,
         configurable: true,
         enumerable: false,
@@ -607,9 +822,17 @@ vi.mock("node:http", async (importOriginal) => {
   return { ...actual, createServer } satisfies typeof actual;
 });
 
-async function startFixture(configPath: string) {
+async function startFixture(
+  configPath: string,
+  occupied: { squatter: Server; port: number } | null = null,
+) {
   if (httpCapture.active !== null) throw new Error("Nested HTTP fixture capture");
-  const window: NonNullable<typeof httpCapture.active> = { servers: [], binds: [] };
+  const window: NonNullable<typeof httpCapture.active> = {
+    servers: [],
+    binds: [],
+    service: null,
+    occupied,
+  };
   httpCapture.active = window;
   let started: Awaited<ReturnType<typeof startServer>> | undefined;
   try {
@@ -635,6 +858,30 @@ async function startFixture(configPath: string) {
     return { server: started, port: address.port, listener };
   } catch (error) {
     httpCapture.failed.push(window.servers);
+    if (occupied !== null && !started) {
+      const bind = window.binds[0];
+      const listener = window.servers[0];
+      if (
+        !window.service ||
+        window.servers.length !== 1 ||
+        window.binds.length !== 1 ||
+        !bind ||
+        !listener ||
+        bind.server !== listener ||
+        bind.occupied !== occupied ||
+        bind.error !== error ||
+        typeof error !== "object" ||
+        error === null ||
+        !("code" in error) ||
+        error.code !== "EADDRINUSE"
+      ) {
+        throw new AggregateError([error], "Unexpected failed occupied-bind fixture", {
+          cause: error,
+        });
+      }
+      await fixtureIsolation.expectedBindFailure(window.service, listener);
+      httpCapture.verify();
+    }
     if (started) {
       try {
         await started.stop();
@@ -667,8 +914,41 @@ function isDeployVersionsResponse(value: unknown): value is DeployVersionsRespon
   );
 }
 
-async function setupConfig(port: number, autoUpdate?: boolean): Promise<string> {
-  return (await setupInstance(port, autoUpdate)).configPath;
+// Boots a daemon on a fresh port, retrying through startOnFreePort when the
+// picked port is taken before listen. beforeStart seeds dataDir per attempt.
+// configPort and onStartError exist for the stolen-port regression only.
+async function startInstance(
+  options: {
+    autoUpdate?: boolean;
+    beforeStart?: (port: number, dataDir: string) => Promise<void>;
+    configPort?: (pickedPort: number) => number;
+    onStartError?: (error: unknown) => void;
+    occupiedFirst?: { squatter: Server; port: number };
+  } = {},
+): Promise<Awaited<ReturnType<typeof startFixture>> & { dataDir: string; probePort: number }> {
+  let dataDir = "";
+  let attempts = 0;
+  const result = await startOnFreePort(
+    async (_port, configPath) => {
+      const occupied = attempts++ === 0 ? (options.occupiedFirst ?? null) : null;
+      try {
+        return await startFixture(configPath, occupied);
+      } catch (error) {
+        options.onStartError?.(error);
+        if (occupied === null)
+          throw new AggregateError([error], "Unexpected deploy startup failure", { cause: error });
+        throw error;
+      }
+    },
+    async (pickedPort) => {
+      const port = options.configPort?.(pickedPort) ?? httpCapture.configPort;
+      const instance = await setupInstance(port, options.autoUpdate);
+      dataDir = instance.dataDir;
+      await options.beforeStart?.(port, dataDir);
+      return instance.configPath;
+    },
+  );
+  return { ...result.server, dataDir, probePort: result.port };
 }
 
 async function setupInstance(
@@ -733,8 +1013,7 @@ describe("GET /deploy/versions", () => {
       }),
     );
 
-    const configPath = await setupConfig(httpCapture.configPort);
-    const { server, port } = await startFixture(configPath);
+    const { server, port } = await startInstance();
 
     try {
       // Use the real network fetch to talk to the local daemon by temporarily
@@ -766,8 +1045,7 @@ describe("GET /deploy/versions", () => {
       }),
     );
 
-    const configPath = await setupConfig(httpCapture.configPort, true);
-    const { server, port } = await startFixture(configPath);
+    const { server, port } = await startInstance({ autoUpdate: true });
 
     try {
       const realFetch = originalFetch.bind(globalThis);
@@ -785,8 +1063,7 @@ describe("GET /deploy/versions", () => {
   it("returns 200 with empty available and registryError on registry failure", async () => {
     fetchSpy.mockRejectedValueOnce(new Error("network down"));
 
-    const configPath = await setupConfig(httpCapture.configPort);
-    const { server, port } = await startFixture(configPath);
+    const { server, port } = await startInstance();
 
     try {
       const realFetch = originalFetch.bind(globalThis);
@@ -810,10 +1087,10 @@ describe("GET /deploy/versions", () => {
           headers: { "content-type": "application/json" },
         }),
     );
-    const first = await startFixture(await setupConfig(httpCapture.configPort, false));
+    const first = await startInstance({ autoUpdate: false });
     const failures: unknown[] = [];
     try {
-      const second = await startFixture(await setupConfig(httpCapture.configPort, true));
+      const second = await startInstance({ autoUpdate: true });
       try {
         expect(first.listener.listening).toBe(true);
         expect(second.listener.listening).toBe(true);
@@ -856,6 +1133,76 @@ describe("GET /deploy/versions", () => {
     if (failures.length) throw new AggregateError(failures, "HTTP listener case or stop failed");
   });
 
+  it("boots on a fresh port when the picked port is taken before listen", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ versions: {}, time: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    // An owned listener holds an OS-assigned port for the whole test, and the
+    // first attempt's config binds it: the CI case of a port taken before listen.
+    const squatter: Server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      squatter.once("error", reject);
+      squatter.listen(0, "127.0.0.1", () => {
+        squatter.off("error", reject);
+        resolve();
+      });
+    });
+    const address = squatter.address();
+    if (!address || typeof address === "string") throw new Error("squatter has no port");
+    const squattedPort = address.port;
+    const configPorts: number[] = [];
+    const startErrors: unknown[] = [];
+    try {
+      const { server, port, listener, probePort } = await startInstance({
+        occupiedFirst: { squatter, port: squattedPort },
+        configPort: (_pickedPort) => {
+          const configPort = configPorts.length === 0 ? squattedPort : httpCapture.configPort;
+          configPorts.push(configPort);
+          return configPort;
+        },
+        onStartError: (error) => startErrors.push(error),
+      });
+      try {
+        expect(configPorts[0]).toBe(squattedPort);
+        expect(startErrors[0]).toMatchObject({ code: "EADDRINUSE" });
+        expect(configPorts.length).toBe(startErrors.length + 1);
+        expect(configPorts.at(-1)).toBe(httpCapture.configPort);
+        expect(listener.listening).toBe(true);
+        const boundAddress = listener.address();
+        if (!boundAddress || typeof boundAddress === "string")
+          throw new Error("retry listener has no bound IP address");
+        expect(boundAddress.address).toBe("127.0.0.1");
+        expect(port).toBe(boundAddress.port);
+        expect(
+          [...httpCapture.records].some(
+            (record) =>
+              record.server === listener &&
+              record.occupied === null &&
+              record.configuredPort === 1 &&
+              record.delegatedPort === 0 &&
+              record.listenCalls === 1,
+          ),
+        ).toBe(true);
+        expect(probePort).toBeGreaterThan(0);
+        expect(port).not.toBe(squattedPort);
+        const realFetch = originalFetch.bind(globalThis);
+        const response = await realFetch(`http://127.0.0.1:${port}/deploy/versions`);
+        expect(response.status).toBe(200);
+        const body: unknown = await response.json();
+        expect(isDeployVersionsResponse(body)).toBe(true);
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      if (squatter.listening) {
+        await new Promise<void>((resolve) => squatter.close(() => resolve()));
+      }
+    }
+  });
+
   describe("updateFailure", () => {
     // Terminal records differ only in the two fields the notice is derived
     // from, so one seeded record per row is the whole input.
@@ -875,13 +1222,18 @@ describe("GET /deploy/versions", () => {
           headers: { "content-type": "application/json" },
         }),
       );
-      const { configPath, dataDir } = await setupInstance(httpCapture.configPort);
-      await mkdir(dataDir, { recursive: true });
-      const statePath = join(dataDir, "deploy-switch.json");
-      if (record !== null) {
-        await writeFile(statePath, `${JSON.stringify(record)}\n`, "utf8");
-      }
-      const { server, port } = await startFixture(configPath);
+      const { server, port } = await startInstance({
+        beforeStart: async (_port, dataDir) => {
+          await mkdir(dataDir, { recursive: true });
+          if (record !== null) {
+            await writeFile(
+              join(dataDir, "deploy-switch.json"),
+              `${JSON.stringify(record)}\n`,
+              "utf8",
+            );
+          }
+        },
+      });
       try {
         const realFetch = originalFetch.bind(globalThis);
         const response = await realFetch(`http://127.0.0.1:${port}/deploy/versions`);
@@ -997,9 +1349,6 @@ describe("GET /deploy/versions", () => {
           headers: { "content-type": "application/json" },
         }),
       );
-      const { configPath, dataDir } = await setupInstance(httpCapture.configPort);
-      await mkdir(dataDir, { recursive: true });
-      const statePath = join(dataDir, "deploy-switch.json");
       // A dead process identity: `reconcileDeploySwitchState` would rewrite
       // this to `failed` on read, so an unchanged file proves the route reads
       // and never reconciles.
@@ -1012,8 +1361,13 @@ describe("GET /deploy/versions", () => {
         initiator: "auto",
       };
       const onDisk = `${JSON.stringify(running)}\n`;
-      await writeFile(statePath, onDisk, "utf8");
-      const { server, port } = await startFixture(configPath);
+      const { server, port, dataDir } = await startInstance({
+        beforeStart: async (_port, dir) => {
+          await mkdir(dir, { recursive: true });
+          await writeFile(join(dir, "deploy-switch.json"), onDisk, "utf8");
+        },
+      });
+      const statePath = join(dataDir, "deploy-switch.json");
       try {
         const realFetch = originalFetch.bind(globalThis);
         const response = await realFetch(`http://127.0.0.1:${port}/deploy/versions`);

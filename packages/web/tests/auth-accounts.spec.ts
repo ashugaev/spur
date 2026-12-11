@@ -74,11 +74,47 @@ async function mockAccounts(
   });
 }
 
+/** Accounts opens from the footer ⋮ menu. */
 async function openMenu(page: Page) {
-  await page.getByRole("button", { name: "Manage agent accounts" }).click();
+  await page.getByRole("button", { name: /^More/ }).click();
+  await page.getByRole("menuitem", { name: /Accounts/ }).click();
 }
 
 test.describe("Agent accounts menu", () => {
+  test("⋮ dot marks accounts needing sign in", async ({ page }) => {
+    await mockSessions(page, []);
+    let body: AuthAccountsResponse = ACCOUNTS;
+    const requests: string[] = [];
+    await page.route("/api/auth-accounts", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      requests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+    });
+    await page.clock.install();
+    await page.goto("/");
+    const more = page.getByRole("button", { name: /^More/ });
+    await expect(more).toBeVisible();
+    await expect.poll(() => requests.length).toBeGreaterThanOrEqual(1);
+    await expect(page.getByTestId("more-attention-dot")).toBeVisible();
+    await expect(more).toHaveAccessibleName(/1 sign in/);
+    await more.click();
+    await expect(page.getByRole("menuitem", { name: /Accounts/ })).toContainText("1 sign in");
+    await page.keyboard.press("Escape");
+
+    const before = requests.length;
+    body = {
+      ...ACCOUNTS,
+      accounts: ACCOUNTS.accounts.filter((entry) => entry.status === "ready"),
+    };
+    await page.clock.fastForward(30_000);
+    await expect.poll(() => requests.length).toBeGreaterThan(before);
+    await expect(page.getByTestId("more-attention-dot")).toHaveCount(0);
+  });
+
   test("shows a loading row until accounts arrive", async ({ page }) => {
     await mockSessions(page, []);
     let release: () => void = () => undefined;
@@ -113,14 +149,14 @@ test.describe("Agent accounts menu", () => {
     await openMenu(page);
 
     const popover = page.getByTestId("auth-accounts-popover");
-    await expect(popover.getByRole("alert")).toHaveText("daemon down");
+    await expect(popover.getByRole("alert")).toContainText("daemon down");
     await expect(popover.getByTestId("auth-section-claude")).toHaveCount(0);
     failing = false;
     await popover.getByRole("button", { name: "Retry" }).click();
     await expect(popover.getByTestId("auth-section-claude")).toBeVisible();
   });
 
-  test("shows identity and quota per account without status words", async ({ page }) => {
+  test("shows identity per account with percent left on the plan line", async ({ page }) => {
     await mockSessions(page, []);
     await mockAccounts(page);
     await page.goto("/");
@@ -129,11 +165,22 @@ test.describe("Agent accounts menu", () => {
     const work = page.getByTestId("auth-account-claude-work");
     await expect(work.getByText("alek@x.com")).toBeVisible();
     await expect(work.getByText("Intelas")).toBeVisible();
-    await expect(work.getByText("62% left")).toBeVisible();
+    await expect(page.getByTestId("auth-account-meta-claude-work")).toHaveText("Intelas·62% left");
+    await expect(page.getByTestId("auth-account-quota-claude-work")).toHaveAttribute(
+      "title",
+      /^5h 62% left · resets /,
+    );
     await expect(work.getByRole("img", { name: "In use" })).toBeVisible();
     const home = page.getByTestId("auth-account-claude-home");
     await expect(home.getByText("0% left")).toBeVisible();
-    await expect(home.getByText(/^resets \d{2}:\d{2}$/)).toBeVisible();
+    await expect(home.getByText(/resets|until/)).toHaveCount(0);
+    await expect(home.getByRole("button", { name: /Clear/ })).toHaveCount(0);
+    const signIn = page.getByRole("button", { name: "Sign in New Codex account" });
+    await expect(signIn).toHaveClass(/bg-\[var\(--color-accent\)\]/);
+    await expect(signIn).toHaveClass(/text-\[var\(--color-text-inverse\)\]/);
+    const panel = page.getByRole("dialog", { name: "Accounts" });
+    const box = (await panel.boundingBox())!;
+    expect(box.width).toBe(400);
     const key = page.getByTestId("auth-account-claude-key");
     await expect(key.getByText("API key ····7Q2c")).toBeVisible();
     await expect(key.getByText("%")).toHaveCount(0);
@@ -276,6 +323,8 @@ test.describe("Agent accounts menu", () => {
     await page.keyboard.press("Escape");
 
     await expect(dialog).toBeHidden();
+    // The sign-in flow lives outside the panel: cancelling returns to the open panel.
+    await expect(page.getByRole("dialog", { name: "Accounts" })).toBeVisible();
     expect(inputs).toEqual([{ cancel: true }]);
     // Well under the 30s accounts cache window: the cancel itself refetches.
     await expect(row.getByRole("button", { name: "Sign in New Codex account" })).toBeVisible({
@@ -412,7 +461,8 @@ test.describe("Session switch account", () => {
     });
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: "Switch account" }).click();
+    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("menuitem", { name: "Switch account" }).click();
     const dialog = page.getByRole("dialog", { name: "Switch Claude account" });
     const group = dialog.getByRole("radiogroup", { name: "Switch Claude account" });
     await expect(group.getByRole("img", { name: "current" })).toBeVisible();

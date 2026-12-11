@@ -463,7 +463,7 @@ const sessionIndexCache = new Map<string, CachedSessionIndex>();
 const EMPTY_INDEX: Readonly<Record<string, string>> = Object.freeze({});
 
 /** Cap on pending inline-button choices kept per Telegram source. */
-const MAX_TELEGRAM_CHOICES = 200;
+const MAX_TELEGRAM_CHOICES = 1000;
 
 /** Cap on bot-message owners kept per Telegram source; oldest evicted first. */
 const MAX_TELEGRAM_MESSAGES = 1000;
@@ -552,7 +552,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     typeof owner.messageId === "number" &&
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
-    owner.sessionId.length > 0
+    owner.sessionId.length > 0 &&
+    (owner.question === undefined || typeof owner.question === "string")
   );
 }
 
@@ -560,7 +561,34 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   if (!value || typeof value !== "object") return false;
   const choice = value as Partial<TelegramChoice>;
   const purpose = (value as Record<string, unknown>).interfaceConsent;
+  const menu = (value as Record<string, unknown>).menu;
+  const voice = (value as Record<string, unknown>).voiceRetry;
+  const bindings = [purpose, choice.requestId, menu, voice].filter((entry) => entry !== undefined);
   return (
+    bindings.length <= 1 &&
+    (voice === undefined ||
+      (isRecord(voice) &&
+        (voice.stage === "download" || voice.stage === "transcription") &&
+        typeof voice.fileId === "string" &&
+        voice.fileId.length > 0 &&
+        typeof voice.messageId === "number" &&
+        Number.isSafeInteger(voice.messageId) &&
+        (voice.fileSize === undefined ||
+          (typeof voice.fileSize === "number" && Number.isSafeInteger(voice.fileSize))))) &&
+    (choice.requestId === undefined
+      ? choice.questionIndex === undefined
+      : typeof choice.requestId === "string" &&
+        choice.requestId.length > 0 &&
+        typeof choice.questionIndex === "number" &&
+        Number.isSafeInteger(choice.questionIndex) &&
+        choice.questionIndex >= 0) &&
+    (menu === undefined ||
+      (isRecord(menu) &&
+        typeof menu.id === "string" &&
+        menu.id.length > 0 &&
+        typeof menu.optionIndex === "number" &&
+        Number.isSafeInteger(menu.optionIndex) &&
+        menu.optionIndex >= 0)) &&
     typeof choice.token === "string" &&
     choice.token.length > 0 &&
     typeof choice.offerId === "string" &&
@@ -593,6 +621,7 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
     (target.statusMessageId === undefined ||
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
+    (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
     (target.lastInboundAt === undefined || typeof target.lastInboundAt === "string") &&
     (target.lastReplyAt === undefined || typeof target.lastReplyAt === "string") &&
     typeof target.updatedAt === "string"
@@ -911,6 +940,16 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
       : {}),
     ...(pipeline.nextStepNotBefore !== undefined
       ? { nextStepNotBefore: pipeline.nextStepNotBefore }
+      : {}),
+    ...(pipeline.stepNotLanded !== undefined
+      ? {
+          stepNotLanded: {
+            attempts: pipeline.stepNotLanded.attempts,
+            since: pipeline.stepNotLanded.since,
+            fingerprint: pipeline.stepNotLanded.fingerprint,
+            signalAtMiss: pipeline.stepNotLanded.signalAtMiss,
+          },
+        }
       : {}),
     status: pipeline.status,
     ...(pipeline.error !== undefined ? { error: pipeline.error } : {}),
@@ -3119,7 +3158,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number },
+  owner: { sessionId: string; chatId: number; question?: string },
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3131,6 +3170,7 @@ export function recordTelegramMessages(
     chatId: owner.chatId,
     messageId,
     sessionId: owner.sessionId,
+    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3149,6 +3189,33 @@ export function findTelegramMessageSession(
     (message) => message.chatId === chatId && message.messageId === messageId,
   );
   return found?.sessionId ?? null;
+}
+
+/** The declared-question marker of one bot message, or null when it posted none. */
+export function findTelegramMessageQuestion(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  chatId: number,
+  messageId: number,
+): string | null {
+  const found = readTelegramMessages(dataDir, projectId, sourceId).find(
+    (message) => message.chatId === chatId && message.messageId === messageId,
+  );
+  return found?.question ?? null;
+}
+
+/** Ids of the bot messages that posted one declared question, in send order. */
+export function findTelegramQuestionMessages(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  chatId: number,
+  question: string,
+): number[] {
+  return readTelegramMessages(dataDir, projectId, sourceId)
+    .filter((message) => message.chatId === chatId && message.question === question)
+    .map((message) => message.messageId);
 }
 
 /** Newest-last, expired entries dropped. */
@@ -3175,9 +3242,18 @@ export function readTelegramChoices(
   );
 }
 
+function isRequestBoundChoice(choice: TelegramChoice): boolean {
+  return (
+    choice.interfaceConsent !== undefined ||
+    choice.requestId !== undefined ||
+    choice.menu !== undefined
+  );
+}
+
 /**
  * Evicts whole offers, oldest first: half an offer would leave live buttons
- * beside dead ones in the same Telegram message.
+ * beside dead ones in the same Telegram message. Plain agent offers go first;
+ * request-bound offers only once no plain offer remains. The newest offer stays.
  */
 function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   if (choices.length <= MAX_TELEGRAM_CHOICES) return choices;
@@ -3185,15 +3261,17 @@ function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   for (const choice of choices) {
     sizes.set(choice.offerId, (sizes.get(choice.offerId) ?? 0) + 1);
   }
+  const newest = choices[choices.length - 1]?.offerId;
   const evicted = new Set<string>();
   let remaining = choices.length;
-  for (const choice of choices) {
-    if (remaining <= MAX_TELEGRAM_CHOICES) break;
-    if (evicted.has(choice.offerId)) continue;
-    // Never evict the newest offer: it is the one the user is looking at.
-    if (sizes.size - evicted.size === 1) break;
-    evicted.add(choice.offerId);
-    remaining -= sizes.get(choice.offerId) ?? 0;
+  for (const requestBound of [false, true]) {
+    for (const choice of choices) {
+      if (remaining <= MAX_TELEGRAM_CHOICES) break;
+      if (evicted.has(choice.offerId) || choice.offerId === newest) continue;
+      if (isRequestBoundChoice(choice) !== requestBound) continue;
+      evicted.add(choice.offerId);
+      remaining -= sizes.get(choice.offerId) ?? 0;
+    }
   }
   return choices.filter((choice) => !evicted.has(choice.offerId));
 }
@@ -3210,30 +3288,57 @@ function writeTelegramChoices(
 }
 
 /**
- * Records one offer for a session in a chat, retiring that session's previous
- * offer there. Empty `choices` retires without recording: two live questions
- * would let a click answer the wrong one, since the reply carries the value
- * alone. `keepInterfaceConsent` spares interface-approval choices: their click
- * is bound to a challenge, not to the latest question.
+ * Appends one offer (the choices of one Telegram message). Earlier offers stay
+ * clickable; a click spends only its own offer.
  */
 export function writeTelegramOffer(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  offer: {
-    sessionId: string;
-    chatId: number;
-    choices: TelegramChoice[];
-    keepInterfaceConsent: boolean;
-  },
+  choices: TelegramChoice[],
 ): void {
-  const kept = readTelegramChoices(dataDir, projectId, sourceId).filter(
-    (choice) =>
-      choice.sessionId !== offer.sessionId ||
-      choice.chatId !== offer.chatId ||
-      (offer.keepInterfaceConsent && choice.interfaceConsent !== undefined),
+  writeTelegramChoices(dataDir, projectId, sourceId, [
+    ...readTelegramChoices(dataDir, projectId, sourceId),
+    ...choices,
+  ]);
+}
+
+/** Retires every choice of one session in one chat, request-bound included. */
+export function retireTelegramSessionChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  chatId: number,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) => choice.sessionId !== sessionId || choice.chatId !== chatId,
   );
-  writeTelegramChoices(dataDir, projectId, sourceId, [...kept, ...offer.choices]);
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
+}
+
+/**
+ * Retires the choices bound to one request (request id, menu id or challenge);
+ * with questionIndex, only that question's choices of the request.
+ */
+export function retireTelegramRequestChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  requestId: string,
+  questionIndex?: number,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) =>
+      choice.sessionId !== sessionId ||
+      (choice.requestId === requestId
+        ? questionIndex !== undefined && choice.questionIndex !== questionIndex
+        : choice.menu?.id !== requestId && choice.interfaceConsent?.challenge !== requestId),
+  );
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }
 
 /** Looks up one pending choice without consuming it. */

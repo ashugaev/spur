@@ -32,6 +32,8 @@ TARGET SIZES
   iPad mini    744 and 1133 landscape   side panel collapsed, opens as overlay; 40px tap targets
   desktop      1440     full layout, side panel inline
   Same components at every size; only placement changes. A design missing one size is incomplete.
+  Layout follows width only: below sm phone layout and sheets, sm and up desktop layout and popovers, touch included.
+  Tap targets grow by hit area, never by bar height: an invisible ::after reaches 44px below sm, 40px on touch from sm.
 
 
 ICONS

@@ -5,6 +5,9 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { needsInputLabel } from "@/components/NeedsInputDialog";
+import { FOCUS_RING_CLASS } from "@/design/classes";
 import { SendIcon } from "@/components/icons/SendIcon";
 import {
   CloseSessionIcon,
@@ -39,12 +42,53 @@ import {
   isRestorable,
   isTerminalSession,
   isTokenBudgetBlocked,
+  pendingQuestionCount,
   type DashboardRunningSidecar,
   type DashboardSession,
 } from "@/lib/types";
 import { formatIntervalDuration, formatWakeCountdown, getWakeSummary } from "@/lib/wake-format";
 
 type ActiveRowPopover = "wake" | "sidecars" | null;
+
+// Below sm an invisible ::after grows the tap area to 44px, on touch from sm to 40px.
+const INDICATOR_CLASS =
+  "relative inline-flex h-5 min-w-5 shrink-0 items-center justify-center gap-0.5 border px-1 text-label font-bold text-[var(--color-status-attention)] after:absolute after:left-1/2 after:top-1/2 after:-translate-x-1/2 after:-translate-y-1/2 max-sm:after:h-11 max-sm:after:w-11 sm:touch:after:h-10 sm:touch:after:w-10";
+
+/** Needs-input marker: with a request, a button with the open-question count that opens the ask modal. */
+function NeedsInputIndicator({
+  session,
+  onOpen,
+}: {
+  session: DashboardSession;
+  onOpen?: (session: DashboardSession) => void;
+}) {
+  const label = needsInputLabel(session.request);
+  if (!session.request || !onOpen) {
+    return (
+      <span
+        aria-label={label}
+        className={`${INDICATOR_CLASS} border-[var(--color-border-subtle)]`}
+        role="img"
+        title={label}
+      >
+        <ChatIcon className="h-3 w-3" />
+      </span>
+    );
+  }
+  return (
+    <button
+      aria-haspopup="dialog"
+      aria-label={label}
+      className={`${INDICATOR_CLASS} border-[var(--color-status-attention-border)] transition hover:bg-[var(--color-hover-overlay)] ${FOCUS_RING_CLASS}`}
+      onClick={() => onOpen(session)}
+      title={label}
+      type="button"
+    >
+      <ChatIcon className="h-3 w-3" />
+      {pendingQuestionCount(session.request)}
+    </button>
+  );
+}
 
 function WakeIndicator({
   open,
@@ -369,11 +413,14 @@ interface SessionRowProps {
   onCompleteSession: (session: DashboardSession) => Promise<unknown>;
   onRestoreSession: (session: DashboardSession) => Promise<void>;
   onSessionAction: (session: DashboardSession, action: SessionRowAction) => Promise<unknown>;
+  /** Opens the ask modal for the session's pending request. */
+  onOpenRequest?: (session: DashboardSession) => void;
 }
 
 export function SessionRow({
   projectFilterId,
   deskMemberCount,
+  onOpenRequest,
   session,
   onOpenTerminal,
   onCompleteSession,
@@ -472,6 +519,8 @@ export function SessionRow({
         sidecars={session.runningSidecars}
         onToggle={() => togglePopover("sidecars")}
       />
+
+      {isAttentionState ? <NeedsInputIndicator session={session} onOpen={onOpenRequest} /> : null}
 
       <Link
         className={`min-w-0 flex-1 truncate ${titleColor} hover:text-[var(--color-text-primary)]! hover:no-underline`}

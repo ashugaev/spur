@@ -30,6 +30,7 @@ import type * as agentsIndexModule from "../../src/agents/index.js";
 import type * as claudeModule from "../../src/agents/claude.js";
 import type * as codexModule from "../../src/agents/codex.js";
 import type * as authAccountsModule from "../../src/auth-accounts.js";
+import type * as authLeaseModule from "../../src/auth-lease.js";
 import type { AuthAccountsState } from "../../src/auth-accounts.js";
 import type { AuthRegistration, AuthRotation } from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
@@ -46,6 +47,7 @@ import type * as sessionMemoryModule from "../../src/session-memory.js";
 import type * as sharedMemoryModule from "../../src/shared-memory.js";
 import type * as todoModule from "../../src/todo.js";
 import type * as reapModule from "../../src/sidecars/reap.js";
+import type * as startupModule from "../../src/sidecars/startup.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
 import type { ProcSnapshot } from "../../src/sidecars/reap.js";
 import type { ListenerSnapshot } from "../../src/port-probe.js";
@@ -294,6 +296,7 @@ const sendInterruptKeysToTmuxMock: Mock = vi.fn();
 const sendSensitiveMessageToTmuxMock: Mock = vi.fn();
 const sendSubmitKeyToTmuxMock: Mock = vi.fn();
 const sendMenuSelectionKeysMock: Mock = vi.fn();
+const inspectMissedPasteMock: Mock = vi.fn();
 const setTmuxSocketNameMock: Mock = vi.fn();
 const tmuxPaneDeadMock: Mock = vi.fn();
 const tmuxSessionExistsMock: Mock = vi.fn();
@@ -336,6 +339,7 @@ const getSidecarTmuxPresenceMock = vi.fn(
 );
 const waitForTmuxReadyMock: Mock = vi.fn();
 const createWorktreeMock: Mock = vi.fn();
+const branchStatusMock: Mock = vi.fn();
 const findWorktreePathForBranchMock: Mock = vi.fn();
 const hasUncommittedChangesMock: Mock = vi.fn();
 const isGitWorktreeMock: Mock = vi.fn();
@@ -374,6 +378,7 @@ const setSharedMemoryMock: Mock = vi.fn();
 const removeSharedMemoryMock: Mock = vi.fn();
 const withSharedMemoryInstructionsMock: Mock = vi.fn();
 const runSpawnPreflightMock: Mock = vi.fn();
+class MockPreflightQuotaError extends Error {}
 class MockPreflightBranchValidationError extends Error {
   constructor(
     readonly branch: string,
@@ -384,6 +389,7 @@ class MockPreflightBranchValidationError extends Error {
   }
 }
 const logSpurEventMock: Mock = vi.fn();
+const logSpurEventUncollapsedMock: Mock = vi.fn();
 const flushEventLogCollapseMock: Mock = vi.fn();
 const tryRotateMock: Mock = vi.fn();
 const readClaudeJsonlStateMock: Mock = vi.fn();
@@ -416,6 +422,12 @@ const authProxyLoginStatusMock: Mock = vi.fn();
 const authProxyCancelLoginMock: Mock = vi.fn();
 const authProxyRemoveAccountMock: Mock = vi.fn();
 const authProxyRotationHandler: { current?: (rotation: AuthRotation) => void } = {};
+const authProxyClearCooldownMock: Mock = vi.fn();
+const authProxyCooldownBlockedHandler: { current?: (accountId: string) => void } = {};
+const authLeaseConstructorMock: Mock = vi.fn();
+const authLeaseRegisterMock: Mock = vi.fn();
+const authLeaseRevokeMock: Mock = vi.fn();
+const ownerAliveMock: Mock = vi.fn();
 
 interface TestAccount {
   id: string;
@@ -506,6 +518,23 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
     .mockReset()
     .mockImplementation(async (accountId: string) => ({ accountId, status: "sign-in-required" }));
   authProxyRemoveAccountMock.mockReset().mockResolvedValue(undefined);
+  authProxyClearCooldownMock.mockReset().mockResolvedValue({ cleared: false, active: false });
+  authLeaseConstructorMock.mockReset();
+  authLeaseRegisterMock.mockReset().mockImplementation(
+    async (sessionId: string): Promise<AuthRegistration> => ({
+      sessionId,
+      provider: "codex",
+      mode: "auto",
+      accountId: null,
+      effectiveAccountId: "host-primary",
+      generation: 1,
+      endpoint: "http://127.0.0.1:9911",
+      token: "lease-routing-key",
+      leaseUrl: "http://127.0.0.1:4320",
+    }),
+  );
+  authLeaseRevokeMock.mockReset().mockResolvedValue(undefined);
+  ownerAliveMock.mockReset().mockResolvedValue("alive");
 }
 const readCursorJsonlStateMock: Mock = vi.fn();
 const readCursorTokenUsageMock: Mock = vi.fn();
@@ -520,13 +549,15 @@ const readCodexRolloutStateMock: Mock = vi.fn();
 const codexRateLimitPermissionMock: Mock = vi.fn();
 const scanCodexRolloutForMessageMock: Mock = vi.fn();
 const ghMock: Mock = vi.fn();
-const TEST_ARTIFACTS_ROOT = resolve(`/tmp/spur-session-artifacts-test-${process.pid}`);
+const TEST_ARTIFACTS_ROOT = mkdtempSync(join(tmpdir(), "spur-session-artifacts-test-"));
 const artifactDirForSession = (sessionId: string) => resolve(TEST_ARTIFACTS_ROOT, sessionId);
 let TEST_DATA_DIR = resolve(`/tmp/spur-session-service-test-${process.pid}`);
 let TEST_HOME = join(TEST_DATA_DIR, "home");
 let hostHome: string | undefined;
 
 const writeTelegramOfferMock: Mock = vi.fn();
+const retireTelegramSessionChoicesMock: Mock = vi.fn();
+const retireTelegramRequestChoicesMock: Mock = vi.fn();
 const readInterfaceConsentMock: Mock = vi.fn();
 const writeInterfaceConsentMock: Mock = vi.fn();
 const consentPolicyMock: Mock = vi.fn();
@@ -626,6 +657,22 @@ vi.mock("../../src/claude-accounts.js", () => ({
   sessionClaudeHome: (sessionToolDir: string) => `${sessionToolDir}/claude-home`,
 }));
 
+vi.mock("../../src/auth-lease.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof authLeaseModule>()),
+  ownerAlive: ownerAliveMock,
+  AuthLease: class {
+    constructor(
+      readonly leaseUrl: string,
+      ...rest: unknown[]
+    ) {
+      authLeaseConstructorMock(leaseUrl, ...rest);
+    }
+    leaseIdFor = (sessionId: string) => `lease_${sessionId}`;
+    register = authLeaseRegisterMock;
+    revoke = authLeaseRevokeMock;
+  },
+}));
+
 vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
   ...(await importOriginal<typeof authAccountsModule>()),
   AuthAccounts: class {
@@ -645,9 +692,12 @@ vi.mock("../../src/auth-proxy.js", () => ({
       _configuration: unknown,
       _binaryPath: unknown,
       onRotated: (rotation: AuthRotation) => void,
+      onCooldownBlocked: (accountId: string) => void,
     ) {
       authProxyRotationHandler.current = onRotated;
+      authProxyCooldownBlockedHandler.current = onCooldownBlocked;
     }
+    clearCooldown = authProxyClearCooldownMock;
     configure = authProxyConfigureMock;
     getState = authProxyGetStateMock;
     getUsage = authProxyGetUsageMock;
@@ -764,6 +814,7 @@ vi.mock("../../src/config.js", () => ({
 
 vi.mock("../../src/preflight.js", () => ({
   PreflightBranchValidationError: MockPreflightBranchValidationError,
+  PreflightQuotaError: MockPreflightQuotaError,
   runSpawnPreflight: runSpawnPreflightMock,
 }));
 
@@ -795,6 +846,7 @@ vi.mock("../../src/event-log.js", async (importOriginal) => {
   return {
     ...actual,
     logSpurEvent: logSpurEventMock,
+    logSpurEventUncollapsed: logSpurEventUncollapsedMock,
     logUserInputEvent: (dataDir: string, input: Parameters<typeof actual.logUserInputEvent>[1]) => {
       const entry = actual.buildUserInputLogEntry(input);
       if (entry) logSpurEventMock(dataDir, entry);
@@ -858,6 +910,8 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readInterfaceConsent: readInterfaceConsentMock,
     writeInterfaceConsent: writeInterfaceConsentMock,
     writeTelegramOffer: writeTelegramOfferMock,
+    retireTelegramSessionChoices: retireTelegramSessionChoicesMock,
+    retireTelegramRequestChoices: retireTelegramRequestChoicesMock,
     retireTelegramLegacyState: vi.fn(),
     telegramBindingKey: (chatId: number, messageThreadId?: number) =>
       `${chatId}:${messageThreadId ?? "main"}`,
@@ -1007,10 +1061,31 @@ vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
   return { ...actual, snapshotProcesses: snapshotProcessesMock };
 });
 
+// The startup window runs on a per-call virtual clock: every poll advances it
+// by its sleep, so a healthy start finishes its 20 polls instantly while the
+// pane/listener probes still come from the tmux and port-probe mocks.
+vi.mock("../../src/sidecars/startup.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof startupModule>();
+  return {
+    ...actual,
+    awaitSidecarStartup: (probe: Parameters<typeof actual.awaitSidecarStartup>[0]) => {
+      let virtualNow = 0;
+      return actual.awaitSidecarStartup({
+        ...probe,
+        now: () => virtualNow,
+        sleep: async (ms) => {
+          virtualNow += ms;
+        },
+      });
+    },
+  };
+});
+
 vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
   const actual = await importOriginal<typeof runtimeTmuxModule>();
   return {
     PromptReadyTimeoutError: actual.PromptReadyTimeoutError,
+    PasteNotInComposerError: actual.PasteNotInComposerError,
     ClaudeStartupDialogError: actual.ClaudeStartupDialogError,
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
@@ -1042,6 +1117,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     sendSensitiveMessageToTmux: sendSensitiveMessageToTmuxMock,
     sendSubmitKeyToTmux: sendSubmitKeyToTmuxMock,
     sendMenuSelectionKeys: sendMenuSelectionKeysMock,
+    inspectMissedPaste: inspectMissedPasteMock,
     tmuxPaneDead: tmuxPaneDeadMock,
     tmuxSessionExists: tmuxSessionExistsMock,
     waitForTmuxReady: waitForTmuxReadyMock,
@@ -1153,6 +1229,7 @@ vi.mock("../../src/shared-memory.js", async (importOriginal) => {
 
 vi.mock("../../src/workspace.js", () => ({
   branchRefsExist: branchRefsExistMock,
+  branchStatus: branchStatusMock,
   createWorktree: createWorktreeMock,
   findWorktreePathForBranch: findWorktreePathForBranchMock,
   hasUncommittedChanges: hasUncommittedChangesMock,
@@ -1444,6 +1521,8 @@ type SessionServiceInternals = {
   agentSessionIdPersistBackoffUntil: Map<string, number>;
   lastSuccessfulTodoNudgeAt: Map<string, number>;
   lastHumanHeldNudgeRevisions: Map<string, string>;
+  triggerBatchYieldSince: Map<string, Map<string, number>>;
+  triggerBatchHeadYield: Map<string, { head: string; since: number }>;
   pruneSessionScopedState(liveIds: ReadonlySet<string>): void;
   waitForSubmitAck(
     binding: { scan(text: string): Promise<{ found: boolean; lastScannedFile: string | null }> },
@@ -1488,6 +1567,14 @@ type SessionServiceInternals = {
   claudeCompactingOverrides: Map<string, number>;
   cursorPaneReadyOverrides: Map<string, number>;
   lastClassifiedLogStates: Map<string, SessionState>;
+  retainDetectionError(
+    session: SessionRecord,
+    diagnostic: string,
+    errorSource: "runtime_probe" | "other",
+    probeRevision: number,
+  ): SessionRecord;
+  logProbeUnresponsive(session: SessionRecord, message: string): void;
+  probeUnresponsiveLogs: Map<string, unknown>;
   paneWriteLocks: Map<string, Promise<void>>;
   sessionLifecycleLocks: Map<string, Promise<void>>;
   handoffsInFlight: Map<string, unknown>;
@@ -1534,7 +1621,8 @@ type SessionServiceInternals = {
   pollAttentionStates(baseline: boolean): Promise<void>;
   attentionMonitorRunning: boolean;
   attentionMonitorSuppressedTicks: number;
-  attentionStates: Map<string, "needs_input" | "error" | "rate_limited">;
+  /** Edge key: `${attention}:${request id or ""}`. */
+  attentionStates: Map<string, `${"needs_input" | "error" | "rate_limited"}:${string}`>;
   lastObservedRunStates: Map<string, SessionState>;
   todoNudgeDisabled: Map<string, { kind: "ledger_corrupt" | "target_gone"; reason: string }>;
   todoNudgeBackoff: Map<string, { failures: number; nextRetryAtMs: number }>;
@@ -1804,6 +1892,8 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readCursorTokenUsageMock.mockReset().mockResolvedValue(undefined);
   loadConfigMock.mockReset().mockReturnValue(baseConfig());
   writeTelegramOfferMock.mockReset();
+  retireTelegramSessionChoicesMock.mockReset();
+  retireTelegramRequestChoicesMock.mockReset();
   readInterfaceConsentMock.mockReset().mockReturnValue(null);
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
@@ -1996,6 +2086,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   sendSensitiveMessageToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendSubmitKeyToTmuxMock.mockReset().mockResolvedValue(undefined);
   sendMenuSelectionKeysMock.mockReset().mockResolvedValue(undefined);
+  inspectMissedPasteMock.mockReset().mockResolvedValue(null);
   tmuxPaneDeadMock.mockReset().mockResolvedValue(false);
   tmuxSessionExistsMock.mockReset().mockResolvedValue(true);
   getTmuxSessionPresenceMock.mockReset().mockImplementation(async (name, options) => ({
@@ -2013,6 +2104,9 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   waitForTmuxReadyMock.mockReset().mockResolvedValue(undefined);
   createWorktreeMock.mockReset().mockResolvedValue("/tmp/spur-worktrees/api/api-1");
   branchRefsExistMock.mockReset().mockResolvedValue({ exists: true, remote: true });
+  branchStatusMock
+    .mockReset()
+    .mockResolvedValue({ exists: false, remote: false, checkedOutAt: null });
   findWorktreePathForBranchMock.mockReset().mockResolvedValue(null);
   hasUncommittedChangesMock.mockReset().mockResolvedValue(false);
   hasUnpushedCommitsMock.mockReset().mockResolvedValue(false);
@@ -2037,6 +2131,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockReset()
     .mockImplementation(() => ({ exists: workspaceExistsMock(), missing: false }));
   logSpurEventMock.mockReset();
+  logSpurEventUncollapsedMock.mockReset();
   // Default: probe unavailable, matching `readFreeKb`'s own real "swallow
   // and return undefined" contract — no `host.disk.low` event unless a
   // test explicitly opts in, so the huge pre-existing spawn-event-sequence
@@ -2354,6 +2449,7 @@ export {
   sendSensitiveMessageToTmuxMock,
   sendSubmitKeyToTmuxMock,
   sendMenuSelectionKeysMock,
+  inspectMissedPasteMock,
   tmuxPaneDeadMock,
   tmuxSessionExistsMock,
   getTmuxSessionPresenceMock,
@@ -2361,6 +2457,7 @@ export {
   getSidecarTmuxPresenceMock,
   waitForTmuxReadyMock,
   createWorktreeMock,
+  branchStatusMock,
   findWorktreePathForBranchMock,
   hasUncommittedChangesMock,
   isGitWorktreeMock,
@@ -2397,7 +2494,9 @@ export {
   withSharedMemoryInstructionsMock,
   runSpawnPreflightMock,
   MockPreflightBranchValidationError,
+  MockPreflightQuotaError,
   logSpurEventMock,
+  logSpurEventUncollapsedMock,
   flushEventLogCollapseMock,
   tryRotateMock,
   readClaudeJsonlStateMock,
@@ -2427,6 +2526,12 @@ export {
   authProxyCancelLoginMock,
   authProxyRemoveAccountMock,
   authProxyRotationHandler,
+  authProxyClearCooldownMock,
+  authProxyCooldownBlockedHandler,
+  authLeaseConstructorMock,
+  authLeaseRegisterMock,
+  authLeaseRevokeMock,
+  ownerAliveMock,
   readCursorJsonlStateMock,
   readCursorTokenUsageMock,
   sendDesktopNotificationMock,
@@ -2440,6 +2545,8 @@ export {
   TEST_DATA_DIR,
   TEST_HOME,
   writeTelegramOfferMock,
+  retireTelegramSessionChoicesMock,
+  retireTelegramRequestChoicesMock,
   readInterfaceConsentMock,
   writeInterfaceConsentMock,
   consentPolicyMock,

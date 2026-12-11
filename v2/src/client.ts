@@ -16,6 +16,8 @@ import {
   type GithubPrCheckUnavailablePayload,
   type OpenPrActionRequiredPayload,
   type SessionNotRestorablePayload,
+  type AccountCooldownPayload,
+  type SessionRateLimitedPayload,
   type SidecarPortConflictPayload,
 } from "./types.js";
 
@@ -192,6 +194,17 @@ function isSessionNotRestorablePayload(payload: unknown): payload is SessionNotR
   );
 }
 
+function isQuotaBlockedPayload(
+  payload: unknown,
+): payload is AccountCooldownPayload | SessionRateLimitedPayload {
+  if (!payload || typeof payload !== "object") return false;
+  const record = payload as Partial<AccountCooldownPayload | SessionRateLimitedPayload>;
+  return (
+    (record.code === "account_cooldown" || record.code === "session_rate_limited") &&
+    typeof record.error === "string"
+  );
+}
+
 function openPrActionCommand(path: string, sessionId: string): string | null {
   const action = path.match(/^\/sessions\/[^/]+\/(complete|kill)$/)?.[1];
   if (!action) return null;
@@ -229,6 +242,11 @@ function formatDaemonError(status: number, payload: unknown, path: string): stri
         : `\`spur respawn ${payload.sessionId}\` to start a fresh session`,
     );
     return `${payload.reason}. Try ${hints.join(" or ")}.`;
+  }
+  if (isQuotaBlockedPayload(payload)) {
+    return payload.code === "account_cooldown"
+      ? `${payload.error}. Retry with --force-quota or spur auth clear-limit <accountId>.`
+      : `${payload.error}. Retry with --force-quota.`;
   }
   if (typeof payload === "object" && payload !== null && "error" in payload) {
     const error = payload.error;
