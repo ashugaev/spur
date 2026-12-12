@@ -1,12 +1,12 @@
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { writeSession } from "../../src/metadata.js";
 import { startServer } from "../../src/server.js";
 import type { SessionRecord } from "../../src/types.js";
 import { readUserActionLog } from "../../src/user-action-log.js";
-import { findFreePort } from "../helpers/common.js";
+import { startOnFreePort } from "../helpers/common.js";
 
 const roots: string[] = [];
 
@@ -21,22 +21,7 @@ async function bootServer(): Promise<{
   const dataDir = join(root, "data");
   const worktreeDir = join(root, "worktrees");
   await mkdir(repoDir, { recursive: true });
-  const port = await findFreePort();
   const configPath = join(root, "spur.yaml");
-  await writeFile(
-    configPath,
-    [
-      "server:",
-      "  host: 127.0.0.1",
-      `  port: ${port}`,
-      `dataDir: ${dataDir}`,
-      `worktreeDir: ${worktreeDir}`,
-      "projects:",
-      "  demo:",
-      `    path: ${repoDir}`,
-    ].join("\n"),
-    "utf8",
-  );
   const session: SessionRecord = {
     id: "demo-1",
     project: "demo",
@@ -53,7 +38,27 @@ async function bootServer(): Promise<{
     updatedAt: "2026-04-15T00:00:00.000Z",
   };
   writeSession(dataDir, session);
-  const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+  const { server, port } = await startOnFreePort(
+    (_port, path) => startServer(path, { info: () => undefined, warn: () => undefined }),
+    async (port) => {
+      await writeFile(
+        configPath,
+        [
+          "server:",
+          "  host: 127.0.0.1",
+          `  port: ${port}`,
+          `tmux: {socketName: ${basename(root)}}`,
+          `dataDir: ${dataDir}`,
+          `worktreeDir: ${worktreeDir}`,
+          "projects:",
+          "  demo:",
+          `    path: ${repoDir}`,
+        ].join("\n"),
+        "utf8",
+      );
+      return configPath;
+    },
+  );
   return { port, dataDir, stop: () => server.stop() };
 }
 

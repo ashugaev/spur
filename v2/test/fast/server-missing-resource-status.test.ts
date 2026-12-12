@@ -1,17 +1,15 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { readEventLog, resetEventLogCollapse, type SpurLogEntry } from "../../src/event-log.js";
 import { startServer, type StartedServer } from "../../src/server.js";
-import { findFreePort } from "../helpers/common.js";
+import { startOnFreePort } from "../helpers/common.js";
 
-async function setupConfig(): Promise<{ configPath: string; dataDir: string; port: number }> {
-  const root = await mkdtemp(join(tmpdir(), "spur-server-missing-resource-test-"));
+async function setupConfig(root: string, port: number): Promise<string> {
   const repoDir = join(root, "repo");
   const dataDir = join(root, "data");
   const worktreeDir = join(root, "worktrees");
-  const port = await findFreePort();
   await mkdir(repoDir, { recursive: true });
   const configPath = join(root, "spur.yaml");
   await writeFile(
@@ -20,6 +18,7 @@ async function setupConfig(): Promise<{ configPath: string; dataDir: string; por
       "server:",
       "  host: 127.0.0.1",
       `  port: ${port}`,
+      `tmux: {socketName: ${basename(root)}}`,
       `dataDir: ${dataDir}`,
       `worktreeDir: ${worktreeDir}`,
       "projects:",
@@ -28,7 +27,7 @@ async function setupConfig(): Promise<{ configPath: string; dataDir: string; por
     ].join("\n"),
     "utf8",
   );
-  return { configPath, dataDir, port };
+  return configPath;
 }
 
 // Servers stay alive until afterAll: server.stop() calls flushEventLogCollapse,
@@ -40,13 +39,17 @@ async function setupConfig(): Promise<{ configPath: string; dataDir: string; por
 const runningServers: StartedServer[] = [];
 
 async function startFixture(): Promise<{ dataDir: string; port: number }> {
-  const { configPath, dataDir, port } = await setupConfig();
-  const server = await startServer(configPath, {
-    info: () => undefined,
-    warn: () => undefined,
-  });
+  const root = await mkdtemp(join(tmpdir(), "spur-server-missing-resource-test-"));
+  const { server, port } = await startOnFreePort(
+    (_port, configPath) =>
+      startServer(configPath, {
+        info: () => undefined,
+        warn: () => undefined,
+      }),
+    (port) => setupConfig(root, port),
+  );
   runningServers.push(server);
-  return { dataDir, port };
+  return { dataDir: join(root, "data"), port };
 }
 
 function errorLevelRequestFailures(dataDir: string): SpurLogEntry[] {
