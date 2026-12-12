@@ -389,6 +389,24 @@ describe("session runtime logs route", () => {
       expect(all.body).toEqual(
         expect.arrayContaining([expect.objectContaining({ message: "FAILED_ARCHIVE" })]),
       );
+      // A newer exit row fills the limit; the older archived output still keeps the 200.
+      appendEventLog(dataDir, {
+        event: "service.output",
+        level: "info",
+        sessionId: "demo-1",
+        message: "OLD_OUTPUT",
+        details: { serviceId: "dead" },
+      });
+      appendEventLog(dataDir, {
+        event: "session.sidecar.exited",
+        level: "info",
+        sessionId: "demo-1",
+        message: "Sidecar gone exited",
+        details: { sidecarName: "gone", exitStatus: null },
+      });
+      const limited = await logRows(port, "demo-1", "scope=runtime&limit=1");
+      expect(limited.status).toBe(200);
+      expect(limited.body).toMatchObject([{ event: "session.sidecar.exited" }]);
     } finally {
       await stop();
     }

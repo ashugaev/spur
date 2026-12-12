@@ -90,6 +90,8 @@ interface SessionLogQuery {
   limit?: number;
   scope?: SessionLogScope;
   name?: string;
+  // Skips session.sidecar.exited rows, for callers that only ask whether other rows exist.
+  excludeSidecarExits?: boolean;
 }
 
 export function eventLogPath(dataDir: string): string {
@@ -312,6 +314,7 @@ export function readSessionEventLog(
 }
 
 function matchesSessionLogQuery(entry: SpurLogEntry, query: SessionLogQuery): boolean {
+  if (query.excludeSidecarExits && entry.event === SIDECAR_EXITED_EVENT) return false;
   if (!query.scope || query.scope === "all") {
     return query.name ? matchesRuntimeName(entry, query.name) : true;
   }

@@ -47,7 +47,6 @@ import { startDeploySwitch } from "./deploy-switch.js";
 import { EventBus } from "./event-bus.js";
 import {
   DEFAULT_EVENT_LOG_CONFIG,
-  SIDECAR_EXITED_EVENT,
   appendEventLog,
   flushEventLogCollapse,
   logSpurEvent,
@@ -2262,8 +2261,15 @@ export async function startServer(
           }
         }
         // Exit rows join the merge but never stand in for a retained pane.
-        const countedEntries = entries.filter((entry) => entry.event !== SIDECAR_EXITED_EVENT);
-        if (name && targets.length === 0 && countedEntries.length === 0) {
+        // Read apart from `entries`: the limit cut must not let exit rows hide archived rows.
+        const hasCountedEntries =
+          readSessionEventLog(info.dataDir, logsSessionId, {
+            limit: 1,
+            excludeSidecarExits: true,
+            ...(scope ? { scope } : {}),
+            ...(name ? { name } : {}),
+          }).length > 0;
+        if (name && targets.length === 0 && !hasCountedEntries) {
           sendError(response, 404, `No retained pane for runtime ${name}`);
           return;
         }
@@ -2296,11 +2302,7 @@ export async function startServer(
           }
           if (paneRows.length) sources.push(paneRows);
         }
-        if (
-          stoppedServiceId &&
-          countedEntries.length === 0 &&
-          sources.length === entrySourceCount
-        ) {
+        if (stoppedServiceId && !hasCountedEntries && sources.length === entrySourceCount) {
           sendError(response, 404, `No retained pane for runtime ${stoppedServiceId}`);
           return;
         }
