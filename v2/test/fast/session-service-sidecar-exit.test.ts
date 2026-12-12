@@ -21,12 +21,7 @@ import {
 } from "../helpers/session-service-harness.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as reapModule from "../../src/sidecars/reap.js";
-import type {
-  ProjectConfig,
-  SessionRecord,
-  SidecarConfig,
-  SidecarProcessIdentity,
-} from "../../src/types.js";
+import type { ProjectConfig, SessionRecord, SidecarProcessIdentity } from "../../src/types.js";
 
 beforeEach(async () => {
   await resetSessionServiceHarness(() => []);
@@ -55,15 +50,6 @@ interface Internals {
     >,
   ): Promise<void>;
   workspaceRetainsResources(session: SessionRecord): Promise<boolean>;
-  logSidecarExit(
-    viewerId: string,
-    ownerId: string,
-    name: string,
-    sidecar: SidecarConfig,
-    identity: SidecarProcessIdentity,
-    blocked: boolean,
-    exitStatus: number | null,
-  ): void;
   teardownSessionSidecars(session: SessionRecord): Promise<void>;
 }
 
@@ -374,33 +360,5 @@ describe("late sidecar exit event", () => {
     await Promise.all(views);
 
     expect(exits()).toHaveLength(1);
-  });
-
-  it("refuses an owner that is not eligible for a non-viewer owner record", async () => {
-    // An MCP sidecar is per-session, so a live member never views a completed anchor's;
-    // the owner gate is exercised at the logging boundary with that pairing.
-    const { internals } = await fixture({ owner: { status: "completed" }, members: [{}] });
-
-    internals.logSidecarExit(
-      "api-2",
-      "api-1",
-      "web",
-      { command: "run-web", autoStart: false, mcp: true } as unknown as SidecarConfig,
-      IDENTITY,
-      false,
-      null,
-    );
-
-    expect(exits()).toHaveLength(0);
-    internals.logSidecarExit(
-      "api-2",
-      "api-1",
-      "web",
-      { command: "run-web", autoStart: false } as unknown as SidecarConfig,
-      IDENTITY,
-      false,
-      null,
-    );
-    expect(exits().map((entry) => entry.sessionId)).toEqual(["api-2"]);
   });
 });

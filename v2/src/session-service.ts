@@ -13292,7 +13292,6 @@ export class SessionService {
           args.session.id,
           args.session.id,
           args.sidecarName,
-          args.sidecar,
           deadIdentity,
           () => wasBlocked,
         );
@@ -13916,13 +13915,12 @@ export class SessionService {
     viewerId: string,
     ownerId: string,
     name: string,
-    sidecar: SidecarConfig,
     identity: SidecarProcessIdentity,
     isBlocked: () => boolean,
   ): Promise<void> {
     if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
     const exitStatus = await tmuxPaneDeadStatus(sidecarTmuxSession(ownerId, name));
-    this.logSidecarExit(viewerId, ownerId, name, sidecar, identity, isBlocked(), exitStatus);
+    this.logSidecarExit(viewerId, ownerId, name, identity, isBlocked(), exitStatus);
   }
 
   private sidecarExitAlreadyLogged(
@@ -13938,7 +13936,6 @@ export class SessionService {
     viewerId: string,
     ownerId: string,
     name: string,
-    sidecar: SidecarConfig,
     identity: SidecarProcessIdentity,
     blocked: boolean,
     exitStatus: number | null,
@@ -13949,13 +13946,7 @@ export class SessionService {
     if (!viewer || isTerminalSessionStatus(viewer.status)) return;
     const owner = readSession(this.config.dataDir, ownerId);
     const recorded = owner?.sidecarProcs?.[name];
-    if (
-      !owner ||
-      recorded?.pid !== identity.pid ||
-      recorded.starttime !== identity.starttime ||
-      !this.sidecarEndpointEligible(owner, sidecar)
-    )
-      return;
+    if (recorded?.pid !== identity.pid || recorded.starttime !== identity.starttime) return;
     this.sidecarExitLogged.set(this.sidecarConflictKey(viewerId, name), {
       pid: identity.pid,
       starttime: identity.starttime,
@@ -14047,7 +14038,6 @@ export class SessionService {
           session.id,
           owner.id,
           name,
-          sidecar,
           identity,
           () =>
             this.sidecarEndpoints.get(this.sidecarEndpointKey(owner.id, name))?.blocked === true,
