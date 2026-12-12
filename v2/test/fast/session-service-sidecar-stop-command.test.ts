@@ -775,19 +775,30 @@ describe("sidecar stopCommand", () => {
     });
 
     it("n3: boot awaits the reap pass inline even when a sidecar has a stopCommand", async () => {
-      const { service, internals } = await fixture({ worktreeConfigOnly: true });
+      const { service, internals } = await fixture();
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
-      vi.spyOn(internals, "collectAndExecuteSidecarReapPass").mockImplementation(() => gate);
+      let reached!: () => void;
+      const passReached = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const pass = vi
+        .spyOn(internals, "collectAndExecuteSidecarReapPass")
+        .mockImplementation(() => {
+          reached();
+          return gate;
+        });
       let booted = false;
 
       const reconciled = service.reconcileStoppedSessions().then(() => {
         booted = true;
       });
-      await flush();
+      await passReached;
+      for (let i = 0; i < 20; i += 1) await stat(tmpdir());
 
+      expect(pass).toHaveBeenCalledTimes(1);
       expect(booted).toBe(false);
       release();
       await reconciled;
