@@ -2,14 +2,16 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { createServer, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { EventEmitter } from "node:events";
 import type * as ChildProcess from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { __resetReleasesCacheForTest } from "../../src/releases-cache.js";
+import { deploySwitchStatePath, readDeploySwitchState } from "../../src/deploy-switch-state.js";
 import { listenOnHostPort, startOnFreePort } from "../helpers/common.js";
 
 const CURRENT_VERSION = "0.2.0";
@@ -41,23 +43,40 @@ interface StoppableServer {
   stop(): Promise<void>;
 }
 
-let onHelperSpawn: ((version: string) => void) | null = null;
+let onHelperSpawn: ((version: string, finish: () => void) => void) | null = null;
 
 vi.mock("node:child_process", async () => {
   const actual = await vi.importActual<typeof ChildProcess>("node:child_process");
   return {
     ...actual,
-    spawn: (
-      command: string,
-      args: ReadonlyArray<string>,
-      options: { detached?: boolean; stdio?: unknown },
-    ) => {
-      if (command === "bash" && options.detached === true) {
-        const version = args[1];
-        if (typeof version === "string") onHelperSpawn?.(version);
+    spawn: (...spawnArgs: Parameters<typeof ChildProcess.spawn>) => {
+      const [command, args, options] = spawnArgs;
+      const helperPath = fileURLToPath(
+        new URL("../../scripts/install-and-restart.sh", import.meta.url),
+      );
+      if (
+        command !== "bash" ||
+        !Array.isArray(args) ||
+        args.length !== 2 ||
+        args[0] !== helperPath ||
+        options?.detached !== true ||
+        options.stdio !== "ignore"
+      ) {
+        return actual.spawn(...spawnArgs);
       }
-      const fake = new EventEmitter() as EventEmitter & { unref: () => void };
-      fake.unref = () => undefined;
+      const version = args[1];
+      const fake = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        unref(): void {
+          expect(fake.listenerCount("error")).toBe(1);
+          expect(fake.listenerCount("exit")).toBe(1);
+          if (typeof version === "string") {
+            onHelperSpawn?.(version, () => {
+              fake.emit("exit", 0);
+            });
+          }
+        },
+      });
       return fake;
     },
   };
@@ -166,8 +185,8 @@ async function bindTraceWsServer(
 
 async function closeHttpServer(server: HttpServer): Promise<void> {
   server.closeAllConnections();
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
   });
 }
 
@@ -206,7 +225,7 @@ function startTraceWsClient(port: number, trace: DeploySwitchRuntimeTrace): { st
     stop: () => {
       mounted = false;
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      socket?.close();
+      socket?.terminate();
     },
   };
 }
@@ -224,14 +243,16 @@ async function pollApi(
   baseUrl: string,
   trace: DeploySwitchRuntimeTrace,
   stopped: () => boolean,
+  signal: AbortSignal,
 ): Promise<void> {
   while (!stopped()) {
     try {
-      const response = await fetch(`${baseUrl}/info`);
+      const response = await fetch(`${baseUrl}/info`, { signal });
       if (response.ok) trace.apiPolls.ok += 1;
       else trace.apiPolls.unavailable += 1;
       traceEvent(trace, { kind: "api.poll", status: response.status });
     } catch (error) {
+      if (stopped()) return;
       trace.apiPolls.unavailable += 1;
       traceEvent(trace, {
         kind: "api.poll",
@@ -250,8 +271,12 @@ async function runTrace(mode: DeploySwitchRuntimeTrace["mode"]): Promise<DeployS
   let configPath = "";
   let daemon: StoppableServer | null = null;
   let wsServer: StoppableServer | null = null;
+  let wsClient: ReturnType<typeof startTraceWsClient> | null = null;
   let pollStopped = false;
+  const pollController = new AbortController();
+  let pollPromise: Promise<void> | null = null;
   let helperDone: Promise<void> | null = null;
+  const failures: unknown[] = [];
   const trace: DeploySwitchRuntimeTrace = {
     mode,
     currentVersion: CURRENT_VERSION,
@@ -280,30 +305,56 @@ async function runTrace(mode: DeploySwitchRuntimeTrace["mode"]): Promise<DeployS
     }, setupConfig);
     daemon = started.server;
     const baseUrl = `http://127.0.0.1:${started.port}`;
+    const statePath = deploySwitchStatePath(join(dirname(configPath), "data"));
     traceEvent(trace, { kind: "daemon.up" });
     const wsStarted = await bindTraceWsServer(trace);
     wsServer = wsStarted.server;
     wsPort = wsStarted.port;
-    const wsClient = startTraceWsClient(wsPort, trace);
+    wsClient = startTraceWsClient(wsPort, trace);
     await waitFor(() => trace.ws.opens === 1, 1_000);
 
-    onHelperSpawn = (version: string) => {
+    onHelperSpawn = (version: string, finish: () => void) => {
+      expect(readDeploySwitchState(statePath)).toMatchObject({
+        phase: "running",
+        version,
+        pid: process.pid,
+        processStartTime: expect.any(String),
+        initiator: "manual",
+      });
+      traceEvent(trace, { kind: "helper.running", version });
       trace.helperSpawnCount += 1;
       traceEvent(trace, { kind: "helper.spawn", version });
       helperDone = (async () => {
         await delay(25);
         await wsServer?.stop();
+        wsServer = null;
         await daemon?.stop();
+        daemon = null;
         traceEvent(trace, { kind: "daemon.down" });
         await delay(HELPER_OUTAGE_MS);
         daemon = await startServer(configPath, { info: () => undefined, warn: () => undefined });
         traceEvent(trace, { kind: "daemon.up" });
         wsServer = (await bindTraceWsServer(trace, wsPort)).server;
+        finish();
+        expect(readDeploySwitchState(statePath)).toMatchObject({
+          phase: "succeeded",
+          version,
+          pid: process.pid,
+          exitCode: 0,
+          initiator: "manual",
+        });
+        traceEvent(trace, { kind: "helper.succeeded", version });
         traceEvent(trace, { kind: "helper.done", version });
-      })();
+      })().catch((error: unknown) => {
+        failures.push(error);
+      });
     };
 
-    const pollPromise = pollApi(baseUrl, trace, () => pollStopped);
+    pollPromise = pollApi(baseUrl, trace, () => pollStopped, pollController.signal).catch(
+      (error: unknown) => {
+        failures.push(error);
+      },
+    );
     const response = await originalFetch(`${baseUrl}/deploy/switch`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -318,19 +369,31 @@ async function runTrace(mode: DeploySwitchRuntimeTrace["mode"]): Promise<DeployS
       await waitFor(() => trace.apiPolls.unavailable > 0 && trace.ws.opens >= 2, 2_000);
     } else {
       await delay(400);
+      expect(readDeploySwitchState(statePath)).toBeNull();
     }
-
-    pollStopped = true;
-    await pollPromise;
-    wsClient.stop();
-    return trace;
+  } catch (error) {
+    failures.push(error);
   } finally {
     pollStopped = true;
-    globalThis.fetch = originalFetch;
+    pollController.abort();
     onHelperSpawn = null;
-    await wsServer?.stop().catch(() => undefined);
-    await daemon?.stop().catch(() => undefined);
+    try {
+      wsClient?.stop();
+    } catch (error) {
+      failures.push(error);
+    }
+    try {
+      await Promise.all([helperDone, pollPromise]);
+      const stopped = await Promise.allSettled([wsServer?.stop(), daemon?.stop()]);
+      for (const result of stopped) {
+        if (result.status === "rejected") failures.push(result.reason);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   }
+  if (failures.length > 0) throw new AggregateError(failures, "Deploy runtime trace failed");
+  return trace;
 }
 
 async function writeTraceIfRequested(trace: DeploySwitchRuntimeTrace): Promise<void> {
