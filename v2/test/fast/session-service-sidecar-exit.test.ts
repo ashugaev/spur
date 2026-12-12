@@ -15,6 +15,7 @@ import {
   killTmuxSessionTreeMock,
   createTmuxSidecarSessionMock,
   getTmuxPanePidMock,
+  getSidecarTmuxPresenceMock,
   getTmuxPanePresenceMock,
   workspaceExistsMock,
   snapshotProcessesMock,
@@ -318,9 +319,30 @@ describe("late sidecar exit event", () => {
     expect(exits().map((entry) => entry.sessionId)).toEqual(["api-2"]);
   });
 
+  it("logs a start-found exit for every live desk member showing the sidecar", async () => {
+    const { service } = await fixture({ members: [{ id: "api-2" }, { id: "api-3" }] });
+
+    await service.startSidecar("api-2", "web");
+
+    expect(exits().map((entry) => entry.sessionId)).toEqual(
+      expect.arrayContaining(["api-1", "api-2", "api-3"]),
+    );
+    expect(exits()).toHaveLength(3);
+  });
+
   it("keeps exit detection armed after an unreadable start probe", async () => {
     const { service, tick } = await fixture();
     getTmuxPanePresenceMock.mockResolvedValueOnce({ dead: false, unresponsive: true });
+
+    await expect(service.startSidecar("api-1", "web")).rejects.toThrow("unreadable");
+    await tick();
+
+    expect(exits()).toHaveLength(1);
+  });
+
+  it("keeps exit detection armed after an unreadable presence probe", async () => {
+    const { service, tick } = await fixture();
+    getSidecarTmuxPresenceMock.mockResolvedValueOnce({ present: false, unresponsive: true });
 
     await expect(service.startSidecar("api-1", "web")).rejects.toThrow("unreadable");
     await tick();

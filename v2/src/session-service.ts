@@ -2367,17 +2367,20 @@ function tryRealpath(path: string): string {
   }
 }
 
+// A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
+// quoted value. A key path is the message's first token: lowercase-initial identifier
+// characters, dots, dashes and numeric brackets only.
+function rejectionReason(message: string): string {
+  if (message.startsWith("invalid YAML")) return message;
+  const field = /^([a-z][\w-]*(?:\.[\w-]+|\[\d+\])*) /.exec(message)?.[1];
+  return field ? `${field} is invalid` : "config is invalid";
+}
+
 // Cache stamp for a config file: mtime alone can repeat when two writes land
 // inside the filesystem's mtime resolution, so size rides along. Any stat
 // failure (unlinked mid-call, EACCES, a flaky network mount) yields no stamp
 // rather than throwing — callers on the 2s dashboard tick must not abort a
 // whole cycle over one unreadable file.
-// A rejection reaches the CLI and HTTP clients: keep the failing field, drop any quoted value.
-function rejectionReason(message: string): string {
-  if (message.startsWith("invalid YAML")) return message;
-  const field = /^(projects(?:\.\S+)?) /.exec(message)?.[1];
-  return field ? `${field} is invalid` : "config is invalid";
-}
 
 function tryConfigStamp(path: string): string | undefined {
   try {
@@ -13279,17 +13282,21 @@ export class SessionService {
     const ProbeError = incompleteLaunch
       ? SidecarLaunchIncompleteError
       : SidecarProbeUnresponsiveError;
-    // Unconditional: reapSidecarByName kills by tmux name, destructive with
-    // or without a recorded identity.
-    if (panePresence?.unresponsive || panePresence?.diagnostic) {
-      // An unreadable probe proved nothing about the pane: give the endpoint back so a
-      // later death still logs. An incomplete launch stays blocked.
+    // An unreadable probe proved nothing about the pane: give the endpoint back so a
+    // later death still logs. A start that found it blocked, or an incomplete launch,
+    // keeps it blocked.
+    const refuseUnreadable = (what: string): never => {
       if (!wasBlocked && !incompleteLaunch) {
         this.allowSidecarEndpoint(args.session.id, args.sidecarName);
       }
       throw new ProbeError(
-        `Sidecar ${args.sidecarName} pane state is unreadable (tmux did not answer); retry shortly`,
+        `Sidecar ${args.sidecarName} ${what} is unreadable (tmux did not answer); retry shortly`,
       );
+    };
+    // Unconditional: reapSidecarByName kills by tmux name, destructive with
+    // or without a recorded identity.
+    if (panePresence?.unresponsive || panePresence?.diagnostic) {
+      refuseUnreadable("pane state");
     }
     const paneDead = panePresence?.dead ?? false;
     if (alive && !paneDead) {
@@ -13304,13 +13311,23 @@ export class SessionService {
       // A pane that died before any tick saw it: this start is the only observer.
       const deadIdentity = owner?.sidecarProcs?.[args.sidecarName];
       if (deadIdentity) {
-        await this.observeSidecarExit(
-          args.callerId ?? args.session.id,
-          args.session.id,
-          args.sidecarName,
-          deadIdentity,
-          () => wasBlocked,
-        );
+        // Every live desk member showing a shared sidecar would log this death on a tick.
+        const viewerIds = new Set([args.callerId ?? args.session.id]);
+        if (!args.sidecar.mcp) {
+          for (const member of this.listDeskSessions(args.session)) {
+            const names = sessionSidecarNames(member, this.resolveProjectForSession(member));
+            if (names.includes(args.sidecarName)) viewerIds.add(member.id);
+          }
+        }
+        for (const viewerId of viewerIds) {
+          await this.observeSidecarExit(
+            viewerId,
+            args.session.id,
+            args.sidecarName,
+            deadIdentity,
+            () => wasBlocked,
+          );
+        }
       }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
@@ -13326,9 +13343,7 @@ export class SessionService {
       // An unreadable probe cannot reclaim a recorded process or an
       // interrupted launch whose identity was never captured.
       if ((presence.unresponsive || presence.diagnostic) && (identity || incompleteLaunch)) {
-        throw new ProbeError(
-          `Sidecar ${args.sidecarName} tmux state is unreadable (tmux did not answer); retry shortly`,
-        );
+        refuseUnreadable("tmux state");
       }
       // Own-identity no-op: the tmux supervisor is gone, but the recorded
       // process is still the exact one genuinely serving the recorded

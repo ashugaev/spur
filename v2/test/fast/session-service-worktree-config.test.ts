@@ -166,6 +166,18 @@ describe("sidecar start with a worktree spur.yaml", () => {
     const badRegex = await regex.service.startSidecar("api-1", "ui");
     expect(badRegex.configRejected?.error).toBe("projects.api.branchNaming.regex is invalid");
     expect(JSON.stringify(badRegex.configRejected)).not.toContain("secret-regex");
+    await disposeSessionServiceHarness();
+
+    await resetSessionServiceHarness(() => []);
+    mockClaudeJsonlState("waiting");
+    const root = await fixture((worktreePath) => [
+      "tmux: 5",
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+    ]);
+    const rootField = await root.service.startSidecar("api-1", "ui");
+    expect(rootField.configRejected?.error).toBe("tmux is invalid");
   });
 
   it("adds the rejection reason to the unconfigured-sidecar error", async () => {
