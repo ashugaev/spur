@@ -14,6 +14,7 @@ import {
   loadProjectConfigMock,
   getSidecarTmuxPresenceMock,
   getTmuxPanePresenceMock,
+  isHostPortFreeMock,
   getTmuxSessionActivityMock,
   isProcessRunningInTmuxMock,
   killTmuxSessionMock,
@@ -481,16 +482,47 @@ describe("sidecar stopCommand", () => {
         new Map([["api-1--web", { identity: undefined, workspaceRuntime: undefined }]]),
       );
 
-    it("reap of a dead pane with a reserved port and no identity runs stopCommand", async () => {
+    it("reap of a dead pane whose reserved port is still bound runs stopCommand", async () => {
       const { service, internals } = await fixture({ owner: { sidecarProcs: {} } });
       vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
       sidecarTmuxAliveMock.mockResolvedValue(false);
+      isHostPortFreeMock.mockResolvedValue(false);
 
       await planFor(internals);
       await service.settleBackgroundSpawns();
 
       expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
       expect(eventNames()).toContain("session.sidecar.reaped");
+    });
+
+    it("after the command freed the port the next reap pass does not run it again", async () => {
+      const { service, internals } = await fixture({ owner: { sidecarProcs: {} } });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      sidecarTmuxAliveMock.mockResolvedValue(false);
+      isHostPortFreeMock.mockResolvedValue(false);
+      runScriptProcessMock.mockImplementation(async () => {
+        isHostPortFreeMock.mockResolvedValue(true);
+        return OK;
+      });
+
+      await planFor(internals);
+      await service.settleBackgroundSpawns();
+      await planFor(internals);
+      await service.settleBackgroundSpawns();
+
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+      expect(eventNames().filter((name) => name === "session.sidecar.reaped")).toHaveLength(1);
+    });
+
+    it("a dead pane with a reserved port that is free is not a reap candidate", async () => {
+      const { internals } = await fixture({ owner: { sidecarProcs: {} } });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      sidecarTmuxAliveMock.mockResolvedValue(false);
+
+      await planFor(internals);
+
+      expect(runScriptProcessMock).not.toHaveBeenCalled();
+      expect(eventNames()).not.toContain("session.sidecar.reaped");
     });
 
     it("without stopCommand the same entry is skipped as on main", async () => {
@@ -505,26 +537,31 @@ describe("sidecar stopCommand", () => {
     });
 
     it.each([
-      ["with stopCommand", "compose-down", true],
-      ["without stopCommand", undefined, false],
-    ])("the reap policy sees a started pane %s", async (_label, stopCommand, expected) => {
-      const { internals, sessions } = await fixture({ stopCommand, owner: { sidecarProcs: {} } });
-      const { candidates } = await (
-        internals as unknown as {
-          collectSidecarReapCandidates(
-            names: Set<string>,
-            sessions: SessionRecord[],
-            snapshot: unknown,
-          ): Promise<{ candidates: { hasRecordedIdentity: boolean }[] }>;
-        }
-      ).collectSidecarReapCandidates(new Set(), [sessions.get("api-1") as SessionRecord], {
-        ok: false,
-        byPid: new Map(),
-        byPgid: new Map(),
-      });
+      ["with stopCommand and a bound port", "compose-down", false, true],
+      ["with stopCommand and a free port", "compose-down", true, false],
+      ["without stopCommand and a bound port", undefined, false, false],
+    ])(
+      "the reap policy sees a started pane %s",
+      async (_label, stopCommand, portFree, expected) => {
+        isHostPortFreeMock.mockResolvedValue(portFree);
+        const { internals, sessions } = await fixture({ stopCommand, owner: { sidecarProcs: {} } });
+        const { candidates } = await (
+          internals as unknown as {
+            collectSidecarReapCandidates(
+              names: Set<string>,
+              sessions: SessionRecord[],
+              snapshot: unknown,
+            ): Promise<{ candidates: { hasRecordedIdentity: boolean }[] }>;
+          }
+        ).collectSidecarReapCandidates(new Set(), [sessions.get("api-1") as SessionRecord], {
+          ok: false,
+          byPid: new Map(),
+          byPgid: new Map(),
+        });
 
-      expect(candidates[0]?.hasRecordedIdentity).toBe(expected);
-    });
+        expect(candidates[0]?.hasRecordedIdentity).toBe(expected);
+      },
+    );
   });
 
   it("F4: teardown runs every stopCommand before signalling any pane", async () => {
@@ -568,6 +605,25 @@ describe("sidecar stopCommand", () => {
     it("a vanished tmux session with a recorded identity runs stopCommand", async () => {
       const { service } = await fixture();
       getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+
+      await start(service);
+
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("a cold start after a clean stop (port reserved but free) does not run it", async () => {
+      const { service } = await fixture({ owner: { sidecarProcs: {} } });
+      getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+
+      await start(service);
+
+      expect(runScriptProcessMock).not.toHaveBeenCalled();
+    });
+
+    it("a cold start with the reserved port still bound runs it", async () => {
+      const { service } = await fixture({ owner: { sidecarProcs: {} } });
+      getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+      isHostPortFreeMock.mockResolvedValue(false);
 
       await start(service);
 

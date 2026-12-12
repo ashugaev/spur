@@ -5951,11 +5951,14 @@ export class SessionService {
           worktreeExists: owner ? workspaceExists(owner.worktreePath) : false,
           workspaceRunning,
           workspaceRetainedError,
-          // Pid capture is best-effort: with a stopCommand, a reserved port
-          // also proves the sidecar started, so its command runs on the reap.
+          // Pid capture is best-effort: with a stopCommand, a dead pane whose
+          // reserved port is still bound also proves a started instance left
+          // something running, so its command runs on the reap.
           hasRecordedIdentity:
             identity !== undefined ||
-            (sidecar.stopCommand !== undefined && reservedPorts.length > 0),
+            (sidecar.stopCommand !== undefined &&
+              !paneAlive &&
+              (await this.anySidecarPortBound(reservedPorts))),
           lastActivityAtMs,
           idleTtlMinutes: resolveSidecarIdleTtlMinutes(
             sidecar.idleTtlMinutes,
@@ -6190,18 +6193,18 @@ export class SessionService {
       skip();
       return;
     }
-    // A reserved port stands in for a missing identity only with a stopCommand.
-    const startedWithStopCommand = owner
-      ? Object.keys(owner.sidecarPorts?.[entry.sidecarName] ?? {}).length > 0 &&
-        this.sessionHasStopCommand(owner, entry.sidecarName)
-      : false;
-    if (
-      !(await sidecarTmuxAlive(entry.ownerId, entry.sidecarName)) &&
-      !identity &&
-      !startedWithStopCommand
-    ) {
-      skip();
-      return;
+    // A still-bound reserved port stands in for a missing identity only with a stopCommand.
+    if (!(await sidecarTmuxAlive(entry.ownerId, entry.sidecarName)) && !identity) {
+      const leftover =
+        owner !== null &&
+        this.sessionHasStopCommand(owner, entry.sidecarName) &&
+        (await this.anySidecarPortBound(
+          Object.values(owner.sidecarPorts?.[entry.sidecarName] ?? {}),
+        ));
+      if (!leftover) {
+        skip();
+        return;
+      }
     }
     if (this.isDeliveryStopped()) return;
     if (owner) {
@@ -9793,6 +9796,13 @@ export class SessionService {
         this.staleParksInFlight.delete(latest.id);
       }
     }
+  }
+
+  private async anySidecarPortBound(ports: readonly number[]): Promise<boolean> {
+    for (const port of ports) {
+      if (!(await isHostPortFree(port))) return true;
+    }
+    return false;
   }
 
   // True when the session's project (daemon or worktree config) gives the named
@@ -13570,7 +13580,14 @@ export class SessionService {
           }
         }
       }
-      if (owner && (identity || owner.sidecarPorts?.[args.sidecarName])) {
+      if (
+        owner &&
+        args.sidecar.stopCommand &&
+        (identity ||
+          (await this.anySidecarPortBound(
+            Object.values(owner.sidecarPorts?.[args.sidecarName] ?? {}),
+          )))
+      ) {
         await this.runSidecarStopCommand(owner, args.project, args.sidecarName, args.sidecar);
       }
       if (owner && identity) {
