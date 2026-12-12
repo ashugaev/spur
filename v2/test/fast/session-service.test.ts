@@ -53436,6 +53436,44 @@ describe("SessionService", () => {
     expect(envFor("codex", "spur-page-films")).not.toHaveProperty("CLAUDE_CODE_SANDBOXED");
   });
 
+  it("buildSessionEnv is the tool keys over the pure session env base", async () => {
+    const { _buildSessionEnvForTests, _sessionEnvBaseForTests } =
+      await import("../../src/session-service.js");
+    const args = {
+      agent: "claude" as const,
+      projectId: "api",
+      sessionId: "s-1",
+      artifactsSessionId: "s-1",
+      dataDir: TEST_DATA_DIR,
+      repoPath: "/tmp/repo",
+      symlinks: [],
+      extraEnv: { EXTRA: "1" },
+    };
+    const base = _sessionEnvBaseForTests(args);
+    const full = _buildSessionEnvForTests({ ...args, sessionToolDir: "/tmp/tools/s-1" });
+
+    expect(Object.keys(base)).not.toEqual(
+      expect.arrayContaining(["SPUR_SESSION_TOOL_DIR", "SPUR_SLOT_COMMAND", "PATH"]),
+    );
+    expect(full).toEqual({
+      SPUR_SESSION_TOOL_DIR: "/tmp/tools/s-1",
+      SPUR_SLOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_TODO_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_SNAPSHOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_STATUS_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_AGENT_STATE_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      PATH: expect.stringMatching(/^\/tmp\/tools\/s-1:/),
+      ...base,
+    });
+    expect(
+      _buildSessionEnvForTests({
+        ...args,
+        sessionToolDir: "/tmp/tools/s-1",
+        extraEnv: { PATH: "/custom" },
+      })["PATH"],
+    ).toBe("/custom");
+  });
+
   it("fresh-launch restore of a page agent sends its spawn prompt without the restore prefix", async () => {
     const page = createPage(TEST_DATA_DIR, { id: "films", title: "Films" });
     findAgentSessionIdMock.mockResolvedValue(null);

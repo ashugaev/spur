@@ -435,9 +435,11 @@ import {
   PromptReadyTimeoutError,
   TmuxProbeUnknownError,
   isHistoricalPsProbeDiagnostic,
+  buildCommandSessionEnv,
   type TmuxPanePidLookup,
   type TmuxSessionPanesLookup,
 } from "./runtime-tmux.js";
+import { runScriptProcess } from "./event-sources/script-process.js";
 import {
   isSystemdOomdPresent,
   readCgroupMemorySnapshot,
@@ -3229,7 +3231,7 @@ export function isForeignAgentProcessMessage(message: string): boolean {
 // hasTrustDialogAccepted false for each launched dir (Claude Code 2.1.291).
 const CLAUDE_PAGE_TRUST_ENV = "CLAUDE_CODE_SANDBOXED";
 
-function buildSessionEnv(args: {
+interface SessionEnvBaseArgs {
   agent: SessionRecord["agent"];
   projectId: string;
   sessionId: string;
@@ -3238,32 +3240,29 @@ function buildSessionEnv(args: {
   // (which always stays the session's own id) so `SPUR_SESSION` never
   // silently becomes another session's id.
   artifactsSessionId: string;
-  sessionToolDir: string;
   dataDir: string;
   repoPath: string;
   symlinks: string[];
   closeoutOwner?: boolean;
   agentLaunchId?: string;
   extraEnv?: Record<string, string>;
-}): Record<string, string> {
+}
+
+// Pure: every session env key except the tool-dir ones (`buildSessionEnv` adds
+// those). The sidecar stop command runs with this, without creating files.
+function sessionEnvBase(args: SessionEnvBaseArgs): Record<string, string> {
+  const artifactsDir = sessionArtifactsDir(args.dataDir, args.artifactsSessionId);
   const env: Record<string, string> = {
     SPUR_SESSION: args.sessionId,
     SPUR_PROJECT: args.projectId,
     SPUR_AGENT: args.agent,
     SPUR_CLOSEOUT_OWNER: args.closeoutOwner === true ? "1" : "0",
-    SPUR_SESSION_TOOL_DIR: args.sessionToolDir,
-    SPUR_SESSION_ARTIFACTS_DIR: ensureSessionArtifactsDir(args.dataDir, args.artifactsSessionId),
-    SPUR_SESSION_WORK_DIR: ensureSessionWorkDir(args.dataDir, args.artifactsSessionId),
-    SPUR_SLOT_COMMAND: join(args.sessionToolDir, SLOT_TOOL_NAME),
-    SPUR_TODO_COMMAND: join(args.sessionToolDir, TODO_TOOL_NAME),
-    SPUR_SNAPSHOT_COMMAND: join(args.sessionToolDir, SNAPSHOT_TOOL_NAME),
-    SPUR_STATUS_COMMAND: join(args.sessionToolDir, TASK_STATUS_TOOL_NAME),
-    SPUR_AGENT_STATE_COMMAND: join(args.sessionToolDir, AGENT_STATE_TOOL_NAME),
+    SPUR_SESSION_ARTIFACTS_DIR: artifactsDir,
+    SPUR_SESSION_WORK_DIR: join(artifactsDir, SESSION_WORK_DIR),
     SPUR_AGENT_STATE_FILE: join(args.dataDir, "session-agent-state", `${args.sessionId}.json`),
     // Real HOME from /etc/passwd, unaffected by sandboxes that remap $HOME to a scratch dir.
     // Sidecars that need `~/.nvm`, `~/.bashrc`, etc. should source "$SPUR_REAL_HOME/..." instead of "$HOME/...".
     SPUR_REAL_HOME: userInfo().homedir,
-    PATH: `${args.sessionToolDir}:${process.env["PATH"] ?? ""}`,
     // Pins agent self-update (`npm install -g ...`) to `~/.local` even when
     // `~/.npmrc` has been clobbered down to just a registry `_authToken`
     // line. Points at the Spur-owned globalconfig file (`ensureNpmPinFile` in
@@ -3304,11 +3303,29 @@ function buildSessionEnv(args: {
   };
 }
 
+function buildSessionEnv(
+  args: SessionEnvBaseArgs & { sessionToolDir: string },
+): Record<string, string> {
+  ensureSessionArtifactsDir(args.dataDir, args.artifactsSessionId);
+  ensureSessionWorkDir(args.dataDir, args.artifactsSessionId);
+  return {
+    SPUR_SESSION_TOOL_DIR: args.sessionToolDir,
+    SPUR_SLOT_COMMAND: join(args.sessionToolDir, SLOT_TOOL_NAME),
+    SPUR_TODO_COMMAND: join(args.sessionToolDir, TODO_TOOL_NAME),
+    SPUR_SNAPSHOT_COMMAND: join(args.sessionToolDir, SNAPSHOT_TOOL_NAME),
+    SPUR_STATUS_COMMAND: join(args.sessionToolDir, TASK_STATUS_TOOL_NAME),
+    SPUR_AGENT_STATE_COMMAND: join(args.sessionToolDir, AGENT_STATE_TOOL_NAME),
+    PATH: `${args.sessionToolDir}:${process.env["PATH"] ?? ""}`,
+    ...sessionEnvBase(args),
+  };
+}
+
 // Test-only: lets the real-npm regression test exercise the exact env
 // buildSessionEnv produces without standing up a full SessionService mock
 // harness (all other assertions on it go through the SessionService.spawn/
 // restore/send call sites instead, per the rest of this file's tests).
 export const _buildSessionEnvForTests = buildSessionEnv;
+export const _sessionEnvBaseForTests = sessionEnvBase;
 
 function newAgentLaunchId(): string {
   return randomBytes(16).toString("hex");
@@ -3363,18 +3380,20 @@ function buildSidecarRuntimeEnv(
   session: Pick<SessionRecord, "sidecarPorts">,
   sidecarName: string,
   sidecarEnv: Record<string, string> | undefined,
-  sidecarDepth: number,
+  sidecarDepth: number | undefined,
 ): Record<string, string> {
   return {
     ...sessionEnv,
     ...(sidecarEnv ?? {}),
     [SPUR_SIDECAR_NAME_ENV]: sidecarName,
-    [SPUR_SIDECAR_DEPTH_ENV]: String(sidecarDepth),
+    ...(sidecarDepth !== undefined ? { [SPUR_SIDECAR_DEPTH_ENV]: String(sidecarDepth) } : {}),
     ...sidecarPortEnv(session, sidecarName),
   };
 }
 
 const SIDECAR_STARTUP_TAIL_LINES = 40;
+// A stopCommand that outlives this is killed (process group) and the pane kill proceeds.
+const SIDECAR_STOP_TIMEOUT_MS = 30_000;
 
 type SidecarStartupVerdict = { result: "alive" | "listening" } | { result: "dead"; tail: string };
 
@@ -6130,6 +6149,15 @@ export class SessionService {
       }
     }
     if (this.isDeliveryStopped()) return;
+    if (owner) {
+      const project = this.resolveProjectForSession(owner);
+      await this.runSidecarStopCommand(
+        owner,
+        project,
+        entry.sidecarName,
+        project?.sidecars[entry.sidecarName],
+      );
+    }
     const treeRssKb =
       identity && preSignalSnapshot.ok
         ? collectTree(identity.pid, preSignalSnapshot).reduce(
@@ -24162,6 +24190,91 @@ export class SessionService {
     return outcome;
   }
 
+  private sidecarStopEnv(
+    owner: SessionRecord,
+    project: ProjectConfig,
+    sidecarName: string,
+    sidecar: SidecarConfig,
+  ): Record<string, string> {
+    const agentEnv = this.sessionAgentConfig(owner).env;
+    const sessionEnv = {
+      ...sessionEnvBase({
+        agent: owner.agent,
+        projectId: owner.project,
+        sessionId: owner.id,
+        artifactsSessionId: workspaceIdOf(owner),
+        dataDir: this.config.dataDir,
+        repoPath: project.path,
+        symlinks: project.symlinks,
+        closeoutOwner: owner.closeoutOwner === true,
+        ...(agentEnv ? { extraEnv: agentEnv } : {}),
+      }),
+      SPUR_PROJECT_CONFIG_PATH: this.resolveConfiguredProjectConfigPath(owner.project) ?? "",
+    };
+    return buildCommandSessionEnv(
+      buildSidecarRuntimeEnv(sessionEnv, owner, sidecarName, sidecar.env, undefined),
+    );
+  }
+
+  // Runs the sidecar's stopCommand before Spur signals its pane. Never throws:
+  // a failure, timeout or missing worktree is logged and the caller's kill
+  // proceeds. Holds no repeat state; the command may run again on the next
+  // stop, reap or teardown.
+  private async runSidecarStopCommand(
+    owner: SessionRecord,
+    project: ProjectConfig | undefined,
+    sidecarName: string,
+    sidecar: SidecarConfig | undefined,
+  ): Promise<void> {
+    if (!sidecar?.stopCommand || !project) return;
+    const log = (level: "info" | "warn", message: string, details: Record<string, unknown>): void =>
+      this.logEvent("session.sidecar.stop_command", {
+        level,
+        sessionId: owner.id,
+        projectId: owner.project,
+        message,
+        details: { sidecarName, ...details },
+      });
+    if (!workspaceExists(owner.worktreePath)) {
+      log("warn", `Sidecar ${sidecarName} stopCommand skipped: worktree missing`, {
+        status: "skipped",
+        reason: "worktree_missing",
+      });
+      return;
+    }
+    try {
+      const result = await runScriptProcess({
+        command: ["sh", "-lc", sidecar.stopCommand],
+        cwd: owner.worktreePath,
+        env: this.sidecarStopEnv(owner, project, sidecarName, sidecar),
+        timeoutMs: SIDECAR_STOP_TIMEOUT_MS,
+        signal: new AbortController().signal,
+      });
+      if (result.status === "ok") {
+        log("info", `Sidecar ${sidecarName} stopCommand finished`, {
+          status: "ok",
+          durationMs: result.durationMs,
+          stderrTail: result.stderrTail,
+        });
+      } else if (result.status === "failed") {
+        log("warn", `Sidecar ${sidecarName} stopCommand failed (${result.reason})`, {
+          status: "failed",
+          reason: result.reason,
+          exitCode: result.exitCode,
+          signal: result.signal,
+          durationMs: result.durationMs,
+          stderrTail: result.stderrTail,
+        });
+      }
+    } catch (error) {
+      log("warn", `Sidecar ${sidecarName} stopCommand failed (spawn)`, {
+        status: "failed",
+        reason: "spawn",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private logSidecarReapSurvivors(
     ownerId: string,
     sidecarName: string,
@@ -24331,6 +24444,12 @@ export class SessionService {
         ? await this.excludeAmbiguousCrossWorkspacePorts(owner, ownerId, recordedPortsRaw)
         : { ports: recordedPortsRaw, ambiguousPorts: [] as number[] };
       const alive = await sidecarTmuxAlive(ownerId, sidecarName);
+      if (
+        owner &&
+        (alive || owner.sidecarProcs?.[sidecarName] || owner.sidecarPorts?.[sidecarName])
+      ) {
+        await this.runSidecarStopCommand(owner, project, sidecarName, sidecar);
+      }
       const paneOutcome =
         alive || owner?.sidecarProcs?.[sidecarName]
           ? await this.killSidecar(ownerId, sidecarName)
@@ -24485,6 +24604,16 @@ export class SessionService {
       if (this.isDeliveryStopped()) break;
       const record = readSession(this.config.dataDir, ownerId);
       const identity = record?.sidecarProcs?.[scName];
+      // `session` carries the ports a terminal write may already have released
+      // from the stored owner record (the handoff and every terminal path).
+      const stopOwner = ownerId === session.id ? session : record;
+      if (
+        stopOwner &&
+        sidecar?.stopCommand &&
+        (identity || stopOwner.sidecarPorts?.[scName] || (await sidecarTmuxAlive(ownerId, scName)))
+      ) {
+        await this.runSidecarStopCommand(stopOwner, project, scName, sidecar);
+      }
       const fallback =
         record && identity ? { identity, worktreePath: record.worktreePath } : undefined;
       const pending = await signalSidecarPane(sidecarTmuxSession(ownerId, scName), fallback);
@@ -29259,7 +29388,8 @@ export class SessionService {
           fromState: observedState ?? (session.status === "errored" ? "error" : "working"),
           toState: "stopped",
         });
-        await this.cleanupSessionServices(stopped);
+        // The pre-release record: `stopped` already dropped the source's own sidecarPorts.
+        await this.cleanupSessionServices(session);
         sourceForSpawn = readSession(this.config.dataDir, sessionId) ?? stopped;
       }
 
