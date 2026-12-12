@@ -632,8 +632,9 @@ export async function readBranchDestination(
           // Reflog times have 1s resolution: any entry in the push's second may precede it.
           const before = branchLog.find((entry) => entry.time < pushEntry.time);
           if (
-            ![before, ...branchLog.filter((entry) => entry.time === pushEntry.time)].some(
-              (entry) => entry?.sha === pushEntry.sha,
+            !branchLog.some(
+              (entry) =>
+                entry.sha === pushEntry.sha && (entry === before || entry.time === pushEntry.time),
             )
           )
             continue;

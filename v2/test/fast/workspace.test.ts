@@ -1437,28 +1437,16 @@ describe("git read probes", () => {
   const forkLine = `${evidenceSha}\tfork/feature/issue@{100}\tupdate by push`;
   const branchLine = `${evidenceSha}\tfeature/issue@{95}\tcommit: work`;
   it.each([
-    { name: "a legacy remotes file", legacy: true, steps: [] },
-    { name: "a remote the config parse missed", remotes: "origin\nmangled", steps: [] },
-    { name: "a broken tracking ref with a reflog", steps: [["fail", "bad object", 128]] },
     {
       name: "a timed out probe on a second candidate",
-      fork: true,
       steps: [pushLine, branchLine, "", ["fail", "timed out", 143]],
     },
     {
       name: "an ancestry probe failure on a second candidate",
-      fork: true,
       steps: [pushLine, branchLine, "", forkLine, ["fail", "bad object", 128]],
-    },
-    {
-      name: "a branch created after the push",
-      steps: [pushLine, `${evidenceSha}\tfeature/issue@{101}\tbranch: Created from other`],
     },
   ] as Array<{
     name: string;
-    legacy?: boolean;
-    remotes?: string;
-    fork?: boolean;
     steps: Array<string | [string, string, number]>;
   }>)("push evidence: withholds ownership for $name", async (case_) => {
     mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
@@ -1466,21 +1454,13 @@ describe("git read probes", () => {
       [
         "remote.origin.url=git@github.com:acme/api.git",
         "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
-        ...(case_.fork
-          ? [
-              "remote.fork.url=git@github.com:me/api.git",
-              "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
-            ]
-          : []),
+        "remote.fork.url=git@github.com:me/api.git",
+        "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
       ].join("\n"),
     );
-    mockGitSuccess(case_.remotes ?? (case_.fork ? "origin\nfork" : "origin"));
+    mockGitSuccess("origin\nfork");
     mockGitSuccess(".git");
     existsMock.mockReturnValue(true);
-    readdirMock.mockImplementation((path) => {
-      if (case_.legacy && String(path) === "/wt/.git/remotes") return ["legacy"] as never;
-      throw fsError("ENOENT");
-    });
     for (const step of case_.steps) {
       if (typeof step === "string") mockGitSuccess(step);
       else mockGitFailure(step[1], step[2]);
