@@ -530,6 +530,20 @@ describe("sidecar stopCommand", () => {
       expect(killed()).toContain("api-1--web");
     });
 
+    it("n2: the boot pass returns early while the reaper guard is already set", async () => {
+      const { internals } = await fixture();
+      const pass = vi.spyOn(internals, "collectAndExecuteSidecarReapPass");
+      const guarded = internals as unknown as { sidecarReaperRunning: boolean };
+      guarded.sidecarReaperRunning = true;
+
+      await (
+        internals as unknown as { runBootSidecarReapPass(): Promise<void> }
+      ).runBootSidecarReapPass();
+
+      expect(pass).not.toHaveBeenCalled();
+      expect(guarded.sidecarReaperRunning).toBe(true);
+    });
+
     it("o: the attention poll does not wait for a stale park's stopCommand", async () => {
       const { service, internals } = await fixture({
         config: { staleAfterMinutes: 60 },
@@ -569,6 +583,56 @@ describe("sidecar stopCommand", () => {
       expect(internals.attentionStates.get("api-1")).toBe("needs_input:r1");
       release();
       await service.settleBackgroundSpawns();
+    });
+
+    describe("a throwing attention stop", () => {
+      async function stalePoll() {
+        const setup = await fixture({
+          config: { staleAfterMinutes: 60 },
+          owner: { updatedAt: "2026-03-18T09:00:00.000Z" },
+        });
+        tmuxPaneDeadMock.mockResolvedValue(false);
+        getTmuxSessionActivityMock.mockResolvedValue(new Date("2026-03-18T09:00:00.000Z"));
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T09:00:00.000Z") });
+        return setup;
+      }
+      const failures = () => eventsNamed("session.attention_monitor.session_failed");
+
+      it("logs the monitor's session_failed event with the project", async () => {
+        const { service, internals } = await stalePoll();
+        vi.spyOn(
+          internals as unknown as { parkStaleSession(): Promise<void> },
+          "parkStaleSession",
+        ).mockRejectedValue(new Error("park boom"));
+
+        await internals.pollAttentionStates(false);
+        await service.settleBackgroundSpawns();
+
+        expect(failures()).toHaveLength(1);
+        expect(failures()[0]).toMatchObject({
+          level: "warn",
+          sessionId: "api-1",
+          projectId: "api",
+        });
+        expect(eventNames()).not.toContain("session.attention.stop_failed");
+      });
+
+      it("skips a not-found error for a deleted session silently", async () => {
+        const { service, internals, sessions } = await stalePoll();
+        const { SessionResourceNotFoundError } = await import("../../src/session-service.js");
+        vi.spyOn(
+          internals as unknown as { parkStaleSession(): Promise<void> },
+          "parkStaleSession",
+        ).mockImplementation(async () => {
+          sessions.delete("api-1");
+          throw new SessionResourceNotFoundError("Session not found: api-1");
+        });
+
+        await internals.pollAttentionStates(false);
+        await service.settleBackgroundSpawns();
+
+        expect(failures()).toHaveLength(0);
+      });
     });
 
     it("s: one reap group throws, the other completes, the pass rejects after both settle", async () => {

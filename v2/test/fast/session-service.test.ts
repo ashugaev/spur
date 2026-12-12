@@ -53453,9 +53453,9 @@ describe("SessionService", () => {
     const base = _sessionEnvBaseForTests(args);
     const full = _buildSessionEnvForTests({ ...args, sessionToolDir: "/tmp/tools/s-1" });
 
-    expect(Object.keys(base)).not.toEqual(
-      expect.arrayContaining(["SPUR_SESSION_TOOL_DIR", "SPUR_SLOT_COMMAND", "PATH"]),
-    );
+    for (const key of ["SPUR_SESSION_TOOL_DIR", "SPUR_SLOT_COMMAND", "PATH"]) {
+      expect(base).not.toHaveProperty(key);
+    }
     expect(full).toEqual({
       SPUR_SESSION_TOOL_DIR: "/tmp/tools/s-1",
       SPUR_SLOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),

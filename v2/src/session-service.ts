@@ -9748,19 +9748,30 @@ export class SessionService {
 
   // Runs a token-budget stop or stale park off the attention poll. The id is
   // added synchronously (before the first await), so the next poll skips it.
-  private async runAttentionStop(sessionId: string, stop: () => Promise<unknown>): Promise<void> {
-    this.attentionStopsInFlight.add(sessionId);
+  private async runAttentionStop(
+    session: Pick<SessionRecord, "id" | "project">,
+    stop: () => Promise<unknown>,
+  ): Promise<void> {
+    this.attentionStopsInFlight.add(session.id);
     try {
       await stop();
     } catch (error) {
+      if (
+        error instanceof SessionResourceNotFoundError &&
+        !readSession(this.config.dataDir, session.id)
+      ) {
+        return;
+      }
       if (this.isDeliveryStopped()) return;
-      this.logEvent("session.attention.stop_failed", {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logEvent("session.attention_monitor.session_failed", {
         level: "warn",
-        sessionId,
-        message: `Attention stop failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+        sessionId: session.id,
+        projectId: session.project,
+        message: `Attention monitor skipped session ${session.id}: ${message}`,
       });
     } finally {
-      this.attentionStopsInFlight.delete(sessionId);
+      this.attentionStopsInFlight.delete(session.id);
     }
   }
 
@@ -9822,7 +9833,7 @@ export class SessionService {
             view.tokenBudgetView.warnOnly !== true
           ) {
             void this.trackBackgroundLoop(
-              this.runAttentionStop(view.id, () => this.stopForTokenBudget(view)),
+              this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
             );
             carryPrevious(view.id);
             continue;
@@ -9830,10 +9841,7 @@ export class SessionService {
           await this.checkPrForSession(session, classified.state);
           if (this.isDeliveryStopped()) return;
           if (detectionOnlyError) {
-            const previousAttention = this.attentionStates.get(view.id);
-            if (previousAttention !== undefined) nextStates.set(view.id, previousAttention);
-            const previousRunState = this.lastObservedRunStates.get(view.id);
-            if (previousRunState !== undefined) nextRunStates.set(view.id, previousRunState);
+            carryPrevious(view.id);
             continue;
           }
           const prevRunState = this.lastObservedRunStates.get(view.id);
@@ -9866,7 +9874,7 @@ export class SessionService {
             )
           ) {
             void this.trackBackgroundLoop(
-              this.runAttentionStop(view.id, () => this.parkStaleSession(view)),
+              this.runAttentionStop(session, () => this.parkStaleSession(view)),
             );
             carryPrevious(view.id);
             continue;
@@ -9924,14 +9932,7 @@ export class SessionService {
           // working->waiting edge landing on the very next tick would
           // otherwise never see its "working" predecessor). Only carry
           // forward what was actually observed before; never invent one.
-          const previousAttention = this.attentionStates.get(session.id);
-          if (previousAttention !== undefined) {
-            nextStates.set(session.id, previousAttention);
-          }
-          const previousRunState = this.lastObservedRunStates.get(session.id);
-          if (previousRunState !== undefined) {
-            nextRunStates.set(session.id, previousRunState);
-          }
+          carryPrevious(session.id);
           const message = error instanceof Error ? error.message : String(error);
           this.logEvent("session.attention_monitor.session_failed", {
             level: "warn",
