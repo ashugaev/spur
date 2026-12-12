@@ -542,24 +542,69 @@ export async function readBranchDestination(
     // reflog is the only proof of where it went.
     const readPushed = async (): Promise<BranchDestination | null> => {
       try {
-        const proven: string[] = [];
-        for (const remote of remoteNames.filter(canonicalFetch)) {
-          try {
-            const log = await runGit(
+        // Another remote whose fetch refspec writes into refs/remotes/<remote>/ also records
+        // "update by push" there, so the tracking ref no longer names its own remote.
+        const exclusive = (remote: string): boolean => {
+          const base = `refs/remotes/${remote}/`;
+          return remoteNames.every(
+            (other) =>
+              other === remote ||
+              (config.get(`remote.${other}.fetch`) ?? []).every((spec) => {
+                const destination = (spec.startsWith("+") ? spec.slice(1) : spec).split(":")[1];
+                if (!destination) return true;
+                const [head = "", ...glob] = destination.split("*");
+                return glob.length > 0
+                  ? !head.startsWith(base) && !base.startsWith(head)
+                  : !destination.startsWith(base);
+              }),
+          );
+        };
+        const candidates = remoteNames.filter(
+          (remote) => canonicalFetch(remote) && exclusive(remote),
+        );
+        if (candidates.length === 0) return null;
+        const existing = new Set(
+          (
+            await runGit(
               repoPath,
-              ["log", "-g", "--format=%H%x09%gs", `refs/remotes/${remote}/${branch}`, "--"],
+              [
+                "for-each-ref",
+                "--format=%(refname)",
+                ...candidates.map((remote) => `refs/remotes/${remote}/${branch}`),
+              ],
               GIT_READ_TIMEOUT_MS,
-            );
-            const sha = log
+            )
+          ).split("\n"),
+        );
+        let branchShas: Set<string> | undefined;
+        const proven: string[] = [];
+        for (const remote of candidates.filter((name) =>
+          existing.has(`refs/remotes/${name}/${branch}`),
+        )) {
+          const log = await runGit(
+            repoPath,
+            ["log", "-g", "--format=%H%x09%gs", `refs/remotes/${remote}/${branch}`, "--"],
+            GIT_READ_TIMEOUT_MS,
+          );
+          const sha = log
+            .split("\n")
+            .find((line) => line.slice(line.indexOf("\t") + 1) === "update by push")
+            ?.split("\t")[0];
+          if (!sha) continue;
+          // The branch itself must have been at the pushed commit, not just contain it.
+          branchShas ??= new Set(
+            (await runGit(repoPath, ["log", "-g", "--format=%H", ref, "--"], GIT_READ_TIMEOUT_MS))
               .split("\n")
-              .find((line) => line.slice(line.indexOf("\t") + 1) === "update by push")
-              ?.split("\t")[0];
-            if (!sha) continue;
+              .filter(Boolean),
+          );
+          if (!branchShas.has(sha)) continue;
+          try {
             await runGit(repoPath, ["merge-base", "--is-ancestor", sha, ref], GIT_READ_TIMEOUT_MS);
-            proven.push(remote);
-          } catch {
-            // no reflog, unknown sha, or not an ancestor: no evidence from this remote
+          } catch (error) {
+            if ((error as { code?: unknown }).code === 1) continue;
+            throw error;
           }
+          proven.push(remote);
         }
         const [only] = proven;
         return proven.length === 1 && only ? await location(only, branch, true) : null;

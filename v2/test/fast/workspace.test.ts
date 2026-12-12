@@ -1395,7 +1395,9 @@ describe("git read probes", () => {
     mockGitSuccess(
       "remote.origin.url=git@github.com:acme/api.git\nremote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
     );
+    mockGitSuccess("refs/remotes/origin/feature/issue");
     mockGitSuccess(`${older}\tfetch origin: fast-forward\n${pushSha}\tupdate by push`);
+    mockGitSuccess(`${older}\n${pushSha}`);
     mockGitSuccess();
     mockGitSuccess("git@github.com:acme/api.git");
 
@@ -1405,22 +1407,60 @@ describe("git read probes", () => {
     expect(mockExecFileAsync).toHaveBeenNthCalledWith(
       3,
       "git",
-      ["log", "-g", "--format=%H%x09%gs", "refs/remotes/origin/feature/issue", "--"],
+      ["for-each-ref", "--format=%(refname)", "refs/remotes/origin/feature/issue"],
       readOpts,
     );
     expect(mockExecFileAsync).toHaveBeenNthCalledWith(
       4,
       "git",
-      ["merge-base", "--is-ancestor", pushSha, "refs/heads/feature/issue"],
+      ["log", "-g", "--format=%H%x09%gs", "refs/remotes/origin/feature/issue", "--"],
       readOpts,
     );
     expect(mockExecFileAsync).toHaveBeenNthCalledWith(
       5,
       "git",
+      ["log", "-g", "--format=%H", "refs/heads/feature/issue", "--"],
+      readOpts,
+    );
+    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
+      6,
+      "git",
+      ["merge-base", "--is-ancestor", pushSha, "refs/heads/feature/issue"],
+      readOpts,
+    );
+    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
+      7,
+      "git",
       ["remote", "get-url", "--push", "--all", "origin"],
       readOpts,
     );
-    expect(mockExecFileAsync).toHaveBeenCalledTimes(5);
+    expect(mockExecFileAsync).toHaveBeenCalledTimes(7);
+  });
+
+  it("push evidence: withholds ownership when a candidate remote probe fails", async () => {
+    const pushSha = "b".repeat(40);
+    mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
+    mockGitSuccess(
+      [
+        "remote.origin.url=git@github.com:acme/api.git",
+        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+        "remote.fork.url=git@github.com:me/api.git",
+        "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
+      ].join("\n"),
+    );
+    mockGitSuccess("refs/remotes/origin/feature/issue\nrefs/remotes/fork/feature/issue");
+    mockGitSuccess(`${pushSha}\tupdate by push`);
+    mockGitSuccess(pushSha);
+    mockGitSuccess();
+    mockGitFailure("timed out", 143);
+    mockGitSuccess("git@github.com:acme/api.git");
+
+    await expect(readBranchDestination("/wt", "feature/issue")).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: null,
+    });
   });
 
   it("rejects multiple push URLs and Git failures", async () => {

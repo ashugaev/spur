@@ -400,6 +400,34 @@ describe("branch push destination", () => {
     await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
   });
 
+  it("push evidence: rejects a tracking ref another remote's fetch map also writes", async () => {
+    const { repo } = await createRepo();
+    const mirror = join(repo, "..", "mirror.git");
+    await git(repo, "init", "--bare", mirror);
+    await git(repo, "remote", "add", "mirror", mirror);
+    await git(
+      repo,
+      "config",
+      "--replace-all",
+      "remote.mirror.fetch",
+      "+refs/heads/*:refs/remotes/origin/*",
+    );
+    await git(repo, "push", "mirror", branch);
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
+  });
+
+  it("push evidence: rejects a push sha the session branch never pointed at", async () => {
+    const { repo } = await createRepo();
+    await git(repo, "switch", "-c", "other");
+    await git(repo, "commit", "--allow-empty", "-m", "other work");
+    await git(repo, "push", "origin", `other:${branch}`);
+    await git(repo, "switch", branch);
+    await git(repo, "merge", "--no-ff", "other", "-m", "merge other");
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
+  });
+
   it("push evidence: rejects a push sha amended away locally", async () => {
     const { repo } = await createRepo();
     await git(repo, "commit", "--allow-empty", "-m", "own");
