@@ -726,6 +726,14 @@ describe("sidecar stopCommand", () => {
       expect(
         runScriptProcessMock.mock.calls.filter(([request]) => request.cwd.includes("api-1")),
       ).toHaveLength(1);
+      // The running chain keeps its block: the skipped second pass must not release it.
+      const endpoints = service as unknown as {
+        sidecarEndpointKey(ownerId: string, name: string): string;
+        sidecarEndpoints: Map<string, { blocked?: boolean }>;
+      };
+      expect(
+        endpoints.sidecarEndpoints.get(endpoints.sidecarEndpointKey("api-1", "web"))?.blocked,
+      ).toBe(true);
       release();
       await service.settleBackgroundSpawns();
       expect(
@@ -748,41 +756,42 @@ describe("sidecar stopCommand", () => {
       await service.settleBackgroundSpawns();
     });
 
-    it("n: boot reconcile does not wait for the reap pass and the pass holds the reaper guard", async () => {
-      const { service, internals } = await fixture();
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+    it("n: a held stopCommand does not block boot: its reap chain is detached", async () => {
+      const { service, internals, reap } = await fixture();
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const release = holdStopCommand("api-1");
       const pass = vi
         .spyOn(internals, "collectAndExecuteSidecarReapPass")
-        .mockImplementation(() => gate);
+        .mockImplementation(() => reap("api-1"));
 
       await service.reconcileStoppedSessions();
 
       expect(pass).toHaveBeenCalledTimes(1);
-      // A tick started now does not start a second pass.
-      await internals.runSidecarReaper();
-      expect(pass).toHaveBeenCalledTimes(1);
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+      expect(killed()).not.toContain("api-1--web");
       release();
       await service.settleBackgroundSpawns();
+      expect(killed()).toContain("api-1--web");
     });
 
-    it("n3: a stopCommand defined only in a worktree spur.yaml takes boot reap off the boot path", async () => {
+    it("n3: boot awaits the reap pass inline even when a sidecar has a stopCommand", async () => {
       const { service, internals } = await fixture({ worktreeConfigOnly: true });
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const pass = vi
-        .spyOn(internals, "collectAndExecuteSidecarReapPass")
-        .mockImplementation(() => gate);
+      vi.spyOn(internals, "collectAndExecuteSidecarReapPass").mockImplementation(() => gate);
+      let booted = false;
 
-      await service.reconcileStoppedSessions();
+      const reconciled = service.reconcileStoppedSessions().then(() => {
+        booted = true;
+      });
+      await flush();
 
-      expect(pass).toHaveBeenCalledTimes(1);
+      expect(booted).toBe(false);
       release();
-      await service.settleBackgroundSpawns();
+      await reconciled;
+      expect(booted).toBe(true);
     });
 
     it("l2: a plain entry of a stopCommand workspace does not hold other workspaces", async () => {
@@ -802,20 +811,6 @@ describe("sidecar stopCommand", () => {
       release();
       await service.settleBackgroundSpawns();
       expect(killed()).toContain("api-1--plain");
-    });
-
-    it("n2: the boot pass returns early while the reaper guard is already set", async () => {
-      const { internals } = await fixture();
-      const pass = vi.spyOn(internals, "collectAndExecuteSidecarReapPass");
-      const guarded = internals as unknown as { sidecarReaperRunning: boolean };
-      guarded.sidecarReaperRunning = true;
-
-      await (
-        internals as unknown as { runBootSidecarReapPass(): Promise<void> }
-      ).runBootSidecarReapPass();
-
-      expect(pass).not.toHaveBeenCalled();
-      expect(guarded.sidecarReaperRunning).toBe(true);
     });
 
     it("o: the attention poll does not wait for a stale park's stopCommand", async () => {

@@ -5257,24 +5257,6 @@ export class SessionService {
     }
   }
 
-  // The boot project-sidecar reap pass, off the boot path: a stopCommand on one
-  // workspace must not hold daemon readiness. Same guard as the tick, so the
-  // boot pass and the first tick never overlap.
-  private async runBootSidecarReapPass(): Promise<void> {
-    if (this.sidecarReaperRunning || this.isDeliveryStopped()) return;
-    this.sidecarReaperRunning = true;
-    try {
-      await this.collectAndExecuteSidecarReapPass(
-        listSessions(this.config.dataDir),
-        await listTmuxSessionNames(),
-      );
-    } catch (error) {
-      this.logSidecarReaperFailure(error);
-    } finally {
-      this.sidecarReaperRunning = false;
-    }
-  }
-
   private logSidecarReaperFailure(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
     if (this.isDeliveryStopped()) return;
@@ -6093,6 +6075,9 @@ export class SessionService {
       ) {
         continue;
       }
+      // A workspace whose stopCommand chain is still running keeps its blocked
+      // endpoints; this pass leaves it alone until the chain ends.
+      if (this.reapChainsInFlight.has(entry.ownerId)) continue;
       if (this.isDeliveryStopped()) return;
       selected.push(entry);
     }
@@ -6138,16 +6123,10 @@ export class SessionService {
     };
     // The stopCommand chains outlive the pass: a pass (and its reaper guard)
     // never waits on a 30 s command, so other workspaces reap on the next tick.
-    // A workspace whose previous chain is still running is skipped until it ends.
     for (const ownerId of stopCommandOwners) {
-      const entries = byWorkspace.get(ownerId) ?? [];
-      if (this.reapChainsInFlight.has(ownerId)) {
-        for (const entry of entries) this.allowSidecarEndpoint(ownerId, entry.sidecarName);
-        continue;
-      }
       this.reapChainsInFlight.add(ownerId);
       void this.trackBackgroundLoop(
-        runEntries(entries)
+        runEntries(byWorkspace.get(ownerId) ?? [])
           .then(() => undefined)
           .catch((error: unknown) => this.logSidecarReaperFailure(error))
           .finally(() => this.reapChainsInFlight.delete(ownerId)),
@@ -15666,14 +15645,10 @@ export class SessionService {
     // restarts would
     // otherwise wait a full tick after every restart before an idle leak
     // from before the restart gets swept.
-    // Off the boot path only when some session's sidecar has a stopCommand (up
-    // to 30 s per entry); otherwise awaited here, as before.
-    const bootSessions = listSessions(this.config.dataDir);
-    if (bootSessions.some((session) => this.sessionHasStopCommand(session))) {
-      void this.trackBackgroundLoop(this.runBootSidecarReapPass());
-    } else {
-      await this.collectAndExecuteSidecarReapPass(bootSessions, await listTmuxSessionNames());
-    }
+    await this.collectAndExecuteSidecarReapPass(
+      listSessions(this.config.dataDir),
+      await listTmuxSessionNames(),
+    );
 
     return { scanned: candidates.length, alive, drifted, driftedSessions };
   }
