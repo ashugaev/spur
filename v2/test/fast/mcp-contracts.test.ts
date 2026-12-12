@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import type * as FsPromises from "node:fs/promises";
-import type * as Reaper from "../../src/sidecars/reap.js";
-import type * as RuntimeTmux from "../../src/runtime-tmux.js";
-import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
-import type * as AgentProcesses from "../../src/agent-processes.js";
+import type * as ReapModule from "../../src/sidecars/reap.js";
+import type * as RuntimeTmuxModule from "../../src/runtime-tmux.js";
+import type * as BuiltinsModule from "../../src/sidecars/builtins.js";
+import type * as AgentProcessesModule from "../../src/agent-processes.js";
 import type * as SessionServiceModule from "../../src/session-service.js";
+import type * as ServerModule from "../../src/server.js";
 import type * as Version from "../../src/version.js";
 import type * as AgentExecutable from "../../src/agents/executable.js";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -27,13 +29,7 @@ import { createTempDir, findFreePort } from "../helpers/common.js";
 import { writeSession } from "../../src/metadata.js";
 import { PageSourceSync } from "../../src/page-source.js";
 import { startServer } from "../../src/server.js";
-import {
-  SESSION_STATES,
-  type AgentName,
-  type CronJobEditDraft,
-  type SendMessageRequest,
-  type SessionView,
-} from "../../src/types.js";
+import { SESSION_STATES, type AgentName, type CronJobEditDraft } from "../../src/types.js";
 import { parseTaskStatusRequest } from "../../src/task-status.js";
 
 const source = (name: string) => readFile(new URL(`../../src/${name}`, import.meta.url), "utf8");
@@ -46,50 +42,6 @@ const externalEffects = vi.hoisted(() => ({
   },
 }));
 
-// The router owns real fixture state and timers, but no host agents or process fleet.
-vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof Reaper>();
-  return {
-    ...actual,
-    snapshotProcesses: async (): Promise<Reaper.ProcSnapshot> => ({
-      ok: true,
-      byPid: new Map(),
-      byPgid: new Map(),
-    }),
-  };
-});
-vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof RuntimeTmux>();
-  return {
-    ...actual,
-    listTmuxSessionNames: async () => new Set<string>(),
-    readTmuxServerPid: async () => ({ status: "absent" as const }),
-    tmuxSessionExists: async () => false,
-    getTmuxSessionPresence: async () => ({ present: false, unresponsive: false }),
-    getTmuxSessionActivity: async () => null,
-    refreshTmuxFleetSnapshot: async () => {},
-    getFleetSessionRssBytes: async () => new Map<string, number>(),
-    killTmuxSession: async () => externalEffects.block("killTmuxSession"),
-    createTmuxSession: async () => externalEffects.block("createTmuxSession"),
-    createTmuxCommandSession: async () => externalEffects.block("createTmuxCommandSession"),
-    createTmuxSidecarSession: async () => externalEffects.block("createTmuxSidecarSession"),
-    sendMessageToTmux: async () => externalEffects.block("sendMessageToTmux"),
-  };
-});
-vi.mock("../../src/sidecars/playwright.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof PlaywrightSidecar>();
-  return { ...actual, sweepLeakedPlaywright: async () => 0 };
-});
-vi.mock("../../src/agent-processes.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof AgentProcesses>();
-  return {
-    ...actual,
-    listDetachedSessionOwners: async () => ({ status: "ok" as const, sessionIds: [] }),
-    terminateAgentProcesses: async () => externalEffects.block("terminateAgentProcesses"),
-    terminateDetachedSessionProcesses: async () =>
-      externalEffects.block("terminateDetachedSessionProcesses"),
-  };
-});
 vi.mock("../../src/version.js", async (importOriginal) => {
   const actual = await importOriginal<typeof Version>();
   return { ...actual, getVersion: () => "0.0.0-contract" };
@@ -105,36 +57,13 @@ vi.mock("../../src/agents/executable.js", async (importOriginal) => {
     }),
   };
 });
-vi.mock("../../src/session-service.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof SessionServiceModule>();
-  class ContractSessionService extends actual.SessionService {
-    constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
-      super(...args);
-      // Installed before startup; restoreAllMocks cannot remove this delivery boundary.
-      Object.defineProperty(this, "sendWithAttempt", {
-        value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
-          throw new Error("Router contract has no agent delivery");
-        },
-      });
-    }
-
-    override async recoverManagedAuthorization(): Promise<void> {}
-
-    override async spawn(
-      ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
-    ): Promise<SessionView> {
-      throw new Error("Router contract has no agent launches");
-    }
-  }
-  return { ...actual, SessionService: ContractSessionService };
-});
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
   "server.ts": "ffacc6712241153e0d6d0c1c9b902bf41b45b47650f4ce31564819e4adff93fd",
   "types.ts": "91a0261ebbc360d0c1eea17dab3c4f71d26e42366c05ed10bfbe6d586183bc84",
   "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "cd5e8d00edeb348165665cae6563dd0d7838faca3c481036ed735646bc165c43",
+  "session-service.ts": "303edf9fcf2addaf601aa0d1a01d1c222018feabe980e98b6b4a0be4968339c5",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "ffb1a130e79786ed5a90883da20095d95b06a057ffc04660ec9f70b4d607e8cc",
   "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
@@ -167,11 +96,268 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return { ...actual, lstat, default: { ...actual, lstat } };
 });
 
-afterEach(() => {
+vi.mock("../../src/sidecars/reap.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof ReapModule>();
+  const forbidden = async (): Promise<never> => {
+    throw new Error("MCP fixture forbids process control");
+  };
+  return {
+    ...actual,
+    snapshotProcesses: async (): Promise<ReapModule.ProcSnapshot> => ({
+      ok: true,
+      byPid: new Map(),
+      byPgid: new Map(),
+    }),
+    sweepSidecars: async () => ({ supported: true, leaked: [], reaped: [] }),
+    findLeakedSidecarTrees: async () => ({ supported: true, leaked: [] }),
+    readProcessStarttime: async () => null,
+    readLiveProcessStarttime: async () => null,
+    reapRecordedIdentity: forbidden,
+    reapRecordedPortDaemon: forbidden,
+    reapSidecarPane: forbidden,
+    signalSidecarPane: forbidden,
+    confirmReaps: async (pendings) => {
+      if (pendings.length) throw new Error("MCP fixture forbids reap confirmation");
+      return [];
+    },
+    killTree: () => {
+      throw new Error("MCP fixture forbids process signals");
+    },
+  } satisfies typeof actual;
+});
+
+vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof RuntimeTmuxModule>();
+  const forbidden = async (): Promise<never> => {
+    throw new Error("MCP fixture forbids tmux control");
+  };
+  return {
+    ...actual,
+    listTmuxSessionNames: async () => new Set<string>(),
+    refreshTmuxFleetSnapshot: async () => {},
+    tmuxSessionExists: async () => false,
+    sidecarTmuxAlive: async () => false,
+    getTmuxSessionPresence: async () => ({ present: false, unresponsive: false }),
+    getSidecarTmuxPresence: async () => ({ present: false, unresponsive: false }),
+    getTmuxPanePresence: async () => ({ dead: true, unresponsive: false }),
+    tmuxPaneDead: async () => true,
+    getTmuxSessionActivity: async () => null,
+    getTmuxPanePid: async () => null,
+    lookupTmuxPanePid: async () => ({ status: "ok", panePid: null, paneDead: true }),
+    lookupTmuxSessionPanePids: async () => ({ status: "ok", panePids: [] }),
+    getFleetSessionRssBytes: async () => new Map<string, number>(),
+    probeTmuxProcessMatch: async () => ({
+      alive: false,
+      matchedByName: false,
+      unresponsive: false,
+    }),
+    isProcessRunningInTmux: async () => false,
+    readTmuxServerPid: async () => ({ status: "absent" }),
+    captureTmuxPane: async () => null,
+    captureTmuxPaneOrEmpty: async () => "",
+    killTmuxSession: async () => externalEffects.block("killTmuxSession"),
+    killTmuxSessionTree: forbidden,
+    createTmuxSession: async () => externalEffects.block("createTmuxSession"),
+    createTmuxCommandSession: async () => externalEffects.block("createTmuxCommandSession"),
+    createTmuxSidecarSession: async () => externalEffects.block("createTmuxSidecarSession"),
+    sendSensitiveMessageToTmux: forbidden,
+    sendInterruptKeysToTmux: forbidden,
+    sendMessageToTmux: async () => externalEffects.block("sendMessageToTmux"),
+    sendSubmitKeyToTmux: forbidden,
+    sendMenuSelectionKeys: forbidden,
+    waitForTmuxReady: forbidden,
+  } satisfies typeof actual;
+});
+
+vi.mock("../../src/sidecars/builtins.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof BuiltinsModule>();
+  return {
+    ...actual,
+    BUILTIN_SIDECARS: Object.fromEntries(
+      Object.entries(actual.BUILTIN_SIDECARS).map(([name, definition]) => [
+        name,
+        { ...definition, sweepLeaked: async () => 0 },
+      ]),
+    ),
+  } satisfies typeof actual;
+});
+
+vi.mock("../../src/agent-processes.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof AgentProcessesModule>();
+  const forbidden = async (): Promise<never> => {
+    throw new Error("MCP fixture forbids foreign agent processes");
+  };
+  return {
+    ...actual,
+    listDetachedSessionOwners: async () => ({ status: "ok", sessionIds: [] }),
+    findForeignAgentProcessesForSession: async () => ({ status: "ok", pids: [] }),
+    capturePaneAgentProcesses: forbidden,
+    captureAgentProcessesForLaunch: forbidden,
+    terminateAgentProcesses: async () => externalEffects.block("terminateAgentProcesses"),
+    terminateDetachedSessionProcesses: async () =>
+      externalEffects.block("terminateDetachedSessionProcesses"),
+    scanUnownedAgentProcesses: forbidden,
+    checkAgentProcessOwnership: forbidden,
+  } satisfies typeof actual;
+});
+
+const fixtureIsolation = vi.hoisted(() => {
+  type RawService = SessionServiceModule.SessionService;
+  type FixtureServer = Awaited<ReturnType<typeof ServerModule.startServer>>;
+  type GuardMethod = "spawn" | "sendWithAttempt" | "deliverPrepared";
+  type GuardView = Record<GuardMethod, (...args: never[]) => Promise<unknown>> & {
+    scheduledWakeMonitorRunning: boolean;
+  };
+  interface GuardRecord {
+    service: RawService;
+    view: GuardView;
+    originals: Record<GuardMethod, PropertyDescriptor | undefined>;
+    guards: Record<GuardMethod, () => Promise<never>>;
+    counters: Record<GuardMethod, number>;
+    expectedBlockedSend: 0 | 1;
+    stop: (() => Promise<void>) | null;
+  }
+  const methods = ["spawn", "sendWithAttempt", "deliverPrepared"] as const;
+  const registry = new Map<RawService, GuardRecord>();
+  const verify = (record: GuardRecord): void => {
+    for (const name of methods) {
+      const descriptor = Object.getOwnPropertyDescriptor(record.service, name);
+      if (
+        record.originals[name] ||
+        !descriptor ||
+        descriptor.value !== record.guards[name] ||
+        descriptor.writable !== false ||
+        descriptor.configurable !== true ||
+        descriptor.enumerable !== false
+      ) {
+        throw new Error("MCP fixture guard descriptor changed");
+      }
+    }
+  };
+  return {
+    methods,
+    registry,
+    verify,
+    install(service: RawService): void {
+      if (registry.has(service)) throw new Error("Duplicate MCP raw fixture");
+      const view = service as unknown as GuardView;
+      const originals = {
+        spawn: Object.getOwnPropertyDescriptor(service, "spawn"),
+        sendWithAttempt: Object.getOwnPropertyDescriptor(service, "sendWithAttempt"),
+        deliverPrepared: Object.getOwnPropertyDescriptor(service, "deliverPrepared"),
+      };
+      const counters = { spawn: 0, sendWithAttempt: 0, deliverPrepared: 0 };
+      const guards = {
+        spawn: (): Promise<never> => {
+          counters.spawn++;
+          return Promise.reject(new Error("MCP fixture rejects spawn"));
+        },
+        sendWithAttempt: (): Promise<never> => {
+          counters.sendWithAttempt++;
+          return Promise.reject(new Error("MCP fixture rejects scheduled send"));
+        },
+        deliverPrepared: (): Promise<never> => {
+          counters.deliverPrepared++;
+          return Promise.reject(new Error("MCP fixture rejects prepared delivery"));
+        },
+      };
+      registry.set(service, {
+        service,
+        view,
+        originals,
+        guards,
+        counters,
+        expectedBlockedSend: 0,
+        stop: null,
+      });
+      for (const name of methods) {
+        if (originals[name] || typeof view[name] !== "function") {
+          throw new Error("Unexpected MCP fixture method descriptor");
+        }
+      }
+      for (const name of methods) {
+        Object.defineProperty(service, name, {
+          value: guards[name],
+          writable: false,
+          configurable: true,
+          enumerable: false,
+        });
+      }
+    },
+    associate(server: FixtureServer): void {
+      const record = registry.get(server);
+      if (!record || record.service !== server || record.stop !== null) {
+        throw new Error("MCP fixture constructor record missing or duplicated");
+      }
+      verify(record);
+      if (typeof server.stop !== "function") throw new Error("MCP real stop missing");
+      record.stop = server.stop.bind(server);
+    },
+  };
+});
+
+vi.mock("../../src/session-service.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SessionServiceModule>();
+  return {
+    ...actual,
+    SessionService: class extends actual.SessionService {
+      constructor(...args: ConstructorParameters<typeof actual.SessionService>) {
+        super(...args);
+        fixtureIsolation.install(this);
+      }
+
+      override async recoverManagedAuthorization(): Promise<void> {}
+    },
+  } satisfies typeof actual;
+});
+
+afterEach(async () => {
   sourceGate.path = undefined;
-  vi.restoreAllMocks();
-  expect(externalEffects.calls).toEqual([]);
-  externalEffects.calls.length = 0;
+  for (const record of fixtureIsolation.registry.values()) {
+    if (record.stop === null) throw new Error("MCP startup failed before real stop attachment");
+    await record.stop();
+  }
+  const deadline = Date.now() + 5_000;
+  while (
+    [...fixtureIsolation.registry.values()].some(
+      (record) => record.view.scheduledWakeMonitorRunning !== false,
+    )
+  ) {
+    if (Date.now() >= deadline) throw new Error("MCP scheduled wake monitor did not drain");
+    await sleep(10);
+  }
+  const failures: unknown[] = [];
+  try {
+    vi.restoreAllMocks();
+    for (const record of fixtureIsolation.registry.values()) {
+      fixtureIsolation.verify(record);
+      console.info("MCP fixture rejected attempts", { ...record.counters });
+      expect(record.counters).toEqual({
+        spawn: 0,
+        sendWithAttempt: record.expectedBlockedSend,
+        deliverPrepared: 0,
+      });
+    }
+    expect(externalEffects.calls).toEqual([]);
+  } catch (error) {
+    failures.push(error);
+  } finally {
+    externalEffects.calls.length = 0;
+    for (const [service, record] of fixtureIsolation.registry) {
+      for (const name of fixtureIsolation.methods) {
+        try {
+          const original = record.originals[name];
+          if (original) Object.defineProperty(service, name, original);
+          else if (!Reflect.deleteProperty(service, name))
+            failures.push(new Error("MCP shadow retirement failed"));
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      fixtureIsolation.registry.delete(service);
+    }
+  }
+  if (failures.length) throw new AggregateError(failures, "MCP fixture teardown failed");
 });
 
 describe("daemon MCP operation contracts", () => {
@@ -658,6 +844,7 @@ describe("catalog examples at the real daemon router", () => {
       slots: { links: [{ label: "pr", url: "https://example.com/pull/42" }] },
     });
     const server = await startServer(configPath, { info: () => undefined, warn: () => undefined });
+    fixtureIsolation.associate(server);
     const request = (
       operationId: string,
       requestBody?: unknown,
@@ -686,10 +873,15 @@ describe("catalog examples at the real daemon router", () => {
   it("keeps agent delivery blocked after restoring spies", async () => {
     const { server } = await fixture();
     try {
+      const record = fixtureIsolation.registry.get(server);
+      if (!record) throw new Error("MCP adversarial fixture record missing");
+      expect(record.counters).toEqual({ spawn: 0, sendWithAttempt: 0, deliverPrepared: 0 });
+      record.expectedBlockedSend = 1;
       vi.restoreAllMocks();
       await expect(
         server.send("test-contract", { message: "Must not reach an agent", queue: false }),
-      ).rejects.toThrow("Router contract has no agent delivery");
+      ).rejects.toThrow(/^MCP fixture rejects scheduled send$/);
+      expect(record.counters).toEqual({ spawn: 0, sendWithAttempt: 1, deliverPrepared: 0 });
     } finally {
       await server.stop();
     }
