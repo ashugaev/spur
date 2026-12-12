@@ -3984,9 +3984,9 @@ function resolveHandoffSpawnRequest(
 }
 
 // An explicit, user-typed branch that already satisfies branchNaming is kept
-// verbatim (only trimmed) so strict, case-sensitive schemes like "^[A-Z]+-[0-9]+$"
-// survive. Otherwise fall back to slugifying; the later assertBranchNameMatches
-// still rejects input that does not match after normalization.
+// verbatim (only trimmed). Otherwise normalizeBranchName replaces only what git
+// rejects; the later assertBranchNameMatches still rejects input that does not
+// match after normalization.
 function resolveExplicitBranch(
   requestBranch: string,
   branchNaming: ProjectBranchNamingConfig | undefined,
@@ -3994,6 +3994,19 @@ function resolveExplicitBranch(
   const trimmed = requestBranch.trim();
   if (branchNaming && matchesBranchNaming(trimmed, branchNaming)) return trimmed;
   return normalizeBranchName(trimmed) || undefined;
+}
+
+// Resolve request.branch once at the spawn boundary so workspace reuse,
+// preflight gates and branch resolution all see the cleaned value; a branch
+// that cleans to empty is dropped and behaves like an omitted one.
+function withResolvedExplicitBranch(
+  request: SpawnSessionRequest,
+  branchNaming: ProjectBranchNamingConfig | undefined,
+): SpawnSessionRequest {
+  if (!request.branch) return request;
+  const { branch: requestBranch, ...rest } = request;
+  const branch = resolveExplicitBranch(requestBranch, branchNaming);
+  return branch ? { ...rest, branch } : rest;
 }
 
 async function resolveQuotaFallbackBranch(
@@ -16232,6 +16245,7 @@ export class SessionService {
         throw new Error("branch must be a non-empty string when provided");
       }
 
+      request = withResolvedExplicitBranch(request, project.branchNaming);
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
@@ -17830,7 +17844,6 @@ export class SessionService {
     let launchSelection: AgentLaunchSelection;
     let authRegistration: AuthRegistration | undefined;
     let resolvedBranch: ResolvedSpawnBranch | undefined;
-    let explicitBranch: string | undefined;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -17846,7 +17859,7 @@ export class SessionService {
       ) {
         throw new Error("branch must be a non-empty string when provided");
       }
-      explicitBranch = request.branch?.trim() || undefined;
+      request = withResolvedExplicitBranch(request, project.branchNaming);
 
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
@@ -17904,9 +17917,9 @@ export class SessionService {
         });
       }
       createdAt = nowIso();
-      const placeholderBranch = resolvedBranch?.branch ?? explicitBranch ?? sessionId;
+      const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
       const placeholderBranchSource =
-        resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+        resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
       const placeholderWorktreePath = reuseCtx
         ? reuseCtx.workspacePath
         : worktree
@@ -18111,7 +18124,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
         });
         const erroredBranchSource =
-          resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+          resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
         const failedRecord: SessionRecord = {
           id: sessionId,
           project: request.project,
@@ -18124,7 +18137,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
-          branch: resolvedBranch?.branch ?? explicitBranch ?? sessionId,
+          branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
           ...(erroredBranchSource ? { branchSource: erroredBranchSource } : {}),
           worktree,
           worktreePath: reuseCtx

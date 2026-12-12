@@ -7175,6 +7175,32 @@ describe("SessionService", () => {
     },
   );
 
+  it.each(["spawn", "background"] as const)(
+    "runs preflight when an explicit branch cleans to empty (%s path)",
+    async (path) => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        projects: {
+          api: { ...baseConfig().projects.api, preflight: { prompt: "Choose a branch" } },
+        },
+      });
+      runSpawnPreflightMock.mockResolvedValueOnce({ branch: "feature/from-preflight" });
+      const sessions = createSessionStore();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      const request = { project: "api", prompt: "hello", branch: "HEAD" };
+      const result =
+        path === "spawn" ? await service.spawn(request) : await service.spawnInBackground(request);
+      await vi.waitFor(() => expect(sessions.get(result.id)?.status).toBe("running"));
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get(result.id)).toMatchObject({
+        branch: "feature/from-preflight",
+        branchSource: "preflight",
+      });
+      service.dispose();
+    },
+  );
+
   it("rejects an unavailable explicit OpenCode model before preparing a background spawn", async () => {
     validateOpenCodeModelMock.mockRejectedValueOnce(
       new Error('OpenCode model "openai/missing" is not available'),
@@ -7300,6 +7326,21 @@ describe("SessionService", () => {
         expect(sessions.get("api-4")?.closeoutOwner).toBe(false);
         expect(sessions.get("api-3")?.closeoutOwner).toBe(true);
         expect(takenEvents()).toHaveLength(1);
+      },
+    );
+
+    it.each(["spawn", "spawnInBackground"] as const)(
+      "%s inherits the shared checkout when an explicit branch cleans to empty",
+      async (path) => {
+        const sessions = seedWorkspace({ branch: "Feature-Foo" });
+        reserveNextSessionIdMock.mockResolvedValueOnce("api-3").mockResolvedValueOnce("api-4");
+        const service = await newService();
+
+        await reuseSpawn(service, path, { branch: "HEAD" });
+        expect(sessions.get("api-3")?.branch).toBe("Feature-Foo");
+
+        await reuseSpawn(service, path, { branch: "Feature Foo" });
+        expect(sessions.get("api-4")?.branch).toBe("Feature-Foo");
       },
     );
 
@@ -46898,9 +46939,63 @@ describe("SessionService", () => {
       projectId: "api",
       sessionId: "api-1",
       defaultBranch: "main",
-      branch: "feature-foo",
+      branch: "Feature-Foo",
       symlinks: [".env"],
     });
+  });
+
+  it("keeps the case and punctuation of an explicit worktree branch without branchNaming", async () => {
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "hello",
+      branch: "claude-PROJ_5542",
+    });
+
+    expect(createWorktreeMock).toHaveBeenCalledWith({
+      repoPath: "/repo/api",
+      worktreeBaseDir: "/tmp/spur-worktrees",
+      projectId: "api",
+      sessionId: "api-1",
+      defaultBranch: "main",
+      branch: "claude-PROJ_5542",
+      symlinks: [".env"],
+    });
+    expect(result.branchSource).toBe("explicit");
+  });
+
+  it("keeps a preflight-style uppercase branch that matches a case-sensitive branchNaming", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          branchNaming: { regex: "^claude-[A-Z]+-\\d+$" },
+        },
+      },
+    });
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "hello",
+      branch: "claude-PROJ-5542",
+    });
+
+    expect(createWorktreeMock).toHaveBeenCalledWith({
+      repoPath: "/repo/api",
+      worktreeBaseDir: "/tmp/spur-worktrees",
+      projectId: "api",
+      sessionId: "api-1",
+      defaultBranch: "main",
+      branch: "claude-PROJ-5542",
+      symlinks: [".env"],
+    });
+    expect(result.branch).toBe("claude-PROJ-5542");
+    expect(result.branchSource).toBe("explicit");
   });
 
   it("rejects implicit fallback worktree branches that do not match project branch naming", async () => {
