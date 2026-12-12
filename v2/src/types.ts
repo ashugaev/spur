@@ -1768,6 +1768,10 @@ export type SidecarStopReport =
 
 export type SidecarStopView = SessionView & { sidecarStop: SidecarStopReport };
 
+export type SidecarStartView = SessionView & {
+  configRejected?: { path: string; error: string };
+};
+
 // Dropped from the list projection because they are the byte-heavy or
 // filesystem-walk-backed fields: `artifacts`/`artifactsTruncated` require a
 // per-session recursive readdir+stat walk, `stateHistory` and the prompt
