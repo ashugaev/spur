@@ -138,6 +138,36 @@ describe("sidecar start with a worktree spur.yaml", () => {
     });
   });
 
+  it("names the failing field and never a value in the rejection", async () => {
+    const dependency = await fixture((worktreePath) => [
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+      "    sidecars:",
+      "      ui:",
+      "        command: pnpm ui",
+      "        dependsOn: [secret-dependency-name]",
+    ]);
+    const unknownDependency = await dependency.service.startSidecar("api-1", "ui");
+    expect(unknownDependency.configRejected?.error).toBe(
+      "projects.api.sidecars.ui.dependsOn is invalid",
+    );
+    await disposeSessionServiceHarness();
+
+    await resetSessionServiceHarness(() => []);
+    mockClaudeJsonlState("waiting");
+    const regex = await fixture((worktreePath) => [
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+      "    branchNaming:",
+      '      regex: "(secret-regex"',
+    ]);
+    const badRegex = await regex.service.startSidecar("api-1", "ui");
+    expect(badRegex.configRejected?.error).toBe("projects.api.branchNaming.regex is invalid");
+    expect(JSON.stringify(badRegex.configRejected)).not.toContain("secret-regex");
+  });
+
   it("adds the rejection reason to the unconfigured-sidecar error", async () => {
     const { service, configPath } = await fixture((worktreePath) => [
       "projects:",

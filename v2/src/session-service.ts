@@ -2372,6 +2372,13 @@ function tryRealpath(path: string): string {
 // failure (unlinked mid-call, EACCES, a flaky network mount) yields no stamp
 // rather than throwing — callers on the 2s dashboard tick must not abort a
 // whole cycle over one unreadable file.
+// A rejection reaches the CLI and HTTP clients: keep the failing field, drop any quoted value.
+function rejectionReason(message: string): string {
+  if (message.startsWith("invalid YAML")) return message;
+  const field = /^(projects(?:\.\S+)?) /.exec(message)?.[1];
+  return field ? `${field} is invalid` : "config is invalid";
+}
+
 function tryConfigStamp(path: string): string | undefined {
   try {
     const stats = statSync(path);
@@ -12252,7 +12259,7 @@ export class SessionService {
       // Logged only on a cache miss, so a permanently broken config warns once
       // per (session, config stamp) instead of once per tick.
       const message = error instanceof Error ? error.message : String(error);
-      rejectedError = message;
+      rejectedError = rejectionReason(message);
       this.logEvent("session.project_config.local.failed", {
         level: "warn",
         sessionId: session.id,
