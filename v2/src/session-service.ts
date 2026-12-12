@@ -300,6 +300,7 @@ import {
   logSpurEvent,
   logSpurEventUncollapsed,
   logUserInputEvent,
+  SIDECAR_EXITED_EVENT,
   sessionEventLogPath,
   type SpurLogEntry,
   type UserInputKind,
@@ -426,6 +427,7 @@ import {
   sendMessageToTmux,
   sendSensitiveMessageToTmux,
   tmuxPaneDead,
+  tmuxPaneDeadStatus,
   tmuxSessionExists,
   waitForTmuxReady,
   inspectMissedPaste,
@@ -4742,6 +4744,10 @@ export class SessionService {
   // identity, unrelated to which OTHER session was holding a port it was
   // waiting on.
   private readonly sidecarStartNoopIdentity = new Map<string, { pid: number; starttime: number }>();
+  // Pane identity whose death session.sidecar.exited already logged, per viewing
+  // session. In memory only: a pane still dead after a daemon restart logs once more.
+  // Keyed sidecarConflictKey(viewerId, name).
+  private readonly sidecarExitLogged = new Map<string, { pid: number; starttime: number }>();
   // Test-only (spur#859 B4): a fixture asserting "no leaked sidecar
   // process trees" over the real HTTP /sidecars/sweep route would
   // otherwise scan the real host process table — on a host with even one
@@ -5498,14 +5504,17 @@ export class SessionService {
           const result = await this.withWorkspaceLifecycleLocks(candidate.id, async () => {
             const tmuxName = await this.memoryShedSidecarTarget(candidate.id, name);
             if (!tmuxName || !liveTmux.has(tmuxName)) return null;
+            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
+            const latestProject = this.resolveProjectForSession(latest);
+            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
+            // Block the endpoint before the kill, like every other deliberate kill:
+            // the dead pane must not read as a late exit.
+            this.invalidateSidecarEndpoint(ownerId, name);
             const stopped = await killTmuxSessionTree(tmuxName);
             // Drop the owner's sidecarProcs entry the same way every other
             // sidecar kill site does — otherwise its dead pane's pgid stays
             // "live" to buildSidecarClaims/findLeakedSidecarTrees until the
             // sidecar restarts, masking the orphan from the sweep and doctor.
-            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
-            const latestProject = this.resolveProjectForSession(latest);
-            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
             this.clearSidecarProcEntry(ownerId, name);
             return {
               attempted: true,
@@ -9906,6 +9915,10 @@ export class SessionService {
       const sessionId = key.split("\0")[0] ?? key;
       if (!liveIds.has(sessionId)) this.sidecarStartNoopIdentity.delete(key);
     }
+    for (const key of this.sidecarExitLogged.keys()) {
+      const sessionId = key.split("\0")[0] ?? key;
+      if (!liveIds.has(sessionId)) this.sidecarExitLogged.delete(key);
+    }
     for (const sessionId of this.codexMcpDialogOverrides.keys()) {
       if (!liveIds.has(sessionId)) {
         this.codexMcpDialogOverrides.delete(sessionId);
@@ -13234,6 +13247,9 @@ export class SessionService {
     operation?.assertActive();
     args.session = this.pruneLegacySidecarLinks(args.session, new Set([args.sidecarName]));
     const tmuxName = sidecarTmuxSession(args.session.id, args.sidecarName);
+    const wasBlocked =
+      this.sidecarEndpoints.get(this.sidecarEndpointKey(args.session.id, args.sidecarName))
+        ?.blocked === true;
     this.invalidateSidecarEndpoint(args.session.id, args.sidecarName);
     // Presence AND unresponsiveness off one read each: a timeout-killed probe
     // reports "absent"/"dead", and acting on that reaps a healthy sidecar.
@@ -13269,6 +13285,18 @@ export class SessionService {
       return this.sidecarNoopOutcome(args.session, args.sidecarName);
     }
     if (paneDead) {
+      // A pane that died before any tick saw it: this start is the only observer.
+      const deadIdentity = owner?.sidecarProcs?.[args.sidecarName];
+      if (deadIdentity) {
+        await this.observeSidecarExit(
+          args.session.id,
+          args.session.id,
+          args.sidecarName,
+          args.sidecar,
+          deadIdentity,
+          () => wasBlocked,
+        );
+      }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
       this.clearSidecarProcEntry(args.session.id, args.sidecarName);
@@ -13881,6 +13909,69 @@ export class SessionService {
     );
   }
 
+  // Logs one session.sidecar.exited per viewing session and pane identity for a dead
+  // pane nobody ended on purpose. `isBlocked` is read after the status await, in the
+  // same synchronous block as every other check.
+  private async observeSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    sidecar: SidecarConfig,
+    identity: SidecarProcessIdentity,
+    isBlocked: () => boolean,
+  ): Promise<void> {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    const exitStatus = await tmuxPaneDeadStatus(sidecarTmuxSession(ownerId, name));
+    this.logSidecarExit(viewerId, ownerId, name, sidecar, identity, isBlocked(), exitStatus);
+  }
+
+  private sidecarExitAlreadyLogged(
+    viewerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+  ): boolean {
+    const logged = this.sidecarExitLogged.get(this.sidecarConflictKey(viewerId, name));
+    return logged?.pid === identity.pid && logged.starttime === identity.starttime;
+  }
+
+  private logSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    sidecar: SidecarConfig,
+    identity: SidecarProcessIdentity,
+    blocked: boolean,
+    exitStatus: number | null,
+  ): void {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    if (this.deliveryStopped || blocked) return;
+    const viewer = readSession(this.config.dataDir, viewerId);
+    if (!viewer || isTerminalSessionStatus(viewer.status)) return;
+    const owner = readSession(this.config.dataDir, ownerId);
+    const recorded = owner?.sidecarProcs?.[name];
+    if (
+      !owner ||
+      recorded?.pid !== identity.pid ||
+      recorded.starttime !== identity.starttime ||
+      !this.sidecarEndpointEligible(owner, sidecar)
+    )
+      return;
+    this.sidecarExitLogged.set(this.sidecarConflictKey(viewerId, name), {
+      pid: identity.pid,
+      starttime: identity.starttime,
+    });
+    this.logEvent(SIDECAR_EXITED_EVENT, {
+      level: "info",
+      sessionId: viewerId,
+      projectId: viewer.project,
+      message:
+        exitStatus === null
+          ? `Sidecar ${name} exited`
+          : `Sidecar ${name} exited with status ${exitStatus}`,
+      details: { sidecarName: name, tmuxSession: sidecarTmuxSession(ownerId, name), exitStatus },
+    });
+  }
+
   private async sidecarViews(
     session: SessionRecord,
     project: ProjectConfig | undefined,
@@ -13951,6 +14042,17 @@ export class SessionService {
       };
       this.sidecarViewObservationRevisions.set(view, observation.revision);
       views.push(view);
+      if (paneDead && sidecar && identity) {
+        await this.observeSidecarExit(
+          session.id,
+          owner.id,
+          name,
+          sidecar,
+          identity,
+          () =>
+            this.sidecarEndpoints.get(this.sidecarEndpointKey(owner.id, name))?.blocked === true,
+        );
+      }
       if (
         this.deliveryStopped ||
         !sidecar ||
