@@ -332,6 +332,68 @@ describe("session runtime logs route", () => {
     }
   });
 
+  it("shows the sidecar exit row", async () => {
+    const { port, dataDir, stop } = await bootServer();
+    vi.spyOn(SessionService.prototype, "get").mockResolvedValue(runtimeView({ services: [] }));
+    vi.spyOn(runtimeTmux, "captureTmuxPane").mockResolvedValue("PANE_TAIL");
+    appendEventLog(dataDir, {
+      event: "session.sidecar.exited",
+      level: "info",
+      sessionId: "demo-1",
+      message: "Sidecar web exited with status 3",
+      details: { sidecarName: "web", exitStatus: 3 },
+    });
+    try {
+      expect((await logRows(port, "demo-1", "scope=sidecar&name=web")).body).toMatchObject([
+        { event: "session.sidecar.exited", details: { exitStatus: 3 } },
+        { event: "sidecar.output", message: "PANE_TAIL" },
+      ]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("exit rows do not satisfy the retained-pane 404", async () => {
+    const { port, dataDir, stop } = await bootServer();
+    const get = vi
+      .spyOn(SessionService.prototype, "get")
+      .mockResolvedValue(runtimeView({ services: [], sidecars: [] }));
+    vi.spyOn(runtimeTmux, "captureTmuxPane").mockResolvedValue("");
+    appendEventLog(dataDir, {
+      event: "session.sidecar.exited",
+      level: "info",
+      sessionId: "demo-1",
+      message: "Sidecar web exited",
+      details: { sidecarName: "web", exitStatus: null },
+    });
+    try {
+      expect((await logRows(port, "demo-1", "scope=sidecar&name=web")).status).toBe(404);
+      expect((await logRows(port, "demo-1", "scope=all&name=web")).status).toBe(404);
+      get.mockResolvedValue(
+        runtimeView({
+          services: [
+            { serviceId: "dead", tmuxSession: "dead-pane", runtimeAlive: false },
+          ] as SessionView["services"],
+          sidecars: [],
+        }),
+      );
+      expect((await logRows(port, "demo-1", "scope=runtime")).status).toBe(404);
+      appendEventLog(dataDir, {
+        event: "service.run.failed",
+        level: "error",
+        sessionId: "demo-1",
+        message: "FAILED_ARCHIVE",
+      });
+      const all = await logRows(port, "demo-1", "scope=all");
+      expect(all.status).toBe(200);
+      expect(all.body).toEqual(
+        expect.arrayContaining([expect.objectContaining({ message: "FAILED_ARCHIVE" })]),
+      );
+    } finally {
+      await stop();
+    }
+  });
+
   it("allows a successfully blank retained service pane", async () => {
     const { port, stop } = await bootServer();
     vi.spyOn(SessionService.prototype, "get").mockResolvedValue(

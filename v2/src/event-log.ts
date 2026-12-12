@@ -6,6 +6,8 @@ import type { SessionLogScope } from "./types.js";
 
 export type SpurLogLevel = "info" | "warn" | "error";
 
+export const SIDECAR_EXITED_EVENT = "session.sidecar.exited";
+
 export interface SpurLogEntry {
   timestamp: string;
   event: string;
@@ -314,12 +316,19 @@ function matchesSessionLogQuery(entry: SpurLogEntry, query: SessionLogQuery): bo
     return query.name ? matchesRuntimeName(entry, query.name) : true;
   }
   if (query.scope === "runtime") {
-    if (entry.event !== "service.output" && entry.event !== "sidecar.output") {
+    if (
+      entry.event !== "service.output" &&
+      entry.event !== "sidecar.output" &&
+      entry.event !== SIDECAR_EXITED_EVENT
+    ) {
       return false;
     }
     return query.name ? matchesRuntimeName(entry, query.name) : true;
   }
-  if (entry.event !== `${query.scope}.output`) {
+  if (
+    entry.event !== `${query.scope}.output` &&
+    !(query.scope === "sidecar" && entry.event === SIDECAR_EXITED_EVENT)
+  ) {
     return false;
   }
   return query.name ? matchesRuntimeName(entry, query.name) : true;

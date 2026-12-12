@@ -47,6 +47,7 @@ import { startDeploySwitch } from "./deploy-switch.js";
 import { EventBus } from "./event-bus.js";
 import {
   DEFAULT_EVENT_LOG_CONFIG,
+  SIDECAR_EXITED_EVENT,
   appendEventLog,
   flushEventLogCollapse,
   logSpurEvent,
@@ -2260,11 +2261,14 @@ export async function startServer(
             }
           }
         }
-        if (name && targets.length === 0 && entries.length === 0) {
+        // Exit rows join the merge but never stand in for a retained pane.
+        const countedEntries = entries.filter((entry) => entry.event !== SIDECAR_EXITED_EVENT);
+        if (name && targets.length === 0 && countedEntries.length === 0) {
           sendError(response, 404, `No retained pane for runtime ${name}`);
           return;
         }
         const sources: SpurLogEntry[][] = entries.length ? [entries] : [];
+        const entrySourceCount = sources.length;
         for (const target of targets) {
           const captured = await captureTmuxPane(target.pane, 200, { fresh: true });
           if (captured === null) {
@@ -2292,7 +2296,11 @@ export async function startServer(
           }
           if (paneRows.length) sources.push(paneRows);
         }
-        if (stoppedServiceId && sources.length === 0) {
+        if (
+          stoppedServiceId &&
+          countedEntries.length === 0 &&
+          sources.length === entrySourceCount
+        ) {
           sendError(response, 404, `No retained pane for runtime ${stoppedServiceId}`);
           return;
         }
