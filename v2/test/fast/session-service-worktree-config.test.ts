@@ -1,0 +1,187 @@
+import {
+  resetSessionServiceHarness,
+  disposeSessionServiceHarness,
+  baseConfig,
+  loadConfigMock,
+  loadProjectConfigMock,
+  findProjectConfigPathInDirectoryMock,
+  loadSessionServiceModule,
+  createSessionStore,
+  runningSession,
+  mockClaudeJsonlState,
+  createTmuxSidecarSessionMock,
+  sidecarTmuxAliveMock,
+  workspaceExistsMock,
+  TEST_DATA_DIR,
+} from "../helpers/session-service-harness.js";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as configModule from "../../src/config.js";
+
+beforeEach(async () => {
+  await resetSessionServiceHarness(() => []);
+  mockClaudeJsonlState("waiting");
+});
+
+afterEach(disposeSessionServiceHarness);
+
+const SOURCE_WITH_UNSET_TOKEN = [
+  "    sources:",
+  "      tg:",
+  "        type: telegram",
+  '        token: "${SPUR_TEST_UNSET_TELEGRAM_TOKEN}"',
+  "        chatId: 1",
+  "        allowedUsers: [1]",
+];
+
+// Real worktree spur.yaml parsed by the real loader; the daemon config declares ui without dependsOn.
+async function fixture(yaml: (worktreePath: string) => string[]) {
+  const actual = await vi.importActual<typeof configModule>("../../src/config.js");
+  loadProjectConfigMock.mockImplementation((...args: Parameters<typeof actual.loadProjectConfig>) =>
+    actual.loadProjectConfig(...args),
+  );
+  findProjectConfigPathInDirectoryMock.mockImplementation((directory: string) => {
+    const candidate = join(directory, "spur.yaml");
+    return existsSync(candidate) ? candidate : undefined;
+  });
+  const config = baseConfig();
+  loadConfigMock.mockReturnValue({
+    ...config,
+    mcp: { port: 4311 },
+    voice: { provider: "whisper_cpp", language: "en", model: "base" },
+    projects: {
+      api: {
+        ...config.projects.api,
+        sidecars: {
+          ui: { command: "pnpm ui", autoStart: false },
+          daemon: { command: "pnpm daemon", autoStart: false },
+        },
+      },
+    },
+  });
+  const worktreePath = join(TEST_DATA_DIR, "worktrees", "api", "api-1");
+  mkdirSync(worktreePath, { recursive: true });
+  const configPath = join(worktreePath, "spur.yaml");
+  writeFileSync(configPath, yaml(worktreePath).join("\n"), "utf8");
+  createSessionStore(runningSession({ worktreePath, worktree: true }));
+  sidecarTmuxAliveMock.mockResolvedValue(false);
+  workspaceExistsMock.mockReturnValue(true);
+  const { SessionService } = await loadSessionServiceModule();
+  const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+    deferBackgroundLoops: true,
+  });
+  return { service, worktreePath, configPath };
+}
+
+const launchedSidecars = (): string[] =>
+  createTmuxSidecarSessionMock.mock.calls.map(([args]) => args.sidecarName as string);
+
+const sessionScopedLoads = (): number =>
+  loadProjectConfigMock.mock.calls.filter(
+    ([, , options]) => (options as { sessionScoped?: boolean } | undefined)?.sessionScoped === true,
+  ).length;
+
+describe("sidecar start with a worktree spur.yaml", () => {
+  it("starts the worktree-declared dependency when a source token is unresolved", async () => {
+    const { service } = await fixture((worktreePath) => [
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+      ...SOURCE_WITH_UNSET_TOKEN,
+      "    sidecars:",
+      "      ui:",
+      "        command: pnpm ui",
+      "        dependsOn: [daemon]",
+      "      daemon:",
+      "        command: pnpm daemon",
+    ]);
+
+    const result = await service.startSidecar("api-1", "ui");
+
+    expect(launchedSidecars()).toEqual(["daemon", "ui"]);
+    expect(result).not.toHaveProperty("configRejected");
+  });
+
+  it("reports the rejected worktree config on start", async () => {
+    const { service, configPath } = await fixture((worktreePath) => [
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+      "    sidecars:",
+      "      ui:",
+      "        command: pnpm ui",
+      "        autoStart: nope",
+    ]);
+
+    const result = await service.startSidecar("api-1", "ui");
+
+    expect(launchedSidecars()).toEqual(["ui"]);
+    expect(result.configRejected).toEqual({
+      path: configPath,
+      error: expect.stringContaining("projects.api.sidecars.ui.autoStart"),
+    });
+  });
+
+  it("reports a worktree config without the session project", async () => {
+    const { service, configPath } = await fixture((worktreePath) => [
+      "projects:",
+      "  other:",
+      `    path: ${worktreePath}`,
+    ]);
+
+    const result = await service.startSidecar("api-1", "ui");
+
+    expect(result.configRejected).toEqual({
+      path: configPath,
+      error: "does not define projects.api",
+    });
+  });
+
+  it("adds the rejection reason to the unconfigured-sidecar error", async () => {
+    const { service, configPath } = await fixture((worktreePath) => [
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+      "    sidecars:",
+      "      ui:",
+      "        command: pnpm ui",
+      "        autoStart: nope",
+    ]);
+
+    await expect(service.startSidecar("api-1", "missing")).rejects.toThrow(
+      new RegExp(
+        `has no sidecar "missing" configured \\(${configPath.replaceAll(".", "\\.")}: .*autoStart.*; daemon project config is in effect\\)$`,
+      ),
+    );
+  });
+
+  it("keeps the rejection across cached and uncached resolution", async () => {
+    const { service, worktreePath, configPath } = await fixture((path) => [
+      "projects:",
+      "  api:",
+      `    path: ${path}`,
+      "    sidecars:",
+      "      ui:",
+      "        command: pnpm ui",
+      "        autoStart: nope",
+    ]);
+
+    const first = await service.startSidecar("api-1", "ui");
+    const second = await service.startSidecar("api-1", "ui");
+
+    expect(first.configRejected?.path).toBe(configPath);
+    expect(second.configRejected).toEqual(first.configRejected);
+    expect(sessionScopedLoads()).toBe(1);
+
+    // A path statSync rejects is parsed uncached on every call.
+    const unstatable = join(worktreePath, "missing", "spur.yaml");
+    findProjectConfigPathInDirectoryMock.mockReturnValue(unstatable);
+    const third = await service.startSidecar("api-1", "ui");
+    const fourth = await service.startSidecar("api-1", "ui");
+
+    expect(third.configRejected?.path).toBe(unstatable);
+    expect(fourth.configRejected?.path).toBe(unstatable);
+    expect(sessionScopedLoads()).toBeGreaterThan(3);
+  });
+});

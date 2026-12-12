@@ -699,6 +699,7 @@ import {
   type SessionDeskMember,
   type SessionView,
   type SessionListView,
+  type SidecarStartView,
   type SidecarStopReport,
   type SidecarStopView,
   type SessionListItemView,
@@ -4532,7 +4533,7 @@ export class SessionService {
   // tryConfigStamp), pruned against the included id set in runDashboardCacheTick.
   private readonly sessionProjectCache = new Map<
     string,
-    { configPath: string; stamp: string; project: ProjectConfig | undefined }
+    { configPath: string; stamp: string; project: ProjectConfig | undefined; error?: string }
   >();
   private readonly restoreWarmupUntil = new Map<string, number>();
   // Throttles session.sidecar.age_warning to once per sidecar per
@@ -12174,15 +12175,24 @@ export class SessionService {
   private resolveProjectForSession(
     session: Pick<SessionRecord, "id" | "project" | "worktreePath">,
   ): ProjectConfig | undefined {
+    return this.resolveSessionProject(session).project;
+  }
+
+  // `rejected` is set when the session's own spur.yaml exists but yields no project,
+  // so the daemon project config is the one in effect.
+  private resolveSessionProject(session: Pick<SessionRecord, "id" | "project" | "worktreePath">): {
+    project: ProjectConfig | undefined;
+    rejected?: { path: string; error: string };
+  } {
     if (session.project === SHEPHERD_PROJECT_ID) {
-      return buildShepherdProject(this.config.dataDir);
+      return { project: buildShepherdProject(this.config.dataDir) };
     }
     const pageId = parsePageProjectId(session.project);
     if (pageId !== null) {
       try {
-        return buildPageProject(this.config.dataDir, pageId);
+        return { project: buildPageProject(this.config.dataDir, pageId) };
       } catch {
-        return undefined;
+        return { project: undefined };
       }
     }
     const daemonProject = this.config.projects[session.project];
@@ -12195,7 +12205,7 @@ export class SessionService {
       : undefined;
     if (!projectConfigPath) {
       this.sessionProjectCache.delete(session.id);
-      return daemonProject;
+      return { project: daemonProject };
     }
 
     // No stamp means the file went unreadable between the lookup and the stat.
@@ -12209,16 +12219,27 @@ export class SessionService {
       cached.configPath === projectConfigPath &&
       cached.stamp === stamp
     ) {
-      return cached.project ?? daemonProject;
+      return {
+        project: cached.project ?? daemonProject,
+        ...(cached.error !== undefined
+          ? { rejected: { path: projectConfigPath, error: cached.error } }
+          : {}),
+      };
     }
 
     let localProject: ProjectConfig | undefined;
+    let rejectedError: string | undefined;
     try {
-      localProject = loadProjectConfig(projectConfigPath, this.config).projects[session.project];
+      localProject = loadProjectConfig(projectConfigPath, this.config, { sessionScoped: true })
+        .projects[session.project];
+      if (!localProject) {
+        rejectedError = `does not define projects.${session.project}`;
+      }
     } catch (error) {
       // Logged only on a cache miss, so a permanently broken config warns once
       // per (session, config stamp) instead of once per tick.
       const message = error instanceof Error ? error.message : String(error);
+      rejectedError = message;
       this.logEvent("session.project_config.local.failed", {
         level: "warn",
         sessionId: session.id,
@@ -12231,10 +12252,16 @@ export class SessionService {
         configPath: projectConfigPath,
         stamp,
         project: localProject,
+        ...(rejectedError !== undefined ? { error: rejectedError } : {}),
       });
     }
 
-    return localProject ?? daemonProject;
+    return {
+      project: localProject ?? daemonProject,
+      ...(rejectedError !== undefined
+        ? { rejected: { path: projectConfigPath, error: rejectedError } }
+        : {}),
+    };
   }
 
   private sidecarConflictKey(sessionId: string, sidecarName: string): string {
@@ -23863,7 +23890,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest = {},
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     if (caller.name && sidecarDepth > MAX_SIDECAR_DEPTH) {
@@ -23891,7 +23918,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest,
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     let session = readSession(this.config.dataDir, sessionId);
@@ -23933,13 +23960,19 @@ export class SessionService {
     if (!session.worktreePath || !workspaceExists(session.worktreePath)) {
       throw new Error(`Session workspace is not available: ${sessionId}`);
     }
-    const project = this.resolveProjectForSession(session);
+    const { project, rejected } = this.resolveSessionProject(session);
     if (!project) {
       throw new Error(`Unknown project: ${session.project}`);
     }
     const sidecar = project.sidecars[sidecarName];
     if (!sidecar) {
-      throw new Error(`Project ${session.project} has no sidecar "${sidecarName}" configured`);
+      throw new Error(
+        `Project ${session.project} has no sidecar "${sidecarName}" configured${
+          rejected
+            ? ` (${rejected.path}: ${rejected.error}; daemon project config is in effect)`
+            : ""
+        }`,
+      );
     }
     if (!resolveSessionSidecars(session, project)[sidecarName]) {
       throw new Error(
@@ -23970,7 +24003,7 @@ export class SessionService {
         });
       },
     });
-    return this.enrich(updated);
+    return { ...(await this.enrich(updated)), ...(rejected ? { configRejected: rejected } : {}) };
   }
 
   // Reaps a sidecar's whole tmux pane process tree (group-first where
