@@ -388,6 +388,18 @@ describe("branch push destination", () => {
     await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
   });
 
+  it("push evidence: newest push entry wins after amend and force push", async () => {
+    const { repo, remote } = await createRepo();
+    await git(repo, "commit", "--allow-empty", "-m", "own");
+    await git(repo, "push", "origin", branch);
+    await git(repo, "commit", "--amend", "--allow-empty", "-m", "own amended");
+    await git(repo, "push", "--force", "origin", branch);
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({
+      pushed: { url: remote, branch },
+    });
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
+  });
+
   it("push evidence: rejects a push sha amended away locally", async () => {
     const { repo } = await createRepo();
     await git(repo, "commit", "--allow-empty", "-m", "own");
