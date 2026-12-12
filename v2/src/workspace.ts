@@ -396,7 +396,12 @@ export interface BranchDestination {
 }
 
 export type BranchDestinationContext =
-  | { status: "known"; push: BranchDestination | null; upstream: BranchDestination | null }
+  | {
+      status: "known";
+      push: BranchDestination | null;
+      upstream: BranchDestination | null;
+      pushed: BranchDestination | null;
+    }
   | { status: "unknown" };
 
 export async function readBranchDestination(
@@ -506,18 +511,17 @@ export async function readBranchDestination(
       pushSpecs.length === 0
     )
       return { status: "unknown" };
+    const canonicalFetch = (remote: string): boolean => {
+      const fetches = config.get(`remote.${remote}.fetch`) ?? [];
+      const canonical = `refs/heads/*:refs/remotes/${remote}/*`;
+      return fetches.length === 1 && (fetches[0] === canonical || fetches[0] === `+${canonical}`);
+    };
     const location = async (
       remote: string,
       remoteBranch: string,
       pushing: boolean,
     ): Promise<BranchDestination> => {
-      const fetches = config.get(`remote.${remote}.fetch`) ?? [];
-      const canonical = `refs/heads/*:refs/remotes/${remote}/*`;
-      if (
-        !remoteBranch ||
-        fetches.length !== 1 ||
-        (fetches[0] !== canonical && fetches[0] !== `+${canonical}`)
-      )
+      if (!remoteBranch || !canonicalFetch(remote))
         throw new Error("Unproven remote fetch mapping");
       const urls = await runGit(
         repoPath,
@@ -529,14 +533,41 @@ export async function readBranchDestination(
       if (!url) throw new Error("Ambiguous remote URL");
       return { url, branch: remoteBranch };
     };
-    return {
-      status: "known",
-      push: pushRemote && pushBranch ? await location(pushRemote, pushBranch, true) : null,
-      upstream:
-        trackedRemote && trackedRef
-          ? await location(trackedRemote, trackedRef.slice(11), false)
-          : null,
+    const push = pushRemote && pushBranch ? await location(pushRemote, pushBranch, true) : null;
+    const upstream =
+      trackedRemote && trackedRef
+        ? await location(trackedRemote, trackedRef.slice(11), false)
+        : null;
+    // An explicit `git push <remote> <branch>` leaves no configured push ref; the remote-tracking
+    // reflog is the only proof of where it went.
+    const readPushed = async (): Promise<BranchDestination | null> => {
+      try {
+        const proven: string[] = [];
+        for (const remote of remoteNames.filter(canonicalFetch)) {
+          try {
+            const log = await runGit(
+              repoPath,
+              ["log", "-g", "--format=%H%x09%gs", `refs/remotes/${remote}/${branch}`, "--"],
+              GIT_READ_TIMEOUT_MS,
+            );
+            const sha = log
+              .split("\n")
+              .find((line) => line.slice(line.indexOf("\t") + 1) === "update by push")
+              ?.split("\t")[0];
+            if (!sha) continue;
+            await runGit(repoPath, ["merge-base", "--is-ancestor", sha, ref], GIT_READ_TIMEOUT_MS);
+            proven.push(remote);
+          } catch {
+            // no reflog, unknown sha, or not an ancestor: no evidence from this remote
+          }
+        }
+        const [only] = proven;
+        return proven.length === 1 && only ? await location(only, branch, true) : null;
+      } catch {
+        return null;
+      }
     };
+    return { status: "known", push, upstream, pushed: push ? null : await readPushed() };
   } catch {
     return { status: "unknown" };
   }
@@ -544,7 +575,12 @@ export async function readBranchDestination(
 
 export async function readBranchPushUrl(repoPath: string, branch: string): Promise<string | null> {
   const context = await readBranchDestination(repoPath, branch);
-  return context.status === "known" && context.push?.branch === branch ? context.push.url : null;
+  if (context.status !== "known") return null;
+  return context.push
+    ? context.push.branch === branch
+      ? context.push.url
+      : null
+    : (context.pushed?.url ?? null);
 }
 
 function normalizeBranchHint(value: string | undefined): string | undefined {

@@ -1289,6 +1289,7 @@ describe("git read probes", () => {
       status: "known",
       push: pushing ? destination : null,
       upstream: pushing ? null : destination,
+      pushed: null,
     });
     expect(mockExecFileAsync).toHaveBeenLastCalledWith(
       "git",
@@ -1385,6 +1386,41 @@ describe("git read probes", () => {
       accepted ? "git@github.com:acme/api.git" : null,
     );
     expect(mockExecFileAsync).toHaveBeenCalledTimes(accepted ? 3 : 2);
+  });
+
+  it("push evidence: probes reflog, ancestry and push URL in order", async () => {
+    const older = "a".repeat(40);
+    const pushSha = "b".repeat(40);
+    mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
+    mockGitSuccess(
+      "remote.origin.url=git@github.com:acme/api.git\nremote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+    );
+    mockGitSuccess(`${older}\tfetch origin: fast-forward\n${pushSha}\tupdate by push`);
+    mockGitSuccess();
+    mockGitSuccess("git@github.com:acme/api.git");
+
+    await expect(readBranchPushUrl("/wt", "feature/issue")).resolves.toBe(
+      "git@github.com:acme/api.git",
+    );
+    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
+      3,
+      "git",
+      ["log", "-g", "--format=%H%x09%gs", "refs/remotes/origin/feature/issue", "--"],
+      readOpts,
+    );
+    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
+      4,
+      "git",
+      ["merge-base", "--is-ancestor", pushSha, "refs/heads/feature/issue"],
+      readOpts,
+    );
+    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
+      5,
+      "git",
+      ["remote", "get-url", "--push", "--all", "origin"],
+      readOpts,
+    );
+    expect(mockExecFileAsync).toHaveBeenCalledTimes(5);
   });
 
   it("rejects multiple push URLs and Git failures", async () => {

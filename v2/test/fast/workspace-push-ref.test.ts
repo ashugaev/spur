@@ -81,6 +81,7 @@ describe("branch push destination", () => {
                 ? location("old")
                 : null,
           upstream: location("old"),
+          pushed: null,
         });
       }
     },
@@ -93,6 +94,7 @@ describe("branch push destination", () => {
       status: "known",
       push: null,
       upstream: null,
+      pushed: null,
     });
   });
 
@@ -111,6 +113,7 @@ describe("branch push destination", () => {
       status: "known",
       push: { url: "https://github.com/acme/api.git", branch: "old" },
       upstream: { url: "https://github.com/acme/api.git", branch: "old" },
+      pushed: null,
     });
     await git("config", "push.default", "tracking");
     expect((await git(...args)).stdout).toBe(upstreamAtoms.stdout);
@@ -138,6 +141,7 @@ describe("branch push destination", () => {
         status: "known",
         push,
         upstream: null,
+        pushed: null,
       });
       await expect(readBranchPushUrl(repo, "new")).resolves.toBe(push?.url ?? null);
     },
@@ -160,6 +164,7 @@ describe("branch push destination", () => {
       status: "known",
       push: { url: "https://github.com/acme/api.git", branch: "new" },
       upstream: null,
+      pushed: null,
     });
     await expect(readBranchPushUrl(repo, "new")).resolves.toBe("https://github.com/acme/api.git");
   });
@@ -174,6 +179,7 @@ describe("branch push destination", () => {
       status: "known",
       push: { url: "https://github.com/contributor/api.git", branch: "new" },
       upstream: { url: "https://github.com/acme/api.git", branch: "new" },
+      pushed: null,
     });
   });
 
@@ -225,6 +231,7 @@ describe("branch push destination", () => {
             status: "known",
             push: { url: remote, branch: case_.expected },
             upstream: { url: remote, branch: "first" },
+            pushed: null,
           }
         : { status: "unknown" },
     );
@@ -316,8 +323,10 @@ describe("branch push destination", () => {
     await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
   });
 
-  it("does not infer a default destination from a past explicit push", async () => {
-    const { repo } = await createRepo();
+  const git = (cwd: string, ...args: string[]) => execFileAsync("git", args, { cwd });
+
+  it("push evidence: infers the destination from a past explicit push", async () => {
+    const { repo, remote } = await createRepo();
     await execFileAsync("git", ["config", "push.default", "simple"], { cwd: repo });
     const { stdout } = await execFileAsync(
       "git",
@@ -331,6 +340,98 @@ describe("branch push destination", () => {
     await expect(
       execFileAsync("git", ["push", "--dry-run", "--porcelain"], { cwd: repo }),
     ).rejects.toThrow();
+    await expect(readBranchDestination(repo, branch)).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: { url: remote, branch },
+    });
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
+  });
+
+  it("push evidence: keeps ownership after a remote advance and fetch", async () => {
+    const { repo, remote } = await createRepo();
+    await git(repo, "commit", "--allow-empty", "-m", "own");
+    await git(repo, "push", "origin", branch);
+    const other = join(repo, "..", "other");
+    await git(repo, "clone", "--branch", branch, remote, other);
+    await git(other, "config", "user.email", "test@example.com");
+    await git(other, "config", "user.name", "Spur Test");
+    await git(other, "commit", "--allow-empty", "-m", "remote advance");
+    await git(other, "push", "origin", branch);
+    await git(repo, "fetch", "origin");
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
+  });
+
+  it("push evidence: ignores a fetch-only same-name ref on another remote", async () => {
+    const { repo, remote } = await createRepo();
+    const upstream = join(repo, "..", "upstream.git");
+    await git(repo, "init", "--bare", upstream);
+    await git(repo, "push", upstream, branch);
+    await git(repo, "remote", "add", "upstream", upstream);
+    await git(repo, "fetch", "upstream");
+    await git(repo, "push", "origin", branch);
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
+  });
+
+  it("push evidence: rejects pushes to two remotes", async () => {
+    const { repo } = await createRepo();
+    const fork = join(repo, "..", "fork.git");
+    await git(repo, "init", "--bare", fork);
+    await git(repo, "remote", "add", "fork", fork);
+    await git(repo, "push", "origin", branch);
+    await git(repo, "push", "fork", branch);
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({
+      status: "known",
+      pushed: null,
+    });
     await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
+  });
+
+  it("push evidence: rejects a push sha amended away locally", async () => {
+    const { repo } = await createRepo();
+    await git(repo, "commit", "--allow-empty", "-m", "own");
+    await git(repo, "push", "origin", branch);
+    await git(repo, "commit", "--amend", "--allow-empty", "-m", "own amended");
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
+  });
+
+  it("push evidence: keeps a never pushed branch known without evidence", async () => {
+    const { repo } = await createRepo();
+    await expect(readBranchDestination(repo, branch)).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: null,
+    });
+  });
+
+  it("push evidence: keeps status known when the push URL is ambiguous", async () => {
+    const { repo, remote } = await createRepo();
+    await git(repo, "push", "origin", branch);
+    await git(repo, "remote", "set-url", "--add", "--push", "origin", remote);
+    await git(repo, "remote", "set-url", "--add", "--push", "origin", `${remote}-mirror`);
+    await expect(readBranchDestination(repo, branch)).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: null,
+    });
+  });
+
+  it("push evidence: proves a push from a worktree tracking origin main", async () => {
+    const { repo, remote } = await createRepo();
+    const worktree = join(repo, "..", "wt");
+    await git(repo, "worktree", "add", "-b", "feature/y", worktree, "origin/main");
+    await git(worktree, "commit", "--allow-empty", "-m", "own");
+    await git(worktree, "push", "origin", "feature/y");
+    await expect(readBranchDestination(worktree, "feature/y")).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: { url: remote, branch: "main" },
+      pushed: { url: remote, branch: "feature/y" },
+    });
+    await expect(readBranchPushUrl(worktree, "feature/y")).resolves.toBe(remote);
   });
 });
