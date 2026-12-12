@@ -283,6 +283,8 @@ interface FleetPaneEntry {
   // what `=name:` with no window/pane index resolves to, i.e. what
   // tmuxPaneDead/getTmuxPanePid targeted per-session before batching.
   activePaneDead: boolean;
+  // Exit status of a dead active pane; null when alive or killed by a signal.
+  activePaneDeadStatus: number | null;
   activePanePid: number | null;
   // Every pane's tty across the whole session (what `=name` with no window
   // targeted before batching) — isProcessRunningInTmux needs all of them
@@ -330,12 +332,19 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
         "list-panes",
         "-a",
         "-F",
-        "#{session_name} #{window_active} #{pane_active} #{pane_dead} #{pane_pid} #{pane_tty}",
+        "#{session_name} #{window_active} #{pane_active} #{pane_dead} #{pane_pid} #{pane_tty} #{pane_dead_status}",
       );
       for (const line of out.trim().split("\n")) {
-        const [sessionName, windowActive, paneActive, paneDead, panePid, paneTty, extra] = line
-          .trim()
-          .split(/\s+/);
+        const [
+          sessionName,
+          windowActive,
+          paneActive,
+          paneDead,
+          panePid,
+          paneTty,
+          deadStatus,
+          extra,
+        ] = line.trim().split(/\s+/);
         if (!sessionName) {
           continue;
         }
@@ -343,12 +352,14 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
           ![windowActive, paneActive, paneDead].every((value) => value === "0" || value === "1") ||
           !/^[1-9]\d*$/.test(panePid ?? "") ||
           !paneTty ||
+          (deadStatus !== undefined && (paneDead !== "1" || !/^\d+$/.test(deadStatus))) ||
           extra !== undefined
         ) {
           throw new Error("malformed list-panes output");
         }
         const entry = panes.get(sessionName) ?? {
           activePaneDead: true,
+          activePaneDeadStatus: null,
           activePanePid: null,
           allTtys: [],
           allPanePids: [],
@@ -370,6 +381,7 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
         // no-window/no-pane target (`=name:`) resolves to.
         if (windowActive === "1" && paneActive === "1") {
           entry.activePaneDead = paneDead === "1";
+          entry.activePaneDeadStatus = deadStatus === undefined ? null : Number(deadStatus);
           entry.activePanePid = panePidValue;
         }
         panes.set(sessionName, entry);
@@ -394,6 +406,13 @@ export async function tmuxPaneDead(
   const result = await getTmuxPanePresence(sessionName, options);
   if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
   return result.dead;
+}
+
+// Exit status of a dead pane off the shared fleet snapshot; null when the pane
+// is alive, was killed by a signal, or is unknown.
+export async function tmuxPaneDeadStatus(sessionName: string): Promise<number | null> {
+  const snapshot = await getFleetPaneSnapshot();
+  return snapshot.panes.get(sessionName)?.activePaneDeadStatus ?? null;
 }
 
 // Combined pane-dead+unresponsiveness read off ONE fleet-pane-snapshot fetch —

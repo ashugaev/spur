@@ -3113,6 +3113,29 @@ describe("runtime-tmux", () => {
     expect(listPanesCalls).toHaveLength(2);
   });
 
+  it("reads pane_dead_status from the fleet snapshot", async () => {
+    const listPanes = async (line: string) => {
+      vi.resetModules();
+      execFileAsyncMock.mockImplementation(async (_file, args) =>
+        args[0] === "list-panes" ? { stdout: line, stderr: "" } : { stdout: "", stderr: "" },
+      );
+      return import("../../src/runtime-tmux.js");
+    };
+
+    let tmux = await listPanes("api-1 1 1 1 4242 /dev/pts/1 3");
+    expect(await tmux.tmuxPaneDeadStatus("api-1")).toBe(3);
+    tmux = await listPanes("api-1 1 1 1 4242 /dev/pts/1");
+    expect(await tmux.tmuxPaneDeadStatus("api-1")).toBeNull();
+    tmux = await listPanes("api-1 1 1 0 4242 /dev/pts/1");
+    expect(await tmux.tmuxPaneDeadStatus("api-1")).toBeNull();
+    tmux = await listPanes("api-1 1 1 0 4242 /dev/pts/1 3");
+    expect((await tmux.getTmuxPanePresence("api-1")).diagnostic).toContain("malformed");
+    tmux = await listPanes("api-1 1 1 1 4242 /dev/pts/1 x");
+    expect((await tmux.getTmuxPanePresence("api-1")).diagnostic).toContain("malformed");
+    tmux = await listPanes("api-1 1 1 1 4242 /dev/pts/1 3 4");
+    expect((await tmux.getTmuxPanePresence("api-1")).diagnostic).toContain("malformed");
+  });
+
   it("lookupTmuxPanePid separates a failed list-panes from a session that has no pane", async () => {
     // getTmuxPanePid collapses both into null. A caller reasoning about a
     // pane's ABSENCE (the duplicate-agent guard) would then treat every
