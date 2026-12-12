@@ -10,6 +10,8 @@ import {
   logSpurEventMock,
   sidecarTmuxAliveMock,
   tmuxPaneDeadMock,
+  findProjectConfigPathInDirectoryMock,
+  loadProjectConfigMock,
   getTmuxSessionActivityMock,
   isProcessRunningInTmuxMock,
   killTmuxSessionMock,
@@ -104,32 +106,48 @@ async function fixture(
     // Separate workspaces (no desk relation) with the same sidecar.
     others?: Partial<SessionRecord>[];
     config?: Record<string, unknown>;
+    // Adds a second sidecar "plain" without stopCommand to every workspace.
+    plainSidecar?: boolean;
+    // Takes the stopCommand from the session's own worktree spur.yaml, not the daemon config.
+    worktreeConfigOnly?: boolean;
   } = {},
 ) {
   const stopCommand = "stopCommand" in options ? options.stopCommand : "compose-down";
+  const names = options.plainSidecar ? ["web", "plain"] : ["web"];
+  const procs = Object.fromEntries(names.map((name) => [name, IDENTITY]));
   const config = baseConfig();
+  const webSidecar = {
+    command: "run-web",
+    autoStart: false,
+    ...(stopCommand ? { stopCommand } : {}),
+    env: { WEB_MODE: "dev" },
+    ports: { http: { env: "WEB_PORT", start: 4400, end: 4409 } },
+  };
+  const { stopCommand: _worktreeOnly, ...webWithoutStop } = webSidecar;
+  const sidecarsFor = (web: typeof webSidecar | typeof webWithoutStop) => ({
+    web,
+    ...(options.plainSidecar ? { plain: { command: "run-plain", autoStart: false } } : {}),
+  });
+  if (options.worktreeConfigOnly) {
+    findProjectConfigPathInDirectoryMock.mockReturnValue("/tmp/spur-worktrees/api/api-1/spur.yaml");
+    loadProjectConfigMock.mockReturnValue({
+      projects: { api: { ...config.projects.api, sidecars: sidecarsFor(webSidecar) } },
+    });
+  }
   loadConfigMock.mockReturnValue({
     ...config,
     ...options.config,
     projects: {
       api: {
         ...config.projects.api,
-        sidecars: {
-          web: {
-            command: "run-web",
-            autoStart: false,
-            ...(stopCommand ? { stopCommand } : {}),
-            env: { WEB_MODE: "dev" },
-            ports: { http: { env: "WEB_PORT", start: 4400, end: 4409 } },
-          },
-        },
+        sidecars: sidecarsFor(options.worktreeConfigOnly ? webWithoutStop : webSidecar),
       },
     },
   });
   const owner = runningSession({
     id: "api-1",
-    sidecarNames: ["web"],
-    sidecarProcs: { web: IDENTITY },
+    sidecarNames: names,
+    sidecarProcs: procs,
     sidecarPorts: PORTS,
     ...options.owner,
   });
@@ -139,8 +157,8 @@ async function fixture(
   const others = (options.others ?? []).map((other) =>
     runningSession({
       id: "api-3",
-      sidecarNames: ["web"],
-      sidecarProcs: { web: IDENTITY },
+      sidecarNames: names,
+      sidecarProcs: procs,
       sidecarPorts: PORTS,
       ...other,
     }),
@@ -163,27 +181,29 @@ async function fixture(
     deferBackgroundLoops: true,
   });
   const internals = service as unknown as Internals;
-  const reap = (...ownerIds: string[]) =>
+  const reapSpecs = (...specs: [ownerId: string, sidecarName: string][]) =>
     internals.executeSidecarReapPlan(
       {
-        reap: ownerIds.map((ownerId) => ({
+        reap: specs.map(([ownerId, sidecarName]) => ({
           ownerId,
-          sidecarName: "web",
-          tmuxName: `${ownerId}--web`,
+          sidecarName,
+          tmuxName: `${ownerId}--${sidecarName}`,
           reason: "idle_ttl",
         })),
         warn: [],
         keep: [],
       },
       new Map(
-        ownerIds.map((ownerId) => [
-          `${ownerId}--web`,
+        specs.map(([ownerId, sidecarName]) => [
+          `${ownerId}--${sidecarName}`,
           { identity: IDENTITY, workspaceRuntime: undefined },
         ]),
       ),
     );
+  const reap = (...ownerIds: string[]) =>
+    reapSpecs(...ownerIds.map((id): [string, string] => [id, "web"]));
   const reap1 = () => reap("api-1");
-  return { service, sessions, internals, owner, reap, reap1 };
+  return { service, sessions, internals, owner, reap, reap1, reapSpecs };
 }
 
 describe("sidecar stopCommand", () => {
@@ -528,6 +548,47 @@ describe("sidecar stopCommand", () => {
       release();
       await service.settleBackgroundSpawns();
       expect(killed()).toContain("api-1--web");
+    });
+
+    it("n3: a stopCommand defined only in a worktree spur.yaml takes boot reap off the boot path", async () => {
+      const { service, internals } = await fixture({ worktreeConfigOnly: true });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const pass = vi
+        .spyOn(internals, "collectAndExecuteSidecarReapPass")
+        .mockImplementation(() => gate);
+
+      await service.reconcileStoppedSessions();
+
+      expect(pass).toHaveBeenCalledTimes(1);
+      release();
+      await service.settleBackgroundSpawns();
+    });
+
+    it("l2: a plain entry of a stopCommand workspace does not hold other workspaces", async () => {
+      const { internals, reapSpecs } = await fixture({
+        plainSidecar: true,
+        others: [{}, { id: "api-4" }],
+      });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const release = holdStopCommand("api-1");
+
+      const pass = reapSpecs(
+        ["api-3", "plain"],
+        ["api-1", "web"],
+        ["api-1", "plain"],
+        ["api-4", "plain"],
+      );
+      await flush();
+
+      expect(killed()).toContain("api-3--plain");
+      expect(killed()).toContain("api-4--plain");
+      expect(killed()).not.toContain("api-1--plain");
+      release();
+      await pass;
+      expect(killed()).toContain("api-1--plain");
     });
 
     it("n2: the boot pass returns early while the reaper guard is already set", async () => {

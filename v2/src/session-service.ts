@@ -6085,27 +6085,25 @@ export class SessionService {
       selected.length > 0
         ? await snapshotProcesses()
         : { ok: false, byPid: new Map(), byPgid: new Map() };
-    // Entries without a stopCommand run serially in plan order, as before.
-    // Entries whose sidecar has a stopCommand (up to 30 s) form one group per
-    // workspace, run concurrently with the rest: a slow command holds only its
-    // own workspace's entries.
-    const hasStopCommand = (entry: SidecarReapPlan["reap"][number]): boolean => {
-      const owner = readSession(this.config.dataDir, entry.ownerId);
-      const project = owner ? this.resolveProjectForSession(owner) : undefined;
-      return project?.sidecars[entry.sidecarName]?.stopCommand !== undefined;
-    };
-    const plainEntries: SidecarReapPlan["reap"] = [];
-    const stopCommandGroups = new Map<string, SidecarReapPlan["reap"]>();
+    // A workspace with a stopCommand entry (up to 30 s) runs ALL its entries in
+    // its own chain, concurrently with the rest, so a slow command holds only
+    // that workspace. Every other workspace's entries run in one serial chain
+    // in plan order, as before.
+    const byWorkspace = new Map<string, SidecarReapPlan["reap"]>();
     for (const entry of selected) {
-      if (!hasStopCommand(entry)) {
-        plainEntries.push(entry);
-        continue;
-      }
-      stopCommandGroups.set(entry.ownerId, [
-        ...(stopCommandGroups.get(entry.ownerId) ?? []),
-        entry,
-      ]);
+      byWorkspace.set(entry.ownerId, [...(byWorkspace.get(entry.ownerId) ?? []), entry]);
     }
+    const stopCommandOwners = new Set<string>();
+    for (const [ownerId, entries] of byWorkspace) {
+      const owner = readSession(this.config.dataDir, ownerId);
+      if (owner && entries.some((entry) => this.sessionHasStopCommand(owner, entry.sidecarName))) {
+        stopCommandOwners.add(ownerId);
+      }
+    }
+    const plainEntries = selected.filter((entry) => !stopCommandOwners.has(entry.ownerId));
+    const stopCommandGroups = [...stopCommandOwners].map(
+      (ownerId) => byWorkspace.get(ownerId) ?? [],
+    );
     // Resolves false when delivery stopped before every entry ran.
     const runEntries = async (entries: SidecarReapPlan["reap"]): Promise<boolean> => {
       for (const entry of entries) {
@@ -6123,7 +6121,7 @@ export class SessionService {
     };
     const results = await Promise.allSettled([
       runEntries(plainEntries),
-      ...[...stopCommandGroups.values()].map(runEntries),
+      ...stopCommandGroups.map(runEntries),
     ]);
     for (const result of results) {
       if (result.status === "rejected") throw result.reason;
@@ -9764,17 +9762,12 @@ export class SessionService {
     }
   }
 
-  private configHasSidecarStopCommand(): boolean {
-    return Object.values(this.config.projects).some((project) =>
-      Object.values(project.sidecars).some((sidecar) => sidecar.stopCommand !== undefined),
-    );
-  }
-
-  private sessionHasStopCommand(session: SessionRecord): boolean {
+  // True when the session's project (daemon or worktree config) gives the named
+  // sidecar, or any sidecar of the session when none is named, a stopCommand.
+  private sessionHasStopCommand(session: SessionRecord, sidecarName?: string): boolean {
     const project = this.resolveProjectForSession(session);
-    return sessionSidecarNames(session, project).some(
-      (name) => project?.sidecars[name]?.stopCommand !== undefined,
-    );
+    const names = sidecarName === undefined ? sessionSidecarNames(session, project) : [sidecarName];
+    return names.some((name) => project?.sidecars[name]?.stopCommand !== undefined);
   }
 
   // Runs a token-budget stop or stale park off the attention poll. The id is
@@ -15616,15 +15609,13 @@ export class SessionService {
     // restarts would
     // otherwise wait a full tick after every restart before an idle leak
     // from before the restart gets swept.
-    // Off the boot path only when some project sidecar has a stopCommand (up to
-    // 30 s per entry); otherwise awaited here, as before.
-    if (this.configHasSidecarStopCommand()) {
+    // Off the boot path only when some session's sidecar has a stopCommand (up
+    // to 30 s per entry); otherwise awaited here, as before.
+    const bootSessions = listSessions(this.config.dataDir);
+    if (bootSessions.some((session) => this.sessionHasStopCommand(session))) {
       void this.trackBackgroundLoop(this.runBootSidecarReapPass());
     } else {
-      await this.collectAndExecuteSidecarReapPass(
-        listSessions(this.config.dataDir),
-        await listTmuxSessionNames(),
-      );
+      await this.collectAndExecuteSidecarReapPass(bootSessions, await listTmuxSessionNames());
     }
 
     return { scanned: candidates.length, alive, drifted, driftedSessions };
