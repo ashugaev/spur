@@ -417,6 +417,17 @@ describe("branch push destination", () => {
     await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
   });
 
+  it("push evidence: rejects a tracking ref a url-less remote's fetch map writes", async () => {
+    const { repo } = await createRepo();
+    const sneaky = join(repo, "..", "sneaky.git");
+    await git(repo, "init", "--bare", sneaky);
+    await git(repo, "config", "remote.sneaky.pushurl", sneaky);
+    await git(repo, "config", "remote.sneaky.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    await git(repo, "push", "sneaky", branch);
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
+  });
+
   it("push evidence: rejects a push sha the session branch never pointed at", async () => {
     const { repo } = await createRepo();
     await git(repo, "switch", "-c", "other");

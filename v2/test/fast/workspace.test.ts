@@ -1437,6 +1437,33 @@ describe("git read probes", () => {
     expect(mockExecFileAsync).toHaveBeenCalledTimes(7);
   });
 
+  it("push evidence: withholds ownership when an ancestry probe fails", async () => {
+    const pushSha = "b".repeat(40);
+    mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
+    mockGitSuccess(
+      [
+        "remote.origin.url=git@github.com:acme/api.git",
+        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+        "remote.fork.url=git@github.com:me/api.git",
+        "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
+      ].join("\n"),
+    );
+    mockGitSuccess("refs/remotes/origin/feature/issue\nrefs/remotes/fork/feature/issue");
+    mockGitSuccess(`${pushSha}\tupdate by push`);
+    mockGitSuccess(pushSha);
+    mockGitSuccess();
+    mockGitSuccess(`${pushSha}\tupdate by push`);
+    mockGitFailure("bad object", 128);
+    mockGitSuccess("git@github.com:acme/api.git");
+
+    await expect(readBranchDestination("/wt", "feature/issue")).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: null,
+    });
+  });
+
   it("push evidence: withholds ownership when a candidate remote probe fails", async () => {
     const pushSha = "b".repeat(40);
     mockGitSuccess("refs/heads/feature/issue\t\t\t\t");

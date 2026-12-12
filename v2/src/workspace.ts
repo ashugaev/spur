@@ -544,9 +544,14 @@ export async function readBranchDestination(
       try {
         // Another remote whose fetch refspec writes into refs/remotes/<remote>/ also records
         // "update by push" there, so the tracking ref no longer names its own remote.
+        // Includes url-less remotes (e.g. pushurl only): they can still be pushed to.
+        const fetchRemotes = [...config.keys()].flatMap((key) => {
+          const match = /^remote\.(.+)\.fetch$/.exec(key);
+          return match?.[1] ? [match[1]] : [];
+        });
         const exclusive = (remote: string): boolean => {
           const base = `refs/remotes/${remote}/`;
-          return remoteNames.every(
+          return fetchRemotes.every(
             (other) =>
               other === remote ||
               (config.get(`remote.${other}.fetch`) ?? []).every((spec) => {
