@@ -3303,18 +3303,29 @@ function sessionEnvBase(args: SessionEnvBaseArgs): Record<string, string> {
   };
 }
 
+// The env keys naming the session tool dir and the tools in it.
+const SESSION_TOOL_DIR_ENV = "SPUR_SESSION_TOOL_DIR";
+const SESSION_TOOL_COMMAND_ENV = {
+  SPUR_SLOT_COMMAND: SLOT_TOOL_NAME,
+  SPUR_TODO_COMMAND: TODO_TOOL_NAME,
+  SPUR_SNAPSHOT_COMMAND: SNAPSHOT_TOOL_NAME,
+  SPUR_STATUS_COMMAND: TASK_STATUS_TOOL_NAME,
+  SPUR_AGENT_STATE_COMMAND: AGENT_STATE_TOOL_NAME,
+};
+
 function buildSessionEnv(
   args: SessionEnvBaseArgs & { sessionToolDir: string },
 ): Record<string, string> {
   ensureSessionArtifactsDir(args.dataDir, args.artifactsSessionId);
   ensureSessionWorkDir(args.dataDir, args.artifactsSessionId);
   return {
-    SPUR_SESSION_TOOL_DIR: args.sessionToolDir,
-    SPUR_SLOT_COMMAND: join(args.sessionToolDir, SLOT_TOOL_NAME),
-    SPUR_TODO_COMMAND: join(args.sessionToolDir, TODO_TOOL_NAME),
-    SPUR_SNAPSHOT_COMMAND: join(args.sessionToolDir, SNAPSHOT_TOOL_NAME),
-    SPUR_STATUS_COMMAND: join(args.sessionToolDir, TASK_STATUS_TOOL_NAME),
-    SPUR_AGENT_STATE_COMMAND: join(args.sessionToolDir, AGENT_STATE_TOOL_NAME),
+    [SESSION_TOOL_DIR_ENV]: args.sessionToolDir,
+    ...Object.fromEntries(
+      Object.entries(SESSION_TOOL_COMMAND_ENV).map(([key, name]) => [
+        key,
+        join(args.sessionToolDir, name),
+      ]),
+    ),
     PATH: `${args.sessionToolDir}:${process.env["PATH"] ?? ""}`,
     ...sessionEnvBase(args),
   };
@@ -4584,6 +4595,8 @@ export class SessionService {
   // Sessions whose token-budget stop or stale park runs off the attention poll
   // (its sidecar stopCommand can take 30 s); the poll skips them until it settles.
   private readonly attentionStopsInFlight = new Set<string>();
+  // Workspaces whose stopCommand reap chain is running off the reaper pass.
+  private readonly reapChainsInFlight = new Set<string>();
   private readonly spawnsPreparing = new Set<string>();
   private readonly prAlertReservations = new Set<string>();
   // Session ids this process is launching in place: dead-agent recovery
@@ -5938,7 +5951,11 @@ export class SessionService {
           worktreeExists: owner ? workspaceExists(owner.worktreePath) : false,
           workspaceRunning,
           workspaceRetainedError,
-          hasRecordedIdentity: identity !== undefined,
+          // Pid capture is best-effort: with a stopCommand, a reserved port
+          // also proves the sidecar started, so its command runs on the reap.
+          hasRecordedIdentity:
+            identity !== undefined ||
+            (sidecar.stopCommand !== undefined && reservedPorts.length > 0),
           lastActivityAtMs,
           idleTtlMinutes: resolveSidecarIdleTtlMinutes(
             sidecar.idleTtlMinutes,
@@ -6101,9 +6118,6 @@ export class SessionService {
       }
     }
     const plainEntries = selected.filter((entry) => !stopCommandOwners.has(entry.ownerId));
-    const stopCommandGroups = [...stopCommandOwners].map(
-      (ownerId) => byWorkspace.get(ownerId) ?? [],
-    );
     // Resolves false when delivery stopped before every entry ran.
     const runEntries = async (entries: SidecarReapPlan["reap"]): Promise<boolean> => {
       for (const entry of entries) {
@@ -6119,14 +6133,24 @@ export class SessionService {
       }
       return true;
     };
-    const results = await Promise.allSettled([
-      runEntries(plainEntries),
-      ...stopCommandGroups.map(runEntries),
-    ]);
-    for (const result of results) {
-      if (result.status === "rejected") throw result.reason;
+    // The stopCommand chains outlive the pass: a pass (and its reaper guard)
+    // never waits on a 30 s command, so other workspaces reap on the next tick.
+    // A workspace whose previous chain is still running is skipped until it ends.
+    for (const ownerId of stopCommandOwners) {
+      const entries = byWorkspace.get(ownerId) ?? [];
+      if (this.reapChainsInFlight.has(ownerId)) {
+        for (const entry of entries) this.allowSidecarEndpoint(ownerId, entry.sidecarName);
+        continue;
+      }
+      this.reapChainsInFlight.add(ownerId);
+      void this.trackBackgroundLoop(
+        runEntries(entries)
+          .then(() => undefined)
+          .catch((error: unknown) => this.logSidecarReaperFailure(error))
+          .finally(() => this.reapChainsInFlight.delete(ownerId)),
+      );
     }
-    if (results.some((result) => result.status === "fulfilled" && !result.value)) return;
+    if (!(await runEntries(plainEntries))) return;
     const warnThrottleMs = this.config.sidecarGc.maxAgeWarnMinutes * 60_000;
     for (const entry of plan.warn) {
       const key = `${entry.ownerId}::${entry.sidecarName}`;
@@ -6166,7 +6190,16 @@ export class SessionService {
       skip();
       return;
     }
-    if (!(await sidecarTmuxAlive(entry.ownerId, entry.sidecarName)) && !identity) {
+    // A reserved port stands in for a missing identity only with a stopCommand.
+    const startedWithStopCommand = owner
+      ? Object.keys(owner.sidecarPorts?.[entry.sidecarName] ?? {}).length > 0 &&
+        this.sessionHasStopCommand(owner, entry.sidecarName)
+      : false;
+    if (
+      !(await sidecarTmuxAlive(entry.ownerId, entry.sidecarName)) &&
+      !identity &&
+      !startedWithStopCommand
+    ) {
       skip();
       return;
     }
@@ -13459,6 +13492,10 @@ export class SessionService {
           );
         }
       }
+      // The old instance started; its stopCommand frees what its pane tree cannot.
+      if (owner) {
+        await this.runSidecarStopCommand(owner, args.project, args.sidecarName, args.sidecar);
+      }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
       this.clearSidecarProcEntry(args.session.id, args.sidecarName);
@@ -13532,6 +13569,9 @@ export class SessionService {
             return this.sidecarNoopOutcome(args.session, args.sidecarName);
           }
         }
+      }
+      if (owner && (identity || owner.sidecarPorts?.[args.sidecarName])) {
+        await this.runSidecarStopCommand(owner, args.project, args.sidecarName, args.sidecar);
       }
       if (owner && identity) {
         const outcome = await reapRecordedIdentity(identity, owner.worktreePath, operation);
@@ -24317,8 +24357,19 @@ export class SessionService {
       }),
       SPUR_PROJECT_CONFIG_PATH: this.resolveConfiguredProjectConfigPath(owner.project) ?? "",
     };
-    return buildCommandSessionEnv(
-      buildSidecarRuntimeEnv(sessionEnv, owner, sidecarName, sidecar.env, undefined),
+    // The command inherits the daemon env: a daemon started from a Spur
+    // session or sidecar carries these, and they name another session's tools.
+    const inherited: ReadonlySet<string> = new Set([
+      SESSION_TOOL_DIR_ENV,
+      ...Object.keys(SESSION_TOOL_COMMAND_ENV),
+      SPUR_SIDECAR_DEPTH_ENV,
+    ]);
+    return Object.fromEntries(
+      Object.entries(
+        buildCommandSessionEnv(
+          buildSidecarRuntimeEnv(sessionEnv, owner, sidecarName, sidecar.env, undefined),
+        ),
+      ).filter(([key]) => !inherited.has(key)),
     );
   }
 
@@ -24360,7 +24411,6 @@ export class SessionService {
         log("info", `Sidecar ${sidecarName} stopCommand finished`, {
           status: "ok",
           durationMs: result.durationMs,
-          stderrTail: result.stderrTail,
         });
       } else if (result.status === "failed") {
         log("warn", `Sidecar ${sidecarName} stopCommand failed (${result.reason})`, {
@@ -24369,7 +24419,6 @@ export class SessionService {
           exitCode: result.exitCode,
           signal: result.signal,
           durationMs: result.durationMs,
-          stderrTail: result.stderrTail,
         });
       }
     } catch (error) {
@@ -24696,6 +24745,32 @@ export class SessionService {
       );
       this.invalidateSidecarEndpoint(ownerId, scName);
     }
+    // Every stopCommand runs before any pane is signalled, so a hook-less pane
+    // never waits behind a later sidecar's hook (up to 30 s each).
+    for (const { ownerId, scName } of selected) {
+      const sidecar = project?.sidecars[scName];
+      if (!sidecar?.stopCommand) continue;
+      if (
+        !sidecar.mcp &&
+        ((await this.workspaceRetainsResources(session, session.id)) ||
+          this.hasRunningWorkspaceMembers(session))
+      ) {
+        continue;
+      }
+      if (this.isDeliveryStopped()) break;
+      const record = readSession(this.config.dataDir, ownerId);
+      // `session` carries the ports a terminal write may already have released
+      // from the stored owner record (the handoff and every terminal path).
+      const stopOwner = ownerId === session.id ? session : record;
+      if (
+        stopOwner &&
+        (record?.sidecarProcs?.[scName] ||
+          stopOwner.sidecarPorts?.[scName] ||
+          (await sidecarTmuxAlive(ownerId, scName)))
+      ) {
+        await this.runSidecarStopCommand(stopOwner, project, scName, sidecar);
+      }
+    }
     for (const { ownerId, scName } of selected) {
       const sidecar = project?.sidecars[scName];
       if (
@@ -24710,16 +24785,6 @@ export class SessionService {
       if (this.isDeliveryStopped()) break;
       const record = readSession(this.config.dataDir, ownerId);
       const identity = record?.sidecarProcs?.[scName];
-      // `session` carries the ports a terminal write may already have released
-      // from the stored owner record (the handoff and every terminal path).
-      const stopOwner = ownerId === session.id ? session : record;
-      if (
-        stopOwner &&
-        sidecar?.stopCommand &&
-        (identity || stopOwner.sidecarPorts?.[scName] || (await sidecarTmuxAlive(ownerId, scName)))
-      ) {
-        await this.runSidecarStopCommand(stopOwner, project, scName, sidecar);
-      }
       const fallback =
         record && identity ? { identity, worktreePath: record.worktreePath } : undefined;
       const pending = await signalSidecarPane(sidecarTmuxSession(ownerId, scName), fallback);

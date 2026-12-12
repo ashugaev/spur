@@ -12,6 +12,8 @@ import {
   tmuxPaneDeadMock,
   findProjectConfigPathInDirectoryMock,
   loadProjectConfigMock,
+  getSidecarTmuxPresenceMock,
+  getTmuxPanePresenceMock,
   getTmuxSessionActivityMock,
   isProcessRunningInTmuxMock,
   killTmuxSessionMock,
@@ -32,15 +34,24 @@ vi.mock("../../src/event-sources/script-process.js", () => ({
   runScriptProcess: runScriptProcessMock,
 }));
 
+const INHERITED_DAEMON_KEYS = [
+  "SPUR_SESSION_TOOL_DIR",
+  "SPUR_SLOT_COMMAND",
+  "SPUR_TODO_COMMAND",
+  "SPUR_SNAPSHOT_COMMAND",
+  "SPUR_STATUS_COMMAND",
+  "SPUR_AGENT_STATE_COMMAND",
+  "SPUR_SIDECAR_DEPTH",
+];
+
 const OK = { status: "ok", stdout: "", durationMs: 5, stderrTail: "" } as const;
 
 beforeEach(async () => {
   await resetSessionServiceHarness(() => []);
   mockClaudeJsonlState("waiting");
   runScriptProcessMock.mockReset().mockResolvedValue(OK);
-  // A daemon started from a Spur session inherits these; the test asserts Spur adds none.
-  vi.stubEnv("SPUR_SLOT_COMMAND", undefined);
-  vi.stubEnv("SPUR_SIDECAR_DEPTH", undefined);
+  // A daemon started from a Spur session or sidecar carries these in its own env.
+  for (const key of INHERITED_DAEMON_KEYS) vi.stubEnv(key, "/daemon/value");
 });
 
 afterEach(async () => {
@@ -202,7 +213,11 @@ async function fixture(
     );
   const reap = (...ownerIds: string[]) =>
     reapSpecs(...ownerIds.map((id): [string, string] => [id, "web"]));
-  const reap1 = () => reap("api-1");
+  // A stopCommand workspace's chain runs off the pass: wait for it too.
+  const reap1 = async () => {
+    await reap("api-1");
+    await service.settleBackgroundSpawns();
+  };
   return { service, sessions, internals, owner, reap, reap1, reapSpecs };
 }
 
@@ -229,8 +244,7 @@ describe("sidecar stopCommand", () => {
     expect(env).toHaveProperty("SPUR_REAL_HOME");
     expect(env).toHaveProperty("SPUR_PROJECT_CONFIG_PATH");
     expect(env["SPUR_SESSION_WORK_DIR"]).toMatch(/\/\.spur-work$/);
-    expect(env).not.toHaveProperty("SPUR_SIDECAR_DEPTH");
-    expect(env).not.toHaveProperty("SPUR_SLOT_COMMAND");
+    for (const key of INHERITED_DAEMON_KEYS) expect(env).not.toHaveProperty(key);
     expect(firstCallOrder(runScriptProcessMock)).toBeLessThan(firstCallOrder(killTmuxSessionMock));
   });
 
@@ -435,6 +449,141 @@ describe("sidecar stopCommand", () => {
     expect(stopEnv()["WEB_PORT"]).toBe("4401");
   });
 
+  it("the event carries no stderr tail", async () => {
+    const { service } = await fixture();
+    runScriptProcessMock.mockResolvedValue({
+      status: "failed",
+      reason: "exit",
+      exitCode: 3,
+      signal: null,
+      durationMs: 5,
+      stderrTail: "TOKEN=hunter2",
+    });
+
+    await service.stopSidecar("api-1", "web");
+
+    const event = eventsNamed("session.sidecar.stop_command")[0];
+    expect(event?.details).toMatchObject({ status: "failed", reason: "exit", exitCode: 3 });
+    expect(JSON.stringify(logSpurEventMock.mock.calls)).not.toContain("hunter2");
+    expect(event?.details).not.toHaveProperty("stderrTail");
+  });
+
+  describe("F1: a started sidecar whose pid capture failed is still reaped", () => {
+    const planFor = (internals: Internals) =>
+      internals.executeSidecarReapPlan(
+        {
+          reap: [
+            { ownerId: "api-1", sidecarName: "web", tmuxName: "api-1--web", reason: "idle_ttl" },
+          ],
+          warn: [],
+          keep: [],
+        },
+        new Map([["api-1--web", { identity: undefined, workspaceRuntime: undefined }]]),
+      );
+
+    it("reap of a dead pane with a reserved port and no identity runs stopCommand", async () => {
+      const { service, internals } = await fixture({ owner: { sidecarProcs: {} } });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      sidecarTmuxAliveMock.mockResolvedValue(false);
+
+      await planFor(internals);
+      await service.settleBackgroundSpawns();
+
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+      expect(eventNames()).toContain("session.sidecar.reaped");
+    });
+
+    it("without stopCommand the same entry is skipped as on main", async () => {
+      const { internals } = await fixture({ stopCommand: undefined, owner: { sidecarProcs: {} } });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      sidecarTmuxAliveMock.mockResolvedValue(false);
+
+      await planFor(internals);
+
+      expect(runScriptProcessMock).not.toHaveBeenCalled();
+      expect(eventNames()).not.toContain("session.sidecar.reaped");
+    });
+
+    it.each([
+      ["with stopCommand", "compose-down", true],
+      ["without stopCommand", undefined, false],
+    ])("the reap policy sees a started pane %s", async (_label, stopCommand, expected) => {
+      const { internals, sessions } = await fixture({ stopCommand, owner: { sidecarProcs: {} } });
+      const { candidates } = await (
+        internals as unknown as {
+          collectSidecarReapCandidates(
+            names: Set<string>,
+            sessions: SessionRecord[],
+            snapshot: unknown,
+          ): Promise<{ candidates: { hasRecordedIdentity: boolean }[] }>;
+        }
+      ).collectSidecarReapCandidates(new Set(), [sessions.get("api-1") as SessionRecord], {
+        ok: false,
+        byPid: new Map(),
+        byPgid: new Map(),
+      });
+
+      expect(candidates[0]?.hasRecordedIdentity).toBe(expected);
+    });
+  });
+
+  it("F4: teardown runs every stopCommand before signalling any pane", async () => {
+    const { internals, owner } = await fixture({
+      plainSidecar: true,
+      owner: { sidecarNames: ["plain", "web"] },
+    });
+
+    await internals.teardownSessionSidecars({ ...owner, sidecarNames: ["plain", "web"] });
+
+    expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+    expect(killTmuxSessionMock.mock.calls.map(([name]) => name)).toEqual(
+      expect.arrayContaining(["api-1--plain", "api-1--web"]),
+    );
+    expect(firstCallOrder(runScriptProcessMock)).toBeLessThan(firstCallOrder(killTmuxSessionMock));
+  });
+
+  describe("F6: start-time reaps of a started sidecar's old instance", () => {
+    const start = async (service: Awaited<ReturnType<typeof fixture>>["service"]) => {
+      const started = service.startSidecar("api-1", "web").then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      await started;
+    };
+
+    it("a dead pane runs stopCommand before the restart reap", async () => {
+      const { service } = await fixture();
+      getSidecarTmuxPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+      getTmuxPanePresenceMock.mockResolvedValue({ dead: true, unresponsive: false });
+
+      await start(service);
+
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+      expect(firstCallOrder(runScriptProcessMock)).toBeLessThan(
+        firstCallOrder(killTmuxSessionMock),
+      );
+    });
+
+    it("a vanished tmux session with a recorded identity runs stopCommand", async () => {
+      const { service } = await fixture();
+      getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+
+      await start(service);
+
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("a first start with no identity and no port does not run it", async () => {
+      const { service } = await fixture({ owner: { sidecarProcs: {}, sidecarPorts: {} } });
+      getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+
+      await start(service);
+
+      expect(runScriptProcessMock).not.toHaveBeenCalled();
+    });
+  });
+
   describe("pane exit during the command is silent", () => {
     const exits = (): number => eventsNamed("session.sidecar.exited").length;
     const tickDuringCommand = (internals: Internals): void => {
@@ -492,62 +641,75 @@ describe("sidecar stopCommand", () => {
       }
     };
 
-    it("l: reap of workspace B is not delayed by workspace A", async () => {
-      const { internals, reap } = await fixture({ others: [{}] });
+    it("l: the pass does not wait for workspace A's stopCommand and B reaps meanwhile", async () => {
+      const { service, internals, reap } = await fixture({ others: [{}] });
       vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
       const release = holdStopCommand("api-1");
-      let settled = false;
 
-      const pass = reap("api-1", "api-3").then(() => {
-        settled = true;
-      });
+      await reap("api-1", "api-3");
       await flush();
 
       expect(killed()).toContain("api-3--web");
       expect(killed()).not.toContain("api-1--web");
-      expect(settled).toBe(false);
       release();
-      await pass;
+      await service.settleBackgroundSpawns();
       expect(killed()).toContain("api-1--web");
+    });
+
+    it("l3: a workspace whose chain is still running is skipped; others still reap", async () => {
+      const { service, internals, reap } = await fixture({ others: [{}] });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const release = holdStopCommand("api-1");
+      await reap("api-1");
+      await flush();
+
+      await reap("api-1", "api-3");
+      await flush();
+
+      expect(killed()).toContain("api-3--web");
+      expect(
+        runScriptProcessMock.mock.calls.filter(([request]) => request.cwd.includes("api-1")),
+      ).toHaveLength(1);
+      release();
+      await service.settleBackgroundSpawns();
+      expect(
+        (service as unknown as { reapChainsInFlight: Set<string> }).reapChainsInFlight.size,
+      ).toBe(0);
     });
 
     it("m: an API call on another workspace completes while A's stopCommand runs", async () => {
       const { service, internals, reap } = await fixture({ others: [{}] });
       vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
       const release = holdStopCommand("api-1");
-      let settled = false;
-      const pass = reap("api-1").then(() => {
-        settled = true;
-      });
+      await reap("api-1");
       await flush();
 
       await service.stopSidecar("api-3", "web");
 
       expect(killed()).toContain("api-3--web");
-      expect(settled).toBe(false);
+      expect(killed()).not.toContain("api-1--web");
       release();
-      await pass;
+      await service.settleBackgroundSpawns();
     });
 
-    it("n: boot reconcile does not wait for the reap pass", async () => {
-      const { service, internals, reap } = await fixture();
-      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
-      const release = holdStopCommand("api-1");
+    it("n: boot reconcile does not wait for the reap pass and the pass holds the reaper guard", async () => {
+      const { service, internals } = await fixture();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       const pass = vi
         .spyOn(internals, "collectAndExecuteSidecarReapPass")
-        .mockImplementation(() => reap("api-1"));
+        .mockImplementation(() => gate);
 
       await service.reconcileStoppedSessions();
-      await flush();
 
       expect(pass).toHaveBeenCalledTimes(1);
-      expect(killed()).not.toContain("api-1--web");
-      // The boot pass holds the reaper guard: a tick started now does not start a second pass.
+      // A tick started now does not start a second pass.
       await internals.runSidecarReaper();
       expect(pass).toHaveBeenCalledTimes(1);
       release();
       await service.settleBackgroundSpawns();
-      expect(killed()).toContain("api-1--web");
     });
 
     it("n3: a stopCommand defined only in a worktree spur.yaml takes boot reap off the boot path", async () => {
@@ -568,26 +730,21 @@ describe("sidecar stopCommand", () => {
     });
 
     it("l2: a plain entry of a stopCommand workspace does not hold other workspaces", async () => {
-      const { internals, reapSpecs } = await fixture({
+      const { service, internals, reapSpecs } = await fixture({
         plainSidecar: true,
         others: [{}, { id: "api-4" }],
       });
       vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
       const release = holdStopCommand("api-1");
 
-      const pass = reapSpecs(
-        ["api-3", "plain"],
-        ["api-1", "web"],
-        ["api-1", "plain"],
-        ["api-4", "plain"],
-      );
+      await reapSpecs(["api-3", "plain"], ["api-1", "web"], ["api-1", "plain"], ["api-4", "plain"]);
       await flush();
 
       expect(killed()).toContain("api-3--plain");
       expect(killed()).toContain("api-4--plain");
       expect(killed()).not.toContain("api-1--plain");
       release();
-      await pass;
+      await service.settleBackgroundSpawns();
       expect(killed()).toContain("api-1--plain");
     });
 
@@ -749,8 +906,8 @@ describe("sidecar stopCommand", () => {
       });
     });
 
-    it("s: one reap group throws, the other completes, the pass rejects after both settle", async () => {
-      const { internals, reap } = await fixture({ others: [{}] });
+    it("s: a throwing stopCommand chain is logged and the other workspace still reaps", async () => {
+      const { service, internals, reap } = await fixture({ others: [{}] });
       vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
       const original = internals.reapSidecarEntryLocked.bind(internals);
       vi.spyOn(internals, "reapSidecarEntryLocked").mockImplementation((entry, ...rest) =>
@@ -759,9 +916,19 @@ describe("sidecar stopCommand", () => {
           : original(entry, ...rest),
       );
 
-      await expect(reap("api-1", "api-3")).rejects.toThrow("group A failed");
+      await reap("api-1", "api-3");
+      await service.settleBackgroundSpawns();
 
       expect(killed()).toContain("api-3--web");
+      expect(eventsNamed("session.sidecar_reaper.failed")).toHaveLength(1);
+    });
+
+    it("s2: without stopCommand a throwing entry still rejects the pass", async () => {
+      const { internals, reap } = await fixture({ stopCommand: undefined, others: [{}] });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      vi.spyOn(internals, "reapSidecarEntryLocked").mockRejectedValue(new Error("entry failed"));
+
+      await expect(reap("api-1", "api-3")).rejects.toThrow("entry failed");
     });
   });
 });
