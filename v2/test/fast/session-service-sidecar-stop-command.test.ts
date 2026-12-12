@@ -10,6 +10,8 @@ import {
   logSpurEventMock,
   sidecarTmuxAliveMock,
   tmuxPaneDeadMock,
+  getTmuxSessionActivityMock,
+  isProcessRunningInTmuxMock,
   killTmuxSessionMock,
   createTmuxSidecarSessionMock,
   workspaceExistsMock,
@@ -18,6 +20,8 @@ import {
   reserveNextSessionIdMock,
 } from "../helpers/session-service-harness.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import type * as reapModule from "../../src/sidecars/reap.js";
 import type { ProjectConfig, SessionRecord, SidecarProcessIdentity } from "../../src/types.js";
 
@@ -58,6 +62,11 @@ interface Internals {
   ): Promise<void>;
   workspaceRetainsResources(session: SessionRecord): Promise<boolean>;
   teardownSessionSidecars(session: SessionRecord): Promise<void>;
+  reapSidecarEntryLocked(entry: { ownerId: string }, ...rest: unknown[]): Promise<void>;
+  collectAndExecuteSidecarReapPass(...args: unknown[]): Promise<unknown>;
+  runSidecarReaper(): Promise<void>;
+  pollAttentionStates(baseline: boolean): Promise<void>;
+  attentionStates: Map<string, string>;
 }
 
 // Far from any live process start time, so no real pid can match it.
@@ -92,12 +101,16 @@ async function fixture(
     stopCommand?: string | undefined;
     members?: Partial<SessionRecord>[];
     owner?: Partial<SessionRecord>;
+    // Separate workspaces (no desk relation) with the same sidecar.
+    others?: Partial<SessionRecord>[];
+    config?: Record<string, unknown>;
   } = {},
 ) {
   const stopCommand = "stopCommand" in options ? options.stopCommand : "compose-down";
   const config = baseConfig();
   loadConfigMock.mockReturnValue({
     ...config,
+    ...options.config,
     projects: {
       api: {
         ...config.projects.api,
@@ -123,7 +136,16 @@ async function fixture(
   const members = (options.members ?? []).map((member) =>
     runningSession({ id: "api-2", deskId: "api-1", sidecarNames: ["web"], ...member }),
   );
-  const sessions = createSessionStore(owner, ...members);
+  const others = (options.others ?? []).map((other) =>
+    runningSession({
+      id: "api-3",
+      sidecarNames: ["web"],
+      sidecarProcs: { web: IDENTITY },
+      sidecarPorts: PORTS,
+      ...other,
+    }),
+  );
+  const sessions = createSessionStore(owner, ...members, ...others);
   workspaceExistsMock.mockReturnValue(true);
   sidecarTmuxAliveMock.mockResolvedValue(true);
   tmuxPaneDeadMock.mockResolvedValue(true);
@@ -132,23 +154,36 @@ async function fixture(
   });
   snapshotProcessesMock.mockResolvedValue({ ok: false, byPid: new Map(), byPgid: new Map() });
   snapshotListenersMock.mockResolvedValue({ ok: false });
-  const reap = await import("../../src/sidecars/reap.js");
-  vi.spyOn(reap as typeof reapModule, "readProcessStarttime").mockResolvedValue(IDENTITY.starttime);
+  const reapActual = await import("../../src/sidecars/reap.js");
+  vi.spyOn(reapActual as typeof reapModule, "readProcessStarttime").mockResolvedValue(
+    IDENTITY.starttime,
+  );
   const { SessionService } = await loadSessionServiceModule();
   const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
     deferBackgroundLoops: true,
   });
   const internals = service as unknown as Internals;
-  const reap1 = (ownerId = "api-1") =>
+  const reap = (...ownerIds: string[]) =>
     internals.executeSidecarReapPlan(
       {
-        reap: [{ ownerId, sidecarName: "web", tmuxName: `${ownerId}--web`, reason: "idle_ttl" }],
+        reap: ownerIds.map((ownerId) => ({
+          ownerId,
+          sidecarName: "web",
+          tmuxName: `${ownerId}--web`,
+          reason: "idle_ttl",
+        })),
         warn: [],
         keep: [],
       },
-      new Map([[`${ownerId}--web`, { identity: IDENTITY, workspaceRuntime: undefined }]]),
+      new Map(
+        ownerIds.map((ownerId) => [
+          `${ownerId}--web`,
+          { identity: IDENTITY, workspaceRuntime: undefined },
+        ]),
+      ),
     );
-  return { service, sessions, internals, owner, reap1 };
+  const reap1 = () => reap("api-1");
+  return { service, sessions, internals, owner, reap, reap1 };
 }
 
 describe("sidecar stopCommand", () => {
@@ -412,6 +447,143 @@ describe("sidecar stopCommand", () => {
       await internals.teardownSessionSidecars(owner);
       expect(runScriptProcessMock).toHaveBeenCalled();
       expect(exits()).toBe(0);
+    });
+  });
+
+  describe("a slow stopCommand stays local to its workspace", () => {
+    // Holds the stopCommand of the workspace whose worktree path contains `cwdPart`.
+    function holdStopCommand(cwdPart: string): () => void {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      runScriptProcessMock.mockImplementation(async (request: { cwd: string }) => {
+        if (request.cwd.includes(cwdPart)) await gate;
+        return OK;
+      });
+      return release;
+    }
+    const killed = (): unknown[] => killTmuxSessionMock.mock.calls.map(([name]) => name);
+    // Real I/O ticks plus fake-clock advances: the reap path reads real files and sleeps on the fake clock.
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 20; i += 1) {
+        await stat(tmpdir());
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+    };
+
+    it("l: reap of workspace B is not delayed by workspace A", async () => {
+      const { internals, reap } = await fixture({ others: [{}] });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const release = holdStopCommand("api-1");
+      let settled = false;
+
+      const pass = reap("api-1", "api-3").then(() => {
+        settled = true;
+      });
+      await flush();
+
+      expect(killed()).toContain("api-3--web");
+      expect(killed()).not.toContain("api-1--web");
+      expect(settled).toBe(false);
+      release();
+      await pass;
+      expect(killed()).toContain("api-1--web");
+    });
+
+    it("m: an API call on another workspace completes while A's stopCommand runs", async () => {
+      const { service, internals, reap } = await fixture({ others: [{}] });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const release = holdStopCommand("api-1");
+      let settled = false;
+      const pass = reap("api-1").then(() => {
+        settled = true;
+      });
+      await flush();
+
+      await service.stopSidecar("api-3", "web");
+
+      expect(killed()).toContain("api-3--web");
+      expect(settled).toBe(false);
+      release();
+      await pass;
+    });
+
+    it("n: boot reconcile does not wait for the reap pass", async () => {
+      const { service, internals, reap } = await fixture();
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const release = holdStopCommand("api-1");
+      const pass = vi
+        .spyOn(internals, "collectAndExecuteSidecarReapPass")
+        .mockImplementation(() => reap("api-1"));
+
+      await service.reconcileStoppedSessions();
+      await flush();
+
+      expect(pass).toHaveBeenCalledTimes(1);
+      expect(killed()).not.toContain("api-1--web");
+      // The boot pass holds the reaper guard: a tick started now does not start a second pass.
+      await internals.runSidecarReaper();
+      expect(pass).toHaveBeenCalledTimes(1);
+      release();
+      await service.settleBackgroundSpawns();
+      expect(killed()).toContain("api-1--web");
+    });
+
+    it("o: the attention poll does not wait for a stale park's stopCommand", async () => {
+      const { service, internals } = await fixture({
+        config: { staleAfterMinutes: 60 },
+        owner: { updatedAt: "2026-03-18T09:00:00.000Z" },
+      });
+      tmuxPaneDeadMock.mockResolvedValue(false);
+      getTmuxSessionActivityMock.mockResolvedValue(new Date("2026-03-18T09:00:00.000Z"));
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T09:00:00.000Z") });
+      let agentPaneKilled = false;
+      killTmuxSessionMock.mockImplementation(async (name: string) => {
+        if (name === "api-1") agentPaneKilled = true;
+      });
+      isProcessRunningInTmuxMock.mockImplementation(async () => !agentPaneKilled);
+      const release = holdStopCommand("api-1");
+      const park = vi.spyOn(
+        internals as unknown as { parkStaleSession(): Promise<void> },
+        "parkStaleSession",
+      );
+      const spied = [
+        "notifyAttention",
+        "maybeNudgeForgottenReply",
+        "scheduleTodoNudge",
+        "checkPrForSession",
+      ].map((name) => vi.spyOn(internals as unknown as Record<string, () => unknown>, name));
+      internals.attentionStates.set("api-1", "needs_input:r1");
+
+      await internals.pollAttentionStates(false);
+      await flush();
+      expect(park).toHaveBeenCalledTimes(1);
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+      const callsAfterFirst = spied.map((spy) => spy.mock.calls.length);
+
+      await internals.pollAttentionStates(false);
+
+      expect(park).toHaveBeenCalledTimes(1);
+      expect(spied.map((spy) => spy.mock.calls.length)).toEqual(callsAfterFirst);
+      expect(internals.attentionStates.get("api-1")).toBe("needs_input:r1");
+      release();
+      await service.settleBackgroundSpawns();
+    });
+
+    it("s: one reap group throws, the other completes, the pass rejects after both settle", async () => {
+      const { internals, reap } = await fixture({ others: [{}] });
+      vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+      const original = internals.reapSidecarEntryLocked.bind(internals);
+      vi.spyOn(internals, "reapSidecarEntryLocked").mockImplementation((entry, ...rest) =>
+        entry.ownerId === "api-1"
+          ? Promise.reject(new Error("group A failed"))
+          : original(entry, ...rest),
+      );
+
+      await expect(reap("api-1", "api-3")).rejects.toThrow("group A failed");
+
+      expect(killed()).toContain("api-3--web");
     });
   });
 });

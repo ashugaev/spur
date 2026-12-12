@@ -4581,6 +4581,9 @@ export class SessionService {
   private readonly spawnsInFlight = new Set<string>();
   // Parking intentionally removes the runtime before committing stale state.
   private readonly staleParksInFlight = new Set<string>();
+  // Sessions whose token-budget stop or stale park runs off the attention poll
+  // (its sidecar stopCommand can take 30 s); the poll skips them until it settles.
+  private readonly attentionStopsInFlight = new Set<string>();
   private readonly spawnsPreparing = new Set<string>();
   private readonly prAlertReservations = new Set<string>();
   // Session ids this process is launching in place: dead-agent recovery
@@ -5237,13 +5240,35 @@ export class SessionService {
     try {
       await this.reapDeadSessionSidecars();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (this.isDeliveryStopped()) return;
-      this.logEvent("session.sidecar_reaper.failed", {
-        level: "warn",
-        message: `Sidecar reaper failed: ${message}`,
-      });
+      this.logSidecarReaperFailure(error);
     }
+  }
+
+  // The boot project-sidecar reap pass, off the boot path: a stopCommand on one
+  // workspace must not hold daemon readiness. Same guard as the tick, so the
+  // boot pass and the first tick never overlap.
+  private async runBootSidecarReapPass(): Promise<void> {
+    if (this.sidecarReaperRunning || this.isDeliveryStopped()) return;
+    this.sidecarReaperRunning = true;
+    try {
+      await this.collectAndExecuteSidecarReapPass(
+        listSessions(this.config.dataDir),
+        await listTmuxSessionNames(),
+      );
+    } catch (error) {
+      this.logSidecarReaperFailure(error);
+    } finally {
+      this.sidecarReaperRunning = false;
+    }
+  }
+
+  private logSidecarReaperFailure(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (this.isDeliveryStopped()) return;
+    this.logEvent("session.sidecar_reaper.failed", {
+      level: "warn",
+      message: `Sidecar reaper failed: ${message}`,
+    });
   }
 
   // Folds the auto-update check into the existing reaper tick — no new
@@ -6060,17 +6085,32 @@ export class SessionService {
       selected.length > 0
         ? await snapshotProcesses()
         : { ok: false, byPid: new Map(), byPgid: new Map() };
+    // One group per workspace, run concurrently: a slow stopCommand holds only
+    // its own workspace's entries, not the rest of the pass. Entries of one
+    // workspace stay serial (the workspace lock serializes them anyway).
+    const groups = new Map<string, SidecarReapPlan["reap"]>();
     for (const entry of selected) {
-      if (this.isDeliveryStopped()) return;
-      const entryContext = context.get(entry.tmuxName) ?? {
-        identity: undefined,
-        workspaceRuntime: undefined,
-        confirmedMembers: undefined,
-      };
-      await this.withWorkspaceLifecycleLocks(entry.ownerId, () =>
-        this.reapSidecarEntryLocked(entry, entryContext, preSignalSnapshot),
-      );
+      groups.set(entry.ownerId, [...(groups.get(entry.ownerId) ?? []), entry]);
     }
+    const runGroup = async (group: SidecarReapPlan["reap"]): Promise<void> => {
+      for (const entry of group) {
+        if (this.isDeliveryStopped()) return;
+        const entryContext = context.get(entry.tmuxName) ?? {
+          identity: undefined,
+          workspaceRuntime: undefined,
+          confirmedMembers: undefined,
+        };
+        await this.withWorkspaceLifecycleLocks(entry.ownerId, () =>
+          this.reapSidecarEntryLocked(entry, entryContext, preSignalSnapshot),
+        );
+      }
+    };
+    const results = await Promise.allSettled([...groups.values()].map(runGroup));
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failed) throw failed.reason;
+    if (this.isDeliveryStopped()) return;
     const warnThrottleMs = this.config.sidecarGc.maxAgeWarnMinutes * 60_000;
     for (const entry of plan.warn) {
       const key = `${entry.ownerId}::${entry.sidecarName}`;
@@ -9706,6 +9746,24 @@ export class SessionService {
     }
   }
 
+  // Runs a token-budget stop or stale park off the attention poll. The id is
+  // added synchronously (before the first await), so the next poll skips it.
+  private async runAttentionStop(sessionId: string, stop: () => Promise<unknown>): Promise<void> {
+    this.attentionStopsInFlight.add(sessionId);
+    try {
+      await stop();
+    } catch (error) {
+      if (this.isDeliveryStopped()) return;
+      this.logEvent("session.attention.stop_failed", {
+        level: "warn",
+        sessionId,
+        message: `Attention stop failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    } finally {
+      this.attentionStopsInFlight.delete(sessionId);
+    }
+  }
+
   private async pollAttentionStates(baseline: boolean): Promise<void> {
     if (this.isDeliveryStopped()) return;
     if (this.attentionMonitorRunning) {
@@ -9737,10 +9795,20 @@ export class SessionService {
       this.pruneFullViewCache(new Set(allSessions.map((session) => session.id)));
       const claudeAccounts = await this.computeClaudeAccountsView();
       this.prCheckGitSpentMs = 0;
+      const carryPrevious = (sessionId: string): void => {
+        const previousAttention = this.attentionStates.get(sessionId);
+        if (previousAttention !== undefined) nextStates.set(sessionId, previousAttention);
+        const previousRunState = this.lastObservedRunStates.get(sessionId);
+        if (previousRunState !== undefined) nextRunStates.set(sessionId, previousRunState);
+      };
       for (const session of liveSessions) {
         if (this.isDeliveryStopped()) return;
         this.refreshSessionToolsOnce(session);
         try {
+          if (this.attentionStopsInFlight.has(session.id)) {
+            carryPrevious(session.id);
+            continue;
+          }
           this.warnIfTokenBudgetUnenforced(session);
           const { view, classified, detectionOnlyError } = await this.enrichFullView(
             session,
@@ -9753,12 +9821,10 @@ export class SessionService {
             view.tokenBudgetView?.exhausted &&
             view.tokenBudgetView.warnOnly !== true
           ) {
-            if (!(await this.stopForTokenBudget(view))) {
-              const previousAttention = this.attentionStates.get(view.id);
-              if (previousAttention !== undefined) nextStates.set(view.id, previousAttention);
-              const previousRunState = this.lastObservedRunStates.get(view.id);
-              if (previousRunState !== undefined) nextRunStates.set(view.id, previousRunState);
-            }
+            void this.trackBackgroundLoop(
+              this.runAttentionStop(view.id, () => this.stopForTokenBudget(view)),
+            );
+            carryPrevious(view.id);
             continue;
           }
           await this.checkPrForSession(session, classified.state);
@@ -9799,7 +9865,10 @@ export class SessionService {
               this.resolveStaleAfterMs(session),
             )
           ) {
-            await this.parkStaleSession(view);
+            void this.trackBackgroundLoop(
+              this.runAttentionStop(view.id, () => this.parkStaleSession(view)),
+            );
+            carryPrevious(view.id);
             continue;
           }
           if (
@@ -15507,10 +15576,7 @@ export class SessionService {
     // restarts would
     // otherwise wait a full tick after every restart before an idle leak
     // from before the restart gets swept.
-    await this.collectAndExecuteSidecarReapPass(
-      listSessions(this.config.dataDir),
-      await listTmuxSessionNames(),
-    );
+    void this.trackBackgroundLoop(this.runBootSidecarReapPass());
 
     return { scanned: candidates.length, alive, drifted, driftedSessions };
   }
