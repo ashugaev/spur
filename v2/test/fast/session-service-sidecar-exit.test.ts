@@ -320,7 +320,9 @@ describe("late sidecar exit event", () => {
   });
 
   it("logs a start-found exit for every live desk member showing the sidecar", async () => {
-    const { service } = await fixture({ members: [{ id: "api-2" }, { id: "api-3" }] });
+    const { service } = await fixture({
+      members: [{ id: "api-2" }, { id: "api-3" }, { id: "api-4", sidecarNames: [] }],
+    });
 
     await service.startSidecar("api-2", "web");
 
