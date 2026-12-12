@@ -1698,6 +1698,7 @@ function parseSidecars(
       entryRaw["idleTtlMinutes"],
       `${entryLabel}.idleTtlMinutes`,
     );
+    const stopCommand = asOptionalString(entryRaw["stopCommand"], `${entryLabel}.stopCommand`);
     result[name] = {
       command,
       autoStart,
@@ -1705,6 +1706,7 @@ function parseSidecars(
       ...(env ? { env } : {}),
       ...(ports ? { ports } : {}),
       ...(idleTtlMinutes !== undefined ? { idleTtlMinutes } : {}),
+      ...(stopCommand !== undefined ? { stopCommand } : {}),
     };
   }
   validateSidecarDependencies(label, result);

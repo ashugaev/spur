@@ -6491,6 +6491,57 @@ projects:
       'projects.api.sidecars.playwright is a built-in sidecar; only "autoStart" may be set here (got: idleTtlMinutes)',
     );
   });
+
+  it("reads a per-sidecar stopCommand", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sidecars:
+      front-local:
+        command: "pnpm dev"
+        stopCommand: "docker compose down"
+`);
+
+    const config = loadConfig(configPath);
+
+    expect(config.projects["backend"]?.sidecars["front-local"]).toEqual({
+      command: "pnpm dev",
+      autoStart: false,
+      stopCommand: "docker compose down",
+    });
+  });
+
+  it("rejects an empty stopCommand", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sidecars:
+      front-local:
+        command: "pnpm dev"
+        stopCommand: "  "
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "projects.backend.sidecars.front-local.stopCommand must be a non-empty string",
+    );
+  });
+
+  it("still rejects stopCommand on a built-in sidecar", async () => {
+    const configPath = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+    sidecars:
+      playwright:
+        stopCommand: "true"
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      'projects.api.sidecars.playwright is a built-in sidecar; only "autoStart" may be set here (got: stopCommand)',
+    );
+  });
 });
 
 describe("autoUpdate", () => {
