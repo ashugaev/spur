@@ -246,6 +246,11 @@ describe("rejection reason over loader message shapes", () => {
       "projects.api.spawn is invalid",
     ],
     [
+      "colon inside a key",
+      "projects.api.sidecars.web.ports.http:secret-bad must define an env",
+      "config is invalid",
+    ],
+    [
       "indexed path",
       "projects.api.symlinks[0] must be a non-empty string",
       "projects.api.symlinks[0] is invalid",
