@@ -2368,11 +2368,11 @@ function tryRealpath(path: string): string {
 }
 
 // A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
-// quoted value. A key path is the message's first token: lowercase-initial identifier
-// characters, dots, dashes and numeric brackets only.
+// quoted value. A key path leads the message, followed by a space or a colon:
+// lowercase-initial identifier characters, dots, dashes and numeric brackets only.
 function rejectionReason(message: string): string {
   if (message.startsWith("invalid YAML")) return message;
-  const field = /^([a-z][\w-]*(?:\.[\w-]+|\[\d+\])*) /.exec(message)?.[1];
+  const field = /^([a-z][\w-]*(?:\.[\w-]+|\[\d+\])*)[ :]/.exec(message)?.[1];
   return field ? `${field} is invalid` : "config is invalid";
 }
 

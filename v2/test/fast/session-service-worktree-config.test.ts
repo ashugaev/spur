@@ -227,3 +227,65 @@ describe("sidecar start with a worktree spur.yaml", () => {
     expect(sessionScopedLoads()).toBeGreaterThan(3);
   });
 });
+
+describe("rejection reason over loader message shapes", () => {
+  it.each([
+    [
+      "path then space",
+      "projects.api.sidecars.ui.autoStart must be a boolean",
+      "projects.api.sidecars.ui.autoStart is invalid",
+    ],
+    [
+      "path then colon",
+      'projects.api.sidecars.web.ports: at most one port may define "url"',
+      "projects.api.sidecars.web.ports is invalid",
+    ],
+    [
+      "path then colon, block text",
+      "projects.api.spawn: put per-block fields inside blocks[]",
+      "projects.api.spawn is invalid",
+    ],
+    [
+      "indexed path",
+      "projects.api.symlinks[0] must be a non-empty string",
+      "projects.api.symlinks[0] is invalid",
+    ],
+    ["root key", "tmux must be an object", "tmux is invalid"],
+    [
+      "bare key then quote",
+      'sessionPrefix "secret-prefix" is duplicated in projects.a and projects.b',
+      "sessionPrefix is invalid",
+    ],
+    [
+      "dependsOn name",
+      'projects.api.sidecars.ui.dependsOn references unknown sidecar "secret-dependency-name"',
+      "projects.api.sidecars.ui.dependsOn is invalid",
+    ],
+    [
+      "branchNaming regex",
+      "projects.api.branchNaming.regex must be a valid JavaScript regular expression: Invalid regular expression: /(secret-regex/: Unterminated group",
+      "projects.api.branchNaming.regex is invalid",
+    ],
+    [
+      "quoted url",
+      'projects.api.sidecars.web.ports.http.url must be a URL (got "https://secret-host.example/{port}")',
+      "projects.api.sidecars.web.ports.http.url is invalid",
+    ],
+    ["not a key", "Config file not found: /secret/path/spur.yaml", "config is invalid"],
+    ["quoted first", '"secret-value" must be a string', "config is invalid"],
+  ])("%s", async (_shape, message, expected) => {
+    const { service } = await fixture((worktreePath) => [
+      "projects:",
+      "  api:",
+      `    path: ${worktreePath}`,
+    ]);
+    loadProjectConfigMock.mockImplementation(() => {
+      throw new Error(message);
+    });
+
+    const result = await service.startSidecar("api-1", "ui");
+
+    expect(result.configRejected?.error).toBe(expected);
+    expect(result.configRejected?.error).not.toContain("secret");
+  });
+});
