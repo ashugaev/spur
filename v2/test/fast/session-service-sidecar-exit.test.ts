@@ -15,6 +15,7 @@ import {
   killTmuxSessionTreeMock,
   createTmuxSidecarSessionMock,
   getTmuxPanePidMock,
+  getTmuxPanePresenceMock,
   workspaceExistsMock,
   snapshotProcessesMock,
   snapshotListenersMock,
@@ -307,6 +308,24 @@ describe("late sidecar exit event", () => {
 
     expect(exits()).toHaveLength(1);
     expect(createTmuxSidecarSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a start-found exit under the session that called start", async () => {
+    const { service } = await fixture({ owner: { status: "completed" }, members: [{}] });
+
+    await service.startSidecar("api-2", "web");
+
+    expect(exits().map((entry) => entry.sessionId)).toEqual(["api-2"]);
+  });
+
+  it("keeps exit detection armed after an unreadable start probe", async () => {
+    const { service, tick } = await fixture();
+    getTmuxPanePresenceMock.mockResolvedValueOnce({ dead: false, unresponsive: true });
+
+    await expect(service.startSidecar("api-1", "web")).rejects.toThrow("unreadable");
+    await tick();
+
+    expect(exits()).toHaveLength(1);
   });
 
   it("start does not repeat an exit a tick logged", async () => {

@@ -13131,6 +13131,8 @@ export class SessionService {
   }
   private async startSidecarInternal(args: {
     session: SessionRecord;
+    // The session that asked for the start, when it is not the owner record.
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13157,6 +13159,7 @@ export class SessionService {
 
   private async startSidecarInternalLocked(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13240,6 +13243,7 @@ export class SessionService {
 
   private async startSidecarInternalBody(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13278,6 +13282,11 @@ export class SessionService {
     // Unconditional: reapSidecarByName kills by tmux name, destructive with
     // or without a recorded identity.
     if (panePresence?.unresponsive || panePresence?.diagnostic) {
+      // An unreadable probe proved nothing about the pane: give the endpoint back so a
+      // later death still logs. An incomplete launch stays blocked.
+      if (!wasBlocked && !incompleteLaunch) {
+        this.allowSidecarEndpoint(args.session.id, args.sidecarName);
+      }
       throw new ProbeError(
         `Sidecar ${args.sidecarName} pane state is unreadable (tmux did not answer); retry shortly`,
       );
@@ -13296,7 +13305,7 @@ export class SessionService {
       const deadIdentity = owner?.sidecarProcs?.[args.sidecarName];
       if (deadIdentity) {
         await this.observeSidecarExit(
-          args.session.id,
+          args.callerId ?? args.session.id,
           args.session.id,
           args.sidecarName,
           deadIdentity,
@@ -14261,6 +14270,7 @@ export class SessionService {
       }
       const updated = await this.startSidecarInternal({
         session: owner,
+        callerId: currentSession.id,
         project: args.project,
         sidecarName,
         sidecar,
