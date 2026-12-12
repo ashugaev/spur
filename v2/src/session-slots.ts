@@ -563,6 +563,16 @@ exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" slots --session ${shellEscape(args.sessi
     `#!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -eq 1 ] && { [ "\${1-}" = "--help" ] || [ "\${1-}" = "-h" ]; }; then
+    echo "Usage: ${SELF_DESTRUCT_TOOL_NAME}"
+    echo "Completes this session. Takes no arguments."
+    exit 0
+  fi
+  echo "Usage: ${SELF_DESTRUCT_TOOL_NAME}" >&2
+  echo "Completes this session. Takes no arguments." >&2
+  exit 2
+fi
 exec "$SCRIPT_DIR/${SPUR_WRAPPER_NAME}" self-destruct ${shellEscape(args.sessionId)} --json
 `,
     { encoding: "utf8", mode: 0o755 },
@@ -832,10 +842,14 @@ exec ${shellEscape(process.execPath)} ${shellEscape(join(toolDir, AGENT_STATE_UP
     );
   }
   if (args.snapshotHook?.enabled === false) {
-    writeToolFileAtomic(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), "#!/usr/bin/env bash\nexit 0\n", {
-      encoding: "utf8",
-      mode: 0o755,
-    });
+    writeToolFileAtomic(
+      join(toolDir, SNAPSHOT_HOOK_TOOL_NAME),
+      "#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n",
+      {
+        encoding: "utf8",
+        mode: 0o755,
+      },
+    );
   } else if (args.snapshotHook) {
     writeToolFileAtomic(
       join(toolDir, SNAPSHOT_HOOK_SCRIPT_NAME),

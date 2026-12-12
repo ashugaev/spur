@@ -2046,6 +2046,32 @@ describe("handoff idempotency receipt", () => {
   });
 });
 
+describe("handoff source marker", () => {
+  const base: SessionRecord = {
+    id: "api-2",
+    project: "api",
+    agent: "claude",
+    prompt: "ship it",
+    branch: "feature/handoff",
+    worktree: true,
+    worktreePath: "/tmp/worktree",
+    tmuxSession: "api-2",
+    launchCommand: "claude",
+    status: "spawning",
+    createdAt: "2026-11-15T00:00:00Z",
+    updatedAt: "2026-11-15T00:00:00Z",
+  };
+  it("persists a non-empty source id and drops an empty or non-string one", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, handoffSourceId: "api-1" });
+    expect(readSession(dataDir, base.id)?.handoffSourceId).toBe("api-1");
+    for (const broken of ["", 7, null]) {
+      writeSession(dataDir, { ...base, handoffSourceId: broken } as unknown as SessionRecord);
+      expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffSourceId");
+    }
+  });
+});
+
 describe("staleSidecars", () => {
   const base = {
     project: "api",

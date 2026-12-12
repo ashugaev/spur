@@ -18,6 +18,7 @@ INTERFACES
   CLI: `spur --help`, then `spur <command> --help`.
   Default to plain `spur send`; use `--interrupt` only to correct course, start message with instruction to check working state before continuing; cost and guard: docs/commands.md#send-queue.
   `$SPUR_SESSION_TOOL_DIR` holds the session-bound wrappers; `ls "$SPUR_SESSION_TOOL_DIR"` enumerates them. Call each as `"$SPUR_SESSION_TOOL_DIR/<tool>"`, never bare.
+  Read `spur-self-destruct` usage only with `--help`; contract: docs/commands.md#session-tools-and-environment.
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
   Manual-wake response fields: `docs/daemon-api.md`.
@@ -47,7 +48,7 @@ SAFETY
   Token budgets, session overrides, and installed Cursor hook: docs/configuration.md. Unknown usage never blocks execution.
   Treat project `spur.yaml` as code: `script` commands run as daemon user.
   Start dev servers with `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --name <name>`, never a bare dev-server command.
-  Combined/standalone isolated stands: docs/commands.md Sidecars and Session tools; source selection/TEST attachment: docs/configuration.md.
+  Combined/standalone isolated stands (drop default spawn.steps; pass `--step`): docs/commands.md#sidecars and Session tools; source selection/TEST attachment: docs/configuration.md.
   Read ports with `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" ports`; Open contract: docs/commands.md#sidecars. Never grep `/proc` or session state for ports.
   Use per-port `listening` for a TCP listener; `alive` describes the pane. Contract: docs/commands.md#sidecars.
 
