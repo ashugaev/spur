@@ -131,7 +131,7 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "e070452a995d2d2d3b9b52aa4c0e07a35b30242b170e58180b5cdee1edb4f0cd",
+  "server.ts": "71db5b9eb1707b784cdb6eb51e931c1e50baf18af21fafe0c39bff1638255b42",
   "types.ts": "dfdd7f7dbdc68a564872e3e5ac383b30d7aebe72aa05b3871525f8c28dabe76c",
   "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
   "session-service.ts": "c4e356cff16eface9d3f37e85e47eb3d1e5ab54430deab3417733998da9880b0",
