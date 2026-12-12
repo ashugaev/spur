@@ -46,6 +46,7 @@ vi.mock("node:fs", () => ({
   }),
   lstatSync: vi.fn(),
   mkdirSync: vi.fn(),
+  readdirSync: vi.fn(),
   readFileSync: vi.fn((path: string) => {
     const value = fsMockState.files.get(path);
     if (value === undefined) {
@@ -86,6 +87,7 @@ import {
   linkSync,
   mkdirSync,
   type PathLike,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -1225,10 +1227,16 @@ describe("hasUnpushedCommits", () => {
 
 describe("git read probes", () => {
   const readOpts = gitProbeOpts("/wt");
+  const existsMock = vi.mocked(existsSync);
+  const readdirMock = vi.mocked(readdirSync);
 
   beforeEach(() => {
     vi.clearAllMocks();
     mockExecFileAsync.mockReset();
+    existsMock.mockReset();
+    readdirMock.mockReset().mockImplementation(() => {
+      throw fsError("ENOENT");
+    });
     fsMockState.files.clear();
     timerMockState.sleeps = [];
   });
@@ -1395,91 +1403,88 @@ describe("git read probes", () => {
     mockGitSuccess(
       "remote.origin.url=git@github.com:acme/api.git\nremote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
     );
-    mockGitSuccess("refs/remotes/origin/feature/issue");
-    mockGitSuccess(`${older}\tfetch origin: fast-forward\n${pushSha}\tupdate by push`);
-    mockGitSuccess(`${older}\n${pushSha}`);
+    mockGitSuccess("origin");
+    mockGitSuccess(".git");
+    existsMock.mockImplementation(
+      (path) => path === "/wt/.git/logs/refs/remotes/origin/feature/issue",
+    );
+    mockGitSuccess(
+      `${older}\torigin/feature/issue@{110}\tfetch origin: fast-forward\n${pushSha}\torigin/feature/issue@{100}\tupdate by push`,
+    );
+    mockGitSuccess(`${pushSha}\tfeature/issue@{95}\tcommit: work`);
     mockGitSuccess();
     mockGitSuccess("git@github.com:acme/api.git");
+    const format = "--format=%H%x09%gd%x09%gs";
 
     await expect(readBranchPushUrl("/wt", "feature/issue")).resolves.toBe(
       "git@github.com:acme/api.git",
     );
-    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
-      3,
-      "git",
-      ["for-each-ref", "--format=%(refname)", "refs/remotes/origin/feature/issue"],
-      readOpts,
-    );
-    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
-      4,
-      "git",
-      ["log", "-g", "--format=%H%x09%gs", "refs/remotes/origin/feature/issue", "--"],
-      readOpts,
-    );
-    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
-      5,
-      "git",
-      ["log", "-g", "--format=%H", "refs/heads/feature/issue", "--"],
-      readOpts,
-    );
-    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
-      6,
-      "git",
-      ["merge-base", "--is-ancestor", pushSha, "refs/heads/feature/issue"],
-      readOpts,
-    );
-    expect(mockExecFileAsync).toHaveBeenNthCalledWith(
-      7,
-      "git",
-      ["remote", "get-url", "--push", "--all", "origin"],
-      readOpts,
-    );
-    expect(mockExecFileAsync).toHaveBeenCalledTimes(7);
+    const calls = mockExecFileAsync.mock.calls
+      .slice(2)
+      .map((call) => (call[1] as string[]).join(" "));
+    expect(calls).toEqual([
+      "remote",
+      "rev-parse --git-common-dir",
+      `log -g --date=unix ${format} refs/remotes/origin/feature/issue --`,
+      `log -g --date=unix ${format} refs/heads/feature/issue --`,
+      `merge-base --is-ancestor ${pushSha} refs/heads/feature/issue`,
+      "remote get-url --push --all origin",
+    ]);
   });
 
-  it("push evidence: withholds ownership when an ancestry probe fails", async () => {
-    const pushSha = "b".repeat(40);
+  const evidenceSha = "b".repeat(40);
+  const pushLine = `${evidenceSha}\torigin/feature/issue@{100}\tupdate by push`;
+  const forkLine = `${evidenceSha}\tfork/feature/issue@{100}\tupdate by push`;
+  const branchLine = `${evidenceSha}\tfeature/issue@{95}\tcommit: work`;
+  it.each([
+    { name: "a legacy remotes file", legacy: true, steps: [] },
+    { name: "a remote the config parse missed", remotes: "origin\nmangled", steps: [] },
+    { name: "a broken tracking ref with a reflog", steps: [["fail", "bad object", 128]] },
+    {
+      name: "a timed out probe on a second candidate",
+      fork: true,
+      steps: [pushLine, branchLine, "", ["fail", "timed out", 143]],
+    },
+    {
+      name: "an ancestry probe failure on a second candidate",
+      fork: true,
+      steps: [pushLine, branchLine, "", forkLine, ["fail", "bad object", 128]],
+    },
+    {
+      name: "a branch created after the push",
+      steps: [pushLine, `${evidenceSha}\tfeature/issue@{101}\tbranch: Created from other`],
+    },
+  ] as Array<{
+    name: string;
+    legacy?: boolean;
+    remotes?: string;
+    fork?: boolean;
+    steps: Array<string | [string, string, number]>;
+  }>)("push evidence: withholds ownership for $name", async (case_) => {
     mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
     mockGitSuccess(
       [
         "remote.origin.url=git@github.com:acme/api.git",
         "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
-        "remote.fork.url=git@github.com:me/api.git",
-        "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
+        ...(case_.fork
+          ? [
+              "remote.fork.url=git@github.com:me/api.git",
+              "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
+            ]
+          : []),
       ].join("\n"),
     );
-    mockGitSuccess("refs/remotes/origin/feature/issue\nrefs/remotes/fork/feature/issue");
-    mockGitSuccess(`${pushSha}\tupdate by push`);
-    mockGitSuccess(pushSha);
-    mockGitSuccess();
-    mockGitSuccess(`${pushSha}\tupdate by push`);
-    mockGitFailure("bad object", 128);
-    mockGitSuccess("git@github.com:acme/api.git");
-
-    await expect(readBranchDestination("/wt", "feature/issue")).resolves.toEqual({
-      status: "known",
-      push: null,
-      upstream: null,
-      pushed: null,
+    mockGitSuccess(case_.remotes ?? (case_.fork ? "origin\nfork" : "origin"));
+    mockGitSuccess(".git");
+    existsMock.mockReturnValue(true);
+    readdirMock.mockImplementation((path) => {
+      if (case_.legacy && String(path) === "/wt/.git/remotes") return ["legacy"] as never;
+      throw fsError("ENOENT");
     });
-  });
-
-  it("push evidence: withholds ownership when a candidate remote probe fails", async () => {
-    const pushSha = "b".repeat(40);
-    mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
-    mockGitSuccess(
-      [
-        "remote.origin.url=git@github.com:acme/api.git",
-        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
-        "remote.fork.url=git@github.com:me/api.git",
-        "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
-      ].join("\n"),
-    );
-    mockGitSuccess("refs/remotes/origin/feature/issue\nrefs/remotes/fork/feature/issue");
-    mockGitSuccess(`${pushSha}\tupdate by push`);
-    mockGitSuccess(pushSha);
-    mockGitSuccess();
-    mockGitFailure("timed out", 143);
+    for (const step of case_.steps) {
+      if (typeof step === "string") mockGitSuccess(step);
+      else mockGitFailure(step[1], step[2]);
+    }
     mockGitSuccess("git@github.com:acme/api.git");
 
     await expect(readBranchDestination("/wt", "feature/issue")).resolves.toEqual({

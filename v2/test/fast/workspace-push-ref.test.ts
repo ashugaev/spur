@@ -400,32 +400,97 @@ describe("branch push destination", () => {
     await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
   });
 
-  it("push evidence: rejects a tracking ref another remote's fetch map also writes", async () => {
+  const intoOrigin = "+refs/heads/*:refs/remotes/origin/*";
+  it.each([
+    {
+      name: "another remote's fetch map also writes",
+      remote: "mirror",
+      setup: async (repo: string, bare: string) => {
+        await git(repo, "remote", "add", "mirror", bare);
+        await git(repo, "config", "--replace-all", "remote.mirror.fetch", intoOrigin);
+      },
+    },
+    {
+      name: "a url-less remote's fetch map writes",
+      remote: "sneaky",
+      setup: async (repo: string, bare: string) => {
+        await git(repo, "config", "remote.sneaky.pushurl", bare);
+        await git(repo, "config", "remote.sneaky.fetch", intoOrigin);
+      },
+    },
+    {
+      name: "a legacy remotes file maps into",
+      remote: "legacy",
+      setup: async (repo: string, bare: string) => {
+        await mkdir(join(repo, ".git", "remotes"));
+        await writeFile(
+          join(repo, ".git", "remotes", "legacy"),
+          `URL: ${bare}\nPull: refs/heads/*:refs/remotes/origin/*\n`,
+        );
+      },
+    },
+    {
+      name: "a remote whose name the config parse mangles maps into",
+      remote: "x=y",
+      setup: async (repo: string, bare: string) => {
+        await git(repo, "remote", "add", "x=y", bare);
+        await git(repo, "config", "--replace-all", "remote.x=y.fetch", intoOrigin);
+      },
+    },
+  ])("push evidence: rejects a tracking ref $name", async ({ remote, setup }) => {
     const { repo } = await createRepo();
-    const mirror = join(repo, "..", "mirror.git");
-    await git(repo, "init", "--bare", mirror);
-    await git(repo, "remote", "add", "mirror", mirror);
-    await git(
-      repo,
-      "config",
-      "--replace-all",
-      "remote.mirror.fetch",
-      "+refs/heads/*:refs/remotes/origin/*",
-    );
-    await git(repo, "push", "mirror", branch);
+    const bare = join(repo, "..", "other.git");
+    await git(repo, "init", "--bare", bare);
+    await setup(repo, bare);
+    await git(repo, "push", remote, branch);
+    await expect(
+      git(repo, "reflog", "show", `refs/remotes/origin/${branch}`),
+    ).resolves.toMatchObject({ stdout: expect.stringContaining("update by push") });
     await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
     await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
   });
 
-  it("push evidence: rejects a tracking ref a url-less remote's fetch map writes", async () => {
+  it("push evidence: accepts a remote with a dotted name", async () => {
     const { repo } = await createRepo();
-    const sneaky = join(repo, "..", "sneaky.git");
-    await git(repo, "init", "--bare", sneaky);
-    await git(repo, "config", "remote.sneaky.pushurl", sneaky);
-    await git(repo, "config", "remote.sneaky.fetch", "+refs/heads/*:refs/remotes/origin/*");
-    await git(repo, "push", "sneaky", branch);
+    const bare = join(repo, "..", "dotted.git");
+    await git(repo, "init", "--bare", bare);
+    await git(repo, "remote", "add", "team.fork", bare);
+    await git(repo, "push", "team.fork", branch);
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBe(bare);
+  });
+
+  it("push evidence: withholds when a second remote's tracking ref is broken", async () => {
+    const { repo } = await createRepo();
+    const fork = join(repo, "..", "fork.git");
+    await git(repo, "init", "--bare", fork);
+    await git(repo, "remote", "add", "fork", fork);
+    await git(repo, "push", "origin", branch);
+    await git(repo, "push", "fork", branch);
+    await writeFile(join(repo, ".git", "refs", "remotes", "fork", branch), "garbage\n");
+    await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
+  });
+
+  it("push evidence: rejects a branch created after another branch pushed the commit", async () => {
+    const { repo } = await createRepo();
+    await git(repo, "switch", "-c", "other");
+    await git(repo, "commit", "--allow-empty", "-m", "other work");
+    await git(repo, "push", "origin", `other:${branch}`);
+    await git(repo, "branch", "-D", branch);
+    const later = `${Math.floor(Date.now() / 1000) + 3600} +0000`;
+    await execFileAsync("git", ["switch", "-c", branch, "other"], {
+      cwd: repo,
+      env: { ...process.env, GIT_COMMITTER_DATE: later },
+    });
     await expect(readBranchDestination(repo, branch)).resolves.toMatchObject({ pushed: null });
     await expect(readBranchPushUrl(repo, branch)).resolves.toBeNull();
+  });
+
+  it("push evidence: keeps ownership when the branch moves on after the push", async () => {
+    const { repo, remote } = await createRepo();
+    await git(repo, "commit", "--allow-empty", "-m", "own");
+    await git(repo, "push", "origin", branch);
+    await git(repo, "commit", "--allow-empty", "-m", "later");
+    await expect(readBranchPushUrl(repo, branch)).resolves.toBe(remote);
   });
 
   it("push evidence: rejects a push sha the session branch never pointed at", async () => {

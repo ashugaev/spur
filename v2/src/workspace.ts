@@ -4,6 +4,7 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -395,6 +396,21 @@ export interface BranchDestination {
   branch: string;
 }
 
+interface ReflogEntry {
+  sha: string;
+  time: number;
+  subject: string;
+}
+
+// Parses `log -g --date=unix --format=%H%x09%gd%x09%gs`, newest entry first.
+function parseReflog(output: string): ReflogEntry[] {
+  return output.split("\n").flatMap((line) => {
+    const [sha, selector, ...subject] = line.split("\t");
+    const time = /@\{(\d+)\}$/.exec(selector ?? "")?.[1];
+    return sha && time ? [{ sha, time: Number(time), subject: subject.join("\t") }] : [];
+  });
+}
+
 export type BranchDestinationContext =
   | {
       status: "known";
@@ -568,43 +584,65 @@ export async function readBranchDestination(
           (remote) => canonicalFetch(remote) && exclusive(remote),
         );
         if (candidates.length === 0) return null;
-        const existing = new Set(
-          (
+        // `git remote` lists config remotes only. A name with no parsed `remote.<name>.*` key was
+        // mangled by the config parse, so its fetch map is unproven.
+        const configured = new Set(
+          [...config.keys()].flatMap((key) => {
+            const match = /^remote\.(.+)\.[^.]+$/.exec(key);
+            return match?.[1] ? [match[1]] : [];
+          }),
+        );
+        const listed = (await runGit(repoPath, ["remote"], GIT_READ_TIMEOUT_MS))
+          .split("\n")
+          .filter(Boolean);
+        if (listed.some((name) => !configured.has(name))) return null;
+        const gitDir = resolve(
+          repoPath,
+          await runGit(repoPath, ["rev-parse", "--git-common-dir"], GIT_READ_TIMEOUT_MS),
+        );
+        // Git still honors $GIT_DIR/remotes and $GIT_DIR/branches files, which `git remote` omits.
+        const hasLegacyRemotes = (dir: string): boolean => {
+          try {
+            return readdirSync(join(gitDir, dir)).length > 0;
+          } catch (error) {
+            return (error as { code?: unknown }).code !== "ENOENT";
+          }
+        };
+        if (hasLegacyRemotes("remotes") || hasLegacyRemotes("branches")) return null;
+        const reflog = async (refName: string): Promise<ReflogEntry[]> =>
+          parseReflog(
             await runGit(
               repoPath,
-              [
-                "for-each-ref",
-                "--format=%(refname)",
-                ...candidates.map((remote) => `refs/remotes/${remote}/${branch}`),
-              ],
+              ["log", "-g", "--date=unix", "--format=%H%x09%gd%x09%gs", refName, "--"],
               GIT_READ_TIMEOUT_MS,
-            )
-          ).split("\n"),
-        );
-        let branchShas: Set<string> | undefined;
+            ),
+          );
+        let branchLog: ReflogEntry[] | undefined;
         const proven: string[] = [];
-        for (const remote of candidates.filter((name) =>
-          existing.has(`refs/remotes/${name}/${branch}`),
-        )) {
-          const log = await runGit(
-            repoPath,
-            ["log", "-g", "--format=%H%x09%gs", `refs/remotes/${remote}/${branch}`, "--"],
-            GIT_READ_TIMEOUT_MS,
+        for (const remote of candidates) {
+          const trackingRef = `refs/remotes/${remote}/${branch}`;
+          // for-each-ref and `reflog exists` both hide a broken ref, so test the reflog file.
+          if (!existsSync(join(gitDir, "logs", trackingRef))) continue;
+          const pushEntry = (await reflog(trackingRef)).find(
+            (entry) => entry.subject === "update by push",
           );
-          const sha = log
-            .split("\n")
-            .find((line) => line.slice(line.indexOf("\t") + 1) === "update by push")
-            ?.split("\t")[0];
-          if (!sha) continue;
-          // The branch itself must have been at the pushed commit, not just contain it.
-          branchShas ??= new Set(
-            (await runGit(repoPath, ["log", "-g", "--format=%H", ref, "--"], GIT_READ_TIMEOUT_MS))
-              .split("\n")
-              .filter(Boolean),
-          );
-          if (!branchShas.has(sha)) continue;
+          if (!pushEntry) continue;
+          // The branch itself must have pointed at the pushed commit when the push happened.
+          branchLog ??= await reflog(ref);
+          // Reflog times have 1s resolution: any entry in the push's second may precede it.
+          const before = branchLog.find((entry) => entry.time < pushEntry.time);
+          if (
+            ![before, ...branchLog.filter((entry) => entry.time === pushEntry.time)].some(
+              (entry) => entry?.sha === pushEntry.sha,
+            )
+          )
+            continue;
           try {
-            await runGit(repoPath, ["merge-base", "--is-ancestor", sha, ref], GIT_READ_TIMEOUT_MS);
+            await runGit(
+              repoPath,
+              ["merge-base", "--is-ancestor", pushEntry.sha, ref],
+              GIT_READ_TIMEOUT_MS,
+            );
           } catch (error) {
             if ((error as { code?: unknown }).code === 1) continue;
             throw error;
