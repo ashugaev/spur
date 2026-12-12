@@ -1227,13 +1227,12 @@ describe("hasUnpushedCommits", () => {
 
 describe("git read probes", () => {
   const readOpts = gitProbeOpts("/wt");
-  const existsMock = vi.mocked(existsSync);
   const readdirMock = vi.mocked(readdirSync);
 
   beforeEach(() => {
     vi.clearAllMocks();
     mockExecFileAsync.mockReset();
-    existsMock.mockReset();
+    mockStatSync.mockReset();
     readdirMock.mockReset().mockImplementation(() => {
       throw fsError("ENOENT");
     });
@@ -1405,9 +1404,10 @@ describe("git read probes", () => {
     );
     mockGitSuccess("origin");
     mockGitSuccess(".git");
-    existsMock.mockImplementation(
-      (path) => path === "/wt/.git/logs/refs/remotes/origin/feature/issue",
-    );
+    mockStatSync.mockImplementation((path: string) => {
+      if (path !== "/wt/.git/logs/refs/remotes/origin/feature/issue") throw fsError("ENOENT");
+      return {};
+    });
     mockGitSuccess(
       `${older}\torigin/feature/issue@{110}\tfetch origin: fast-forward\n${pushSha}\torigin/feature/issue@{100}\tupdate by push`,
     );
@@ -1436,19 +1436,52 @@ describe("git read probes", () => {
   const pushLine = `${evidenceSha}\torigin/feature/issue@{100}\tupdate by push`;
   const forkLine = `${evidenceSha}\tfork/feature/issue@{100}\tupdate by push`;
   const branchLine = `${evidenceSha}\tfeature/issue@{95}\tcommit: work`;
+  // origin always proves a push; fork is the second candidate whose probes vary. Only a clean
+  // "does not exist" (ENOENT, rc 1) drops fork; any other outcome withholds ownership.
   it.each([
+    { name: "a missing fork reflog leaves origin owning", fork: "ENOENT", steps: [], owned: true },
     {
-      name: "a timed out probe on a second candidate",
-      steps: [pushLine, branchLine, "", ["fail", "timed out", 143]],
+      name: "a fork push sha that is not an ancestor leaves origin owning",
+      fork: "ok",
+      steps: [forkLine, ["fail", "not an ancestor", 1]],
+      owned: true,
     },
     {
-      name: "an ancestry probe failure on a second candidate",
-      steps: [pushLine, branchLine, "", forkLine, ["fail", "bad object", 128]],
+      name: "a broken fork tracking ref withholds ownership",
+      fork: "ok",
+      steps: [["fail", "bad revision", 128]],
+      owned: false,
+    },
+    {
+      name: "a timed out fork probe withholds ownership",
+      fork: "ok",
+      steps: [["fail", "timed out", 143]],
+      owned: false,
+    },
+    {
+      name: "a failed fork ancestry probe withholds ownership",
+      fork: "ok",
+      steps: [forkLine, ["fail", "bad object", 128]],
+      owned: false,
+    },
+    {
+      name: "an unreadable fork reflog (EACCES) withholds ownership",
+      fork: "EACCES",
+      steps: [],
+      owned: false,
+    },
+    {
+      name: "an unreadable fork reflog (ENOTDIR) withholds ownership",
+      fork: "ENOTDIR",
+      steps: [],
+      owned: false,
     },
   ] as Array<{
     name: string;
+    fork: string;
     steps: Array<string | [string, string, number]>;
-  }>)("push evidence: withholds ownership for $name", async (case_) => {
+    owned: boolean;
+  }>)("push evidence: $name", async (case_) => {
     mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
     mockGitSuccess(
       [
@@ -1460,8 +1493,11 @@ describe("git read probes", () => {
     );
     mockGitSuccess("origin\nfork");
     mockGitSuccess(".git");
-    existsMock.mockReturnValue(true);
-    for (const step of case_.steps) {
+    mockStatSync.mockImplementation((path: string) => {
+      if (path.includes("/remotes/fork/") && case_.fork !== "ok") throw fsError(case_.fork);
+      return {};
+    });
+    for (const step of [pushLine, branchLine, "", ...case_.steps]) {
       if (typeof step === "string") mockGitSuccess(step);
       else mockGitFailure(step[1], step[2]);
     }
@@ -1471,7 +1507,7 @@ describe("git read probes", () => {
       status: "known",
       push: null,
       upstream: null,
-      pushed: null,
+      pushed: case_.owned ? { url: "git@github.com:acme/api.git", branch: "feature/issue" } : null,
     });
   });
 

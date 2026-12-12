@@ -402,6 +402,16 @@ interface ReflogEntry {
   subject: string;
 }
 
+// Only a clean ENOENT means "absent"; any other fs error propagates so the caller withholds.
+function readIfPresent<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 // Parses `log -g --date=unix --format=%H%x09%gd%x09%gs`, newest entry first.
 function parseReflog(output: string): ReflogEntry[] {
   return output.split("\n").flatMap((line) => {
@@ -601,13 +611,8 @@ export async function readBranchDestination(
           await runGit(repoPath, ["rev-parse", "--git-common-dir"], GIT_READ_TIMEOUT_MS),
         );
         // Git still honors $GIT_DIR/remotes and $GIT_DIR/branches files, which `git remote` omits.
-        const hasLegacyRemotes = (dir: string): boolean => {
-          try {
-            return readdirSync(join(gitDir, dir)).length > 0;
-          } catch (error) {
-            return (error as { code?: unknown }).code !== "ENOENT";
-          }
-        };
+        const hasLegacyRemotes = (dir: string): boolean =>
+          (readIfPresent(() => readdirSync(join(gitDir, dir))) ?? []).length > 0;
         if (hasLegacyRemotes("remotes") || hasLegacyRemotes("branches")) return null;
         const reflog = async (refName: string): Promise<ReflogEntry[]> =>
           parseReflog(
@@ -622,7 +627,8 @@ export async function readBranchDestination(
         for (const remote of candidates) {
           const trackingRef = `refs/remotes/${remote}/${branch}`;
           // for-each-ref and `reflog exists` both hide a broken ref, so test the reflog file.
-          if (!existsSync(join(gitDir, "logs", trackingRef))) continue;
+          if (readIfPresent(() => statSync(join(gitDir, "logs", trackingRef))) === undefined)
+            continue;
           const pushEntry = (await reflog(trackingRef)).find(
             (entry) => entry.subject === "update by push",
           );
