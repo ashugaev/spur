@@ -585,6 +585,59 @@ describe("sidecar stopCommand", () => {
       await service.settleBackgroundSpawns();
     });
 
+    describe("a sidecar without stopCommand keeps main's order and timing", () => {
+      it("parks a stale session inside the same poll call", async () => {
+        const { internals, sessions } = await fixture({
+          stopCommand: undefined,
+          config: { staleAfterMinutes: 60 },
+          owner: { updatedAt: "2026-03-18T09:00:00.000Z" },
+        });
+        tmuxPaneDeadMock.mockResolvedValue(false);
+        getTmuxSessionActivityMock.mockResolvedValue(new Date("2026-03-18T09:00:00.000Z"));
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.parse("2026-03-18T09:00:00.000Z") });
+        let agentPaneKilled = false;
+        killTmuxSessionMock.mockImplementation(async (name: string) => {
+          if (name === "api-1") agentPaneKilled = true;
+        });
+        isProcessRunningInTmuxMock.mockImplementation(async () => !agentPaneKilled);
+
+        await internals.pollAttentionStates(false);
+
+        expect(sessions.get("api-1")).toMatchObject({
+          status: "stopped",
+          stopReason: "stale_timeout",
+        });
+      });
+
+      it("reaps entries serially in plan order", async () => {
+        const { internals, reap } = await fixture({ stopCommand: undefined, others: [{}] });
+        vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+        const order: string[] = [];
+        const original = internals.reapSidecarEntryLocked.bind(internals);
+        vi.spyOn(internals, "reapSidecarEntryLocked").mockImplementation(async (entry, ...rest) => {
+          order.push(`start ${entry.ownerId}`);
+          await original(entry, ...rest);
+          order.push(`end ${entry.ownerId}`);
+        });
+
+        await reap("api-1", "api-3");
+
+        expect(order).toEqual(["start api-1", "end api-1", "start api-3", "end api-3"]);
+      });
+
+      it("awaits the boot reap pass inside reconcileStoppedSessions", async () => {
+        const { service, internals, reap } = await fixture({ stopCommand: undefined });
+        vi.spyOn(internals, "workspaceRetainsResources").mockResolvedValue(false);
+        vi.spyOn(internals, "collectAndExecuteSidecarReapPass").mockImplementation(() =>
+          reap("api-1"),
+        );
+
+        await service.reconcileStoppedSessions();
+
+        expect(killed()).toContain("api-1--web");
+      });
+    });
+
     describe("a throwing attention stop", () => {
       async function stalePoll() {
         const setup = await fixture({

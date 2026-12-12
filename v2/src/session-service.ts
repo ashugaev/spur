@@ -6085,16 +6085,31 @@ export class SessionService {
       selected.length > 0
         ? await snapshotProcesses()
         : { ok: false, byPid: new Map(), byPgid: new Map() };
-    // One group per workspace, run concurrently: a slow stopCommand holds only
-    // its own workspace's entries, not the rest of the pass. Entries of one
-    // workspace stay serial (the workspace lock serializes them anyway).
-    const groups = new Map<string, SidecarReapPlan["reap"]>();
+    // Entries without a stopCommand run serially in plan order, as before.
+    // Entries whose sidecar has a stopCommand (up to 30 s) form one group per
+    // workspace, run concurrently with the rest: a slow command holds only its
+    // own workspace's entries.
+    const hasStopCommand = (entry: SidecarReapPlan["reap"][number]): boolean => {
+      const owner = readSession(this.config.dataDir, entry.ownerId);
+      const project = owner ? this.resolveProjectForSession(owner) : undefined;
+      return project?.sidecars[entry.sidecarName]?.stopCommand !== undefined;
+    };
+    const plainEntries: SidecarReapPlan["reap"] = [];
+    const stopCommandGroups = new Map<string, SidecarReapPlan["reap"]>();
     for (const entry of selected) {
-      groups.set(entry.ownerId, [...(groups.get(entry.ownerId) ?? []), entry]);
+      if (!hasStopCommand(entry)) {
+        plainEntries.push(entry);
+        continue;
+      }
+      stopCommandGroups.set(entry.ownerId, [
+        ...(stopCommandGroups.get(entry.ownerId) ?? []),
+        entry,
+      ]);
     }
-    const runGroup = async (group: SidecarReapPlan["reap"]): Promise<void> => {
-      for (const entry of group) {
-        if (this.isDeliveryStopped()) return;
+    // Resolves false when delivery stopped before every entry ran.
+    const runEntries = async (entries: SidecarReapPlan["reap"]): Promise<boolean> => {
+      for (const entry of entries) {
+        if (this.isDeliveryStopped()) return false;
         const entryContext = context.get(entry.tmuxName) ?? {
           identity: undefined,
           workspaceRuntime: undefined,
@@ -6104,13 +6119,16 @@ export class SessionService {
           this.reapSidecarEntryLocked(entry, entryContext, preSignalSnapshot),
         );
       }
+      return true;
     };
-    const results = await Promise.allSettled([...groups.values()].map(runGroup));
-    const failed = results.find(
-      (result): result is PromiseRejectedResult => result.status === "rejected",
-    );
-    if (failed) throw failed.reason;
-    if (this.isDeliveryStopped()) return;
+    const results = await Promise.allSettled([
+      runEntries(plainEntries),
+      ...[...stopCommandGroups.values()].map(runEntries),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    if (results.some((result) => result.status === "fulfilled" && !result.value)) return;
     const warnThrottleMs = this.config.sidecarGc.maxAgeWarnMinutes * 60_000;
     for (const entry of plan.warn) {
       const key = `${entry.ownerId}::${entry.sidecarName}`;
@@ -9746,6 +9764,19 @@ export class SessionService {
     }
   }
 
+  private configHasSidecarStopCommand(): boolean {
+    return Object.values(this.config.projects).some((project) =>
+      Object.values(project.sidecars).some((sidecar) => sidecar.stopCommand !== undefined),
+    );
+  }
+
+  private sessionHasStopCommand(session: SessionRecord): boolean {
+    const project = this.resolveProjectForSession(session);
+    return sessionSidecarNames(session, project).some(
+      (name) => project?.sidecars[name]?.stopCommand !== undefined,
+    );
+  }
+
   // Runs a token-budget stop or stale park off the attention poll. The id is
   // added synchronously (before the first await), so the next poll skips it.
   private async runAttentionStop(
@@ -9832,10 +9863,14 @@ export class SessionService {
             view.tokenBudgetView?.exhausted &&
             view.tokenBudgetView.warnOnly !== true
           ) {
-            void this.trackBackgroundLoop(
-              this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
-            );
-            carryPrevious(view.id);
+            if (this.sessionHasStopCommand(session)) {
+              void this.trackBackgroundLoop(
+                this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
+              );
+              carryPrevious(view.id);
+            } else if (!(await this.stopForTokenBudget(view))) {
+              carryPrevious(view.id);
+            }
             continue;
           }
           await this.checkPrForSession(session, classified.state);
@@ -9873,10 +9908,14 @@ export class SessionService {
               this.resolveStaleAfterMs(session),
             )
           ) {
-            void this.trackBackgroundLoop(
-              this.runAttentionStop(session, () => this.parkStaleSession(view)),
-            );
-            carryPrevious(view.id);
+            if (this.sessionHasStopCommand(session)) {
+              void this.trackBackgroundLoop(
+                this.runAttentionStop(session, () => this.parkStaleSession(view)),
+              );
+              carryPrevious(view.id);
+            } else {
+              await this.parkStaleSession(view);
+            }
             continue;
           }
           if (
@@ -15577,7 +15616,16 @@ export class SessionService {
     // restarts would
     // otherwise wait a full tick after every restart before an idle leak
     // from before the restart gets swept.
-    void this.trackBackgroundLoop(this.runBootSidecarReapPass());
+    // Off the boot path only when some project sidecar has a stopCommand (up to
+    // 30 s per entry); otherwise awaited here, as before.
+    if (this.configHasSidecarStopCommand()) {
+      void this.trackBackgroundLoop(this.runBootSidecarReapPass());
+    } else {
+      await this.collectAndExecuteSidecarReapPass(
+        listSessions(this.config.dataDir),
+        await listTmuxSessionNames(),
+      );
+    }
 
     return { scanned: candidates.length, alive, drifted, driftedSessions };
   }

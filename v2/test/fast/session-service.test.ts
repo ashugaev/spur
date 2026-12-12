@@ -48242,7 +48242,6 @@ describe("SessionService", () => {
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
     await service.reconcileStoppedSessions();
-    await service.settleBackgroundSpawns();
 
     expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1--front-local");
   });
@@ -81792,7 +81791,6 @@ describe("SessionService", () => {
           isProcessRunningInTmuxMock.mockResolvedValue(false);
         });
         await staleInternals(restarted).pollAttentionStates(false);
-        await restarted.settleBackgroundSpawns();
         expect(killTmuxSessionMock).toHaveBeenCalledWith("api-1");
         expect(sessions.get("api-1")).toMatchObject({
           status: "stopped",
