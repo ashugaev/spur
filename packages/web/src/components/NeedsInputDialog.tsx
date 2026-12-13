@@ -920,9 +920,13 @@ function QuestionSteps({
               </button>
             ) : null}
             <span className="flex-1 max-sm:hidden" />
-            {failed || delivery === "unknown" ? (
-              errorFooter
-            ) : !editable ? (
+            {errorFooter}
+            {errorFooter &&
+            !(
+              editable &&
+              current?.multiSelect &&
+              failed?.reason === "rejected"
+            ) ? null : !editable ? (
               <button
                 className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
                 type="button"

@@ -521,6 +521,60 @@ describe("NeedsInputDialog questions", () => {
     expect(within(dialog).getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
+  it("multi-select refusal retains original Retry and explicitly sends the corrected selection", async () => {
+    const { bodies } = mockAnswers([400, 400, 200]);
+    const { dialog } = renderDialog({
+      ...request,
+      id: "q-corrected-multi-selection",
+      answers: [...request.answers, { kind: "option", value: "pane" }],
+      current: 2,
+    });
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Task/ }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Outputs/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Send \(2\)/ }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Not sent.");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Outputs/ }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Pull request/ }));
+    expect(within(dialog).getByRole("button", { name: /Send \(2\)/ })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(bodies).toHaveLength(2));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: /Send \(2\)/ })).toBeEnabled(),
+    );
+    expect(within(dialog).getByRole("checkbox", { name: /Outputs/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(within(dialog).getByRole("checkbox", { name: /Pull request/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Send \(2\)/ }));
+    expect(await within(dialog).findByText("Answers sent")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { requestId: "q-corrected-multi-selection", questionIndex: 2, values: ["task", "outputs"] },
+      { requestId: "q-corrected-multi-selection", questionIndex: 2, values: ["task", "outputs"] },
+      { requestId: "q-corrected-multi-selection", questionIndex: 2, values: ["task", "pr"] },
+    ]);
+  });
+
+  it("unknown multi-select delivery exposes no corrected-selection resend", async () => {
+    const { bodies } = mockAnswers([502]);
+    const { dialog } = renderDialog({
+      ...request,
+      id: "q-unknown-multi-selection",
+      answers: [...request.answers, { kind: "option", value: "pane" }],
+      current: 2,
+    });
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Task/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Send \(1\)/ }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Delivery unconfirmed.");
+    expect(within(dialog).getByRole("checkbox", { name: /Pull request/ })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Retry" })).toBeDisabled();
+    expect(within(dialog).queryByRole("button", { name: /Send \(/ })).not.toBeInTheDocument();
+    expect(bodies).toHaveLength(1);
+  });
+
   it("definite refusal preserves the editable draft and sends corrected text", async () => {
     const { bodies } = mockAnswers([400, 200]);
     const { dialog } = renderDialog({ ...request, id: "q-definite-refusal-edit" });
