@@ -1022,37 +1022,44 @@ describe("sidecar stopCommand", () => {
       },
     );
 
-    it("C: a held restart hook in workspace A does not block a sidecar start in B", async () => {
-      // B reserves a different port, so its start meets no cross-workspace conflict.
-      const { service } = await fixture({
-        others: [{ sidecarPorts: { web: { WEB_PORT: 4402 } } }],
-      });
-      getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
-      const release = holdStopCommand("api-1");
-      const startA = service.startSidecar("api-1", "web").then(
-        () => undefined,
-        () => undefined,
-      );
-      await flush();
-      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
-      let startedB = false;
+    it.each([
+      ["a vanished tmux session", { present: false }, { dead: false }],
+      ["a dead pane", { present: true }, { dead: true }],
+    ] as const)(
+      "C: a held restart hook (%s) in workspace A does not block a start in B",
+      async (_label, presence, pane) => {
+        // B reserves a different port, so its start meets no cross-workspace conflict.
+        const { service } = await fixture({
+          others: [{ sidecarPorts: { web: { WEB_PORT: 4402 } } }],
+        });
+        getSidecarTmuxPresenceMock.mockResolvedValue({ ...presence, unresponsive: false });
+        getTmuxPanePresenceMock.mockResolvedValue({ ...pane, unresponsive: false });
+        const release = holdStopCommand("api-1");
+        const startA = service.startSidecar("api-1", "web").then(
+          () => undefined,
+          () => undefined,
+        );
+        await flush();
+        expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+        let startedB = false;
 
-      const startB = service.startSidecar("api-3", "web").then(
-        () => {
-          startedB = true;
-        },
-        () => {
-          startedB = true;
-        },
-      );
-      await flush();
+        const startB = service.startSidecar("api-3", "web").then(
+          () => {
+            startedB = true;
+          },
+          () => {
+            startedB = true;
+          },
+        );
+        await flush();
 
-      expect(startedB).toBe(true);
-      expect(createTmuxSidecarSessionMock.mock.calls.length).toBeGreaterThanOrEqual(1);
-      release();
-      await flush();
-      await Promise.all([startA, startB]);
-    });
+        expect(startedB).toBe(true);
+        expect(createTmuxSidecarSessionMock.mock.calls.length).toBeGreaterThanOrEqual(1);
+        release();
+        await flush();
+        await Promise.all([startA, startB]);
+      },
+    );
 
     describe("a throwing attention stop", () => {
       async function stalePoll() {
