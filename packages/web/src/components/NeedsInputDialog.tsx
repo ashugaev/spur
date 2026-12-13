@@ -30,6 +30,8 @@ import {
   SECONDARY_BUTTON_CLASS,
 } from "@/design/classes";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
+import { useRequestAnswers } from "@/hooks/useRequestAnswers";
+import { AnswerOutcomeUnknown, requestAnswers } from "@/lib/request-answers";
 import { formatRelativeTime, getSessionTitle } from "@/lib/format";
 import {
   pendingQuestionCount,
@@ -52,11 +54,12 @@ const FOCUSABLE_SELECTOR =
 const LINK_CLASS = `text-label font-bold uppercase hover:no-underline ${FOCUS_RING_CLASS}`;
 
 /** Why an answer was not sent: the daemon refused it, or no response came back. */
-type SendFailure = "rejected" | "offline";
+type SendFailure = "rejected" | "offline" | "unknown";
 
 const NOT_SENT: Record<SendFailure, string> = {
   rejected: "Not sent. The agent did not accept the answer.",
   offline: "Not sent. Spur is unreachable.",
+  unknown: "Delivery unconfirmed. Refresh to check the answer status before answering again.",
 };
 
 /** A refused answer, or 502: the web route could not reach the daemon. */
@@ -118,14 +121,16 @@ export function formatWaiting(askedAt: string): string {
 
 /** The one web answer path: POST /api/sessions/:id/answer. */
 export function postRequestAnswer(
-  sessionId: string,
+  session: DashboardSession,
   answer: SessionRequestAnswer,
 ): Promise<Response> {
-  return fetch(`/api/sessions/${encodeURIComponent(sessionId)}/answer`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(answer),
-  });
+  return requestAnswers.submit(session, answer, () =>
+    fetch(`/api/sessions/${encodeURIComponent(session.id)}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(answer),
+    }),
+  );
 }
 
 /** A question or a detected Claude menu, as one step of the modal. */
@@ -486,6 +491,8 @@ function QuestionSteps({
   onAnswered: () => void;
   onSent?: (total: number) => void;
 }) {
+  useRequestAnswers();
+  const delivery = requestAnswers.unsettled({ ...session, request });
   const steps = askSteps(request);
   const [answers, setAnswers] = useState<RequestAnswerValue[]>(() =>
     request.kind === "question" ? request.answers : [],
@@ -496,6 +503,7 @@ function QuestionSteps({
   // Multi-select picks by question index: an answer from another source never carries them on.
   const [checkedBy, setCheckedBy] = useState<Record<number, string[]>>({});
   const [sending, setSending] = useState<Pending | null>(null);
+  const sendingRef = useRef(false);
   const [failed, setFailed] = useState<{ pending: Pending; reason: SendFailure } | null>(null);
   const [sent, setSent] = useState(false);
   const [retired, setRetired] = useRequestRetired(session, request.id, sending !== null || sent);
@@ -509,7 +517,7 @@ function QuestionSteps({
   const bodyRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
-  const live = session.request;
+  const live = requestAnswers.authoritativeRequest(session);
   useEffect(() => {
     // Progress from another source (Telegram, CLI) advances the stepper; drafts stay unsent.
     if (live?.kind !== "question" || live.id !== request.id || sending) return;
@@ -534,7 +542,7 @@ function QuestionSteps({
   const current = steps[step];
   const shownAnswer = answers[step];
   const editable = !sent && !retired && step === answers.length && current !== undefined;
-  const busy = sending !== null;
+  const busy = sending !== null || delivery !== undefined;
   const draft = drafts[step] ?? "";
   const checked = checkedBy[step] ?? [];
   const setDraft: Dispatch<SetStateAction<string>> = (value) =>
@@ -544,11 +552,12 @@ function QuestionSteps({
     }));
 
   const post = async (pending: Pending) => {
-    if (busy) return;
+    if (sendingRef.current) return;
+    sendingRef.current = true;
     setSending(pending);
     setFailed(null);
     try {
-      const response = await postRequestAnswer(session.id, pending.body);
+      const response = await postRequestAnswer(session, pending.body);
       if (response.status === 409) {
         // Another source moved the request on: refresh, never offer a stale Retry. A moved
         // question advances through the live view; a gone request closes the modal's input.
@@ -572,9 +581,13 @@ function QuestionSteps({
       } else {
         setStep(next.length);
       }
-    } catch {
-      setFailed({ pending, reason: "offline" });
+    } catch (error) {
+      setFailed({
+        pending,
+        reason: error instanceof AnswerOutcomeUnknown ? "unknown" : "rejected",
+      });
     } finally {
+      sendingRef.current = false;
       setSending(null);
     }
   };
@@ -700,12 +713,17 @@ function QuestionSteps({
       </span>
       <button
         className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
+        disabled={failed.reason === "unknown"}
         type="button"
         onClick={() => void post(failed.pending)}
       >
         Retry
       </button>
     </>
+  ) : delivery === "unknown" ? (
+    <span className={FAILURE_CLASS} role="alert">
+      {NOT_SENT.unknown}
+    </span>
   ) : null;
 
   return (
@@ -798,7 +816,9 @@ function QuestionSteps({
             >
               {current.question}
             </p>
-            {!editable ? (
+            {failed || delivery === "unknown" ? (
+              errorFooter
+            ) : !editable ? (
               <div className="border-t border-[var(--color-border-default)] px-4 py-2.5">
                 {shownAnswer ? (
                   <span className="flex items-center gap-1.5 font-medium text-[var(--color-text-primary)]">
@@ -906,8 +926,6 @@ function QuestionSteps({
               >
                 Next
               </button>
-            ) : failed ? (
-              errorFooter
             ) : current?.multiSelect ? (
               <>
                 <span className="max-sm:hidden">
@@ -969,18 +987,23 @@ function ConsentStep({
   onClose: () => void;
   onAnswered: () => void;
 }) {
+  useRequestAnswers();
+  const delivery = requestAnswers.unsettled({ ...session, request });
   const [sending, setSending] = useState<"approved" | "rejected" | null>(null);
+  const sendingRef = useRef(false);
   const [failed, setFailed] = useState<SendFailure | null>(null);
+  const failure = failed ?? (delivery === "unknown" ? "unknown" : null);
   const [retired, setRetired] = useRequestRetired(session, request.id, sending !== null);
   const [openImage, setOpenImage] = useState<number | null>(null);
   const images = requestImages(session, request.images, request.imageBytes);
 
   const decide = async (decision: "approved" | "rejected") => {
-    if (sending) return;
+    if (sendingRef.current) return;
+    sendingRef.current = true;
     setSending(decision);
     setFailed(null);
     try {
-      const response = await postRequestAnswer(session.id, { challenge: request.id, decision });
+      const response = await postRequestAnswer(session, { challenge: request.id, decision });
       if (response.status === 409) {
         // Gone: answered elsewhere. Policy or task changed: the request stays; refresh it
         // and show the refusal.
@@ -996,9 +1019,10 @@ function ConsentStep({
       }
       onAnswered();
       onClose();
-    } catch {
-      setFailed("offline");
+    } catch (error) {
+      setFailed(error instanceof AnswerOutcomeUnknown ? "unknown" : "rejected");
     } finally {
+      sendingRef.current = false;
       setSending(null);
     }
   };
@@ -1065,15 +1089,15 @@ function ConsentStep({
         ) : (
           <>
             <span className="flex-1 max-sm:hidden" />
-            {failed ? (
+            {failure ? (
               <span className={FAILURE_CLASS} role="alert">
-                {NOT_SENT[failed]}
+                {NOT_SENT[failure]}
               </span>
             ) : null}
             <button
               aria-busy={sending === "rejected" || undefined}
               className={`${DANGER_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
-              disabled={sending !== null}
+              disabled={sending !== null || delivery !== undefined}
               type="button"
               onClick={() => void decide("rejected")}
             >
@@ -1082,7 +1106,7 @@ function ConsentStep({
             <button
               aria-busy={sending === "approved" || undefined}
               className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
-              disabled={sending !== null}
+              disabled={sending !== null || delivery !== undefined}
               type="button"
               onClick={() => void decide("approved")}
             >
@@ -1115,6 +1139,8 @@ export function NeedsInputCard({
   session: DashboardSession;
   onOpen?: () => void;
 }) {
+  useRequestAnswers();
+  if (requestAnswers.consumed(session)) return null;
   const request = session.request;
   if (!request || !onOpen) {
     return (
@@ -1201,7 +1227,7 @@ export function NeedsInputDialog({
   onSent?: (total: number) => void;
 }) {
   // The modal works on the request as opened; the live view only feeds progress.
-  const [request] = useState(session.request);
+  const [request] = useState(() => requestAnswers.authoritativeRequest(session));
   const panelRef = useRef<HTMLDivElement>(null);
 
   // Read during render: child effects move focus before this component's effects run.

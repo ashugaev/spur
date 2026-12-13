@@ -24,6 +24,7 @@ FALSIFICATION TARGETS
   Hunt for: incorrect architecture assumptions, missing error/loading states, broken type contracts, behavior not covered by tests, unnecessary changes, duplicated abstractions, violated invariants.
 
 REVIEW AREAS
+  - Optimistic UI (high): enforce AGENTS.md optimistic-mutation rules; verify shared-view feedback, duplicate/stale-event fences, reconciliation, rollback/error, UNKNOWN no-replay and justified exceptions.
   - Requirements (critical): each acceptance criterion falsified against its bound verification and survives; no missing edge cases from the spec; each listed invariant still holds.
   - Lean (high, skip if `code-simplifier` already ran): no overhead — unused branches, helpers, types; no dead code; no duplicated logic; flag a simpler shape reaching the same outcome.
   - Regressions (critical): changed interfaces don't break call-sites; changed signatures match all callers; removed/renamed exports tracked across packages.
