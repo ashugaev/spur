@@ -516,11 +516,17 @@ describe("sidecar stopCommand", () => {
 
     // A bound port counts only while this owner still holds its reservation. Whoever
     // binds an owned port (the leaked stack or an unrelated process) is not told apart.
-    it.each([
+    const ownershipRows: [
+      string,
+      { others?: Partial<SessionRecord>[] },
+      SessionRecord["sidecarPorts"] | undefined,
+      boolean,
+    ][] = [
       ["owned and bound (leftover or unrelated listener)", {}, undefined, true],
       ["also reserved by a live sibling workspace", { others: [{}] }, undefined, false],
       ["no reservation of its own", {}, {}, false],
-    ] as const)("B: %s", async (_label, extra, ports, hookRuns) => {
+    ];
+    it.each(ownershipRows)("B: %s", async (_label, extra, ports, hookRuns) => {
       const { service, internals, sessions } = await fixture({
         owner: { sidecarProcs: {}, ...(ports ? { sidecarPorts: ports } : {}) },
         ...extra,
@@ -1018,6 +1024,65 @@ describe("sidecar stopCommand", () => {
           await reapSpecs(["api-1", "plain"]);
           await service.settleBackgroundSpawns();
           expect(killed()).toContain("api-1--plain");
+        }
+      },
+    );
+
+    // While the restart hook runs (port lock free), another workspace reclaims a port the
+    // restarting record still lists. The re-entry must start from the record as it is now.
+    it.each([
+      ["the restarting sidecar's own port", "own"],
+      ["a sibling sidecar's port", "sibling"],
+    ] as const)(
+      "D: another workspace reclaiming %s during the hook is not written back",
+      async (_label, reclaimed) => {
+        const { service, sessions } = await fixture({
+          plainSidecar: true,
+          others: [{ sidecarPorts: { web: { WEB_PORT: 4402 } } }],
+          // The sibling row has no web port yet, so the re-entry must write a fresh
+          // reservation: that write is where a stale record would resurrect plain's port.
+          owner: {
+            sidecarPorts:
+              reclaimed === "own" ? { web: { WEB_PORT: 4401 } } : { plain: { PLAIN_PORT: 4410 } },
+          },
+        });
+        getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+        let atLaunch: SessionRecord["sidecarPorts"] | undefined;
+        let launchedWebPort: string | undefined;
+        createTmuxSidecarSessionMock.mockImplementation(
+          async (input: { env?: Record<string, string> }) => {
+            atLaunch = sessions.get("api-1")?.sidecarPorts;
+            launchedWebPort = input.env?.["WEB_PORT"];
+            tmuxPaneDeadMock.mockResolvedValue(false);
+          },
+        );
+        const release = holdStopCommand("api-1");
+        const started = service.startSidecar("api-1", "web").then(
+          () => undefined,
+          () => undefined,
+        );
+        await flush();
+        expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+
+        const reclaim = service as unknown as {
+          releaseSidecarPortFromSession(id: string, sidecar: string, port: number): void;
+        };
+        if (reclaimed === "own") {
+          reclaim.releaseSidecarPortFromSession("api-1", "web", 4401);
+          const other = sessions.get("api-3") as SessionRecord;
+          sessions.set("api-3", { ...other, sidecarPorts: { web: { WEB_PORT: 4401 } } });
+        } else {
+          reclaim.releaseSidecarPortFromSession("api-1", "plain", 4410);
+        }
+        release();
+        await flush();
+        await started;
+
+        expect(createTmuxSidecarSessionMock).toHaveBeenCalled();
+        if (reclaimed === "own") {
+          expect(launchedWebPort).not.toBe("4401");
+        } else {
+          expect(atLaunch).not.toHaveProperty("plain");
         }
       },
     );

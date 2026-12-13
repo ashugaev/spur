@@ -13391,6 +13391,9 @@ export class SessionService {
       // The old instance's stopCommand (up to 30 s) runs outside the daemon-wide
       // port lock, then the body re-reads the pane state and carries on.
       await this.runSidecarStopCommand(outcome.owner, args.project, args.sidecarName, args.sidecar);
+      // The lock was free meanwhile: another workspace may have reclaimed a port this
+      // record still lists. Carry on from the record as it is now, never the pre-hook one.
+      args.session = readSession(this.config.dataDir, args.session.id) ?? args.session;
       args.afterStopCommand = { wasBlocked: outcome.wasBlocked };
       outcome = await runLocked();
     }
