@@ -3416,6 +3416,12 @@ type SidecarStartOutcome =
     }
   | { kind: "noop"; session: SessionRecord; pending?: Promise<SidecarStartupVerdict> };
 
+// The start body asks its caller to run the old instance's stopCommand outside the
+// daemon-wide port lock, then to run the body again.
+type SidecarStartBodyResult =
+  | SidecarStartOutcome
+  | { kind: "stop-command"; owner: SessionRecord; wasBlocked: boolean };
+
 function sidecarStartupError(sidecarName: string, tail: string): Error {
   const detail = tail ? `\nLast output:\n${tail}` : "";
   return new Error(`Sidecar "${sidecarName}" exited immediately after launch.${detail}`);
@@ -4597,6 +4603,8 @@ export class SessionService {
   private readonly attentionStopsInFlight = new Set<string>();
   // Workspaces whose stopCommand reap chain is running off the reaper pass.
   private readonly reapChainsInFlight = new Set<string>();
+  // Workspace id -> stopCommands running now, whoever started them.
+  private readonly stopCommandsRunning = new Map<string, number>();
   private readonly spawnsPreparing = new Set<string>();
   private readonly prAlertReservations = new Set<string>();
   // Session ids this process is launching in place: dead-agent recovery
@@ -5940,7 +5948,8 @@ export class SessionService {
             identity !== undefined ||
             (sidecar.stopCommand !== undefined &&
               !paneAlive &&
-              (await this.anySidecarPortBound(reservedPorts))),
+              owner !== null &&
+              (await this.ownedSidecarPortBound(owner, sidecarName))),
           lastActivityAtMs,
           idleTtlMinutes: resolveSidecarIdleTtlMinutes(
             sidecar.idleTtlMinutes,
@@ -6075,9 +6084,15 @@ export class SessionService {
       ) {
         continue;
       }
-      // A workspace whose stopCommand chain is still running keeps its blocked
-      // endpoints; this pass leaves it alone until the chain ends.
-      if (this.reapChainsInFlight.has(entry.ownerId)) continue;
+      // A workspace whose stopCommand chain is still running, or whose hook another
+      // operation (stop, restart, teardown) is running, keeps its blocked endpoints;
+      // this pass leaves it alone until that ends.
+      if (
+        this.reapChainsInFlight.has(entry.ownerId) ||
+        (owner && this.stopCommandsRunning.has(workspaceIdOf(owner)))
+      ) {
+        continue;
+      }
       if (this.isDeliveryStopped()) return;
       selected.push(entry);
     }
@@ -6177,9 +6192,7 @@ export class SessionService {
       const leftover =
         owner !== null &&
         this.sessionHasStopCommand(owner, entry.sidecarName) &&
-        (await this.anySidecarPortBound(
-          Object.values(owner.sidecarPorts?.[entry.sidecarName] ?? {}),
-        ));
+        (await this.ownedSidecarPortBound(owner, entry.sidecarName));
       if (!leftover) {
         skip();
         return;
@@ -9777,7 +9790,15 @@ export class SessionService {
     }
   }
 
-  private async anySidecarPortBound(ports: readonly number[]): Promise<boolean> {
+  // True when a port this owner reserves for the sidecar is still bound. A port a
+  // different live sibling also records is not ours (a stale reservation): it is
+  // left out, so the stopCommand never tears down another workspace's stack.
+  private async ownedSidecarPortBound(owner: SessionRecord, sidecarName: string): Promise<boolean> {
+    const { ports } = await this.excludeAmbiguousCrossWorkspacePorts(
+      owner,
+      owner.id,
+      Object.values(owner.sidecarPorts?.[sidecarName] ?? {}),
+    );
     for (const port of ports) {
       if (!(await isHostPortFree(port))) return true;
     }
@@ -13322,46 +13343,60 @@ export class SessionService {
     clearPort?: number;
     onStarted?: () => void;
     operation?: RestoreOperationContext;
+    afterStopCommand?: { wasBlocked: boolean };
   }): Promise<SessionRecord> {
     const operation = args.operation;
     const wait = <T>(promise: Promise<T>): Promise<T> =>
       operation ? operation.wait(promise) : promise;
-    const outcome = await this.withSidecarPortLock(async () => {
-      // Mutated only while the lock is held: the only racer is
-      // startMcpSidecars during spawn, and a lost increment there only
-      // delays the terminal event, never a false refusal.
-      if (args.clearPort !== undefined) {
-        this.clearSidecarStartConflict(args.session.id, args.sidecarName);
-      }
-      try {
-        const started = await this.startSidecarInternalBody(args);
-        if (started.kind === "noop") return started;
-        // Registered while the lock is held, so any later body sees it. The
-        // wait itself runs outside the lock: it would otherwise serialize
-        // every sidecar start and MCP pre-launch daemon-wide.
-        const { reservedSession, tmuxName } = started.launch;
-        const key = this.sidecarConflictKey(args.session.id, args.sidecarName);
-        const verdict = this.watchSidecarStartup(reservedSession, args.sidecarName, tmuxName);
-        this.sidecarStartupVerdicts.set(key, verdict);
-        const settle = (): void => {
-          if (this.sidecarStartupVerdicts.get(key) === verdict) {
-            this.sidecarStartupVerdicts.delete(key);
-          }
-        };
-        void verdict.then(settle, settle);
-        return { ...started, verdict };
-      } catch (error) {
-        args.operation?.assertActive();
-        if (error instanceof SidecarPortConflictError) {
-          this.recordSidecarStartConflict(
-            args.session.id,
-            args.sidecarName,
-            error.payload.candidates,
-          );
+    const runLocked = () =>
+      this.withSidecarPortLock(async () => {
+        // Mutated only while the lock is held: the only racer is
+        // startMcpSidecars during spawn, and a lost increment there only
+        // delays the terminal event, never a false refusal.
+        if (args.clearPort !== undefined) {
+          this.clearSidecarStartConflict(args.session.id, args.sidecarName);
         }
-        throw error;
-      }
-    }, operation);
+        try {
+          const started = await this.startSidecarInternalBody(args);
+          if (started.kind !== "launched") return started;
+          // Registered while the lock is held, so any later body sees it. The
+          // wait itself runs outside the lock: it would otherwise serialize
+          // every sidecar start and MCP pre-launch daemon-wide.
+          const { reservedSession, tmuxName } = started.launch;
+          const key = this.sidecarConflictKey(args.session.id, args.sidecarName);
+          const verdict = this.watchSidecarStartup(reservedSession, args.sidecarName, tmuxName);
+          this.sidecarStartupVerdicts.set(key, verdict);
+          const settle = (): void => {
+            if (this.sidecarStartupVerdicts.get(key) === verdict) {
+              this.sidecarStartupVerdicts.delete(key);
+            }
+          };
+          void verdict.then(settle, settle);
+          return { ...started, verdict };
+        } catch (error) {
+          args.operation?.assertActive();
+          if (error instanceof SidecarPortConflictError) {
+            this.recordSidecarStartConflict(
+              args.session.id,
+              args.sidecarName,
+              error.payload.candidates,
+            );
+          }
+          throw error;
+        }
+      }, operation);
+
+    let outcome = await runLocked();
+    if (outcome.kind === "stop-command") {
+      // The old instance's stopCommand (up to 30 s) runs outside the daemon-wide
+      // port lock, then the body re-reads the pane state and carries on.
+      await this.runSidecarStopCommand(outcome.owner, args.project, args.sidecarName, args.sidecar);
+      args.afterStopCommand = { wasBlocked: outcome.wasBlocked };
+      outcome = await runLocked();
+    }
+    if (outcome.kind === "stop-command") {
+      throw new Error(`Sidecar "${args.sidecarName}" start asked for its stopCommand twice`);
+    }
 
     if (outcome.kind === "noop") {
       if (!outcome.pending) return outcome.session;
@@ -13406,7 +13441,9 @@ export class SessionService {
     clearPort?: number;
     onStarted?: () => void;
     operation?: RestoreOperationContext;
-  }): Promise<SidecarStartOutcome> {
+    // Set on the run that follows the stopCommand: skip it, keep the first run's block state.
+    afterStopCommand?: { wasBlocked: boolean };
+  }): Promise<SidecarStartBodyResult> {
     const operation = args.operation;
     const wait = <T>(promise: Promise<T>): Promise<T> =>
       operation ? operation.wait(promise) : promise;
@@ -13414,6 +13451,7 @@ export class SessionService {
     args.session = this.pruneLegacySidecarLinks(args.session, new Set([args.sidecarName]));
     const tmuxName = sidecarTmuxSession(args.session.id, args.sidecarName);
     const wasBlocked =
+      args.afterStopCommand?.wasBlocked ??
       this.sidecarEndpoints.get(this.sidecarEndpointKey(args.session.id, args.sidecarName))
         ?.blocked === true;
     this.invalidateSidecarEndpoint(args.session.id, args.sidecarName);
@@ -13482,8 +13520,9 @@ export class SessionService {
         }
       }
       // The old instance started; its stopCommand frees what its pane tree cannot.
-      if (owner) {
-        await this.runSidecarStopCommand(owner, args.project, args.sidecarName, args.sidecar);
+      // Run by the caller outside the port lock, which then runs this body again.
+      if (owner && args.sidecar.stopCommand && !args.afterStopCommand) {
+        return { kind: "stop-command", owner, wasBlocked };
       }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
@@ -13562,12 +13601,10 @@ export class SessionService {
       if (
         owner &&
         args.sidecar.stopCommand &&
-        (identity ||
-          (await this.anySidecarPortBound(
-            Object.values(owner.sidecarPorts?.[args.sidecarName] ?? {}),
-          )))
+        !args.afterStopCommand &&
+        (identity || (await this.ownedSidecarPortBound(owner, args.sidecarName)))
       ) {
-        await this.runSidecarStopCommand(owner, args.project, args.sidecarName, args.sidecar);
+        return { kind: "stop-command", owner, wasBlocked };
       }
       if (owner && identity) {
         const outcome = await reapRecordedIdentity(identity, owner.worktreePath, operation);
@@ -24391,6 +24428,10 @@ export class SessionService {
       });
       return;
     }
+    // The reap pass leaves a workspace alone while its hook runs: the pass would
+    // queue on the workspace lock the hook's caller holds.
+    const workspaceId = workspaceIdOf(owner);
+    this.stopCommandsRunning.set(workspaceId, (this.stopCommandsRunning.get(workspaceId) ?? 0) + 1);
     try {
       const result = await runScriptProcess({
         command: ["sh", "-lc", sidecar.stopCommand],
@@ -24419,6 +24460,10 @@ export class SessionService {
         reason: "spawn",
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      const remaining = (this.stopCommandsRunning.get(workspaceId) ?? 1) - 1;
+      if (remaining > 0) this.stopCommandsRunning.set(workspaceId, remaining);
+      else this.stopCommandsRunning.delete(workspaceId);
     }
   }
 
