@@ -3921,7 +3921,7 @@ test.describe("D7d: Branch name normalization", () => {
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
     await page.getByLabel("branch name").fill("Test 2");
 
-    await expect(page.getByText("will create test-2")).toBeVisible();
+    await expect(page.getByText("will create Test-2", { exact: true })).toBeVisible();
   });
 
   test("existing local branch shows the attach hint", async ({ page }) => {
@@ -4007,7 +4007,7 @@ test.describe("D7d: Branch name normalization", () => {
     await openSpawnModal(page, sessions);
 
     await fillSpawnForm(page, { project: "my-project", prompt: "Spawn without branch" });
-    await page.getByLabel("branch name").fill("!!!");
+    await page.getByLabel("branch name").fill("?*:");
     await page.getByPlaceholder("Prompt...").click();
     await expect(page.getByLabel("branch name")).toHaveValue("");
 
@@ -4029,7 +4029,7 @@ test.describe("D7d: Branch name normalization", () => {
     await page.getByLabel("branch name").fill("feature/X Y Z");
     await page.getByPlaceholder("Prompt...").click();
 
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/x-y-z");
+    await expect(page.getByLabel("branch name")).toHaveValue("feature/X-Y-Z");
   });
 });
 

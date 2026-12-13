@@ -46,6 +46,7 @@ vi.mock("node:fs", () => ({
   }),
   lstatSync: vi.fn(),
   mkdirSync: vi.fn(),
+  readdirSync: vi.fn(),
   readFileSync: vi.fn((path: string) => {
     const value = fsMockState.files.get(path);
     if (value === undefined) {
@@ -86,6 +87,7 @@ import {
   linkSync,
   mkdirSync,
   type PathLike,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -1225,10 +1227,15 @@ describe("hasUnpushedCommits", () => {
 
 describe("git read probes", () => {
   const readOpts = gitProbeOpts("/wt");
+  const readdirMock = vi.mocked(readdirSync);
 
   beforeEach(() => {
     vi.clearAllMocks();
     mockExecFileAsync.mockReset();
+    mockStatSync.mockReset();
+    readdirMock.mockReset().mockImplementation(() => {
+      throw fsError("ENOENT");
+    });
     fsMockState.files.clear();
     timerMockState.sleeps = [];
   });
@@ -1289,6 +1296,7 @@ describe("git read probes", () => {
       status: "known",
       push: pushing ? destination : null,
       upstream: pushing ? null : destination,
+      pushed: null,
     });
     expect(mockExecFileAsync).toHaveBeenLastCalledWith(
       "git",
@@ -1385,6 +1393,122 @@ describe("git read probes", () => {
       accepted ? "git@github.com:acme/api.git" : null,
     );
     expect(mockExecFileAsync).toHaveBeenCalledTimes(accepted ? 3 : 2);
+  });
+
+  it("push evidence: probes reflog, ancestry and push URL in order", async () => {
+    const older = "a".repeat(40);
+    const pushSha = "b".repeat(40);
+    mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
+    mockGitSuccess(
+      "remote.origin.url=git@github.com:acme/api.git\nremote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+    );
+    mockGitSuccess("origin");
+    mockGitSuccess(".git");
+    mockStatSync.mockImplementation((path: string) => {
+      if (path !== "/wt/.git/logs/refs/remotes/origin/feature/issue") throw fsError("ENOENT");
+      return {};
+    });
+    mockGitSuccess(
+      `${older}\torigin/feature/issue@{110}\tfetch origin: fast-forward\n${pushSha}\torigin/feature/issue@{100}\tupdate by push`,
+    );
+    mockGitSuccess(`${pushSha}\tfeature/issue@{95}\tcommit: work`);
+    mockGitSuccess();
+    mockGitSuccess("git@github.com:acme/api.git");
+    const format = "--format=%H%x09%gd%x09%gs";
+
+    await expect(readBranchPushUrl("/wt", "feature/issue")).resolves.toBe(
+      "git@github.com:acme/api.git",
+    );
+    const calls = mockExecFileAsync.mock.calls
+      .slice(2)
+      .map((call) => (call[1] as string[]).join(" "));
+    expect(calls).toEqual([
+      "remote",
+      "rev-parse --git-common-dir",
+      `log -g --date=unix ${format} refs/remotes/origin/feature/issue --`,
+      `log -g --date=unix ${format} refs/heads/feature/issue --`,
+      `merge-base --is-ancestor ${pushSha} refs/heads/feature/issue`,
+      "remote get-url --push --all origin",
+    ]);
+  });
+
+  const evidenceSha = "b".repeat(40);
+  const pushLine = `${evidenceSha}\torigin/feature/issue@{100}\tupdate by push`;
+  const forkLine = `${evidenceSha}\tfork/feature/issue@{100}\tupdate by push`;
+  const branchLine = `${evidenceSha}\tfeature/issue@{95}\tcommit: work`;
+  // origin always proves a push; fork is the second candidate whose probes vary. Only a clean
+  // "does not exist" (ENOENT, rc 1) drops fork; any other outcome withholds ownership.
+  it.each([
+    { name: "a missing fork reflog leaves origin owning", fork: "ENOENT", steps: [], owned: true },
+    {
+      name: "a fork push sha that is not an ancestor leaves origin owning",
+      fork: "ok",
+      steps: [forkLine, ["fail", "not an ancestor", 1]],
+      owned: true,
+    },
+    {
+      name: "a broken fork tracking ref withholds ownership",
+      fork: "ok",
+      steps: [["fail", "bad revision", 128]],
+      owned: false,
+    },
+    {
+      name: "a timed out fork probe withholds ownership",
+      fork: "ok",
+      steps: [["fail", "timed out", 143]],
+      owned: false,
+    },
+    {
+      name: "a failed fork ancestry probe withholds ownership",
+      fork: "ok",
+      steps: [forkLine, ["fail", "bad object", 128]],
+      owned: false,
+    },
+    {
+      name: "an unreadable fork reflog (EACCES) withholds ownership",
+      fork: "EACCES",
+      steps: [],
+      owned: false,
+    },
+    {
+      name: "an unreadable fork reflog (ENOTDIR) withholds ownership",
+      fork: "ENOTDIR",
+      steps: [],
+      owned: false,
+    },
+  ] as Array<{
+    name: string;
+    fork: string;
+    steps: Array<string | [string, string, number]>;
+    owned: boolean;
+  }>)("push evidence: $name", async (case_) => {
+    mockGitSuccess("refs/heads/feature/issue\t\t\t\t");
+    mockGitSuccess(
+      [
+        "remote.origin.url=git@github.com:acme/api.git",
+        "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+        "remote.fork.url=git@github.com:me/api.git",
+        "remote.fork.fetch=+refs/heads/*:refs/remotes/fork/*",
+      ].join("\n"),
+    );
+    mockGitSuccess("origin\nfork");
+    mockGitSuccess(".git");
+    mockStatSync.mockImplementation((path: string) => {
+      if (path.includes("/remotes/fork/") && case_.fork !== "ok") throw fsError(case_.fork);
+      return {};
+    });
+    for (const step of [pushLine, branchLine, "", ...case_.steps]) {
+      if (typeof step === "string") mockGitSuccess(step);
+      else mockGitFailure(step[1], step[2]);
+    }
+    mockGitSuccess("git@github.com:acme/api.git");
+
+    await expect(readBranchDestination("/wt", "feature/issue")).resolves.toEqual({
+      status: "known",
+      push: null,
+      upstream: null,
+      pushed: case_.owned ? { url: "git@github.com:acme/api.git", branch: "feature/issue" } : null,
+    });
   });
 
   it("rejects multiple push URLs and Git failures", async () => {

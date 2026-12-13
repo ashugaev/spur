@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useState, type ReactElement, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SessionDetail } from "@/components/SessionDetail";
+import { requestAnswers } from "@/lib/request-answers";
 import type { SpurSessionView } from "@/lib/types";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
 
@@ -4015,6 +4016,10 @@ describe("SessionDetail voice input", () => {
   });
 
   describe("needs input request", () => {
+    let requestGeneration = 0;
+    beforeEach(() => {
+      question.id = `q-detail-${++requestGeneration}`;
+    });
     const question = {
       kind: "question" as const,
       id: "q-1",
@@ -4034,7 +4039,7 @@ describe("SessionDetail voice input", () => {
       current: 1,
     };
 
-    function mockRequestFetch(answerStatus: number) {
+    function mockRequestFetch(answerStatus: number, answerResponse?: Promise<Response>) {
       const posts: Array<{ url: string; body: unknown }> = [];
       vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
         const url = typeof input === "string" ? input : input.url;
@@ -4054,6 +4059,7 @@ describe("SessionDetail voice input", () => {
         }
         if (url === "/api/sessions/api-a1/answer" && init?.method === "POST") {
           posts.push({ url, body: JSON.parse(String(init.body)) });
+          if (answerResponse) return answerResponse;
           return new Response(
             JSON.stringify(
               answerStatus === 200 ? { ok: true } : { error: "Question already answered" },
@@ -4097,7 +4103,7 @@ describe("SessionDetail voice input", () => {
         expect(posts).toEqual([
           {
             url: "/api/sessions/api-a1/answer",
-            body: { requestId: "q-1", questionIndex: 1, value: "utc" },
+            body: { requestId: question.id, questionIndex: 1, value: "utc" },
           },
         ]),
       );
@@ -4118,11 +4124,41 @@ describe("SessionDetail voice input", () => {
         expect(posts).toEqual([
           {
             url: "/api/sessions/api-a1/answer",
-            body: { requestId: "q-1", questionIndex: 1, text: "Use the account zone" },
+            body: { requestId: question.id, questionIndex: 1, text: "Use the account zone" },
           },
         ]),
       );
       await waitFor(() => expect(textarea).toHaveValue(""));
+    });
+
+    it("composer preserves its draft when a newer read confirms a different answer before POST disconnects", async () => {
+      let reject!: (error: Error) => void;
+      const response = new Promise<Response>((_resolve, fail) => {
+        reject = fail;
+      });
+      const posts = mockRequestFetch(200, response);
+      render(<SessionDetail sessionId="api-a1" />);
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(textarea, { target: { value: "My unconfirmed draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+      await waitFor(() => expect(posts).toHaveLength(1));
+      act(() =>
+        requestAnswers.observe(
+          sessionFixture({
+            request: {
+              ...question,
+              answers: [...question.answers, { kind: "option", value: "utc" }],
+              current: 2,
+            },
+          }),
+        ),
+      );
+      await act(async () => {
+        reject(new TypeError("Late POST disconnect"));
+      });
+      expect(textarea).toHaveValue("My unconfirmed draft");
+      expect(screen.queryByText("Answers sent:")).not.toBeInTheDocument();
+      expect(posts).toHaveLength(1);
     });
 
     it("composer keeps the text and sends nothing when the question was answered meanwhile", async () => {

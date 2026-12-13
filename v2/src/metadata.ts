@@ -562,9 +562,19 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   const choice = value as Partial<TelegramChoice>;
   const purpose = (value as Record<string, unknown>).interfaceConsent;
   const menu = (value as Record<string, unknown>).menu;
-  const bindings = [purpose, choice.requestId, menu].filter((entry) => entry !== undefined);
+  const voice = (value as Record<string, unknown>).voiceRetry;
+  const bindings = [purpose, choice.requestId, menu, voice].filter((entry) => entry !== undefined);
   return (
     bindings.length <= 1 &&
+    (voice === undefined ||
+      (isRecord(voice) &&
+        (voice.stage === "download" || voice.stage === "transcription") &&
+        typeof voice.fileId === "string" &&
+        voice.fileId.length > 0 &&
+        typeof voice.messageId === "number" &&
+        Number.isSafeInteger(voice.messageId) &&
+        (voice.fileSize === undefined ||
+          (typeof voice.fileSize === "number" && Number.isSafeInteger(voice.fileSize))))) &&
     (choice.requestId === undefined
       ? choice.questionIndex === undefined
       : typeof choice.requestId === "string" &&
@@ -1601,6 +1611,11 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     receipt.movedTodoItems >= 0
       ? { handoffIdempotency: receipt }
       : {};
+  const handoffSourceId =
+    typeof normalizedSession.handoffSourceId === "string" &&
+    normalizedSession.handoffSourceId.length > 0
+      ? { handoffSourceId: normalizedSession.handoffSourceId }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
@@ -1665,6 +1680,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     project: normalizedSession.project,
     ...triggerBirth,
     ...handoffIdempotency,
+    ...handoffSourceId,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself

@@ -103,6 +103,7 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
+  overdueLaunchHoldMinutes,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
@@ -191,6 +192,7 @@ import {
   type ServiceInstanceView,
   type SessionListItemView,
   type SessionView,
+  type SidecarStartView,
   type SidecarStopView,
   type SharedMemoryEntryResponse,
   type SharedMemoryListResponse,
@@ -439,10 +441,14 @@ function submitHoldLine(session: SessionView): string | undefined {
   if (!heldAt) {
     return undefined;
   }
+  const overdueMinutes =
+    session.state === "needs_input" ? overdueLaunchHoldMinutes(session, Date.now()) : undefined;
   const hold =
     session.queuedMessageTyped?.typedAt === heldAt
       ? `Held behind an unconfirmed message typed at ${heldAt}`
-      : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+      : overdueMinutes !== undefined
+        ? `Held behind the unconfirmed launch prompt sent at ${heldAt}, unconfirmed for ${overdueMinutes} min; the session shows needs_input`
+        : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
   return session.runtimeAlive
     ? `${hold}; press Submit prompt in the web view to submit it.`
     : `${hold}.`;
@@ -1575,6 +1581,18 @@ function renderSidecarSweepResult(result: SidecarSweepResult): string {
 // Test-only: exercises the sweep summary's status/survivors formatting
 // without spinning up a live CLI command or the daemon route it calls.
 export const _renderSidecarSweepResultForTests = renderSidecarSweepResult;
+
+// `sidecar start`'s success text; a rejected session spur.yaml adds a second line.
+function renderSidecarStartMessage(name: string, session: SidecarStartView): string {
+  const started = `Started sidecar ${name} for ${session.id}.`;
+  const { configRejected } = session;
+  return configRejected
+    ? `${started}\nConfig ${configRejected.path}: ${configRejected.error}. Daemon project config is in effect.`
+    : started;
+}
+
+// Test-only: exercises the start message without a live CLI command or the daemon route it calls.
+export const _renderSidecarStartMessageForTests = renderSidecarStartMessage;
 
 // `sidecar stop`'s success line, per real outcome — never claims a reap that
 // did not happen (`sidecarStop.outcome`, session-service.ts's stopSidecar).
@@ -5888,13 +5906,13 @@ export function createProgram(cliEntrypoint: string): Command {
         json: Boolean(options.json),
         label: "starting sidecar",
         action: () =>
-          postJson<SessionView>(
+          postJson<SidecarStartView>(
             cliEntrypoint,
             `/sessions/${options.session as string}/sidecars/${options.name as string}/start`,
             startSidecarRequest(clearPort),
             configPath,
           ),
-        success: (session) => `Started sidecar ${options.name as string} for ${session.id}.`,
+        success: (session) => renderSidecarStartMessage(options.name as string, session),
         render: renderSessionCard,
       });
     });

@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
+import { useRequestAnswers } from "@/hooks/useRequestAnswers";
+import { requestAnswers } from "@/lib/request-answers";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { ChatIcon } from "@/components/icons/ChatIcon";
@@ -62,6 +64,8 @@ function NeedsInputIndicator({
   session: DashboardSession;
   onOpen?: (session: DashboardSession) => void;
 }) {
+  useRequestAnswers();
+  if (requestAnswers.consumed(session)) return null;
   const label = needsInputLabel(session.request);
   if (!session.request || !onOpen) {
     return (

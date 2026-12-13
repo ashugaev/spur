@@ -51,7 +51,10 @@ import type * as startupModule from "../../src/sidecars/startup.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
 import type { ProcSnapshot } from "../../src/sidecars/reap.js";
 import type { ListenerSnapshot } from "../../src/port-probe.js";
-import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
+import type {
+  RestoreOperationContext,
+  SessionLifecycleRegister,
+} from "../../src/session-lifecycle.js";
 import type {
   ServiceInstanceRecord,
   SessionRecord,
@@ -299,6 +302,7 @@ const sendMenuSelectionKeysMock: Mock = vi.fn();
 const inspectMissedPasteMock: Mock = vi.fn();
 const setTmuxSocketNameMock: Mock = vi.fn();
 const tmuxPaneDeadMock: Mock = vi.fn();
+const tmuxPaneDeadStatusMock: Mock = vi.fn();
 const tmuxSessionExistsMock: Mock = vi.fn();
 // Default implementations delegate to tmuxSessionExistsMock/tmuxPaneDeadMock
 // so every existing call site that drives readRuntimeSnapshot's behavior
@@ -466,7 +470,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
       pools: accounts().length
         ? {
             claude: {
-              defaultAccountId: accounts()[0]!.id,
+              defaultAccountId: requireFixtureValue(accounts()[0]).id,
               defaultGeneration: 0,
               autoRotate: false,
             },
@@ -1119,6 +1123,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     sendMenuSelectionKeys: sendMenuSelectionKeysMock,
     inspectMissedPaste: inspectMissedPasteMock,
     tmuxPaneDead: tmuxPaneDeadMock,
+    tmuxPaneDeadStatus: tmuxPaneDeadStatusMock,
     tmuxSessionExists: tmuxSessionExistsMock,
     waitForTmuxReady: waitForTmuxReadyMock,
   };
@@ -1380,6 +1385,11 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
+export function requireFixtureValue<T>(value: T): NonNullable<T> {
+  if (value === null || value === undefined) throw new Error("Missing fixture value");
+  return value;
+}
+
 let normalizeSessionPrBinding: typeof sessionPrModule.normalizeSessionPrBinding;
 
 function createSessionStore(...initial: SessionRecord[]) {
@@ -1530,7 +1540,11 @@ type SessionServiceInternals = {
     windowMs: number,
   ): Promise<{ found: boolean; lastScannedFile: string | null }>;
   paneGenerationMatches(session: SessionRecord, expected: unknown): Promise<boolean>;
-  retainLaunchedError(session: SessionRecord, error: unknown): Promise<SessionRecord>;
+  retainLaunchedError(
+    session: SessionRecord,
+    error: unknown,
+    operation?: RestoreOperationContext,
+  ): Promise<SessionRecord>;
   sendAgentMessage(
     session: Pick<
       SessionRecord,
@@ -1605,8 +1619,14 @@ type SessionServiceInternals = {
     processAlive: boolean;
     tmuxActivityAt?: Date | null;
     probeUnresponsive: boolean;
+    probeTimedOut?: boolean;
     diagnostic?: string;
   }>;
+  readReportingPaneState(
+    tmuxSession: string,
+    session?: SessionRecord,
+    readExists?: () => Promise<boolean>,
+  ): Promise<{ exists: boolean; paneDead: boolean; diagnostic?: string }>;
   runAttentionMonitor(baseline: boolean): Promise<void>;
   pollAttentionStates(baseline: boolean): Promise<void>;
   attentionMonitorRunning: boolean;
@@ -2100,6 +2120,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   sendMenuSelectionKeysMock.mockReset().mockResolvedValue(undefined);
   inspectMissedPasteMock.mockReset().mockResolvedValue(null);
   tmuxPaneDeadMock.mockReset().mockResolvedValue(false);
+  tmuxPaneDeadStatusMock.mockReset().mockResolvedValue(null);
   tmuxSessionExistsMock.mockReset().mockResolvedValue(true);
   getTmuxSessionPresenceMock.mockReset().mockImplementation(async (name, options) => ({
     present: await (options ? tmuxSessionExistsMock(name, options) : tmuxSessionExistsMock(name)),
@@ -2463,6 +2484,7 @@ export {
   sendMenuSelectionKeysMock,
   inspectMissedPasteMock,
   tmuxPaneDeadMock,
+  tmuxPaneDeadStatusMock,
   tmuxSessionExistsMock,
   getTmuxSessionPresenceMock,
   getTmuxPanePresenceMock,

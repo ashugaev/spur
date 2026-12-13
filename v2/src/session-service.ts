@@ -300,6 +300,7 @@ import {
   logSpurEvent,
   logSpurEventUncollapsed,
   logUserInputEvent,
+  SIDECAR_EXITED_EVENT,
   sessionEventLogPath,
   type SpurLogEntry,
   type UserInputKind,
@@ -426,6 +427,7 @@ import {
   sendMessageToTmux,
   sendSensitiveMessageToTmux,
   tmuxPaneDead,
+  tmuxPaneDeadStatus,
   tmuxSessionExists,
   waitForTmuxReady,
   inspectMissedPaste,
@@ -671,6 +673,7 @@ import {
   type TelegramSourceConfig,
   type TelegramSpawnOrigin,
   TELEGRAM_CHOICE_CALLBACK_PREFIX,
+  TELEGRAM_CHOICE_TTL_MS,
   TELEGRAM_MESSAGE_EVENT,
   type SharedMemoryEntryResponse,
   type SharedMemoryListResponse,
@@ -699,6 +702,7 @@ import {
   type SessionDeskMember,
   type SessionView,
   type SessionListView,
+  type SidecarStartView,
   type SidecarStopReport,
   type SidecarStopView,
   type SessionListItemView,
@@ -937,12 +941,16 @@ function viewRuntimeAlive(
 
 // An error state reports recorded evidence, not a last known state.
 function runtimeProbeStaleView(
+  session: SessionRecord,
   classified: Pick<SessionStateResult, "runtimeProbeStreak" | "state">,
 ): {
   runtimeProbeStale?: RuntimeProbeStale;
 } {
   const streak = classified.runtimeProbeStreak;
-  return streak && classified.state !== "error"
+  return streak &&
+    isLiveSessionStatus(session.status) &&
+    !hasRetainedSessionError(session) &&
+    classified.state !== "error"
     ? {
         runtimeProbeStale: {
           since: new Date(streak.since).toISOString(),
@@ -1049,7 +1057,43 @@ const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
 // Retry/Dismiss instead of holding the queue: over 2x the 300s ack window.
+// A launch prompt hold past it is never released: the session shows
+// needs_input instead (overdueLaunchHoldMinutes).
 export const SUBMIT_HOLD_CEILING_MS = 10 * 60_000;
+
+// Whole minutes a launch hold (no typed marker for it) has stood, once it is
+// at or past SUBMIT_HOLD_CEILING_MS; undefined otherwise.
+export function overdueLaunchHoldMinutes(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "queuedMessageTyped">,
+  nowMs: number,
+): number | undefined {
+  const holdAt = session.submitUnconfirmedAt;
+  if (!holdAt || session.queuedMessageTyped?.typedAt === holdAt) return undefined;
+  const ageMs = nowMs - Date.parse(holdAt);
+  return ageMs >= SUBMIT_HOLD_CEILING_MS ? Math.floor(ageMs / 60_000) : undefined;
+}
+
+// Whole minutes of the forced launch-hold needs_input: status-sourced, no request,
+// no native dialog. A real agent prompt on the same hold is not this alert.
+function launchHoldAttentionMinutes(
+  view: Pick<
+    SessionView,
+    | "state"
+    | "stateSource"
+    | "request"
+    | "nativePrompt"
+    | "submitUnconfirmedAt"
+    | "queuedMessageTyped"
+  >,
+  nowMs: number,
+): number | undefined {
+  return view.state === "needs_input" &&
+    view.stateSource === "status" &&
+    !view.request &&
+    !view.nativePrompt
+    ? overdueLaunchHoldMinutes(view, nowMs)
+    : undefined;
+}
 const RESTORE_WARMUP_MS = 30_000;
 const RESTORE_SETTLE_MS = 2_000;
 const USAGE_LIMIT_MENU_CONFIRM_COOLDOWN_MS = 10_000;
@@ -1903,6 +1947,7 @@ type PreparedHandoff = {
     closeoutOwnerTransfer: boolean;
     validatedLaunchSelection: AgentLaunchSelection;
     receiptToken: symbol;
+    handoffSourceId: string;
     inheritedTodo?: HandoffTodoItem[];
   };
 };
@@ -2416,11 +2461,21 @@ function tryRealpath(path: string): string {
   }
 }
 
+// A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
+// quoted value. A key path leads the message, followed by a space or ": ":
+// lowercase-initial identifier characters, dots, dashes and numeric brackets only.
+function rejectionReason(message: string): string {
+  if (message.startsWith("invalid YAML")) return message;
+  const field = /^([a-z][\w-]*(?:\.[\w-]+|\[\d+\])*)(?: |: )/.exec(message)?.[1];
+  return field ? `${field} is invalid` : "config is invalid";
+}
+
 // Cache stamp for a config file: mtime alone can repeat when two writes land
 // inside the filesystem's mtime resolution, so size rides along. Any stat
 // failure (unlinked mid-call, EACCES, a flaky network mount) yields no stamp
 // rather than throwing — callers on the 2s dashboard tick must not abort a
 // whole cycle over one unreadable file.
+
 function tryConfigStamp(path: string): string | undefined {
   try {
     const stats = statSync(path);
@@ -2796,8 +2851,6 @@ function isFresh(timestamp: Date, thresholdMs: number): boolean {
   return Date.now() - timestamp.getTime() <= thresholdMs;
 }
 
-/** Plain agent `--button` offers. */
-const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Request-bound offers: declared question, Claude menu, interface approval. */
 const TELEGRAM_REQUEST_CHOICE_TTL_MS = 24 * 60 * 60_000;
 const MAX_SOURCE_REPLY_IMAGES = 4;
@@ -3838,6 +3891,8 @@ interface SessionSpawnOptions {
   receiptToken?: symbol;
   /** Handoff only: source ToDo items written into the successor ledger before launch. */
   inheritedTodo?: HandoffTodoItem[];
+  /** Handoff only: the source session, recorded on the placeholder. */
+  handoffSourceId?: string;
   /** HTTP accepts a spawning identity when admission must wait. */
   acceptQueued?: boolean;
   /** Set by source adapters, never from the HTTP body. */
@@ -4038,9 +4093,9 @@ function resolveHandoffSpawnRequest(
 }
 
 // An explicit, user-typed branch that already satisfies branchNaming is kept
-// verbatim (only trimmed) so strict, case-sensitive schemes like "^[A-Z]+-[0-9]+$"
-// survive. Otherwise fall back to slugifying; the later assertBranchNameMatches
-// still rejects input that does not match after normalization.
+// verbatim (only trimmed). Otherwise normalizeBranchName replaces only what git
+// rejects; the later assertBranchNameMatches still rejects input that does not
+// match after normalization.
 function resolveExplicitBranch(
   requestBranch: string,
   branchNaming: ProjectBranchNamingConfig | undefined,
@@ -4048,6 +4103,19 @@ function resolveExplicitBranch(
   const trimmed = requestBranch.trim();
   if (branchNaming && matchesBranchNaming(trimmed, branchNaming)) return trimmed;
   return normalizeBranchName(trimmed) || undefined;
+}
+
+// Resolve request.branch once at the spawn boundary so workspace reuse,
+// preflight gates and branch resolution all see the cleaned value; a branch
+// that cleans to empty is dropped and behaves like an omitted one.
+function withResolvedExplicitBranch(
+  request: SpawnSessionRequest,
+  branchNaming: ProjectBranchNamingConfig | undefined,
+): SpawnSessionRequest {
+  if (!request.branch) return request;
+  const { branch: requestBranch, ...rest } = request;
+  const branch = resolveExplicitBranch(requestBranch, branchNaming);
+  return branch ? { ...rest, branch } : rest;
 }
 
 async function resolveQuotaFallbackBranch(
@@ -4382,6 +4450,10 @@ export class SessionService {
     { rateLimitedAt: string; unavailableTicks: number }
   >();
   private readonly attentionStates = new Map<string, AttentionEdge>();
+  // submitUnconfirmedAt of the launch hold already alerted, per session. A
+  // working tick drops the attention edge, so the edge alone would alert the
+  // same hold again when the session returns to needs_input.
+  private readonly launchHoldAlerted = new Map<string, string>();
   private readonly lastObservedRunStates = new Map<string, SessionState>();
   // Last live (scanPane:true) pane-scan confirmation of an active codex MCP
   // permission dialog, keyed by session id, value = expiry epoch ms. Lets the
@@ -4571,7 +4643,7 @@ export class SessionService {
   // tryConfigStamp), pruned against the included id set in runDashboardCacheTick.
   private readonly sessionProjectCache = new Map<
     string,
-    { configPath: string; stamp: string; project: ProjectConfig | undefined }
+    { configPath: string; stamp: string; project: ProjectConfig | undefined; error?: string }
   >();
   private readonly restoreWarmupUntil = new Map<string, number>();
   // Throttles session.sidecar.age_warning to once per sidecar per
@@ -4780,6 +4852,10 @@ export class SessionService {
   // identity, unrelated to which OTHER session was holding a port it was
   // waiting on.
   private readonly sidecarStartNoopIdentity = new Map<string, { pid: number; starttime: number }>();
+  // Pane identity whose death session.sidecar.exited already logged, per viewing
+  // session. In memory only: a pane still dead after a daemon restart logs once more.
+  // Keyed sidecarConflictKey(viewerId, name).
+  private readonly sidecarExitLogged = new Map<string, { pid: number; starttime: number }>();
   // Test-only (spur#859 B4): a fixture asserting "no leaked sidecar
   // process trees" over the real HTTP /sidecars/sweep route would
   // otherwise scan the real host process table — on a host with even one
@@ -5536,14 +5612,17 @@ export class SessionService {
           const result = await this.withWorkspaceLifecycleLocks(candidate.id, async () => {
             const tmuxName = await this.memoryShedSidecarTarget(candidate.id, name);
             if (!tmuxName || !liveTmux.has(tmuxName)) return null;
+            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
+            const latestProject = this.resolveProjectForSession(latest);
+            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
+            // Block the endpoint before the kill, like every other deliberate kill:
+            // the dead pane must not read as a late exit.
+            this.invalidateSidecarEndpoint(ownerId, name);
             const stopped = await killTmuxSessionTree(tmuxName);
             // Drop the owner's sidecarProcs entry the same way every other
             // sidecar kill site does — otherwise its dead pane's pgid stays
             // "live" to buildSidecarClaims/findLeakedSidecarTrees until the
             // sidecar restarts, masking the orphan from the sweep and doctor.
-            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
-            const latestProject = this.resolveProjectForSession(latest);
-            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
             this.clearSidecarProcEntry(ownerId, name);
             return {
               attempted: true,
@@ -9816,9 +9895,22 @@ export class SessionService {
           if (!attention) {
             continue;
           }
-          const edge: AttentionEdge = `${attention}:${view.request?.id ?? ""}`;
+          // The launch-hold alert has its own edge, so a real needs_input on the
+          // same session is never read as a continuation of it. The map covers
+          // the working tick that drops the edge mid-hold.
+          const launchHoldAt =
+            launchHoldAttentionMinutes(view, Date.now()) !== undefined
+              ? view.submitUnconfirmedAt
+              : undefined;
+          const edge: AttentionEdge =
+            launchHoldAt !== undefined
+              ? `${attention}:launch-hold:${launchHoldAt}`
+              : `${attention}:${view.request?.id ?? ""}`;
           nextStates.set(view.id, edge);
-          if (!baseline && this.attentionStates.get(view.id) !== edge) {
+          const holdAlreadyAlerted =
+            launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
+          if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
+          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
             await this.notifyAttention(view, attention);
           } else if (view.request?.kind === "question") {
             // Baseline too: a question not yet posted (restart, crash between
@@ -9890,6 +9982,9 @@ export class SessionService {
     for (const sessionId of this.scheduledWakeClaims.keys()) {
       if (!liveIds.has(sessionId)) this.scheduledWakeClaims.delete(sessionId);
     }
+    for (const sessionId of this.launchHoldAlerted.keys()) {
+      if (!liveIds.has(sessionId)) this.launchHoldAlerted.delete(sessionId);
+    }
     for (const sessionId of this.scheduledWakeLastFailure.keys()) {
       if (!liveIds.has(sessionId)) this.scheduledWakeLastFailure.delete(sessionId);
     }
@@ -9932,6 +10027,10 @@ export class SessionService {
     for (const key of this.sidecarStartNoopIdentity.keys()) {
       const sessionId = key.split("\0")[0] ?? key;
       if (!liveIds.has(sessionId)) this.sidecarStartNoopIdentity.delete(key);
+    }
+    for (const key of this.sidecarExitLogged.keys()) {
+      const sessionId = key.split("\0")[0] ?? key;
+      if (!liveIds.has(sessionId)) this.sidecarExitLogged.delete(key);
     }
     for (const sessionId of this.codexMcpDialogOverrides.keys()) {
       if (!liveIds.has(sessionId)) {
@@ -10991,10 +11090,14 @@ export class SessionService {
       | "project"
       | "stateSource"
       | "request"
+      | "nativePrompt"
+      | "submitUnconfirmedAt"
+      | "queuedMessageTyped"
     >,
     attention: AttentionState,
   ): Promise<void> {
     const summary = session.slots?.title ? `${session.slots.title}\n` : "";
+    const launchHoldMinutes = launchHoldAttentionMinutes(session, Date.now());
     const title =
       attention === "error"
         ? `Spur error [${session.id}]`
@@ -11006,7 +11109,9 @@ export class SessionService {
         ? `${summary}${session.error ?? "Session errored."}\nRun \`spur list\` for details.`
         : attention === "rate_limited"
           ? `${summary}Agent hit a rate or usage limit.\nRun \`spur list\` for details.`
-          : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
+          : launchHoldMinutes !== undefined
+            ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
+            : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
     await sendDesktopNotification({
       title,
       message,
@@ -12201,15 +12306,24 @@ export class SessionService {
   private resolveProjectForSession(
     session: Pick<SessionRecord, "id" | "project" | "worktreePath">,
   ): ProjectConfig | undefined {
+    return this.resolveSessionProject(session).project;
+  }
+
+  // `rejected` is set when the session's own spur.yaml exists but yields no project,
+  // so the daemon project config is the one in effect.
+  private resolveSessionProject(session: Pick<SessionRecord, "id" | "project" | "worktreePath">): {
+    project: ProjectConfig | undefined;
+    rejected?: { path: string; error: string };
+  } {
     if (session.project === SHEPHERD_PROJECT_ID) {
-      return buildShepherdProject(this.config.dataDir);
+      return { project: buildShepherdProject(this.config.dataDir) };
     }
     const pageId = parsePageProjectId(session.project);
     if (pageId !== null) {
       try {
-        return buildPageProject(this.config.dataDir, pageId);
+        return { project: buildPageProject(this.config.dataDir, pageId) };
       } catch {
-        return undefined;
+        return { project: undefined };
       }
     }
     const daemonProject = this.config.projects[session.project];
@@ -12222,7 +12336,7 @@ export class SessionService {
       : undefined;
     if (!projectConfigPath) {
       this.sessionProjectCache.delete(session.id);
-      return daemonProject;
+      return { project: daemonProject };
     }
 
     // No stamp means the file went unreadable between the lookup and the stat.
@@ -12236,16 +12350,27 @@ export class SessionService {
       cached.configPath === projectConfigPath &&
       cached.stamp === stamp
     ) {
-      return cached.project ?? daemonProject;
+      return {
+        project: cached.project ?? daemonProject,
+        ...(cached.error !== undefined
+          ? { rejected: { path: projectConfigPath, error: cached.error } }
+          : {}),
+      };
     }
 
     let localProject: ProjectConfig | undefined;
+    let rejectedError: string | undefined;
     try {
-      localProject = loadProjectConfig(projectConfigPath, this.config).projects[session.project];
+      localProject = loadProjectConfig(projectConfigPath, this.config, { sessionScoped: true })
+        .projects[session.project];
+      if (!localProject) {
+        rejectedError = `does not define projects.${session.project}`;
+      }
     } catch (error) {
       // Logged only on a cache miss, so a permanently broken config warns once
       // per (session, config stamp) instead of once per tick.
       const message = error instanceof Error ? error.message : String(error);
+      rejectedError = rejectionReason(message);
       this.logEvent("session.project_config.local.failed", {
         level: "warn",
         sessionId: session.id,
@@ -12258,10 +12383,16 @@ export class SessionService {
         configPath: projectConfigPath,
         stamp,
         project: localProject,
+        ...(rejectedError !== undefined ? { error: rejectedError } : {}),
       });
     }
 
-    return localProject ?? daemonProject;
+    return {
+      project: localProject ?? daemonProject,
+      ...(rejectedError !== undefined
+        ? { rejected: { path: projectConfigPath, error: rejectedError } }
+        : {}),
+    };
   }
 
   private sidecarConflictKey(sessionId: string, sidecarName: string): string {
@@ -13111,6 +13242,8 @@ export class SessionService {
   }
   private async startSidecarInternal(args: {
     session: SessionRecord;
+    // The session that asked for the start, when it is not the owner record.
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13137,6 +13270,7 @@ export class SessionService {
 
   private async startSidecarInternalLocked(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13220,6 +13354,7 @@ export class SessionService {
 
   private async startSidecarInternalBody(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13234,6 +13369,9 @@ export class SessionService {
     operation?.assertActive();
     args.session = this.pruneLegacySidecarLinks(args.session, new Set([args.sidecarName]));
     const tmuxName = sidecarTmuxSession(args.session.id, args.sidecarName);
+    const wasBlocked =
+      this.sidecarEndpoints.get(this.sidecarEndpointKey(args.session.id, args.sidecarName))
+        ?.blocked === true;
     this.invalidateSidecarEndpoint(args.session.id, args.sidecarName);
     // Presence AND unresponsiveness off one read each: a timeout-killed probe
     // reports "absent"/"dead", and acting on that reaps a healthy sidecar.
@@ -13252,12 +13390,21 @@ export class SessionService {
     const ProbeError = incompleteLaunch
       ? SidecarLaunchIncompleteError
       : SidecarProbeUnresponsiveError;
+    // An unreadable probe proved nothing about the pane: give the endpoint back so a
+    // later death still logs. A start that found it blocked, or an incomplete launch,
+    // keeps it blocked.
+    const refuseUnreadable = (what: string): never => {
+      if (!wasBlocked && !incompleteLaunch) {
+        this.allowSidecarEndpoint(args.session.id, args.sidecarName);
+      }
+      throw new ProbeError(
+        `Sidecar ${args.sidecarName} ${what} is unreadable (tmux did not answer); retry shortly`,
+      );
+    };
     // Unconditional: reapSidecarByName kills by tmux name, destructive with
     // or without a recorded identity.
     if (panePresence?.unresponsive || panePresence?.diagnostic) {
-      throw new ProbeError(
-        `Sidecar ${args.sidecarName} pane state is unreadable (tmux did not answer); retry shortly`,
-      );
+      refuseUnreadable("pane state");
     }
     const paneDead = panePresence?.dead ?? false;
     if (alive && !paneDead) {
@@ -13269,6 +13416,27 @@ export class SessionService {
       return this.sidecarNoopOutcome(args.session, args.sidecarName);
     }
     if (paneDead) {
+      // A pane that died before any tick saw it: this start is the only observer.
+      const deadIdentity = owner?.sidecarProcs?.[args.sidecarName];
+      if (deadIdentity) {
+        // Every live desk member showing a shared sidecar would log this death on a tick.
+        const viewerIds = new Set([args.callerId ?? args.session.id]);
+        if (!args.sidecar.mcp) {
+          for (const member of this.listDeskSessions(args.session)) {
+            const names = sessionSidecarNames(member, this.resolveProjectForSession(member));
+            if (names.includes(args.sidecarName)) viewerIds.add(member.id);
+          }
+        }
+        for (const viewerId of viewerIds) {
+          await this.observeSidecarExit(
+            viewerId,
+            args.session.id,
+            args.sidecarName,
+            deadIdentity,
+            () => wasBlocked,
+          );
+        }
+      }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
       this.clearSidecarProcEntry(args.session.id, args.sidecarName);
@@ -13283,9 +13451,7 @@ export class SessionService {
       // An unreadable probe cannot reclaim a recorded process or an
       // interrupted launch whose identity was never captured.
       if ((presence.unresponsive || presence.diagnostic) && (identity || incompleteLaunch)) {
-        throw new ProbeError(
-          `Sidecar ${args.sidecarName} tmux state is unreadable (tmux did not answer); retry shortly`,
-        );
+        refuseUnreadable("tmux state");
       }
       // Own-identity no-op: the tmux supervisor is gone, but the recorded
       // process is still the exact one genuinely serving the recorded
@@ -13881,6 +14047,61 @@ export class SessionService {
     );
   }
 
+  // Logs one session.sidecar.exited per viewing session and pane identity for a dead
+  // pane nobody ended on purpose. `isBlocked` is read after the status await, in the
+  // same synchronous block as every other check.
+  private async observeSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+    isBlocked: () => boolean,
+  ): Promise<void> {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    const exitStatus = await tmuxPaneDeadStatus(sidecarTmuxSession(ownerId, name));
+    this.logSidecarExit(viewerId, ownerId, name, identity, isBlocked(), exitStatus);
+  }
+
+  private sidecarExitAlreadyLogged(
+    viewerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+  ): boolean {
+    const logged = this.sidecarExitLogged.get(this.sidecarConflictKey(viewerId, name));
+    return logged?.pid === identity.pid && logged.starttime === identity.starttime;
+  }
+
+  private logSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+    blocked: boolean,
+    exitStatus: number | null,
+  ): void {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    if (this.deliveryStopped || blocked) return;
+    const viewer = readSession(this.config.dataDir, viewerId);
+    if (!viewer || isTerminalSessionStatus(viewer.status)) return;
+    const owner = readSession(this.config.dataDir, ownerId);
+    const recorded = owner?.sidecarProcs?.[name];
+    if (recorded?.pid !== identity.pid || recorded.starttime !== identity.starttime) return;
+    this.sidecarExitLogged.set(this.sidecarConflictKey(viewerId, name), {
+      pid: identity.pid,
+      starttime: identity.starttime,
+    });
+    this.logEvent(SIDECAR_EXITED_EVENT, {
+      level: "info",
+      sessionId: viewerId,
+      projectId: viewer.project,
+      message:
+        exitStatus === null
+          ? `Sidecar ${name} exited`
+          : `Sidecar ${name} exited with status ${exitStatus}`,
+      details: { sidecarName: name, tmuxSession: sidecarTmuxSession(ownerId, name), exitStatus },
+    });
+  }
+
   private async sidecarViews(
     session: SessionRecord,
     project: ProjectConfig | undefined,
@@ -13951,6 +14172,16 @@ export class SessionService {
       };
       this.sidecarViewObservationRevisions.set(view, observation.revision);
       views.push(view);
+      if (paneDead && sidecar && identity) {
+        await this.observeSidecarExit(
+          session.id,
+          owner.id,
+          name,
+          identity,
+          () =>
+            this.sidecarEndpoints.get(this.sidecarEndpointKey(owner.id, name))?.blocked === true,
+        );
+      }
       if (
         this.deliveryStopped ||
         !sidecar ||
@@ -14162,6 +14393,7 @@ export class SessionService {
       }
       const updated = await this.startSidecarInternal({
         session: owner,
+        callerId: currentSession.id,
         project: args.project,
         sidecarName,
         sidecar,
@@ -15244,6 +15476,7 @@ export class SessionService {
 
   async restoreRebootedSessions(drifted: { id: string; project: string }[]): Promise<void> {
     for (const [index, { id, project }] of drifted.entries()) {
+      if (this.isDeliveryStopped()) break;
       const projectConfig = this.config.projects[project];
       if (projectConfig?.restoreAfterReboot !== true) continue;
       const memory = readHostMemory();
@@ -15267,10 +15500,12 @@ export class SessionService {
       }
       try {
         await this.restore(id);
+        if (this.isDeliveryStopped()) break;
         if (memory !== null) {
           await sleep(RESTORE_SETTLE_MS);
         }
       } catch (error) {
+        if (this.isDeliveryStopped()) break;
         const message = error instanceof Error ? error.message : String(error);
         this.logEvent("session.reboot.restore.failed", {
           level: "warn",
@@ -15333,10 +15568,12 @@ export class SessionService {
           if (persisted.status === "missing") continue;
         }
         drifted += 1;
+        // A never-launched handoff successor is not restored: the source still owns the items.
         if (
-          reconciled.session.status === "stopped" ||
-          (reconciled.session.errorSource === "inferred_runtime_exit" &&
-            !reconciled.session.serverErrorAt)
+          (reconciled.session.status === "stopped" ||
+            (reconciled.session.errorSource === "inferred_runtime_exit" &&
+              !reconciled.session.serverErrorAt)) &&
+          !(this.isUnlaunchedSpawn(current) && current.handoffSourceId !== undefined)
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
         }
@@ -15879,6 +16116,8 @@ export class SessionService {
   //   miss for the same text releases the hold (session.submit.released). A
   //   typed hold older than SUBMIT_HOLD_CEILING_MS with the agent waiting
   //   releases at once, without a re-queue.
+  //   A launch hold is never released here; the classifier raises needs_input
+  //   once it is past the ceiling.
   private async settleSubmitHold(
     session: SessionRecord,
     state: SessionState,
@@ -16268,6 +16507,7 @@ export class SessionService {
         throw new Error("branch must be a non-empty string when provided");
       }
 
+      request = withResolvedExplicitBranch(request, project.branchNaming);
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
@@ -16481,6 +16721,7 @@ export class SessionService {
         ...(restrictWrites ? { restrictWrites: true } : {}),
         closeoutOwner,
         ...(options?.prAlertOwnerTransfer ? { prAlertTransfer: options.prAlertOwnerTransfer } : {}),
+        ...(options?.handoffSourceId ? { handoffSourceId: options.handoffSourceId } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
         prompt,
@@ -17865,7 +18106,6 @@ export class SessionService {
     let launchSelection: AgentLaunchSelection;
     let authRegistration: AuthRegistration | undefined;
     let resolvedBranch: ResolvedSpawnBranch | undefined;
-    let explicitBranch: string | undefined;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -17881,7 +18121,7 @@ export class SessionService {
       ) {
         throw new Error("branch must be a non-empty string when provided");
       }
-      explicitBranch = request.branch?.trim() || undefined;
+      request = withResolvedExplicitBranch(request, project.branchNaming);
 
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
@@ -17939,9 +18179,9 @@ export class SessionService {
         });
       }
       createdAt = nowIso();
-      const placeholderBranch = resolvedBranch?.branch ?? explicitBranch ?? sessionId;
+      const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
       const placeholderBranchSource =
-        resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+        resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
       const placeholderWorktreePath = reuseCtx
         ? reuseCtx.workspacePath
         : worktree
@@ -18146,7 +18386,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
         });
         const erroredBranchSource =
-          resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+          resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
         const failedRecord: SessionRecord = {
           id: sessionId,
           project: request.project,
@@ -18159,7 +18399,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
-          branch: resolvedBranch?.branch ?? explicitBranch ?? sessionId,
+          branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
           ...(erroredBranchSource ? { branchSource: erroredBranchSource } : {}),
           worktree,
           worktreePath: reuseCtx
@@ -21400,13 +21640,20 @@ export class SessionService {
     }
     this.assertTokenBudgetAllowsActivation(current);
     if (intent.kind !== "queued-drain" && submitPending(current)) {
-      const held = (await this.classifySessionRecord(current)).session;
+      const classified = await this.classifySessionRecord(current);
+      const held = classified.session;
       if (submitPending(held)) {
         const typedHold = held.queuedMessageTyped?.typedAt === held.submitUnconfirmedAt;
+        const overdueMinutes =
+          classified.state === "needs_input"
+            ? overdueLaunchHoldMinutes(held, Date.now())
+            : undefined;
         throw new LaunchPromptPendingError(
           typedHold
             ? `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript ack; an unacked send moves to Retry/Dismiss in the web view after ${SUBMIT_HOLD_CEILING_MS / 60_000} min at the prompt. Pause and restore the session to clear it now.`
-            : `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity. Pause and restore the session to clear it now.`,
+            : overdueMinutes !== undefined
+              ? `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity; unconfirmed for ${overdueMinutes} min and the session shows needs_input. Pause and restore the session to clear it now.`
+              : `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity. Pause and restore the session to clear it now.`,
           held.submitUnconfirmedAt,
         );
       }
@@ -23892,7 +24139,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest = {},
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     if (caller.name && sidecarDepth > MAX_SIDECAR_DEPTH) {
@@ -23920,7 +24167,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest,
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     let session = readSession(this.config.dataDir, sessionId);
@@ -23962,13 +24209,19 @@ export class SessionService {
     if (!session.worktreePath || !workspaceExists(session.worktreePath)) {
       throw new Error(`Session workspace is not available: ${sessionId}`);
     }
-    const project = this.resolveProjectForSession(session);
+    const { project, rejected } = this.resolveSessionProject(session);
     if (!project) {
       throw new Error(`Unknown project: ${session.project}`);
     }
     const sidecar = project.sidecars[sidecarName];
     if (!sidecar) {
-      throw new Error(`Project ${session.project} has no sidecar "${sidecarName}" configured`);
+      throw new Error(
+        `Project ${session.project} has no sidecar "${sidecarName}" configured${
+          rejected
+            ? ` (${rejected.path}: ${rejected.error}; daemon project config is in effect)`
+            : ""
+        }`,
+      );
     }
     if (!resolveSessionSidecars(session, project)[sidecarName]) {
       throw new Error(
@@ -23999,7 +24252,7 @@ export class SessionService {
         });
       },
     });
-    return this.enrich(updated);
+    return { ...(await this.enrich(updated)), ...(rejected ? { configRejected: rejected } : {}) };
   }
 
   // Reaps a sidecar's whole tmux pane process tree (group-first where
@@ -26618,7 +26871,10 @@ export class SessionService {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
     const owner = this.lifecycle.begin("restore", [sessionId], request.operationId);
-    const operation = createRestoreOperation(options?.signal, () => this.lifecycle.owns(owner));
+    const operation = createRestoreOperation(
+      options?.signal,
+      () => !this.isDeliveryStopped() && this.lifecycle.owns(owner),
+    );
     try {
       const result = await operation.wait(this.restoreWithPaneLock(sessionId, request, operation));
       operation.assertActive();
@@ -27382,7 +27638,7 @@ export class SessionService {
       if (this.restoreWarmupUntil.get(sessionId) === warmupUntil) {
         this.restoreWarmupUntil.delete(sessionId);
       }
-      if (operation?.signal.aborted) throw operation.signal.reason;
+      operation?.assertActive();
       if (error instanceof SubmitAckTimeoutError && error.processAlive) {
         return withLocks(async () => {
           const latest = readSession(this.config.dataDir, sessionId);
@@ -27483,7 +27739,7 @@ export class SessionService {
           return;
         }
         if (launched) {
-          await this.retainLaunchedError(launchCandidate, error);
+          await this.retainLaunchedError(launchCandidate, error, operation);
         } else if (cleanupGeneration) {
           await this.killAgentPaneAndConfirmExit(launchCandidate, { failOnSurvivors: false });
           await this.cleanupSessionServices(latest);
@@ -28892,6 +29148,14 @@ export class SessionService {
     }
   }
 
+  // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
+  // it may own live work, so it keeps its copies and stays restorable after boot.
+  private isUnlaunchedSpawn(record: SessionRecord): boolean {
+    return (
+      record.status === "spawning" && !record.agentLaunchId && !this.spawnsInFlight.has(record.id)
+    );
+  }
+
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -28928,15 +29192,7 @@ export class SessionService {
   // nothing else writes a spawning record's ledger, so no lifecycle lock is needed.
   private rollbackUnlaunchedHandoffCopies(sessions: readonly SessionRecord[]): void {
     for (const successor of sessions) {
-      // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
-      // it may own live work, so it keeps its copies (a restorable stopped session after boot).
-      if (
-        successor.status !== "spawning" ||
-        successor.agentLaunchId ||
-        this.spawnsInFlight.has(successor.id)
-      ) {
-        continue;
-      }
+      if (!this.isUnlaunchedSpawn(successor)) continue;
       try {
         this.neutralizeUnlaunchedHandoffCopies(successor);
       } catch (error) {
@@ -29230,6 +29486,7 @@ export class SessionService {
           ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
           validatedLaunchSelection: launchSelection,
           receiptToken,
+          handoffSourceId: session.id,
           ...(inheritedTodo.length > 0 ? { inheritedTodo } : {}),
         },
       };
@@ -31852,9 +32109,10 @@ export class SessionService {
   ): SessionStateResult {
     const failure: ProbeFailure = { ...probeErrorFailure(error), counted: true };
     const diagnostic = failure.diagnostic;
+    const observationCurrent = this.isCurrentProbeObservation(session, probeRevision);
     const streak =
       isLiveSessionStatus(session.status) && (failure.timedOut || errorSource === "runtime_probe")
-        ? this.noteProbeFailure(session, failure)
+        ? this.noteProbeFailure(session, failure, probeRevision)
         : undefined;
     const retained = this.retainDetectionError(
       session,
@@ -31896,9 +32154,15 @@ export class SessionService {
         diagnostic,
       },
       ...(streak ? { runtimeProbeStreak: { since: streak.since, failures: streak.failures } } : {}),
-      state: "error",
+      state:
+        observationCurrent || hasRetainedSessionError(retained) || retained.serverErrorAt
+          ? "error"
+          : this.isDeliveryStopped()
+            ? "stopped"
+            : statusDerivedState(retained),
       source: "status",
-      workspacePresent: streak ? probeWorkspace(session.worktreePath).exists : false,
+      workspacePresent:
+        streak || !observationCurrent ? probeWorkspace(retained.worktreePath).exists : false,
       serverError: false,
       agentActivityAt: null,
     };
@@ -31920,13 +32184,31 @@ export class SessionService {
     return streak && streak.failures > 0 && Date.now() < streak.nextProbeAt ? streak : undefined;
   }
 
+  private isCurrentProbeObservation(session: SessionRecord, probeRevision: number): boolean {
+    if (this.isDeliveryStopped()) return false;
+    const latest = readSession(this.config.dataDir, session.id);
+    return (
+      latest !== null &&
+      sameSessionRuntimeOwner(latest, session) &&
+      latest.agentLaunchId === session.agentLaunchId &&
+      this.lifecycleStateMatches(latest, this.lifecycleStamp(session)) &&
+      this.lifecycle.snapshot(session.id).revision === probeRevision
+    );
+  }
+
   // Counts one failed read per backoff window, so concurrent classifies and
   // the shared fleet cache never inflate the streak.
   private noteProbeFailure(
     session: SessionRecord,
     failure: { diagnostic?: string; timedOut: boolean },
+    probeRevision: number,
     readout = false,
-  ): RuntimeProbeStreak {
+  ): RuntimeProbeStreak | undefined {
+    if (
+      !isLiveSessionStatus(session.status) ||
+      !this.isCurrentProbeObservation(session, probeRevision)
+    )
+      return undefined;
     const now = Date.now();
     let streak = this.matchingProbeStreak(session);
     if (!streak) {
@@ -31998,7 +32280,12 @@ export class SessionService {
   }
 
   // A readable runtime probe or resource readout ends only the streak its own kind leads.
-  private noteProbeSuccess(session: SessionRecord, readout = false): void {
+  private noteProbeSuccess(session: SessionRecord, probeRevision: number, readout = false): void {
+    if (
+      !isLiveSessionStatus(session.status) ||
+      !this.isCurrentProbeObservation(session, probeRevision)
+    )
+      return;
     const streak = this.matchingProbeStreak(session);
     if (!streak || streak.failures === 0 || streak.readout !== readout) return;
     if (streak.episodeLogged) {
@@ -32072,6 +32359,7 @@ export class SessionService {
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
+    if (this.isDeliveryStopped()) return latest;
     // Non-live records hold no runtime to probe; a timeout proves nothing.
     if (!isLiveSessionStatus(latest.status) || failure.timedOut) return latest;
     if (
@@ -32143,6 +32431,7 @@ export class SessionService {
     operation?: RestoreOperationContext,
   ): Promise<SessionRecord> {
     operation?.assertActive();
+    if (this.isDeliveryStopped()) return readSession(this.config.dataDir, session.id) ?? session;
     const processProbe = error instanceof AgentProcessProbeUnknownError;
     const current = processProbe ? readSession(this.config.dataDir, session.id) : null;
     const probeRevision = this.lifecycle.snapshot(session.id).revision;
@@ -32165,6 +32454,7 @@ export class SessionService {
     const runtime = timedOut ? null : await this.readRuntimeSnapshot(session).catch(() => null);
     operation?.assertActive();
     const latest = readSession(this.config.dataDir, session.id);
+    if (this.isDeliveryStopped()) return latest ?? session;
     if (
       current &&
       (!latest ||
@@ -32303,7 +32593,8 @@ export class SessionService {
       probeUnresponsive: false,
     };
     const liveStatus = isLiveSessionStatus(session.status);
-    if (!liveStatus) this.runtimeProbeStreaks.delete(session.id);
+    if (!liveStatus && this.isCurrentProbeObservation(session, probeRevision))
+      this.runtimeProbeStreaks.delete(session.id);
     const backoffStreak = liveStatus ? this.probeStreakInBackoff(session) : undefined;
     if (backoffStreak) {
       runtime = {
@@ -32319,12 +32610,16 @@ export class SessionService {
       try {
         runtime = await this.readRuntimeSnapshot(session);
         if (liveStatus && runtime.probeUnresponsive) {
-          this.noteProbeFailure(session, {
-            timedOut: runtime.probeTimedOut === true,
-            ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
-          });
+          this.noteProbeFailure(
+            session,
+            {
+              timedOut: runtime.probeTimedOut === true,
+              ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
+            },
+            probeRevision,
+          );
         } else if (liveStatus) {
-          this.noteProbeSuccess(session);
+          this.noteProbeSuccess(session, probeRevision);
         }
       } catch (error) {
         const result = this.classificationErrorResult(
@@ -32602,11 +32897,15 @@ export class SessionService {
       codexProbeRecovery === undefined &&
       isLiveSessionStatus(effectiveSession.status)
     ) {
-      const streak = this.noteProbeFailure(effectiveSession, {
-        timedOut: runtime.probeTimedOut === true,
-        ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
-      });
-      runtimeProbeStreak = { since: streak.since, failures: streak.failures };
+      const streak = this.noteProbeFailure(
+        effectiveSession,
+        {
+          timedOut: runtime.probeTimedOut === true,
+          ...(runtime.diagnostic ? { diagnostic: runtime.diagnostic } : {}),
+        },
+        probeRevision,
+      );
+      if (streak) runtimeProbeStreak = { since: streak.since, failures: streak.failures };
     }
     if (
       workspace.diagnostic ||
@@ -33233,6 +33532,34 @@ export class SessionService {
       }
     }
 
+    if (
+      !runtime.probeUnresponsive ||
+      (matchesAckEntry(effectiveSession) &&
+        matchesAckEntry(readSession(this.config.dataDir, session.id)))
+    )
+      effectiveSession = await this.settleSubmitHold(
+        effectiveSession,
+        state,
+        agentActivityAt,
+        runtime.probeUnresponsive ? "ack-only" : "normal",
+      );
+
+    // A launch hold still standing past the ceiling: nothing else will surface it.
+    // Forced state is never parked as stale (shouldParkForStale parks only waiting).
+    if (
+      state === "waiting" &&
+      !runtime.probeUnresponsive &&
+      effectiveSession.status === "running" &&
+      taskStatusView(effectiveSession).state === undefined &&
+      overdueLaunchHoldMinutes(effectiveSession, Date.now()) !== undefined
+    ) {
+      state = "needs_input";
+      stateSource = "status";
+      historySourcePath = null;
+      pendingMenu = undefined;
+      classifiedDetail = "State: needs_input (launch prompt unconfirmed)";
+    }
+
     if (!readSession(this.config.dataDir, session.id) || classifiedDetail === undefined) {
       this.lastClassifiedLogStates.delete(session.id);
     } else {
@@ -33246,17 +33573,6 @@ export class SessionService {
       }
       this.lastClassifiedLogStates.set(session.id, state);
     }
-    if (
-      !runtime.probeUnresponsive ||
-      (matchesAckEntry(effectiveSession) &&
-        matchesAckEntry(readSession(this.config.dataDir, session.id)))
-    )
-      effectiveSession = await this.settleSubmitHold(
-        effectiveSession,
-        state,
-        agentActivityAt,
-        runtime.probeUnresponsive ? "ack-only" : "normal",
-      );
 
     return {
       session: effectiveSession,
@@ -33357,6 +33673,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -33429,7 +33746,7 @@ export class SessionService {
         ...(workspaceState.pr ? { pr: workspaceState.pr } : {}),
         ...(displaySlots ? { slots: displaySlots } : {}),
         runtimeAlive: viewRuntimeAlive(session, classified),
-        ...runtimeProbeStaleView(classified),
+        ...runtimeProbeStaleView(session, { ...classified, state }),
         workspaceExists: workspacePresent,
         state,
         stateSource,
@@ -33576,12 +33893,14 @@ export class SessionService {
           timedOut: error.timedOut,
           counted: true,
         };
-        if (isLiveSessionStatus(session.status)) this.noteProbeFailure(session, failure, true);
+        if (isLiveSessionStatus(session.status))
+          this.noteProbeFailure(session, failure, probeRevision, true);
         this.retainDetectionError(session, failure, "runtime_probe", probeRevision);
       }
       return { exists: false, paneDead: false, diagnostic: error.message };
     }
-    if (session && isLiveSessionStatus(session.status)) this.noteProbeSuccess(session, true);
+    if (session && probeRevision !== undefined && isLiveSessionStatus(session.status))
+      this.noteProbeSuccess(session, probeRevision, true);
     if (session && probeRevision !== undefined) {
       const latest = readSession(this.config.dataDir, session.id);
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -33606,7 +33925,8 @@ export class SessionService {
             runtime = await this.readRuntimeSnapshot(cleared, { fresh: true });
           } catch (error) {
             const failure: ProbeFailure = { ...probeErrorFailure(error), counted: true };
-            if (isLiveSessionStatus(cleared.status)) this.noteProbeFailure(cleared, failure);
+            if (isLiveSessionStatus(cleared.status))
+              this.noteProbeFailure(cleared, failure, probeRevision);
             this.retainDetectionError(cleared, failure, "runtime_probe", probeRevision);
             return { exists, paneDead };
           }
@@ -33619,7 +33939,7 @@ export class SessionService {
               ...(counted ? { counted } : {}),
             };
             if (counted && isLiveSessionStatus(cleared.status))
-              this.noteProbeFailure(cleared, failure);
+              this.noteProbeFailure(cleared, failure, probeRevision);
             this.retainDetectionError(cleared, failure, "runtime_probe", probeRevision);
           } else if (
             workspace.exists &&
@@ -33860,6 +34180,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -33896,7 +34217,7 @@ export class SessionService {
       planMode: resolvePlanMode(session),
       restrictWrites: resolveRestrictWrites(session),
       runtimeAlive: viewRuntimeAlive(session, classified),
-      ...runtimeProbeStaleView(classified),
+      ...runtimeProbeStaleView(session, { ...classified, state }),
       state,
       stateSource,
       ...(request ? { request } : {}),

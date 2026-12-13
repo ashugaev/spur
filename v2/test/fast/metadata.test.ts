@@ -988,6 +988,35 @@ describe("telegram source state", () => {
     expect(takeTelegramChoice(dataDir, "api", "tg", "stale", -1001)).toBeNull();
   });
 
+  it("round-trips a voice-retry choice and drops malformed or doubly bound ones", async () => {
+    const dataDir = await newDataDir();
+    const voiceRetry = {
+      stage: "download" as const,
+      fileId: "file-1",
+      messageId: 10,
+      fileSize: 4096,
+    };
+    writeTelegramOffer(dataDir, "api", "tg", [
+      choice({ token: "voice", offerId: "o-voice", voiceRetry }),
+      choice({
+        token: "with-request",
+        offerId: "o-req",
+        voiceRetry,
+        requestId: "r",
+        questionIndex: 0,
+      }),
+      choice({ token: "no-file", offerId: "o-nofile", voiceRetry: { ...voiceRetry, fileId: "" } }),
+      {
+        ...choice({ token: "bad-stage", offerId: "o-stage" }),
+        voiceRetry: { ...voiceRetry, stage: "upload" },
+      } as unknown as TelegramChoice,
+    ]);
+
+    const stored = readTelegramChoices(dataDir, "api", "tg");
+    expect(stored.map((entry) => entry.token)).toEqual(["voice"]);
+    expect(stored[0]?.voiceRetry).toEqual(voiceRetry);
+  });
+
   it("caps at 1000 in eviction order", async () => {
     const dataDir = await newDataDir();
     for (let index = 0; index < 1000; index += 1) {
@@ -2013,6 +2042,32 @@ describe("handoff idempotency receipt", () => {
     ]) {
       writeSession(dataDir, { ...base, handoffIdempotency: broken } as unknown as SessionRecord);
       expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffIdempotency");
+    }
+  });
+});
+
+describe("handoff source marker", () => {
+  const base: SessionRecord = {
+    id: "api-2",
+    project: "api",
+    agent: "claude",
+    prompt: "ship it",
+    branch: "feature/handoff",
+    worktree: true,
+    worktreePath: "/tmp/worktree",
+    tmuxSession: "api-2",
+    launchCommand: "claude",
+    status: "spawning",
+    createdAt: "2026-11-15T00:00:00Z",
+    updatedAt: "2026-11-15T00:00:00Z",
+  };
+  it("persists a non-empty source id and drops an empty or non-string one", async () => {
+    const dataDir = await newDataDir();
+    writeSession(dataDir, { ...base, handoffSourceId: "api-1" });
+    expect(readSession(dataDir, base.id)?.handoffSourceId).toBe("api-1");
+    for (const broken of ["", 7, null]) {
+      writeSession(dataDir, { ...base, handoffSourceId: broken } as unknown as SessionRecord);
+      expect(readSession(dataDir, base.id)).not.toHaveProperty("handoffSourceId");
     }
   });
 });

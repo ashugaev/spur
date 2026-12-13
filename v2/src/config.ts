@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir, totalmem } from "node:os";
 import { isIP } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, parseDocument } from "yaml";
 import { Cron } from "croner";
 import { deriveMinimumIntervalMs } from "./event-sources/cron.js";
 import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
@@ -2590,8 +2590,28 @@ function parseConfigFile(
   configPath: string,
   mode: ConfigMode,
   defaults?: ConfigDefaults,
+  sessionScoped = false,
 ): AppConfig {
-  return parseConfigDocument(configPath, readFileSync(configPath, "utf-8"), mode, defaults);
+  return parseConfigDocument(
+    configPath,
+    readFileSync(configPath, "utf-8"),
+    mode,
+    defaults,
+    sessionScoped,
+  );
+}
+
+// A session-scoped load reports YAML errors by position only: the library message embeds file lines.
+function parseSessionScopedYaml(text: string): unknown {
+  const document = parseDocument(text);
+  const error = document.errors[0];
+  if (error) {
+    const position = error.linePos?.[0];
+    throw new Error(
+      `invalid YAML${position ? ` at line ${position.line}, column ${position.col}` : ""} (${error.code})`,
+    );
+  }
+  return document.toJS() as unknown;
 }
 
 function parseConfigDocument(
@@ -2599,9 +2619,10 @@ function parseConfigDocument(
   text: string,
   mode: ConfigMode,
   defaults?: ConfigDefaults,
+  sessionScoped = false,
 ): AppConfig {
   const configDir = dirname(configPath);
-  const raw = parseYaml(text) as unknown;
+  const raw = sessionScoped ? parseSessionScopedYaml(text) : (parseYaml(text) as unknown);
   const root = asObject(raw, "config");
 
   const resolvedDefaults = defaults ?? defaultConfigDefaults(configDir);
@@ -2624,7 +2645,18 @@ function parseConfigDocument(
   const normalizedProjects: Record<string, ProjectConfig> = {};
   const prefixOwners = new Map<string, string>();
   for (const [projectId, projectValue] of Object.entries(projectsRaw ?? {})) {
-    const parsedProject = parseProject(configDir, projectId, projectValue);
+    // Session worktrees never read these sections; their unresolved ${VAR} tokens must not reject the file.
+    const parsedProject = parseProject(
+      configDir,
+      projectId,
+      sessionScoped && projectValue && typeof projectValue === "object"
+        ? Object.fromEntries(
+            Object.entries(projectValue).filter(
+              ([key]) => key !== "sources" && key !== "triggers" && key !== "backlog",
+            ),
+          )
+        : projectValue,
+    );
     const existingOwner = prefixOwners.get(parsedProject.sessionPrefix);
     if (existingOwner) {
       throw new Error(
@@ -3089,12 +3121,17 @@ export function resolveConfigPath(input?: string): string {
   );
 }
 
-export function loadProjectConfig(input?: string, defaults?: AppConfig): AppConfig {
+export function loadProjectConfig(
+  input?: string,
+  defaults?: AppConfig,
+  options?: { sessionScoped?: boolean },
+): AppConfig {
   const configPath = resolveConfigPath(input);
   return parseConfigFile(
     configPath,
     "project",
     defaults ? projectConfigDefaults(defaults) : undefined,
+    options?.sessionScoped === true,
   );
 }
 

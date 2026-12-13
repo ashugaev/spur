@@ -30,9 +30,6 @@ let service: SessionService;
 let config: AppConfig;
 let serviceModule: Awaited<ReturnType<typeof loadSessionServiceModule>>;
 let accounts: { id: string; configDir: string; createdAt: string; authenticated: boolean }[] = [];
-// Captured before the harness installs fake timers, which also fake hrtime.
-const realClock = process.hrtime.bigint;
-
 function record(overrides: Partial<SessionRecord> = {}) {
   return runningSession({ worktree: false, ...overrides });
 }
@@ -82,11 +79,7 @@ describe("full-view list cache", () => {
     const first = await service.list();
     expect(first).toHaveLength(500);
     const enrich = enrichedIds();
-    const startedAt = realClock();
     const second = await service.list();
-    console.info(
-      `full list with 500 records, 50 running: ${(Number(realClock() - startedAt) / 1e6).toFixed(1)} ms`,
-    );
     expect(second).toHaveLength(500);
     expect([...enrich.ids].sort()).toEqual([...runningIds].sort());
     expect(second.find((view) => view.id === "idle-7")).toMatchObject({
@@ -480,15 +473,9 @@ describe("full-view list cache", () => {
     service.dispose();
     await newService();
     const internals = sessionServiceInternals(service);
-    const warmStartedAt = realClock();
     await internals.warmFullViewCache();
-    const warmMs = Number(realClock() - warmStartedAt) / 1e6;
     const enrich = enrichedIds();
-    const startedAt = realClock();
     const views = await service.list();
-    console.info(
-      `restart: warm ${warmMs.toFixed(1)} ms, first full list ${(Number(realClock() - startedAt) / 1e6).toFixed(1)} ms`,
-    );
     expect(views).toHaveLength(500);
     expect([...enrich.ids].sort()).toEqual([...runningIds].sort());
   }, 120_000);
