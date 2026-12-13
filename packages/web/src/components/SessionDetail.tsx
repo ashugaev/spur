@@ -2577,7 +2577,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (requestAnswers.consumed(session))
           throw new Error("Answer already submitted. Refresh to check its status.");
         setBusyAction("send");
-        let response: Response;
+        let response: Response | undefined;
         try {
           response = await postRequestAnswer(session, {
             requestId: request.id,
@@ -2586,6 +2586,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           });
         } finally {
           setBusyAction(null);
+        }
+        if (!response) {
+          // A newer read confirmed the index, not necessarily this submitted text.
+          setAnswerConflict(true);
+          await loadSession();
+          return;
         }
         if (response.ok) {
           messageHistory.saveEntry(trimmed);

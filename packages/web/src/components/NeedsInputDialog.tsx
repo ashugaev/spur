@@ -123,7 +123,7 @@ export function formatWaiting(askedAt: string): string {
 export function postRequestAnswer(
   session: DashboardSession,
   answer: SessionRequestAnswer,
-): Promise<Response> {
+): Promise<Response | undefined> {
   return requestAnswers.submit(session, answer, () =>
     fetch(`/api/sessions/${encodeURIComponent(session.id)}/answer`, {
       method: "POST",
@@ -558,6 +558,10 @@ function QuestionSteps({
     setFailed(null);
     try {
       const response = await postRequestAnswer(session, pending.body);
+      if (!response) {
+        onAnswered();
+        return;
+      }
       if (response.status === 409) {
         // Another source moved the request on: refresh, never offer a stale Retry. A moved
         // question advances through the live view; a gone request closes the modal's input.
@@ -816,9 +820,7 @@ function QuestionSteps({
             >
               {current.question}
             </p>
-            {failed || delivery === "unknown" ? (
-              errorFooter
-            ) : !editable ? (
+            {!editable ? (
               <div className="border-t border-[var(--color-border-default)] px-4 py-2.5">
                 {shownAnswer ? (
                   <span className="flex items-center gap-1.5 font-medium text-[var(--color-text-primary)]">
@@ -918,7 +920,9 @@ function QuestionSteps({
               </button>
             ) : null}
             <span className="flex-1 max-sm:hidden" />
-            {!editable ? (
+            {failed || delivery === "unknown" ? (
+              errorFooter
+            ) : !editable ? (
               <button
                 className={`${SECONDARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
                 type="button"
@@ -1004,6 +1008,11 @@ function ConsentStep({
     setFailed(null);
     try {
       const response = await postRequestAnswer(session, { challenge: request.id, decision });
+      if (!response) {
+        onAnswered();
+        onClose();
+        return;
+      }
       if (response.status === 409) {
         // Gone: answered elsewhere. Policy or task changed: the request stays; refresh it
         // and show the refusal.

@@ -78,7 +78,7 @@ describe("request answer optimistic cache", () => {
     const send = store.submit(row, answer, () => network.promise);
     const cached = store.project(row);
     network.resolve(new Response(null, { status: 403 }));
-    expect((await send).status).toBe(403);
+    expect(await send).toMatchObject({ status: 403 });
     expect(store.consumed(row)).toBe(false);
     expect(store.project(cached).request).toEqual(row.request);
     await store.submit(row, answer, async () => new Response());
@@ -291,6 +291,90 @@ describe("request answer optimistic cache", () => {
     });
     expect(store.project(structuredClone(row)).request).toMatchObject({
       answers: [{ kind: "text", text: "No, answered elsewhere" }],
+    });
+  });
+
+  it.each(["disconnect", "server-error", "definite-refusal"])(
+    "keeps authoritative confirmation when the older POST settles as %s",
+    async (outcome) => {
+      const store = new RequestAnswers();
+      const row = session();
+      if (row.request.kind !== "question") throw new Error("fixture");
+      row.request.questions.push({ question: "Next?", options: [], images: [], imageBytes: [] });
+      let resolve!: (response: Response) => void;
+      let reject!: (error: Error) => void;
+      const network = new Promise<Response>((done, fail) => {
+        resolve = done;
+        reject = fail;
+      });
+      const original = store.submit(row, answer, () => network);
+      store.observe({
+        ...row,
+        request: {
+          ...row.request,
+          answers: [{ kind: "text", text: "Confirmed elsewhere" }],
+          current: 1,
+        },
+      });
+      if (outcome === "disconnect") reject(new Error("Late disconnect"));
+      else resolve(new Response(null, { status: outcome === "server-error" ? 502 : 403 }));
+      // The authoritative read, not an invented successful POST, confirms this index.
+      expect(await original).toBeUndefined();
+      expect(store.unsettled(row)).toBeUndefined();
+      expect(store.authoritativeRequest(row)).toMatchObject({
+        current: 1,
+        answers: [{ kind: "text", text: "Confirmed elsewhere" }],
+      });
+      expect(store.project(structuredClone(row)).request).toMatchObject({
+        current: 1,
+        answers: [{ kind: "text", text: "Confirmed elsewhere" }],
+      });
+      await store.submit(
+        store.project(row),
+        { ...answer, questionIndex: 1 },
+        async () => new Response(),
+      );
+      expect(store.consumed(row)).toBe(true);
+    },
+  );
+
+  it("does not promote a rejected 409-index payload to an authoritative answer", async () => {
+    const store = new RequestAnswers();
+    const row = session();
+    if (row.request.kind !== "question") throw new Error("fixture");
+    await store.submit(
+      row,
+      answer,
+      async () => new Response(JSON.stringify({ reason: "index" }), { status: 409 }),
+    );
+    expect(store.consumed(row)).toBe(true);
+    expect(store.authoritativeRequest(row)).toMatchObject({ answers: [], current: 0 });
+    store.observe({
+      ...row,
+      request: { ...row.request, answers: [{ kind: "text", text: "No" }], current: 1 },
+    });
+    expect(store.authoritativeRequest(row)).toMatchObject({
+      answers: [{ kind: "text", text: "No" }],
+      current: 1,
+    });
+  });
+
+  it("retains raw provenance for confirmed cache projections before a newer canonical read", async () => {
+    const store = new RequestAnswers();
+    const row = session();
+    if (row.request.kind !== "question") throw new Error("fixture");
+    await store.submit(row, answer, async () => new Response());
+    const cached = store.project(row);
+    expect(cached.request).toMatchObject({ answers: [{ kind: "text", text: "Yes" }] });
+    store.observe({
+      ...row,
+      request: { ...row.request, answers: [{ kind: "text", text: "No" }], current: 1 },
+    });
+    expect(store.project(cached).request).toMatchObject({
+      answers: [{ kind: "text", text: "No" }],
+    });
+    expect(store.authoritativeRequest(cached)).toMatchObject({
+      answers: [{ kind: "text", text: "No" }],
     });
   });
 });

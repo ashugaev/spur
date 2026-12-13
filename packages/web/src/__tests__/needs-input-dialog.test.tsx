@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NeedsInputDialog, needsInputLabel } from "@/components/NeedsInputDialog";
 import type { DashboardSession, SessionRequest, SpurSessionArtifact } from "@/lib/types";
 
@@ -63,8 +63,14 @@ const request = {
   current: 1,
 } satisfies SessionRequest;
 
+let generation = 0;
+beforeEach(() => {
+  generation += 1;
+});
+
 function makeSession(sessionRequest: SessionRequest | undefined): DashboardSession {
   return {
+    lifecycle: { instanceId: `dialog-test-${generation}`, revision: 0, operation: null },
     id: "api-a1",
     projectId: "sp",
     projectName: "sp",
@@ -192,8 +198,35 @@ describe("NeedsInputDialog questions", () => {
     );
   });
 
+  it("409-index waits for the authoritative answer instead of displaying the rejected choice", async () => {
+    mockAnswers([superseded("index")]);
+    const opened = { ...request, id: "q-index-canonical-answer" };
+    const { dialog, rerender, onClose, onAnswered } = renderDialog(opened);
+    fireEvent.click(within(dialog).getByRole("button", { name: /Tabs in header/ }));
+    await waitFor(() => expect(onAnswered).toHaveBeenCalledOnce());
+    expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText("Which sections should the rail show?"),
+    ).not.toBeInTheDocument();
+    rerender(
+      <NeedsInputDialog
+        session={makeSession({
+          ...opened,
+          answers: [...opened.answers, { kind: "option", value: "none" }],
+          current: 2,
+        })}
+        onClose={onClose}
+        onAnswered={onAnswered}
+      />,
+    );
+    expect(await within(dialog).findByText("3 of 3")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back" }));
+    expect(within(dialog).getByText("No tabs", { exact: true })).toBeInTheDocument();
+    expect(within(dialog).queryByText("Tabs in header", { exact: true })).not.toBeInTheDocument();
+  });
+
   it("failed send keeps the choice and Retry resends without a toast", async () => {
-    const { bodies } = mockAnswers([500, 200]);
+    const { bodies } = mockAnswers([400, 200]);
     const { dialog } = renderDialog();
 
     fireEvent.click(within(dialog).getByRole("button", { name: /No tabs/ }));
@@ -211,10 +244,10 @@ describe("NeedsInputDialog questions", () => {
   });
 
   it.each([
-    [500, "Not sent. The agent did not accept the answer."],
+    [500, "Delivery unconfirmed."],
     [400, "Not sent. The agent did not accept the answer."],
-    [502, "Not sent. Spur is unreachable."],
-    [0, "Not sent. Spur is unreachable."],
+    [502, "Delivery unconfirmed."],
+    [0, "Delivery unconfirmed."],
   ])("failed send with status %i says %s on a row of its own on a phone", async (status, text) => {
     mockAnswers([status]);
     const { dialog } = renderDialog();
@@ -225,6 +258,11 @@ describe("NeedsInputDialog questions", () => {
     expect(alert).toHaveClass("max-sm:order-first", "max-sm:basis-full");
     expect(within(dialog).getByRole("button", { name: "Back" })).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    if (status === 400) expect(within(dialog).getByRole("button", { name: "Retry" })).toBeEnabled();
+    else {
+      expect(within(dialog).getByRole("button", { name: "Retry" })).toBeDisabled();
+      expect(within(dialog).getByRole("textbox", { name: "Other answer" })).toBeDisabled();
+    }
   });
 
   it("Other answer posts the text shape for the current question", async () => {
@@ -460,7 +498,7 @@ describe("NeedsInputDialog questions", () => {
   });
 
   it("failed multi-select send marks every checked row and keeps them checked", async () => {
-    mockAnswers([500]);
+    mockAnswers([400]);
     const { dialog } = renderDialog({
       ...request,
       answers: [...request.answers, { kind: "option", value: "pane" }],
@@ -483,8 +521,30 @@ describe("NeedsInputDialog questions", () => {
     expect(within(dialog).getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
+  it("definite refusal preserves the editable draft and sends corrected text", async () => {
+    const { bodies } = mockAnswers([400, 200]);
+    const { dialog } = renderDialog({ ...request, id: "q-definite-refusal-edit" });
+    const other = within(dialog).getByRole("textbox", { name: "Other answer" });
+    fireEvent.change(other, { target: { value: "Original draft" } });
+    fireEvent.keyDown(other, { key: "Enter" });
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Not sent.");
+    const restored = within(dialog).getByRole("textbox", { name: "Other answer" });
+    expect(restored).toBe(other);
+    expect(restored).toHaveValue("Original draft");
+    expect(restored).toBeEnabled();
+    expect(within(dialog).getByRole("button", { name: /No tabs/ })).toBeEnabled();
+    fireEvent.change(restored, { target: { value: "Corrected draft" } });
+    fireEvent.keyDown(restored, { key: "Enter" });
+    expect(await within(dialog).findByText("3 of 3")).toBeInTheDocument();
+    expect(bodies).toEqual([
+      { requestId: "q-definite-refusal-edit", questionIndex: 1, text: "Original draft" },
+      { requestId: "q-definite-refusal-edit", questionIndex: 1, text: "Corrected draft" },
+    ]);
+  });
+
   it("failed text send marks the text row and keeps the text", async () => {
-    mockAnswers([500]);
+    mockAnswers([400]);
     const { dialog } = renderDialog();
 
     const other = within(dialog).getByRole("textbox", { name: "Other answer" });
@@ -655,9 +715,10 @@ describe("NeedsInputDialog consent", () => {
   });
 
   it.each([
-    [503, "Not sent. The agent did not accept the answer."],
-    [502, "Not sent. Spur is unreachable."],
-    [0, "Not sent. Spur is unreachable."],
+    [400, "Not sent. The agent did not accept the answer."],
+    [503, "Delivery unconfirmed."],
+    [502, "Delivery unconfirmed."],
+    [0, "Delivery unconfirmed."],
   ])("failed decision with status %i says %s and stays open", async (status, text) => {
     mockAnswers([status]);
     const { dialog, onClose } = renderDialog(consent);
@@ -667,6 +728,10 @@ describe("NeedsInputDialog consent", () => {
     expect(alert).toHaveTextContent(text);
     expect(alert).toHaveClass("max-sm:order-first", "max-sm:basis-full");
     expect(onClose).not.toHaveBeenCalled();
+    if (status !== 400) {
+      expect(within(dialog).getByRole("button", { name: "Approve" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Reject" })).toBeDisabled();
+    }
   });
 
   it.each(["superseded", "decided", "retired"])(

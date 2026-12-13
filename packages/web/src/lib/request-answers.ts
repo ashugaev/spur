@@ -8,6 +8,7 @@ import type {
 type RequestSession = Pick<DashboardSession, "id" | "request" | "lifecycle">;
 type AnswerIntent = {
   answer?: RequestAnswerValue;
+  confirmed: boolean;
   state: "pending" | "accepted" | "unknown";
 };
 
@@ -41,7 +42,19 @@ export class RequestAnswers {
   }
 
   authoritativeRequest(session: RequestSession): SessionRequest | undefined {
-    return session.request && (this.originals.get(session.request) ?? session.request);
+    const request = session.request && (this.originals.get(session.request) ?? session.request);
+    if (request?.kind !== "question") return request;
+    const entries = this.intents.get(this.key(session, request));
+    const answers = [...request.answers];
+    while (answers.length < request.questions.length) {
+      const intent = entries?.get(answers.length);
+      if (!intent?.confirmed || !intent.answer) break;
+      answers.push(intent.answer);
+    }
+    if (answers.length === request.answers.length) return request;
+    const confirmed = { ...request, answers, current: answers.length };
+    this.originals.set(confirmed, request);
+    return confirmed;
   }
 
   unsettled(session: RequestSession): "pending" | "unknown" | undefined {
@@ -66,7 +79,7 @@ export class RequestAnswers {
     }
     if (answers.length === request.answers.length) return source;
     const projected = { ...request, answers, current: answers.length };
-    this.originals.set(projected, request);
+    this.originals.set(projected, this.originals.get(request) ?? request);
     return { ...session, request: projected };
   }
 
@@ -79,7 +92,13 @@ export class RequestAnswers {
     let changed = false;
     for (const [index, intent] of intents) {
       if (request.answers.length > index) {
+        if (
+          !intent.confirmed ||
+          JSON.stringify(intent.answer) !== JSON.stringify(request.answers[index])
+        )
+          changed = true;
         intent.answer = request.answers[index];
+        intent.confirmed = true;
         if (intent.state !== "accepted") {
           intent.state = "accepted";
           changed = true;
@@ -93,8 +112,12 @@ export class RequestAnswers {
     const request = session.request;
     if (!request) return false;
     if (request.kind === "question") {
-      const projected = this.project(session).request;
-      return projected?.kind === "question" && projected.answers.length >= request.questions.length;
+      const authoritative = this.authoritativeRequest(session);
+      if (authoritative?.kind !== "question") return false;
+      const entries = this.intents.get(this.key(session, request));
+      let consumed = authoritative.answers.length;
+      while (consumed < request.questions.length && entries?.has(consumed)) consumed += 1;
+      return consumed >= request.questions.length;
     }
     return this.intents.has(this.key(session, request));
   }
@@ -103,7 +126,7 @@ export class RequestAnswers {
     session: RequestSession,
     body: SessionRequestAnswer,
     transport: () => Promise<Response>,
-  ): Promise<Response> {
+  ): Promise<Response | undefined> {
     const request = session.request;
     const id =
       "requestId" in body ? body.requestId : "menuId" in body ? body.menuId : body.challenge;
@@ -124,12 +147,14 @@ export class RequestAnswers {
           : "value" in body
             ? { kind: "option" as const, value: body.value }
             : undefined;
-    const intent: AnswerIntent = { answer, state: "pending" };
+    const intent: AnswerIntent = { answer, confirmed: false, state: "pending" };
     intents.set(index, intent);
     this.intents.set(key, intents);
     this.publish();
     try {
       const response = await transport();
+      // A newer authoritative read wins even when this older POST fails.
+      if (intent.confirmed) return;
       let gone = response.status === 409 && request.kind !== "consent";
       if (response.status === 409 && request.kind === "consent") {
         try {
@@ -143,8 +168,14 @@ export class RequestAnswers {
           /* An unreadable conflict does not confirm consent. */
         }
       }
-      if (response.ok || gone) intent.state = "accepted";
-      else if (response.status >= 400 && response.status < 500) {
+      if (response.ok) {
+        intent.state = "accepted";
+        intent.confirmed = true;
+      } else if (gone) {
+        intent.state = "accepted";
+        // A conflict consumes our index but does not confirm our submitted answer.
+        intent.answer = undefined;
+      } else if (response.status >= 400 && response.status < 500) {
         intents.delete(index);
         if (intents.size === 0) this.intents.delete(key);
       } else {
@@ -153,6 +184,7 @@ export class RequestAnswers {
       }
       return response;
     } catch (error) {
+      if (intent.confirmed) return;
       intent.state = "unknown";
       throw error instanceof AnswerOutcomeUnknown ? error : new AnswerOutcomeUnknown();
     } finally {
