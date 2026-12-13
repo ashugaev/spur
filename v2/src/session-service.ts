@@ -13357,6 +13357,16 @@ export class SessionService {
           this.clearSidecarStartConflict(args.session.id, args.sidecarName);
         }
         try {
+          if (args.afterStopCommand) {
+            // The port lock was free during the hook and while this run queued: another
+            // workspace may have reclaimed a port this record still lists. Continue from the
+            // record as the lock now sees it; a vanished owner aborts the restart.
+            const current = readSession(this.config.dataDir, args.session.id);
+            if (!current) {
+              throw new SessionResourceNotFoundError(`Session not found: ${args.session.id}`);
+            }
+            args.session = current;
+          }
           const started = await this.startSidecarInternalBody(args);
           if (started.kind !== "launched") return started;
           // Registered while the lock is held, so any later body sees it. The
@@ -13391,9 +13401,6 @@ export class SessionService {
       // The old instance's stopCommand (up to 30 s) runs outside the daemon-wide
       // port lock, then the body re-reads the pane state and carries on.
       await this.runSidecarStopCommand(outcome.owner, args.project, args.sidecarName, args.sidecar);
-      // The lock was free meanwhile: another workspace may have reclaimed a port this
-      // record still lists. Carry on from the record as it is now, never the pre-hook one.
-      args.session = readSession(this.config.dataDir, args.session.id) ?? args.session;
       args.afterStopCommand = { wasBlocked: outcome.wasBlocked };
       outcome = await runLocked();
     }

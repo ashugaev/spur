@@ -1028,64 +1028,93 @@ describe("sidecar stopCommand", () => {
       },
     );
 
-    // While the restart hook runs (port lock free), another workspace reclaims a port the
-    // restarting record still lists. The re-entry must start from the record as it is now.
+    // While the restart hook runs, or while the re-entry queues for the port lock after
+    // it, another workspace changes the record. The re-entry starts from the record as
+    // the acquired lock sees it, and aborts when the owner is gone.
     it.each([
-      ["the restarting sidecar's own port", "own"],
-      ["a sibling sidecar's port", "sibling"],
-    ] as const)(
-      "D: another workspace reclaiming %s during the hook is not written back",
-      async (_label, reclaimed) => {
-        const { service, sessions } = await fixture({
-          plainSidecar: true,
-          others: [{ sidecarPorts: { web: { WEB_PORT: 4402 } } }],
-          // The sibling row has no web port yet, so the re-entry must write a fresh
-          // reservation: that write is where a stale record would resurrect plain's port.
-          owner: {
-            sidecarPorts:
-              reclaimed === "own" ? { web: { WEB_PORT: 4401 } } : { plain: { PLAIN_PORT: 4410 } },
-          },
-        });
-        getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
-        let atLaunch: SessionRecord["sidecarPorts"] | undefined;
-        let launchedWebPort: string | undefined;
-        createTmuxSidecarSessionMock.mockImplementation(
-          async (input: { env?: Record<string, string> }) => {
-            atLaunch = sessions.get("api-1")?.sidecarPorts;
-            launchedWebPort = input.env?.["WEB_PORT"];
-            tmuxPaneDeadMock.mockResolvedValue(false);
-          },
-        );
-        const release = holdStopCommand("api-1");
-        const started = service.startSidecar("api-1", "web").then(
-          () => undefined,
-          () => undefined,
-        );
-        await flush();
-        expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
+      ["another workspace reclaims the restarting sidecar's port during the hook", "own", false],
+      ["another workspace reclaims a sibling sidecar's port during the hook", "sibling", false],
+      [
+        "another workspace reclaims a sibling sidecar's port while the re-entry queues",
+        "sibling",
+        true,
+      ],
+      ["the owner record vanishes while the re-entry queues", "vanish", true],
+    ] as const)("D: %s", async (_label, reclaimed, whileQueued) => {
+      const { service, sessions } = await fixture({
+        plainSidecar: true,
+        others: [{ sidecarPorts: { web: { WEB_PORT: 4402 } } }],
+        // The sibling row has no web port yet, so the re-entry must write a fresh
+        // reservation: that write is where a stale record would resurrect plain's port.
+        owner: {
+          sidecarPorts:
+            reclaimed === "own" ? { web: { WEB_PORT: 4401 } } : { plain: { PLAIN_PORT: 4410 } },
+        },
+      });
+      getSidecarTmuxPresenceMock.mockResolvedValue({ present: false, unresponsive: false });
+      let atLaunch: SessionRecord["sidecarPorts"] | undefined;
+      let launchedWebPort: string | undefined;
+      createTmuxSidecarSessionMock.mockImplementation(
+        async (input: { env?: Record<string, string> }) => {
+          atLaunch = sessions.get("api-1")?.sidecarPorts;
+          launchedWebPort = input.env?.["WEB_PORT"];
+          tmuxPaneDeadMock.mockResolvedValue(false);
+        },
+      );
+      const release = holdStopCommand("api-1");
+      const started = service.startSidecar("api-1", "web").then(
+        () => undefined,
+        () => undefined,
+      );
+      await flush();
+      expect(runScriptProcessMock).toHaveBeenCalledTimes(1);
 
-        const reclaim = service as unknown as {
-          releaseSidecarPortFromSession(id: string, sidecar: string, port: number): void;
-        };
+      const reclaim = service as unknown as {
+        releaseSidecarPortFromSession(id: string, sidecar: string, port: number): void;
+        withSidecarPortLock<T>(task: () => Promise<T>): Promise<T>;
+      };
+      const change = (): void => {
         if (reclaimed === "own") {
           reclaim.releaseSidecarPortFromSession("api-1", "web", 4401);
           const other = sessions.get("api-3") as SessionRecord;
           sessions.set("api-3", { ...other, sidecarPorts: { web: { WEB_PORT: 4401 } } });
-        } else {
+        } else if (reclaimed === "sibling") {
           reclaim.releaseSidecarPortFromSession("api-1", "plain", 4410);
+        } else {
+          sessions.delete("api-1");
         }
+      };
+      if (whileQueued) {
+        // Hold the daemon-wide port lock past the hook: the re-entry queues behind it.
+        let freePortLock!: () => void;
+        const portLockGate = new Promise<void>((resolve) => {
+          freePortLock = resolve;
+        });
+        const portLockHeld = reclaim.withSidecarPortLock(() => portLockGate);
         release();
         await flush();
-        await started;
+        change();
+        freePortLock();
+        await portLockHeld;
+      } else {
+        change();
+        release();
+      }
+      await flush();
+      await started;
 
-        expect(createTmuxSidecarSessionMock).toHaveBeenCalled();
-        if (reclaimed === "own") {
-          expect(launchedWebPort).not.toBe("4401");
-        } else {
-          expect(atLaunch).not.toHaveProperty("plain");
-        }
-      },
-    );
+      if (reclaimed === "vanish") {
+        expect(createTmuxSidecarSessionMock).not.toHaveBeenCalled();
+        expect(sessions.get("api-1")).toBeUndefined();
+        return;
+      }
+      expect(createTmuxSidecarSessionMock).toHaveBeenCalled();
+      if (reclaimed === "own") {
+        expect(launchedWebPort).not.toBe("4401");
+      } else {
+        expect(atLaunch).not.toHaveProperty("plain");
+      }
+    });
 
     it.each([
       ["a vanished tmux session", { present: false }, { dead: false }],
