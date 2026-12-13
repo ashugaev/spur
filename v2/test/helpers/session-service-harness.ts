@@ -51,7 +51,10 @@ import type * as startupModule from "../../src/sidecars/startup.js";
 import type * as runtimeTmuxModule from "../../src/runtime-tmux.js";
 import type { ProcSnapshot } from "../../src/sidecars/reap.js";
 import type { ListenerSnapshot } from "../../src/port-probe.js";
-import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
+import type {
+  RestoreOperationContext,
+  SessionLifecycleRegister,
+} from "../../src/session-lifecycle.js";
 import type {
   ServiceInstanceRecord,
   SessionRecord,
@@ -467,7 +470,7 @@ function resetAccountStoreMocks(accounts: () => TestAccount[]): void {
       pools: accounts().length
         ? {
             claude: {
-              defaultAccountId: accounts()[0]!.id,
+              defaultAccountId: requireFixtureValue(accounts()[0]).id,
               defaultGeneration: 0,
               autoRotate: false,
             },
@@ -1382,6 +1385,11 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
+export function requireFixtureValue<T>(value: T): NonNullable<T> {
+  if (value === null || value === undefined) throw new Error("Missing fixture value");
+  return value;
+}
+
 let normalizeSessionPrBinding: typeof sessionPrModule.normalizeSessionPrBinding;
 
 function createSessionStore(...initial: SessionRecord[]) {
@@ -1532,16 +1540,16 @@ type SessionServiceInternals = {
     windowMs: number,
   ): Promise<{ found: boolean; lastScannedFile: string | null }>;
   paneGenerationMatches(session: SessionRecord, expected: unknown): Promise<boolean>;
-  retainLaunchedError(session: SessionRecord, error: unknown): Promise<SessionRecord>;
+  retainLaunchedError(
+    session: SessionRecord,
+    error: unknown,
+    operation?: RestoreOperationContext,
+  ): Promise<SessionRecord>;
   sendAgentMessage(
-    session: {
-      id: string;
-      tmuxSession: string;
-      agent: "claude" | "codex" | "cursor";
-      launchCommand: string;
-      worktreePath: string;
-      agentSessionId?: string;
-    },
+    session: Pick<
+      SessionRecord,
+      "id" | "tmuxSession" | "agent" | "launchCommand" | "worktreePath" | "agentSessionId"
+    >,
     message: string,
     options?: { interrupt?: boolean; freshLaunch?: boolean; interactive?: boolean },
   ): Promise<AgentSendOutcome>;
@@ -1569,12 +1577,6 @@ type SessionServiceInternals = {
   claudeCompactingOverrides: Map<string, number>;
   cursorPaneReadyOverrides: Map<string, number>;
   lastClassifiedLogStates: Map<string, SessionState>;
-  retainDetectionError(
-    session: SessionRecord,
-    diagnostic: string,
-    errorSource: "runtime_probe" | "other",
-    probeRevision: number,
-  ): SessionRecord;
   logProbeUnresponsive(session: SessionRecord, message: string): void;
   probeUnresponsiveLogs: Map<string, unknown>;
   paneWriteLocks: Map<string, Promise<void>>;
@@ -1617,8 +1619,14 @@ type SessionServiceInternals = {
     processAlive: boolean;
     tmuxActivityAt?: Date | null;
     probeUnresponsive: boolean;
+    probeTimedOut?: boolean;
     diagnostic?: string;
   }>;
+  readReportingPaneState(
+    tmuxSession: string,
+    session?: SessionRecord,
+    readExists?: () => Promise<boolean>,
+  ): Promise<{ exists: boolean; paneDead: boolean; diagnostic?: string }>;
   runAttentionMonitor(baseline: boolean): Promise<void>;
   pollAttentionStates(baseline: boolean): Promise<void>;
   attentionMonitorRunning: boolean;
@@ -1639,6 +1647,28 @@ type SessionServiceInternals = {
   requeueTypedMessageAtHead(sessionId: string, message: string): void;
   withPaneWriteLock<T>(paneKey: string, task: () => Promise<T>): Promise<T>;
   lifecycle: SessionLifecycleRegister;
+  runtimeProbeStreaks: Map<
+    string,
+    {
+      tmuxSession: string;
+      agentLaunchId: string | undefined;
+      since: number;
+      failures: number;
+      nextProbeAt: number;
+      timedOut: boolean;
+      diagnostic: string | undefined;
+      enteredEventAt?: number;
+      episodeLogged: boolean;
+      persistentLogged: boolean;
+      readout: boolean;
+    }
+  >;
+  retainDetectionError(
+    session: SessionRecord,
+    failure: { diagnostic: string; timedOut: boolean; counted?: boolean },
+    errorSource: "runtime_probe" | "other",
+    probeRevision: number,
+  ): SessionRecord;
 };
 
 function sessionServiceInternals(service: unknown): SessionServiceInternals {

@@ -30,9 +30,6 @@ let service: SessionService;
 let config: AppConfig;
 let serviceModule: Awaited<ReturnType<typeof loadSessionServiceModule>>;
 let accounts: { id: string; configDir: string; createdAt: string; authenticated: boolean }[] = [];
-// Captured before the harness installs fake timers, which also fake hrtime.
-const realClock = process.hrtime.bigint;
-
 function record(overrides: Partial<SessionRecord> = {}) {
   return runningSession({ worktree: false, ...overrides });
 }
@@ -82,11 +79,7 @@ describe("full-view list cache", () => {
     const first = await service.list();
     expect(first).toHaveLength(500);
     const enrich = enrichedIds();
-    const startedAt = realClock();
     const second = await service.list();
-    console.info(
-      `full list with 500 records, 50 running: ${(Number(realClock() - startedAt) / 1e6).toFixed(1)} ms`,
-    );
     expect(second).toHaveLength(500);
     expect([...enrich.ids].sort()).toEqual([...runningIds].sort());
     expect(second.find((view) => view.id === "idle-7")).toMatchObject({
@@ -480,15 +473,9 @@ describe("full-view list cache", () => {
     service.dispose();
     await newService();
     const internals = sessionServiceInternals(service);
-    const warmStartedAt = realClock();
     await internals.warmFullViewCache();
-    const warmMs = Number(realClock() - warmStartedAt) / 1e6;
     const enrich = enrichedIds();
-    const startedAt = realClock();
     const views = await service.list();
-    console.info(
-      `restart: warm ${warmMs.toFixed(1)} ms, first full list ${(Number(realClock() - startedAt) / 1e6).toFixed(1)} ms`,
-    );
     expect(views).toHaveLength(500);
     expect([...enrich.ids].sort()).toEqual([...runningIds].sort());
   }, 120_000);
@@ -637,18 +624,31 @@ describe("full-view list cache", () => {
     expect(enrich.ids).toContain("idle");
   });
 
-  it("reports a running row's probe failure as an error row", async () => {
+  it("keeps a running row's last known state on one probe failure and reports an error row on the third", async () => {
     metadata.writeSession(TEST_DATA_DIR, record({ id: "run" }));
     metadata.writeSession(TEST_DATA_DIR, stopped("idle"));
     const internals = sessionServiceInternals(service);
     const original = internals.readRuntimeSnapshot.bind(internals);
-    vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation((session, ...rest) => {
-      if (session.id === "run") return Promise.reject(new Error("tmux unavailable"));
-      return original(session, ...rest);
-    });
-    const run = (await service.list()).find((view) => view.id === "run");
-    expect(run).toMatchObject({ state: "error" });
-    expect(run?.error).toMatch(/^Session status detection failed: /);
+    const read = vi
+      .spyOn(internals, "readRuntimeSnapshot")
+      .mockImplementation((session, ...rest) => {
+        if (session.id === "run") return Promise.reject(new Error("tmux unavailable"));
+        return original(session, ...rest);
+      });
+    const runRow = async () => (await service.list()).find((view) => view.id === "run");
+    const runReads = () => read.mock.calls.filter(([session]) => session.id === "run").length;
+    const first = await runRow();
+    expect(first?.state).not.toBe("error");
+    expect(first?.error).toBeUndefined();
+    expect(runReads()).toBe(1);
+    vi.advanceTimersByTime(2_000);
+    expect((await runRow())?.state).not.toBe("error");
+    expect(runReads()).toBe(2);
+    vi.advanceTimersByTime(4_000);
+    const third = await runRow();
+    expect(runReads()).toBe(3);
+    expect(third).toMatchObject({ state: "error" });
+    expect(third?.error).toMatch(/^Session status detection failed: tmux unavailable/);
     expect(internals.fullViewCache.has("run")).toBe(false);
   });
 

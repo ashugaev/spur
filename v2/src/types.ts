@@ -1633,6 +1633,14 @@ export interface SessionSidecarView {
   deadPane?: boolean;
 }
 
+/** Runtime probe reads keep failing; the view holds the last known state. */
+export interface RuntimeProbeStale {
+  /** ISO UTC time of the first failed read in the streak. */
+  since: string;
+  /** Consecutive failed reads. */
+  failures: number;
+}
+
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
@@ -1665,6 +1673,7 @@ export interface SessionView extends Omit<
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
+  runtimeProbeStale?: RuntimeProbeStale;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
@@ -1744,6 +1753,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
+  runtimeProbeStale?: RuntimeProbeStale;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
