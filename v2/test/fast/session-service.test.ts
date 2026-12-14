@@ -62276,16 +62276,19 @@ describe("SessionService", () => {
         "refuses %s before stopping the predecessor or creating a successor topic",
         async (change) => {
           const { service, sessions, targets } = await setupReportingHandoff();
+          const project = requireFixtureValue(service.config.projects.api);
           if (change === "source removed") {
-            delete service.config.projects.api.sources.reporting;
+            delete project.sources.reporting;
           } else if (change === "forum changed") {
-            const source = service.config.projects.api.sources.reporting;
+            const source = project.sources.reporting;
             if (source?.type !== "telegram") throw new Error("Expected reporting source");
             source.chatId = -3003;
           } else if (change === "topic missing") {
             const target = targets.get("shp-1");
             if (!target) throw new Error("Expected predecessor target");
-            targets.set("shp-1", { ...target, messageThreadId: undefined });
+            const targetWithoutTopic = { ...target };
+            delete targetWithoutTopic.messageThreadId;
+            targets.set("shp-1", targetWithoutTopic);
           } else {
             hasPendingTelegramSendMock.mockImplementation(
               (_dir: string, sessionId: string) => sessionId === "shp-1",
@@ -62328,7 +62331,8 @@ describe("SessionService", () => {
               await handoff;
               expect(targets.get("shp-2")?.messageThreadId).toBe(66);
             } else {
-              const source = service.config.projects.api.sources.reporting;
+              const project = requireFixtureValue(service.config.projects.api);
+              const source = project.sources.reporting;
               if (source?.type !== "telegram") throw new Error("Expected reporting source");
               source.chatId = -3003;
               release(66);
