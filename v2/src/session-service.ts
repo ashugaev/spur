@@ -3759,6 +3759,12 @@ function resolveSpawnDefaultBranch(args: {
   return args.overrides?.defaultBranch ?? args.project.defaultBranch;
 }
 
+function jiraBacklogUrlKey(value: string): string {
+  const url = URL.parse(value);
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "";
+  return `${url.host}${url.pathname.replace(/\/+$/, "")}`;
+}
+
 function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessionRequest {
   if (request.project !== SHEPHERD_PROJECT_ID) {
     return request;
@@ -14712,13 +14718,51 @@ export class SessionService {
   }
 
   listAvailableBacklog(): AvailableBacklogItem[] {
-    const items: AvailableBacklogItem[] = [];
-    for (const [projectId, project] of Object.entries(this.config.projects)) {
-      for (const backlogId of Object.keys(project.backlog)) {
-        items.push(...readAvailableBacklogItems(this.config.dataDir, projectId, backlogId));
+    const { dataDir, projects } = this.config;
+    const blocks = Object.entries(projects).flatMap(([projectId, project]) =>
+      Object.entries(project.backlog).map(([backlogId, binding]) => ({
+        projectId,
+        hideLinked: binding.hideLinkedTasksAfterClose,
+        items: readAvailableBacklogItems(dataDir, projectId, backlogId),
+      })),
+    );
+    const linkedUrls = new Map<string, Set<string>>();
+    for (const { projectId, hideLinked, items } of blocks) {
+      if (hideLinked && items.length && !linkedUrls.has(projectId)) {
+        linkedUrls.set(projectId, new Set());
       }
     }
-    return items;
+    if (!linkedUrls.size) return blocks.flatMap(({ items }) => items);
+
+    const collect = (session: SessionRecord, archived: boolean) => {
+      const urls = linkedUrls.get(session.project);
+      if (!urls || session.status === "spawning" || !session.launchCommand.trim()) return;
+      const slots = archived
+        ? this.archivedBacklogSlots(session)
+        : this.displaySlotsForSession(session);
+      for (const link of slots?.links ?? []) {
+        if (link.label !== "tracker" && link.label !== "jira") continue;
+        const key = jiraBacklogUrlKey(link.url);
+        if (key) urls.add(key);
+      }
+    };
+    for (const session of listSessions(dataDir)) collect(session, false);
+    for (const session of listArchivedSessions(dataDir, () => true, new Set(linkedUrls.keys()))) {
+      collect(session, true);
+    }
+
+    return blocks.flatMap(({ projectId, hideLinked, items }) => {
+      const urls = hideLinked ? linkedUrls.get(projectId) : undefined;
+      return urls?.size ? items.filter(({ url }) => !urls.has(jiraBacklogUrlKey(url))) : items;
+    });
+  }
+
+  private archivedBacklogSlots(session: SessionRecord): SessionSlots | undefined {
+    if (session.status === "stopped" && !session.terminalSlotsCaptured) {
+      const workspace = readWorkspaceState(this.config.dataDir, workspaceIdOf(session));
+      if (workspace) return workspace.slots;
+    }
+    return session.slots;
   }
 
   listStateSubscriptions(subscriberId: string): SessionStateSubscriptionListResponse {

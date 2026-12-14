@@ -11,7 +11,7 @@ Session-state subscriptions accept `completed` for retained task completion; lif
 `mcp.port` (instance-only, `1..65535`, loopback, default first port from `4311` distinct from daemon/UI): `v2/src/config.ts`, `v2/src/ports.ts`; [MCP](mcp.md).
 `SPUR_MCP_TUNNEL_PROFILE`, `CONTROL_PLANE_API_KEY`, `SPUR_MCP_TUNNEL_ENV_FILE`: `v2/src/mcp-tunnel.ts`; [tunnel setup](mcp.md#connect-openai-products).
 Reviewer App JSON `repositories`, `receiptRoot`, `code|browser.{appId,keyPath}`: caller-owned `--app-config` file; `v2/src/review-app.ts`.
-`SPUR_REVIEW_APP_CONFIG`: reviewer App config; `repositories` scopes interface consent requests; `v2/src/review-interface-consent.ts`.
+`SPUR_REVIEW_APP_CONFIG`: daemon-side reviewer App JSON; `repositories` allowlist required for interface requests/answers; full App config required for publication — `v2/src/review-interface-consent.ts`.
 Admission variables `SPUR_CODE_REVIEW_ACTOR`, `SPUR_BROWSER_REVIEW_ACTOR`: distinct bot actor IDs; `.github/workflows/ci-ready-admission.yml`.
 
 ## Config registry
@@ -136,6 +136,7 @@ Type/constraint/default per key; full validation source `v2/src/config.ts`.
 - `spawn.autoClose` (optional boolean): work-item session closure policy; deprecated `autoComplete` alias accepted indefinitely, equal aliases accepted, opposite aliases rejected; types, supported events, multi-block/desk guards: `v2/src/config.ts`; current/retained opt-in and age gate: `v2/src/triggers.ts`; compatible registry output: `v2/src/metadata.ts`; manual spawn [selfDestruct](#selfdestruct-steps) remains separate.
 - `send.{interrupt false, prompt}`. `false` opens a send window (default 30s, `SPUR_IDLE_WAIT_BEFORE_FLUSH_MS`; `telegram:message` batches use 2s, never above the env value), counted from the agent's last activity.
 - `projects.<id>.backlog.<backlogId>.{source,query,intervalMs 60000,runOnStart false}` (`.spawn` parsed, ignored — wire a `jira:work_item.new` trigger instead).
+- `projects.<id>.backlog.<backlogId>.hideLinkedTasksAfterClose` (default `false`) hides Jira issues explicitly linked to retained, launched sessions in the same project, including closed sessions. [Source](../v2/src/session-service.ts).
 - Launch UI (spawn, respawn, handoff, desk spawn): agent/model-supported Reasoning choices; Default inherits live project effort; same-agent respawn/handoff carries current effort until Default clears it; [API](daemon-api.md).
 
 ## Admission control

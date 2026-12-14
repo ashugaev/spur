@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { archiveSessions, listSessions, readSession } from "./metadata.js";
 import { listOpenPullRequests, resolveRepoSlug } from "./session-pr.js";
 import { workspaceIdOf } from "./session-desk.js";
+import { readWorkspaceState, resolveWorkspaceState } from "./workspace-store.js";
 import {
   hasUncommittedChanges,
   hasUnpushedCommits,
@@ -1031,7 +1032,14 @@ export function createGcDeps(
         if (blockReason) throw new Error(`Session GC blocked: ${blockReason}`);
       });
     },
-    archiveGroup: (members) => archiveSessions(config.dataDir, members),
+    archiveGroup: (members) =>
+      archiveSessions(config.dataDir, members, (record) => {
+        const bindings = Object.values(config.projects[record.project]?.backlog ?? {});
+        if (!bindings.some((binding) => binding.hideLinkedTasksAfterClose)) return null;
+        return record.terminalSlotsCaptured
+          ? readWorkspaceState(config.dataDir, workspaceIdOf(record))
+          : resolveWorkspaceState(config.dataDir, record);
+      }),
     pruneRepo: async (_group, freshMembers) => {
       const repoPath = await repoPathForGroup(freshMembers);
       await pruneRepoWorktrees(repoPath);
