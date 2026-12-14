@@ -3417,6 +3417,34 @@ describe("listArchivedSessions", () => {
     expect(seen.sort()).toEqual(["api/api-1", "api/api-2"]);
   });
 
+  it("scopes the archive listing to selected projects and refreshes moved and replaced records", async () => {
+    const dataDir = await newDataDir();
+    archiveRecords(dataDir, ["api-1"]);
+    const root = join(dataDir, "sessions-archive");
+    const projectDir = join(root, "api");
+    const path = join(projectDir, "api-1.json");
+    mkdirSync(join(root, "other", "unreadable.json"), { recursive: true });
+    const old = new Date("2026-03-18T10:02:00.000Z");
+    utimesSync(projectDir, old, old);
+    utimesSync(path, old, old);
+    const list = () => listArchivedSessions(dataDir, () => true, new Set(["api"]));
+    const [original] = list();
+    expect(original?.id).toBe("api-1");
+    expect(list()[0]).toBe(original);
+
+    const replacement = `${path}.replacement`;
+    writeFileSync(replacement, readFileSync(path, "utf-8").replace("ship it", "test it"));
+    utimesSync(replacement, old, old);
+    renameSync(replacement, path);
+    expect(list()[0]?.prompt).toBe("test it");
+
+    renameSync(path, join(dataDir, "sessions", "api", "api-1.json"));
+    expect(list()).toEqual([]);
+    expect(listSessions(dataDir)[0]?.prompt).toBe("test it");
+    archiveSessions(dataDir, [{ id: "api-1", project: "api" }]);
+    expect(list()[0]?.prompt).toBe("test it");
+  });
+
   it("returns nothing without an archive", async () => {
     expect(listArchivedSessions(await newDataDir(), () => true)).toEqual([]);
   });

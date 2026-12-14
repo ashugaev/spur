@@ -16371,8 +16371,11 @@ describe("SessionService", () => {
         inputs.push({ panePid, text });
       });
       const service = await createDisposedSessionService({ realPaneGeneration: true });
-      service.dispose();
       const internals = sessionServiceInternals(service);
+      // Let restore schedule delivery, but keep this fixture's drain ownership manual.
+      const autonomousDelivery = vi
+        .spyOn(internals, "runDeliveryLoop")
+        .mockResolvedValue(undefined);
       // Hold readiness at a settled prompt; exercise the real pane FIFO and
       // generation checks rather than the independent transcript settle clock.
       const classify = internals.classifySessionRecord.bind(internals);
@@ -16431,6 +16434,7 @@ describe("SessionService", () => {
       );
       expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["queued behind A"]);
       await expect(service.restore("api-1")).resolves.toMatchObject({ status: "running" });
+      expect(autonomousDelivery).toHaveBeenCalledWith("api-1");
       expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
       expect(panePid).toBe(process.ppid);
       vi.setSystemTime(Date.now() + 60_000);
@@ -52670,14 +52674,15 @@ describe("SessionService", () => {
     });
 
     const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z") as unknown as {
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+      deferBackgroundLoops: true,
+    }) as unknown as {
       restore(sessionId: string): Promise<SessionView>;
       runSessionGcSweep(): Promise<void>;
       lastSessionGcSweepAt: number;
       restoreWarmupUntil: Map<string, number>;
       dispose(): void;
     };
-    service.dispose();
     service.lastSessionGcSweepAt = 0;
 
     const restore = service.restore("api-2");
@@ -52762,14 +52767,15 @@ describe("SessionService", () => {
     });
 
     const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z") as unknown as {
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+      deferBackgroundLoops: true,
+    }) as unknown as {
       restore(sessionId: string): Promise<SessionView>;
       runSessionGcSweep(): Promise<void>;
       lastSessionGcSweepAt: number;
       restoreWarmupUntil: Map<string, number>;
       dispose(): void;
     };
-    service.dispose();
     service.lastSessionGcSweepAt = 0;
     pruneRepoWorktreesMock.mockClear();
 
@@ -55924,7 +55930,6 @@ describe("SessionService", () => {
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
       deferBackgroundLoops: true,
     });
-    service.dispose();
 
     await expect(service.restore("api-1")).rejects.toThrow(
       "Failed to restore api-1: Agent claude exited before restore became ready",
