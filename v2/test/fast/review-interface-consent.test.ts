@@ -145,6 +145,32 @@ it("preserves first PR/task binding when renewal uses fresh source payload", () 
 });
 
 describe("semantic interface consent", () => {
+  it("persists delivery proof without treating legacy absence as unattempted", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "spur-consent-delivery-"));
+    try {
+      const record = proposal();
+      expect(record.telegramDelivery).toBe("unattempted");
+      for (const telegramDelivery of ["unattempted", "unknown", "delivered"] as const) {
+        metadata.writeInterfaceConsent(dataDir, { ...record, telegramDelivery });
+        expect(metadata.readInterfaceConsent(dataDir, record.session)).toEqual({
+          ...record,
+          telegramDelivery,
+        });
+      }
+      const { telegramDelivery: _delivery, ...legacy } = record;
+      metadata.writeInterfaceConsent(dataDir, legacy);
+      expect(
+        metadata.readInterfaceConsent(dataDir, record.session)?.telegramDelivery,
+      ).toBeUndefined();
+      const delivered = { ...record, telegramDelivery: "delivered" as const };
+      expect(proposeConsent(delivered, record, 2000).telegramDelivery).toBe("unattempted");
+      for (const telegramDelivery of [null, "retry", ["unknown"], 1, {}])
+        expect(() => parseConsent({ ...record, telegramDelivery })).toThrow();
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("presents before/after/constraints compactly before PR exists", () => {
     const record = proposeConsent(
       {

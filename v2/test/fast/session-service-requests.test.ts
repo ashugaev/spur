@@ -18,6 +18,7 @@ import {
   readCurrentBranchMock,
   readInterfaceConsentMock,
   readSessionArtifactMock,
+  readTelegramBindingsMock,
   readTelegramReplyTargetMock,
   resetSessionServiceHarness,
   retireTelegramRequestChoicesMock,
@@ -115,7 +116,7 @@ const telegramSource = {
 };
 
 // Monitor-driven service bound to a forum topic; the first tick is the baseline.
-async function telegramService() {
+async function telegramService(record?: SessionRecord) {
   const config = baseConfig();
   config.projects.api.sources = { agentChat: telegramSource };
   loadConfigMock.mockReturnValue(config);
@@ -127,7 +128,7 @@ async function telegramService() {
     messageThreadId: 22,
     updatedAt: "2026-03-18T10:02:00.000Z",
   });
-  createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+  createSessionStore(record ?? runningSession({ agentLaunchId: "launch-a" }));
   const { SessionService } = await loadSessionServiceModule();
   const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
   await vi.advanceTimersByTimeAsync(0);
@@ -764,6 +765,195 @@ describe("SessionService requests", () => {
       consentRepositoryMock.mockResolvedValue("owner/repo");
       readCurrentBranchMock.mockResolvedValue(runningSession().branch);
     }
+
+    async function consentEvent(service: Awaited<ReturnType<typeof createService>>) {
+      const view = await service.get("api-1");
+      if (view.request?.kind !== "consent") throw new Error("expected a consent request");
+      const event: SessionAttentionEvent = {
+        kind: "attention",
+        sessionId: view.id,
+        attention: "needs_input",
+        origin: "declared",
+        request: view.request,
+        view,
+      };
+      const notify = () =>
+        (
+          service as unknown as { telegramAttention(event: SessionAttentionEvent): Promise<void> }
+        ).telegramAttention(event);
+      return { notify };
+    }
+
+    it("reconciles consent after binding on an unchanged edge without changing the request", async () => {
+      allowConsent();
+      const service = await telegramService();
+      try {
+        const target = readTelegramReplyTargetMock();
+        readTelegramReplyTargetMock.mockReturnValue(null);
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const original = await service.readTaskStatus("api-1");
+        const consent = readInterfaceConsentMock();
+        await advanceTicks(2);
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(writeTelegramOfferMock).not.toHaveBeenCalled();
+        expect(readInterfaceConsentMock().telegramDelivery).toBe("unattempted");
+
+        readTelegramReplyTargetMock.mockReturnValue(target);
+        await advanceTicks(3);
+        expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+        expect(readInterfaceConsentMock()).toMatchObject({
+          challenge: consent.challenge,
+          generation: consent.generation,
+          telegramDelivery: "delivered",
+        });
+        expect(await service.readTaskStatus("api-1")).toEqual(original);
+        expect(writeTelegramOfferMock.mock.calls[0]?.[3]).toEqual([
+          expect.objectContaining({
+            sessionId: "api-1",
+            interfaceConsent: { challenge: consent.challenge, decision: "approved" },
+          }),
+          expect.objectContaining({
+            interfaceConsent: { challenge: consent.challenge, decision: "rejected" },
+          }),
+        ]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("reconciles unattempted consent on startup and keeps acknowledged delivery across restart", async () => {
+      allowConsent();
+      const store = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const first = await createService();
+      await first.writeTaskStatus("api-1", consentDeclaration);
+      first.dispose();
+      const record = store.get("api-1") as SessionRecord;
+      const second = await telegramService(record);
+      await vi.waitFor(() => expect(sendTelegramReplyMock).toHaveBeenCalledOnce());
+      second.dispose();
+      const third = await telegramService(record);
+      try {
+        await advanceTicks(3);
+        expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+        expect(readInterfaceConsentMock().telegramDelivery).toBe("delivered");
+      } finally {
+        third.dispose();
+      }
+    });
+
+    it("claims consent before sending so racing posts and ambiguous failures never replay", async () => {
+      allowConsent();
+      const service = await telegramService();
+      try {
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const { notify } = await consentEvent(service);
+        let rejectSend: (error: Error) => void = () => {};
+        let started: () => void = () => {};
+        const sending = new Promise<void>((resolve) => {
+          started = resolve;
+        });
+        sendTelegramReplyMock.mockImplementationOnce(() => {
+          expect(readInterfaceConsentMock().telegramDelivery).toBe("unknown");
+          started();
+          return new Promise((_resolve, reject) => {
+            rejectSend = reject;
+          });
+        });
+        const first = notify();
+        await sending;
+        await Promise.all([notify(), notify()]);
+        expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+        rejectSend(new Error("Reply outcome unknown after partial photo delivery"));
+        await first;
+        await advanceTicks(3);
+        expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+        expect(readInterfaceConsentMock().telegramDelivery).toBe("unknown");
+
+        service.dispose();
+        // Keep the declaration and consent metadata; rebuild only the service.
+        const { SessionService } = await loadSessionServiceModule();
+        const restarted = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        try {
+          await advanceTicks(3);
+          expect(sendTelegramReplyMock).toHaveBeenCalledOnce();
+        } finally {
+          restarted.dispose();
+        }
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each([undefined, "unknown", "delivered"] as const)(
+      "never replays consent with legacy or attempted delivery state %s",
+      async (telegramDelivery) => {
+        allowConsent();
+        const service = await telegramService();
+        try {
+          await service.writeTaskStatus("api-1", consentDeclaration);
+          const { telegramDelivery: _delivery, ...record } =
+            readInterfaceConsentMock() as InterfaceConsent;
+          writeInterfaceConsentMock(TEST_DATA_DIR, {
+            ...record,
+            ...(telegramDelivery ? { telegramDelivery } : {}),
+          });
+          await advanceTicks(3);
+          expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+          expect(writeTelegramOfferMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each<[string, Partial<InterfaceConsent>]>([
+      ["expired", { expiresAt: "2026-03-18T10:04:00.000Z" }],
+      ["superseded", { challenge: "another-challenge" }],
+      ["another requester", { session: "api-2" }],
+      ["another authority", { authority: "desk-2" }],
+      ["another project", { projectId: "other" }],
+      ["another branch", { branch: "feature/other" }],
+      ["decided", { decision: "approved" }],
+    ])("rejects a stale attention event when consent is %s", async (_reason, changes) => {
+      allowConsent();
+      const service = await telegramService();
+      try {
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const { notify } = await consentEvent(service);
+        writeInterfaceConsentMock(TEST_DATA_DIR, { ...readInterfaceConsentMock(), ...changes });
+        await notify();
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(writeTelegramOfferMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["removed", "changed forum", "foreign owner"] as const)(
+      "keeps consent unattempted when its binding is %s",
+      async (reason) => {
+        allowConsent();
+        const service = await telegramService();
+        try {
+          await service.writeTaskStatus("api-1", consentDeclaration);
+          const { notify } = await consentEvent(service);
+          const config = (service as unknown as { config: ReturnType<typeof baseConfig> }).config;
+          if (reason === "removed") config.projects.api.sources = {};
+          if (reason === "changed forum")
+            config.projects.api.sources = { agentChat: { ...telegramSource, chatId: -2002 } };
+          if (reason === "foreign owner")
+            readTelegramBindingsMock.mockReturnValue(
+              new Map([["-1001:22", { chatId: -1001, messageThreadId: 22, sessionId: "api-2" }]]),
+            );
+          await notify();
+          expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+          expect(writeTelegramOfferMock).not.toHaveBeenCalled();
+          expect(readInterfaceConsentMock().telegramDelivery).toBe("unattempted");
+        } finally {
+          service.dispose();
+        }
+      },
+    );
 
     it("shows the next question after delivery retires the consent declaration", async () => {
       allowConsent();
