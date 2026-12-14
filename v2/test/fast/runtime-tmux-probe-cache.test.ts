@@ -983,8 +983,30 @@ describe("runtime-tmux shared probe cache", () => {
     });
     await expect(isProcessRunningInTmux("api-1", ["node"])).rejects.toMatchObject({
       name: "TmuxProbeUnknownError",
+      timedOut: true,
     });
     expect(mock.psCalls()).toBe(1);
+  });
+
+  it("tmuxSessionExists rejects timedOut:true on a list-windows deadline abort, false on a plain non-zero exit", async () => {
+    execFileAsyncMock.mockImplementation(async () => {
+      throw psDeadlineAbort();
+    });
+    const { tmuxSessionExists } = await import("../../src/runtime-tmux.js");
+    await expect(tmuxSessionExists("api-1")).rejects.toMatchObject({
+      name: "TmuxProbeUnknownError",
+      timedOut: true,
+    });
+
+    vi.resetModules();
+    execFileAsyncMock.mockImplementation(async () => {
+      throw Object.assign(new Error("tmux exited 1"), { code: 1, killed: false });
+    });
+    const fresh = await import("../../src/runtime-tmux.js");
+    await expect(fresh.tmuxSessionExists("api-1")).rejects.toMatchObject({
+      name: "TmuxProbeUnknownError",
+      timedOut: false,
+    });
   });
 
   it("T3: an AbortError without a TimeoutError cause stays unknown but not a timeout", async () => {
