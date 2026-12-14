@@ -300,6 +300,7 @@ import {
   logSpurEvent,
   logSpurEventUncollapsed,
   logUserInputEvent,
+  SIDECAR_EXITED_EVENT,
   sessionEventLogPath,
   type SpurLogEntry,
   type UserInputKind,
@@ -426,6 +427,7 @@ import {
   sendMessageToTmux,
   sendSensitiveMessageToTmux,
   tmuxPaneDead,
+  tmuxPaneDeadStatus,
   tmuxSessionExists,
   waitForTmuxReady,
   inspectMissedPaste,
@@ -699,6 +701,7 @@ import {
   type SessionDeskMember,
   type SessionView,
   type SessionListView,
+  type SidecarStartView,
   type SidecarStopReport,
   type SidecarStopView,
   type SessionListItemView,
@@ -2364,11 +2367,21 @@ function tryRealpath(path: string): string {
   }
 }
 
+// A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
+// quoted value. A key path leads the message, followed by a space or ": ":
+// lowercase-initial identifier characters, dots, dashes and numeric brackets only.
+function rejectionReason(message: string): string {
+  if (message.startsWith("invalid YAML")) return message;
+  const field = /^([a-z][\w-]*(?:\.[\w-]+|\[\d+\])*)(?: |: )/.exec(message)?.[1];
+  return field ? `${field} is invalid` : "config is invalid";
+}
+
 // Cache stamp for a config file: mtime alone can repeat when two writes land
 // inside the filesystem's mtime resolution, so size rides along. Any stat
 // failure (unlinked mid-call, EACCES, a flaky network mount) yields no stamp
 // rather than throwing — callers on the 2s dashboard tick must not abort a
 // whole cycle over one unreadable file.
+
 function tryConfigStamp(path: string): string | undefined {
   try {
     const stats = statSync(path);
@@ -3745,6 +3758,12 @@ function resolveSpawnDefaultBranch(args: {
   return args.overrides?.defaultBranch ?? args.project.defaultBranch;
 }
 
+function jiraBacklogUrlKey(value: string): string {
+  const url = URL.parse(value);
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "";
+  return `${url.host}${url.pathname.replace(/\/+$/, "")}`;
+}
+
 function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessionRequest {
   if (request.project !== SHEPHERD_PROJECT_ID) {
     return request;
@@ -3984,9 +4003,9 @@ function resolveHandoffSpawnRequest(
 }
 
 // An explicit, user-typed branch that already satisfies branchNaming is kept
-// verbatim (only trimmed) so strict, case-sensitive schemes like "^[A-Z]+-[0-9]+$"
-// survive. Otherwise fall back to slugifying; the later assertBranchNameMatches
-// still rejects input that does not match after normalization.
+// verbatim (only trimmed). Otherwise normalizeBranchName replaces only what git
+// rejects; the later assertBranchNameMatches still rejects input that does not
+// match after normalization.
 function resolveExplicitBranch(
   requestBranch: string,
   branchNaming: ProjectBranchNamingConfig | undefined,
@@ -3994,6 +4013,19 @@ function resolveExplicitBranch(
   const trimmed = requestBranch.trim();
   if (branchNaming && matchesBranchNaming(trimmed, branchNaming)) return trimmed;
   return normalizeBranchName(trimmed) || undefined;
+}
+
+// Resolve request.branch once at the spawn boundary so workspace reuse,
+// preflight gates and branch resolution all see the cleaned value; a branch
+// that cleans to empty is dropped and behaves like an omitted one.
+function withResolvedExplicitBranch(
+  request: SpawnSessionRequest,
+  branchNaming: ProjectBranchNamingConfig | undefined,
+): SpawnSessionRequest {
+  if (!request.branch) return request;
+  const { branch: requestBranch, ...rest } = request;
+  const branch = resolveExplicitBranch(requestBranch, branchNaming);
+  return branch ? { ...rest, branch } : rest;
 }
 
 async function resolveQuotaFallbackBranch(
@@ -4519,7 +4551,7 @@ export class SessionService {
   // tryConfigStamp), pruned against the included id set in runDashboardCacheTick.
   private readonly sessionProjectCache = new Map<
     string,
-    { configPath: string; stamp: string; project: ProjectConfig | undefined }
+    { configPath: string; stamp: string; project: ProjectConfig | undefined; error?: string }
   >();
   private readonly restoreWarmupUntil = new Map<string, number>();
   // Throttles session.sidecar.age_warning to once per sidecar per
@@ -4728,6 +4760,10 @@ export class SessionService {
   // identity, unrelated to which OTHER session was holding a port it was
   // waiting on.
   private readonly sidecarStartNoopIdentity = new Map<string, { pid: number; starttime: number }>();
+  // Pane identity whose death session.sidecar.exited already logged, per viewing
+  // session. In memory only: a pane still dead after a daemon restart logs once more.
+  // Keyed sidecarConflictKey(viewerId, name).
+  private readonly sidecarExitLogged = new Map<string, { pid: number; starttime: number }>();
   // Test-only (spur#859 B4): a fixture asserting "no leaked sidecar
   // process trees" over the real HTTP /sidecars/sweep route would
   // otherwise scan the real host process table — on a host with even one
@@ -5484,14 +5520,17 @@ export class SessionService {
           const result = await this.withWorkspaceLifecycleLocks(candidate.id, async () => {
             const tmuxName = await this.memoryShedSidecarTarget(candidate.id, name);
             if (!tmuxName || !liveTmux.has(tmuxName)) return null;
+            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
+            const latestProject = this.resolveProjectForSession(latest);
+            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
+            // Block the endpoint before the kill, like every other deliberate kill:
+            // the dead pane must not read as a late exit.
+            this.invalidateSidecarEndpoint(ownerId, name);
             const stopped = await killTmuxSessionTree(tmuxName);
             // Drop the owner's sidecarProcs entry the same way every other
             // sidecar kill site does — otherwise its dead pane's pgid stays
             // "live" to buildSidecarClaims/findLeakedSidecarTrees until the
             // sidecar restarts, masking the orphan from the sweep and doctor.
-            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
-            const latestProject = this.resolveProjectForSession(latest);
-            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
             this.clearSidecarProcEntry(ownerId, name);
             return {
               attempted: true,
@@ -9892,6 +9931,10 @@ export class SessionService {
       const sessionId = key.split("\0")[0] ?? key;
       if (!liveIds.has(sessionId)) this.sidecarStartNoopIdentity.delete(key);
     }
+    for (const key of this.sidecarExitLogged.keys()) {
+      const sessionId = key.split("\0")[0] ?? key;
+      if (!liveIds.has(sessionId)) this.sidecarExitLogged.delete(key);
+    }
     for (const sessionId of this.codexMcpDialogOverrides.keys()) {
       if (!liveIds.has(sessionId)) {
         this.codexMcpDialogOverrides.delete(sessionId);
@@ -12161,15 +12204,24 @@ export class SessionService {
   private resolveProjectForSession(
     session: Pick<SessionRecord, "id" | "project" | "worktreePath">,
   ): ProjectConfig | undefined {
+    return this.resolveSessionProject(session).project;
+  }
+
+  // `rejected` is set when the session's own spur.yaml exists but yields no project,
+  // so the daemon project config is the one in effect.
+  private resolveSessionProject(session: Pick<SessionRecord, "id" | "project" | "worktreePath">): {
+    project: ProjectConfig | undefined;
+    rejected?: { path: string; error: string };
+  } {
     if (session.project === SHEPHERD_PROJECT_ID) {
-      return buildShepherdProject(this.config.dataDir);
+      return { project: buildShepherdProject(this.config.dataDir) };
     }
     const pageId = parsePageProjectId(session.project);
     if (pageId !== null) {
       try {
-        return buildPageProject(this.config.dataDir, pageId);
+        return { project: buildPageProject(this.config.dataDir, pageId) };
       } catch {
-        return undefined;
+        return { project: undefined };
       }
     }
     const daemonProject = this.config.projects[session.project];
@@ -12182,7 +12234,7 @@ export class SessionService {
       : undefined;
     if (!projectConfigPath) {
       this.sessionProjectCache.delete(session.id);
-      return daemonProject;
+      return { project: daemonProject };
     }
 
     // No stamp means the file went unreadable between the lookup and the stat.
@@ -12196,16 +12248,27 @@ export class SessionService {
       cached.configPath === projectConfigPath &&
       cached.stamp === stamp
     ) {
-      return cached.project ?? daemonProject;
+      return {
+        project: cached.project ?? daemonProject,
+        ...(cached.error !== undefined
+          ? { rejected: { path: projectConfigPath, error: cached.error } }
+          : {}),
+      };
     }
 
     let localProject: ProjectConfig | undefined;
+    let rejectedError: string | undefined;
     try {
-      localProject = loadProjectConfig(projectConfigPath, this.config).projects[session.project];
+      localProject = loadProjectConfig(projectConfigPath, this.config, { sessionScoped: true })
+        .projects[session.project];
+      if (!localProject) {
+        rejectedError = `does not define projects.${session.project}`;
+      }
     } catch (error) {
       // Logged only on a cache miss, so a permanently broken config warns once
       // per (session, config stamp) instead of once per tick.
       const message = error instanceof Error ? error.message : String(error);
+      rejectedError = rejectionReason(message);
       this.logEvent("session.project_config.local.failed", {
         level: "warn",
         sessionId: session.id,
@@ -12218,10 +12281,16 @@ export class SessionService {
         configPath: projectConfigPath,
         stamp,
         project: localProject,
+        ...(rejectedError !== undefined ? { error: rejectedError } : {}),
       });
     }
 
-    return localProject ?? daemonProject;
+    return {
+      project: localProject ?? daemonProject,
+      ...(rejectedError !== undefined
+        ? { rejected: { path: projectConfigPath, error: rejectedError } }
+        : {}),
+    };
   }
 
   private sidecarConflictKey(sessionId: string, sidecarName: string): string {
@@ -13071,6 +13140,8 @@ export class SessionService {
   }
   private async startSidecarInternal(args: {
     session: SessionRecord;
+    // The session that asked for the start, when it is not the owner record.
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13097,6 +13168,7 @@ export class SessionService {
 
   private async startSidecarInternalLocked(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13180,6 +13252,7 @@ export class SessionService {
 
   private async startSidecarInternalBody(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13194,6 +13267,9 @@ export class SessionService {
     operation?.assertActive();
     args.session = this.pruneLegacySidecarLinks(args.session, new Set([args.sidecarName]));
     const tmuxName = sidecarTmuxSession(args.session.id, args.sidecarName);
+    const wasBlocked =
+      this.sidecarEndpoints.get(this.sidecarEndpointKey(args.session.id, args.sidecarName))
+        ?.blocked === true;
     this.invalidateSidecarEndpoint(args.session.id, args.sidecarName);
     // Presence AND unresponsiveness off one read each: a timeout-killed probe
     // reports "absent"/"dead", and acting on that reaps a healthy sidecar.
@@ -13212,12 +13288,21 @@ export class SessionService {
     const ProbeError = incompleteLaunch
       ? SidecarLaunchIncompleteError
       : SidecarProbeUnresponsiveError;
+    // An unreadable probe proved nothing about the pane: give the endpoint back so a
+    // later death still logs. A start that found it blocked, or an incomplete launch,
+    // keeps it blocked.
+    const refuseUnreadable = (what: string): never => {
+      if (!wasBlocked && !incompleteLaunch) {
+        this.allowSidecarEndpoint(args.session.id, args.sidecarName);
+      }
+      throw new ProbeError(
+        `Sidecar ${args.sidecarName} ${what} is unreadable (tmux did not answer); retry shortly`,
+      );
+    };
     // Unconditional: reapSidecarByName kills by tmux name, destructive with
     // or without a recorded identity.
     if (panePresence?.unresponsive || panePresence?.diagnostic) {
-      throw new ProbeError(
-        `Sidecar ${args.sidecarName} pane state is unreadable (tmux did not answer); retry shortly`,
-      );
+      refuseUnreadable("pane state");
     }
     const paneDead = panePresence?.dead ?? false;
     if (alive && !paneDead) {
@@ -13229,6 +13314,27 @@ export class SessionService {
       return this.sidecarNoopOutcome(args.session, args.sidecarName);
     }
     if (paneDead) {
+      // A pane that died before any tick saw it: this start is the only observer.
+      const deadIdentity = owner?.sidecarProcs?.[args.sidecarName];
+      if (deadIdentity) {
+        // Every live desk member showing a shared sidecar would log this death on a tick.
+        const viewerIds = new Set([args.callerId ?? args.session.id]);
+        if (!args.sidecar.mcp) {
+          for (const member of this.listDeskSessions(args.session)) {
+            const names = sessionSidecarNames(member, this.resolveProjectForSession(member));
+            if (names.includes(args.sidecarName)) viewerIds.add(member.id);
+          }
+        }
+        for (const viewerId of viewerIds) {
+          await this.observeSidecarExit(
+            viewerId,
+            args.session.id,
+            args.sidecarName,
+            deadIdentity,
+            () => wasBlocked,
+          );
+        }
+      }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
       this.clearSidecarProcEntry(args.session.id, args.sidecarName);
@@ -13243,9 +13349,7 @@ export class SessionService {
       // An unreadable probe cannot reclaim a recorded process or an
       // interrupted launch whose identity was never captured.
       if ((presence.unresponsive || presence.diagnostic) && (identity || incompleteLaunch)) {
-        throw new ProbeError(
-          `Sidecar ${args.sidecarName} tmux state is unreadable (tmux did not answer); retry shortly`,
-        );
+        refuseUnreadable("tmux state");
       }
       // Own-identity no-op: the tmux supervisor is gone, but the recorded
       // process is still the exact one genuinely serving the recorded
@@ -13841,6 +13945,61 @@ export class SessionService {
     );
   }
 
+  // Logs one session.sidecar.exited per viewing session and pane identity for a dead
+  // pane nobody ended on purpose. `isBlocked` is read after the status await, in the
+  // same synchronous block as every other check.
+  private async observeSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+    isBlocked: () => boolean,
+  ): Promise<void> {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    const exitStatus = await tmuxPaneDeadStatus(sidecarTmuxSession(ownerId, name));
+    this.logSidecarExit(viewerId, ownerId, name, identity, isBlocked(), exitStatus);
+  }
+
+  private sidecarExitAlreadyLogged(
+    viewerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+  ): boolean {
+    const logged = this.sidecarExitLogged.get(this.sidecarConflictKey(viewerId, name));
+    return logged?.pid === identity.pid && logged.starttime === identity.starttime;
+  }
+
+  private logSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+    blocked: boolean,
+    exitStatus: number | null,
+  ): void {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    if (this.deliveryStopped || blocked) return;
+    const viewer = readSession(this.config.dataDir, viewerId);
+    if (!viewer || isTerminalSessionStatus(viewer.status)) return;
+    const owner = readSession(this.config.dataDir, ownerId);
+    const recorded = owner?.sidecarProcs?.[name];
+    if (recorded?.pid !== identity.pid || recorded.starttime !== identity.starttime) return;
+    this.sidecarExitLogged.set(this.sidecarConflictKey(viewerId, name), {
+      pid: identity.pid,
+      starttime: identity.starttime,
+    });
+    this.logEvent(SIDECAR_EXITED_EVENT, {
+      level: "info",
+      sessionId: viewerId,
+      projectId: viewer.project,
+      message:
+        exitStatus === null
+          ? `Sidecar ${name} exited`
+          : `Sidecar ${name} exited with status ${exitStatus}`,
+      details: { sidecarName: name, tmuxSession: sidecarTmuxSession(ownerId, name), exitStatus },
+    });
+  }
+
   private async sidecarViews(
     session: SessionRecord,
     project: ProjectConfig | undefined,
@@ -13911,6 +14070,16 @@ export class SessionService {
       };
       this.sidecarViewObservationRevisions.set(view, observation.revision);
       views.push(view);
+      if (paneDead && sidecar && identity) {
+        await this.observeSidecarExit(
+          session.id,
+          owner.id,
+          name,
+          identity,
+          () =>
+            this.sidecarEndpoints.get(this.sidecarEndpointKey(owner.id, name))?.blocked === true,
+        );
+      }
       if (
         this.deliveryStopped ||
         !sidecar ||
@@ -14122,6 +14291,7 @@ export class SessionService {
       }
       const updated = await this.startSidecarInternal({
         session: owner,
+        callerId: currentSession.id,
         project: args.project,
         sidecarName,
         sidecar,
@@ -14547,13 +14717,51 @@ export class SessionService {
   }
 
   listAvailableBacklog(): AvailableBacklogItem[] {
-    const items: AvailableBacklogItem[] = [];
-    for (const [projectId, project] of Object.entries(this.config.projects)) {
-      for (const backlogId of Object.keys(project.backlog)) {
-        items.push(...readAvailableBacklogItems(this.config.dataDir, projectId, backlogId));
+    const { dataDir, projects } = this.config;
+    const blocks = Object.entries(projects).flatMap(([projectId, project]) =>
+      Object.entries(project.backlog).map(([backlogId, binding]) => ({
+        projectId,
+        hideLinked: binding.hideLinkedTasksAfterClose,
+        items: readAvailableBacklogItems(dataDir, projectId, backlogId),
+      })),
+    );
+    const linkedUrls = new Map<string, Set<string>>();
+    for (const { projectId, hideLinked, items } of blocks) {
+      if (hideLinked && items.length && !linkedUrls.has(projectId)) {
+        linkedUrls.set(projectId, new Set());
       }
     }
-    return items;
+    if (!linkedUrls.size) return blocks.flatMap(({ items }) => items);
+
+    const collect = (session: SessionRecord, archived: boolean) => {
+      const urls = linkedUrls.get(session.project);
+      if (!urls || session.status === "spawning" || !session.launchCommand.trim()) return;
+      const slots = archived
+        ? this.archivedBacklogSlots(session)
+        : this.displaySlotsForSession(session);
+      for (const link of slots?.links ?? []) {
+        if (link.label !== "tracker" && link.label !== "jira") continue;
+        const key = jiraBacklogUrlKey(link.url);
+        if (key) urls.add(key);
+      }
+    };
+    for (const session of listSessions(dataDir)) collect(session, false);
+    for (const session of listArchivedSessions(dataDir, () => true, new Set(linkedUrls.keys()))) {
+      collect(session, true);
+    }
+
+    return blocks.flatMap(({ projectId, hideLinked, items }) => {
+      const urls = hideLinked ? linkedUrls.get(projectId) : undefined;
+      return urls?.size ? items.filter(({ url }) => !urls.has(jiraBacklogUrlKey(url))) : items;
+    });
+  }
+
+  private archivedBacklogSlots(session: SessionRecord): SessionSlots | undefined {
+    if (session.status === "stopped" && !session.terminalSlotsCaptured) {
+      const workspace = readWorkspaceState(this.config.dataDir, workspaceIdOf(session));
+      if (workspace) return workspace.slots;
+    }
+    return session.slots;
   }
 
   listStateSubscriptions(subscriberId: string): SessionStateSubscriptionListResponse {
@@ -16232,6 +16440,7 @@ export class SessionService {
         throw new Error("branch must be a non-empty string when provided");
       }
 
+      request = withResolvedExplicitBranch(request, project.branchNaming);
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
@@ -17830,7 +18039,6 @@ export class SessionService {
     let launchSelection: AgentLaunchSelection;
     let authRegistration: AuthRegistration | undefined;
     let resolvedBranch: ResolvedSpawnBranch | undefined;
-    let explicitBranch: string | undefined;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -17846,7 +18054,7 @@ export class SessionService {
       ) {
         throw new Error("branch must be a non-empty string when provided");
       }
-      explicitBranch = request.branch?.trim() || undefined;
+      request = withResolvedExplicitBranch(request, project.branchNaming);
 
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
@@ -17904,9 +18112,9 @@ export class SessionService {
         });
       }
       createdAt = nowIso();
-      const placeholderBranch = resolvedBranch?.branch ?? explicitBranch ?? sessionId;
+      const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
       const placeholderBranchSource =
-        resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+        resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
       const placeholderWorktreePath = reuseCtx
         ? reuseCtx.workspacePath
         : worktree
@@ -18111,7 +18319,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
         });
         const erroredBranchSource =
-          resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+          resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
         const failedRecord: SessionRecord = {
           id: sessionId,
           project: request.project,
@@ -18124,7 +18332,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
-          branch: resolvedBranch?.branch ?? explicitBranch ?? sessionId,
+          branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
           ...(erroredBranchSource ? { branchSource: erroredBranchSource } : {}),
           worktree,
           worktreePath: reuseCtx
@@ -23850,7 +24058,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest = {},
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     if (caller.name && sidecarDepth > MAX_SIDECAR_DEPTH) {
@@ -23878,7 +24086,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest,
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     let session = readSession(this.config.dataDir, sessionId);
@@ -23920,13 +24128,19 @@ export class SessionService {
     if (!session.worktreePath || !workspaceExists(session.worktreePath)) {
       throw new Error(`Session workspace is not available: ${sessionId}`);
     }
-    const project = this.resolveProjectForSession(session);
+    const { project, rejected } = this.resolveSessionProject(session);
     if (!project) {
       throw new Error(`Unknown project: ${session.project}`);
     }
     const sidecar = project.sidecars[sidecarName];
     if (!sidecar) {
-      throw new Error(`Project ${session.project} has no sidecar "${sidecarName}" configured`);
+      throw new Error(
+        `Project ${session.project} has no sidecar "${sidecarName}" configured${
+          rejected
+            ? ` (${rejected.path}: ${rejected.error}; daemon project config is in effect)`
+            : ""
+        }`,
+      );
     }
     if (!resolveSessionSidecars(session, project)[sidecarName]) {
       throw new Error(
@@ -23957,7 +24171,7 @@ export class SessionService {
         });
       },
     });
-    return this.enrich(updated);
+    return { ...(await this.enrich(updated)), ...(rejected ? { configRejected: rejected } : {}) };
   }
 
   // Reaps a sidecar's whole tmux pane process tree (group-first where

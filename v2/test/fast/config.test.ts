@@ -3360,6 +3360,7 @@ projects:
       query: "project = WEB AND statusCategory != Done",
       intervalMs: 60_000,
       runOnStart: false,
+      hideLinkedTasksAfterClose: false,
     });
   });
 
@@ -3866,7 +3867,36 @@ projects:
       query: "project = WEBDEV AND statusCategory != Done",
       intervalMs: 60_000,
       runOnStart: false,
+      hideLinkedTasksAfterClose: false,
     });
+  });
+
+  it.each([
+    ["true", true],
+    ["false", false],
+    ['"true"', undefined],
+  ])("validates hideLinkedTasksAfterClose: %s", async (value, expected) => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      jira: {type: jira, baseUrl: "https://jira.example.com", email: "bot@example.com", token: "fixture"}
+    backlog:
+      my-sprint:
+        source: jira
+        query: "ORDER BY Rank ASC"
+        hideLinkedTasksAfterClose: ${value}
+`);
+    if (expected === undefined) {
+      expect(() => loadConfig(configPath)).toThrow(
+        "projects.backend.backlog.my-sprint.hideLinkedTasksAfterClose must be a boolean",
+      );
+    } else {
+      expect(loadConfig(configPath).projects["backend"]?.backlog["my-sprint"]).toMatchObject({
+        hideLinkedTasksAfterClose: expected,
+      });
+    }
   });
 
   it("keeps a jira source's own poll query and its backlog binding's query independent", async () => {
@@ -6707,5 +6737,85 @@ describe("spur.yaml.reference", () => {
       start: 4400,
       end: 4409,
     });
+  });
+});
+
+describe("session-scoped project load", () => {
+  const UNRESOLVED_SOURCE = `
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: "\${SESSION_SCOPED_ABSENT_TOKEN}"
+        chatId: 1
+        allowedUsers: [1]
+    sidecars:
+      ui:
+        command: run-ui
+        dependsOn: [daemon]
+      daemon:
+        command: run-daemon
+`;
+
+  it("strict project load rejects an unresolved source token", async () => {
+    const configPath = await writeConfig(UNRESOLVED_SOURCE);
+
+    expect(() => loadProjectConfig(configPath)).toThrow(
+      "could not be resolved from the environment",
+    );
+  });
+
+  it("session-scoped load ignores sources, triggers and backlog", async () => {
+    const configPath = await writeConfig(UNRESOLVED_SOURCE);
+
+    const project = loadProjectConfig(configPath, undefined, { sessionScoped: true }).projects[
+      "backend"
+    ];
+
+    expect(project?.sidecars["ui"]?.dependsOn).toEqual(["daemon"]);
+    expect(project?.sources).toEqual({});
+    expect(project?.triggers).toEqual({});
+    expect(project?.backlog).toEqual({});
+  });
+
+  it("session-scoped load rejects an invalid sidecar field", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sidecars:
+      ui:
+        command: run-ui
+        autoStart: nope
+`);
+
+    expect(() => loadProjectConfig(configPath, undefined, { sessionScoped: true })).toThrow(
+      /^projects\.backend\.sidecars\.ui\.autoStart/,
+    );
+  });
+
+  it("session-scoped YAML error omits file text", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: sk-SECRET-ONE
+        token: sk-SECRET-TWO
+`);
+
+    let message = "";
+    try {
+      loadProjectConfig(configPath, undefined, { sessionScoped: true });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(message).toMatch(/^invalid YAML at line \d+, column \d+ \([A-Z_]+\)$/);
+    expect(message).not.toContain("SECRET");
   });
 });

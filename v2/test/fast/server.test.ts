@@ -9,8 +9,16 @@ import { parseDocument } from "yaml";
 import { logSpurEvent, readEventLog, resetEventLogCollapse } from "../../src/event-log.js";
 import { AutoPingService, autoPingRouteFingerprint } from "../../src/auto-ping.js";
 import { _resetGhPathCacheForTests } from "../../src/gh.js";
-import { writeSession } from "../../src/metadata.js";
+import { loadConfig } from "../../src/config.js";
+import {
+  archiveSessions,
+  readArchivedSession,
+  readAvailableBacklogItems,
+  replaceAvailableBacklogItems,
+  writeSession,
+} from "../../src/metadata.js";
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
+import { createGcDeps } from "../../src/session-gc.js";
 import { startServer, type StartedServer } from "../../src/server.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
@@ -40,6 +48,7 @@ import {
 import { RequestSupersededError, type RequestAnswer } from "../../src/session-request.js";
 import { ConsentRejectedError } from "../../src/review-interface-consent.js";
 import type {
+  AvailableBacklogItem,
   SessionRecord,
   SessionView,
   SidecarStopView,
@@ -50,6 +59,7 @@ import {
   readConfigRegistryFile,
   writeConfigRegistryFile,
 } from "../../src/registry.js";
+import { deleteWorkspaceState, writeWorkspaceState } from "../../src/workspace-store.js";
 import { startOnFreePort } from "../helpers/common.js";
 
 async function startFixtureServer(
@@ -2938,6 +2948,200 @@ describe("startServer", () => {
     } finally {
       SessionService.prototype.listAvailableBacklog = listAvailableBacklog;
       await server.stop();
+    }
+  });
+
+  it("keeps explicitly linked Jira issues out of opted-in backlogs after archive and restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-jira-backlog-"));
+    const configPath = join(root, "spur.yaml");
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    const fetchedAt = "2026-06-16T12:00:00.000Z";
+    await mkdir(repoDir);
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}
+dataDir: ${dataDir}
+worktreeDir: ${join(root, "worktrees")}
+projects:
+  demo:
+    path: ${repoDir}
+    sources:
+      jira: {type: jira, baseUrl: "https://jira.example.com", email: "bot@example.com", token: "fixture"}
+    backlog:
+      retained: {source: jira, query: "ORDER BY Rank ASC", hideLinkedTasksAfterClose: true}
+      default: {source: jira, query: "ORDER BY Rank ASC"}
+  other:
+    path: ${repoDir}
+`,
+    );
+    const url = (key: string) => `https://jira.example.com/browse/${key}`;
+    const item = (key: string, position: number, backlogId = "retained"): AvailableBacklogItem => ({
+      provider: "jira",
+      projectId: "demo",
+      backlogId,
+      externalId: key,
+      key,
+      title: key,
+      url: url(key),
+      fetchedAt,
+      position,
+    });
+    const ranked = [
+      "WEB-B",
+      "WEB-PORT",
+      "WEB-PROMPT",
+      "WEB-A",
+      "WEB-FAILED",
+      "WEB-C",
+      "WEB-RUNNING",
+      "WEB-OTHER",
+      "WEB-LABEL",
+      "WEB-LEGACY",
+      "WEB-ERROR",
+      "WEB-SPAWNING",
+      "WEB-CASE",
+      "WEB-HOST",
+      "WEB-UNLINK",
+    ].map((key, position) => item(key, position));
+    const siblingItem = item("WEB-A", 0, "default");
+    replaceAvailableBacklogItems(dataDir, "demo", "default", [siblingItem]);
+    const makeSession = (id: string, overrides: Partial<SessionRecord> = {}): SessionRecord => ({
+      id,
+      project: "demo",
+      agent: "claude",
+      prompt: "Work",
+      branch: "main",
+      worktree: false,
+      worktreePath: repoDir,
+      tmuxSession: id,
+      launchCommand: "claude",
+      status: "stopped",
+      createdAt: fetchedAt,
+      updatedAt: fetchedAt,
+      ...overrides,
+    });
+    const tracker = (link: string) => ({ links: [{ label: "tracker", url: link }] });
+    const anchor = makeSession("demo-anchor", {
+      status: "completed",
+      terminalSlotsCaptured: true,
+      slots: tracker(url("WEB-A")),
+    });
+    const sibling = makeSession("demo-sibling", {
+      workspaceId: anchor.id,
+      terminalSlotsCaptured: true,
+    });
+    const legacy = makeSession("demo-legacy");
+    const unlink = makeSession("demo-unlink", { slots: tracker(url("WEB-UNLINK")) });
+    const otherTask = makeSession("other-task", {
+      project: "other",
+      slots: tracker(url("WEB-OTHER")),
+    });
+    const spawning = makeSession("demo-spawning", {
+      status: "spawning",
+      slots: tracker(url("WEB-SPAWNING")),
+    });
+    const siblingSlots = {
+      links: [{ label: "jira", url: "http://JIRA.EXAMPLE.COM:80/browse/WEB-B/?x=1#top" }],
+    };
+    const gc = createGcDeps(loadConfig(configPath));
+    const logger = { info: () => undefined, warn: () => undefined };
+    let fixture: Awaited<ReturnType<typeof startFixtureServer>> | undefined;
+    const available = async (port: number) => {
+      const response = await fetch(`http://127.0.0.1:${port}/backlog/available`);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const remainingKeys = [
+      "WEB-PORT",
+      "WEB-PROMPT",
+      "WEB-FAILED",
+      "WEB-C",
+      "WEB-OTHER",
+      "WEB-LABEL",
+      "WEB-SPAWNING",
+      "WEB-CASE",
+      "WEB-HOST",
+      "WEB-UNLINK",
+    ];
+    try {
+      fixture = await startFixtureServer(configPath, logger);
+      const liveTrap = join(dataDir, "sessions", "demo", "unreadable.json");
+      const archiveTrap = join(dataDir, "sessions-archive", "demo", "unreadable.json");
+      await mkdir(liveTrap, { recursive: true });
+      await mkdir(archiveTrap, { recursive: true });
+      expect(await available(fixture.port)).toEqual([siblingItem]);
+      await rm(liveTrap, { recursive: true });
+      await rm(archiveTrap, { recursive: true });
+      replaceAvailableBacklogItems(dataDir, "demo", "retained", [...ranked].reverse());
+      expect(await available(fixture.port)).toEqual([...ranked, siblingItem]);
+      for (const session of [
+        anchor,
+        sibling,
+        legacy,
+        unlink,
+        makeSession("demo-running", {
+          status: "running",
+          slots: tracker(url("WEB-RUNNING")),
+        }),
+        makeSession("demo-error", { status: "errored", slots: tracker(url("WEB-ERROR")) }),
+        spawning,
+        makeSession("demo-failed", {
+          status: "errored",
+          launchCommand: "",
+          slots: tracker(url("WEB-FAILED")),
+        }),
+        makeSession("demo-prompt", { prompt: `Fix ${url("WEB-PROMPT")}` }),
+        makeSession("demo-label", { slots: { links: [{ label: "docs", url: url("WEB-LABEL") }] } }),
+        makeSession("demo-different-urls", {
+          slots: {
+            links: [
+              { label: "jira", url: "https://jira.example.com:8443/browse/WEB-PORT" },
+              { label: "jira", url: "https://jira.example.com/browse/web-case" },
+              { label: "jira", url: "https://other.example.com/browse/WEB-HOST" },
+            ],
+          },
+        }),
+        otherTask,
+      ]) {
+        writeSession(dataDir, session);
+      }
+      writeWorkspaceState(dataDir, anchor.id, { slots: siblingSlots });
+      writeWorkspaceState(dataDir, legacy.id, { slots: tracker(url("WEB-LEGACY")) });
+      writeWorkspaceState(dataDir, otherTask.id, { slots: tracker(url("WEB-C")) });
+      expect(await available(fixture.port)).toEqual([
+        ...ranked.filter(({ key }) => remainingKeys.includes(key) && key !== "WEB-UNLINK"),
+        siblingItem,
+      ]);
+      writeWorkspaceState(dataDir, unlink.id, {});
+      archiveSessions(dataDir, [legacy]);
+      const remaining = [...ranked.filter(({ key }) => remainingKeys.includes(key)), siblingItem];
+      expect(await available(fixture.port)).toEqual(remaining);
+      expect(gc.archiveGroup([anchor, sibling, otherTask, unlink]).archivedIds).toEqual([
+        anchor.id,
+        sibling.id,
+        otherTask.id,
+        unlink.id,
+      ]);
+      expect(readArchivedSession(dataDir, anchor.id)?.slots).toEqual(anchor.slots);
+      expect(readArchivedSession(dataDir, sibling.id)).toMatchObject({
+        terminalSlotsCaptured: true,
+        slots: siblingSlots,
+      });
+      expect(readArchivedSession(dataDir, otherTask.id)?.slots).toEqual(otherTask.slots);
+      expect(readArchivedSession(dataDir, unlink.id)?.terminalSlotsCaptured).toBe(true);
+      expect(readArchivedSession(dataDir, unlink.id)?.slots).toBeUndefined();
+      writeSession(dataDir, { ...spawning, status: "errored", launchCommand: "" });
+      deleteWorkspaceState(dataDir, anchor.id);
+      deleteWorkspaceState(dataDir, unlink.id);
+      await fixture.server.stop();
+      fixture = undefined;
+      fixture = await startFixtureServer(configPath, logger);
+      expect(await available(fixture.port)).toEqual(remaining);
+      expect(readAvailableBacklogItems(dataDir, "demo", "retained")).toEqual(ranked);
+    } finally {
+      await fixture?.server.stop();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

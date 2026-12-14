@@ -2032,28 +2032,35 @@ export function readArchivedSession(dataDir: string, sessionId: string): Session
   return null;
 }
 
-// Archived records whose (project, id) pass `include`, uncached. The predicate runs before the
-// file is parsed, so callers pay only for the sessions they want. Invalid files are skipped.
+// Scope projects before listing directories and apply the predicate before reading records.
 export function listArchivedSessions(
   dataDir: string,
   include: (projectId: string, sessionId: string) => boolean,
+  projects?: ReadonlySet<string>,
 ): SessionRecord[] {
   const root = join(dataDir, "sessions-archive");
-  if (!existsSync(root)) return [];
   const sessions: SessionRecord[] = [];
-  for (const projectEntry of readdirSync(root, { withFileTypes: true })) {
+  const visited = new Set<string>();
+  const visitedDirs = new Set<string>();
+  for (const projectEntry of readUnlessVanished(() => readdirSync(root, { withFileTypes: true })) ??
+    []) {
     if (!projectEntry.isDirectory()) continue;
+    if (projects && !projects.has(projectEntry.name)) continue;
     const projectDir = join(root, projectEntry.name);
-    for (const fileName of readdirSync(projectDir)) {
-      if (!fileName.endsWith(".json")) continue;
+    visitedDirs.add(projectDir);
+    for (const fileName of listSessionDirJsonNames(projectDir)) {
+      const filePath = join(projectDir, fileName);
+      visited.add(filePath);
       if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
       try {
-        sessions.push(readSessionFile(join(projectDir, fileName)));
+        sessions.push(readSessionFileCached(filePath));
       } catch (error) {
-        if (!(error instanceof InvalidSessionMetadataError)) throw error;
+        if (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error)) throw error;
       }
     }
   }
+  pruneStaleSessionFileCacheEntries(root, visited);
+  pruneStaleSessionDirListingEntries(root, visitedDirs);
   return sessions;
 }
 
@@ -2073,16 +2080,34 @@ export function listArchivedSessions(
 export function archiveSessions(
   dataDir: string,
   members: readonly Pick<SessionRecord, "id" | "project">[],
+  resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
 ): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
   const archiveDir = join(dataDir, "sessions-archive");
   const archivedIds: string[] = [];
   const retainedAnchorIds: string[] = [];
-  const memberIds = new Set(members.map((member) => member.id));
+  const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
+  const current = listSessions(dataDir);
   const heldAnchorIds = new Set(
-    listSessions(dataDir)
-      .filter((record) => !memberIds.has(record.id))
-      .map(workspaceIdOf),
+    current.filter((record) => !memberProjects.has(record.id)).map(workspaceIdOf),
   );
+  if (resolveSlots) {
+    // Resolve before renaming so siblings can still read legacy anchors.
+    for (const record of current) {
+      if (
+        memberProjects.get(record.id) !== record.project ||
+        heldAnchorIds.has(record.id) ||
+        record.status !== "stopped" ||
+        !record.launchCommand.trim()
+      )
+        continue;
+      const snapshot = resolveSlots(record);
+      if (!snapshot) continue;
+      const captured = { ...record, terminalSlotsCaptured: true };
+      if (snapshot.slots) captured.slots = snapshot.slots;
+      else delete captured.slots;
+      writeJsonFile(sessionFilePath(dataDir, record.project, record.id), captured);
+    }
+  }
   for (const member of members) {
     if (heldAnchorIds.has(member.id)) {
       retainedAnchorIds.push(member.id);

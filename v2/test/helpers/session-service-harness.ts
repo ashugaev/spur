@@ -299,6 +299,7 @@ const sendMenuSelectionKeysMock: Mock = vi.fn();
 const inspectMissedPasteMock: Mock = vi.fn();
 const setTmuxSocketNameMock: Mock = vi.fn();
 const tmuxPaneDeadMock: Mock = vi.fn();
+const tmuxPaneDeadStatusMock: Mock = vi.fn();
 const tmuxSessionExistsMock: Mock = vi.fn();
 // Default implementations delegate to tmuxSessionExistsMock/tmuxPaneDeadMock
 // so every existing call site that drives readRuntimeSnapshot's behavior
@@ -1119,6 +1120,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     sendMenuSelectionKeys: sendMenuSelectionKeysMock,
     inspectMissedPaste: inspectMissedPasteMock,
     tmuxPaneDead: tmuxPaneDeadMock,
+    tmuxPaneDeadStatus: tmuxPaneDeadStatusMock,
     tmuxSessionExists: tmuxSessionExistsMock,
     waitForTmuxReady: waitForTmuxReadyMock,
   };
@@ -2088,6 +2090,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   sendMenuSelectionKeysMock.mockReset().mockResolvedValue(undefined);
   inspectMissedPasteMock.mockReset().mockResolvedValue(null);
   tmuxPaneDeadMock.mockReset().mockResolvedValue(false);
+  tmuxPaneDeadStatusMock.mockReset().mockResolvedValue(null);
   tmuxSessionExistsMock.mockReset().mockResolvedValue(true);
   getTmuxSessionPresenceMock.mockReset().mockImplementation(async (name, options) => ({
     present: await (options ? tmuxSessionExistsMock(name, options) : tmuxSessionExistsMock(name)),
@@ -2451,6 +2454,7 @@ export {
   sendMenuSelectionKeysMock,
   inspectMissedPasteMock,
   tmuxPaneDeadMock,
+  tmuxPaneDeadStatusMock,
   tmuxSessionExistsMock,
   getTmuxSessionPresenceMock,
   getTmuxPanePresenceMock,
