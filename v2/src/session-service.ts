@@ -1858,6 +1858,7 @@ type PreparedHandoff = {
     validatedLaunchSelection: AgentLaunchSelection;
     receiptToken: symbol;
     handoffSourceId: string;
+    telegramOrigin?: TelegramSpawnOrigin;
     inheritedTodo?: HandoffTodoItem[];
   };
 };
@@ -3799,7 +3800,7 @@ interface SessionSpawnOptions {
   handoffSourceId?: string;
   /** HTTP accepts a spawning identity when admission must wait. */
   acceptQueued?: boolean;
-  /** Set by source adapters, never from the HTTP body. */
+  /** Source-adapter provenance or a validated handoff target, never from the HTTP body. */
   telegramOrigin?: TelegramSpawnOrigin;
   triggerBirthKey?: string;
 }
@@ -20281,6 +20282,37 @@ export class SessionService {
       : null;
   }
 
+  private handoffTelegramOrigin(
+    session: SessionRecord,
+    expected?: TelegramSpawnOrigin | null,
+  ): TelegramSpawnOrigin | undefined {
+    const stored = readTelegramReplyTarget(this.config.dataDir, session.id);
+    let origin: TelegramSpawnOrigin | undefined;
+    if (stored) {
+      const rejection = this.telegramReplyTargetRejection(session, stored);
+      if (rejection !== "none") {
+        throw new InvalidSourceReplyInputError(`Telegram handoff unavailable: ${rejection}`);
+      }
+      if (hasPendingTelegramSend(this.config.dataDir, session.id)) {
+        throw new InvalidSourceReplyInputError("Telegram handoff unavailable: pending delivery");
+      }
+      origin = {
+        projectId: stored.projectId,
+        sourceId: stored.sourceId,
+        chatId: stored.chatId,
+      };
+    }
+    if (
+      expected !== undefined &&
+      (origin?.projectId !== expected?.projectId ||
+        origin?.sourceId !== expected?.sourceId ||
+        origin?.chatId !== expected?.chatId)
+    ) {
+      throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source changed");
+    }
+    return origin;
+  }
+
   async ensureTelegramTopic(
     sessionId: string,
     origin?: TelegramSpawnOrigin,
@@ -20313,6 +20345,13 @@ export class SessionService {
     if (isTerminalSessionStatus(session.status))
       throw new InvalidSourceReplyInputError(`Session ${sessionId} is ${session.status}`);
     const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
+    if (origin && session.handoffSourceId) {
+      const predecessor = readSession(this.config.dataDir, session.handoffSourceId);
+      if (!predecessor) {
+        throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source missing");
+      }
+      this.handoffTelegramOrigin(predecessor, origin);
+    }
     if (
       origin &&
       stored &&
@@ -28803,8 +28842,18 @@ export class SessionService {
                 workspaceIdOf(successor) === receipt.workspaceId &&
                 successor.tmuxSession === receipt.generation.tmuxSession &&
                 (await this.paneGenerationMatches(successor, receipt.generation));
-              if (claim?.token !== prepared.token || !sourceMatches || !successorMatches) {
+              if (
+                !source ||
+                !successor ||
+                claim?.token !== prepared.token ||
+                !sourceMatches ||
+                !successorMatches
+              ) {
                 throw new Error(`Handoff state changed before finalization for ${sessionId}`);
+              }
+              this.handoffTelegramOrigin(source, prepared.spawnOptions.telegramOrigin ?? null);
+              if (prepared.spawnOptions.telegramOrigin) {
+                this.handoffTelegramOrigin(successor, prepared.spawnOptions.telegramOrigin);
               }
 
               if (prepared.carryTags.length > 0) {
@@ -29167,6 +29216,7 @@ export class SessionService {
 
     try {
       const agent = parseAgentName(request.agent);
+      const telegramOrigin = this.handoffTelegramOrigin(session);
       const launchSelection = waiting.launchSelection;
       const notes = request.notes?.trim();
       const originalTask = extractBareUserTask(session.originalTaskPrompt ?? session.prompt);
@@ -29319,6 +29369,7 @@ export class SessionService {
       const carryTags = (session.slots?.tags ?? []).filter((tag) => knownTags.has(tag));
       const continuation = this.prAlertTransferFrom(sourceForSpawn, "handoff");
       const prAlertOwnerTransfer = continuation?.kind === "owner" ? continuation : undefined;
+      this.handoffTelegramOrigin(sourceForSpawn, telegramOrigin ?? null);
       return {
         inheritedTodo,
         handoffDetails,
@@ -29352,6 +29403,7 @@ export class SessionService {
           validatedLaunchSelection: launchSelection,
           receiptToken,
           handoffSourceId: session.id,
+          ...(telegramOrigin ? { telegramOrigin } : {}),
           ...(inheritedTodo.length > 0 ? { inheritedTodo } : {}),
         },
       };
