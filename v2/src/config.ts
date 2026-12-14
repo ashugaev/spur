@@ -1001,6 +1001,9 @@ function parseBacklog(
     query: asString(raw["query"], `${label}.query`),
     intervalMs: asOptionalNumber(raw["intervalMs"], `${label}.intervalMs`) ?? 60_000,
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
+    hideLinkedTasksAfterClose:
+      asOptionalBoolean(raw["hideLinkedTasksAfterClose"], `${label}.hideLinkedTasksAfterClose`) ??
+      false,
   };
 }
 

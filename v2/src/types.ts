@@ -446,6 +446,7 @@ export interface BacklogConfig {
   query: string;
   intervalMs: number;
   runOnStart: boolean;
+  hideLinkedTasksAfterClose?: boolean;
 }
 
 export interface GitHubCiSourceConfig extends BaseSourceConfig {

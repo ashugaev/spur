@@ -10,6 +10,8 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRequestAnswers } from "@/hooks/useRequestAnswers";
+import { requestAnswers } from "@/lib/request-answers";
 import { AttentionZone } from "@/components/AttentionZone";
 import { AuthAlertsBanner } from "@/components/AuthAlertsBanner";
 import type { SessionRowAction } from "@/components/SessionRow";
@@ -1334,6 +1336,7 @@ export function Dashboard() {
   );
 
   const queryClient = useQueryClient();
+  const answerVersion = useRequestAnswers();
   const sessionsQueryKey = useMemo(() => ["sessions"] as const, []);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
   const sessionsReadMsRef = useRef(0);
@@ -1356,6 +1359,8 @@ export function Dashboard() {
     error: sessionsError,
   } = useQuery<SpurSessionsResponse>({
     queryKey: sessionsQueryKey,
+    // Preserve request projection identity so definite failures can restore the raw snapshot.
+    structuralSharing: false,
     queryFn: async ({ signal }) => {
       const startedAt = Date.now();
       try {
@@ -1376,7 +1381,8 @@ export function Dashboard() {
           throw new Error("Session read superseded");
         }
         publishTransitions();
-        return { ...result, sessions: accepted };
+        for (const row of accepted) requestAnswers.observe(row);
+        return { ...result, sessions: accepted.map((row) => requestAnswers.project(row)) };
       } finally {
         sessionsReadMsRef.current = Date.now() - startedAt;
       }
@@ -1396,14 +1402,28 @@ export function Dashboard() {
     refetchOnWindowFocus: (query) => sessionsFailures(query.state) === 0,
     placeholderData: (prev) => prev,
   });
+  useEffect(
+    () =>
+      requestAnswers.subscribe(() => {
+        queryClient.setQueryData<SpurSessionsResponse>(
+          sessionsQueryKey,
+          (current) =>
+            current && {
+              ...current,
+              sessions: current.sessions.map((row) => requestAnswers.project(row)),
+            },
+        );
+      }),
+    [queryClient, sessionsQueryKey],
+  );
   useEffect(() => {
     for (const id of lifecycleRef.current.takeExpired())
       showErrorToast(`Session ${id} did not confirm the change`);
   }, [lifecycleVersion, showErrorToast]);
   const rawSessions = data?.sessions ?? [];
   const effectiveRawSessions = useMemo(
-    () => lifecycleRef.current.project(rawSessions),
-    [lifecycleVersion, rawSessions],
+    () => lifecycleRef.current.project(rawSessions).map((row) => requestAnswers.project(row)),
+    [answerVersion, lifecycleVersion, rawSessions],
   );
   const availableBacklog = data?.backlog ?? [];
   const projects = data?.projects ?? [];

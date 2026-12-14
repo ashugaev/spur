@@ -3360,6 +3360,7 @@ projects:
       query: "project = WEB AND statusCategory != Done",
       intervalMs: 60_000,
       runOnStart: false,
+      hideLinkedTasksAfterClose: false,
     });
   });
 
@@ -3866,7 +3867,36 @@ projects:
       query: "project = WEBDEV AND statusCategory != Done",
       intervalMs: 60_000,
       runOnStart: false,
+      hideLinkedTasksAfterClose: false,
     });
+  });
+
+  it.each([
+    ["true", true],
+    ["false", false],
+    ['"true"', undefined],
+  ])("validates hideLinkedTasksAfterClose: %s", async (value, expected) => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      jira: {type: jira, baseUrl: "https://jira.example.com", email: "bot@example.com", token: "fixture"}
+    backlog:
+      my-sprint:
+        source: jira
+        query: "ORDER BY Rank ASC"
+        hideLinkedTasksAfterClose: ${value}
+`);
+    if (expected === undefined) {
+      expect(() => loadConfig(configPath)).toThrow(
+        "projects.backend.backlog.my-sprint.hideLinkedTasksAfterClose must be a boolean",
+      );
+    } else {
+      expect(loadConfig(configPath).projects["backend"]?.backlog["my-sprint"]).toMatchObject({
+        hideLinkedTasksAfterClose: expected,
+      });
+    }
   });
 
   it("keeps a jira source's own poll query and its backlog binding's query independent", async () => {
