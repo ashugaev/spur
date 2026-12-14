@@ -9819,6 +9819,15 @@ export class SessionService {
             // Baseline too: a question not yet posted (restart, crash between
             // answer and post) posts once; the marker skips a posted one.
             await this.postTelegramQuestion(view.id, view);
+          } else if (view.request?.kind === "consent") {
+            await this.telegramAttention({
+              kind: "attention",
+              sessionId: view.id,
+              attention,
+              origin: "declared",
+              request: view.request,
+              view,
+            });
           }
         } catch (error) {
           if (
@@ -11076,6 +11085,7 @@ export class SessionService {
       updateTopicName: true,
       buttons,
       images: this.telegramRequestImages(event.sessionId, imageIds),
+      ...(request.kind === "consent" ? { consentChallenge: request.id } : {}),
     });
   }
 
@@ -11532,14 +11542,43 @@ export class SessionService {
       images?: TelegramPhoto[];
       /** Declared-question marker: skip when already posted, else claim it before the send. */
       questionMarker?: string;
+      /** Consent sends require durable proof that this generation was never attempted. */
+      consentChallenge?: string;
     } = {},
   ): Promise<void> {
     try {
-      const assignment = await this.ensureTelegramTopic(sessionId);
-      if (assignment.kind === "disabled") return;
+      // Consent reconciliation consumes only an existing validated binding. It
+      // must not replace a removed route or acquire another agent's topic.
+      const assignment =
+        options.consentChallenge !== undefined
+          ? this.resolveTelegramNotice(sessionId)?.target
+          : await this.ensureTelegramTopic(sessionId);
+      if (!assignment) return;
+      if ("kind" in assignment && assignment.kind === "disabled") return;
       const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
         const current = this.resolveTelegramNotice(sessionId);
         if (!current || !this.telegramAssignmentMatches(sessionId, assignment)) return null;
+        let consent: InterfaceConsent | null = null;
+        if (options.consentChallenge !== undefined) {
+          const session = readSession(this.config.dataDir, sessionId);
+          consent = readInterfaceConsent(this.config.dataDir, sessionId);
+          if (
+            !session ||
+            !consent ||
+            isTerminalSessionStatus(session.status) ||
+            consent.session !== sessionId ||
+            consent.authority !== workspaceIdOf(session) ||
+            consent.projectId !== session.project ||
+            consent.branch !== session.branch ||
+            consent.challenge !== options.consentChallenge ||
+            currentConsentChallenge(session) !== consent.challenge ||
+            consent.decision !== "pending" ||
+            Date.parse(consent.expiresAt) <= Date.now() ||
+            consent.telegramDelivery !== "unattempted" ||
+            this.telegramTopicHasOtherOwner(session, current.target)
+          )
+            return null;
+        }
         if (options.questionMarker !== undefined) {
           if (current.target.lastPostedQuestion === options.questionMarker) return null;
           this.patchTelegramReplyTarget(sessionId, { lastPostedQuestion: options.questionMarker });
@@ -11558,7 +11597,11 @@ export class SessionService {
         if (choices.length > 0)
           writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
         this.claimTelegramPlaceholder(sessionId, target);
-        return { ...current, choices };
+        // Persist before the first network call. A crash or rejected send can
+        // have delivered content, so UNKNOWN is never automatically replayed.
+        if (consent)
+          writeInterfaceConsent(this.config.dataDir, { ...consent, telegramDelivery: "unknown" });
+        return { ...current, choices, consent };
       });
       if (!resolved) return;
       const { target, source, choices } = resolved;
@@ -11577,6 +11620,19 @@ export class SessionService {
         });
       } finally {
         await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+          if (result && resolved.consent) {
+            const latest = readInterfaceConsent(this.config.dataDir, sessionId);
+            if (
+              latest?.challenge === resolved.consent.challenge &&
+              latest.generation === resolved.consent.generation &&
+              latest.session === sessionId &&
+              latest.telegramDelivery === "unknown"
+            )
+              writeInterfaceConsent(this.config.dataDir, {
+                ...latest,
+                telegramDelivery: "delivered",
+              });
+          }
           if (!this.telegramAssignmentMatches(sessionId, target)) return;
           if (result)
             this.recordTelegramSend(sessionId, target, result, {

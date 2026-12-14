@@ -134,7 +134,7 @@ const reviewedFingerprints = {
   "server.ts": "71db5b9eb1707b784cdb6eb51e931c1e50baf18af21fafe0c39bff1638255b42",
   "types.ts": "810b8d9c46c5b39073eeb6cfc830eed88d6b96f7de92905162cfdaa414336f3d",
   "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "7967677888ab5ce06bb8f9da5f2629856f1bb46e90958f303a3e51f957c1cc19",
+  "session-service.ts": "febecf1146b1726b4bf99811bce00f5ecc87f655b758363a722872f6d3c5bae2",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "ffb1a130e79786ed5a90883da20095d95b06a057ffc04660ec9f70b4d607e8cc",
   "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
@@ -146,7 +146,7 @@ const reviewedFingerprints = {
   "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
   "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
   "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
-  "review-interface-consent.ts": "67ca49850496ab67c9068edbcc44a6746bda1c08f97124619ffb3b5d98d09144",
+  "review-interface-consent.ts": "80085d695aec779bcbfc65a01e63994cb48e0811dc9e3d0766d9dd1b360a0613",
 };
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
