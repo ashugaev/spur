@@ -308,7 +308,7 @@ describe("github source", () => {
     vi.useRealTimers();
   });
   it.each(["deferred-error", "deferred-success", "runOnStart-error", "runOnStart-success"])(
-    "drains %s query, registry/log effects and accounting before stop",
+    "drains %s query accounting and error log before stop, drops an aborted poll's registry effects",
     async (mode) => {
       setGhEventSink("/tmp/spur-data");
       readReviewSourceSnapshotsMock.mockReturnValue(new Map());
