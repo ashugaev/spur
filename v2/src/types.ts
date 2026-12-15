@@ -612,6 +612,8 @@ export interface SidecarConfig {
   mcp?: SidecarMcpConfig;
   /** Overrides sidecarGc.idleTtlMinutes for this sidecar only. */
   idleTtlMinutes?: number;
+  /** Shell command run before Spur signals this sidecar's pane on stop, reap and session teardown. */
+  stopCommand?: string;
 }
 
 export interface SidecarPortConfig {

@@ -30939,6 +30939,13 @@ describe("SessionService", () => {
       durableConfig();
       setRecoveryMemory(7_000_000_000);
       const sessions = createSessionStore(sessionRecord({ id: "watched-1", status: "completed" }));
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      const storeWrite = writeSessionMock.getMockImplementation();
+      if (!storeWrite) throw new Error("Missing session store writer");
+      writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+        metadata.writeSession(dataDir, record);
+        storeWrite(dataDir, record);
+      });
       authAccountsReadMock.mockReturnValue({
         schema: 1,
         accounts: [{ id: "selected", provider: "claude", createdAt: "2026-03-18T09:00:00.000Z" }],
@@ -30952,22 +30959,25 @@ describe("SessionService", () => {
       });
       const { SessionService } = await loadSessionServiceModule();
       const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      const accepted = await first.spawnInBackground({
+      const request: SpawnSessionRequest = {
         project: "api",
         prompt: "durable task",
-        claudeAccountId: "selected",
+        authAccountId: "selected",
+        idempotencyKey: "durable-auth-profile",
         model: "sonnet",
         reasoningEffort: "high",
         attachments: [
           { name: "notes.txt", data: Buffer.from("durable evidence").toString("base64") },
         ],
         subscriptions: [{ targetSessionId: "watched-1", states: ["needs_input"], message: "ping" }],
-      });
+      };
+      const accepted = await first.spawnFromRequest(request, "background");
       await first.send(accepted.id, { message: "follow up", queue: true });
       const persisted = clone(sessions.get(accepted.id));
+      expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toEqual(persisted);
       expect(persisted).toMatchObject({
         spawnReceipt: { version: 1 },
-        spawnIntent: { version: 1, phase: "queued" },
+        spawnIntent: { version: 1, phase: "queued", request: { authAccountId: "selected" } },
         auth: {
           sessionId: accepted.id,
           provider: "claude",
@@ -31010,6 +31020,9 @@ describe("SessionService", () => {
       );
       first.dispose();
       await first.settleBackgroundSpawns();
+      const checkpoint = metadata.readSession(TEST_DATA_DIR, accepted.id);
+      if (!checkpoint) throw new Error("Missing accepted account checkpoint");
+      sessions.set(accepted.id, checkpoint);
       expect(sessions.get(accepted.id)).toMatchObject({
         status: "spawning",
         auth: persisted?.auth,
@@ -31019,6 +31032,13 @@ describe("SessionService", () => {
       });
 
       const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
+      expect(await restored.spawnFromRequest(request, "background")).toMatchObject({
+        id: accepted.id,
+        replayed: true,
+      });
+      await expect(
+        restored.spawnFromRequest({ ...request, authAccountId: null }, "background"),
+      ).rejects.toThrow("different spawn request");
       const internals = restored as unknown as DurableService;
       expect(internals.pendingSpawnIds.has(accepted.id)).toBe(true);
       expect(internals.spawnsInFlight.has(accepted.id)).toBe(true);
@@ -31064,6 +31084,10 @@ describe("SessionService", () => {
       await internals.runMemoryShedTick();
       expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+      expect(await restored.spawnFromRequest(request, "background")).toMatchObject({
+        id: accepted.id,
+        replayed: true,
+      });
     });
 
     it.each(["kill", "complete"] as const)(
@@ -53502,6 +53526,44 @@ describe("SessionService", () => {
     expect(envFor("claude", "spur-page-films")["CLAUDE_CODE_SANDBOXED"]).toBe("1");
     expect(envFor("claude", "api")).not.toHaveProperty("CLAUDE_CODE_SANDBOXED");
     expect(envFor("codex", "spur-page-films")).not.toHaveProperty("CLAUDE_CODE_SANDBOXED");
+  });
+
+  it("buildSessionEnv is the tool keys over the pure session env base", async () => {
+    const { _buildSessionEnvForTests, _sessionEnvBaseForTests } =
+      await import("../../src/session-service.js");
+    const args = {
+      agent: "claude" as const,
+      projectId: "api",
+      sessionId: "s-1",
+      artifactsSessionId: "s-1",
+      dataDir: TEST_DATA_DIR,
+      repoPath: "/tmp/repo",
+      symlinks: [],
+      extraEnv: { EXTRA: "1" },
+    };
+    const base = _sessionEnvBaseForTests(args);
+    const full = _buildSessionEnvForTests({ ...args, sessionToolDir: "/tmp/tools/s-1" });
+
+    for (const key of ["SPUR_SESSION_TOOL_DIR", "SPUR_SLOT_COMMAND", "PATH"]) {
+      expect(base).not.toHaveProperty(key);
+    }
+    expect(full).toEqual({
+      SPUR_SESSION_TOOL_DIR: "/tmp/tools/s-1",
+      SPUR_SLOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_TODO_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_SNAPSHOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_STATUS_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_AGENT_STATE_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      PATH: expect.stringMatching(/^\/tmp\/tools\/s-1:/),
+      ...base,
+    });
+    expect(
+      _buildSessionEnvForTests({
+        ...args,
+        sessionToolDir: "/tmp/tools/s-1",
+        extraEnv: { PATH: "/custom" },
+      })["PATH"],
+    ).toBe("/custom");
   });
 
   it("fresh-launch restore of a page agent sends its spawn prompt without the restore prefix", async () => {

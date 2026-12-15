@@ -52,6 +52,7 @@ SAFETY
   Read ports with `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" ports`; Open contract: docs/commands.md#sidecars. Never grep `/proc` or session state for ports.
   Use per-port `listening` for a TCP listener; `alive` describes the pane. Contract: docs/commands.md#sidecars.
   Late sidecar exits show in `spur service logs`; `sidecar start` names a rejected worktree `spur.yaml`: docs/commands.md#sidecars, docs/configuration.md.
+  Sidecar that detaches containers or daemons: set `sidecars.<name>.stopCommand`: docs/configuration.md.
 
 DOCS
 

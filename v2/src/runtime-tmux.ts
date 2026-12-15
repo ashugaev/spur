@@ -1438,6 +1438,15 @@ export function buildCommandSessionShellCommand(launchCommand: string): string {
   return `env ${unsetFlags.join(" ")} sh -lc ${shellEscape(launchCommand)}`;
 }
 
+// The env a non-agent command pane ends up with: buildPaneEnv minus the keys
+// buildCommandSessionShellCommand strips with `env -u`.
+export function buildCommandSessionEnv(env?: Record<string, string>): Record<string, string> {
+  const stripped: ReadonlySet<string> = new Set(NPM_PIN_SANITIZE_ENV_KEYS);
+  return Object.fromEntries(
+    Object.entries(buildPaneEnv(env)).filter(([key]) => !stripped.has(key)),
+  );
+}
+
 export async function createTmuxCommandSession(input: {
   sessionName: string;
   cwd: string;

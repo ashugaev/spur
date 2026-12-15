@@ -1494,6 +1494,54 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it.each(["selected", null, undefined])(
+    "preserves managed account selection %j across durable checkpoints",
+    async (authAccountId) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      delete session.spawnIntent.request.claudeAccountId;
+      if (authAccountId !== undefined) session.spawnIntent.request.authAccountId = authAccountId;
+      for (const phase of ["queued", "workspace_ready", "launching", "submitted"] as const) {
+        session.spawnIntent.phase = phase;
+        writeSession(dataDir, session);
+        expect(readSession(dataDir, session.id)?.spawnIntent?.request).toEqual(
+          session.spawnIntent.request,
+        );
+        expect(listSessions(dataDir)[0]?.spawnIntent?.request).toEqual(session.spawnIntent.request);
+      }
+    },
+  );
+
+  it.each(["", "   ", 1, false, {}, []])(
+    "rejects invalid managed account selection %j before write and on recovery",
+    async (authAccountId) => {
+      const dataDir = await newDataDir();
+      const session = acceptedSession();
+      const corrupt = {
+        ...session,
+        spawnIntent: {
+          ...session.spawnIntent,
+          request: { ...session.spawnIntent.request, authAccountId },
+        },
+      };
+      expect(() => writeSession(dataDir, corrupt as SessionRecord)).toThrow(
+        "Invalid durable spawn metadata: request authAccountId",
+      );
+      expect(readSession(dataDir, session.id)).toBeNull();
+      writeSession(dataDir, session);
+      const path = join(dataDir, "sessions", "api", "api-1.json");
+      const bytes = JSON.stringify(corrupt);
+      writeFileSync(path, bytes);
+      expect(() => readSession(dataDir, session.id)).toThrow(
+        "Invalid durable spawn metadata: request authAccountId",
+      );
+      expect(() => listSessions(dataDir)).toThrow(
+        "Invalid durable spawn metadata: request authAccountId",
+      );
+      expect(readFileSync(path, "utf8")).toBe(bytes);
+    },
+  );
+
   it("rejects malformed PR alert transfer provenance before write", async () => {
     const dataDir = await newDataDir();
     const session = acceptedSession();
@@ -1574,6 +1622,15 @@ describe("durable spawn metadata", () => {
       patch: { request: { project: "api", attachments: [{ name: "file", data: "secret" }] } },
     },
     { label: "config path", patch: { request: { project: "api", configPath: "/tmp/config" } } },
+    {
+      label: "account credentials",
+      patch: { request: { project: "api", authAccountId: "selected", credentials: "secret" } },
+    },
+    {
+      label: "unsupported slot field",
+      patch: { request: { project: "api", authAccountId: "selected", slots: { title: "task" } } },
+    },
+    { label: "null legacy account", patch: { request: { project: "api", claudeAccountId: null } } },
     { label: "project mismatch", patch: { request: { project: "other" } } },
     {
       label: "subscription",

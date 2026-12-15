@@ -1349,12 +1349,19 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "slots",
       "selfDestruct",
       "bootstrap",
+      "authAccountId",
       "claudeAccountId",
       "subscriptions",
     ],
     "request",
   );
   durableCheck(request["project"] === session.project, "request project");
+  durableCheck(
+    request["authAccountId"] === undefined ||
+      request["authAccountId"] === null ||
+      durableString(request["authAccountId"]),
+    "request authAccountId",
+  );
   for (const key of [
     "model",
     "mode",

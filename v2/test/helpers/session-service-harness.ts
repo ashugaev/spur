@@ -33,10 +33,12 @@ import type * as authAccountsModule from "../../src/auth-accounts.js";
 import type * as authLeaseModule from "../../src/auth-lease.js";
 import type { AuthAccountsState } from "../../src/auth-accounts.js";
 import type { AuthRegistration, AuthRotation } from "../../src/auth-proxy.js";
+import type * as authProxyModule from "../../src/auth-proxy.js";
 import type * as openCodeModule from "../../src/agents/opencode.js";
 import type * as ghModule from "../../src/gh.js";
 import type * as registryModule from "../../src/registry.js";
 import type * as metadataModule from "../../src/metadata.js";
+import type * as sessionArtifactsModule from "../../src/session-artifacts.js";
 let actualMetadataModule: typeof metadataModule;
 export function sessionMetadataModule(): typeof metadataModule {
   return actualMetadataModule;
@@ -685,7 +687,8 @@ vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
   },
 }));
 
-vi.mock("../../src/auth-proxy.js", () => ({
+vi.mock("../../src/auth-proxy.js", async (importOriginal) => ({
+  authSessionSchema: (await importOriginal<typeof authProxyModule>()).authSessionSchema,
   authProxyBinaryPath: () => "/fixture/auth-proxy",
   AuthProxy: class {
     constructor(
@@ -1093,6 +1096,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneOrEmpty: captureTmuxPaneOrEmptyMock,
     createTmuxSession: createTmuxSessionMock,
+    buildCommandSessionEnv: actual.buildCommandSessionEnv,
     createTmuxCommandSession: createTmuxCommandSessionMock,
     createTmuxSidecarSession: createTmuxSidecarSessionMock,
     sidecarTmuxAlive: sidecarTmuxAliveMock,
@@ -1178,7 +1182,9 @@ vi.mock("../../src/session-slots.js", async (importOriginal) => ({
   normalizeSlotLinks: normalizeSlotLinksMock,
 }));
 
-vi.mock("../../src/session-artifacts.js", () => ({
+vi.mock("../../src/session-artifacts.js", async (importOriginal) => ({
+  parseArtifactRelativePath: (await importOriginal<typeof sessionArtifactsModule>())
+    .parseArtifactRelativePath,
   ensureSessionArtifactsDir: vi.fn((_dataDir: string, sessionId: string) => {
     const dir = artifactDirForSession(sessionId);
     mkdirSync(dir, { recursive: true });
