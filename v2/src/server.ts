@@ -461,14 +461,14 @@ const SHUTDOWN_DEADLINE_MS = 45_000;
 // when it is working, and far below TimeoutStopSec so systemd never has to SIGKILL.
 const SHUTDOWN_FORCE_EXIT_MS = 60_000;
 
-// Upper bound on how long a reload waits for triggers.stop() to drain in-flight
-// deliveries. A blocked delivery (e.g. one awaiting a submit-ack that never matches)
-// would otherwise hang stop() forever and leave the daemon stuck on 503. The bound
-// exceeds a delivery's own ack timeout (~2 min observed) so natural completion wins
-// the race in the common case; pathological reloads unblock within an operator-
+// Upper bound, per step, on how long a reload waits for sources.stop() and triggers.stop()
+// to drain. A blocked poll, script run or delivery (e.g. one awaiting a submit-ack that
+// never matches) would otherwise hang stop() forever and leave the daemon stuck on 503.
+// The bound exceeds a delivery's own ack timeout (~2 min observed) so natural completion
+// wins the race in the common case; pathological reloads unblock within an operator-
 // tolerable window. Shutdown does NOT use this bound: it exceeds TimeoutStopSec, so
 // shutdown passes its own remaining budget instead.
-const TRIGGERS_STOP_TIMEOUT_MS = 180_000;
+const RELOAD_STOP_TIMEOUT_MS = 180_000;
 
 // Bound the shutdown drain of in-flight background spawns so teardown never hangs
 // on a spawn that fails to settle.
@@ -822,18 +822,19 @@ function isAgentCaller(
 
 const AGENT_QUOTA_OVERRIDE_ERROR = "Agent session cannot override a usage limit";
 
-// Bounds the wait for a trigger controller to drain its in-flight deliveries. Returns
-// normally whether stop() completed, overran the timeout, or rejected — teardown is
-// best-effort and must never block (or fail) a reload. On timeout/rejection the old
-// controller is abandoned and `report` is called with the reason so the daemon can log
-// it; its in-flight promise keeps draining in the background.
-export async function stopTriggersBounded(
-  controller: TriggerGroupController,
+// Bounds the wait for a source or trigger controller to stop. Returns normally whether
+// stop() completed, overran the timeout, or rejected — teardown is best-effort and must
+// never block (or fail) a reload. On timeout/rejection the old controller is abandoned
+// and `report` is called with the reason so the daemon can log it; its in-flight promise
+// keeps draining in the background.
+export async function stopBounded(
+  controller: { stop(): void | Promise<void> },
   timeoutMs: number,
+  label: string,
   report: (message: string) => void,
 ): Promise<void> {
   try {
-    await withTimeout(controller.stop(), timeoutMs, "triggers.stop timeout");
+    await withTimeout(Promise.resolve(controller.stop()), timeoutMs, `${label} timeout`);
   } catch (error) {
     report(error instanceof Error ? error.message : String(error));
   }
@@ -1201,8 +1202,14 @@ export async function startServer(
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
 
-    await sources?.stop();
-    sources = null;
+    if (sources) {
+      // Event-source stop() aborts every source before awaiting any, so an abandoned
+      // controller takes no new events; only an in-flight poll or run outlives the bound.
+      await stopBounded(sources, RELOAD_STOP_TIMEOUT_MS, "sources.stop", (message) =>
+        logEvent("daemon.reload.sources_stop_timeout", { level: "warn", message }),
+      );
+      sources = null;
+    }
     backlogs?.stop();
     backlogs = null;
     runtimeLogs?.stop();
@@ -1210,11 +1217,11 @@ export async function startServer(
     if (triggers) {
       // A blocked in-flight delivery must never deadlock the reload and leave the daemon
       // permanently stuck on 503. On timeout the old controller is abandoned but its
-      // in-flight promise keeps draining in the background (see stopTriggersBounded), so a
+      // in-flight promise keeps draining in the background (see stopBounded), so a
       // delivery is not dropped — it runs to completion concurrently with the new
       // controller. stop() unsubscribes synchronously first, so the abandoned controller
       // takes no new events; only its already-started deliveries race the new one.
-      await stopTriggersBounded(triggers, TRIGGERS_STOP_TIMEOUT_MS, (message) =>
+      await stopBounded(triggers, RELOAD_STOP_TIMEOUT_MS, "triggers.stop", (message) =>
         logEvent("daemon.reload.stop_timeout", { level: "warn", message }),
       );
       triggers = null;
@@ -1260,7 +1267,7 @@ export async function startServer(
   // concurrently, so two overlapping reloads would both snapshot the same previous
   // config and race startAutomation()'s assignment of triggers/sources/runtimeLogs,
   // orphaning a controller (leaked flush/auto-complete timers + bus subscriptions). The
-  // bounded stop can now hold a reload for up to TRIGGERS_STOP_TIMEOUT_MS, widening that
+  // bounded stops can hold a reload for up to RELOAD_STOP_TIMEOUT_MS each, widening that
   // window, so the gate runs each reload (preview included) strictly after the previous.
   let reloadGate: Promise<unknown> = Promise.resolve();
   const withReloadGate = <T>(run: () => Promise<T>): Promise<T> => {
@@ -3946,7 +3953,7 @@ export async function startServer(
         runtimeLogs?.stop();
         const triggerController = triggers;
         if (triggerController) {
-          await stopTriggersBounded(triggerController, remainingBudgetMs(), (message) =>
+          await stopBounded(triggerController, remainingBudgetMs(), "triggers.stop", (message) =>
             logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
           );
         }
@@ -3966,7 +3973,7 @@ export async function startServer(
         // Reached even when a teardown step throws, so a failed cleanup costs the signal
         // path nothing: it still exits here instead of waiting out the backstop or
         // systemd's SIGKILL. Note the awaits above swallow their own failures by design —
-        // awaitBounded and stopTriggersBounded log and continue, because a best-effort
+        // awaitBounded and stopBounded log and continue, because a best-effort
         // teardown must not abandon the steps behind it. Only a synchronous throw
         // (dispose(), the sync stops) escapes, and only programmatic stop() sees it.
         //
