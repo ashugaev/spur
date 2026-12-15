@@ -330,7 +330,10 @@ export interface GitHubStagedState {
 
 export type GitHubStagedBatch = {
   results: Map<string, GitHubSignalBatchResult>;
-  /** Writes the staged cursors and ignored-feedback keys. Synchronous. */
+  /**
+   * Writes the staged cursors and ignored-feedback keys. Synchronous. A failed ignored write
+   * replaces that session's entry in `results` with an error; a failed cursor write throws.
+   */
   commit: () => void;
 };
 
@@ -2358,13 +2361,17 @@ export async function stageGitHubSignalsBatch(
   return {
     results,
     commit: () => {
-      // Ignored keys first: they are recomputable, so a throw here leaves cursors unmoved
-      // and the next poll refetches the pages.
-      for (const { sessionId, prNumber, ids } of staged.ignoredFeedback) {
-        recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, sessionId, prNumber, ids);
-      }
+      // Cursors first, as on main: a failed cursor write throws and fails the whole poll before
+      // any ignored write; a failed ignored write turns only that session's result into an error.
       if (staged.pagination) {
         writeGitHubReviewPagination(dataDir, projectId, sourceId, staged.pagination);
+      }
+      for (const { sessionId, prNumber, ids } of staged.ignoredFeedback) {
+        try {
+          recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, sessionId, prNumber, ids);
+        } catch (error) {
+          results.set(sessionId, { status: "error", error });
+        }
       }
     },
   };

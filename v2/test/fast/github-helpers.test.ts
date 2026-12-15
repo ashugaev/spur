@@ -53,6 +53,7 @@ const {
 const {
   _resetGitHubReviewBatchForTests,
   collectGitHubSignalsBatch,
+  stageGitHubSignalsBatch,
   resolveBoundPrSummary,
   hasActiveChecks,
   checksFromPrNode,
@@ -2522,25 +2523,88 @@ describe("GitHub review batching", () => {
     expect(readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size).toBe(1);
   });
 
-  it("leaves review cursors unmoved when the ignored feedback write throws", async () => {
-    const dataDir = await makeDataDir();
-    // A file where the project directory belongs: reads see nothing, the commit-time write throws.
-    const ignoredRoot = join(dataDir, "source-state", "github-ignored-feedback");
-    await mkdir(ignoredRoot, { recursive: true });
-    await writeFile(join(ignoredRoot, "api"), "");
-    ghMock.mockResolvedValueOnce(
-      JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
-    );
-    for (let index = 1; index <= 10; index += 1) {
-      ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
-    }
+  // Main wrote the cursors before any ignored key and caught an ignored write per session
+  // (that session's result became an error); a failed cursor write failed the whole poll.
+  // A file where a project directory belongs: reads see nothing, the commit-time write throws.
+  const blockStateDir = async (dataDir: string, dir: string): Promise<void> => {
+    const root = join(dataDir, "source-state", dir);
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "api"), "");
+  };
 
-    await expect(
-      collectGitHubSignalsBatch([sourceSession("/tmp/api-1")], dataDir, "api", "pr-watch"),
-    ).rejects.toThrow();
+  it.each([
+    {
+      name: "the ignored write of api-1",
+      owners: { "api-1": true, "api-2": false },
+      block: "github-ignored-feedback",
+      throws: false,
+      statuses: { "api-1": "error", "api-2": "ok" },
+      cursors: 1,
+      ignored: { "api-1": 0, "api-2": 0 },
+    },
+    {
+      name: "the ignored write of api-2",
+      owners: { "api-1": false, "api-2": true },
+      block: "github-ignored-feedback",
+      throws: false,
+      statuses: { "api-1": "ok", "api-2": "error" },
+      cursors: 1,
+      ignored: { "api-1": 0, "api-2": 0 },
+    },
+    {
+      name: "the cursor write",
+      owners: { "api-1": true, "api-2": false },
+      block: "github-review-pagination",
+      throws: true,
+      statuses: { "api-1": "ok", "api-2": "ok" },
+      cursors: 0,
+      ignored: { "api-1": 0, "api-2": 0 },
+    },
+  ])(
+    "commit isolates a failed write alone: $name",
+    async ({ owners, block, throws, statuses, cursors, ignored }) => {
+      const dataDir = await makeDataDir();
+      await blockStateDir(dataDir, block);
+      ghMock.mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            r: {
+              a0: reviewPaginationPrNode("PR_42", 42, true, owners["api-1"] ? "api-1" : null),
+              a1: reviewPaginationPrNode("PR_43", 43, false, owners["api-2"] ? "api-2" : null),
+            },
+          },
+        }),
+      );
+      for (let index = 1; index <= 10; index += 1) {
+        ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
+      }
+      const second: SessionRecord = {
+        ...sourceSession("/tmp/api-2"),
+        id: "api-2",
+        workspaceId: "api-2",
+        tmuxSession: "api-2",
+        pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+      };
 
-    expect(readGitHubReviewPagination(dataDir, "api", "pr-watch")).toEqual(new Map());
-  });
+      const { results, commit } = await stageGitHubSignalsBatch(
+        [sourceSession("/tmp/api-1"), second],
+        dataDir,
+        "api",
+        "pr-watch",
+      );
+      if (throws) expect(commit).toThrow();
+      else expect(commit).not.toThrow();
+
+      expect(Object.fromEntries([...results].map(([id, result]) => [id, result.status]))).toEqual(
+        statuses,
+      );
+      expect(readGitHubReviewPagination(dataDir, "api", "pr-watch").size).toBe(cursors);
+      expect({
+        "api-1": readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
+        "api-2": readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-2", 43).size,
+      }).toEqual(ignored);
+    },
+  );
 
   it("surfaces every new same-thread comment returned between polls", async () => {
     const dataDir = await makeDataDir();
@@ -3834,6 +3898,81 @@ describe("github source rearm", () => {
       }
     },
   );
+
+  it("keeps polling when one session's ignored-feedback write fails", async () => {
+    const { dataDir, worktreePath } = await createRuntimeState();
+    const second: SessionRecord = {
+      ...sourceSession(`${worktreePath}-2`),
+      id: "api-2",
+      workspaceId: "api-2",
+      tmuxSession: "api-2",
+      pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+    };
+    await mkdir(second.worktreePath, { recursive: true });
+    writeSession(dataDir, sourceSession(worktreePath));
+    writeSession(dataDir, second);
+    requestGitHubMergeConflictRestoreReplay(dataDir, "api", "pr-watch", "api-2");
+    // api-1's ignored key cannot be written: a file sits where the project directory belongs.
+    const ignoredRoot = join(dataDir, "source-state", "github-ignored-feedback");
+    await mkdir(ignoredRoot, { recursive: true });
+    await writeFile(join(ignoredRoot, "api"), "");
+    // Session listing order is unspecified: answer each alias by the PR number it asks for.
+    ghMock.mockImplementation(async (_cwd: string, ...args: string[]) => {
+      if (args[0] === "search") return "[]";
+      const r: Record<string, unknown> = {};
+      for (const arg of args) {
+        const asked = /^n(\d+)=(\d+)$/.exec(arg);
+        if (!asked) continue;
+        r[`a${asked[1]}`] =
+          asked[2] === "42"
+            ? reviewPaginationPrNode("PR_42", 42, false)
+            : {
+                ...reviewPaginationPrNode("PR_43", 43, false, null),
+                headRefName: "feature/test",
+                headRepository: { nameWithOwner: "acme/api" },
+                mergeable: "CONFLICTING",
+                mergeStateStatus: "DIRTY",
+              };
+      }
+      return JSON.stringify({ data: { r } });
+    });
+
+    const events: Array<{ name: string; data?: unknown }> = [];
+    const warnings: string[] = [];
+    const controller = new AbortController();
+    const handle = await githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir,
+      config: {
+        type: "github",
+        intervalMs: 60_000,
+        runOnStart: false,
+        emitExisting: false,
+        query: "repo:acme/api",
+      },
+      emit(name, data) {
+        events.push({ name, data });
+      },
+      signal: controller.signal,
+      logger: { warn: (message: string) => warnings.push(message) },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+
+    try {
+      expect(events).toEqual([
+        expect.objectContaining({
+          name: "github:merge_conflict",
+          data: expect.objectContaining({ sessionId: "api-2", prNumber: 43 }),
+        }),
+      ]);
+      expect(ghMock.mock.calls.some((call) => call[1] === "search")).toBe(true);
+      expect(warnings.some((message) => message.includes("api-1"))).toBe(true);
+    } finally {
+      controller.abort();
+      handle.stop();
+    }
+  });
 
   it("keeps quiet and clears the marker when rearm finds no active signals", async () => {
     const { dataDir, worktreePath } = await createRuntimeState();
