@@ -1202,10 +1202,15 @@ export async function startServer(
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
 
+    // One teardown deadline for both stops, so the reload answers a caller (fetch header
+    // timeout 300s) within RELOAD_STOP_TIMEOUT_MS plus startup, never twice that.
+    const deadline = Date.now() + RELOAD_STOP_TIMEOUT_MS;
+    const remainingBudgetMs = (): number => Math.max(0, deadline - Date.now());
+
     if (sources) {
       // Event-source stop() aborts every source before awaiting any, so an abandoned
       // controller takes no new events; only an in-flight poll or run outlives the bound.
-      await stopBounded(sources, RELOAD_STOP_TIMEOUT_MS, "sources.stop", (message) =>
+      await stopBounded(sources, remainingBudgetMs(), "sources.stop", (message) =>
         logEvent("daemon.reload.sources_stop_timeout", { level: "warn", message }),
       );
       sources = null;
@@ -1220,8 +1225,9 @@ export async function startServer(
       // in-flight promise keeps draining in the background (see stopBounded), so a
       // delivery is not dropped — it runs to completion concurrently with the new
       // controller. stop() unsubscribes synchronously first, so the abandoned controller
-      // takes no new events; only its already-started deliveries race the new one.
-      await stopBounded(triggers, RELOAD_STOP_TIMEOUT_MS, "triggers.stop", (message) =>
+      // takes no new events; only its already-started deliveries race the new one. It
+      // gets only the budget sources left; stop() still runs its synchronous part first.
+      await stopBounded(triggers, remainingBudgetMs(), "triggers.stop", (message) =>
         logEvent("daemon.reload.stop_timeout", { level: "warn", message }),
       );
       triggers = null;
@@ -1267,7 +1273,7 @@ export async function startServer(
   // concurrently, so two overlapping reloads would both snapshot the same previous
   // config and race startAutomation()'s assignment of triggers/sources/runtimeLogs,
   // orphaning a controller (leaked flush/auto-complete timers + bus subscriptions). The
-  // bounded stops can hold a reload for up to RELOAD_STOP_TIMEOUT_MS each, widening that
+  // bounded stops can hold a reload for up to RELOAD_STOP_TIMEOUT_MS in total, widening that
   // window, so the gate runs each reload (preview included) strictly after the previous.
   let reloadGate: Promise<unknown> = Promise.resolve();
   const withReloadGate = <T>(run: () => Promise<T>): Promise<T> => {

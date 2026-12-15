@@ -14,15 +14,15 @@ const sourceStarts = vi.hoisted(() => ({ calls: 0, failOn: new Set<number>() }))
 // controllers started at boot are covered. Armed: the real stop runs, then hangs until release.
 const teardownBlock = vi.hoisted(() => {
   const state = {
-    target: null as "sources" | "triggers" | null,
+    targets: new Set<"sources" | "triggers">(),
     entered: Promise.resolve(),
     hold: Promise.resolve(),
     markEntered: () => {},
     release: () => {},
   };
   return {
-    arm(target: "sources" | "triggers"): void {
-      state.target = target;
+    arm(...targets: ("sources" | "triggers")[]): void {
+      state.targets = new Set(targets);
       state.entered = new Promise<void>((resolve) => {
         state.markEntered = resolve;
       });
@@ -35,11 +35,10 @@ const teardownBlock = vi.hoisted(() => {
     },
     release(): void {
       state.release();
-      state.target = null;
+      state.targets.clear();
     },
     stop(target: "sources" | "triggers", realStop: () => void | Promise<void>): Promise<void> {
-      if (state.target !== target) return Promise.resolve(realStop());
-      state.target = null;
+      if (!state.targets.delete(target)) return Promise.resolve(realStop());
       state.markEntered();
       return Promise.resolve(realStop()).then(() => state.hold);
     },
@@ -207,16 +206,16 @@ describe("PATCH /projects/cron/edit reload failure", () => {
 });
 
 async function expectBlockedTeardownBounded(
-  target: "sources" | "triggers",
-  event: string,
+  targets: ("sources" | "triggers")[],
+  events: string[],
 ): Promise<void> {
   const { port, dataDir, stop } = await boot();
   let patchPromise: Promise<Response> | undefined;
   try {
     const url = editUrl(port);
     const draft = (await (await fetch(url)).json()) as CronJobEditDraft;
-    teardownBlock.arm(target);
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    teardownBlock.arm(...targets);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     patchPromise = fetch(url, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -228,14 +227,18 @@ async function expectBlockedTeardownBounded(
     });
     await teardownBlock.entered;
     expect((await fetch(`http://127.0.0.1:${port}/info`)).status).toBe(503);
+    // One shared 180s deadline: the source bound expires at 180s, leaving the trigger stop
+    // a 0ms budget whose timer is armed only after that advance settles, so flush it.
     await vi.advanceTimersByTimeAsync(180_000);
+    await vi.runOnlyPendingTimersAsync();
     vi.useRealTimers();
     const response = await withTimeout(patchPromise, 5_000, "reload did not settle");
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ saved: true, activation: "applied" });
     expect((await fetch(`http://127.0.0.1:${port}/info`)).status).toBe(200);
     expect((await runningSource(port)).prompt).toBe("edited prompt");
-    expect(await readFile(join(dataDir, "events.jsonl"), "utf8")).toContain(`"${event}"`);
+    const log = await readFile(join(dataDir, "events.jsonl"), "utf8");
+    for (const event of events) expect(log).toContain(`"${event}"`);
   } finally {
     vi.useRealTimers();
     teardownBlock.release();
@@ -248,10 +251,17 @@ async function expectBlockedTeardownBounded(
 
 describe("PATCH /projects/cron/edit with blocked teardown", () => {
   it("returns applied and restores readiness when old source stop never settles", async () => {
-    await expectBlockedTeardownBounded("sources", "daemon.reload.sources_stop_timeout");
+    await expectBlockedTeardownBounded(["sources"], ["daemon.reload.sources_stop_timeout"]);
   });
 
   it("returns applied and restores readiness when old trigger stop never settles", async () => {
-    await expectBlockedTeardownBounded("triggers", "daemon.reload.stop_timeout");
+    await expectBlockedTeardownBounded(["triggers"], ["daemon.reload.stop_timeout"]);
+  });
+
+  it("shares one 180s teardown deadline when both source and trigger stops never settle", async () => {
+    await expectBlockedTeardownBounded(
+      ["sources", "triggers"],
+      ["daemon.reload.sources_stop_timeout", "daemon.reload.stop_timeout"],
+    );
   });
 });
