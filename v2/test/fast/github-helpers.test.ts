@@ -2452,6 +2452,79 @@ describe("GitHub review batching", () => {
     expect(readGitHubReviewPagination(dataDir, "api", "pr-watch")).toEqual(new Map());
   });
 
+  it.each([
+    {
+      name: "cursor write",
+      pages: 10,
+      persisted: (dataDir: string) => readGitHubReviewPagination(dataDir, "api", "pr-watch").size,
+    },
+    {
+      name: "ignored-feedback write",
+      pages: 0,
+      persisted: (dataDir: string) =>
+        readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
+    },
+  ])("persists nothing when the poll aborts before the $name", async ({ pages, persisted }) => {
+    const dataDir = await makeDataDir();
+    const controller = new AbortController();
+    const prNode = (hasPreviousPage: boolean) => ({
+      id: "PR_42",
+      number: 42,
+      title: "Aborted",
+      url: "https://github.com/acme/api/pull/42",
+      reviewDecision: null,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "CLEAN",
+      isDraft: false,
+      state: "OPEN",
+      commits: { nodes: [] },
+      reviewThreads: { nodes: [] },
+      reviews: { nodes: [], pageInfo: { hasPreviousPage, startCursor: "cursor-0" } },
+      comments: {
+        nodes: [{ databaseId: 7, body: "x\nWritten by Spur · api-1", author: { login: "me" } }],
+      },
+    });
+    const page = (index: number) =>
+      JSON.stringify({
+        data: {
+          s0: {
+            reviews: {
+              nodes: [],
+              pageInfo: { hasPreviousPage: true, startCursor: `cursor-${index}` },
+            },
+          },
+        },
+      });
+    const envelope = () => JSON.stringify({ data: { r: { a0: prNode(pages > 0) } } });
+    if (pages === 0) {
+      ghMock.mockImplementationOnce(async () => {
+        controller.abort();
+        return envelope();
+      });
+    } else {
+      ghMock.mockResolvedValueOnce(envelope());
+      for (let index = 1; index < pages; index += 1) ghMock.mockResolvedValueOnce(page(index));
+      ghMock.mockImplementationOnce(async () => {
+        controller.abort();
+        return page(pages);
+      });
+    }
+
+    const result = await collectGitHubSignalsBatch(
+      [sourceSession("/tmp/api-1")],
+      dataDir,
+      "api",
+      "pr-watch",
+      undefined,
+      undefined,
+      undefined,
+      controller.signal,
+    );
+
+    expect(result.get("api-1")?.status).toBe("ok");
+    expect(persisted(dataDir)).toBe(0);
+  });
+
   it("surfaces every new same-thread comment returned between polls", async () => {
     const dataDir = await makeDataDir();
     ghMock.mockResolvedValueOnce(

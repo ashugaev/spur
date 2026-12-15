@@ -1145,6 +1145,7 @@ function collectSignalsFromNode(
   viewerLogin: string | null,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  signal?: AbortSignal,
 ): GitHubCollectedSignals {
   const ignored = readIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number);
   const newlyIgnored: string[] = [];
@@ -1213,7 +1214,10 @@ function collectSignalsFromNode(
         review.body ?? "",
       ),
     );
-  recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number, newlyIgnored);
+  // An aborted poll's replacement generation owns this state; the next poll re-derives it.
+  if (!signal?.aborted) {
+    recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number, newlyIgnored);
+  }
   const snapshot = new Map<string, ReviewSignal>();
   // Terminal PRs are excluded for the same reason approvals are: closing a PR
   // does not clear its pending review requests, and a review on a dead PR is
@@ -1920,6 +1924,7 @@ async function runReviewRepoBatch(
   expectedHeads: Map<string, Promise<PrRepoSlug | null>>,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  signal?: AbortSignal,
 ): Promise<Map<string, GitHubSignalBatchResult>> {
   const results = new Map<string, GitHubSignalBatchResult>();
   const slug = targets[0]?.slug;
@@ -2068,7 +2073,8 @@ async function runReviewRepoBatch(
     // write on any thrown error, preserved here even though the three paginate*
     // functions no longer throw.
     if (paginationFailures.size === 0) {
-      writeGitHubReviewPagination(dataDir, projectId, sourceId, cursors);
+      // A retired poll must not advance cursors past pages the next generation never emitted.
+      if (!signal?.aborted) writeGitHubReviewPagination(dataDir, projectId, sourceId, cursors);
     } else {
       const idToAlias = new Map<string, string>();
       for (const { alias, target } of aliases) {
@@ -2177,6 +2183,7 @@ async function runReviewRepoBatch(
             viewerLogin,
             selfMarker,
             ignoreChecks,
+            signal,
           ),
         });
       } catch (error) {
@@ -2195,6 +2202,7 @@ export async function collectGitHubSignalsBatch(
   maxTargets?: number,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
+  signal?: AbortSignal,
 ): Promise<Map<string, GitHubSignalBatchResult>> {
   const results = new Map<string, GitHubSignalBatchResult>();
   const expectedHeads = new Map<string, Promise<PrRepoSlug | null>>();
@@ -2295,6 +2303,7 @@ export async function collectGitHubSignalsBatch(
             expectedHeads,
             selfMarker,
             ignoreChecks,
+            signal,
           ),
         );
         if (admission.status === "blocked") {
