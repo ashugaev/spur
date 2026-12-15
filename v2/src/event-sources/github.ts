@@ -43,9 +43,9 @@ import {
 } from "../metadata.js";
 import { hasRecentSessionUserAction } from "../user-action-log.js";
 import {
-  collectGitHubSignalsBatch,
   GitHubReviewBatchError,
   hasTerminalSignal,
+  stageGitHubSignalsBatch,
 } from "../review-providers/github.js";
 import { reviewSignalChanged } from "../review-providers/shared.js";
 import { readPrAlertOwnership, resolveWorkspaceState } from "../workspace-store.js";
@@ -691,22 +691,25 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         pollableSessions.push(session);
       }
 
-      const collectedBySession = await collectGitHubSignalsBatch(
-        pollableSessions,
-        deps.dataDir,
-        deps.projectId,
-        deps.sourceId,
-        deps.config.maxReviewBatchTargets,
-        deps.config.selfMarker,
-        deps.config.ignoreChecks,
-        deps.signal,
-      );
-      // The loop below is synchronous, so this is its only abort point. An abandoned
+      const { results: collectedBySession, commit: commitReviewState } =
+        await stageGitHubSignalsBatch(
+          pollableSessions,
+          deps.dataDir,
+          deps.projectId,
+          deps.sourceId,
+          deps.config.maxReviewBatchTargets,
+          deps.config.selfMarker,
+          deps.config.ignoreChecks,
+        );
+      // The code below is synchronous, so this is its only abort point. An abandoned
       // poll must neither emit nor persist: a replacement generation may already hold a
       // newer baseline, and the next poll recomputes from the last persisted one.
       // (Read through a call: TS keeps the entry guard's `aborted === false` narrowing
       // across the await otherwise.)
       if (isSourceAborted()) return;
+      // Cursors advance with the emit below: committed earlier, an abort between would skip
+      // pages no generation delivered.
+      commitReviewState();
       for (const session of pollableSessions) {
         try {
           const restoreReplayId = readGitHubMergeConflictRestoreReplay(

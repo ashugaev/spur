@@ -226,6 +226,55 @@ function sourceSession(worktreePath: string): SessionRecord {
   };
 }
 
+// A PR whose reviews connection has an older page (a cursor to persist) and one comment
+// the session wrote itself (an ignored-feedback key to persist).
+function reviewPaginationPrNode(
+  id: string,
+  number: number,
+  hasPreviousPage: boolean,
+  ownerSessionId: string | null = "api-1",
+): Record<string, unknown> {
+  return {
+    id,
+    number,
+    title: "Paged",
+    url: `https://github.com/acme/api/pull/${number}`,
+    reviewDecision: null,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    isDraft: false,
+    state: "OPEN",
+    commits: { nodes: [] },
+    reviewThreads: { nodes: [] },
+    reviews: { nodes: [], pageInfo: { hasPreviousPage, startCursor: "cursor-0" } },
+    comments: {
+      nodes:
+        ownerSessionId === null
+          ? []
+          : [
+              {
+                databaseId: number,
+                body: `x\nWritten by Spur · ${ownerSessionId}`,
+                author: { login: "me" },
+              },
+            ],
+    },
+  };
+}
+
+function reviewPaginationPage(index: number): string {
+  return JSON.stringify({
+    data: {
+      s0: {
+        reviews: {
+          nodes: [],
+          pageInfo: { hasPreviousPage: true, startCursor: `cursor-${index}` },
+        },
+      },
+    },
+  });
+}
+
 function reviewBatchEnvelope(
   pr: Record<string, unknown>,
   issueComments: Array<Record<string, unknown>> = [],
@@ -2452,77 +2501,25 @@ describe("GitHub review batching", () => {
     expect(readGitHubReviewPagination(dataDir, "api", "pr-watch")).toEqual(new Map());
   });
 
-  it.each([
-    {
-      name: "cursor write",
-      pages: 10,
-      persisted: (dataDir: string) => readGitHubReviewPagination(dataDir, "api", "pr-watch").size,
-    },
-    {
-      name: "ignored-feedback write",
-      pages: 0,
-      persisted: (dataDir: string) =>
-        readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
-    },
-  ])("persists nothing when the poll aborts before the $name", async ({ pages, persisted }) => {
+  it("commits review cursors and ignored feedback on the provider path", async () => {
     const dataDir = await makeDataDir();
-    const controller = new AbortController();
-    const prNode = (hasPreviousPage: boolean) => ({
-      id: "PR_42",
-      number: 42,
-      title: "Aborted",
-      url: "https://github.com/acme/api/pull/42",
-      reviewDecision: null,
-      mergeable: "MERGEABLE",
-      mergeStateStatus: "CLEAN",
-      isDraft: false,
-      state: "OPEN",
-      commits: { nodes: [] },
-      reviewThreads: { nodes: [] },
-      reviews: { nodes: [], pageInfo: { hasPreviousPage, startCursor: "cursor-0" } },
-      comments: {
-        nodes: [{ databaseId: 7, body: "x\nWritten by Spur · api-1", author: { login: "me" } }],
-      },
-    });
-    const page = (index: number) =>
-      JSON.stringify({
-        data: {
-          s0: {
-            reviews: {
-              nodes: [],
-              pageInfo: { hasPreviousPage: true, startCursor: `cursor-${index}` },
-            },
-          },
-        },
-      });
-    const envelope = () => JSON.stringify({ data: { r: { a0: prNode(pages > 0) } } });
-    if (pages === 0) {
-      ghMock.mockImplementationOnce(async () => {
-        controller.abort();
-        return envelope();
-      });
-    } else {
-      ghMock.mockResolvedValueOnce(envelope());
-      for (let index = 1; index < pages; index += 1) ghMock.mockResolvedValueOnce(page(index));
-      ghMock.mockImplementationOnce(async () => {
-        controller.abort();
-        return page(pages);
-      });
+    ghMock.mockResolvedValueOnce(
+      JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+    );
+    for (let index = 1; index <= 10; index += 1) {
+      ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
     }
 
-    const result = await collectGitHubSignalsBatch(
-      [sourceSession("/tmp/api-1")],
+    const collected = await githubReviewProvider.collectSignals(
+      sourceSession("/tmp/api-1"),
       dataDir,
       "api",
       "pr-watch",
-      undefined,
-      undefined,
-      undefined,
-      controller.signal,
     );
 
-    expect(result.get("api-1")?.status).toBe("ok");
-    expect(persisted(dataDir)).toBe(0);
+    expect(collected).not.toBeNull();
+    expect(readGitHubReviewPagination(dataDir, "api", "pr-watch").size).toBe(1);
+    expect(readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size).toBe(1);
   });
 
   it("surfaces every new same-thread comment returned between polls", async () => {
@@ -3664,6 +3661,159 @@ describe("github source rearm", () => {
       handle.stop();
     }
   });
+
+  function queuePaginatedGroup(envelope: string, pages: number, onLastPage?: () => void): void {
+    ghMock.mockResolvedValueOnce(envelope);
+    for (let index = 1; index < pages; index += 1) {
+      ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
+    }
+    ghMock.mockImplementationOnce(async () => {
+      onLastPage?.();
+      return reviewPaginationPage(pages);
+    });
+  }
+
+  const pushUrl = "git@github.com:acme/api.git";
+
+  type AbortRow = {
+    name: string;
+    persisted: { cursors: number; ignored: number };
+    sessions?: (worktreePath: string) => SessionRecord[];
+    arrange: (controller: AbortController) => void;
+  };
+
+  it.each<AbortRow>([
+    {
+      name: "does not abort",
+      persisted: { cursors: 1, ignored: 1 },
+      arrange: () => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+        );
+      },
+    },
+    {
+      name: "aborts before the cursor write",
+      persisted: { cursors: 0, ignored: 0 },
+      arrange: (controller: AbortController) => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+          () => controller.abort(),
+        );
+      },
+    },
+    {
+      name: "aborts after the cursor write, reading the push url",
+      persisted: { cursors: 0, ignored: 0 },
+      arrange: (controller: AbortController) => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+        );
+        readBranchPushUrlMock.mockImplementationOnce(async () => {
+          controller.abort();
+          return pushUrl;
+        });
+      },
+    },
+    {
+      name: "aborts during a second repo group",
+      persisted: { cursors: 0, ignored: 0 },
+      sessions: (worktreePath: string): SessionRecord[] => [
+        sourceSession(worktreePath),
+        {
+          ...sourceSession(worktreePath),
+          id: "web-1",
+          workspaceId: "web-1",
+          tmuxSession: "web-1",
+          pr: { number: 7, repo: "acme/web", url: "https://github.com/acme/web/pull/7" },
+        },
+      ],
+      arrange: (controller: AbortController) => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+        );
+        ghMock.mockImplementationOnce(async () => {
+          controller.abort();
+          return JSON.stringify({
+            data: { r: { a0: reviewPaginationPrNode("PR_7", 7, false, null) } },
+          });
+        });
+      },
+    },
+    {
+      name: "aborts after an ignored-feedback write, reading a later session's push url",
+      persisted: { cursors: 0, ignored: 0 },
+      sessions: (worktreePath: string): SessionRecord[] => [
+        sourceSession(worktreePath),
+        {
+          ...sourceSession(worktreePath),
+          id: "api-2",
+          workspaceId: "api-2",
+          tmuxSession: "api-2",
+          worktreePath: `${worktreePath}-2`,
+          pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+        },
+      ],
+      arrange: (controller: AbortController) => {
+        ghMock.mockResolvedValueOnce(
+          JSON.stringify({
+            data: {
+              r: {
+                a0: reviewPaginationPrNode("PR_42", 42, false),
+                a1: reviewPaginationPrNode("PR_43", 43, false, null),
+              },
+            },
+          }),
+        );
+        readBranchPushUrlMock.mockImplementation(async (path: string) => {
+          if (path.endsWith("-2")) controller.abort();
+          return pushUrl;
+        });
+      },
+    },
+  ])(
+    "persists and emits nothing when the poll $name",
+    async ({ persisted, arrange, sessions: sessionsFor }) => {
+      const { dataDir, worktreePath } = await createRuntimeState();
+      const sessions = sessionsFor?.(worktreePath) ?? [sourceSession(worktreePath)];
+      for (const session of sessions) {
+        await mkdir(session.worktreePath, { recursive: true });
+        writeSession(dataDir, session);
+      }
+      const controller = new AbortController();
+      arrange(controller);
+
+      const events: Array<{ name: string; data?: unknown }> = [];
+      const handle = await githubSourceModule.start({
+        sourceId: "pr-watch",
+        projectId: "api",
+        dataDir,
+        config: { type: "github", intervalMs: 60_000, runOnStart: false, emitExisting: false },
+        emit(name, data) {
+          events.push({ name, data });
+        },
+        signal: controller.signal,
+        logger: {},
+        resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+      });
+
+      try {
+        expect({
+          cursors: readGitHubReviewPagination(dataDir, "api", "pr-watch").size,
+          ignored: readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
+        }).toEqual(persisted);
+        if (controller.signal.aborted) expect(events).toEqual([]);
+      } finally {
+        controller.abort();
+        handle.stop();
+        readBranchPushUrlMock.mockReset().mockResolvedValue(pushUrl);
+      }
+    },
+  );
 
   it("keeps quiet and clears the marker when rearm finds no active signals", async () => {
     const { dataDir, worktreePath } = await createRuntimeState();

@@ -317,6 +317,23 @@ export type GitHubSignalBatchResult =
   | { status: "skipped"; reason: "budget" | "cached" | "capacity" | "repo_unresolved" }
   | { status: "error"; error: unknown };
 
+/**
+ * Persisted state a batch derives while collecting. Held in memory until the caller
+ * commits it: the event source must not persist after its poll was aborted, and an abort
+ * can land at any await inside the batch.
+ */
+export interface GitHubStagedState {
+  /** Latest full cursor map; null when no group completed a clean pagination pass. */
+  pagination: Map<string, string> | null;
+  ignoredFeedback: { sessionId: string; prNumber: number; ids: string[] }[];
+}
+
+export type GitHubStagedBatch = {
+  results: Map<string, GitHubSignalBatchResult>;
+  /** Writes the staged cursors and ignored-feedback keys. Synchronous. */
+  commit: () => void;
+};
+
 interface GitHubBatchTarget {
   session: SessionRecord;
   slug: PrRepoSlug;
@@ -1142,10 +1159,10 @@ function collectSignalsFromNode(
   dataDir: string,
   projectId: string,
   sourceId: string,
+  staged: GitHubStagedState,
   viewerLogin: string | null,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
-  signal?: AbortSignal,
 ): GitHubCollectedSignals {
   const ignored = readIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number);
   const newlyIgnored: string[] = [];
@@ -1214,9 +1231,8 @@ function collectSignalsFromNode(
         review.body ?? "",
       ),
     );
-  // An aborted poll's replacement generation owns this state; the next poll re-derives it.
-  if (!signal?.aborted) {
-    recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, session.id, pr.number, newlyIgnored);
+  if (newlyIgnored.length > 0) {
+    staged.ignoredFeedback.push({ sessionId: session.id, prNumber: pr.number, ids: newlyIgnored });
   }
   const snapshot = new Map<string, ReviewSignal>();
   // Terminal PRs are excluded for the same reason approvals are: closing a PR
@@ -1922,9 +1938,9 @@ async function runReviewRepoBatch(
   sourceId: string,
   maxTargets: number,
   expectedHeads: Map<string, Promise<PrRepoSlug | null>>,
+  staged: GitHubStagedState,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
-  signal?: AbortSignal,
 ): Promise<Map<string, GitHubSignalBatchResult>> {
   const results = new Map<string, GitHubSignalBatchResult>();
   const slug = targets[0]?.slug;
@@ -2044,7 +2060,11 @@ async function runReviewRepoBatch(
       .map(({ alias }) => alias),
   );
   if (invalidAliases.size === 0) {
-    const cursors = readGitHubReviewPagination(dataDir, projectId, sourceId);
+    // Copy: a failed pass must not taint the staged map; a later group in this batch reads
+    // the earlier group's staged cursors, as it would have read them from disk.
+    const cursors = new Map(
+      staged.pagination ?? readGitHubReviewPagination(dataDir, projectId, sourceId),
+    );
     const paginationFailures = new Map<string, string>();
     await paginateReviewThreads(targets, aliases, repository, cursors, paginationFailures, cwd);
     await paginateReviewThreadComments(
@@ -2073,8 +2093,7 @@ async function runReviewRepoBatch(
     // write on any thrown error, preserved here even though the three paginate*
     // functions no longer throw.
     if (paginationFailures.size === 0) {
-      // A retired poll must not advance cursors past pages the next generation never emitted.
-      if (!signal?.aborted) writeGitHubReviewPagination(dataDir, projectId, sourceId, cursors);
+      staged.pagination = cursors;
     } else {
       const idToAlias = new Map<string, string>();
       for (const { alias, target } of aliases) {
@@ -2180,10 +2199,10 @@ async function runReviewRepoBatch(
             dataDir,
             projectId,
             sourceId,
+            staged,
             viewerLogin,
             selfMarker,
             ignoreChecks,
-            signal,
           ),
         });
       } catch (error) {
@@ -2194,7 +2213,11 @@ async function runReviewRepoBatch(
   return results;
 }
 
-export async function collectGitHubSignalsBatch(
+/**
+ * Collects without persisting cursors or ignored-feedback keys: the caller calls `commit`
+ * once it knows the batch still owns that state.
+ */
+export async function stageGitHubSignalsBatch(
   sessions: SessionRecord[],
   dataDir: string,
   projectId: string,
@@ -2202,8 +2225,8 @@ export async function collectGitHubSignalsBatch(
   maxTargets?: number,
   selfMarker?: string,
   ignoreChecks?: readonly string[],
-  signal?: AbortSignal,
-): Promise<Map<string, GitHubSignalBatchResult>> {
+): Promise<GitHubStagedBatch> {
+  const staged: GitHubStagedState = { pagination: null, ignoredFeedback: [] };
   const results = new Map<string, GitHubSignalBatchResult>();
   const expectedHeads = new Map<string, Promise<PrRepoSlug | null>>();
   const byRepo = new Map<string, GitHubBatchTarget[]>();
@@ -2301,9 +2324,9 @@ export async function collectGitHubSignalsBatch(
             sourceId,
             limit,
             expectedHeads,
+            staged,
             selfMarker,
             ignoreChecks,
-            signal,
           ),
         );
         if (admission.status === "blocked") {
@@ -2332,6 +2355,25 @@ export async function collectGitHubSignalsBatch(
       }
     }
   }
+  return {
+    results,
+    commit: () => {
+      if (staged.pagination) {
+        writeGitHubReviewPagination(dataDir, projectId, sourceId, staged.pagination);
+      }
+      for (const { sessionId, prNumber, ids } of staged.ignoredFeedback) {
+        recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, sessionId, prNumber, ids);
+      }
+    },
+  };
+}
+
+/** Stages a batch and commits it at once, for callers with no abort to fence against. */
+export async function collectGitHubSignalsBatch(
+  ...args: Parameters<typeof stageGitHubSignalsBatch>
+): Promise<Map<string, GitHubSignalBatchResult>> {
+  const { results, commit } = await stageGitHubSignalsBatch(...args);
+  commit();
   return results;
 }
 
