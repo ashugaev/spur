@@ -30871,6 +30871,13 @@ describe("SessionService", () => {
       durableConfig();
       setRecoveryMemory(7_000_000_000);
       const sessions = createSessionStore(sessionRecord({ id: "watched-1", status: "completed" }));
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      const storeWrite = writeSessionMock.getMockImplementation();
+      if (!storeWrite) throw new Error("Missing session store writer");
+      writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+        metadata.writeSession(dataDir, record);
+        storeWrite(dataDir, record);
+      });
       authAccountsReadMock.mockReturnValue({
         schema: 1,
         accounts: [{ id: "selected", provider: "claude", createdAt: "2026-03-18T09:00:00.000Z" }],
@@ -30884,22 +30891,25 @@ describe("SessionService", () => {
       });
       const { SessionService } = await loadSessionServiceModule();
       const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      const accepted = await first.spawnInBackground({
+      const request: SpawnSessionRequest = {
         project: "api",
         prompt: "durable task",
-        claudeAccountId: "selected",
+        authAccountId: "selected",
+        idempotencyKey: "durable-auth-profile",
         model: "sonnet",
         reasoningEffort: "high",
         attachments: [
           { name: "notes.txt", data: Buffer.from("durable evidence").toString("base64") },
         ],
         subscriptions: [{ targetSessionId: "watched-1", states: ["needs_input"], message: "ping" }],
-      });
+      };
+      const accepted = await first.spawnFromRequest(request, "background");
       await first.send(accepted.id, { message: "follow up", queue: true });
       const persisted = clone(sessions.get(accepted.id));
+      expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toEqual(persisted);
       expect(persisted).toMatchObject({
         spawnReceipt: { version: 1 },
-        spawnIntent: { version: 1, phase: "queued" },
+        spawnIntent: { version: 1, phase: "queued", request: { authAccountId: "selected" } },
         auth: {
           sessionId: accepted.id,
           provider: "claude",
@@ -30942,6 +30952,9 @@ describe("SessionService", () => {
       );
       first.dispose();
       await first.settleBackgroundSpawns();
+      const checkpoint = metadata.readSession(TEST_DATA_DIR, accepted.id);
+      if (!checkpoint) throw new Error("Missing accepted account checkpoint");
+      sessions.set(accepted.id, checkpoint);
       expect(sessions.get(accepted.id)).toMatchObject({
         status: "spawning",
         auth: persisted?.auth,
@@ -30951,6 +30964,13 @@ describe("SessionService", () => {
       });
 
       const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
+      expect(await restored.spawnFromRequest(request, "background")).toMatchObject({
+        id: accepted.id,
+        replayed: true,
+      });
+      await expect(
+        restored.spawnFromRequest({ ...request, authAccountId: null }, "background"),
+      ).rejects.toThrow("different spawn request");
       const internals = restored as unknown as DurableService;
       expect(internals.pendingSpawnIds.has(accepted.id)).toBe(true);
       expect(internals.spawnsInFlight.has(accepted.id)).toBe(true);
@@ -30996,6 +31016,10 @@ describe("SessionService", () => {
       await internals.runMemoryShedTick();
       expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+      expect(await restored.spawnFromRequest(request, "background")).toMatchObject({
+        id: accepted.id,
+        replayed: true,
+      });
     });
 
     it.each(["kill", "complete"] as const)(
