@@ -1096,6 +1096,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     captureTmuxPane: captureTmuxPaneMock,
     captureTmuxPaneOrEmpty: captureTmuxPaneOrEmptyMock,
     createTmuxSession: createTmuxSessionMock,
+    buildCommandSessionEnv: actual.buildCommandSessionEnv,
     createTmuxCommandSession: createTmuxCommandSessionMock,
     createTmuxSidecarSession: createTmuxSidecarSessionMock,
     sidecarTmuxAlive: sidecarTmuxAliveMock,
