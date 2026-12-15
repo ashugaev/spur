@@ -645,6 +645,8 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
     return true;
   };
 
+  const isSourceAborted = (): boolean => deps.signal.aborted;
+
   const pollSignals = async (emitInitial: boolean): Promise<void> => {
     if (stopped || deps.signal.aborted || polling || shouldSkipGitHubCalls()) return;
     polling = true;
@@ -695,6 +697,12 @@ async function startGitHubSource(deps: SourceStartDeps<GitHubSourceConfig>): Pro
         deps.config.selfMarker,
         deps.config.ignoreChecks,
       );
+      // The loop below is synchronous, so this is its only abort point. An abandoned
+      // poll must neither emit nor persist: a replacement generation may already hold a
+      // newer baseline, and the next poll recomputes from the last persisted one.
+      // (Read through a call: TS keeps the entry guard's `aborted === false` narrowing
+      // across the await otherwise.)
+      if (isSourceAborted()) return;
       for (const session of pollableSessions) {
         try {
           const restoreReplayId = readGitHubMergeConflictRestoreReplay(

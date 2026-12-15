@@ -1078,6 +1078,60 @@ describe("github source", () => {
     handle.stop();
   });
 
+  it("drops an in-flight poll's results when the source is aborted: no emit, no snapshot write", async () => {
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+    listSessionsMock.mockReturnValue([makeSession()]);
+    trackSeenComments();
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    ghMock.mockImplementation(async (_cwd: string, ...args: string[]) => {
+      await gate;
+      if (args[0] === "pr" && args[1] === "view") {
+        return JSON.stringify({
+          number: 42,
+          title: "Fix CI alert",
+          url: "https://github.com/acme/api/pull/42",
+          reviewDecision: null,
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          statusCheckRollup: [{ name: "workflow", conclusion: "SUCCESS" }],
+        });
+      }
+      if (args[1] === "issues/comments") {
+        return JSON.stringify([{ id: 9001, body: "first pass please", user: { login: "alice" } }]);
+      }
+      return "[]";
+    });
+
+    const abort = new AbortController();
+    const emit = vi.fn();
+    const handle = await githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: { type: "github", intervalMs: 60_000, runOnStart: true, emitExisting: false },
+      deferInitialSync: true,
+      emit,
+      signal: abort.signal,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+    handle.runOnStart?.();
+    await flushPollCycle();
+    expect(ghMock).toHaveBeenCalled();
+
+    abort.abort();
+    openGate();
+    await flushPollCycle();
+    await flushPollCycle();
+
+    expect(emit).not.toHaveBeenCalled();
+    expect(writeReviewSourceSnapshotMock).not.toHaveBeenCalled();
+    handle.stop();
+  });
+
   it("does not re-emit issue comments observed on a previous poll", async () => {
     trackSeenComments(["9001"]);
     readReviewSourceSnapshotsMock.mockReturnValue(
