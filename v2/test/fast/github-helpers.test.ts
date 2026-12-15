@@ -2522,6 +2522,26 @@ describe("GitHub review batching", () => {
     expect(readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size).toBe(1);
   });
 
+  it("leaves review cursors unmoved when the ignored feedback write throws", async () => {
+    const dataDir = await makeDataDir();
+    // A file where the project directory belongs: reads see nothing, the commit-time write throws.
+    const ignoredRoot = join(dataDir, "source-state", "github-ignored-feedback");
+    await mkdir(ignoredRoot, { recursive: true });
+    await writeFile(join(ignoredRoot, "api"), "");
+    ghMock.mockResolvedValueOnce(
+      JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+    );
+    for (let index = 1; index <= 10; index += 1) {
+      ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
+    }
+
+    await expect(
+      collectGitHubSignalsBatch([sourceSession("/tmp/api-1")], dataDir, "api", "pr-watch"),
+    ).rejects.toThrow();
+
+    expect(readGitHubReviewPagination(dataDir, "api", "pr-watch")).toEqual(new Map());
+  });
+
   it("surfaces every new same-thread comment returned between polls", async () => {
     const dataDir = await makeDataDir();
     ghMock.mockResolvedValueOnce(

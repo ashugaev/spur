@@ -1956,7 +1956,7 @@ async function runReviewRepoBatch(
     // Fails closed rather than throwing: a throw here would escape to
     // `void pollCycle(false)` with no unhandledRejection handler anywhere in
     // v2/src, terminating the daemon. Unreachable today — byRepo's sole insertion
-    // point (collectGitHubSignalsBatch) keys every group off each target's own
+    // point (stageGitHubSignalsBatch) keys every group off each target's own
     // slug — but this stays a defense-in-depth guard against a future caller bug.
     const batchKey = `${slug.host}/${slug.owner}/${slug.name}`;
     const bound = targets[0]?.number !== null;
@@ -2358,11 +2358,13 @@ export async function stageGitHubSignalsBatch(
   return {
     results,
     commit: () => {
-      if (staged.pagination) {
-        writeGitHubReviewPagination(dataDir, projectId, sourceId, staged.pagination);
-      }
+      // Ignored keys first: they are recomputable, so a throw here leaves cursors unmoved
+      // and the next poll refetches the pages.
       for (const { sessionId, prNumber, ids } of staged.ignoredFeedback) {
         recordIgnoredGitHubFeedback(dataDir, projectId, sourceId, sessionId, prNumber, ids);
+      }
+      if (staged.pagination) {
+        writeGitHubReviewPagination(dataDir, projectId, sourceId, staged.pagination);
       }
     },
   };
