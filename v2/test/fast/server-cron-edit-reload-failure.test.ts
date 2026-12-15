@@ -250,9 +250,9 @@ async function expectBlockedTeardownBounded(
   } finally {
     vi.useRealTimers();
     teardownBlock.release();
-    await withTimeout(patchPromise ?? Promise.resolve(), 5_000, "patch did not settle").catch(
-      () => undefined,
-    );
+    if (patchPromise) {
+      await withTimeout(patchPromise, 5_000, "patch did not settle").catch(() => undefined);
+    }
     await stop();
   }
 }
