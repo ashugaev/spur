@@ -389,7 +389,8 @@ describe("github source", () => {
       expect(stopped).toBe(true);
       expect(effectsAtStop).toMatchObject({
         accounting: 1,
-        ...(mode.endsWith("error") ? { errors: 1 } : { registry: 1 }),
+        errors: mode.endsWith("error") ? 1 : 0,
+        registry: 0,
       });
       expect(
         logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "gh.poll_cycle"),
@@ -400,7 +401,7 @@ describe("github source", () => {
             ([, entry]) => entry.event === "source.work_item_poll.error",
           ),
         ).toBe(true);
-      else expect(recordWorkItemMock).toHaveBeenCalled();
+      else expect(recordWorkItemMock).not.toHaveBeenCalled();
       const calls = ghTransportMock.mock.calls.length,
         events = logSpurEventMock.mock.calls.length;
       flushGhPollCycles();
@@ -3827,6 +3828,57 @@ describe("github source", () => {
       repo: "acme/api",
     });
 
+    handle.stop();
+  });
+
+  it("drops an in-flight work-item search when the source is aborted: no registry write, no emit", async () => {
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+    listSessionsMock.mockReturnValue([]);
+    readWorkItemRegistryMock.mockReturnValue(new Set(["acme/api#1"]));
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    ghMock.mockImplementation(async () => {
+      await gate;
+      return JSON.stringify([
+        {
+          number: 7,
+          title: "Work item",
+          url: "https://github.com/acme/api/pull/7",
+          repository: { nameWithOwner: "acme/api" },
+        },
+      ]);
+    });
+    const abort = new AbortController();
+    const emit = vi.fn();
+
+    const starting = githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: {
+        type: "github",
+        intervalMs: 60_000,
+        runOnStart: false,
+        emitExisting: false,
+        query: "repo:acme/api",
+      },
+      emit,
+      signal: abort.signal,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+    await flushPollCycle();
+    expect(ghMock).toHaveBeenCalled();
+
+    abort.abort();
+    openGate();
+    const handle = await starting;
+    await flushPollCycle();
+
+    expect(recordWorkItemMock).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalledWith("github:work_item.new", expect.anything());
     handle.stop();
   });
 

@@ -290,6 +290,9 @@ async function pollWorkItems(
     "--limit",
     "100",
   );
+  // An abandoned generation must not write the registry or emit: its replacement polls
+  // the same query and would emit the same work item again.
+  if (deps.signal.aborted) return;
   const items = parseGitHubSearchPrItems(raw);
   const candidates = items.map((item) => {
     const repo = item.repository.nameWithOwner;

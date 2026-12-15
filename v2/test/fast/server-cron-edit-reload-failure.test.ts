@@ -228,9 +228,10 @@ async function expectBlockedTeardownBounded(
     await teardownBlock.entered;
     expect((await fetch(`http://127.0.0.1:${port}/info`)).status).toBe(503);
     // One shared 180s deadline: the source bound expires at 180s, leaving the trigger stop
-    // a 0ms budget whose timer is armed only after that advance settles, so flush it.
+    // a 0ms budget whose timer is armed only after that advance settles, so advance 1ms
+    // (not runOnlyPendingTimers: it fires a second full 180s stop timer too).
     await vi.advanceTimersByTimeAsync(180_000);
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
     const response = await withTimeout(patchPromise, 5_000, "reload did not settle");
     expect(response.status).toBe(200);
