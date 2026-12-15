@@ -11,6 +11,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1780,6 +1781,8 @@ async function readSidecarPortConflict(
 
 export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
+  const routeKey = buildSessionPath(sessionId, projectId);
+  const handoffNavigatingRef = useRef(false);
   const [rawSession, setSession] = useState<DashboardSession | null>(null);
   const answerVersion = useRequestAnswers();
   const session = useMemo(
@@ -1789,6 +1792,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState<SessionLoadFailure | null>(null);
   const [busyRequestAction, setBusyAction] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    handoffNavigatingRef.current = false;
+    setBusyAction((current) => (current === "handoff" ? null : current));
+  }, [routeKey]);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
   const rawSessionRef = useRef<SpurSessionView | null>(null);
   const lifecycleActionRef = useRef<LifecycleIntent | null>(null);
@@ -2445,7 +2452,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const actionDialogs = useSessionActionDialogs({
     resolve: (id) => (session?.id === id ? session : null),
     showErrorToast,
-    onCreated: (created) => router.push(buildSessionPath(created.id, projectId)),
+    onCreated: (created, action) => {
+      if (action === "handoff") handoffNavigatingRef.current = true;
+      router.push(buildSessionPath(created.id, projectId));
+    },
     onUpdated: (row) => {
       const accepted = lifecycleRef.current.acceptUpdate(row);
       if (accepted && accepted.id === currentSessionIdRef.current)
@@ -2454,6 +2464,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     onForceKill: () => handleAction("kill", { force: true }, { skipKillConfirm: true }),
     pageBusy: busyAction !== null,
     onBusyChange: setBusyAction,
+    routeKey,
   });
 
   const handleSidecarAction = async (
@@ -2913,7 +2924,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     };
   }, [session?.deskGroupMembers, showAllDeskMembers]);
   useEffect(() => {
-    if (!requestedTerminalSessionId || !session || typeof window === "undefined") return;
+    // Next treats history replacements as restores, which can discard a pending navigation.
+    if (
+      handoffNavigatingRef.current ||
+      !requestedTerminalSessionId ||
+      session?.id !== sessionId ||
+      typeof window === "undefined"
+    )
+      return;
     if (isSessionTerminal && canAttach) return;
 
     const query = withTerminalQuery(window.location.search, null);
@@ -2923,10 +2941,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       `${window.location.pathname}${query}${window.location.hash}`,
     );
     setLocationSearch(window.location.search);
-  }, [canAttach, isSessionTerminal, requestedTerminalSessionId, session]);
+  }, [canAttach, isSessionTerminal, requestedTerminalSessionId, session?.id, sessionId]);
 
   const syncTerminalFilter = (terminalSessionId: string | null) => {
-    if (typeof window === "undefined") return;
+    if (handoffNavigatingRef.current || typeof window === "undefined") return;
     const query = withTerminalQuery(window.location.search, terminalSessionId);
     window.history.pushState(
       null,

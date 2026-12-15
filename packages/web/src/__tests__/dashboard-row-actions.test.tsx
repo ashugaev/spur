@@ -202,6 +202,59 @@ describe("Dashboard row actions", () => {
     expect(dialog).toHaveTextContent(title);
   });
 
+  it("reopens a pending handoff and keeps its draft after a dismissed validation failure", async () => {
+    let rows = [running];
+    let rejectFirst!: (response: Response) => void;
+    const requests: unknown[] = [];
+    mount(async (url, init) => {
+      if (url === "/api/sessions") return list(rows);
+      if (url === `/api/sessions/${running.id}/handoff`) {
+        requests.push(JSON.parse(String(init?.body)));
+        if (requests.length === 1) {
+          return new Promise<Response>((resolve) => (rejectFirst = resolve));
+        }
+        const successor = { ...running, id: "row-two", agent: "codex" } as const;
+        rows = [successor];
+        return json(successor);
+      }
+      const editor = editorFetch(url);
+      if (editor) return editor;
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    await choose("Handoff");
+    const dialog = () => screen.getByRole("dialog", { name: "Handoff" });
+    const notes = () => within(dialog()).getByRole("textbox", { name: "Handoff notes" });
+    const submit = () => within(dialog()).getByRole("button", { name: "Handoff" });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.change(notes(), { target: { value: "Carry this context" } });
+    fireEvent.click(submit());
+    fireEvent.click(within(dialog()).getByRole("button", { name: "✕" }));
+    expect(screen.queryByRole("dialog", { name: "Handoff" })).not.toBeInTheDocument();
+
+    await choose("Handoff");
+    expect(notes()).toHaveValue("Carry this context");
+    expect(within(dialog()).getByRole("button", { name: "Handing off session" })).toBeDisabled();
+    fireEvent.keyDown(notes(), { key: "Enter", metaKey: true });
+    expect(requests).toHaveLength(1);
+    fireEvent.click(dialog());
+
+    await act(async () => rejectFirst(json({ error: "Invalid model" }, 400)));
+    expect(await screen.findByText("Invalid model")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Handoff" })).not.toBeInTheDocument();
+    await choose("Handoff");
+    expect(notes()).toHaveValue("Carry this context");
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+
+    expect(await screen.findByRole("button", { name: "Actions for row-two" })).toBeInTheDocument();
+    expect(requests).toEqual([
+      expect.objectContaining({ notes: "Carry this context" }),
+      expect.objectContaining({ notes: "Carry this context" }),
+    ]);
+    expect(screen.queryByRole("dialog", { name: "Handoff" })).not.toBeInTheDocument();
+  });
+
   // The list endpoint omits artifacts; this row matches it.
   const errored: SpurSessionView = {
     ...running,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
@@ -48,6 +48,9 @@ import {
 
 const DESK_SPAWN_PROMPT_HISTORY_STORAGE_KEY = "spur:input-history:desk-spawn-prompt";
 const RESPAWN_PROMPT_HISTORY_STORAGE_KEY = "spur:input-history:respawn-prompt";
+const HANDOFF_PENDING = "Handoff is still in progress.";
+const HANDOFF_UNCONFIRMED =
+  "Handoff could not be confirmed. Check the session list before retrying.";
 
 export function artifactUrl(sessionId: string, artifactId: string): string {
   const encodedPath = artifactId
@@ -77,7 +80,7 @@ interface SessionActionDialogsOptions {
   resolve: (sessionId: string) => DashboardSession | null;
   showErrorToast: (message: string) => void;
   /** A handoff, respawn, or desk spawn created this session. */
-  onCreated: (created: SpurSessionView) => void;
+  onCreated: (created: { id: string }, action?: "handoff") => void;
   /** Switch auth returned the updated row. */
   onUpdated: (row: SpurSessionView) => void;
   /** Recover's force kill; resolves true once the session is killed. */
@@ -88,6 +91,8 @@ interface SessionActionDialogsOptions {
   loadFull?: boolean;
   /** Mirrors handoff/respawn busy into the page's own busy state. */
   onBusyChange?: (busy: SessionDialogBusy) => void;
+  /** Identifies the detail route that owns an open handoff. */
+  routeKey?: string;
 }
 
 /** Handoff, Edit & Respawn, Desk agent, Switch auth, and Recover: shared by detail and dashboard. */
@@ -100,16 +105,24 @@ export function useSessionActionDialogs({
   pageBusy,
   loadFull = false,
   onBusyChange,
+  routeKey,
 }: SessionActionDialogsOptions) {
   // Snapshot from open time; the live row wins while the page still lists it,
   // unless the snapshot is a pinned full read.
   const [target, setTargetState] = useState<DashboardSession | null>(null);
   const [pinned, setPinned] = useState(false);
   const loadRequestRef = useRef(0);
+  const handoffAttemptRef = useRef<{ sourceId: string; pending: boolean } | null>(null);
   const setTarget = (next: DashboardSession, full = false) => {
+    if (handoffAttemptRef.current?.pending) {
+      showErrorToast(HANDOFF_PENDING);
+      return false;
+    }
+    handoffAttemptRef.current = null;
     loadRequestRef.current += 1;
     setTargetState(next);
     setPinned(full);
+    return true;
   };
   const session = target ? (pinned ? target : (resolve(target.id) ?? target)) : null;
   const sessionKey = session?.id ?? "";
@@ -147,6 +160,18 @@ export function useSessionActionDialogs({
     initialReasoningIntent(false),
   );
   const [handoffModelResolved, setHandoffModelResolved] = useState(false);
+  const handoffReady = handoffModelResolved && busy === null && !pageBusy;
+  useLayoutEffect(() => {
+    setHandoffOpen(false);
+    setBusyState((current) => (current === "handoff" ? null : current));
+    return () => {
+      handoffAttemptRef.current = null;
+    };
+  }, [routeKey]);
+  const dismissHandoff = () => {
+    if (!handoffAttemptRef.current?.pending) handoffAttemptRef.current = null;
+    setHandoffOpen(false);
+  };
   // projectId is empty while the owning modal is closed, so no request fires
   // until it is actually open.
   const respawnSpawnDefaults = useResolvedSpawnDefaults(
@@ -265,6 +290,10 @@ export function useSessionActionDialogs({
     listed: DashboardSession,
     apply: (target: DashboardSession) => void,
   ) => {
+    if (handoffAttemptRef.current?.pending) {
+      showErrorToast(HANDOFF_PENDING);
+      return;
+    }
     const request = ++loadRequestRef.current;
     if (!loadFull) return apply(listed);
     const target = await loadTarget(listed);
@@ -274,7 +303,7 @@ export function useSessionActionDialogs({
 
   const openRespawn = (listed: DashboardSession) => withFullTarget(listed, applyRespawn);
   const applyRespawn = (target: DashboardSession) => {
-    setTarget(target, loadFull);
+    if (!setTarget(target, loadFull)) return;
     setRespawnPrompt(target.prompt);
     setRespawnStartupAttachmentIds(target.startupAttachmentIds ?? []);
     setRespawnAttachments([]);
@@ -289,12 +318,18 @@ export function useSessionActionDialogs({
   };
 
   const openHandoff = (target: DashboardSession) => {
-    setTarget(target);
+    if (handoffAttemptRef.current?.sourceId === target.id) {
+      if (!handoffOpen) setHandoffModelResolved(false);
+      setHandoffOpen(true);
+      return;
+    }
+    if (!setTarget(target)) return;
     setHandoffNotes("");
     const defaultAgent =
       AGENT_OPTIONS.find((candidate) => candidate !== target.agent) ?? target.agent;
     setHandoffAgent(defaultAgent);
     setHandoffModel(null);
+    setHandoffModelResolved(false);
     setHandoffReasoningIntent(
       initialReasoningIntent(defaultAgent === target.agent, target.reasoningEffort),
     );
@@ -302,7 +337,7 @@ export function useSessionActionDialogs({
   };
 
   const openDeskSpawn = (target: DashboardSession) => {
-    setTarget(target);
+    if (!setTarget(target)) return;
     setDeskSpawnAgent(target.agent);
     setDeskSpawnModel(null);
     setDeskSpawnReasoningIntent(initialReasoningIntent(false));
@@ -317,13 +352,13 @@ export function useSessionActionDialogs({
   };
 
   const openSwitchAuth = (target: DashboardSession) => {
-    setTarget(target);
+    if (!setTarget(target)) return;
     setSwitchAuthError(null);
     setSwitchAuthOpen(true);
   };
 
   const openRecover = (target: DashboardSession, payload = buildLocalRecoverPayload(target)) => {
-    setTarget(target);
+    if (!setTarget(target)) return;
     setRecoverPayload(payload);
   };
 
@@ -431,8 +466,11 @@ export function useSessionActionDialogs({
   };
 
   const handleHandoff = async () => {
-    if (!session || !handoffAgent) return;
+    if (!session || !handoffAgent || !handoffReady || handoffAttemptRef.current?.pending) return;
+    const attempt = { sourceId: session.id, pending: true };
+    handoffAttemptRef.current = attempt;
     setBusy("handoff");
+    let confirmed = false;
     try {
       const payload: Record<string, unknown> = { agent: handoffAgent };
       // Only the settled-empty-catalog case omits `model`; every other model
@@ -442,21 +480,43 @@ export function useSessionActionDialogs({
       if (reasoningEffort !== undefined) payload.reasoningEffort = reasoningEffort;
       const notes = handoffNotes.trim();
       if (notes) payload.notes = notes;
-      const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/handoff`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      const response = await fetch(
+        `/api/sessions/${encodeURIComponent(attempt.sourceId)}/handoff`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+      const data = await readResponsePayload(response);
+      if (handoffAttemptRef.current !== attempt) return;
       if (!response.ok) {
-        throw new Error(await readApiErrorMessage(response, "Failed to hand off session"));
+        const message = responseErrorMessage(data, "Failed to hand off session");
+        showErrorToast(response.status === 400 ? message : `${message}\n${HANDOFF_UNCONFIRMED}`);
+        return;
       }
-      const data = (await response.json()) as SpurSessionView;
+      if (
+        typeof data !== "object" ||
+        data === null ||
+        !("id" in data) ||
+        typeof data.id !== "string" ||
+        !data.id.trim() ||
+        data.id === attempt.sourceId
+      ) {
+        showErrorToast(HANDOFF_UNCONFIRMED);
+        return;
+      }
+      confirmed = true;
       setHandoffOpen(false);
-      onCreated(data);
-    } catch (handoffError) {
-      showErrorToast(errorMessage(handoffError, "Failed to hand off session"));
+      onCreated({ id: data.id }, "handoff");
+    } catch {
+      if (handoffAttemptRef.current === attempt) showErrorToast(HANDOFF_UNCONFIRMED);
     } finally {
-      setBusy(null);
+      if (handoffAttemptRef.current === attempt) {
+        attempt.pending = false;
+        if (confirmed) handoffAttemptRef.current = null;
+        setBusy(null);
+      }
     }
   };
 
@@ -553,8 +613,8 @@ export function useSessionActionDialogs({
           aria-labelledby="handoff-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-modal-backdrop)]"
           onClick={(event) => {
-            if (event.target === event.currentTarget && busy !== "handoff") {
-              setHandoffOpen(false);
+            if (event.target === event.currentTarget) {
+              dismissHandoff();
             }
           }}
         >
@@ -568,7 +628,7 @@ export function useSessionActionDialogs({
               }
               if (isPrimarySubmitHotkey(event)) {
                 event.preventDefault();
-                void handleHandoff();
+                if (!event.repeat) void handleHandoff();
               }
             }}
           >
@@ -581,8 +641,7 @@ export function useSessionActionDialogs({
               </h2>
               <button
                 className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-                disabled={busy === "handoff"}
-                onClick={() => setHandoffOpen(false)}
+                onClick={dismissHandoff}
                 type="button"
               >
                 ✕
@@ -606,8 +665,10 @@ export function useSessionActionDialogs({
                 <AgentSelect
                   ariaLabel="Handoff agent"
                   onChange={(next) => {
+                    if (next === handoffAgent) return;
                     setHandoffAgent(next);
                     setHandoffModel(null);
+                    setHandoffModelResolved(false);
                     setHandoffReasoningIntent(
                       next === session.agent ? { kind: "clear" } : initialReasoningIntent(false),
                     );
@@ -660,7 +721,7 @@ export function useSessionActionDialogs({
                   <button
                     className="border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-secondary)] transition hover:text-[var(--color-text-primary)] disabled:opacity-50"
                     disabled={busy === "handoff"}
-                    onClick={() => setHandoffOpen(false)}
+                    onClick={dismissHandoff}
                     type="button"
                   >
                     Cancel
@@ -669,7 +730,7 @@ export function useSessionActionDialogs({
                     aria-busy={busy === "handoff" || undefined}
                     aria-label={busy === "handoff" ? "Handing off session" : undefined}
                     className="inline-flex items-center gap-2 bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
-                    disabled={busy === "handoff" || !handoffModelResolved}
+                    disabled={!handoffReady}
                     onClick={() => void handleHandoff()}
                     type="button"
                   >

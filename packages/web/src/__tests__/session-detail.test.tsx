@@ -278,6 +278,159 @@ describe("SessionDetail reasoning validity", () => {
   );
 });
 
+describe("SessionDetail handoff", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    pushMock.mockReset();
+    window.history.replaceState(null, "", "/sessions/api-a1?project=api");
+  });
+
+  function mockHandoff(
+    post: () => Promise<Response>,
+    read = (id: string) => sessionFixture({ id }),
+  ) {
+    return vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1/handoff") return post();
+      if (url === "/api/sessions/api-a1" || url === "/api/sessions/api-b2") {
+        return new Response(JSON.stringify(read(url.slice("/api/sessions/".length))));
+      }
+      if (url.startsWith("/api/models")) {
+        return new Response(JSON.stringify({ models: [{ id: "auto", label: "Auto" }] }));
+      }
+      if (url.includes("spawn-defaults")) {
+        return new Response(JSON.stringify({ model: "auto", worktree: true }));
+      }
+      return new Response(JSON.stringify({}));
+    });
+  }
+
+  it("keeps the successor navigation when an offline source poll closes the terminal", async () => {
+    let sourceCompleted = false;
+    let finish!: (response: Response) => void;
+    const post = vi.fn(() => new Promise<Response>((resolve) => (finish = resolve)));
+    const sourceMember = {
+      id: "api-a1",
+      agent: "claude",
+      status: "running",
+      state: "working",
+      runtimeAlive: true,
+    } as const;
+    const successorMember = { ...sourceMember, agent: "codex", id: "api-b2" } as const;
+    const closedSource = {
+      ...sourceMember,
+      status: "completed",
+      state: "stopped",
+      runtimeAlive: false,
+    } as const;
+    const deskGroupMembers = [closedSource, successorMember];
+    mockHandoff(post, (id) => {
+      if (id === successorMember.id)
+        return sessionFixture({ ...successorMember, deskGroupMembers });
+      if (!sourceCompleted) return sessionFixture();
+      return sessionFixture({
+        ...closedSource,
+        lifecycle: {
+          instanceId: "test-instance",
+          revision: 1,
+          operation: {
+            operationId: "handoff-source-complete",
+            action: "complete",
+            phase: "succeeded",
+            targetIds: [closedSource.id],
+            outcomes: [{ sessionId: closedSource.id, phase: "succeeded" }],
+          },
+        },
+        deskGroupMembers,
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      const advance = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+      const { rerender } = render(<SessionDetail sessionId="api-a1" projectId="api" />);
+      await advance();
+      fireEvent.click(secondaryAction("Handoff"));
+      await advance();
+
+      const modal = within(screen.getByRole("dialog", { name: "Handoff" }));
+      const submit = modal.getByRole("button", { name: "Handoff" });
+      expect(submit).toBeEnabled();
+      const notes = modal.getByRole("textbox", { name: "Handoff notes" });
+      act(() => {
+        fireEvent.click(submit);
+        fireEvent.keyDown(notes, { key: "Enter", metaKey: true });
+      });
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(modal.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      fireEvent.click(modal.getByRole("button", { name: "✕" }));
+      expect(screen.queryByRole("dialog", { name: "Handoff" })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+      expect(screen.getByRole("dialog", { name: "Terminal api-a1" })).toBeInTheDocument();
+      await act(async () => finish(new Response(JSON.stringify({ id: "api-b2" }))));
+      expect(pushMock).toHaveBeenCalledExactlyOnceWith("/sessions/api-b2?project=api");
+
+      // Keep the router push pending while the source poll reports completion.
+      const replaceHistory = vi.spyOn(window.history, "replaceState");
+      sourceCompleted = true;
+      await advance(4_000);
+      expect(screen.queryByRole("dialog", { name: "Terminal api-a1" })).not.toBeInTheDocument();
+      expect(replaceHistory).not.toHaveBeenCalled();
+
+      rerender(<SessionDetail sessionId="api-b2" projectId="api" />);
+      await advance();
+      expect(screen.getByRole("link", { name: "codex api-b2" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores a late result after switching project context for the same session", async () => {
+    let finish!: (response: Response) => void;
+    mockHandoff(() => new Promise<Response>((resolve) => (finish = resolve)));
+    const { rerender } = render(<SessionDetail sessionId="api-a1" projectId="api" />);
+    fireEvent.click(await findSecondaryAction("Handoff"));
+    const modal = within(screen.getByRole("dialog", { name: "Handoff" }));
+    const submit = modal.getByRole("button", { name: "Handoff" });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    expect(modal.getByRole("button", { name: "Handing off session" })).toBeDisabled();
+
+    rerender(<SessionDetail sessionId="api-a1" projectId="other" />);
+    expect(screen.queryByRole("dialog", { name: "Handoff" })).not.toBeInTheDocument();
+    expect(secondaryAction("Handoff")).toBeEnabled();
+    await act(async () => finish(new Response(JSON.stringify({ id: "api-b2" }))));
+    expect(pushMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["transport loss", () => Promise.reject(new TypeError("Connection lost"))],
+    ["an incomplete success response", async () => new Response(JSON.stringify({ id: " " }))],
+    [
+      "a 404",
+      async () => new Response(JSON.stringify({ error: "Session not found" }), { status: 404 }),
+    ],
+  ])("reports %s as unconfirmed without navigating or replaying the POST", async (_, respond) => {
+    const post = vi.fn(respond);
+    mockHandoff(post);
+    render(<SessionDetail sessionId="api-a1" />);
+
+    fireEvent.click(await findSecondaryAction("Handoff"));
+    const modal = within(screen.getByRole("dialog", { name: "Handoff" }));
+    const submit = modal.getByRole("button", { name: "Handoff" });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+
+    await screen.findByText(/check the session list before retrying/i);
+    expect(submit).toBeEnabled();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(pushMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("SessionDetail header", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -1674,7 +1827,7 @@ describe("SessionDetail voice input", () => {
     const pendingModels = new Promise<Response>((resolve) => {
       resolveModels = resolve;
     });
-    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
         return new Response(JSON.stringify(sessionFixture()), { status: 200 });
@@ -1697,6 +1850,11 @@ describe("SessionDetail voice input", () => {
     fireEvent.click(await findSecondaryAction("Handoff"));
     const submitButton = screen.getAllByRole("button", { name: /^handoff$/i }).at(-1)!;
     expect(submitButton).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Handoff notes" }), {
+      key: "Enter",
+      metaKey: true,
+    });
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/sessions/api-a1/handoff", expect.anything());
 
     resolveModels?.(
       new Response(JSON.stringify({ models: [{ id: "composer", label: "Composer" }] }), {
