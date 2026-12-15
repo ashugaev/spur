@@ -1204,8 +1204,9 @@ export async function startServer(
 
     // One teardown deadline for both stops, so the reload answers a caller (fetch header
     // timeout 300s) within RELOAD_STOP_TIMEOUT_MS plus startup, never twice that.
-    const deadline = Date.now() + RELOAD_STOP_TIMEOUT_MS;
-    const remainingBudgetMs = (): number => Math.max(0, deadline - Date.now());
+    // Monotonic: a backward wall-clock step must not extend the second wait.
+    const deadline = performance.now() + RELOAD_STOP_TIMEOUT_MS;
+    const remainingBudgetMs = (): number => Math.max(0, deadline - performance.now());
 
     if (sources) {
       // Event-source stop() aborts every source before awaiting any, so an abandoned

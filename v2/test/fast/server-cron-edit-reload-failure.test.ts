@@ -208,6 +208,7 @@ describe("PATCH /projects/cron/edit reload failure", () => {
 async function expectBlockedTeardownBounded(
   targets: ("sources" | "triggers")[],
   events: string[],
+  clockStepBackMs = 0,
 ): Promise<void> {
   const { port, dataDir, stop } = await boot();
   let patchPromise: Promise<Response> | undefined;
@@ -215,7 +216,7 @@ async function expectBlockedTeardownBounded(
     const url = editUrl(port);
     const draft = (await (await fetch(url)).json()) as CronJobEditDraft;
     teardownBlock.arm(...targets);
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     patchPromise = fetch(url, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -230,7 +231,13 @@ async function expectBlockedTeardownBounded(
     // One shared 180s deadline: the source bound expires at 180s, leaving the trigger stop
     // a 0ms budget whose timer is armed only after that advance settles, so advance 1ms
     // (not runOnlyPendingTimers: it fires a second full 180s stop timer too).
-    await vi.advanceTimersByTimeAsync(180_000);
+    if (clockStepBackMs > 0) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      vi.setSystemTime(Date.now() - clockStepBackMs);
+      await vi.advanceTimersByTimeAsync(120_000);
+    } else {
+      await vi.advanceTimersByTimeAsync(180_000);
+    }
     await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
     const response = await withTimeout(patchPromise, 5_000, "reload did not settle");
@@ -259,10 +266,17 @@ describe("PATCH /projects/cron/edit with blocked teardown", () => {
     await expectBlockedTeardownBounded(["triggers"], ["daemon.reload.stop_timeout"]);
   });
 
-  it("shares one 180s teardown deadline when both source and trigger stops never settle", async () => {
-    await expectBlockedTeardownBounded(
-      ["sources", "triggers"],
-      ["daemon.reload.sources_stop_timeout", "daemon.reload.stop_timeout"],
-    );
-  });
+  it.each([
+    { name: "without a clock step", stepBackMs: 0 },
+    { name: "across a backward wall-clock step", stepBackMs: 100_000 },
+  ])(
+    "shares one 180s teardown deadline when both stops never settle, $name",
+    async ({ stepBackMs }) => {
+      await expectBlockedTeardownBounded(
+        ["sources", "triggers"],
+        ["daemon.reload.sources_stop_timeout", "daemon.reload.stop_timeout"],
+        stepBackMs,
+      );
+    },
+  );
 });
