@@ -79,14 +79,13 @@ function isConnectionOnlySource(source: SourceConfig): boolean {
 }
 
 async function stopAll(sources: StartedSource[]): Promise<void> {
-  for (const source of [...sources].reverse()) {
-    try {
+  // Abort and start every stop before awaiting any: a hung handle must not leave siblings running.
+  await Promise.allSettled(
+    [...sources].reverse().map(async (source) => {
       source.abortController.abort();
       await source.handle.stop();
-    } catch {
-      // Best effort only.
-    }
-  }
+    }),
+  );
 }
 
 function extractSessionId(data: unknown): string | undefined {
