@@ -2525,36 +2525,51 @@ describe("GitHub review batching", () => {
 
   // Main wrote the cursors before any ignored key and caught an ignored write per session
   // (that session's result became an error); a failed cursor write failed the whole poll.
-  // A file where a project directory belongs: reads see nothing, the commit-time write throws.
-  const blockStateDir = async (dataDir: string, dir: string): Promise<void> => {
-    const root = join(dataDir, "source-state", dir);
+  // A file where the project directory belongs: the commit-time cursor write throws.
+  const blockCursorDir = async (dataDir: string): Promise<void> => {
+    const root = join(dataDir, "source-state", "github-review-pagination");
     await mkdir(root, { recursive: true });
     await writeFile(join(root, "api"), "");
+  };
+  // A directory where one session's ignored file belongs, made after staging: only that
+  // session's commit-time write throws.
+  const blockIgnoredFile = async (dataDir: string, sessionId: string): Promise<void> => {
+    await mkdir(
+      join(
+        dataDir,
+        "source-state",
+        "github-ignored-feedback",
+        "api",
+        "pr-watch",
+        `${sessionId}.json`,
+      ),
+      { recursive: true },
+    );
   };
 
   it.each([
     {
-      name: "the ignored write of api-1",
-      owners: { "api-1": true, "api-2": false },
-      block: "github-ignored-feedback",
+      name: "the ignored write of api-1, api-2 still lands",
+      blockCursor: false,
+      blockIgnored: "api-1",
       throws: false,
       statuses: { "api-1": "error", "api-2": "ok" },
       cursors: 1,
-      ignored: { "api-1": 0, "api-2": 0 },
+      ignored: { "api-1": 0, "api-2": 1 },
     },
     {
-      name: "the ignored write of api-2",
-      owners: { "api-1": false, "api-2": true },
-      block: "github-ignored-feedback",
+      name: "the ignored write of api-2, api-1 already landed",
+      blockCursor: false,
+      blockIgnored: "api-2",
       throws: false,
       statuses: { "api-1": "ok", "api-2": "error" },
       cursors: 1,
-      ignored: { "api-1": 0, "api-2": 0 },
+      ignored: { "api-1": 1, "api-2": 0 },
     },
     {
       name: "the cursor write",
-      owners: { "api-1": true, "api-2": false },
-      block: "github-review-pagination",
+      blockCursor: true,
+      blockIgnored: null,
       throws: true,
       statuses: { "api-1": "ok", "api-2": "ok" },
       cursors: 0,
@@ -2562,15 +2577,15 @@ describe("GitHub review batching", () => {
     },
   ])(
     "commit isolates a failed write alone: $name",
-    async ({ owners, block, throws, statuses, cursors, ignored }) => {
+    async ({ blockCursor, blockIgnored, throws, statuses, cursors, ignored }) => {
       const dataDir = await makeDataDir();
-      await blockStateDir(dataDir, block);
+      if (blockCursor) await blockCursorDir(dataDir);
       ghMock.mockResolvedValueOnce(
         JSON.stringify({
           data: {
             r: {
-              a0: reviewPaginationPrNode("PR_42", 42, true, owners["api-1"] ? "api-1" : null),
-              a1: reviewPaginationPrNode("PR_43", 43, false, owners["api-2"] ? "api-2" : null),
+              a0: reviewPaginationPrNode("PR_42", 42, true, "api-1"),
+              a1: reviewPaginationPrNode("PR_43", 43, false, "api-2"),
             },
           },
         }),
@@ -2592,6 +2607,7 @@ describe("GitHub review batching", () => {
         "api",
         "pr-watch",
       );
+      if (blockIgnored) await blockIgnoredFile(dataDir, blockIgnored);
       if (throws) expect(commit).toThrow();
       else expect(commit).not.toThrow();
 
@@ -2599,9 +2615,16 @@ describe("GitHub review batching", () => {
         statuses,
       );
       expect(readGitHubReviewPagination(dataDir, "api", "pr-watch").size).toBe(cursors);
+      // The blocked session's file is a directory: it cannot be read, nothing was written.
       expect({
-        "api-1": readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
-        "api-2": readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-2", 43).size,
+        "api-1":
+          blockIgnored === "api-1"
+            ? 0
+            : readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
+        "api-2":
+          blockIgnored === "api-2"
+            ? 0
+            : readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-2", 43).size,
       }).toEqual(ignored);
     },
   );
