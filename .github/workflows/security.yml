@@ -42,7 +42,14 @@ jobs:
         # Scope to the current branch's history (HEAD ancestry) only. Default
         # detect scans every ref in the clone; on the reused self-hosted runner
         # that pulls in unrelated stale branches and their commits.
-        run: gitleaks detect --source . --log-opts=HEAD --redact --log-level warn
+        run: |
+          report="$RUNNER_TEMP/gitleaks-redacted.json"
+          result=0
+          gitleaks detect --source . --log-opts=HEAD --redact=100 --log-level warn --report-format json --report-path "$report" || result=$?
+          if [ -f "$report" ]; then
+            jq '{count: length, findings: (.[0:20] | map({RuleID, File, StartLine, Commit}))}' "$report"
+          fi
+          exit "$result"
 
   npm-audit-admission:
     if: github.event_name == 'pull_request'

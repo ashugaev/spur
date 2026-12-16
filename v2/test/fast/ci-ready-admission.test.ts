@@ -1,5 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { Script, constants } from "node:vm";
 import { expect, test, vi } from "vitest";
 import { parse } from "yaml";
@@ -14,6 +17,7 @@ import {
 } from "../../src/review-state.js";
 
 import { nativeReviewBody, parseRequest } from "../../src/review-app.js";
+import { createTempDir } from "../helpers/common.js";
 
 type Stage =
   | "quality"
@@ -864,6 +868,77 @@ async function workflow(name: string): Promise<Workflow> {
     await readFile(new URL(`../../../.github/workflows/${name}`, import.meta.url), "utf8"),
   ) as Workflow;
 }
+test.each([0, 1, 2])(
+  "secret-scan diagnostics retain exit %s and print bounded metadata without secret values",
+  async (exitCode) => {
+    const root = await createTempDir("spur-gitleaks-diagnostics-");
+    const stub = join(root, "gitleaks");
+    try {
+      await writeFile(
+        stub,
+        `#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+assert.equal(args.length, 11);
+assert.deepEqual(args.slice(0, 8), ["detect", "--source", ".", "--log-opts=HEAD", "--redact=100", "--log-level", "warn", "--report-format"]);
+assert.equal(args[8], "json");
+assert.equal(args[9], "--report-path");
+if (${exitCode} !== 2) fs.writeFileSync(args[10], JSON.stringify(Array.from({length: ${exitCode === 0 ? 0 : 22}}, () => ({RuleID: "fixture-rule", File: "fixture.txt", StartLine: 7, Commit: "a".repeat(40), Secret: "secret sentinel", Match: "match sentinel"}))));
+process.exit(${exitCode});
+`,
+      );
+      await chmod(stub, 0o700);
+      const definition = await workflow("security.yml");
+      const step = present(present(definition.jobs.gitleaks).steps).find(
+        (step) => step.name === "Run Gitleaks",
+      );
+      const script = present(present(step).run);
+      let status = 0;
+      let stdout = "";
+      try {
+        ({ stdout } = await promisify(execFile)("bash", ["-eo", "pipefail", "-c", script], {
+          env: { ...process.env, PATH: `${root}:${process.env.PATH}`, RUNNER_TEMP: root },
+          timeout: 10_000,
+        }));
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          !("code" in error) ||
+          typeof error.code !== "number" ||
+          !("stdout" in error) ||
+          typeof error.stdout !== "string"
+        )
+          throw error;
+        status = error.code;
+        stdout = error.stdout;
+      }
+      expect(status).toBe(exitCode);
+      expect(stdout).not.toContain("secret sentinel");
+      expect(stdout).not.toContain("match sentinel");
+      if (exitCode === 2) expect(stdout).toBe("");
+      else {
+        let summary: unknown;
+        try {
+          summary = JSON.parse(stdout);
+        } catch (error) {
+          throw new Error("Invalid redacted diagnostic summary", { cause: error });
+        }
+        expect(summary).toEqual({
+          count: exitCode === 0 ? 0 : 22,
+          findings: Array.from({ length: exitCode === 0 ? 0 : 20 }, () => ({
+            RuleID: "fixture-rule",
+            File: "fixture.txt",
+            StartLine: 7,
+            Commit: "a".repeat(40),
+          })),
+        });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 test("CI preserves dispatch and main pushes while admitting exactly the intended PR bases", async () => {
   const definition = await workflow("ci.yml");
   expect(definition.on).toEqual({
