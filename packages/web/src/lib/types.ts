@@ -1578,7 +1578,20 @@ export function getAttentionLevel(session: DashboardSession): AttentionLevel {
     return "done";
   }
 
-  if (hasSessionErrorEvidence(session) || hasServiceProblems(session)) {
+  if (hasServiceProblems(session)) {
+    return "error";
+  }
+
+  if (
+    !session.runtimeAlive &&
+    session.workspaceExists &&
+    (session.status === "paused" || session.status === "stopped") &&
+    (session.state === "stopped" || session.state === "stale")
+  ) {
+    return "stopped";
+  }
+
+  if (hasSessionErrorEvidence(session)) {
     return "error";
   }
 
