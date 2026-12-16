@@ -5,6 +5,7 @@ import type * as ChildProcess from "node:child_process";
 import type * as Config from "../../src/config.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SPUR_DAEMON_API_VERSION } from "../../src/types.js";
+import { sendErrorOutcome } from "../../src/send-outcome.js";
 
 const spawnMock = vi.fn();
 const sleepMock = vi.fn().mockResolvedValue(undefined);
@@ -146,6 +147,67 @@ describe("client.ensureServer", () => {
       if (state === "absent" || state === "invalid") expect(fetch).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["queued", "unknown"] as const)(
+    "preserves received %s send evidence through HTTP error formatting without replay",
+    async (kind) => {
+      const payload = { error: "ps aborted after acceptance boundary", sendOutcome: { kind } };
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+        .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 500 }));
+      const { postJson } = await loadClientModule();
+      const failure = await postJson(
+        "/tmp/dist/cli.js",
+        "/sessions/api-1/send",
+        { message: "once" },
+        "/tmp/spur.yaml",
+      ).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ message: payload.error, statusCode: 500, payload });
+      expect(sendErrorOutcome(failure)).toEqual({ kind });
+      expect(
+        vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST"),
+      ).toHaveLength(1);
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a received send 500 without evidence unknown without a second POST", async () => {
+    const payload = { error: "proxy response unavailable" };
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+      .mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 500 }));
+    const { postJson } = await loadClientModule();
+    const failure = await postJson(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/send",
+      { message: "once" },
+      "/tmp/spur.yaml",
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ statusCode: 500, payload });
+    expect(sendErrorOutcome(failure)).toEqual({ kind: "unknown" });
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
+      1,
+    );
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps lost send response unknown without a second POST", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeInfo())))
+      .mockRejectedValueOnce(new TypeError("connection lost"));
+    const { postJson } = await loadClientModule();
+    const failure = await postJson(
+      "/tmp/dist/cli.js",
+      "/sessions/api-1/send",
+      { message: "once" },
+      "/tmp/spur.yaml",
+    ).catch((error: unknown) => error);
+    expect(sendErrorOutcome(failure)).toEqual({ kind: "unknown" });
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
+      1,
+    );
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
 
   it("reuses a compatible daemon without spawning a new one", async () => {
     vi.mocked(fetch).mockResolvedValue(

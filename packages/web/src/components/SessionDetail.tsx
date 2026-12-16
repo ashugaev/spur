@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { requestAnswers } from "@/lib/request-answers";
+import { isInputConfirmationUnknown, readSendOutcome } from "@/lib/send-outcome";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
@@ -1813,7 +1814,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
-  const sendingRef = useRef(false);
+  const sendingRef = useRef<symbol | null>(null);
+  const activeSendRef = useRef<symbol | null>(null);
   const [answerConflict, setAnswerConflict] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
   // Question count of the request this page answered last; shown until a new request appears.
@@ -1839,6 +1841,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [logsRetrying, setLogsRetrying] = useState(false);
   const logsRequestId = useRef(0);
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
+  const draftRef = useRef({ message, attachments });
+  if (draftRef.current.message !== message || draftRef.current.attachments !== attachments)
+    draftRef.current = { message, attachments };
+  const [uncertainDraft, setUncertainDraft] = useState<typeof draftRef.current | null>(null);
+  const uncertainDraftRef = useRef<typeof draftRef.current | null>(null);
+  const markUncertainDraft = (draft: typeof draftRef.current) => {
+    uncertainDraftRef.current = draft;
+    setUncertainDraft(draft);
+  };
+  const sendConfirmationPending = uncertainDraft === draftRef.current;
   const [conversation, setConversation] = useState<ConversationResponse | null>(null);
   // Absolute transcript index of the oldest page currently requested. null
   // means "follow the live tail" (the default, no `from` query param).
@@ -1896,6 +1908,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     setError(null);
     setConversation(null);
     setFromIndex(null);
+    setUncertainDraft(null);
+    uncertainDraftRef.current = null;
+    activeSendRef.current = null;
+    sendingRef.current = null;
     olderRequestRef.current = null;
     setIsLoadingOlder(false);
     dismissLoadErrorToast();
@@ -2220,6 +2236,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     const actionLabel = action === "complete" ? "close" : action;
     const daemonOperation = action === "complete" || action === "restore" || action === "reopen";
     const consumer = lifecycleRef.current;
+    const actionGeneration = consumer.generation;
+    const actionRevision = rawSessionRef.current?.lifecycle.revision;
+    const submittedDraft = draftRef.current;
+    const sendToken = Symbol("send");
+    if (action === "send") activeSendRef.current = sendToken;
+    let receivedResponse = false;
     let owner: LifecycleIntent | null = null;
     if (action !== "send") {
       if (
@@ -2266,6 +2288,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     }
     const isCurrentAction = () =>
       currentSessionIdRef.current === sessionId &&
+      (action !== "send" ||
+        (consumer === lifecycleRef.current &&
+          consumer.generation === actionGeneration &&
+          rawSessionRef.current?.lifecycle.revision === actionRevision)) &&
       (!owner ||
         (consumer === lifecycleRef.current &&
           consumer.isCurrent(owner) &&
@@ -2283,7 +2309,21 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       if (!isCurrentAction()) return false;
       const payload = await readResponsePayload(response);
       if (!isCurrentAction()) return false;
-      if (!response.ok) {
+      receivedResponse = true;
+      const sendOutcome =
+        action === "send"
+          ? (readSendOutcome(payload) ??
+            (!response.ok && response.status >= 500 ? { kind: "unknown" as const } : undefined))
+          : undefined;
+      if (sendOutcome?.kind === "unknown") {
+        markUncertainDraft(submittedDraft);
+        showErrorToast(
+          "Delivery unconfirmed. Check the session before sending this message again.",
+        );
+        await loadSession();
+        return false;
+      }
+      if (!response.ok && !sendOutcome) {
         if (
           (action === "complete" || action === "kill") &&
           isOpenPrActionRequiredPayload(payload)
@@ -2312,6 +2352,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         }
         throw new Error(responseErrorMessage(payload, `Failed to ${actionLabel} session`));
       }
+      if (!response.ok && sendOutcome)
+        showErrorToast(
+          "Message accepted; status refresh failed. Check the session for confirmation.",
+        );
       if (
         owner &&
         payload !== null &&
@@ -2328,14 +2372,17 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (submittedMessage) {
           messageHistory.saveEntry(submittedMessage);
         }
-        setMessage("");
-        setAttachments([]);
+        if (draftRef.current === submittedDraft) {
+          setMessage("");
+          setAttachments([]);
+        }
         // A 200 Send now the agent never acked: typed, not confirmed; the
         // banner holds further sends until the agent shows activity.
         if (
-          payload !== null &&
-          typeof payload === "object" &&
-          typeof (payload as { submitUnconfirmedAt?: unknown }).submitUnconfirmedAt === "string"
+          (sendOutcome?.kind === "sent" && sendOutcome.confirmed !== true) ||
+          (payload !== null &&
+            typeof payload === "object" &&
+            typeof (payload as { submitUnconfirmedAt?: unknown }).submitUnconfirmedAt === "string")
         ) {
           showErrorToast("Sent, agent hasn't confirmed yet");
         }
@@ -2346,6 +2393,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       return true;
     } catch (actionError) {
       if (!isCurrentAction()) return false;
+      if (action === "send" && !receivedResponse) {
+        markUncertainDraft(submittedDraft);
+        showErrorToast(
+          "Delivery unconfirmed. Check the session before sending this message again.",
+        );
+        await loadSession();
+        return false;
+      }
       showErrorToast(errorMessage(actionError, `Failed to ${actionLabel} session`));
       // The server may have already moved (e.g. reopen's rollback flips the
       // record back to completed on a failed restore) — refetch so the page
@@ -2353,6 +2408,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       if (!owner) await loadSession();
       return false;
     } finally {
+      if (action === "send" && activeSendRef.current === sendToken) {
+        activeSendRef.current = null;
+        setBusyAction(null);
+      }
       if (isCurrentAction()) {
         if (owner) {
           lifecycleReconcileRef.current = owner;
@@ -2565,9 +2624,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   const doSend = async (options?: { queue?: boolean; interrupt?: boolean }) => {
     const trimmed = message.trim();
+    if (uncertainDraftRef.current === draftRef.current) return;
     if (busyAction !== null || (!trimmed && attachments.length === 0)) return;
     if (sendingRef.current) return;
-    sendingRef.current = true;
+    const sendAttempt = Symbol("send-attempt");
+    sendingRef.current = sendAttempt;
     setAnswerConflict(false);
     try {
       // A pending question takes the text as its answer. On 409 (answered or
@@ -2618,7 +2679,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     } catch (sendError) {
       showErrorToast(errorMessage(sendError, "Failed to send session message"));
     } finally {
-      sendingRef.current = false;
+      if (sendingRef.current === sendAttempt) sendingRef.current = null;
     }
   };
 
@@ -3503,14 +3564,24 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 {canSendMessage(session) && !tokenBudgetBlocked ? (
                   <div className="space-y-2">
                     {launchPending ? (
-                      <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
+                      <PendingLaunchBanner
+                        sessionId={sessionId}
+                        onSubmitted={loadSession}
+                        uncertain={isInputConfirmationUnknown(session)}
+                      />
                     ) : null}
                     {session.submitFailedMessage ? (
                       <SubmitFailedBanner
                         sessionId={sessionId}
                         message={session.submitFailedMessage.message}
                         onResolved={loadSession}
+                        uncertain={isInputConfirmationUnknown(session)}
                       />
+                    ) : null}
+                    {sendConfirmationPending ? (
+                      <p role="status" className="text-[var(--color-status-attention)]">
+                        Delivery unconfirmed. Check the session before sending this message again.
+                      </p>
                     ) : null}
                     <FileAttachmentTextarea
                       attachments={attachments}
@@ -3582,7 +3653,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           aria-label={busyAction === "send" ? "Queueing message" : undefined}
                           type="button"
                           disabled={
-                            busyAction !== null || (!message.trim() && attachments.length === 0)
+                            sendConfirmationPending ||
+                            busyAction !== null ||
+                            (!message.trim() && attachments.length === 0)
                           }
                           onClick={() => void doSend({ queue: true })}
                           className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
@@ -3594,6 +3667,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           aria-label={busyAction === "send" ? "Sending message" : undefined}
                           type="button"
                           disabled={
+                            sendConfirmationPending ||
                             sendNowBlocked ||
                             busyAction !== null ||
                             (!message.trim() && attachments.length === 0)

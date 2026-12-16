@@ -1698,11 +1698,14 @@ export interface SessionView extends Omit<
    * not waiting.
    */
   queuedAheadReason?: "no_interrupt";
-  /** Explicit immediate-interrupt send response only; never persisted. */
-  sendOutcome?:
-    | { kind: "sent"; interrupted: boolean }
-    | { kind: "queued"; reason: "interrupt_guard" | "no_interrupt" };
+  /** Request-local delivery evidence; never persisted. */
+  sendOutcome?: SendOutcome;
 }
+
+export type SendOutcome =
+  | { kind: "sent"; interrupted: boolean; confirmed?: boolean }
+  | { kind: "queued"; reason?: "interrupt_guard" | "no_interrupt" }
+  | { kind: "unknown" };
 
 /**
  * Fields enrichDashboard strips: the runtime detail the dashboard listing never

@@ -10417,6 +10417,94 @@ describe("SessionDetail usage limit override", () => {
     return bodies;
   }
 
+  it.each(["queued", "unknown"] as const)(
+    "send outcome %s takes precedence over quota replay controls",
+    async (kind) => {
+      const bodies = mockFetch("send", sessionFixture(), {
+        code: "session_rate_limited",
+        error: "late quota response",
+        sendOutcome: { kind },
+      });
+      render(<SessionDetail sessionId="api-a1" />);
+      const input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(input, { target: { value: "once" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      if (kind === "queued") await waitFor(() => expect(input).toHaveValue(""));
+      else {
+        await screen.findAllByText(
+          "Delivery unconfirmed. Check the session before sending this message again.",
+        );
+        expect(input).toHaveValue("once");
+        expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
+        fireEvent.change(input, { target: { value: "fresh draft" } });
+        expect(screen.getByRole("button", { name: "Send now" })).toBeEnabled();
+      }
+      expect(screen.queryByRole("dialog", { name: "Usage limit" })).not.toBeInTheDocument();
+      expect(bodies).toHaveLength(1);
+    },
+  );
+
+  it("send outcome keeps a transport-loss draft unknown without replay", async () => {
+    const bodies = mockFetch("send", sessionFixture(), {});
+    const original = vi.mocked(global.fetch).getMockImplementation()!;
+    vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/send")) {
+        bodies.push({ message: "once" });
+        throw new TypeError("response lost");
+      }
+      return original(input, init);
+    });
+    render(<SessionDetail sessionId="api-a1" />);
+    const input = await screen.findByPlaceholderText(/^Message\.\.\./);
+    fireEvent.change(input, { target: { value: "once" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+    await screen.findAllByText(
+      "Delivery unconfirmed. Check the session before sending this message again.",
+    );
+    expect(input).toHaveValue("once");
+    expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
+    expect(bodies).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    "send outcome cannot consume a newer draft after route change %s",
+    async (changeRoute) => {
+      mockFetch("send", sessionFixture(), {});
+      const original = vi.mocked(global.fetch).getMockImplementation()!;
+      let finish: (response: Response) => void = () => {};
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.endsWith("/send")) return pending;
+        if (url === "/api/sessions/api-b2")
+          return new Response(JSON.stringify(sessionFixture({ id: "api-b2" })));
+        if (url === "/api/sessions/api-b2/conversation")
+          return new Response(JSON.stringify(conversationFixture()));
+        return original(input, init);
+      });
+      const { rerender } = render(<SessionDetail sessionId="api-a1" />);
+      let input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      fireEvent.change(input, { target: { value: "old draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: /Sending/ })).toBeDisabled());
+      if (changeRoute) {
+        rerender(<SessionDetail sessionId="api-b2" />);
+        input = await screen.findByPlaceholderText(/^Message\.\.\./);
+      }
+      fireEvent.change(input, { target: { value: "fresh draft" } });
+      await act(async () => {
+        finish(new Response(JSON.stringify({ sendOutcome: { kind: "queued" } }), { status: 500 }));
+        await pending;
+      });
+      expect(input).toHaveValue("fresh draft");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send now" })).toBeEnabled());
+    },
+  );
+
   it("opens the usage limit dialog on a refused send and retries with forceQuota", async () => {
     const bodies = mockFetch("send", sessionFixture(), {
       code: "session_rate_limited",

@@ -1899,13 +1899,42 @@ export function observeSessionWrites(dataDir: string, observer: SessionWriteObse
   };
 }
 
+const committedSessionWriteErrors = new WeakMap<
+  object,
+  { dataDir: string; session: SessionRecord }
+>();
+
+/** Consume proof for this exact attempted write; cached readback is not proof. */
+export function consumeCommittedSessionWrite(
+  error: unknown,
+  dataDir: string,
+  session: SessionRecord,
+): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const committed = committedSessionWriteErrors.get(error);
+  committedSessionWriteErrors.delete(error);
+  return committed?.dataDir === resolve(dataDir) && committed.session === session;
+}
+
 export function writeSession(dataDir: string, session: SessionRecord): void {
   const path = sessionFilePath(dataDir, session.project, session.id);
   const observers = sessionWriteObservers.get(resolve(dataDir));
-  const normalized = normalizeSessionRecord(session);
-  writeJsonFile(path, normalized);
-  for (const observer of observers ?? []) observer(normalized);
-  writeSessionIndexEntry(dataDir, session.id, path);
+  let normalized: SessionRecord;
+  try {
+    normalized = normalizeSessionRecord(session);
+    writeJsonFile(path, normalized);
+  } catch (error) {
+    if (typeof error === "object" && error !== null) committedSessionWriteErrors.delete(error);
+    throw error;
+  }
+  try {
+    for (const observer of observers ?? []) observer(normalized);
+    writeSessionIndexEntry(dataDir, session.id, path);
+  } catch (error) {
+    if (typeof error === "object" && error !== null)
+      committedSessionWriteErrors.set(error, { dataDir: resolve(dataDir), session });
+    throw error;
+  }
 }
 
 // Deletes cache entries under rootDir that weren't in this listing's visited

@@ -5,6 +5,7 @@ import type { SessionView } from "../../src/types.js";
 const getJsonMock = vi.fn();
 const postJsonMock = vi.fn();
 const writeStdoutMock = vi.fn();
+const writeStderrMock = vi.fn();
 const setTmuxSocketNameMock = vi.fn();
 
 vi.mock("../../src/client.js", () => ({
@@ -34,7 +35,7 @@ vi.mock("../../src/config.js", () => ({
 }));
 
 vi.mock("../../src/io.js", () => ({
-  writeStderr: vi.fn(),
+  writeStderr: writeStderrMock,
   writeStdout: writeStdoutMock,
 }));
 
@@ -86,12 +87,34 @@ describe("send CLI", () => {
     getJsonMock.mockReset();
     postJsonMock.mockReset();
     writeStdoutMock.mockReset();
+    writeStderrMock.mockReset();
     setTmuxSocketNameMock.mockReset();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it.each(["queued", "unknown"] as const)(
+    "retains %s evidence in a nonzero JSON send error",
+    async (kind) => {
+      postJsonMock.mockRejectedValue(
+        Object.assign(new Error("late response failure"), { sendOutcome: { kind } }),
+      );
+      const previousExitCode = process.exitCode;
+      try {
+        const { run } = await import("../../src/cli.js");
+        await run(["node", "/tmp/dist/cli.js", "send", "api-1", "once", "--json"]);
+        expect(process.exitCode).toBe(1);
+        expect(writeStderrMock).toHaveBeenCalledWith(
+          `${JSON.stringify({ error: "late response failure", sendOutcome: { kind } })}\n`,
+        );
+        expect(postJsonMock).toHaveBeenCalledTimes(1);
+      } finally {
+        process.exitCode = previousExitCode;
+      }
+    },
+  );
 
   it("prints the queued line with the exact pending count for N=1 (A1 shape)", async () => {
     postJsonMock.mockResolvedValue(
@@ -102,6 +125,30 @@ describe("send CLI", () => {
 
     expect(outputText()).toContain("Queued message for api-1 (1 pending).");
     expect(outputText()).not.toContain("Held behind");
+  });
+
+  it.each([false, true])(
+    "reports ordinary send confirmation only with confirmed=%s",
+    async (confirmed) => {
+      postJsonMock.mockResolvedValue(
+        baseSession({ sendOutcome: { kind: "sent", interrupted: false, confirmed } }),
+      );
+      await parseSend(["send", "api-1", "hello"]);
+      expect(outputText().includes("Delivered")).toBe(confirmed);
+      expect(outputText().includes("not confirmed")).toBe(!confirmed);
+    },
+  );
+
+  it("reports ordinary queued outcome without inventing a no-interrupt reason", async () => {
+    postJsonMock.mockResolvedValue(
+      baseSession({
+        sendOutcome: { kind: "queued" },
+        queuedMessages: { messages: ["hello"], awaitingPrompt: true },
+      }),
+    );
+    await parseSend(["send", "api-1", "hello"]);
+    expect(outputText()).toContain("Queued message for api-1 (1 pending).");
+    expect(outputText()).not.toContain("at the head");
   });
 
   const holdAt = "2026-03-18T10:05:00.000Z";
@@ -201,12 +248,12 @@ describe("send CLI", () => {
     expect(outputText()).toContain("Queued message for api-1 (2 pending).");
   });
 
-  it("prints the delivered line when queuedMessages is absent (A2)", async () => {
+  it("does not infer native confirmation when queuedMessages is absent (A2)", async () => {
     postJsonMock.mockResolvedValue(baseSession());
 
     await parseSend(["send", "api-1", "hello"]);
 
-    expect(outputText()).toContain("Delivered message to api-1.");
+    expect(outputText()).toContain("Message confirmation unavailable for api-1");
   });
 
   it("prints a sent-not-confirmed line, never delivered, when the agent has not confirmed the send", async () => {
@@ -234,7 +281,7 @@ describe("send CLI", () => {
     expect(outputText()).toContain('Agent did not confirm: "/pr-comments-fix 986".');
   });
 
-  it("prints the delivered line, not a pending count, when only pipelineMessages is set (A3)", async () => {
+  it("does not infer native confirmation from pipelineMessages (A3)", async () => {
     postJsonMock.mockResolvedValue(
       baseSession({
         queuedMessages: { messages: [], awaitingPrompt: false, pipelineMessages: ["auto-step"] },
@@ -243,7 +290,7 @@ describe("send CLI", () => {
 
     await parseSend(["send", "api-1", "hello"]);
 
-    expect(outputText()).toContain("Delivered message to api-1.");
+    expect(outputText()).toContain("Message confirmation unavailable for api-1");
     expect(outputText()).not.toContain("pending");
   });
 
@@ -264,14 +311,14 @@ describe("send CLI", () => {
     );
   });
 
-  it("prints the delivered line for the real post-delivery shape {messages: [], awaitingPrompt: true} (A9)", async () => {
+  it("does not infer native confirmation from an empty held queue (A9)", async () => {
     postJsonMock.mockResolvedValue(
       baseSession({ queuedMessages: { messages: [], awaitingPrompt: true } }),
     );
 
     await parseSend(["send", "api-1", "hello"]);
 
-    expect(outputText()).toContain("Delivered message to api-1.");
+    expect(outputText()).toContain("Message confirmation unavailable for api-1");
     expect(outputText()).not.toContain("pending");
   });
 
@@ -289,7 +336,7 @@ describe("send CLI", () => {
     postJsonMock.mockResolvedValue(
       baseSession({
         queuedMessages: { messages: ["older"], awaitingPrompt: true },
-        sendOutcome: { kind: "sent", interrupted: true },
+        sendOutcome: { kind: "sent", interrupted: true, confirmed: true },
       }),
     );
     await parseSend(["send", "api-1", "change", "course", "--interrupt"]);
@@ -305,7 +352,7 @@ describe("send CLI", () => {
 
   it("interrupt send reports delivery without interrupting", async () => {
     postJsonMock.mockResolvedValue(
-      baseSession({ sendOutcome: { kind: "sent", interrupted: false } }),
+      baseSession({ sendOutcome: { kind: "sent", interrupted: false, confirmed: true } }),
     );
     await parseSend(["send", "api-1", "hello", "--interrupt"]);
     expect(outputText()).toContain("Delivered message to api-1 without interrupting.");
@@ -352,7 +399,7 @@ describe("send CLI", () => {
   it("interrupt send falls back without inventing interruption for an older daemon", async () => {
     postJsonMock.mockResolvedValue(baseSession());
     await parseSend(["send", "api-1", "hello", "--interrupt"]);
-    expect(outputText()).toContain("Delivered message to api-1.");
+    expect(outputText()).toContain("Message confirmation unavailable for api-1");
     expect(outputText()).not.toContain("Interrupted");
   });
 

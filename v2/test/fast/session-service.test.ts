@@ -233,12 +233,14 @@ import {
   mockClaudeSessionStatus,
   runningSession,
   sessionServiceInternals,
+  sessionMetadataModule,
   SUBMITTED,
   SUBMIT_UNCONFIRMED,
   agentInterruptKeysMock,
   codexHookHomePathMock,
 } from "../helpers/session-service-harness.js";
 import { randomUUID } from "node:crypto";
+import { sendErrorOutcome, withSendOutcome } from "../../src/send-outcome.js";
 import type * as timersPromisesModule from "node:timers/promises";
 import type * as childProcessModule from "node:child_process";
 import type * as fsPromisesModule from "node:fs/promises";
@@ -17012,7 +17014,11 @@ describe("SessionService", () => {
         );
         const service = await createDisposedSessionService();
         const sent = await service.send("api-1", { message: "correction", ...immediate });
-        expect(sent.sendOutcome).toEqual({ kind: "sent", interrupted: state === "working" });
+        expect(sent.sendOutcome).toEqual({
+          kind: "sent",
+          interrupted: state === "working",
+          confirmed: false,
+        });
         expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(state === "working" ? 1 : 0);
         expect(sendMessageToTmuxMock).toHaveBeenCalledWith("api-1", "correction", {
           agent: "claude",
@@ -17040,7 +17046,7 @@ describe("SessionService", () => {
         expect(sent.sendOutcome).toEqual(
           guarded
             ? { kind: "queued", reason: "interrupt_guard" }
-            : { kind: "sent", interrupted: true },
+            : { kind: "sent", interrupted: true, confirmed: false },
         );
         expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(guarded ? 1 : 2);
         expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(guarded ? 1 : 2);
@@ -17064,10 +17070,10 @@ describe("SessionService", () => {
       expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["second"]);
       expect(
         (await service.send("api-2", { message: "independent", ...immediate })).sendOutcome,
-      ).toEqual({ kind: "sent", interrupted: true });
+      ).toEqual({ kind: "sent", interrupted: true, confirmed: false });
       vi.setSystemTime(start + 5_000);
       expect((await service.send("api-1", { message: "third", ...immediate })).sendOutcome).toEqual(
-        { kind: "sent", interrupted: true },
+        { kind: "sent", interrupted: true, confirmed: false },
       );
       expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(3);
     });
@@ -17171,17 +17177,18 @@ describe("SessionService", () => {
       expect((await service.send("api-1", { message: "busy", ...immediate })).sendOutcome).toEqual({
         kind: "sent",
         interrupted: true,
+        confirmed: false,
       });
       vi.setSystemTime(start + 4_999);
       mockClaudeJsonlState("waiting");
       expect(
         (await service.send("api-1", { message: "waiting again", ...immediate })).sendOutcome,
-      ).toEqual({ kind: "sent", interrupted: false });
+      ).toEqual({ kind: "sent", interrupted: false, confirmed: false });
       vi.setSystemTime(start + 5_000);
       mockClaudeJsonlState("working");
       expect(
         (await service.send("api-1", { message: "busy again", ...immediate })).sendOutcome,
-      ).toEqual({ kind: "sent", interrupted: true });
+      ).toEqual({ kind: "sent", interrupted: true, confirmed: false });
       expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(2);
     });
 
@@ -17213,7 +17220,7 @@ describe("SessionService", () => {
       matches.mockResolvedValue(true);
       expect(
         (await service.send("api-1", { message: "allowed", ...immediate })).sendOutcome,
-      ).toEqual({ kind: "sent", interrupted: true });
+      ).toEqual({ kind: "sent", interrupted: true, confirmed: false });
       expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(1);
     });
 
@@ -17236,13 +17243,13 @@ describe("SessionService", () => {
       createSessionStore(runningSession());
       const service = await createDisposedSessionService();
       const ordinary = await service.send("api-1", { message: "plain", interrupt: true });
-      expect(ordinary.sendOutcome).toBeUndefined();
+      expect(ordinary.sendOutcome).toEqual({ kind: "queued" });
       expect(sendInterruptKeysToTmuxMock).not.toHaveBeenCalled();
       const direct = await service.send("api-1", { message: "direct", queue: false });
-      expect(direct.sendOutcome).toBeUndefined();
+      expect(direct.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: false });
       await service.send("api-1", { message: "interrupt", ...immediate });
       const after = await service.send("api-1", { message: "direct again", queue: false });
-      expect(after.sendOutcome).toBeUndefined();
+      expect(after.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: false });
       expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(1);
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(3);
     });
@@ -17265,7 +17272,7 @@ describe("SessionService", () => {
       agentInterruptKeysMock.mockReturnValue(["C-c"]);
       expect(
         (await service.send("api-1", { message: "with keys", ...immediate })).sendOutcome,
-      ).toEqual({ kind: "sent", interrupted: true });
+      ).toEqual({ kind: "sent", interrupted: true, confirmed: false });
     });
 
     it("keeps flush and trigger delivery outside the explicit send guard", async () => {
@@ -17280,7 +17287,7 @@ describe("SessionService", () => {
       await service.deliver("api-1", "trigger before", { interrupt: true });
       expect(
         (await service.send("api-1", { message: "explicit", ...immediate })).sendOutcome,
-      ).toEqual({ kind: "sent", interrupted: true });
+      ).toEqual({ kind: "sent", interrupted: true, confirmed: false });
       await service.deliver("api-1", "trigger after", { interrupt: true });
       expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledTimes(4);
     });
@@ -21908,6 +21915,524 @@ describe("SessionService", () => {
       isProcessRunningInTmuxMock.mockResolvedValue(true);
     });
 
+    it.each(["queued", "spawning", "behind-typing"] as const)(
+      "send outcome retains %s acceptance when response enrichment fails",
+      async (branch) => {
+        mockClaudeJsonlState("working");
+        const sessions = createSessionStore();
+        sessions.set("api-1", runningSession(branch === "spawning" ? { status: "spawning" } : {}));
+        const service = await createDisposedSessionService();
+        if (branch === "behind-typing")
+          sessionServiceInternals(service).queueDeliveryInFlight.add("api-1");
+        vi.spyOn(
+          service as unknown as { enrich(session: SessionRecord): Promise<SessionView> },
+          "enrich",
+        ).mockRejectedValue(new Error("ps probe aborted during response"));
+        const failure = await service
+          .send("api-1", { message: "only once" })
+          .catch((error: unknown) => error);
+        expect(sendErrorOutcome(failure)).toEqual({ kind: "queued" });
+        expect(failure).toMatchObject({ message: "ps probe aborted during response" });
+        expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["only once"]);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("send outcome keeps a working queue held for 35 minutes then drains once on its own ready edge after response failure", async () => {
+      mockClaudeJsonlState("working");
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "same-generation" }));
+      const service = await createDisposedSessionService();
+      vi.spyOn(
+        service as unknown as { enrich(record: SessionRecord): Promise<SessionView> },
+        "enrich",
+      ).mockRejectedValueOnce(new Error("response enrichment failed"));
+      const result = await service
+        .send("api-1", { message: "ready edge once" })
+        .catch((error: unknown) => error);
+      expect(sendErrorOutcome(result)).toEqual({ kind: "queued" });
+      vi.setSystemTime(Date.now() + 35 * 60_000);
+      await service.get("api-1");
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["ready edge once"]);
+      mockClaudeJsonlState("waiting");
+      vi.setSystemTime(Date.now() + 4_001);
+      await service.get("api-1");
+      await service.get("api-1");
+      await vi.waitFor(() => expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1));
+      await service.get("api-1");
+      expect(sessions.get("api-1")?.agentLaunchId).toBe("same-generation");
+      expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("send outcome stays unknown when a queue write persists before throwing", async () => {
+      mockClaudeJsonlState("working");
+      const sessions = createSessionStore(runningSession());
+      const service = await createDisposedSessionService();
+      const arm = vi
+        .spyOn(
+          service as unknown as { scheduleDeliveryRunner(id: string): void },
+          "scheduleDeliveryRunner",
+        )
+        .mockImplementation(() => {});
+      const original = writeSessionMock.getMockImplementation();
+      writeSessionMock.mockImplementation((dataDir, record) => {
+        original?.(dataDir, record);
+        if (record.queuedMessages?.messages.includes("persisted before error"))
+          throw new Error("observer failed after persistence");
+      });
+      const failure = await service
+        .send("api-1", { message: "persisted before error" })
+        .catch((error: unknown) => error);
+      expect(sendErrorOutcome(failure)).toEqual({ kind: "unknown" });
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["persisted before error"]);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(arm).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])(
+      "send outcome arms only its real committed queue after observer failure with replacement %s",
+      async (replacement) => {
+        mockClaudeJsonlState("working");
+        const service = await createDisposedSessionService();
+        const actual = sessionMetadataModule();
+        const record = runningSession({ agentLaunchId: "original" });
+        actual.writeSession(TEST_DATA_DIR, record);
+        readSessionMock.mockImplementation(actual.readSession);
+        writeSessionMock.mockImplementation(actual.writeSession);
+        const arm = vi
+          .spyOn(
+            service as unknown as { scheduleDeliveryRunner(id: string): void },
+            "scheduleDeliveryRunner",
+          )
+          .mockImplementation(() => {});
+        const failure = new Error("post-rename observer failed");
+        let changed = false;
+        const unregister = actual.observeSessionWrites(TEST_DATA_DIR, (current) => {
+          if (!current.queuedMessages?.messages.includes("committed once") || changed) return;
+          changed = true;
+          if (replacement)
+            actual.writeSession(TEST_DATA_DIR, { ...current, agentLaunchId: "successor" });
+          throw failure;
+        });
+        try {
+          const result = await service
+            .send(record.id, { message: "committed once" })
+            .catch((error: unknown) => error);
+          expect(result).toBe(failure);
+          expect(sendErrorOutcome(result)).toEqual({ kind: "queued" });
+          expect(actual.readSession(TEST_DATA_DIR, record.id)?.queuedMessages?.messages).toEqual([
+            "committed once",
+          ]);
+          expect(arm).toHaveBeenCalledTimes(replacement ? 0 : 1);
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+        }
+      },
+    );
+
+    it("send outcome preserves a definite producer rate-limit rejection before native input", async () => {
+      createSessionStore(runningSession({ rateLimitedAt: "2026-03-18T10:00:00.000Z" }));
+      const service = await createDisposedSessionService();
+      const failure = await service
+        .sendFromRequest("api-1", { message: "held", queue: false }, { human: true })
+        .catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: "session_rate_limited", statusCode: 409 });
+      expect(sendErrorOutcome(failure)).toBeUndefined();
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("send outcome preserves a definite forced-send account cooldown before latch clearing", async () => {
+      createSessionStore(
+        runningSession({
+          auth: {
+            sessionId: "api-1",
+            provider: "claude",
+            mode: "pinned",
+            generation: 1,
+            accountId: "held",
+            effectiveAccountId: "held",
+          },
+        }),
+      );
+      const service = await createDisposedSessionService();
+      const { AuthorizationCooldownError } = await import("../../src/auth-accounts.js");
+      const failure = new AuthorizationCooldownError("account held", "claude", null);
+      vi.spyOn(
+        service as unknown as { registerWithQuotaGate(): Promise<unknown> },
+        "registerWithQuotaGate",
+      ).mockRejectedValue(failure);
+      const result = await service
+        .sendFromRequest("api-1", { message: "not input", forceQuota: true }, { human: true })
+        .catch((error: unknown) => error);
+      expect(result).toBe(failure);
+      expect(sendErrorOutcome(result)).toBeUndefined();
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    });
+
+    it("send outcome stays unknown on a controlled preflight probe failure without requested input", async () => {
+      const sessions = createSessionStore(runningSession());
+      const service = await createDisposedSessionService();
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: false,
+        matchedByName: false,
+        unresponsive: true,
+        diagnostic: "ps probe aborted",
+      });
+      const failure = await service
+        .send("api-1", { message: "not input" })
+        .catch((error: unknown) => error);
+      expect(sendErrorOutcome(failure)).toEqual({ kind: "unknown" });
+      expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("send outcome survives final re-enrichment after the queued pane write", async () => {
+      mockClaudeJsonlState("waiting");
+      createSessionStore(runningSession());
+      const service = await liveService();
+      const releaseAck = gateSubmitAck(service, { found: true });
+      const boundary = service as unknown as {
+        enrich(session: SessionRecord): Promise<SessionView>;
+      };
+      const enrich = boundary.enrich.bind(boundary);
+      vi.spyOn(boundary, "enrich")
+        .mockImplementationOnce(enrich)
+        .mockRejectedValueOnce(new Error("final status probe aborted"));
+      const failure = await service
+        .send("api-1", { message: "one pane write" })
+        .catch((error: unknown) => error);
+      expect(sendErrorOutcome(failure)).toEqual({
+        kind: "sent",
+        interrupted: false,
+        confirmed: false,
+      });
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      releaseAck();
+      service.dispose();
+    });
+
+    it.each([false, true])(
+      "send outcome confirms only an exact native ack with binding %s",
+      async (binding) => {
+        mockClaudeJsonlState("waiting");
+        createSessionStore(runningSession());
+        const service = await createDisposedSessionService();
+        createAgentSubmitAckBindingMock.mockResolvedValue(binding ? { scan: vi.fn() } : null);
+        vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockResolvedValue({
+          found: true,
+          lastScannedFile: "/x.jsonl",
+        });
+        const view = await service.send("api-1", { message: "direct", queue: false });
+        expect(view.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: binding });
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("send outcome never confirms a Cursor submitted timeout without an exact native ack", async () => {
+      mockCursorJsonlState("waiting");
+      createSessionStore(runningSession({ agent: "cursor", launchCommand: "cursor-agent" }));
+      const service = await createDisposedSessionService();
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockResolvedValue({
+        found: false,
+        lastScannedFile: "/x.jsonl",
+      });
+      const view = await service.send("api-1", { message: "cursor timeout", queue: false });
+      expect(view.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: false });
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("send outcome observes its requested text behind a retired answers wrapper", async () => {
+      mockClaudeJsonlState("waiting");
+      const wrapped = "Answers to your questions:\n1. Ship? Yes\n\nwrapped requested text";
+      const sessions = createSessionStore();
+      const service = await liveService();
+      sessions.set(
+        "api-1",
+        runningSession({ queuedMessages: { messages: [wrapped], awaitingPrompt: false } }),
+      );
+      const release = gateSubmitAck(service, { found: true });
+      try {
+        const view = await service.send("api-1", { message: "wrapped requested text" });
+        expect(view.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: false });
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe(wrapped);
+      } finally {
+        release();
+        service.dispose();
+      }
+    });
+
+    it("send outcome keeps typed unknown ack state after a diagnostic probe failure", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore(runningSession());
+      const service = await createDisposedSessionService();
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockResolvedValue({
+        found: false,
+        lastScannedFile: "/x.jsonl",
+      });
+      probeTmuxProcessMatchMock.mockImplementation(async () =>
+        sendMessageToTmuxMock.mock.calls.length > 0
+          ? {
+              alive: false,
+              matchedByName: false,
+              unresponsive: true,
+              diagnostic: "post-input ps aborted",
+            }
+          : { alive: true, matchedByName: true, unresponsive: false },
+      );
+      const failure = await service
+        .send("api-1", { message: "do not replay", queue: false })
+        .catch((error: unknown) => error);
+      expect(sendErrorOutcome(failure)).toEqual({
+        kind: "sent",
+        interrupted: false,
+        confirmed: false,
+      });
+      expect(sessions.get("api-1")).toMatchObject({
+        queuedMessageTyped: { message: "do not replay" },
+        submitUnconfirmedAt: expect.any(String),
+      });
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("send outcome never confirms an old launch after a native ack", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "old" }));
+      const service = await createDisposedSessionService();
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementation(
+        async () => {
+          const current = sessions.get("api-1");
+          if (current) sessions.set("api-1", { ...current, agentLaunchId: "successor" });
+          return { found: true, lastScannedFile: "/x.jsonl" };
+        },
+      );
+      const view = await service.send("api-1", { message: "old launch", queue: false });
+      expect(view.sendOutcome).toEqual({ kind: "unknown" });
+      expect(sessions.get("api-1")?.agentLaunchId).toBe("successor");
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("send outcome cannot clear a same-millisecond successor hold after lifecycle revision changes", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore(runningSession({ agentLaunchId: "same-launch" }));
+      const service = await createDisposedSessionService();
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      let successor: SessionRecord | undefined;
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementation(
+        async () => {
+          const current = sessions.get("api-1")!;
+          const at = current.submitUnconfirmedAt!;
+          sessionServiceInternals(service).lifecycle.begin("restore", ["api-1"]);
+          successor = {
+            ...current,
+            submitUnconfirmedAt: at,
+            submitFailedMessage: { message: "same text", at },
+          };
+          sessions.set("api-1", successor);
+          return { found: true, lastScannedFile: "/x.jsonl" };
+        },
+      );
+      const view = await service.send("api-1", { message: "same text", queue: false });
+      expect(view.sendOutcome).toEqual({ kind: "unknown" });
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(successor?.submitUnconfirmedAt);
+      expect(sessions.get("api-1")?.submitFailedMessage).toEqual(successor?.submitFailedMessage);
+      expect(sessions.get("api-1")?.queuedMessageTyped).toEqual(successor?.queuedMessageTyped);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("send outcome holds partial input unknown without an automatic second paste", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore(runningSession());
+      const service = await liveService();
+      sendMessageToTmuxMock.mockRejectedValue(
+        new Error("paste landed but submit completion failed"),
+      );
+      const view = await service.send("api-1", { message: "never auto replay" });
+      expect(view.sendOutcome).toEqual({ kind: "unknown" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const persisted = sessions.get("api-1");
+      expect(persisted?.queuedMessages?.messages ?? []).toEqual([]);
+      expect(persisted?.submitUnconfirmedAt).toBeDefined();
+      expect(persisted?.submitFailedMessage?.message).toBe("never auto replay");
+      expect(persisted?.queuedMessageTyped).toBeUndefined();
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+    });
+
+    it.each(["queued", "direct", "already-queued"] as const)(
+      "send outcome durably preserves an unrelated failed notice and uncertain requested text for %s",
+      async (mode) => {
+        mockClaudeJsonlState("waiting");
+        const failed = { message: "older failed prompt", at: "2026-03-18T09:00:00.000Z" };
+        const sessions = createSessionStore();
+        const service = await liveService();
+        sessions.set(
+          "api-1",
+          runningSession({
+            submitFailedMessage: failed,
+            ...(mode === "already-queued"
+              ? {
+                  queuedMessages: { messages: ["current uncertain prompt"], awaitingPrompt: false },
+                }
+              : {}),
+          }),
+        );
+        sendMessageToTmuxMock.mockRejectedValue(new Error("partial paste failure"));
+        const result = await service
+          .send("api-1", {
+            message: "current uncertain prompt",
+            ...(mode !== "queued" ? { queue: false } : {}),
+          })
+          .catch((error: unknown) => error);
+        expect(sendErrorOutcome(result)).toEqual({ kind: "unknown" });
+        expect(sessions.get("api-1")?.submitFailedMessage).toEqual(failed);
+        expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([
+          "current uncertain prompt",
+        ]);
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeDefined();
+        expect(sessions.get("api-1")?.queuedMessageTyped).toBeUndefined();
+        await service.get("api-1");
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(sessions.get("api-1")?.submitFailedMessage).toEqual(failed);
+        expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([
+          "current uncertain prompt",
+        ]);
+        service.dispose();
+      },
+    );
+
+    it.each(["plain", "wrapped"] as const)(
+      "send outcome direct input preserves a pre-existing %s queue identity with an unrelated failed notice",
+      async (kind) => {
+        mockClaudeJsonlState("waiting");
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        const entry =
+          kind === "plain"
+            ? "current text"
+            : "Answers to your questions:\n1. Ship? Yes\n\ncurrent text";
+        const failed = { message: "older failure", at: "2026-03-18T09:00:00.000Z" };
+        sessions.set(
+          "api-1",
+          runningSession({
+            submitFailedMessage: failed,
+            queuedMessages: { messages: [entry], awaitingPrompt: true },
+          }),
+        );
+        createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+        vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockResolvedValue({
+          found: true,
+          lastScannedFile: "/x.jsonl",
+        });
+        const view = await service.send("api-1", { message: "current text", queue: false });
+        expect(view.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: true });
+        expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([entry]);
+        expect(sessions.get("api-1")?.submitFailedMessage).toEqual(failed);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toBe("current text");
+      },
+    );
+
+    it("send outcome consumes only the flushed entry after known pane write and a generic ack error", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const failed = { message: "older failed prompt", at: "2026-03-18T09:00:00.000Z" };
+      sessions.set(
+        "api-1",
+        runningSession({
+          submitFailedMessage: failed,
+          queuedMessages: { messages: ["flush current", "keep later"], awaitingPrompt: true },
+        }),
+      );
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockRejectedValue(
+        new Error("generic ack read failed"),
+      );
+      await expect(service.flushQueuedMessage("api-1", "flush current")).rejects.toThrow(
+        "generic ack read failed",
+      );
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["keep later"]);
+      expect(sessions.get("api-1")?.submitFailedMessage).toEqual(failed);
+      expect(sessions.get("api-1")?.queuedMessageTyped?.message).toBe("flush current");
+      await expect(service.flushQueuedMessage("api-1", "flush current")).rejects.toThrow(
+        "Message not found",
+      );
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("send outcome retains partial-input uncertainty across later activity and refuses blind hold actions", async () => {
+      mockClaudeJsonlState("waiting");
+      const at = new Date(Date.now() - 35 * 60_000).toISOString();
+      const sessions = createSessionStore(
+        runningSession({
+          submitUnconfirmedAt: at,
+          submitFailedMessage: { message: "partial input", at },
+        }),
+      );
+      const service = await createDisposedSessionService();
+      await service.get("api-1");
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(at);
+      for (const action of ["retry", "dismiss"] as const)
+        await expect(service.resolveSubmitFailure("api-1", action)).rejects.toThrow(
+          "inspect the session",
+        );
+      await expect(service.submitPendingLaunch("api-1")).rejects.toThrow("inspect the session");
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.submitFailedMessage).toEqual({ message: "partial input", at });
+    });
+
+    it("send outcome prevents native input when the write-ahead fence fails before commit", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore(runningSession());
+      const service = await createDisposedSessionService();
+      const write = writeSessionMock.getMockImplementation();
+      writeSessionMock.mockImplementation((dataDir, record) => {
+        if (
+          record.submitUnconfirmedAt &&
+          record.submitFailedMessage?.message === "fence before input"
+        )
+          throw new Error("fence rename failed");
+        write?.(dataDir, record);
+      });
+      const result = await service
+        .send("api-1", { message: "fence before input", queue: false })
+        .catch((error: unknown) => error);
+      expect(sendErrorOutcome(result)).toEqual({ kind: "unknown" });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.queuedMessageTyped).toBeUndefined();
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
+    });
+
+    it("send outcome retains its committed pre-input fence when later writes fail", async () => {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore(runningSession());
+      const service = await liveService();
+      const write = writeSessionMock.getMockImplementation();
+      sendMessageToTmuxMock.mockImplementation(async () => {
+        writeSessionMock.mockImplementation(() => {
+          throw new Error("all later writes fail before rename");
+        });
+        throw new Error("partial input mutation failed");
+      });
+      const view = await service.send("api-1", { message: "durable unknown" });
+      expect(view.sendOutcome).toEqual({ kind: "unknown" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(sessions.get("api-1")?.submitFailedMessage?.message).toBe("durable unknown");
+      expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+      writeSessionMock.mockImplementation(write ?? (() => {}));
+      service.dispose();
+    });
+
     it("answers queued at once for a busy agent, before the cap", async () => {
       mockClaudeJsonlState("working");
       const sessions = createSessionStore();
@@ -21921,6 +22446,7 @@ describe("SessionService", () => {
 
       const view = await sent.promise;
       expect(view.queuedMessages?.messages).toEqual(["later"]);
+      expect(view.sendOutcome).toEqual({ kind: "queued" });
       expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["later"]);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     });
@@ -21938,6 +22464,7 @@ describe("SessionService", () => {
       });
 
       const view = await sent.promise;
+      expect(view.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: false });
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       expect(sendMessageToTmuxMock).toHaveBeenCalledWith("api-1", "now", { agent: "claude" });
       // No real queued message left: the CLI prints "Delivered".
@@ -36988,6 +37515,210 @@ describe("SessionService", () => {
     expect(sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredAt).toBeDefined();
   });
 
+  it.each(["queued", "unknown"] as const)(
+    "send outcome fences a subscription transition once after %s response error",
+    async (kind) => {
+      const sessions = createSessionStore(runningSession({ id: "api-1" }));
+      sessions.set("api-2", runningSession({ id: "api-2" }));
+      const service = await createDisposedSessionService();
+      service.subscribeToSessionStates("api-2", {
+        targetSessionId: "api-1",
+        states: ["needs_input"],
+      });
+      const send = vi.spyOn(service, "send").mockImplementation(async () => {
+        const record = sessions.get("api-2");
+        if (record)
+          sessions.set("api-2", { ...record, agentSessionId: "discovered-within-launch" });
+        throw withSendOutcome(new Error("projection failed"), { kind });
+      });
+      const boundary = service as unknown as {
+        dispatchStateSubscriptions(
+          target: { id: string; project: string },
+          transition: { at: string; fromState: "waiting"; toState: "needs_input"; source: "jsonl" },
+        ): Promise<void>;
+      };
+      const transition = {
+        at: "2026-03-18T10:05:00.000Z",
+        fromState: "waiting",
+        toState: "needs_input",
+        source: "jsonl",
+      } as const;
+      await boundary.dispatchStateSubscriptions({ id: "api-1", project: "api" }, transition);
+      await boundary.dispatchStateSubscriptions({ id: "api-1", project: "api" }, transition);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(
+        sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId,
+      ).toBeDefined();
+    },
+  );
+
+  it("send outcome cannot claim a successor subscription after an old send error", async () => {
+    const sessions = createSessionStore(runningSession({ id: "api-1" }));
+    sessions.set("api-2", runningSession({ id: "api-2", agentLaunchId: "old" }));
+    const service = await createDisposedSessionService();
+    service.subscribeToSessionStates("api-2", {
+      targetSessionId: "api-1",
+      states: ["needs_input"],
+    });
+    vi.spyOn(service, "send").mockImplementation(async () => {
+      const record = sessions.get("api-2");
+      if (record)
+        sessions.set("api-2", {
+          ...record,
+          agentLaunchId: "successor",
+          stateSubscriptions: record.stateSubscriptions?.map((entry) => ({
+            ...entry,
+            lastDeliveredTransitionId: "successor-owned",
+          })),
+        });
+      throw withSendOutcome(new Error("old result"), { kind: "unknown" });
+    });
+    const boundary = service as unknown as {
+      dispatchStateSubscriptions(
+        target: { id: string; project: string },
+        transition: { at: string; fromState: "waiting"; toState: "needs_input"; source: "jsonl" },
+      ): Promise<void>;
+    };
+    await boundary.dispatchStateSubscriptions(
+      { id: "api-1", project: "api" },
+      {
+        at: "2026-03-18T10:05:00.000Z",
+        fromState: "waiting",
+        toState: "needs_input",
+        source: "jsonl",
+      },
+    );
+    expect(sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId).toBe(
+      "successor-owned",
+    );
+    expect(sessions.get("api-2")?.agentLaunchId).toBe("successor");
+  });
+
+  it.each(["queued", "unknown"] as const)(
+    "send outcome cannot claim a successor subscription after a resolved %s send",
+    async (kind) => {
+      const sessions = createSessionStore(runningSession({ id: "api-1" }));
+      sessions.set("api-2", runningSession({ id: "api-2", agentLaunchId: "old" }));
+      const service = await createDisposedSessionService();
+      service.subscribeToSessionStates("api-2", {
+        targetSessionId: "api-1",
+        states: ["needs_input"],
+      });
+      vi.spyOn(service, "send").mockImplementation(async () => {
+        const record = sessions.get("api-2");
+        if (!record) throw new Error("fixture missing");
+        sessions.set("api-2", {
+          ...record,
+          agentLaunchId: "successor",
+          stateSubscriptions: record.stateSubscriptions?.map((entry) => ({
+            ...entry,
+            lastDeliveredTransitionId: "successor-owned",
+          })),
+        });
+        return {
+          ...record,
+          lifecycle: { instanceId: "fixture", revision: 0, operation: null },
+          state: "waiting",
+          runtimeAlive: true,
+          workspaceExists: true,
+          lastActivityAt: record.updatedAt,
+          artifacts: [],
+          services: [],
+          sidecars: [],
+          sendOutcome: { kind },
+        };
+      });
+      const boundary = service as unknown as {
+        dispatchStateSubscriptions(
+          target: { id: string; project: string },
+          transition: { at: string; fromState: "waiting"; toState: "needs_input"; source: "jsonl" },
+        ): Promise<void>;
+      };
+      await boundary.dispatchStateSubscriptions(
+        { id: "api-1", project: "api" },
+        {
+          at: "2026-03-18T10:05:00.000Z",
+          fromState: "waiting",
+          toState: "needs_input",
+          source: "jsonl",
+        },
+      );
+      expect(sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId).toBe(
+        "successor-owned",
+      );
+    },
+  );
+
+  it.each(["queued", "unknown"] as const)(
+    "send outcome subscription claim persists before %s and survives later write failure",
+    async (kind) => {
+      const sessions = createSessionStore(runningSession({ id: "api-1" }));
+      sessions.set("api-2", runningSession({ id: "api-2" }));
+      const service = await createDisposedSessionService();
+      service.subscribeToSessionStates("api-2", {
+        targetSessionId: "api-1",
+        states: ["needs_input"],
+      });
+      const send = vi.spyOn(service, "send").mockImplementation(async () => {
+        expect(
+          sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId,
+        ).toBeDefined();
+        writeSessionMock.mockImplementation(() => {
+          throw new Error("later claim persistence unavailable");
+        });
+        throw withSendOutcome(new Error("accepted response failed"), { kind });
+      });
+      const boundary = service as unknown as {
+        dispatchStateSubscriptions(
+          target: { id: string; project: string },
+          transition: { at: string; fromState: "waiting"; toState: "needs_input"; source: "jsonl" },
+        ): Promise<void>;
+      };
+      const transition = {
+        at: "2026-03-18T10:05:00.000Z",
+        fromState: "waiting",
+        toState: "needs_input",
+        source: "jsonl",
+      } as const;
+      await boundary.dispatchStateSubscriptions({ id: "api-1", project: "api" }, transition);
+      await boundary.dispatchStateSubscriptions({ id: "api-1", project: "api" }, transition);
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("send outcome subscription claim failure before persistence prevents input", async () => {
+    const sessions = createSessionStore(runningSession({ id: "api-1" }));
+    sessions.set("api-2", runningSession({ id: "api-2" }));
+    const service = await createDisposedSessionService();
+    service.subscribeToSessionStates("api-2", {
+      targetSessionId: "api-1",
+      states: ["needs_input"],
+    });
+    const send = vi.spyOn(service, "send");
+    writeSessionMock.mockImplementation(() => {
+      throw new Error("claim rename failed");
+    });
+    const boundary = service as unknown as {
+      dispatchStateSubscriptions(
+        target: { id: string; project: string },
+        transition: { at: string; fromState: "waiting"; toState: "needs_input"; source: "jsonl" },
+      ): Promise<void>;
+    };
+    await boundary.dispatchStateSubscriptions(
+      { id: "api-1", project: "api" },
+      {
+        at: "2026-03-18T10:05:00.000Z",
+        fromState: "waiting",
+        toState: "needs_input",
+        source: "jsonl",
+      },
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId,
+    ).toBeUndefined();
+  });
+
   it("does not send on baseline or nonmatching state transitions", async () => {
     const sessions = createSessionStore();
     sessions.set("api-1", runningSession({ id: "api-1" }));
@@ -37071,13 +37802,8 @@ describe("SessionService", () => {
     await service.get("api-1");
     await service.get("api-1");
 
-    // A queued-message delivery failure never propagates out of send() (A1),
-    // so dispatchStateSubscriptions's `await this.send(...)` resolves
-    // normally and claims the transition immediately, even though the
-    // underlying pane write keeps failing and retrying in the background
-    // (session.message.delivery_failed) — this mirrors an ordinary queued
-    // send: appending to the queue is what "delivered" means to the caller,
-    // not the eventual pane write's own outcome.
+    // Dispatch is claimed once before send. Partial native input retains its
+    // write-ahead hold off the queue; later polls cannot paste it again.
     await vi.waitFor(() => {
       expect(logSpurEventMock).toHaveBeenCalledWith(
         TEST_DATA_DIR,
@@ -37088,7 +37814,9 @@ describe("SessionService", () => {
       );
     });
     expect(sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId).toBeDefined();
-    expect(sessions.get("api-2")?.queuedMessages?.messages).toHaveLength(1);
+    expect(sessions.get("api-2")?.queuedMessages?.messages ?? []).toHaveLength(0);
+    expect(sessions.get("api-2")?.submitFailedMessage).toBeDefined();
+    expect(sessions.get("api-2")?.submitUnconfirmedAt).toBeDefined();
     expect(
       logSpurEventMock.mock.calls.filter(
         ([, entry]) => entry.event === "session.subscription.delivery_failed",
@@ -83167,6 +83895,25 @@ describe("SessionService", () => {
           );
         },
       );
+
+      it("send outcome remains unknown when recovery input precedes a failure before requested queue append", async () => {
+        const sessions = setUpFreshLaunchRelaunch("claude");
+        createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+        const service = await createDisposedSessionService();
+        vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockRejectedValue(
+          new Error("recovery acknowledgement read failed"),
+        );
+        const result = await service
+          .send("api-1", { message: "requested text never appended" })
+          .catch((error: unknown) => error);
+        expect(sendErrorOutcome(result)).toEqual({ kind: "unknown" });
+        expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).toContain("the original task prompt");
+        expect(sendMessageToTmuxMock.mock.calls[0]?.[1]).not.toContain(
+          "requested text never appended",
+        );
+        expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
+      });
 
       it("claude: a confirmed context resend delivers the triggering event with no unconfirmed warning", async () => {
         setUpFreshLaunchRelaunch("claude");

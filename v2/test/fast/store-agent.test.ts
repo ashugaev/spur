@@ -11,7 +11,8 @@ import {
   removePageDir,
   renderPageAgentPrompt,
 } from "../../src/pages.js";
-import { SessionEndedError } from "../../src/session-service.js";
+import { SessionEndedError, SessionService } from "../../src/session-service.js";
+import { sendErrorOutcome, withSendOutcome } from "../../src/send-outcome.js";
 import { buildActionEnvelope } from "../../src/store-actions.js";
 import {
   AUTO_DELIVERY_BUDGET,
@@ -284,6 +285,57 @@ describe("page agent recovery", () => {
     expect(await recoverCount(stores)).toBe(1);
   });
 
+  it.each(["completed", "errored"] as const)(
+    "preserves definite ended recovery through the actual %s producer before effects",
+    async (status) => {
+      const { agent, sessions, dataDir, record, stores } = await bound("running");
+      writeSession(dataDir, {
+        id: record.id,
+        project: record.project,
+        agent: "claude",
+        prompt: "fixture",
+        branch: "fixture",
+        worktree: false,
+        worktreePath: dataDir,
+        tmuxSession: record.id,
+        launchCommand: "claude",
+        status,
+        createdAt: "2026-12-16T00:00:00Z",
+        updatedAt: "2026-12-16T00:00:00Z",
+      });
+      // Only the real producer's initial rejection boundary runs; no constructor,
+      // daemon, provider or pane is started by this fixture.
+      const producer = Object.create(SessionService.prototype) as SessionService;
+      Object.defineProperty(producer, "config", { value: { dataDir } });
+      const original = sessions.send.bind(sessions);
+      sessions.send = async (sessionId, request) => {
+        if (sessionId !== record.id) return original(sessionId, request);
+        try {
+          return await producer.send(sessionId, request);
+        } catch (error) {
+          expect(sendErrorOutcome(error)).toBeUndefined();
+          throw error;
+        }
+      };
+      const result = await agent.ensureAndDeliver("page:films", "fresh delivery", false);
+      expect(result.sessionId).not.toBe(record.id);
+      expect(await recoverCount(stores)).toBe(1);
+      expect(sessions.sends.filter((entry) => entry.message === "fresh delivery")).toHaveLength(1);
+    },
+  );
+
+  it("does not respawn or replay a send with unknown outcome", async () => {
+    const { agent, sessions } = await bound("running");
+    const spawned = sessions.spawns.length;
+    sessions.send = async () => {
+      throw withSendOutcome(new SessionEndedError("unknown after input"), { kind: "unknown" });
+    };
+    await expect(agent.ensureAndDeliver("page:films", "only once", false)).rejects.toMatchObject({
+      sendOutcome: { kind: "unknown" },
+    });
+    expect(sessions.spawns).toHaveLength(spawned);
+  });
+
   it("sends to a budget_limited session without a charge", async () => {
     const { agent, stores, sessions, record } = await bound("budget_limited");
     await agent.ensureAndDeliver("page:films", "next", false);
@@ -497,6 +549,27 @@ describe("chat view", () => {
     const page = await agent.messages("session:demo-1", { limit: 50 });
     expect(page.messages).toEqual([{ index: 0, role: "user", kind: "chat", text: "kept" }]);
   });
+
+  it.each(["queued", "unknown"] as const)(
+    "retains chat evidence for a %s send instead of rolling it back",
+    async (kind) => {
+      const { agent, sessions } = await setup();
+      const record = sessions.add({ id: "demo-1", project: "demo" });
+      let calls = 0;
+      sessions.send = async () => {
+        calls += 1;
+        throw withSendOutcome(new Error("response projection failed"), { kind });
+      };
+      const delivery = agent.deliverChat("session:demo-1", "kept after uncertain send", true);
+      if (kind === "queued") await expect(delivery).resolves.toEqual({ sessionId: "demo-1" });
+      else await expect(delivery).rejects.toMatchObject({ sendOutcome: { kind } });
+      record.entries = [{ kind: "message", role: "user", text: "kept after uncertain send" }];
+      expect((await agent.messages("session:demo-1", { limit: 50 })).messages).toEqual([
+        { index: 0, role: "user", kind: "chat", text: "kept after uncertain send" },
+      ]);
+      expect(calls).toBe(1);
+    },
+  );
 });
 
 describe("agent status", () => {

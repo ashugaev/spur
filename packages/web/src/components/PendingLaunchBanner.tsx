@@ -7,13 +7,18 @@ import { readApiErrorMessage } from "@/lib/json-payload";
 interface PendingLaunchBannerProps {
   sessionId: string;
   onSubmitted: () => Promise<unknown>;
+  uncertain?: boolean;
 }
 
 // Shown while the daemon reports submitUnconfirmedAt: the last prompt (the
 // launch prompt or a Send now) may sit unsubmitted in the agent's composer, so
 // Spur holds every send. The one action presses the submit key over that
 // prompt; it never types.
-export function PendingLaunchBanner({ sessionId, onSubmitted }: PendingLaunchBannerProps) {
+export function PendingLaunchBanner({
+  sessionId,
+  onSubmitted,
+  uncertain,
+}: PendingLaunchBannerProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -44,15 +49,17 @@ export function PendingLaunchBanner({ sessionId, onSubmitted }: PendingLaunchBan
         Agent has not confirmed the last prompt. Messages are held until it does.
         {error ? <span className="block text-[var(--color-status-error)]">{error}</span> : null}
       </span>
-      <button
-        type="button"
-        aria-busy={busy || undefined}
-        disabled={busy}
-        onClick={() => void submit()}
-        className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-      >
-        <BusyContent busy={busy}>Submit prompt</BusyContent>
-      </button>
+      {!uncertain ? (
+        <button
+          type="button"
+          aria-busy={busy || undefined}
+          disabled={busy}
+          onClick={() => void submit()}
+          className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
+        >
+          <BusyContent busy={busy}>Submit prompt</BusyContent>
+        </button>
+      ) : null}
     </div>
   );
 }

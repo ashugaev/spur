@@ -121,6 +121,8 @@
   let rejection = null;
   let invokingEl = null;
   let agentStatus = { state: "none", sessionId: null };
+  let agentGeneration = 0;
+  let agentSeenOwner = false;
   const listeners = {
     action: [],
     theme: [],
@@ -159,6 +161,10 @@
 
   // Every agent status source (connect context, stream event, poll, status()) lands here.
   function setAgentStatus(next) {
+    if (next.sessionId !== agentStatus.sessionId) {
+      if (agentSeenOwner) agentGeneration += 1;
+      if (next.sessionId !== null) agentSeenOwner = true;
+    }
     const changed = next.state !== agentStatus.state || next.sessionId !== agentStatus.sessionId;
     agentStatus = next;
     if (changed) emit("agent", agentStatus);
@@ -848,15 +854,88 @@
 
   // ----------------------------------------------------------------- agent
 
+  const pendingSends = new Map();
+  const UNKNOWN_SEND = "Delivery unconfirmed. Check the agent before sending this message again.";
+  function sendOutcome(body) {
+    const value = body && body.sendOutcome;
+    if (!value || typeof value !== "object") return null;
+    if (value.kind === "unknown") return { kind: "unknown" };
+    if (
+      value.kind === "queued" &&
+      (value.reason === undefined ||
+        value.reason === "interrupt_guard" ||
+        value.reason === "no_interrupt")
+    )
+      return { kind: "queued", ...(value.reason === undefined ? {} : { reason: value.reason }) };
+    if (
+      value.kind === "sent" &&
+      typeof value.interrupted === "boolean" &&
+      (value.confirmed === undefined || typeof value.confirmed === "boolean")
+    )
+      return {
+        kind: "sent",
+        interrupted: value.interrupted,
+        ...(value.confirmed === undefined ? {} : { confirmed: value.confirmed }),
+      };
+    return null;
+  }
+
   function sendMessage(text, trusted) {
     const message = String(text || "").trim();
     if (!message) return Promise.resolve({ ok: false, reason: "invalid_payload" });
     if (!transport.connected()) return Promise.resolve({ ok: false, reason: "not_connected" });
+    const generation = agentGeneration;
+    const key = JSON.stringify([generation, message]);
+    const previous = pendingSends.get(key);
+    if (previous)
+      return Promise.resolve(
+        previous.unknown
+          ? {
+              ok: false,
+              reason: "session_unavailable",
+              error: UNKNOWN_SEND,
+              sendOutcome: { kind: "unknown" },
+            }
+          : { ok: false, reason: "busy" },
+      );
+    const current = { unknown: false };
+    pendingSends.set(key, current);
     return transport
       .agent("send", { message: message, userGesture: trusted === true })
+      .catch(function () {
+        return { ok: false, status: 0, body: {} };
+      })
       .then(function (response) {
-        return response.ok
-          ? { ok: true, sessionId: response.body.sessionId }
+        if (generation !== agentGeneration) {
+          if (pendingSends.get(key) === current) pendingSends.delete(key);
+          return {
+            ok: false,
+            reason: "session_unavailable",
+            error: UNKNOWN_SEND,
+            sendOutcome: { kind: "unknown" },
+          };
+        }
+        const outcome =
+          sendOutcome(response.body) ||
+          (!response.ok && (response.status === 0 || response.status >= 500)
+            ? { kind: "unknown" }
+            : null);
+        if (current.unknown || (outcome && outcome.kind === "unknown")) {
+          current.unknown = true;
+          return {
+            ok: false,
+            reason: "session_unavailable",
+            error: UNKNOWN_SEND,
+            sendOutcome: { kind: "unknown" },
+          };
+        }
+        if (pendingSends.get(key) === current) pendingSends.delete(key);
+        return response.ok || outcome
+          ? {
+              ok: true,
+              sessionId: response.body.sessionId,
+              ...(outcome ? { sendOutcome: outcome } : {}),
+            }
           : { ok: false, reason: "session_unavailable", error: response.body.error };
       });
   }
@@ -1868,6 +1947,7 @@
     "spur-chat",
     class extends HTMLElement {
       connectedCallback() {
+        this._connectionGeneration = (this._connectionGeneration || 0) + 1;
         whenParsed(() => {
           if (!this.isConnected) return;
           if (this._ready) {
@@ -1905,6 +1985,9 @@
           this._rail = rail;
           this._feedback = feedback;
           this._status = status;
+          let chatAgentGeneration = agentGeneration;
+          let chatConnectionGeneration = this._connectionGeneration;
+          let activeSend = null;
           const render = (message) => {
             const node = el("div", "spur-chat-msg");
             if (message.kind === "action") node.appendChild(el("span", "spur-chat-tag", "Action"));
@@ -1915,7 +1998,29 @@
             log.scrollTop = log.scrollHeight;
           };
           this._renderMessage = render;
-          this._renderStatus = function (next) {
+          this._renderStatus = (next) => {
+            if (
+              chatAgentGeneration !== agentGeneration ||
+              chatConnectionGeneration !== this._connectionGeneration
+            ) {
+              if (chatAgentGeneration === agentGeneration) {
+                const pending = pendingSends.get(
+                  JSON.stringify([agentGeneration, input.value.trim()]),
+                );
+                if (pending) pending.unknown = true;
+              }
+              chatAgentGeneration = agentGeneration;
+              chatConnectionGeneration = this._connectionGeneration;
+              activeSend = null;
+              send.disabled = false;
+              input.disabled = false;
+            }
+            const pending = pendingSends.get(JSON.stringify([agentGeneration, input.value.trim()]));
+            if (pending && pending.unknown) {
+              send.disabled = true;
+              status.textContent = UNKNOWN_SEND;
+              return;
+            }
             status.textContent = AGENT_LABELS[next.state] || next.state;
             status.removeAttribute("data-tone");
           };
@@ -1924,10 +2029,16 @@
           input.addEventListener("focus", () => {
             if (transport.kind === "port") transport.chatTarget(MSG.chatFocus, this._chatId);
           });
-          input.addEventListener("input", function () {
+          let draftGeneration = 0;
+          input.addEventListener("input", () => {
+            draftGeneration += 1;
+            const pending = pendingSends.get(JSON.stringify([agentGeneration, input.value.trim()]));
+            send.disabled = Boolean(pending && pending.unknown);
             input.removeAttribute("aria-invalid");
+            this._renderStatus(agentStatus);
           });
           send.addEventListener("click", (clickEvent) => {
+            if (send.disabled) return;
             const text = input.value.trim();
             if (!text) return;
             if (text.length > 20000) {
@@ -1938,14 +2049,33 @@
             input.disabled = true;
             status.removeAttribute("data-tone");
             status.textContent = "Sending…";
+            const submittedGeneration = draftGeneration;
+            const submittedAgentGeneration = agentGeneration;
+            const submittedConnectionGeneration = this._connectionGeneration;
+            const chat = this;
+            const attempt = {};
+            activeSend = attempt;
             sendMessage(text, clickEvent.isTrusted).then(function (result) {
+              if (
+                activeSend !== attempt ||
+                submittedAgentGeneration !== agentGeneration ||
+                submittedConnectionGeneration !== chat._connectionGeneration ||
+                !input.isConnected
+              )
+                return;
+              activeSend = null;
               send.disabled = false;
               input.disabled = false;
+              if (draftGeneration !== submittedGeneration || input.value.trim() !== text) return;
               input.focus();
               if (result.ok) {
                 input.value = "";
                 input.removeAttribute("aria-invalid");
                 status.textContent = AGENT_LABELS[agentStatus.state] || agentStatus.state;
+              } else if (result.sendOutcome && result.sendOutcome.kind === "unknown") {
+                send.disabled = true;
+                status.removeAttribute("data-tone");
+                status.textContent = UNKNOWN_SEND;
               } else {
                 input.setAttribute("aria-invalid", "true");
                 status.setAttribute("data-tone", "error");
@@ -1957,6 +2087,7 @@
       }
       _attach() {
         if (this._offMessage) return;
+        this._renderStatus(agentStatus);
         chats.set(this._chatId, this);
         this._offMessage = sdk.agent.onMessage(this._renderMessage);
         this._offAgent = sdk.on("agent", this._renderStatus);

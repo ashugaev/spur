@@ -11,6 +11,7 @@ import {
   renderPageAgentPrompt,
 } from "./pages.js";
 import { SessionEndedError } from "./session-service.js";
+import { sendErrorOutcome } from "./send-outcome.js";
 import { parseActionEnvelope } from "./store-actions.js";
 import { StoreClosedError, StoreError, type StoreService, parseStoreId } from "./stores.js";
 import type {
@@ -148,7 +149,7 @@ export class StoreAgent {
       );
     } catch (error) {
       // A send that failed after recording is not chat. A hash recorded earlier stays.
-      if (chat.added) {
+      if (chat.added && !sendErrorOutcome(error)) {
         await this.host.stores.transactMeta(storeId, (meta) => {
           const stored = meta.get(META_CHAT);
           meta.set(
@@ -176,11 +177,21 @@ export class StoreAgent {
         if (TERMINAL.has(record.status)) throw new StoreClosedError(storeId);
         await this.chargeDelivery(storeId, userGesture);
         await onAccepted?.();
-        await this.host.sessions.send(record.id, { message, queue: true });
+        await this.sendAccepted(record.id, message);
         return { sessionId: record.id };
       }
       return this.deliverToPage(ref.pageId, storeId, message, userGesture, onAccepted);
     });
+  }
+
+  private async sendAccepted(sessionId: string, message: string): Promise<void> {
+    try {
+      await this.host.sessions.send(sessionId, { message, queue: true });
+    } catch (error) {
+      const outcome = sendErrorOutcome(error);
+      if (outcome?.kind === "queued" || outcome?.kind === "sent") return;
+      throw error;
+    }
   }
 
   private async chargeDelivery(storeId: string, userGesture: boolean): Promise<void> {
@@ -321,12 +332,12 @@ export class StoreAgent {
         sessionId = record.id;
       }
       try {
-        await sessions.send(sessionId, { message, queue: true });
+        await this.sendAccepted(sessionId, message);
       } catch (error) {
-        if (!(error instanceof SessionEndedError)) throw error;
+        if (sendErrorOutcome(error) || !(error instanceof SessionEndedError)) throw error;
         record = null;
         sessionId = await spawnFresh();
-        await sessions.send(sessionId, { message, queue: true });
+        await this.sendAccepted(sessionId, message);
       }
       return { sessionId };
     } finally {

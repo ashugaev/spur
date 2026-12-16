@@ -1,5 +1,7 @@
 import { createReadStream } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { sendErrorOutcome } from "./send-outcome.js";
+import type { SendOutcome } from "./types.js";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -538,10 +540,13 @@ function parseStoreListQuery(params: URLSearchParams): StoreQuery {
 }
 
 const lifecycleErrors = new WeakMap<ServerResponse, SessionLifecycleSnapshot>();
+const sendErrors = new WeakMap<ServerResponse, SendOutcome>();
 
 function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {
   const lifecycle = lifecycleErrors.get(response);
   if (lifecycle && isRecord(payload)) payload = { ...payload, lifecycle };
+  const sendOutcome = sendErrors.get(response);
+  if (sendOutcome && isRecord(payload)) payload = { ...payload, sendOutcome };
   // Compact, not pretty-printed: the listing payloads run to megabytes and the
   // 2-space indent was ~10% of every one of them, re-serialized on each poll.
   const body = Buffer.from(JSON.stringify(payload) + "\n", "utf8");
@@ -3480,6 +3485,8 @@ export async function startServer(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errorMessage = message;
+      const sendOutcome = sendErrorOutcome(error);
+      if (sendOutcome) sendErrors.set(response, sendOutcome);
       const lifecycle = lifecycleErrorReceipt(error);
       if (lifecycle) lifecycleErrors.set(response, lifecycle);
       if (error instanceof SessionLifecycleError) {

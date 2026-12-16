@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { sendErrorOutcome, withSendOutcome } from "./send-outcome.js";
 import { homedir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDefaultInstanceConfigPath, loadConfig, loadInstanceConfigReadOnly } from "./config.js";
@@ -33,6 +34,17 @@ const READ_DEADLINE_MS = 120_000;
 const MUTATION_DEADLINE_MS = 1_800_000;
 const LIVENESS_INTERVAL_MS = 60_000;
 const WATCHDOG_ABORT_REASON = "daemon-unresponsive";
+
+export class DaemonRequestError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+    readonly payload: unknown,
+  ) {
+    super(message);
+    this.name = "DaemonRequestError";
+  }
+}
 
 function parseJsonText(text: string): unknown {
   if (!text) {
@@ -99,6 +111,7 @@ async function requestWith<T>(
 ): Promise<T> {
   const method = init?.method ?? "GET";
   const mutation = method !== "GET";
+  const sending = mutation && /\/send$/.test(path);
   const startedAt = Date.now();
   const request = deadlineController(mutation ? MUTATION_DEADLINE_MS : READ_DEADLINE_MS);
   const watchdogController = new AbortController();
@@ -125,17 +138,19 @@ async function requestWith<T>(
   try {
     result = await read(baseUrl, path, withOrigin);
   } catch (error) {
-    if (!request.controller.signal.aborted) throw error;
+    if (!request.controller.signal.aborted)
+      throw sending ? withSendOutcome(error, { kind: "unknown" }) : error;
     const elapsed = Math.round((Date.now() - startedAt) / 1000);
     const retryNote = mutation
       ? " The daemon may still apply this request; check its state before retrying."
       : "";
-    throw new Error(
+    const failure = new Error(
       request.controller.signal.reason === WATCHDOG_ABORT_REASON
         ? `Spur daemon at ${baseUrl} stopped answering /info after ${elapsed}s waiting on ${method} ${path}.${retryNote}`
         : `Spur daemon at ${baseUrl} did not answer ${method} ${path} within ${elapsed}s.${retryNote}`,
       { cause: error },
     );
+    throw sending ? withSendOutcome(failure, { kind: "unknown" }) : failure;
   } finally {
     request.clear();
     clearInterval(watchdog);
@@ -144,7 +159,11 @@ async function requestWith<T>(
   const { response, payload } = result;
   if (!response.ok) {
     const message = formatDaemonError(response.status, payload, path);
-    throw new Error(message);
+    const failure = new DaemonRequestError(message, response.status, payload);
+    const sendOutcome =
+      sendErrorOutcome(payload) ??
+      (sending && response.status >= 500 ? { kind: "unknown" as const } : undefined);
+    throw sendOutcome ? withSendOutcome(failure, sendOutcome) : failure;
   }
 
   return payload as T;
