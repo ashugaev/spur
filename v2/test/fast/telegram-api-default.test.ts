@@ -17,6 +17,7 @@ import type * as ClaudeJsonlState from "../../src/claude-jsonl-state.js";
 import type * as Gh from "../../src/gh.js";
 import type * as Version from "../../src/version.js";
 import type * as DiskSpace from "../../src/disk-space.js";
+import type * as Workspace from "../../src/workspace.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
 import type {
   SessionRecord,
@@ -150,6 +151,24 @@ vi.mock("node:fs", async (original) => {
         throw new Error("Synthetic filesystem publication interruption");
       }
       return actual.renameSync(...args);
+    },
+  };
+});
+vi.mock("../../src/workspace.js", async (original) => {
+  const actual = await original<typeof Workspace>();
+  const fs = process.getBuiltinModule("node:fs");
+  const path = process.getBuiltinModule("node:path");
+  return {
+    ...actual,
+    removeWorktree: async (_repo: string, worktree: string) => {
+      const owned = [...native.roots].some(
+        (root) => path.resolve(worktree) === path.join(root, "terminal-worktree"),
+      );
+      if (!owned) {
+        native.unexpectedProcesses.push("removeWorktree");
+        throw new Error("Unexpected worktree removal");
+      }
+      await fs.promises.rm(worktree, { recursive: true });
     },
   };
 });
@@ -378,6 +397,7 @@ import {
   writeTelegramReplyTarget,
   readTelegramAllocation,
   readPendingSendBatches,
+  readTelegramHandoffAllocation,
   writeTelegramAllocation,
   writeTelegramTopicGcClock,
   writeInterfaceConsent,
@@ -437,7 +457,7 @@ afterAll(async () => {
   await rm(native.initialHome, { recursive: true, force: true });
 });
 
-async function fixture() {
+async function fixture(options: { dmOnly?: boolean } = {}) {
   const root = await createTempDir("spur-telegram-default-api-");
   native.roots.add(root);
   const pendingCreates = new Set<(error: Error) => void>();
@@ -485,7 +505,10 @@ async function fixture() {
   await mkdir(worktree, { recursive: true });
   await writeFile(
     sourcePath,
-    `projects:\n  source:\n    path: ${worktree}\n    sessionPrefix: src\n    sources:\n      bot: {type: telegram, token: fixture-token, chatId: -1001, allowedUsers: [123], allowedChats: [-1001], autoSpawn: {enabled: false}}\n    triggers:\n      inbox: {source: bot, event: 'telegram:message', send: {interrupt: false}}\n  recipient:\n    path: ${worktree}\n    sessionPrefix: dst\n    worktree: false\n    snapshots: {enabled: false}\n`,
+    `projects:\n  source:\n    path: ${worktree}\n    sessionPrefix: src\n    sources:\n      bot: {type: telegram, token: fixture-token, allowedUsers: [123], autoSpawn: {enabled: false}${options.dmOnly ? ", allowedChats: [123]" : ", chatId: -1001, allowedChats: [-1001]"}}\n    triggers:\n      inbox: {source: bot, event: 'telegram:message', send: {interrupt: false}}\n` +
+      (options.dmOnly
+        ? "    worktree: false\n"
+        : `  recipient:\n    path: ${worktree}\n    sessionPrefix: dst\n    worktree: false\n    snapshots: {enabled: false}\n`),
   );
   await mkdir(dataDir, { recursive: true });
   writeConfigRegistryFile(dataDir, { configPaths: [sourcePath], unconfiguredProjects: [] });
@@ -587,7 +610,10 @@ async function fixture() {
       async (port) => {
         await writeFile(
           configPath,
-          `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\nmodels: {codexHome: ${join(root, "codex")}}\ntmux: {socketName: fixture-${port}}\nadmission: {enabled: false}\ntelegram: {defaultSource: {projectId: source, sourceId: bot}}\n`,
+          `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\nmodels: {codexHome: ${join(root, "codex")}}\ntmux: {socketName: fixture-${port}}\nadmission: {enabled: false}\n` +
+            (options.dmOnly
+              ? ""
+              : "telegram: {defaultSource: {projectId: source, sourceId: bot}}\n"),
         );
         vi.stubEnv("SPUR_CONFIG", configPath);
         return configPath;
@@ -621,7 +647,7 @@ async function fixture() {
     native.panes.add(id);
   };
   seed();
-  seed("dst-1", "recipient");
+  if (!options.dmOnly) seed("dst-1", "recipient");
   const api = (id: string, suffix: string, body?: ApiBody, headers: Record<string, string> = {}) =>
     fetch(`${origin}/sessions/${encodeURIComponent(id)}/${suffix}`, {
       method: body ? "POST" : "GET",
@@ -832,6 +858,184 @@ async function pendingNoticeConsent(f: Awaited<ReturnType<typeof fixture>>, summ
 }
 
 describe("global Telegram default real service/store/API", () => {
+  it.each([
+    { operation: "complete", status: "completed" },
+    { operation: "kill", status: "killed" },
+  ])(
+    "continues $operation worktree cleanup when the allocation journal is unreadable",
+    async ({ operation, status }) => {
+      const f = await fixture();
+      const worktree = join(f.root, "terminal-worktree");
+      await mkdir(worktree);
+      f.seed("shp-1", "source", { worktree: true, worktreePath: worktree, status: "stopped" });
+      native.panes.delete("shp-1");
+      if (operation === "complete") {
+        const actor = { kind: "agent", agent: "cursor", sessionId: "shp-1" } as const;
+        const todo = await f
+          .service()
+          .mutateTodo(
+            "shp-1",
+            { action: "add", text: "Finish synthetic work", reason: "Completion prerequisite" },
+            actor,
+          );
+        await f.service().mutateTodo(
+          "shp-1",
+          {
+            action: "complete",
+            itemId: required(todo.items[0]).id,
+            reason: "Synthetic work finished",
+          },
+          actor,
+        );
+        await f
+          .service()
+          .writeSnapshot("shp-1", { content: "Finished synthetic work", final: true });
+      }
+      const journal = join(f.dataDir, "source-state", "telegram-topic-allocations", "shp-1.json");
+      await mkdir(join(journal, ".."), { recursive: true });
+      await writeFile(journal, "{unreadable");
+
+      await expectHandoffResponse(await f.api("shp-1", operation, { prAction: "leave_open" }), 200);
+      expect(readSession(f.dataDir, "shp-1")?.status).toBe(status);
+      await expect(readdir(worktree)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(journal, "utf8")).toBe("{unreadable");
+      expect(f.calls).toHaveLength(0);
+    },
+  );
+
+  it("launches genuine Telegram DM ingress without a forum but refuses explicit source reply", async () => {
+    const f = await fixture({ dmOnly: true });
+    const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+    const handler = required(bot.handlers.get("message:text"));
+    const ctx = context(1, "/spawn cursor Synthetic private task");
+    await handler({
+      ...ctx,
+      message: {
+        message_id: 900,
+        text: ctx.message.text,
+        chat: { id: 123, type: "private" },
+        from: { id: 123 },
+      },
+    });
+    expect(native.launches, JSON.stringify(ctx.reply.mock.calls)).toHaveLength(1);
+    const sessionId = required(native.launches[0]);
+    expect(readSession(f.dataDir, sessionId)?.status).toBe("running");
+    expect(readTelegramReplyTarget(f.dataDir, sessionId)).toMatchObject({
+      projectId: "source",
+      sourceId: "bot",
+      chatId: 123,
+    });
+    await expectHandoffResponse(
+      await f.api(sessionId, "source-reply", { message: "Forum required" }),
+      400,
+      "not a configured forum",
+    );
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+  });
+
+  it("holds the predecessor on the exact unknown successor create across restart", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    let claimed: ReturnType<typeof readTelegramHandoffAllocation> = null;
+    f.setCreate(async () => {
+      claimed = readTelegramHandoffAllocation(f.dataDir, "shp-1");
+      const successor = required(claimed);
+      expect(readTelegramAllocation(f.dataDir, successor.sessionId)).toMatchObject({
+        ...successor,
+        handoffSourceId: "shp-1",
+        phase: "creating",
+      });
+      throw new Error("Synthetic successor create response lost");
+    });
+    const request = { agent: "cursor", idempotencyKey: "unknown-successor" };
+    await expectHandoffResponse(await f.handoff(request), 400, "allocation outcome unknown");
+    const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
+    expect(fence).toEqual(claimed);
+    expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toMatchObject({
+      ...fence,
+      phase: "unknown",
+    });
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+    expect(readSession(f.dataDir, "shp-1")?.status).toBe("stopped");
+    const ids = listSessions(f.dataDir)
+      .map(({ id }) => id)
+      .sort();
+    await expectHandoffResponse(await f.handoff(request), 400, "unresolved successor allocation");
+    await f.restart();
+    await expectHandoffResponse(await f.handoff(request), 400, "unresolved successor allocation");
+    expect(
+      listSessions(f.dataDir)
+        .map(({ id }) => id)
+        .sort(),
+    ).toEqual(ids);
+    expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    expect(f.calls.filter((call) => call.method === "deleteForumTopic")).toHaveLength(0);
+    expect(native.launches).toHaveLength(0);
+  });
+
+  it("posts only the current question when a web answer waits behind the first topic create", async () => {
+    const f = await fixture();
+    await expectHandoffResponse(
+      await f.api(
+        "shp-1",
+        "task-status",
+        {
+          state: "needs_input",
+          revision: 0,
+          agentLaunchId: "synthetic-shp-1",
+          questions: [
+            { question: "Already answered", options: [{ text: "Continue", value: "go" }] },
+            { question: "Current question", options: [{ text: "Continue", value: "go" }] },
+          ],
+        },
+        { "x-spur-caller-session": "shp-1" },
+      ),
+      200,
+    );
+    const request = required((await f.service().readTaskStatus("shp-1")).request);
+    let releaseCreate = (_topic: number): void => {
+      throw new Error("Missing create barrier");
+    };
+    let markCreateStarted: () => void;
+    const createStarted = new Promise<void>((resolve) => {
+      markCreateStarted = resolve;
+    });
+    f.setCreate(
+      () =>
+        new Promise<number>((resolve) => {
+          releaseCreate = resolve;
+          markCreateStarted();
+        }),
+    );
+    const notice = f.tick();
+    await createStarted;
+    let markAnswerPending: () => void;
+    const answerPending = new Promise<void>((resolve) => {
+      markAnswerPending = resolve;
+    });
+    const answerRequest = f.service().answerRequest.bind(f.service());
+    vi.spyOn(f.service(), "answerRequest").mockImplementation((...args) => {
+      const result = answerRequest(...args);
+      markAnswerPending();
+      return result;
+    });
+    const answer = f.api("shp-1", "answer", {
+      requestId: request.id,
+      questionIndex: 0,
+      value: "go",
+    });
+    await answerPending;
+    releaseCreate(41);
+    await expectHandoffResponse(await answer, 200);
+    await notice;
+    await f.drainNotices();
+    const messages = f.calls.filter((call) => call.method === "sendMessage");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.body.text).toContain("Current question");
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(`${request.id}:1`);
+  });
+
   it("unbound Shepherd sends through a registered-only default and owns a durable topic", async () => {
     const f = await fixture();
     const before = await f.api("shp-1", "source-info");

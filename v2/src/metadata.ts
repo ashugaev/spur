@@ -196,6 +196,66 @@ function telegramAllocationFilePath(dataDir: string, sessionId: string): string 
   );
 }
 
+type TelegramAllocationIdentity = Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
+
+function telegramHandoffAllocationPath(dataDir: string, predecessorId: string): string {
+  return join(
+    dataDir,
+    "source-state",
+    "telegram-handoff-allocations",
+    `${encodeURIComponent(predecessorId)}.json`,
+  );
+}
+
+export function readTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+): TelegramAllocationIdentity | null {
+  const path = telegramHandoffAllocationPath(dataDir, predecessorId);
+  if (!existsSync(path)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new Error(
+      "Unreadable Telegram handoff allocation; reconcile retained attempt before retry",
+    );
+  }
+  if (
+    isRecord(value) &&
+    typeof value.sessionId === "string" &&
+    value.sessionId.length > 0 &&
+    value.sessionId !== predecessorId &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0
+  ) {
+    return { sessionId: value.sessionId, attemptId: value.attemptId };
+  }
+  throw new Error("Invalid Telegram handoff allocation; reconcile retained attempt before retry");
+}
+
+export function writeTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+  { sessionId, attemptId }: TelegramAllocationIdentity,
+): void {
+  writePrivateJsonFile(telegramHandoffAllocationPath(dataDir, predecessorId), {
+    sessionId,
+    attemptId,
+  });
+}
+
+export function clearTelegramHandoffAllocation(
+  dataDir: string,
+  allocation: TelegramTopicAllocation,
+): void {
+  const predecessorId = allocation.handoffSourceId;
+  if (!predecessorId) return;
+  const current = readTelegramHandoffAllocation(dataDir, predecessorId);
+  if (current?.sessionId === allocation.sessionId && current.attemptId === allocation.attemptId)
+    rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+}
+
 function isTelegramRouteSnapshot(value: unknown): value is TelegramRouteSnapshot {
   if (typeof value !== "object" || value === null) return false;
   const route = value as Partial<TelegramRouteSnapshot>;
@@ -231,10 +291,20 @@ export function readTelegramAllocation(
       record.sessionId === sessionId &&
       typeof record.attemptId === "string" &&
       record.attemptId.length > 0 &&
+      (record.handoffSourceId === undefined ||
+        (typeof record.handoffSourceId === "string" &&
+          record.handoffSourceId.length > 0 &&
+          record.handoffSourceId !== sessionId)) &&
       isTelegramRouteSnapshot(record.route)
     ) {
+      const identity = {
+        sessionId,
+        attemptId: record.attemptId,
+        ...(record.handoffSourceId ? { handoffSourceId: record.handoffSourceId } : {}),
+        route: record.route,
+      };
       if (record.phase === "creating" || record.phase === "unknown") {
-        return { sessionId, attemptId: record.attemptId, route: record.route, phase: record.phase };
+        return { ...identity, phase: record.phase };
       }
       if (
         (record.phase === "allocated" || record.phase === "cleanup_pending") &&
@@ -244,9 +314,7 @@ export function readTelegramAllocation(
         typeof record.topicName === "string"
       ) {
         return {
-          sessionId,
-          attemptId: record.attemptId,
-          route: record.route,
+          ...identity,
           phase: record.phase,
           messageThreadId: record.messageThreadId,
           topicName: record.topicName,

@@ -580,6 +580,7 @@ export interface TelegramRouteSnapshot {
 export type TelegramTopicAllocation = {
   sessionId: string;
   attemptId: string;
+  handoffSourceId?: string;
   route: TelegramRouteSnapshot;
 } & (
   | { phase: "creating" }
