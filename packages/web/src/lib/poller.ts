@@ -14,6 +14,8 @@ export function nextPollDelayMs(intervalMs: number, failures: number, durationMs
 export interface Poller {
   // Aborts the in-flight run and runs now, visible or not. Resolves when that run settles.
   refresh(): Promise<void>;
+  // Recovery signals share one replacement read until it settles.
+  recover(): Promise<void>;
   // Never aborts. In flight: one follow-up run starts after settle. Hidden: runs on visible.
   request(): void;
   stop(): void;
@@ -29,9 +31,8 @@ function isHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
-// Single-flight poll scheduler: the next run starts only after the previous one
-// settles, spaced by nextPollDelayMs. A hidden document starts no run; the
-// first visible moment runs once if the last settle is older than the delay.
+// Single-flight scheduling with backoff. Hidden documents pause by default;
+// an explicit hidden cadence also enables immediate browser recovery reads.
 export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions): Poller {
   let stopped = false;
   let controller: AbortController | null = null;
@@ -40,11 +41,15 @@ export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions
   let lastDurationMs = 0;
   let lastSettledAt: number | null = null;
   let followUp = false;
-  let recovery: Promise<void> | null = null;
+  let recovery: { hidden: boolean; promise: Promise<void> } | null = null;
 
   const paused = () => isHidden() && hiddenIntervalMs === undefined;
   const delayMs = () =>
-    nextPollDelayMs(isHidden() ? (hiddenIntervalMs ?? intervalMs) : intervalMs, failures, lastDurationMs);
+    nextPollDelayMs(
+      isHidden() ? (hiddenIntervalMs ?? intervalMs) : intervalMs,
+      failures,
+      lastDurationMs,
+    );
 
   const arm = () => {
     clearTimeout(timer);
@@ -86,16 +91,22 @@ export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions
     arm();
   };
 
-  // Recovery events from one browser turn share one replacement read.
+  // Recovery signals share one replacement read; visibility changes supersede it.
   const recover = (): Promise<void> => {
-    if (recovery) return recovery;
-    recovery = Promise.resolve().then(() => {
-      recovery = null;
-      if (stopped) return;
-      followUp = false;
-      return execute();
-    });
-    return recovery;
+    const hidden = isHidden();
+    if (recovery?.hidden === hidden) return recovery.promise;
+    const current = { hidden, promise: Promise.resolve() };
+    current.promise = Promise.resolve()
+      .then(() => {
+        if (stopped || recovery !== current) return;
+        followUp = false;
+        return execute();
+      })
+      .finally(() => {
+        if (recovery === current) recovery = null;
+      });
+    recovery = current;
+    return current.promise;
   };
 
   const onVisibilityChange = () => {
@@ -104,6 +115,7 @@ export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions
       clearTimeout(timer);
       timer = undefined;
       if (hiddenIntervalMs !== undefined) {
+        recovery = null;
         controller?.abort();
         controller = null;
         lastSettledAt = Date.now();
@@ -127,7 +139,9 @@ export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
-  const onRecovery = () => { void recover(); };
+  const onRecovery = () => {
+    void recover();
+  };
   if (hiddenIntervalMs !== undefined && typeof window !== "undefined") {
     window.addEventListener("pageshow", onRecovery);
     window.addEventListener("online", onRecovery);
@@ -135,7 +149,11 @@ export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions
   if (!paused()) void execute();
 
   return {
-    refresh: () => (stopped ? Promise.resolve() : recover()),
+    refresh: () => {
+      recovery = null;
+      return stopped ? Promise.resolve() : execute();
+    },
+    recover,
     request: () => {
       if (stopped) return;
       if (controller || paused()) {

@@ -3,6 +3,8 @@ import type { SessionLifecycleSnapshot, SessionTransition, SpurSessionView } fro
 export const CLOSE_SESSION_TOOLTIP =
   "Stop the agent and services, delete artifacts, remove the worktree";
 
+export const HIDDEN_STATUS_POLL_INTERVAL_MS = 30_000;
+
 export function killConfirmText(sessionId: string): string {
   return `Kill session ${sessionId}? This forces cleanup even with local changes.`;
 }

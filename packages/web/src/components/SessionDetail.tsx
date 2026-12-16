@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { requestAnswers } from "@/lib/request-answers";
+import { useBackendConnection } from "@/lib/backend-connection-context";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
@@ -118,6 +119,7 @@ import { usePoll } from "@/hooks/usePoll";
 import type { PollOutcome } from "@/lib/poller";
 import {
   CLOSE_SESSION_TOOLTIP,
+  HIDDEN_STATUS_POLL_INTERVAL_MS,
   killConfirmText,
   SessionLifecycleConsumer,
   type LifecycleIntent,
@@ -156,6 +158,7 @@ import {
   type SpurSidecarPortConflictCandidate,
   type SpurSidecarStopResponse,
   type SpurSessionView,
+  type SpurSessionsResponse,
   type SpurUpdateSessionSlotsResponse,
 } from "@/lib/types";
 import { partitionSnippetArtifacts } from "@/lib/snippets/snippet-manifest";
@@ -1926,6 +1929,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [showErrorToast],
   );
 
+  const clearLifecycleSession = useCallback(() => {
+    rawSessionRef.current = null;
+    sessionRef.current = null;
+    lifecycleActionRef.current = null;
+    lifecycleReconcileRef.current = null;
+    setBusyAction(null);
+    setSession(null);
+  }, []);
+
   const fetchSession = useCallback(
     async (signal: AbortSignal): Promise<PollOutcome> => {
       const requestedSessionId = sessionId;
@@ -1933,11 +1945,17 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       loadRequestIdRef.current = requestId;
       const consumer = lifecycleRef.current;
       const read = consumer.beginRead();
+      const statusOnly = document.visibilityState === "hidden";
       try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(requestedSessionId)}`, {
-          cache: "no-store",
-          signal,
-        });
+        const response = await fetch(
+          statusOnly
+            ? "/api/sessions?view=status"
+            : `/api/sessions/${encodeURIComponent(requestedSessionId)}`,
+          {
+            cache: "no-store",
+            signal,
+          },
+        );
         if (
           signal.aborted ||
           requestId !== loadRequestIdRef.current ||
@@ -1963,12 +1981,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               )
                 return "ok";
               if (info.lifecycleInstanceId && consumer.accept(info.lifecycleInstanceId, [], read)) {
-                rawSessionRef.current = null;
-                sessionRef.current = null;
-                lifecycleActionRef.current = null;
-                lifecycleReconcileRef.current = null;
-                setBusyAction(null);
-                setSession(null);
+                clearLifecycleSession();
               }
             }
           }
@@ -1977,13 +1990,55 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             response.status,
           );
         }
-        const payload = (await response.json()) as SpurSessionView;
+        const result = (await response.json()) as SpurSessionView | SpurSessionsResponse;
         if (
           signal.aborted ||
           requestId !== loadRequestIdRef.current ||
           currentSessionIdRef.current !== requestedSessionId
         ) {
           return "ok";
+        }
+        let payload: SpurSessionView;
+        if (statusOnly) {
+          const snapshot = result as SpurSessionsResponse;
+          const row = snapshot.sessions.find((candidate) => candidate.id === requestedSessionId);
+          if (!row) {
+            if (consumer.accept(snapshot.lifecycleInstanceId, [], read)) {
+              clearLifecycleSession();
+              throw new SessionLoadHttpError("Session not found", 404);
+            }
+            return "ok";
+          }
+          if (row.lifecycle.instanceId !== snapshot.lifecycleInstanceId)
+            throw new Error("Invalid session lifecycle identity");
+          const current = rawSessionRef.current;
+          // Dashboard rows omit full-detail fields. Only canonical status fields
+          // replace the retained detail; absence clears old requests and errors.
+          payload = current
+            ? {
+                ...current,
+                lifecycle: row.lifecycle,
+                lifecyclePending: row.lifecyclePending,
+                status: row.status,
+                state: row.state,
+                request: row.request,
+                error: row.error,
+                slots: row.slots,
+                updatedAt: row.updatedAt,
+                lastActivityAt: row.lastActivityAt,
+                lastOpenedAt: row.lastOpenedAt,
+                hasUnseenAttention: row.hasUnseenAttention,
+                runtimeAlive: row.runtimeAlive,
+                workspaceExists: row.workspaceExists,
+                workspaceAccess: row.workspaceAccess,
+                hasServiceIssues: row.hasServiceIssues,
+                tokenBudgetView: row.tokenBudgetView,
+                submitUnconfirmedAt: row.submitUnconfirmedAt,
+                submitFailedMessage: row.submitFailedMessage,
+              }
+            : row;
+        } else {
+          payload = result as SpurSessionView;
         }
         if (!payload.lifecycle) throw new Error("Invalid session lifecycle snapshot");
         const accepted = consumer.accept(payload.lifecycle.instanceId, [payload], read)?.[0];
@@ -2023,9 +2078,23 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         return "failed";
       }
     },
-    [dismissLoadErrorToast, publishLifecycleSession, sessionId, showErrorToast],
+    [
+      clearLifecycleSession,
+      dismissLoadErrorToast,
+      publishLifecycleSession,
+      sessionId,
+      showErrorToast,
+    ],
   );
-  const loadSession = usePoll(fetchSession, POLL_INTERVAL_MS);
+  const loadSession = usePoll(fetchSession, POLL_INTERVAL_MS, HIDDEN_STATUS_POLL_INTERVAL_MS);
+  const { phase: backendPhase } = useBackendConnection();
+  const previousBackendPhaseRef = useRef(backendPhase);
+  useEffect(() => {
+    const recovered =
+      previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
+    previousBackendPhaseRef.current = backendPhase;
+    if (recovered) void loadSession.recover();
+  }, [backendPhase, loadSession]);
   const applySessionUpdate = useCallback(() => {
     void loadSession();
   }, [loadSession]);
@@ -2055,26 +2124,40 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   );
 
   useEffect(() => {
-    if (!session) return;
-    if (session.hasUnseenAttention !== true) return;
-    const marker = `${session.id}:${session.state}:${session.lastActivityAt}`;
-    if (openedMarkerRef.current === marker) return;
-    openedMarkerRef.current = marker;
-    void (async () => {
-      try {
-        await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/opened`, {
-          method: "POST",
-          cache: "no-store",
-        });
-        await loadSession();
-      } catch {
-        openedMarkerRef.current = null;
-      }
-    })();
+    if (!session || session.hasUnseenAttention !== true) return;
+    const marker = `${session.lifecycle?.instanceId}:${session.id}:${session.state}:${session.lastActivityAt}`;
+    const markOpened = () => {
+      if (
+        currentSessionIdRef.current !== sessionId ||
+        document.visibilityState === "hidden" ||
+        openedMarkerRef.current === marker
+      )
+        return;
+      openedMarkerRef.current = marker;
+      void (async () => {
+        try {
+          await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/opened`, {
+            method: "POST",
+            cache: "no-store",
+          });
+          if (
+            currentSessionIdRef.current === sessionId &&
+            rawSessionRef.current?.lifecycle.instanceId === session.lifecycle?.instanceId
+          )
+            await loadSession();
+        } catch {
+          if (openedMarkerRef.current === marker) openedMarkerRef.current = null;
+        }
+      })();
+    };
+    markOpened();
+    document.addEventListener("visibilitychange", markOpened);
+    return () => document.removeEventListener("visibilitychange", markOpened);
   }, [
     loadSession,
     session?.hasUnseenAttention,
     session?.id,
+    session?.lifecycle?.instanceId,
     session?.lastActivityAt,
     session?.state,
     sessionId,
@@ -2693,9 +2776,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (session.state === "error" || session.state === "killed" || session.state === "stopped") {
       return session.state;
     }
-    if (session.agent === "claude" && conversation?.state === "working") return "working";
     return session.state;
-  }, [conversation?.state, session]);
+  }, [session]);
 
   const sessionStarting =
     session?.status === "spawning" ||

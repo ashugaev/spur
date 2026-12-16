@@ -2697,7 +2697,7 @@ describe("SessionDetail voice input", () => {
     expect(screen.queryByText(/0 process\(es\) survived/)).not.toBeInTheDocument();
   });
 
-  it("shows a pending assistant bubble and promotes the header state to working", async () => {
+  it("keeps canonical waiting without a pending assistant bubble for stale working conversation", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/sessions/api-a1") {
@@ -2731,10 +2731,9 @@ describe("SessionDetail voice input", () => {
       expect(screen.getByRole("heading", { name: /dialog/i })).toBeInTheDocument();
     });
 
-    expect(screen.getByText("working")).toBeInTheDocument();
-    expect(screen.queryByText("waiting")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Assistant is responding")).toHaveTextContent("...");
-    expect(screen.getAllByText("working")).toHaveLength(1);
+    expect(screen.getByText("waiting")).toBeInTheDocument();
+    expect(screen.queryByText("working")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Assistant is responding")).not.toBeInTheDocument();
   });
 
   it("renders the tail delivered by a large-transcript response with no count hint", async () => {
@@ -8286,12 +8285,12 @@ describe("SessionDetail display state", () => {
     await expectStateBadge("stopped");
   });
 
-  it.each(["waiting", "completed"] as const)(
-    "overrides %s when claude conversation reports working",
+  it.each(["waiting", "needs_input", "completed", "rate_limited"] as const)(
+    "keeps canonical %s when claude conversation reports working",
     async (state) => {
       stubFetch({ status: "running", state }, "working");
       render(<SessionDetail sessionId="api-a1" />);
-      await expectStateBadge("working");
+      await expectStateBadge(state.replaceAll("_", " "));
     },
   );
 
@@ -8965,6 +8964,107 @@ describe("SessionDetail favicon", () => {
     }
   });
 
+  it("refreshes hidden canonical status, title and request without heavy reads or stale Claude override", async () => {
+    vi.useFakeTimers();
+    let canonical = sessionFixture({
+      slots: { title: "First title", links: [] },
+      error: "Old diagnostic",
+    });
+    const request = {
+      kind: "question" as const,
+      id: "hidden-q",
+      askedAt: "2026-04-02T10:00:00.000Z",
+      questions: [{ question: "Hidden question?", options: [], images: [] }],
+      answers: [],
+      current: 0,
+    };
+    const full = sessionFixture({
+      ...canonical,
+      artifacts: [
+        {
+          id: "proof.txt",
+          name: "proof.txt",
+          size: 8,
+          mimeType: "text/plain",
+          kind: "text",
+          origin: "intentional",
+          createdAt: canonical.createdAt,
+          updatedAt: canonical.updatedAt,
+        },
+      ],
+      queuedMessages: { messages: ["Keep queued message"], awaitingPrompt: false },
+    });
+    const calls: string[] = [];
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      calls.push(url);
+      if (url === "/api/sessions/api-a1") return new Response(JSON.stringify(full));
+      if (url === "/api/sessions?view=status")
+        return new Response(
+          JSON.stringify({ lifecycleInstanceId: "test-instance", sessions: [canonical] }),
+        );
+      if (url.startsWith("/api/sessions/api-a1/conversation"))
+        return new Response(JSON.stringify(conversationFixture({ state: "working" })));
+      return new Response("{}");
+    });
+    const visibility = (state: "visible" | "hidden") => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    const view = render(<SessionDetail sessionId="api-a1" />);
+    try {
+      await advance(0);
+      expect(faviconMarkup()).toContain('stroke="#58a6ff"');
+      const heavyCalls = calls.filter((url) => url !== "/api/sessions?view=status");
+      act(() => visibility("hidden"));
+      canonical = sessionFixture({
+        state: "waiting",
+        hasUnseenAttention: true,
+        slots: { title: "Hidden waiting", links: [] },
+      });
+      await advance(30_000);
+      expect(document.title).toBe("Hidden waiting");
+      expect(faviconMarkup()).toContain('stroke="#ffd700"');
+      expect(screen.queryByText("Old diagnostic")).not.toBeInTheDocument();
+      expect(screen.getByText("proof.txt")).toBeInTheDocument();
+      expect(screen.getByText("Keep queued message")).toBeInTheDocument();
+      canonical = sessionFixture({
+        state: "needs_input",
+        hasUnseenAttention: true,
+        request,
+        slots: { title: "Hidden question", links: [] },
+      });
+      await advance(30_000);
+      expect(document.title).toBe("Hidden question");
+      expect(faviconMarkup()).toContain('stroke="#ff4d4d"');
+      expect(screen.getByText("Hidden question?")).toBeInTheDocument();
+      expect(calls).not.toContain("/api/sessions/api-a1/opened");
+      canonical = sessionFixture({ state: "waiting" });
+      await advance(30_000);
+      expect(screen.queryByText("Hidden question?")).not.toBeInTheDocument();
+      expect(calls.filter((url) => url !== "/api/sessions?view=status")).toEqual(heavyCalls);
+      const statusCalls = calls.filter((url) => url === "/api/sessions?view=status").length;
+      expect(statusCalls).toBe(3);
+      await act(async () => {
+        visibility("visible");
+        window.dispatchEvent(new Event("pageshow"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(calls.filter((url) => url === "/api/sessions/api-a1")).toHaveLength(2);
+      expect(document.title).toBe("First title");
+    } finally {
+      view.unmount();
+      visibility("visible");
+      vi.useRealTimers();
+    }
+  });
+
   it("removes the favicon link on unmount", async () => {
     stubFetch({ status: "running", state: "working" }, "working");
     const { unmount } = render(<SessionDetail sessionId="api-a1" />);
@@ -8973,6 +9073,137 @@ describe("SessionDetail favicon", () => {
     });
     unmount();
     expect(statusFaviconLink()).toBeNull();
+  });
+
+  it("acknowledges hidden unseen attention once only after the detail becomes visible", async () => {
+    vi.useFakeTimers();
+    let canonical = sessionFixture();
+    let opened = 0;
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1/opened") {
+        opened += 1;
+        canonical = { ...canonical, hasUnseenAttention: false };
+        return new Response("{}");
+      }
+      if (url === "/api/sessions?view=status")
+        return new Response(
+          JSON.stringify({ lifecycleInstanceId: "test-instance", sessions: [canonical] }),
+        );
+      if (url === "/api/sessions/api-a1") return new Response(JSON.stringify(canonical));
+      if (url.startsWith("/api/sessions/api-a1/conversation"))
+        return new Response(JSON.stringify(conversationFixture()));
+      return new Response("{}");
+    });
+    const visibility = (state: "visible" | "hidden") => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const view = render(<SessionDetail sessionId="api-a1" />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      act(() => visibility("hidden"));
+      canonical = sessionFixture({ state: "waiting", hasUnseenAttention: true });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(opened).toBe(0);
+      expect(canonical.hasUnseenAttention).toBe(true);
+      await act(async () => {
+        visibility("visible");
+        window.dispatchEvent(new Event("pageshow"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(opened).toBe(1);
+      expect(canonical.hasUnseenAttention).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(opened).toBe(1);
+    } finally {
+      view.unmount();
+      visibility("visible");
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects an old hidden response after route navigation and daemon replacement", async () => {
+    vi.useFakeTimers();
+    let resolveOld: (value: Response) => void = () => {};
+    const oldRead = new Promise<Response>((resolve) => {
+      resolveOld = resolve;
+    });
+    let newRoute = false;
+    let oldSignal: AbortSignal | null | undefined;
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions?view=status") {
+        if (!newRoute) {
+          oldSignal = init?.signal;
+          return oldRead;
+        }
+        return new Response(
+          JSON.stringify({
+            lifecycleInstanceId: "new-instance",
+            sessions: [
+              sessionFixture({
+                id: "api-b2",
+                state: "waiting",
+                slots: { title: "New route", links: [] },
+                lifecycle: { instanceId: "new-instance", revision: 0, operation: null },
+              }),
+            ],
+          }),
+        );
+      }
+      if (url === "/api/sessions/api-a1") return new Response(JSON.stringify(sessionFixture()));
+      if (url.startsWith("/api/sessions/api-a1/conversation"))
+        return new Response(JSON.stringify(conversationFixture()));
+      return new Response("{}");
+    });
+    const visibility = (state: "visible" | "hidden") => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const view = render(<SessionDetail sessionId="api-a1" />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      act(() => visibility("hidden"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      newRoute = true;
+      view.rerender(<SessionDetail sessionId="api-b2" />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(oldSignal?.aborted).toBe(true);
+      expect(document.title).toBe("New route");
+      expect(faviconMarkup()).toContain('stroke="#ffd700"');
+      await act(async () => {
+        resolveOld(
+          new Response(
+            JSON.stringify({
+              lifecycleInstanceId: "test-instance",
+              sessions: [
+                sessionFixture({ state: "error", slots: { title: "Old response", links: [] } }),
+              ],
+            }),
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(document.title).toBe("New route");
+      expect(faviconMarkup()).toContain('stroke="#ffd700"');
+    } finally {
+      view.unmount();
+      visibility("visible");
+      vi.useRealTimers();
+    }
   });
 });
 

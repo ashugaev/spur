@@ -73,6 +73,7 @@ import { reconcileSessionMode, sessionModeOptions } from "@/lib/session-modes";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
 import {
+  HIDDEN_STATUS_POLL_INTERVAL_MS,
   killConfirmText,
   SessionLifecycleConsumer,
   type LifecycleIntent,
@@ -1365,7 +1366,10 @@ export function Dashboard() {
       const startedAt = Date.now();
       try {
         const read = lifecycleRef.current.beginRead();
-        const response = await fetch("/api/sessions", { signal });
+        const statusOnly = document.visibilityState === "hidden";
+        const response = await fetch(statusOnly ? "/api/sessions?view=status" : "/api/sessions", {
+          signal,
+        });
         if (signal.aborted) throw new Error("Session read aborted");
         if (!response.ok) throw new Error(`sessions ${response.status}`);
         const result = (await response.json()) as SpurSessionsResponse;
@@ -1382,7 +1386,13 @@ export function Dashboard() {
         }
         publishTransitions();
         for (const row of accepted) requestAnswers.observe(row);
-        return { ...result, sessions: accepted.map((row) => requestAnswers.project(row)) };
+        const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
+        return {
+          ...result,
+          projects: statusOnly ? current?.projects : result.projects,
+          backlog: statusOnly ? current?.backlog : result.backlog,
+          sessions: accepted.map((row) => requestAnswers.project(row)),
+        };
       } finally {
         sessionsReadMsRef.current = Date.now() - startedAt;
       }
@@ -1392,14 +1402,15 @@ export function Dashboard() {
     // slow-read spacing share nextPollDelayMs with the other pollers.
     refetchInterval: (query) =>
       nextPollDelayMs(
-        SESSIONS_POLL_INTERVAL_MS,
+        document.visibilityState === "hidden"
+          ? HIDDEN_STATUS_POLL_INTERVAL_MS
+          : SESSIONS_POLL_INTERVAL_MS,
         sessionsFailures(query.state),
         sessionsReadMsRef.current,
       ),
-    refetchIntervalInBackground: false,
-    // A tab returning from hidden refetches at once, except while polls are
-    // failing: then the backoff schedule decides, so focus cannot bypass it.
-    refetchOnWindowFocus: (query) => sessionsFailures(query.state) === 0,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     placeholderData: (prev) => prev,
   });
   useEffect(
@@ -1451,14 +1462,50 @@ export function Dashboard() {
   // out. The refetch succeeds, which also resets the failure baseline. The
   // tag catalog reloads too, or tags render grey until the next page load.
   const previousBackendPhaseRef = useRef(backendPhase);
+  const recoveryRef = useRef<{ hidden: boolean } | null>(null);
+  const recoverSessions = useCallback(() => {
+    const hidden = document.visibilityState === "hidden";
+    if (recoveryRef.current?.hidden === hidden) return;
+    const owner = { hidden };
+    recoveryRef.current = owner;
+    void Promise.resolve()
+      .then(async () => {
+        if (recoveryRef.current !== owner) return;
+        await queryClient.cancelQueries({ queryKey: sessionsQueryKey, exact: true });
+        if (recoveryRef.current !== owner) return;
+        await queryClient.invalidateQueries({ queryKey: sessionsQueryKey, exact: true });
+      })
+      .finally(() => {
+        if (recoveryRef.current === owner) recoveryRef.current = null;
+      });
+  }, [queryClient, sessionsQueryKey]);
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") recoverSessions();
+      else {
+        recoveryRef.current = null;
+        void queryClient.cancelQueries({ queryKey: sessionsQueryKey, exact: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", recoverSessions);
+    window.addEventListener("online", recoverSessions);
+    return () => {
+      recoveryRef.current = null;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", recoverSessions);
+      window.removeEventListener("online", recoverSessions);
+    };
+  }, [queryClient, recoverSessions, sessionsQueryKey]);
   useEffect(() => {
     const recovered =
       previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
     previousBackendPhaseRef.current = backendPhase;
     if (!recovered) return;
-    void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
-    void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
-  }, [backendPhase, queryClient, sessionsQueryKey]);
+    recoverSessions();
+    if (document.visibilityState !== "hidden")
+      void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
+  }, [backendPhase, queryClient, recoverSessions]);
 
   useEffect(() => {
     if (!sessionsError) {

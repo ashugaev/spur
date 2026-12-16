@@ -250,15 +250,23 @@ describe("Spur web API routes", () => {
   });
 
   it("GET /api/sessions?view=status reads only cached dashboard rows", async () => {
-    mockedSpurRequest.mockResolvedValueOnce(new Response(JSON.stringify([sessionFixture()]), {
-      headers: { "x-spur-lifecycle-instance-id": "daemon-test" },
-    }));
-    const response = await listSessions(new NextRequest("http://localhost/api/sessions?view=status"));
+    mockedSpurRequest.mockResolvedValueOnce(
+      new Response(JSON.stringify([sessionFixture()]), {
+        headers: { "x-spur-lifecycle-instance-id": "daemon-test" },
+      }),
+    );
+    const response = await listSessions(
+      new NextRequest("http://localhost/api/sessions?view=status"),
+    );
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
-      lifecycleInstanceId: "daemon-test", sessions: [{ id: "api-a1" }], daemonAlive: true,
+      lifecycleInstanceId: "daemon-test",
+      sessions: [{ id: "api-a1" }],
+      daemonAlive: true,
     });
-    expect(mockedSpurRequest).toHaveBeenCalledExactlyOnceWith("/sessions?includeCompleted=1&view=dashboard");
+    expect(mockedSpurRequest).toHaveBeenCalledExactlyOnceWith(
+      "/sessions?includeCompleted=1&view=dashboard",
+    );
     expect(mockedSpurRequestJson).not.toHaveBeenCalled();
   });
 

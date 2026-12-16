@@ -124,8 +124,10 @@ describe("startPoller", () => {
 
   it("opts into bounded hidden reads with backoff and resets to visible cadence", async () => {
     setVisibility("hidden");
-    const run = vi.fn<(signal: AbortSignal) => Promise<PollOutcome>>()
-      .mockResolvedValueOnce("failed").mockResolvedValue("ok");
+    const run = vi
+      .fn<(signal: AbortSignal) => Promise<PollOutcome>>()
+      .mockResolvedValueOnce("failed")
+      .mockResolvedValue("ok");
     const poller = startPoller({ intervalMs: 1_000, hiddenIntervalMs: 30_000, run });
     await advance(59_999);
     expect(run).toHaveBeenCalledTimes(1);
@@ -141,7 +143,7 @@ describe("startPoller", () => {
     poller.stop();
   });
 
-  it("aborts on hide and coalesces resume, pageshow, online and refresh recovery", async () => {
+  it("aborts on hide and coalesces recovery across separate browser event tasks", async () => {
     const signals: AbortSignal[] = [];
     const run = vi.fn<(signal: AbortSignal) => Promise<PollOutcome>>((signal) => {
       signals.push(signal);
@@ -153,9 +155,11 @@ describe("startPoller", () => {
     await advance(30_000);
     expect(run).toHaveBeenCalledTimes(2);
     setVisibility("visible");
+    await advance(0);
     window.dispatchEvent(new Event("pageshow"));
+    await advance(0);
     window.dispatchEvent(new Event("online"));
-    void poller.refresh();
+    void poller.recover();
     await advance(0);
     expect(run).toHaveBeenCalledTimes(3);
     expect(signals[1]?.aborted).toBe(true);
@@ -165,6 +169,30 @@ describe("startPoller", () => {
     window.dispatchEvent(new Event("online"));
     await advance(60_000);
     expect(run).toHaveBeenCalledTimes(3);
+  });
+
+  it("replaces a hidden recovery on visible instead of waiting for its response", async () => {
+    setVisibility("hidden");
+    const signals: AbortSignal[] = [];
+    const poller = startPoller({
+      intervalMs: 1_000,
+      hiddenIntervalMs: 30_000,
+      run: (signal) => {
+        signals.push(signal);
+        return new Promise<PollOutcome>(() => {});
+      },
+    });
+    window.dispatchEvent(new Event("online"));
+    await advance(0);
+    expect(signals).toHaveLength(2);
+    setVisibility("visible");
+    await advance(0);
+    expect(signals).toHaveLength(3);
+    expect(signals[1]?.aborted).toBe(true);
+    window.dispatchEvent(new Event("pageshow"));
+    await advance(0);
+    expect(signals).toHaveLength(3);
+    poller.stop();
   });
 
   it("refresh aborts the in-flight run, runs now, and resolves on settle", async () => {
