@@ -67,6 +67,7 @@ describe("Dashboard sessions poll", () => {
   let statusCalls: number[];
   let rows: SpurSessionView[];
   let projects: ProjectInfo[];
+  let lifecycleInstanceId: string;
   let tagsOk: boolean;
   let tagsCalls: number;
   let tags: SpurTagDefinition[];
@@ -85,6 +86,7 @@ describe("Dashboard sessions poll", () => {
     statusCalls = [];
     rows = [];
     projects = [];
+    lifecycleInstanceId = "epoch-one";
     tagsOk = true;
     tagsCalls = 0;
     tags = TAGS;
@@ -100,7 +102,7 @@ describe("Dashboard sessions poll", () => {
             sessions: rows,
             ...(url === "/api/sessions" ? { projects, backlog: [] } : {}),
             daemonAlive: true,
-            lifecycleInstanceId: "epoch-one",
+            lifecycleInstanceId,
           }),
         );
       }
@@ -201,7 +203,7 @@ describe("Dashboard sessions poll", () => {
     view.unmount();
   });
 
-  it("updates hidden board rows while retaining projects and backlog", async () => {
+  it("updates hidden board rows and retains catalogs only within the same daemon instance", async () => {
     rows = [ROW];
     projects = [{ id: "api", name: "API", configured: true, prefix: "api", path: "/tmp/api" }];
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -224,7 +226,32 @@ describe("Dashboard sessions poll", () => {
     expect(after?.sessions[0]).toMatchObject({ state: "needs_input", hasUnseenAttention: true });
     expect(after?.projects).toBe(before?.projects);
     expect(after?.backlog).toBe(before?.backlog);
+
+    lifecycleInstanceId = "epoch-two";
+    rows = [
+      {
+        ...ROW,
+        lifecycle: { instanceId: lifecycleInstanceId, revision: 0, operation: null },
+        slots: { title: "Replacement session", links: [] },
+      },
+    ];
+    await advance(30_000);
+    expect(screen.getByText("Replacement session")).toBeInTheDocument();
+    const replacement = client.getQueryData<SpurSessionsResponse>(["sessions"]);
+    expect(replacement?.lifecycleInstanceId).toBe("epoch-two");
+    expect(replacement?.projects).toBeUndefined();
+    expect(replacement?.backlog).toBeUndefined();
     expect(sessionsCalls).toHaveLength(1);
+
+    projects = [];
+    act(() => setVisibility("visible"));
+    await advance(0);
+    expect(client.getQueryData<SpurSessionsResponse>(["sessions"])).toMatchObject({
+      lifecycleInstanceId: "epoch-two",
+      projects: [],
+      backlog: [],
+    });
+    expect(sessionsCalls).toHaveLength(2);
     view.unmount();
   });
 

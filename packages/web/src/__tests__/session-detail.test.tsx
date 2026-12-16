@@ -3093,7 +3093,7 @@ describe("SessionDetail voice input", () => {
       const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
         const url = typeof input === "string" ? input : input.url;
         if (url === "/api/sessions/api-a1" || url === "/api/sessions/api-b2") {
-          return new Response(JSON.stringify(sessionFixture()), { status: 200 });
+          return Response.json(sessionFixture({ id: url.slice("/api/sessions/".length) }));
         }
         if (url.endsWith("/conversation?from=100")) {
           olderRequests += 1;
@@ -9083,6 +9083,216 @@ describe("SessionDetail favicon", () => {
       visibility("visible");
       vi.useRealTimers();
     }
+  });
+
+  describe("hidden omission confirmation", () => {
+    const interval = 30_000;
+    const detailUrl = "/api/sessions/api-a1";
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    async function advance(ms = 0) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    }
+
+    async function recover(event: "online" | "pageshow") {
+      await act(async () => {
+        window.dispatchEvent(new Event(event));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    }
+
+    function stubOmission(
+      readDetail: () => Response | Promise<Response>,
+      baseline?: { lifecycleInstanceId: string },
+    ) {
+      let row: ReturnType<typeof sessionFixture> | undefined;
+      const detail = vi.fn(readDetail);
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === detailUrl) return detail();
+        if (url === "/api/sessions?view=status")
+          return Response.json({
+            lifecycleInstanceId: row?.lifecycle.instanceId ?? "test-instance",
+            sessions: row ? [row] : [],
+          });
+        if (url === "/api/runtime/info") return Response.json(baseline ?? {});
+        if (url.startsWith(`${detailUrl}/conversation`))
+          return Response.json(conversationFixture({ state: "working" }));
+        return Response.json({});
+      });
+      return {
+        detail,
+        setRow: (next: typeof row) => {
+          row = next;
+        },
+      };
+    }
+
+    it("waits one hidden interval before confirming a persistent omission and stops after kill", async () => {
+      const working = sessionFixture({
+        lifecycle: {
+          instanceId: "test-instance",
+          revision: 1,
+          operation: {
+            operationId: "restored",
+            action: "restore",
+            phase: "succeeded",
+            targetIds: ["api-a1"],
+            outcomes: [{ sessionId: "api-a1", phase: "succeeded" }],
+          },
+        },
+      });
+      const staleKill = sessionFixture({ status: "killed", state: "killed", runtimeAlive: false });
+      const { detail, setRow } = stubOmission(() =>
+        Response.json({ ...staleKill, lifecycle: working.lifecycle }),
+      );
+      setRow(working);
+      render(<SessionDetail sessionId="api-a1" />);
+      await advance();
+      expect(faviconMarkup()).toContain('stroke="#58a6ff"');
+      setRow(undefined);
+      await recover("online");
+      await recover("pageshow");
+      await advance(interval - 1);
+      setRow(staleKill);
+      await recover("online");
+      expect(detail).not.toHaveBeenCalled();
+      expect(faviconMarkup()).toContain('stroke="#58a6ff"');
+      setRow(undefined);
+      await advance(1);
+      await recover("pageshow");
+      expect(detail).toHaveBeenCalledTimes(1);
+      expect(faviconMarkup()).toContain('stroke="#555558"');
+      await advance(3 * interval);
+      await recover("online");
+      expect(detail).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { label: "matching", baseline: { lifecycleInstanceId: "test-instance" }, missing: true },
+      { label: "mismatched", baseline: { lifecycleInstanceId: "replacement" }, missing: false },
+      { label: "unavailable", baseline: undefined, missing: false },
+    ])("handles a cold omission with $label runtime identity", async ({ baseline, missing }) => {
+      const { detail } = stubOmission(() => new Response(null, { status: 404 }), baseline);
+      render(<SessionDetail sessionId="api-a1" />);
+      await advance();
+      expect(detail).not.toHaveBeenCalled();
+      await advance(interval);
+      expect(detail).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId("session-load-failed") !== null).toBe(missing);
+      await advance(interval);
+      await recover("online");
+      expect(detail).toHaveBeenCalledTimes(1);
+      await advance(interval);
+      await recover("pageshow");
+      expect(detail).toHaveBeenCalledTimes(missing ? 1 : 2);
+    });
+
+    it("does not probe a foreground-confirmed missing session again while hidden", async () => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      const { detail } = stubOmission(() => new Response(null, { status: 404 }), {
+        lifecycleInstanceId: "test-instance",
+      });
+      render(<SessionDetail sessionId="api-a1" />);
+      await advance();
+      expect(screen.getByTestId("session-load-failed")).toBeInTheDocument();
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await recover("online");
+      await advance(2 * interval);
+      expect(detail).toHaveBeenCalledTimes(1);
+    });
+
+    it("discards an in-flight hidden confirmation when foreground recovery replaces it", async () => {
+      let completeHidden!: (response: Response) => void;
+      const { detail } = stubOmission(
+        () =>
+          new Promise((resolve) => {
+            completeHidden = resolve;
+          }),
+      );
+      render(<SessionDetail sessionId="api-a1" />);
+      await advance(interval);
+      expect(detail).toHaveBeenCalledTimes(1);
+      detail.mockImplementation(() =>
+        Response.json(sessionFixture({ slots: { title: "Foreground detail", links: [] } })),
+      );
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(detail).toHaveBeenCalledTimes(2);
+      expect(document.title).toBe("Foreground detail");
+      await act(async () => {
+        completeHidden(Response.json(sessionFixture({ status: "killed", state: "killed" })));
+      });
+      expect(document.title).toBe("Foreground detail");
+      expect(faviconMarkup()).toContain('stroke="#58a6ff"');
+    });
+
+    it.each([
+      { label: "workspace loss", replacement: { workspaceExists: false }, retainDetail: true },
+      {
+        label: "workspace replacement",
+        replacement: { worktreePath: "/tmp/replacement" },
+        retainDetail: false,
+      },
+      {
+        label: "daemon replacement",
+        replacement: { lifecycle: { instanceId: "replacement", revision: 0, operation: null } },
+        retainDetail: false,
+      },
+    ])("keeps omitted access only until $label", async ({ replacement, retainDetail }) => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      const full = sessionFixture({
+        workspaceAccess: {
+          items: [{ label: "Web IDE", kind: "link", value: "https://code.example.com/" }],
+        },
+        artifacts: [
+          {
+            id: "proof.txt",
+            name: "proof.txt",
+            size: 8,
+            mimeType: "text/plain",
+            kind: "text",
+            origin: "intentional",
+            createdAt: "2026-04-02T10:00:00.000Z",
+            updatedAt: "2026-04-02T10:00:00.000Z",
+          },
+        ],
+        queuedMessages: { messages: ["Old queued message"], awaitingPrompt: false },
+      });
+      const { setRow } = stubOmission(() => Response.json(full));
+      render(<SessionDetail sessionId="api-a1" />);
+      await advance();
+      fireEvent.click(screen.getByText("Runtime & Access", { selector: "summary" }));
+      const accessLink = () => screen.queryByRole("link", { name: "Open Web IDE" });
+      expect(accessLink()).toBeInTheDocument();
+
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      setRow(sessionFixture({ slots: { title: "Hidden detail", links: [] } }));
+      await recover("online");
+      expect(document.title).toBe("Hidden detail");
+      expect(accessLink()).toBeInTheDocument();
+      expect(screen.getByText("Old queued message")).toBeInTheDocument();
+
+      setRow(sessionFixture(replacement));
+      await recover("pageshow");
+      expect(accessLink()).not.toBeInTheDocument();
+      expect(Boolean(screen.queryByText("Old queued message"))).toBe(retainDetail);
+      expect(Boolean(screen.queryByText("proof.txt"))).toBe(retainDetail);
+    });
   });
 
   it("removes the favicon link on unmount", async () => {

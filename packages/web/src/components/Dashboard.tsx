@@ -1387,10 +1387,12 @@ export function Dashboard() {
         publishTransitions();
         for (const row of accepted) requestAnswers.observe(row);
         const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
+        const sameInstance = current?.lifecycleInstanceId === result.lifecycleInstanceId;
+        const retainedCatalogs = sameInstance ? current : undefined;
         return {
           ...result,
-          projects: statusOnly ? current?.projects : result.projects,
-          backlog: statusOnly ? current?.backlog : result.backlog,
+          projects: statusOnly ? retainedCatalogs?.projects : result.projects,
+          backlog: statusOnly ? retainedCatalogs?.backlog : result.backlog,
           sessions: accepted.map((row) => requestAnswers.project(row)),
         };
       } finally {
@@ -1451,7 +1453,7 @@ export function Dashboard() {
     });
   }, [tagCatalog]);
   const loading = isPending;
-  const projectsKnown = data !== undefined;
+  const projectsKnown = data?.projects !== undefined;
   const sessionsErrorToastRef = useRef<{ id: number; message: string } | null>(null);
   const { phase: versionSwitchPhase } = useVersionSwitch();
   const { phase: backendPhase } = useBackendConnection();
