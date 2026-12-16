@@ -8,7 +8,12 @@ import {
 } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getBuildId } from "./build-identity.js";
-import { isInputConfirmationUnknown, sendErrorOutcome, withSendOutcome } from "./send-outcome.js";
+import {
+  activeInputReceipt,
+  isInputConfirmationUnknown,
+  sendErrorOutcome,
+  withSendOutcome,
+} from "./send-outcome.js";
 import {
   closeoutDirAt,
   closeoutSettings,
@@ -1762,6 +1767,8 @@ type StartedAgentMessage =
       firstWindowMs?: number;
     };
 
+type DeliveryQueueRemoval = { message: string; committed: boolean };
+
 type AgentMessageOptions = AgentMessageWriteOptions & {
   operation?: RestoreOperationContext;
   skipSubmitAck?: boolean;
@@ -2164,7 +2171,12 @@ function withoutFinalQuestionAnswer(session: SessionRecord, message: string): Se
 function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecord): SessionRecord {
   const { finalQuestionAnswers: targetAnswers, ...base } = target;
   const pending = previous.finalQuestionAnswers;
-  if (pending === undefined && targetAnswers === undefined) return base;
+  const sameOwner =
+    target.id === previous.id &&
+    target.agentLaunchId === previous.agentLaunchId &&
+    sameSessionRuntimeOwner(target, previous);
+  const receipt = sameOwner ? activeInputReceipt(previous) : undefined;
+  if (pending === undefined && targetAnswers === undefined && !receipt) return base;
   const knownBinding = (message: string) =>
     pending?.find((entry) => entry.message === message) ??
     targetAnswers?.find((entry) => entry.message === message);
@@ -2175,10 +2187,6 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
       pending?.some(
         (entry) => entry.message === message && finalQuestionAnswerOwnerMatches(target, entry),
       ) === true);
-  const sameOwner =
-    target.id === previous.id &&
-    target.agentLaunchId === previous.agentLaunchId &&
-    sameSessionRuntimeOwner(target, previous);
   const kept: SessionRecord = {
     ...base,
     ...(pending !== undefined ? { finalQuestionAnswers: pending } : {}),
@@ -2221,6 +2229,14 @@ function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecor
     (targetFinalFailed || !targetFailed || bound(failed.message))
   )
     kept.submitFailedMessage = failed;
+  if (receipt) {
+    kept.submitInputReceipt = receipt;
+    kept.submitUnconfirmedAt = receipt.at;
+    if (typed) kept.queuedMessageTyped = typed;
+    else delete kept.queuedMessageTyped;
+    if (failed) kept.submitFailedMessage = failed;
+    else delete kept.submitFailedMessage;
+  }
 
   const held =
     pending === null
@@ -16376,6 +16392,7 @@ export class SessionService {
   ): SessionRecord {
     const next = { ...record };
     delete next.submitUnconfirmedAt;
+    delete next.submitInputReceipt;
     if (outcome !== "submit_unconfirmed") {
       return next;
     }
@@ -16439,6 +16456,8 @@ export class SessionService {
   ): Promise<SessionRecord> {
     const holdAt = session.submitUnconfirmedAt;
     if (isInputConfirmationUnknown(session)) return session;
+    const receipt = activeInputReceipt(session);
+    const observedReceipt = receipt ? { ...receipt } : undefined;
     const ackOnly = mode === "ack-only";
     const typed = session.queuedMessageTyped;
     const finalAnswer = session.finalQuestionAnswers?.find(
@@ -16462,28 +16481,11 @@ export class SessionService {
     if (!qualifiedObservation && !activityAfterHold && !ceilingReached) {
       return session;
     }
-    if (!typed?.ackBaseline) {
-      if (ackOnly) return session;
-      if (finalAnswer && !ceilingReached) return session;
-      const latest = readSession(this.config.dataDir, session.id);
-      if (!latest || latest.submitUnconfirmedAt !== holdAt) {
-        return latest ?? session;
-      }
-      if (ceilingReached && (finalAnswer || !activityAfterHold)) {
-        return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
-      }
-      return this.confirmSubmitHold(latest, "activity");
-    }
-    const observed = qualifiedObservation ? { ...session } : session;
-    const originalTyped = {
-      ...typed,
-      ackBaseline: qualifiedObservation ? structuredClone(typed.ackBaseline) : typed.ackBaseline,
-    };
+    const observed = qualifiedObservation || observedReceipt ? { ...session } : session;
     const lifecycle = this.lifecycle.snapshot(session.id);
-    const matchesObservation = (latest: SessionRecord | null): boolean => {
+    const matchesOwner = (latest: SessionRecord): boolean => {
       const currentLifecycle = this.lifecycle.snapshot(session.id);
       return (
-        latest !== null &&
         !this.isDeliveryStopped() &&
         latest.status === "running" &&
         observed.status === "running" &&
@@ -16491,16 +16493,45 @@ export class SessionService {
         latest.workspaceId === observed.workspaceId &&
         latest.deskId === observed.deskId &&
         latest.agentLaunchId === observed.agentLaunchId &&
-        latest.submitUnconfirmedAt === holdAt &&
-        latest.queuedMessageTyped?.typedAt === originalTyped.typedAt &&
-        latest.queuedMessageTyped.message === originalTyped.message &&
-        isDeepStrictEqual(latest.queuedMessageTyped.ackBaseline, originalTyped.ackBaseline) &&
         currentLifecycle.instanceId === lifecycle.instanceId &&
         currentLifecycle.revision === lifecycle.revision &&
         currentLifecycle.operation === lifecycle.operation &&
         currentLifecycle.operation?.phase !== "pending"
       );
     };
+    if (!typed?.ackBaseline) {
+      if (ackOnly) return session;
+      if ((finalAnswer || activeInputReceipt(session)) && !ceilingReached) return session;
+      const latest = readSession(this.config.dataDir, session.id);
+      if (!latest || latest.submitUnconfirmedAt !== holdAt) {
+        return latest ?? session;
+      }
+      if (isInputConfirmationUnknown(latest)) return latest;
+      if (
+        !isDeepStrictEqual(activeInputReceipt(latest), observedReceipt) ||
+        (observedReceipt &&
+          (!matchesOwner(latest) || !isDeepStrictEqual(latest.queuedMessageTyped, typed)))
+      )
+        return latest;
+      if (ceilingReached && (finalAnswer || activeInputReceipt(latest) || !activityAfterHold)) {
+        return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
+      }
+      return this.confirmSubmitHold(latest, "activity");
+    }
+    const originalTyped = {
+      ...typed,
+      ackBaseline:
+        qualifiedObservation || observedReceipt
+          ? structuredClone(typed.ackBaseline)
+          : typed.ackBaseline,
+    };
+    const matchesObservation = (latest: SessionRecord | null): boolean =>
+      latest !== null &&
+      matchesOwner(latest) &&
+      latest.submitUnconfirmedAt === holdAt &&
+      latest.queuedMessageTyped?.typedAt === originalTyped.typedAt &&
+      latest.queuedMessageTyped.message === originalTyped.message &&
+      isDeepStrictEqual(latest.queuedMessageTyped.ackBaseline, originalTyped.ackBaseline);
     if (
       qualifiedObservation &&
       (session.agent !== "codex" ||
@@ -16543,8 +16574,10 @@ export class SessionService {
     if (
       !latest ||
       latest.submitUnconfirmedAt !== holdAt ||
+      isInputConfirmationUnknown(latest) ||
       latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
-      ((qualifiedObservation || finalAnswer) && !matchesObservation(latest)) ||
+      ((qualifiedObservation || finalAnswer || observedReceipt) && !matchesObservation(latest)) ||
+      !isDeepStrictEqual(activeInputReceipt(latest), observedReceipt) ||
       (finalAnswer && !finalQuestionAnswerMatches(latest, finalAnswer))
     ) {
       return latest ?? session;
@@ -16573,12 +16606,14 @@ export class SessionService {
       (entry) => entry.message === latest.queuedMessageTyped?.message,
     );
     if (
+      isInputConfirmationUnknown(latest) ||
       latest.finalQuestionAnswers === null ||
       (finalAnswer && (evidence !== "ack" || !finalQuestionAnswerMatches(latest, finalAnswer)))
     )
       return latest;
     const {
       submitUnconfirmedAt: _confirmed,
+      submitInputReceipt: _inputReceipt,
       queuedMessageTyped: typed,
       submitRequeuedMessage: requeued,
       ...base
@@ -16591,7 +16626,7 @@ export class SessionService {
           ? { submitRequeuedMessage: requeued }
           : {}),
       },
-      evidence === "ack" && typed ? typed.message : null,
+      evidence === "ack" && typed && !activeInputReceipt(latest) ? typed.message : null,
     );
     const accepted = finalAnswer
       ? withoutFinalQuestionAnswer(confirmed, finalAnswer.message)
@@ -16619,6 +16654,7 @@ export class SessionService {
   ): SessionRecord {
     const {
       submitUnconfirmedAt: _held,
+      submitInputReceipt: _inputReceipt,
       queuedMessageTyped: _typed,
       submitRequeuedMessage: requeued,
       ...base
@@ -16652,6 +16688,7 @@ export class SessionService {
       return latest;
     const {
       submitUnconfirmedAt: _held,
+      submitInputReceipt: _inputReceipt,
       queuedMessageTyped: _typed,
       submitRequeuedMessage: requeued,
       ...base
@@ -20076,6 +20113,7 @@ export class SessionService {
       const project = this.getProject(current.project);
       let launched: SessionRecord = { ...current, status: "running", updatedAt: nowIso() };
       delete launched.submitUnconfirmedAt;
+      delete launched.submitInputReceipt;
       delete launched.error;
       delete launched.errorSource;
       this.assertSpawnNotKilled(launched.id);
@@ -21701,15 +21739,16 @@ export class SessionService {
       if (!session) {
         throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
       }
+      const receipt = activeInputReceipt(session);
       const failed = session.submitFailedMessage;
-      if (!failed) {
-        throw new LaunchPromptPendingError(`No failed prompt for ${sessionId}`);
-      }
-      if (isInputConfirmationUnknown(session))
+      if (isInputConfirmationUnknown(session) || (receipt && failed?.message === receipt.message))
         throw new LaunchPromptPendingError(
           `Delivery is unconfirmed for ${sessionId}; inspect the session before resolving it`,
           session.submitUnconfirmedAt,
         );
+      if (!failed) {
+        throw new LaunchPromptPendingError(`No failed prompt for ${sessionId}`);
+      }
       const { submitFailedMessage: _resolved, submitRequeuedMessage: requeued, ...base } = session;
       const kept: SessionRecord =
         requeued !== undefined && requeued !== failed.message
@@ -21731,7 +21770,7 @@ export class SessionService {
       const record = withQueuedMessages(
         { ...kept, updatedAt: nowIso() },
         [failed.message, ...removeFirstOccurrence(queuedMessages(session), failed.message)],
-        false,
+        receipt !== undefined,
       );
       writeSession(this.config.dataDir, record);
       this.logEvent("session.message.requeued", {
@@ -21771,6 +21810,7 @@ export class SessionService {
         return {
           session,
           stamp: this.lifecycleStamp(session),
+          revision: this.lifecycle.snapshot(sessionId).revision,
           generation: await this.capturePaneGeneration(session),
         };
       });
@@ -21792,10 +21832,27 @@ export class SessionService {
           ) {
             throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           }
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (latest && isInputConfirmationUnknown(latest))
+            throw new LaunchPromptPendingError(
+              `Delivery is unconfirmed for ${sessionId}; inspect the session before submitting input`,
+              latest.submitUnconfirmedAt,
+            );
+          if (
+            !latest ||
+            latest.submitUnconfirmedAt !== prepared.session.submitUnconfirmedAt ||
+            !isDeepStrictEqual(activeInputReceipt(latest), activeInputReceipt(prepared.session)) ||
+            !isDeepStrictEqual(latest.queuedMessageTyped, prepared.session.queuedMessageTyped) ||
+            !this.lifecycleStateMatches(latest, prepared.stamp) ||
+            !sameSessionRuntimeOwner(latest, prepared.session) ||
+            latest.agentLaunchId !== prepared.session.agentLaunchId ||
+            this.lifecycle.snapshot(sessionId).revision !== prepared.revision
+          )
+            throw new Error(`Session ${sessionId} changed before pending prompt submission`);
           const writeStartedAt = Date.now();
-          await sendSubmitKeyToTmux(current.tmuxSession);
-          this.recordPaneWrite(current, writeStartedAt);
-          return current;
+          await sendSubmitKeyToTmux(latest.tmuxSession);
+          this.recordPaneWrite(latest, writeStartedAt);
+          return latest;
         },
       );
       this.logEvent("session.spawn.launch_submitted", {
@@ -22228,6 +22285,11 @@ export class SessionService {
       const classified = await this.classifySessionRecord(current);
       const held = classified.session;
       if (submitPending(held)) {
+        if (isInputConfirmationUnknown(held))
+          throw new LaunchPromptPendingError(
+            `Delivery is unconfirmed for ${sessionId}; inspect the session before sending again`,
+            held.submitUnconfirmedAt,
+          );
         const typedHold = held.queuedMessageTyped?.typedAt === held.submitUnconfirmedAt;
         const overdueMinutes =
           classified.state === "needs_input"
@@ -22301,8 +22363,9 @@ export class SessionService {
     typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null,
     recovered: SubmitAckTimeoutError | null,
     allowWrite?: () => boolean,
-    inputFence?: { at: string; revision: number },
+    inputFence?: { revision: number },
     finalAnswerAcknowledged = false,
+    queueRemoval?: DeliveryQueueRemoval,
   ): Promise<SessionRecord | null> {
     return this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
       if (allowWrite?.() === false) return null;
@@ -22344,10 +22407,6 @@ export class SessionService {
         return latest;
       }
 
-      const remaining =
-        prepared.intent.kind === "queued-flush"
-          ? this.queueWithoutFlushed(latest, message)
-          : queuedMessages(latest);
       const { queuedMessageTyped: persistedTyped, ...withoutTyped } = latest;
       const ownsTyped =
         typed !== null &&
@@ -22359,24 +22418,27 @@ export class SessionService {
           this.lifecycle.snapshot(prepared.session.id).revision === inputFence.revision) &&
         persistedTyped?.message === typedMessage &&
         persistedTyped.typedAt === typed.typedAt &&
-        (!finalAnswer || isDeepStrictEqual(persistedTyped, typed));
+        ((!finalAnswer && !inputFence) || isDeepStrictEqual(persistedTyped, typed));
       if (finalAnswer && typed && !ownsTyped) return null;
       const finalAnswerUnconfirmed = finalAnswer && !finalAnswerAcknowledged;
       const typedFresh = ownsTyped && !finalAnswerUnconfirmed ? withoutTyped : latest;
+      const receipt = activeInputReceipt(latest);
       const ownsFence =
         inputFence !== undefined &&
-        this.lifecycle.snapshot(prepared.session.id).revision === inputFence.revision &&
-        generationMatches &&
-        lifecycleMatches &&
-        sameSessionRuntimeOwner(latest, prepared.session) &&
-        latest.agentLaunchId === prepared.session.agentLaunchId &&
-        ((latest.submitUnconfirmedAt === inputFence.at &&
-          latest.submitFailedMessage?.message === typedMessage &&
-          latest.submitFailedMessage.at === inputFence.at &&
-          latest.queuedMessageTyped === undefined) ||
-          (ownsTyped && latest.submitUnconfirmedAt === typed.typedAt));
-      const { submitUnconfirmedAt: _fence, ...withoutFence } = typedFresh;
-      const fresh = ownsFence && !finalAnswerUnconfirmed ? withoutFence : typedFresh;
+        ownsTyped &&
+        receipt?.at === typed.typedAt &&
+        receipt.message === typedMessage;
+      if (inputFence && !ownsFence) return finalAnswer ? null : latest;
+      const holding =
+        (recovered !== null || finalAnswerUnconfirmed) &&
+        ownsTyped &&
+        unconfirmedSubmitHolds(typedMessage);
+      const {
+        submitUnconfirmedAt: _fence,
+        submitInputReceipt: _receipt,
+        ...withoutFence
+      } = typedFresh;
+      const fresh = ownsFence && !holding ? withoutFence : typedFresh;
       const base =
         generationMatches && lifecycleMatches
           ? { ...fresh, status: "running" as const, updatedAt: nowIso() }
@@ -22386,38 +22448,52 @@ export class SessionService {
         requeued !== undefined && (recovered || requeued !== typedMessage)
           ? { ...acked, submitRequeuedMessage: requeued }
           : acked,
-        recovered || finalAnswerUnconfirmed ? null : typedMessage,
+        holding || inputFence ? null : typedMessage,
       );
       const kept =
         finalAnswer && finalAnswerAcknowledged
           ? withoutFinalQuestionAnswer(keptWithBinding, message)
           : keptWithBinding;
-      const delivered = withQueuedMessages(
-        kept,
-        remaining,
-        latest.queuedMessages?.awaitingPrompt ?? false,
-      );
-      const updated =
-        (recovered || finalAnswerUnconfirmed) &&
-        typed &&
-        generationMatches &&
-        lifecycleMatches &&
-        unconfirmedSubmitHolds(typedMessage)
-          ? this.withSubmitUnconfirmed(delivered, typed)
-          : delivered;
-      writeSession(this.config.dataDir, updated);
+      const updated = holding ? this.withSubmitUnconfirmed(kept, typed) : kept;
+      const written = this.writeDeliveryRecord(latest, updated, queueRemoval);
       this.stateCache.delete(prepared.session.id);
-      return updated;
+      return written;
     });
   }
 
-  // The queue a flush persists. A flushed head ends its trigger-batch hold
-  // clock here, at the one subtraction both the success commit and the
-  // unconfirmed-submit path write, so the same text queued again starts anew.
-  private queueWithoutFlushed(session: SessionRecord, message: string): string[] {
-    const queue = queuedMessages(session);
-    if (queue[0] === message) this.triggerBatchHeadYield.delete(session.id);
-    return removeFirstOccurrence(queue, message);
+  private writeDeliveryRecord(
+    current: SessionRecord,
+    updated: SessionRecord,
+    queueRemoval?: DeliveryQueueRemoval,
+  ): SessionRecord {
+    const queue = queuedMessages(current);
+    if (!queueRemoval || queueRemoval.committed || !queue.includes(queueRemoval.message)) {
+      writeSession(this.config.dataDir, updated);
+      return updated;
+    }
+    const oldClock =
+      queue[0] === queueRemoval.message ? this.triggerBatchHeadYield.get(current.id) : undefined;
+    const record = withQueuedMessages(
+      updated,
+      removeFirstOccurrence(queue, queueRemoval.message),
+      updated.queuedMessages?.awaitingPrompt ?? false,
+    );
+    const commitRemoval = () => {
+      queueRemoval.committed = true;
+      if (
+        oldClock?.head === queueRemoval.message &&
+        this.triggerBatchHeadYield.get(current.id) === oldClock
+      )
+        this.triggerBatchHeadYield.delete(current.id);
+    };
+    try {
+      writeSession(this.config.dataDir, record);
+    } catch (error) {
+      if (consumeCommittedSessionWrite(error, this.config.dataDir, record)) commitRemoval();
+      throw error;
+    }
+    commitRemoval();
+    return record;
   }
 
   private async runDeliveryTransaction(
@@ -22793,7 +22869,15 @@ export class SessionService {
           }
           if (options?.allowDelivery?.() === false) return false;
           const latest = readSession(this.config.dataDir, sessionId);
-          if (!latest || !ownsPreparedInput(latest)) return false;
+          if (!latest || !ownsPreparedInput(latest) || isInputConfirmationUnknown(latest))
+            return false;
+          if (
+            pane.fence &&
+            (this.lifecycle.snapshot(sessionId).revision !== pane.fence.revision ||
+              !pane.typed ||
+              !ownsPlacedInput(latest, pane.typed))
+          )
+            return false;
           if (intent.kind === "direct") assertUnboundDirectDelivery(latest, message);
           if (!retireTaskRevision(latest)) return false;
           options?.observeDelivery?.("input-started");
@@ -22802,6 +22886,8 @@ export class SessionService {
         });
       let recovered: SubmitAckTimeoutError | null = null;
       let interrupted = false;
+      const queueRemoval: DeliveryQueueRemoval | undefined =
+        intent.kind !== "direct" ? { message, committed: false } : undefined;
       const pane: {
         typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
         written: boolean;
@@ -22810,7 +22896,6 @@ export class SessionService {
         fence?: {
           at: string;
           revision: number;
-          failed: NonNullable<SessionRecord["submitFailedMessage"]>;
           retained: boolean;
         };
       } = { typed: null, written: false, inputStarted: false, acknowledged: false };
@@ -22820,15 +22905,25 @@ export class SessionService {
       ) =>
         current.queuedMessageTyped?.typedAt === typed.typedAt &&
         current.queuedMessageTyped.message === typedMessage &&
-        (!finalAnswer || isDeepStrictEqual(current.queuedMessageTyped, typed));
+        ((!finalAnswer && !pane.fence) || isDeepStrictEqual(current.queuedMessageTyped, typed));
+      const ownsPlacedInput = (
+        current: SessionRecord,
+        typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
+      ) => {
+        const receipt = activeInputReceipt(current);
+        return (
+          ownsTypedInput(current, typed) &&
+          (!pane.fence || (receipt?.at === typed.typedAt && receipt.message === typedMessage))
+        );
+      };
       const ownsInputFence = (current: SessionRecord) => {
         const fence = pane.fence;
+        const receipt = activeInputReceipt(current);
         return (
           !fence ||
           (this.lifecycle.snapshot(sessionId).revision === fence.revision &&
-            current.submitUnconfirmedAt === fence.at &&
-            current.submitFailedMessage?.message === fence.failed.message &&
-            current.submitFailedMessage.at === fence.failed.at)
+            receipt?.at === fence.at &&
+            receipt.message === typedMessage)
         );
       };
       try {
@@ -22861,23 +22956,21 @@ export class SessionService {
               options?.observeSendOutcome?.({ kind: "unknown" });
               return;
             }
-            writeSession(
-              this.config.dataDir,
+            const placed = this.withSubmitUnconfirmed(latest, typed);
+            this.writeDeliveryRecord(
+              latest,
               withQueuedMessages(
                 {
-                  ...withoutFailedSubmit(latest, typedMessage),
+                  ...placed,
                   status: "running",
                   updatedAt: typed.typedAt,
-                  ...(pane.fence !== undefined ? { submitUnconfirmedAt: typed.typedAt } : {}),
-                  queuedMessageTyped: typed,
                 },
-                intent.kind === "queued-flush"
-                  ? this.queueWithoutFlushed(latest, message)
-                  : intent.kind === "queued-drain" || pane.fence?.retained
-                    ? removeFirstOccurrence(queuedMessages(latest), message)
-                    : queuedMessages(latest),
+                pane.fence?.retained
+                  ? removeFirstOccurrence(queuedMessages(latest), message)
+                  : queuedMessages(latest),
                 true,
               ),
+              queueRemoval,
             );
             if (intent.kind !== "queued-drain") return;
             this.queuedDeliveryTyped.add(sessionId);
@@ -22897,6 +22990,8 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !ownsPreparedInput(latest) || !ownsInputFence(latest)) return false;
+              if (!pane.fence && (activeInputReceipt(latest) || isInputConfirmationUnknown(latest)))
+                return false;
               if (intent.kind === "direct") assertUnboundDirectDelivery(latest, message);
               if (finalAnswer && !pane.fence) {
                 const queue = queuedMessages(latest);
@@ -22917,33 +23012,29 @@ export class SessionService {
                 if (!pending || !ownsPreparedInput(pending)) return false;
                 const at = nowIso();
                 const revision = this.lifecycle.snapshot(sessionId).revision;
-                const failed = pending.submitFailedMessage ?? { message: typedMessage, at };
-                const retained = failed.message !== typedMessage;
+                const failed = pending.submitFailedMessage;
+                const queue = queuedMessages(pending);
+                const retained = failed !== undefined && failed.message !== typedMessage;
                 const inserted =
                   retained &&
                   intent.kind === "direct" &&
-                  !queuedMessages(pending).some((entry) => queuedEntryCarries(entry, message));
+                  !queue.some((entry) => queuedEntryCarries(entry, message));
                 // Commit uncertainty before native mutation. A failed commit
                 // prevents input; no typed marker exists until onPaneWritten.
-                writeSession(
-                  this.config.dataDir,
+                this.writeDeliveryRecord(
+                  pending,
                   withQueuedMessages(
                     {
                       ...pending,
                       submitUnconfirmedAt: at,
-                      submitFailedMessage: failed,
+                      submitInputReceipt: { message: typedMessage, at },
                     },
-                    retained
-                      ? inserted
-                        ? [message, ...queuedMessages(pending)]
-                        : queuedMessages(pending)
-                      : intent.kind === "direct"
-                        ? queuedMessages(pending)
-                        : removeFirstOccurrence(queuedMessages(pending), message),
+                    inserted ? [message, ...queue] : queue,
                     true,
                   ),
+                  retained ? undefined : queueRemoval,
                 );
-                pane.fence = { at, revision, failed, retained: inserted };
+                pane.fence = { at, revision, retained: inserted };
               }
               pane.inputStarted = true;
               options?.observeSendOutcome?.({ kind: "unknown" });
@@ -22961,7 +23052,8 @@ export class SessionService {
                     current &&
                     this.lifecycle.snapshot(sessionId).revision === deliveryRevision &&
                     ownsPreparedInput(current) &&
-                    (!finalAnswer || (pane.typed !== null && ownsTypedInput(current, pane.typed)))
+                    (options?.sensitive ||
+                      (pane.typed !== null && ownsPlacedInput(current, pane.typed)))
                   ) {
                     pane.acknowledged = true;
                     options?.observeSendOutcome?.({ kind: "sent", interrupted, confirmed: true });
@@ -23001,17 +23093,18 @@ export class SessionService {
                 !latest ||
                 this.lifecycle.snapshot(sessionId).revision !== deliveryRevision ||
                 !ownsPreparedInput(latest) ||
-                ((intent.kind === "queued-drain" || finalAnswer) && !ownsTypedInput(latest, typed))
+                (!ownsPlacedInput(latest, typed) && !ownsInputFence(latest)) ||
+                ((intent.kind === "queued-drain" || finalAnswer) && !ownsPlacedInput(latest, typed))
               ) {
                 return;
               }
-              const remaining =
-                intent.kind === "queued-flush"
-                  ? this.queueWithoutFlushed(latest, message)
-                  : queuedMessages(latest);
-              writeSession(
-                this.config.dataDir,
-                this.withSubmitUnconfirmed(withQueuedMessages(latest, remaining, true), typed),
+              this.writeDeliveryRecord(
+                latest,
+                this.withSubmitUnconfirmed(
+                  withQueuedMessages(latest, queuedMessages(latest), true),
+                  typed,
+                ),
+                queueRemoval,
               );
               this.stateCache.delete(sessionId);
             });
@@ -23043,6 +23136,7 @@ export class SessionService {
           : options?.allowDelivery,
         pane.fence,
         pane.acknowledged,
+        queueRemoval,
       );
       return {
         record,
@@ -23079,7 +23173,15 @@ export class SessionService {
       message: `Sent a message to ${record.id} the agent has not confirmed; queued messages hold until the agent acks it`,
       details: { agent: record.agent },
     });
-    return { ...record, submitUnconfirmedAt: typed.typedAt, queuedMessageTyped: typed };
+    const receipt = activeInputReceipt(record);
+    return {
+      ...record,
+      submitUnconfirmedAt: typed.typedAt,
+      queuedMessageTyped: typed,
+      ...(receipt?.message === typed.message
+        ? { submitInputReceipt: { message: typed.message, at: typed.typedAt } }
+        : {}),
+    };
   }
 
   // Queue head, held for the prompt, on a fresh queue read: the next runner
@@ -26734,6 +26836,7 @@ export class SessionService {
     else delete record.slots;
     delete record.retainInList;
     delete record.submitUnconfirmedAt;
+    delete record.submitInputReceipt;
     delete record.queuedMessageTyped;
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
@@ -27779,6 +27882,7 @@ export class SessionService {
       error: _ignoredError,
       errorSource: _ignoredErrorSource,
       submitUnconfirmedAt: _replacedLaunch,
+      submitInputReceipt: _replacedInputReceipt,
       queuedMessageTyped: _replacedTyped,
       submitRequeuedMessage: _replacedRequeue,
       submitFailedMessage: _replacedFailure,
@@ -28617,6 +28721,7 @@ export class SessionService {
           );
           delete recovered.stopReason;
           delete recovered.submitUnconfirmedAt;
+          delete recovered.submitInputReceipt;
           delete recovered.queuedMessageTyped;
           delete recovered.submitRequeuedMessage;
           delete recovered.submitFailedMessage;
@@ -28745,6 +28850,7 @@ export class SessionService {
       operation?.assertActive();
       delete restored.stopReason;
       delete restored.submitUnconfirmedAt;
+      delete restored.submitInputReceipt;
       delete restored.queuedMessageTyped;
       delete restored.submitRequeuedMessage;
       delete restored.submitFailedMessage;
@@ -30725,7 +30831,6 @@ export class SessionService {
         // A delivery that actually landed clears any dedup so a LATER
         // failure (a new problem, not a repeat) logs fresh.
         this.queuedMessageDeliveryLastFailure.delete(sessionId);
-        this.triggerBatchHeadYield.delete(sessionId);
         return true;
       } catch (error) {
         // Wraps the whole attempt, not just the pane write: ensureSessionReadyForSend
@@ -32374,10 +32479,13 @@ export class SessionService {
           const owns = (record: SessionRecord | null): record is SessionRecord =>
             Boolean(
               record &&
-              sameSessionRuntimeOwner(record, {
-                ...currentSubscriber,
-                agentSessionId: currentSubscriber.agentSessionId ?? record.agentSessionId,
-              }) &&
+              sameSessionRuntimeOwner(
+                record,
+                currentSubscriber.agentSessionId === undefined &&
+                  record.agentSessionId !== undefined
+                  ? { ...currentSubscriber, agentSessionId: record.agentSessionId }
+                  : currentSubscriber,
+              ) &&
               record.agentLaunchId === currentSubscriber.agentLaunchId &&
               this.lifecycle.snapshot(subscriberId).revision === revision,
             );
@@ -34419,6 +34527,7 @@ export class SessionService {
     const {
       queuedMessages: _queuedMessages,
       finalQuestionAnswers: _finalQuestionAnswers,
+      submitInputReceipt: _submitInputReceipt,
       pipeline: _pipeline,
       sidecarNames: _sidecarNames,
       sidecarPorts: _sidecarPorts,
@@ -34961,6 +35070,7 @@ export class SessionService {
       // The record's queue state is internal; the view carries queuedMessagesView.
       queuedMessages: _queuedMessages,
       finalQuestionAnswers: _finalQuestionAnswers,
+      submitInputReceipt: _submitInputReceipt,
       errorSource: _errorSource,
       pr: _recordPr,
       prAlertTransfer: _prAlertTransfer,

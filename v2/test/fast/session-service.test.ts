@@ -18467,6 +18467,106 @@ describe("SessionService", () => {
       }
     });
 
+    it.each([false, true])(
+      "flush removes exactly one equal head and protects a new clock (%s)",
+      async (replaceClock) => {
+        mockClaudeJsonlState("waiting");
+        const service = await createDisposedSessionService();
+        const record = runningSession({
+          queuedMessages: { messages: ["A", "A"], awaitingPrompt: false },
+        });
+        const sessions = createSessionStore(record);
+        const internals = sessionServiceInternals(service);
+        vi.spyOn(
+          service as unknown as { scheduleDeliveryRunner(id: string): void },
+          "scheduleDeliveryRunner",
+        ).mockImplementation(() => {});
+        const oldClock = { head: "A", since: Date.now() };
+        const nextClock = { head: "A", since: oldClock.since + 1 };
+        internals.triggerBatchHeadYield.set(record.id, oldClock);
+        createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+        vi.spyOn(internals, "waitForSubmitAck").mockImplementationOnce(async () => {
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["A"]);
+          expect(internals.triggerBatchHeadYield.has(record.id)).toBe(false);
+          if (replaceClock) internals.triggerBatchHeadYield.set(record.id, nextClock);
+          return { found: true, lastScannedFile: null };
+        });
+        await service.flushQueuedMessage(record.id, "A");
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["A"]);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["A"]);
+        expect(internals.triggerBatchHeadYield.get(record.id)).toBe(
+          replaceClock ? nextClock : undefined,
+        );
+      },
+    );
+
+    it("keeps the next equal drain entry and its clock after a placed input's ack fails", async () => {
+      mockClaudeJsonlState("waiting");
+      const service = await createDisposedSessionService();
+      const record = runningSession({
+        queuedMessages: { messages: ["A", "A"], awaitingPrompt: false },
+      });
+      const sessions = createSessionStore(record);
+      const internals = sessionServiceInternals(service);
+      const oldClock = { head: "A", since: Date.now() - 120_000 };
+      const nextClock = { head: "A", since: Date.now() };
+      internals.triggerBatchHeadYield.set(record.id, oldClock);
+      internals.triggerBatchYieldSince.set(record.id, new Map([["w1", oldClock.since]]));
+      pendingTriggerSendWorkIdsMock.mockReturnValue(["w1"]);
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      const ack = vi.spyOn(internals, "waitForSubmitAck").mockImplementationOnce(async () => {
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["A"]);
+        expect(internals.triggerBatchHeadYield.has(record.id)).toBe(false);
+        internals.triggerBatchHeadYield.set(record.id, nextClock);
+        throw new Error("ack fault after placement");
+      });
+      expect(await internals.tryDeliverQueuedMessage(record.id)).toBe(true);
+      expect(ack).toHaveBeenCalledOnce();
+      expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["A"]);
+      expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["A"]);
+      expect(internals.triggerBatchHeadYield.get(record.id)).toBe(nextClock);
+    });
+
+    it.each(["pre-commit", "post-commit", "replacement"] as const)(
+      "flush uses exact write proof before releasing a held head clock (%s)",
+      async (stage) => {
+        mockClaudeJsonlState("waiting");
+        const service = await createDisposedSessionService();
+        const record = runningSession({
+          queuedMessages: { messages: ["A", "B"], awaitingPrompt: false },
+        });
+        const actual = sessionMetadataModule();
+        actual.writeSession(TEST_DATA_DIR, record);
+        readSessionMock.mockImplementation(actual.readSession);
+        const clocks = sessionServiceInternals(service).triggerBatchHeadYield;
+        const oldClock = { head: "A", since: Date.now() };
+        const nextClock = { head: "B", since: oldClock.since + 1 };
+        clocks.set(record.id, oldClock);
+        const failure = new Error("owned queue write failed");
+        writeSessionMock.mockImplementation((dir, updated) => {
+          if (stage === "pre-commit" && updated.submitInputReceipt) throw failure;
+          actual.writeSession(dir, updated);
+        });
+        const unregister = actual.observeSessionWrites(TEST_DATA_DIR, (updated) => {
+          if (!updated.submitInputReceipt) return;
+          if (stage === "replacement") clocks.set(record.id, nextClock);
+          throw failure;
+        });
+        try {
+          await expect(service.flushQueuedMessage(record.id, "A")).rejects.toBe(failure);
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(actual.readSession(TEST_DATA_DIR, record.id)?.queuedMessages?.messages).toEqual(
+            stage === "pre-commit" ? ["A", "B"] : ["B"],
+          );
+          expect(clocks.get(record.id)).toBe(
+            stage === "pre-commit" ? oldClock : stage === "replacement" ? nextClock : undefined,
+          );
+        } finally {
+          unregister();
+        }
+      },
+    );
+
     it("prunes trigger batch hold state for retired sessions and keeps live ones", async () => {
       const service = await createDisposedSessionService();
       const internals = sessionServiceInternals(service);
@@ -22264,7 +22364,11 @@ describe("SessionService", () => {
       const persisted = sessions.get("api-1");
       expect(persisted?.queuedMessages?.messages ?? []).toEqual([]);
       expect(persisted?.submitUnconfirmedAt).toBeDefined();
-      expect(persisted?.submitFailedMessage?.message).toBe("never auto replay");
+      expect(persisted?.submitFailedMessage).toBeUndefined();
+      expect(persisted?.submitInputReceipt).toEqual({
+        message: "never auto replay",
+        at: persisted?.submitUnconfirmedAt,
+      });
       expect(persisted?.queuedMessageTyped).toBeUndefined();
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       service.dispose();
@@ -22301,6 +22405,10 @@ describe("SessionService", () => {
           "current uncertain prompt",
         ]);
         expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeDefined();
+        expect(sessions.get("api-1")?.submitInputReceipt).toEqual({
+          message: "current uncertain prompt",
+          at: sessions.get("api-1")?.submitUnconfirmedAt,
+        });
         expect(sessions.get("api-1")?.queuedMessageTyped).toBeUndefined();
         await service.get("api-1");
         await vi.advanceTimersByTimeAsync(10_000);
@@ -22373,6 +22481,244 @@ describe("SessionService", () => {
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each(["retired", "replaced"] as const)(
+      "send outcome sends no retry Enter once an ack-miss hold was %s",
+      async (state) => {
+        mockClaudeJsonlState("waiting");
+        const sessions = createSessionStore(runningSession({ agentLaunchId: "same-launch" }));
+        const service = await createDisposedSessionService();
+        agentEarlySubmitResendAllowedMock.mockResolvedValue(true);
+        createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+        let successor: SessionRecord | undefined;
+        vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementationOnce(
+          async () => {
+            const current = requireFixtureValue(sessions.get("api-1"));
+            const {
+              submitUnconfirmedAt: at,
+              submitInputReceipt: _receipt,
+              queuedMessageTyped: _typed,
+              ...base
+            } = current;
+            if (at === undefined) throw new Error("Missing the placed hold");
+            successor =
+              state === "retired"
+                ? base
+                : {
+                    ...base,
+                    submitUnconfirmedAt: at,
+                    submitInputReceipt: { message: "successor", at },
+                    queuedMessageTyped: { message: "successor", typedAt: at },
+                  };
+            sessions.set(current.id, successor);
+            return { found: false, lastScannedFile: null };
+          },
+        );
+        await expect(service.send("api-1", { message: "original", queue: false })).rejects.toThrow(
+          "changed during message delivery",
+        );
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["original"]);
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        expect(sessions.get("api-1")).toEqual(successor);
+      },
+    );
+
+    it("send outcome keeps an identical older failure through placement and exact ack", async () => {
+      mockClaudeJsonlState("waiting");
+      const message = "same failed text";
+      const failed = { message, at: "2026-03-18T09:00:00.000Z" };
+      const sessions = createSessionStore(runningSession({ submitFailedMessage: failed }));
+      const service = await createDisposedSessionService();
+      createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementationOnce(
+        async () => {
+          const placed = sessions.get("api-1");
+          expect(placed?.submitFailedMessage).toEqual(failed);
+          expect(placed?.submitInputReceipt).toEqual({
+            message,
+            at: placed?.queuedMessageTyped?.typedAt,
+          });
+          return { found: true, lastScannedFile: null };
+        },
+      );
+      const view = await service.send("api-1", { message, queue: false });
+      expect(view.sendOutcome).toEqual({ kind: "sent", interrupted: false, confirmed: true });
+      expect(view.submitFailedMessage).toEqual(failed);
+      expect(sessions.get("api-1")?.submitInputReceipt).toBeUndefined();
+      expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
+    });
+
+    it.each(["ack scan", "hold ceiling"] as const)(
+      "send outcome preserves the same-time successor typed receipt at the %s",
+      async (boundary) => {
+        mockClaudeJsonlState("waiting");
+        const at = new Date(Date.now() - 35 * 60_000).toISOString();
+        const ackBaseline = { agent: "claude" as const, file: "/test-turn.jsonl", size: 0 };
+        const record = runningSession({
+          agentLaunchId: "same-launch",
+          submitUnconfirmedAt: at,
+          submitInputReceipt: { message: "old input", at },
+          queuedMessageTyped: {
+            message: "old input",
+            typedAt: at,
+            ...(boundary === "ack scan" ? { ackBaseline } : {}),
+          },
+        });
+        const successor = {
+          ...record,
+          submitInputReceipt: { message: "successor input", at },
+          queuedMessageTyped: { message: "successor input", typedAt: at, ackBaseline },
+        };
+        const sessions = createSessionStore(record);
+        const service = await createDisposedSessionService();
+        const scan = vi.fn(async () => {
+          sessions.set(record.id, successor);
+          return { found: true, lastScannedFile: null };
+        });
+        resumeAgentSubmitAckBindingMock.mockResolvedValueOnce({ baseline: ackBaseline, scan });
+        if (boundary === "hold ceiling") sessions.set(record.id, successor);
+        const internals = service as unknown as {
+          settleSubmitHold(
+            record: SessionRecord,
+            state: "waiting",
+            activity: Date,
+          ): Promise<SessionRecord>;
+        };
+        await internals.settleSubmitHold(record, "waiting", new Date());
+        if (boundary === "ack scan") expect(scan).toHaveBeenCalledWith("old input");
+        else expect(scan).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)).toEqual(successor);
+      },
+    );
+
+    it.each(["retry", "dismiss"] as const)(
+      "send outcome lets %s affect only distinct history during a placed hold",
+      async (action) => {
+        mockClaudeJsonlState("waiting");
+        const at = new Date().toISOString();
+        const receipt = { message: "current input", at };
+        const typed = { message: receipt.message, typedAt: at };
+        const session = runningSession({
+          agentLaunchId: "launch",
+          submitUnconfirmedAt: at,
+          submitInputReceipt: receipt,
+          queuedMessageTyped: typed,
+          submitFailedMessage: { message: receipt.message, at: new Date(0).toISOString() },
+          queuedMessages: { messages: ["later"], awaitingPrompt: true },
+        });
+        const finalQuestionAnswers = ["older history", receipt.message].map(
+          (message, revision) => ({
+            message,
+            requestId: `request-${revision}`,
+            revision,
+            owner: {
+              id: session.id,
+              agent: session.agent,
+              agentLaunchId: "launch",
+              workspaceId: session.id,
+              tmuxSession: session.tmuxSession,
+              launchCommand: session.launchCommand,
+              worktreePath: session.worktreePath,
+              project: session.project,
+            },
+          }),
+        );
+        const record = { ...session, finalQuestionAnswers };
+        const sessions = createSessionStore(record);
+        const service = await createDisposedSessionService();
+        await expect(service.resolveSubmitFailure(record.id, action)).rejects.toThrow(
+          "inspect the session",
+        );
+        expect(sessions.get(record.id)).toEqual(record);
+        sessions.set(record.id, {
+          ...record,
+          submitFailedMessage: { message: "older history", at: new Date(0).toISOString() },
+        });
+        await service.resolveSubmitFailure(record.id, action);
+        expect(sessions.get(record.id)).toMatchObject({
+          submitUnconfirmedAt: at,
+          submitInputReceipt: receipt,
+          queuedMessageTyped: typed,
+          finalQuestionAnswers:
+            action === "retry" ? finalQuestionAnswers : finalQuestionAnswers.slice(1),
+          queuedMessages: {
+            messages: action === "retry" ? ["older history", "later"] : ["later"],
+            awaitingPrompt: true,
+          },
+        });
+        expect(sessions.get(record.id)?.submitFailedMessage).toBeUndefined();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("send outcome keeps the untyped receipt private across detail, full and dashboard reads", async () => {
+      mockClaudeJsonlState("waiting");
+      const message = "private uncertain input";
+      const at = new Date(Date.now() - 35 * 60_000).toISOString();
+      const record = runningSession({
+        submitUnconfirmedAt: at,
+        submitInputReceipt: { message, at },
+        queuedMessageTyped: { message: "stale typed marker", typedAt: new Date(0).toISOString() },
+      });
+      const service = await createDisposedSessionService();
+      const actual = sessionMetadataModule();
+      actual.writeSession(TEST_DATA_DIR, record);
+      readSessionMock.mockImplementation(actual.readSession);
+      writeSessionMock.mockImplementation(actual.writeSession);
+      listSessionsMock.mockImplementation(actual.listSessions);
+      const detail = await service.get(record.id);
+      const full = (await service.list({ view: "full" })).find((entry) => entry.id === record.id);
+      const dashboard = await (
+        service as unknown as {
+          assembleDashboard(record: SessionRecord): Promise<{ view: unknown } | undefined>;
+        }
+      ).assembleDashboard(record);
+      for (const view of [detail, full, dashboard?.view]) {
+        expect(view).toMatchObject({ submitUnconfirmedAt: at });
+        expect(view).not.toHaveProperty("submitInputReceipt");
+        expect(JSON.stringify(view)).not.toContain(message);
+      }
+      for (const action of ["retry", "dismiss"] as const)
+        await expect(service.resolveSubmitFailure(record.id, action)).rejects.toThrow(
+          "inspect the session",
+        );
+      await expect(service.submitPendingLaunch(record.id)).rejects.toThrow("inspect the session");
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(actual.readSession(TEST_DATA_DIR, record.id)?.submitInputReceipt).toEqual({
+        message,
+        at,
+      });
+    });
+
+    it.each([false, true])(
+      "send outcome refuses pending launch if a private receipt supersedes its hold (%s)",
+      async (placed) => {
+        mockClaudeJsonlState("waiting");
+        const at = new Date().toISOString();
+        const record = runningSession({ submitUnconfirmedAt: at });
+        const sessions = createSessionStore(record);
+        const service = await createDisposedSessionService();
+        vi.spyOn(sessionServiceInternals(service), "paneGenerationMatches").mockImplementationOnce(
+          async () => {
+            sessions.set(record.id, {
+              ...record,
+              submitInputReceipt: { message: "successor hold", at },
+              ...(placed ? { queuedMessageTyped: { message: "successor hold", typedAt: at } } : {}),
+            });
+            return true;
+          },
+        );
+        await expect(service.submitPendingLaunch(record.id)).rejects.toThrow(
+          placed ? "changed before pending prompt submission" : "inspect the session",
+        );
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.submitInputReceipt).toEqual({
+          message: "successor hold",
+          at,
+        });
+      },
+    );
+
     it("send outcome retains partial-input uncertainty across later activity and refuses blind hold actions", async () => {
       mockClaudeJsonlState("waiting");
       const at = new Date(Date.now() - 35 * 60_000).toISOString();
@@ -22403,7 +22749,7 @@ describe("SessionService", () => {
       writeSessionMock.mockImplementation((dataDir, record) => {
         if (
           record.submitUnconfirmedAt &&
-          record.submitFailedMessage?.message === "fence before input"
+          record.submitInputReceipt?.message === "fence before input"
         )
           throw new Error("fence rename failed");
         write?.(dataDir, record);
@@ -22431,7 +22777,8 @@ describe("SessionService", () => {
       const view = await service.send("api-1", { message: "durable unknown" });
       expect(view.sendOutcome).toEqual({ kind: "unknown" });
       await vi.advanceTimersByTimeAsync(5_000);
-      expect(sessions.get("api-1")?.submitFailedMessage?.message).toBe("durable unknown");
+      expect(sessions.get("api-1")?.submitInputReceipt?.message).toBe("durable unknown");
+      expect(sessions.get("api-1")?.submitFailedMessage).toBeUndefined();
       expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
       expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
       writeSessionMock.mockImplementation(write ?? (() => {}));
@@ -37826,7 +38173,8 @@ describe("SessionService", () => {
     });
     expect(sessions.get("api-2")?.stateSubscriptions?.[0]?.lastDeliveredTransitionId).toBeDefined();
     expect(sessions.get("api-2")?.queuedMessages?.messages ?? []).toHaveLength(0);
-    expect(sessions.get("api-2")?.submitFailedMessage).toBeDefined();
+    expect(sessions.get("api-2")?.submitInputReceipt).toBeDefined();
+    expect(sessions.get("api-2")?.submitFailedMessage).toBeUndefined();
     expect(sessions.get("api-2")?.submitUnconfirmedAt).toBeDefined();
     expect(
       logSpurEventMock.mock.calls.filter(

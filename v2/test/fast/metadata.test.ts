@@ -252,6 +252,26 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it("round-trips an untyped private input receipt beside identical older failure history", async () => {
+    const dataDir = await newDataDir();
+    const { session } = fixture(dataDir);
+    const submitInputReceipt = { message: "repeated prompt", at: session.updatedAt };
+    const submitFailedMessage = { message: submitInputReceipt.message, at: session.createdAt };
+    writeSession(dataDir, {
+      ...session,
+      submitUnconfirmedAt: submitInputReceipt.at,
+      submitInputReceipt,
+      submitFailedMessage,
+    });
+    const restored = readSession(dataDir, session.id);
+    expect(restored).toMatchObject({
+      submitUnconfirmedAt: submitInputReceipt.at,
+      submitInputReceipt,
+      submitFailedMessage,
+    });
+    expect(restored?.queuedMessageTyped).toBeUndefined();
+  });
+
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);

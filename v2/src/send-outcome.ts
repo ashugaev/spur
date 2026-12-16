@@ -1,10 +1,24 @@
-import type { SendOutcome } from "./types.js";
+import type { SendOutcome, SessionRecord } from "./types.js";
 
-export function isInputConfirmationUnknown(session: {
-  submitUnconfirmedAt?: string;
-  submitFailedMessage?: { message: string; at: string };
-  queuedMessageTyped?: { message: string; typedAt: string };
-}): boolean {
+export function activeInputReceipt(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "submitInputReceipt">,
+): SessionRecord["submitInputReceipt"] {
+  const receipt = session.submitInputReceipt;
+  return receipt && receipt.at === session.submitUnconfirmedAt ? receipt : undefined;
+}
+
+export function isInputConfirmationUnknown(
+  session: Pick<
+    SessionRecord,
+    "submitUnconfirmedAt" | "submitInputReceipt" | "submitFailedMessage" | "queuedMessageTyped"
+  >,
+): boolean {
+  const receipt = activeInputReceipt(session);
+  if (receipt)
+    return (
+      session.queuedMessageTyped?.typedAt !== receipt.at ||
+      session.queuedMessageTyped.message !== receipt.message
+    );
   return (
     session.submitUnconfirmedAt !== undefined &&
     session.submitFailedMessage !== undefined &&

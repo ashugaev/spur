@@ -336,6 +336,34 @@ describe("page agent recovery", () => {
     expect(sessions.spawns).toHaveLength(spawned);
   });
 
+  it.each(["first", "bound", "replacement"] as const)(
+    "send outcome returns the resolved unknown and the %s page owner",
+    async (owner) => {
+      const { agent, sessions, stores } = await setup();
+      const previous =
+        owner === "first" ? undefined : await agent.ensureAndDeliver("page:films", "bind", true);
+      const original = sessions.send.bind(sessions);
+      const attempts: string[] = [];
+      sessions.send = async (sessionId, request) => {
+        attempts.push(sessionId);
+        if (owner === "replacement" && sessionId === previous?.sessionId)
+          throw new SessionEndedError("gone before send");
+        await original(sessionId, request);
+        return { sendOutcome: { kind: "unknown" } };
+      };
+      const result = await agent.deliverChat("page:films", "uncertain", true);
+      expect(result.sendOutcome).toEqual({ kind: "unknown" });
+      if (owner === "bound") expect(result.sessionId).toBe(previous?.sessionId);
+      expect(attempts).toEqual(
+        owner === "replacement" ? [previous?.sessionId, result.sessionId] : [result.sessionId],
+      );
+      expect(sessions.spawns).toHaveLength(owner === "replacement" ? 2 : 1);
+      expect(await stores.readMeta("page:films", "agent.binding")).toEqual({
+        sessionId: result.sessionId,
+      });
+    },
+  );
+
   it("sends to a budget_limited session without a charge", async () => {
     const { agent, stores, sessions, record } = await bound("budget_limited");
     await agent.ensureAndDeliver("page:films", "next", false);
@@ -570,6 +598,25 @@ describe("chat view", () => {
       expect(calls).toBe(1);
     },
   );
+
+  it("send outcome returns resolved unknown and retains the session chat hash", async () => {
+    const { agent, sessions } = await setup();
+    const record = sessions.add({ id: "demo-1", project: "demo" });
+    const original = sessions.send.bind(sessions);
+    sessions.send = async (sessionId, request) => {
+      await original(sessionId, request);
+      return { sendOutcome: { kind: "unknown" } };
+    };
+    await expect(agent.deliverChat("session:demo-1", "uncertain", true)).resolves.toEqual({
+      sessionId: "demo-1",
+      sendOutcome: { kind: "unknown" },
+    });
+    expect(sessions.sends).toEqual([{ sessionId: "demo-1", message: "uncertain", queue: true }]);
+    record.entries = [{ kind: "message", role: "user", text: "uncertain" }];
+    expect((await agent.messages("session:demo-1", { limit: 50 })).messages).toEqual([
+      { index: 0, role: "user", kind: "chat", text: "uncertain" },
+    ]);
+  });
 });
 
 describe("agent status", () => {

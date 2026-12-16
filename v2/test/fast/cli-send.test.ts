@@ -158,7 +158,8 @@ describe("send CLI", () => {
       submitUnconfirmedAt: holdAt,
       queuedMessageTyped: { message: "x", typedAt: holdAt },
     });
-  const launchHoldLine = `Held behind the unconfirmed launch prompt sent at ${holdAt}; press Submit prompt in the web view to submit it.`;
+  const uncertainHoldLine =
+    "Delivery is unconfirmed; inspect the session before sending or submitting input again.";
 
   it("prints the typed hold line after the queued line when a send is held", async () => {
     postJsonMock.mockResolvedValue(typedHold());
@@ -183,7 +184,7 @@ describe("send CLI", () => {
     expect(text).not.toContain("Submit prompt");
   });
 
-  it("prints the launch hold line without a ceiling promise when no typed marker matches", async () => {
+  it("prints generic advice when no typed marker confirms the cause of the hold", async () => {
     postJsonMock.mockResolvedValue(
       baseSession({
         queuedMessages: { messages: ["hello"], awaitingPrompt: true },
@@ -193,11 +194,12 @@ describe("send CLI", () => {
 
     await parseSend(["send", "api-1", "hello"]);
 
-    expect(outputText()).toContain(launchHoldLine);
+    expect(outputText()).toContain(uncertainHoldLine);
+    expect(outputText()).not.toContain("Submit prompt");
     expect(outputText()).not.toContain("Retry/Dismiss");
   });
 
-  it("prints the launch hold age and needs_input past the ceiling", async () => {
+  it("keeps overdue ambiguous holds generic", async () => {
     const overdueAt = new Date(Date.now() - 11 * 60_000).toISOString();
     postJsonMock.mockResolvedValue(
       baseSession({
@@ -209,24 +211,54 @@ describe("send CLI", () => {
 
     await parseSend(["send", "api-1", "hello"]);
 
-    expect(outputText()).toContain(
-      `Held behind the unconfirmed launch prompt sent at ${overdueAt}, unconfirmed for 11 min; the session shows needs_input; press Submit prompt in the web view to submit it.`,
-    );
+    expect(outputText()).toContain(uncertainHoldLine);
+    expect(outputText()).not.toContain("Submit prompt");
   });
 
-  it("treats a typed marker from an older send as a launch hold", async () => {
+  it("does not infer the hold cause from an older typed marker", async () => {
     postJsonMock.mockResolvedValue(
       baseSession({
         queuedMessages: { messages: ["hello"], awaitingPrompt: true },
         submitUnconfirmedAt: holdAt,
         queuedMessageTyped: { message: "x", typedAt: "2026-03-18T10:00:00.000Z" },
+        submitFailedMessage: { message: "separate history", at: "2026-03-18T09:00:00.000Z" },
       }),
     );
 
     await parseSend(["send", "api-1", "hello"]);
 
-    expect(outputText()).toContain(launchHoldLine);
+    expect(outputText()).toContain(uncertainHoldLine);
+    expect(outputText()).not.toContain("Submit prompt");
+    expect(outputText()).not.toContain("Retry or dismiss");
   });
+
+  it("does not offer an older failure as the recovery action for an unknown send", async () => {
+    postJsonMock.mockResolvedValue(
+      baseSession({
+        sendOutcome: { kind: "unknown" },
+        submitFailedMessage: { message: "older failure", at: holdAt },
+      }),
+    );
+    await parseSend(["send", "api-1", "hello"]);
+    expect(outputText()).toContain("Message confirmation unavailable");
+    expect(outputText()).not.toContain("older failure");
+    expect(outputText()).not.toContain("Retry or dismiss");
+  });
+
+  it.each(["x", "separate history"])(
+    "only offers historical recovery for text distinct from the placed hold (%s)",
+    async (message) => {
+      postJsonMock.mockResolvedValue({
+        ...typedHold(),
+        submitFailedMessage: { message, at: new Date(0).toISOString() },
+      });
+      await parseSend(["send", "api-1", "hello"]);
+      const text = outputText();
+      expect(text).toContain("Submit prompt");
+      if (message === "x") expect(text).not.toContain("Retry or dismiss");
+      else expect(text).toContain("Retry or dismiss");
+    },
+  );
 
   it("keeps --json output equal to the raw SessionView while the queue is held", async () => {
     const response = typedHold();

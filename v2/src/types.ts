@@ -1485,6 +1485,8 @@ export interface SessionRecord {
    * `launchUnconfirmedAt` on older records.
    */
   submitUnconfirmedAt?: string;
+  /** Internal association between the active hold and its requested input. */
+  submitInputReceipt?: { message: string; at: string };
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
@@ -1653,6 +1655,7 @@ export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeStatusOwner"
@@ -1730,6 +1733,7 @@ export type SendOutcome =
 export type DashboardOmittedField =
   | "queuedMessages"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"

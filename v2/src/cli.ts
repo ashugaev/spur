@@ -103,10 +103,9 @@ import {
   isForeignAgentProcessMessage,
   isKillConfirmationRequiredMessage,
   isRestorableSession,
-  overdueLaunchHoldMinutes,
 } from "./session-service.js";
 import { normalizeSlotLinks } from "./session-slots.js";
-import { isInputConfirmationUnknown, sendErrorOutcome } from "./send-outcome.js";
+import { sendErrorOutcome } from "./send-outcome.js";
 import { sidecarCallerContextFromEnv, startSidecarRequestFromEnv } from "./sidecar-runtime.js";
 import type { SidecarSweepResult } from "./sidecars/reap.js";
 import { setTmuxSocketName, withTmuxSocketArgs } from "./runtime-tmux.js";
@@ -442,16 +441,9 @@ function submitHoldLine(session: SessionView): string | undefined {
   if (!heldAt) {
     return undefined;
   }
-  if (isInputConfirmationUnknown(session))
+  if (session.sendOutcome?.kind === "unknown" || session.queuedMessageTyped?.typedAt !== heldAt)
     return "Delivery is unconfirmed; inspect the session before sending or submitting input again.";
-  const overdueMinutes =
-    session.state === "needs_input" ? overdueLaunchHoldMinutes(session, Date.now()) : undefined;
-  const hold =
-    session.queuedMessageTyped?.typedAt === heldAt
-      ? `Held behind an unconfirmed message typed at ${heldAt}`
-      : overdueMinutes !== undefined
-        ? `Held behind the unconfirmed launch prompt sent at ${heldAt}, unconfirmed for ${overdueMinutes} min; the session shows needs_input`
-        : `Held behind the unconfirmed launch prompt sent at ${heldAt}`;
+  const hold = `Held behind an unconfirmed message typed at ${heldAt}`;
   return session.runtimeAlive
     ? `${hold}; press Submit prompt in the web view to submit it.`
     : `${hold}.`;
@@ -4220,10 +4212,14 @@ export function createProgram(cliEntrypoint: string): Command {
                       ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                       : `Message confirmation unavailable for ${session.id}; check the session before sending again.`;
           const failed = session.submitFailedMessage;
+          const historyCanResolve =
+            session.submitUnconfirmedAt === undefined ||
+            (session.queuedMessageTyped?.typedAt === session.submitUnconfirmedAt &&
+              session.queuedMessageTyped.message !== failed?.message);
           return [
             line,
             submitHoldLine(session),
-            failed && !isInputConfirmationUnknown(session)
+            failed && outcome?.kind !== "unknown" && historyCanResolve
               ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
               : undefined,
           ]

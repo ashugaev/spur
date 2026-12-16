@@ -1908,7 +1908,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("userGesture", "boolean", "Sent from a trusted user click; resets loop budgets."),
       ]),
       examples: [{ body: { message: "Suggest three films" } }],
-      response: "{sessionId:string}; 429 delivery budget, 503 page recovery budget.",
+      response:
+        "{sessionId:string,sendOutcome?:SendOutcome}. HTTP 200 can carry unknown delivery; inspect the session before resending. No automatic replay. 429 delivery budget, 503 page recovery budget.",
       source: "v2/src/store-agent.ts",
     },
   ),

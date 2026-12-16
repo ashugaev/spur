@@ -126,7 +126,7 @@
 - `DELETE /stores/:store/docs/:collection/:docId`
 - `POST /stores/:store/query/:collection`
 - `GET /stores/:store/changes`
-- `POST /stores/:store/agent/send`
+- `POST /stores/:store/agent/send` — `200` returns `sessionId` and optional `sendOutcome`; inspect `unknown` before resending; `v2/src/store-agent.ts`.
 - `GET /stores/:store/agent/messages`
 - `GET /stores/:store/agent/status`
 - `POST /stores/:store/actions`

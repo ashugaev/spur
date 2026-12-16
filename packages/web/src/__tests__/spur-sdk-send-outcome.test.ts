@@ -21,7 +21,9 @@ describe("SDK send outcome", () => {
         ok: true,
         sendOutcome: { kind: "queued" },
       });
-      expect(await send("uncertain", 500, {})).toMatchObject({
+      expect(
+        await send("uncertain", 200, { sessionId: "stable", sendOutcome: { kind: "unknown" } }),
+      ).toMatchObject({
         ok: false,
         sendOutcome: { kind: "unknown" },
       });
@@ -41,7 +43,9 @@ describe("SDK send outcome", () => {
   it("chat derives uncertainty from the current draft and retains multiple fences", async () => {
     const r = await pageRig("<spur-chat></spur-chat>");
     r.respond((method, url) =>
-      method === "POST" && url.endsWith("/agent/send") ? [500, {}] : undefined,
+      method === "POST" && url.endsWith("/agent/send")
+        ? [200, { sessionId: "stable", sendOutcome: { kind: "unknown" } }]
+        : undefined,
     );
     await flush();
     const input = r.doc.querySelector("textarea")!;
@@ -55,6 +59,7 @@ describe("SDK send outcome", () => {
     send.click();
     await flush();
     expect(send.disabled).toBe(true);
+    expect(input.value).toBe("A");
     edit("B");
     expect(send.disabled).toBe(false);
     expect(status.textContent).not.toContain("Delivery unconfirmed");

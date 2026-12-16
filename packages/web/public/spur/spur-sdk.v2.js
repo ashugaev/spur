@@ -2052,14 +2052,13 @@
             const submittedGeneration = draftGeneration;
             const submittedAgentGeneration = agentGeneration;
             const submittedConnectionGeneration = this._connectionGeneration;
-            const chat = this;
             const attempt = {};
             activeSend = attempt;
-            sendMessage(text, clickEvent.isTrusted).then(function (result) {
+            sendMessage(text, clickEvent.isTrusted).then((result) => {
               if (
                 activeSend !== attempt ||
                 submittedAgentGeneration !== agentGeneration ||
-                submittedConnectionGeneration !== chat._connectionGeneration ||
+                submittedConnectionGeneration !== this._connectionGeneration ||
                 !input.isConnected
               )
                 return;

@@ -1,7 +1,6 @@
 import { createReadStream } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { sendErrorOutcome } from "./send-outcome.js";
-import type { SendOutcome } from "./types.js";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -158,6 +157,7 @@ import {
   type UpdateSessionWakeMessageRequest,
   type WakeTarget,
   type SendMessageRequest,
+  type SendOutcome,
   type SourceReplyRequest,
   type StartSidecarRequest,
   type SpawnSessionRequest,

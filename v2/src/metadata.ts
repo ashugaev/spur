@@ -1841,6 +1841,16 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
+    ...(normalizedSession.submitInputReceipt &&
+    typeof normalizedSession.submitInputReceipt.message === "string" &&
+    typeof normalizedSession.submitInputReceipt.at === "string"
+      ? {
+          submitInputReceipt: {
+            message: normalizedSession.submitInputReceipt.message,
+            at: normalizedSession.submitInputReceipt.at,
+          },
+        }
+      : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
       ? { submitRequeuedMessage: normalizedSession.submitRequeuedMessage }
       : {}),

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { readApiErrorMessage } from "@/lib/json-payload";
 
@@ -22,8 +22,11 @@ export function SubmitFailedBanner({
 }: SubmitFailedBannerProps) {
   const [busy, setBusy] = useState<"retry" | "dismiss" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const resolving = useRef(false);
 
   const resolve = async (action: "retry" | "dismiss") => {
+    if (uncertain || resolving.current) return;
+    resolving.current = true;
     setBusy(action);
     setError(null);
     try {
@@ -40,6 +43,7 @@ export function SubmitFailedBanner({
         resolveError instanceof Error ? resolveError.message : `Failed to ${action} the prompt`,
       );
     } finally {
+      resolving.current = false;
       setBusy(null);
     }
   };
@@ -52,8 +56,8 @@ export function SubmitFailedBanner({
       className="flex flex-wrap items-center justify-between gap-2 border border-[var(--color-status-error)] px-2.5 py-1.5 text-[var(--color-text-secondary)]"
     >
       <span className="min-w-0 flex-1 break-words">
-        Agent did not confirm: “{message}”
-        {uncertain ? " Inspect the session before sending this message again." : null}
+        Previous unconfirmed message: “{message}”
+        {uncertain ? " Actions are unavailable while delivery is unconfirmed." : null}
         {error ? <span className="block text-[var(--color-status-error)]">{error}</span> : null}
       </span>
       {!uncertain ? (
