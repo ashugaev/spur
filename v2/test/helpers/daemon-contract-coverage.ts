@@ -1,5 +1,16 @@
 import { createHash } from "node:crypto";
+import { relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
+
+const projectConfig = ts.getParsedCommandLineOfConfigFile(
+  fileURLToPath(new URL("../../tsconfig.json", import.meta.url)),
+  { emitDeclarationOnly: true, declarationMap: false, sourceMap: false },
+  { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} },
+);
+if (!projectConfig || projectConfig.errors.length)
+  throw new Error("Cannot load contract declaration compiler options");
+const declarationCompilerOptions = projectConfig.options;
 
 function sourceFile(source: string): ts.SourceFile {
   const file = ts.createSourceFile("contract.ts", source, ts.ScriptTarget.Latest, true);
@@ -9,11 +20,113 @@ function sourceFile(source: string): ts.SourceFile {
   return file;
 }
 
-/** Include parser bodies, DTO references and nested declarations; ignore comments/formatting. */
-export function contractFingerprint(source: string): string {
-  const file = sourceFile(source);
+/** Review public declarations and their local DTO providers, excluding implementation bodies. */
+export function contractFingerprints(
+  sourceRoot: string,
+  names: readonly string[],
+  overrides: Readonly<Record<string, string>> = {},
+): Record<string, string> {
+  const options = declarationCompilerOptions;
+  const host = ts.createCompilerHost(options);
+  const replacements = new Map(
+    Object.entries(overrides).map(([name, source]) => [resolve(sourceRoot, name), source]),
+  );
+  const readFile = host.readFile.bind(host);
+  const fileExists = host.fileExists.bind(host);
+  host.readFile = (name) => replacements.get(resolve(name)) ?? readFile(name);
+  host.fileExists = (name) => replacements.has(resolve(name)) || fileExists(name);
+  host.getSourceFile = (name, languageVersion) => {
+    const source = host.readFile(name);
+    return source === undefined
+      ? undefined
+      : ts.createSourceFile(name, source, languageVersion, true);
+  };
+  const program = ts.createProgram(
+    names.map((name) => resolve(sourceRoot, name)),
+    options,
+    host,
+  );
   const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
-  return createHash("sha256").update(printer.printFile(file)).digest("hex");
+  const declarations = new Map<string, { text: string; dependencies: string[] }>();
+  const withoutPrivate: ts.TransformerFactory<ts.SourceFile> = (context) => {
+    const visit: ts.Visitor = (node) => {
+      if (
+        ts.isClassElement(node) &&
+        ((node.name && ts.isPrivateIdentifier(node.name)) ||
+          (ts.canHaveModifiers(node) &&
+            ts
+              .getModifiers(node)
+              ?.some((modifier) => modifier.kind === ts.SyntaxKind.PrivateKeyword)))
+      )
+        return undefined;
+      return ts.visitEachChild(node, visit, context);
+    };
+    return (file) => ts.visitNode(file, visit, ts.isSourceFile) ?? file;
+  };
+  function declaration(name: string): { text: string; dependencies: string[] } {
+    const cached = declarations.get(name);
+    if (cached) return cached;
+    const file = program.getSourceFile(name);
+    if (!file) throw new Error(`Missing contract source: ${name}`);
+    if (program.getSyntacticDiagnostics(file).length)
+      throw new Error(`Cannot review syntactically invalid contract source: ${name}`);
+    let output = file.isDeclarationFile ? file.text : undefined;
+    if (!file.isDeclarationFile) {
+      const result = program.emit(
+        file,
+        (path, text) => {
+          if (path.endsWith(".d.ts")) output = text;
+        },
+        undefined,
+        true,
+      );
+      if (
+        result.emitSkipped ||
+        result.diagnostics.some((entry) => entry.category === ts.DiagnosticCategory.Error)
+      )
+        throw new Error(`Cannot emit contract declaration: ${name}`);
+    }
+    if (output === undefined) throw new Error(`Missing contract declaration: ${name}`);
+    const transformed = ts.transform(sourceFile(output), [withoutPrivate]);
+    try {
+      const normalized = transformed.transformed[0];
+      if (!normalized) throw new Error(`Missing normalized declaration: ${name}`);
+      const dependencies = new Set<string>();
+      walk(normalized, (node) => {
+        const specifier =
+          ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+            ? node.moduleSpecifier
+            : ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)
+              ? node.argument.literal
+              : undefined;
+        if (!specifier || !ts.isStringLiteral(specifier) || !specifier.text.startsWith(".")) return;
+        const dependency = ts.resolveModuleName(specifier.text, name, options, host).resolvedModule;
+        if (!dependency || relative(sourceRoot, dependency.resolvedFileName).startsWith(`..${sep}`))
+          throw new Error(`Unresolved local contract provider: ${specifier.text} in ${name}`);
+        dependencies.add(dependency.resolvedFileName);
+      });
+      const value = { text: printer.printFile(normalized), dependencies: [...dependencies] };
+      declarations.set(name, value);
+      return value;
+    } finally {
+      transformed.dispose();
+    }
+  }
+  return Object.fromEntries(
+    names.map((name) => {
+      const closure = new Set<string>();
+      function include(path: string): void {
+        if (closure.has(path)) return;
+        closure.add(path);
+        for (const dependency of declaration(path).dependencies) include(dependency);
+      }
+      include(resolve(sourceRoot, name));
+      const surface = [...closure]
+        .sort()
+        .map((path) => [relative(sourceRoot, path).split(sep).join("/"), declaration(path).text]);
+      return [name, createHash("sha256").update(JSON.stringify(surface)).digest("hex")];
+    }),
+  );
 }
 
 function walk(node: ts.Node, visit: (node: ts.Node) => void): void {
