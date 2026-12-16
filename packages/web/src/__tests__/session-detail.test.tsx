@@ -10138,6 +10138,25 @@ describe("SessionDetail lifecycle operation", () => {
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
   });
 
+  it("shows historical diagnostics and Restore for an authoritatively stopped session", async () => {
+    const diagnostic = "Session status detection failed: tmux probe aborted";
+    mockLifecycleFetch(
+      () =>
+        sessionFixture({
+          status: "stopped",
+          state: "stopped",
+          runtimeAlive: false,
+          error: diagnostic,
+        }),
+      async () => new Response("{}"),
+    );
+    render(<SessionDetail sessionId="api-a1" />);
+    await advance();
+    expect(screen.getByText(diagnostic)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(screen.getByText("stopped")).toBeInTheDocument();
+  });
+
   it("recovers backend pending restore across remount and uses actual settled error", async () => {
     let current = sessionFixture({
       status: "stopped",
