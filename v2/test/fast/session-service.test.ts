@@ -39648,6 +39648,95 @@ describe("SessionService", () => {
     expect(isProcessRunningInTmuxMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { status: "stopped", stopReason: "manual_pause", state: "stopped" },
+    { status: "stopped", stopReason: "memory_shed", state: "stopped" },
+    { status: "stopped", stopReason: "token_budget", state: "stopped" },
+    { status: "stopped", stopReason: "stale_timeout", state: "stale" },
+    { status: "paused", state: "stopped" },
+    { status: "stopped", stopReason: "runtime_lost", state: "error" },
+    { status: "stopped", state: "error" },
+    { status: "errored", stopReason: "manual_pause", state: "error" },
+    { status: "stopped", stopReason: "manual_pause", unknown: true, state: "error" },
+    { status: "stopped", stopReason: "manual_pause", live: true, state: "error" },
+  ] as const)(
+    "projects historical errors for $status/$stopReason with live=$live unknown=$unknown as $state in detail",
+    async ({ state, ...variant }) => {
+      const {
+        live = false,
+        unknown = false,
+        ...lifecycle
+      } = variant as typeof variant & {
+        live?: boolean;
+        unknown?: boolean;
+      };
+      const record = runningSession({
+        ...lifecycle,
+        error: "Session status detection failed: tmux probe aborted",
+        errorSource: "runtime_probe",
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: live,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: unknown,
+      });
+      try {
+        const result = await service.get(record.id);
+        const error = unknown
+          ? "Session status detection failed: runtime probe (tmux or ps) timed out; runtime state unknown"
+          : record.error;
+        expect(result.state).toBe(state);
+        expect(result.stateSource).toBe("status");
+        expect(result.error).toBe(error);
+        expect(sessions.get(record.id)).toMatchObject({
+          error,
+          errorSource: record.errorSource,
+        });
+        expect(hasRetainedSessionError(sessions.get(record.id)!)).toBe(true);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it.each(["manual_pause", "stale_timeout"] as const)(
+    "keeps fresh workspace failure on a deliberately stopped dead session in detail: %s",
+    async (stopReason) => {
+      const record = runningSession({
+        status: "stopped",
+        stopReason,
+        error: "Session status detection failed: tmux probe aborted",
+        errorSource: "runtime_probe",
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: false,
+      });
+      probeWorkspaceMock.mockReturnValue({
+        exists: false,
+        missing: false,
+        diagnostic: "workspace stat failed: permission denied",
+      });
+      try {
+        const result = await service.get(record.id);
+        const diagnostic =
+          "Session status detection failed: workspace stat failed: permission denied";
+        expect(result).toMatchObject({ state: "error", error: diagnostic });
+        expect(sessions.get(record.id)).toMatchObject({ error: diagnostic, errorSource: "other" });
+        expect(result).not.toHaveProperty("workspaceDiagnostic");
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
   it("keeps stopped records with explicit errors in error state", async () => {
     const sessions = createSessionStore();
     sessions.set("api-1", {
@@ -78627,7 +78716,7 @@ describe("SessionService", () => {
         expect(result.state).toBe("stale");
       });
 
-      it("still reports error over stale_timeout when explicit error evidence is present", async () => {
+      it("keeps a dead stale_timeout record stale while retaining historical error evidence", async () => {
         const sessions = createSessionStore();
         sessions.set(
           "api-1",
@@ -78643,7 +78732,10 @@ describe("SessionService", () => {
         const service = await createDisposedSessionService();
         const result = await service.get("api-1");
 
-        expect(result.state).toBe("error");
+        expect(result.state).toBe("stale");
+        expect(result.error).toBe("agent exited 1");
+        expect(sessions.get("api-1")?.error).toBe("agent exited 1");
+        expect(hasRetainedSessionError(sessions.get("api-1")!)).toBe(true);
       });
     });
 

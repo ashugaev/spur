@@ -1202,9 +1202,9 @@ test.describe("Spur ToDo audit", () => {
 
     await page.goto(`/sessions/${session.id}`);
     await page.getByText("All tasks & history", { exact: true }).click();
-    const toggle = page
-      .getByRole("list", { name: "All Spur ToDo items", exact: true })
-      .getByRole("button", { name: new RegExp(longToken.slice(0, 30)) });
+    const history = page.getByRole("list", { name: "All Spur ToDo items", exact: true });
+    await expect(history).toBeVisible();
+    const toggle = history.getByRole("button", { name: new RegExp(longToken.slice(0, 30)) });
     await expect(toggle).toBeVisible();
     const textSpan = toggle.getByText(longToken, { exact: true });
     await expect(textSpan).toHaveCount(1);
