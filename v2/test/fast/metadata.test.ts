@@ -255,7 +255,9 @@ describe("final question answer metadata", () => {
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);
-    const queued: SessionRecord = {
+    const queued: SessionRecord & {
+      queuedMessages: NonNullable<SessionRecord["queuedMessages"]>;
+    } = {
       ...session,
       taskStatusRevision: 410,
       queuedMessages: { messages: [binding.message], awaitingPrompt: false },
