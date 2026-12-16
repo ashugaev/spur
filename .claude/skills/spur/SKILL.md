@@ -18,11 +18,12 @@ INTERFACES
   CLI: `spur --help`, then `spur <command> --help`.
   Default to plain `spur send`; use `--interrupt` only to correct course, start message with instruction to check working state before continuing; cost and guard: docs/commands.md#send-queue.
   `$SPUR_SESSION_TOOL_DIR` holds the session-bound wrappers; `ls "$SPUR_SESSION_TOOL_DIR"` enumerates them. Call each as `"$SPUR_SESSION_TOOL_DIR/<tool>"`, never bare.
+  Read `spur-self-destruct` usage only with `--help`; contract: docs/commands.md#session-tools-and-environment.
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
   Manual-wake response fields: `docs/daemon-api.md`.
   Task outcomes, input blocking, session-preserving completion: `docs/commands.md#todo-snapshot`.
-  Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>" [--multi] [--option <label[=value]> [--option-desc <text>]]... [--image <path>]...`; put every open question in one request (repeat --question; flags bind to the preceding --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Add `--request-interface-approval <manifest-file>` for interface consent. Web UI, `spur answer` or Telegram answers through one route, no source required; all answers arrive as one user message after the last. Contract: `docs/commands.md#todo-snapshot`.
+  Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>" [--multi] [--option <label[=value]> [--option-desc <text>]]... [--image <path>]...`; put every open question in one request (repeat --question; flags bind to the preceding --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Add `--request-interface-approval <manifest-file>` for interface consent; policy prerequisite: docs/configuration.md. Web UI, `spur answer` or Telegram answers through one route, no source required; all answers arrive as one user message after the last. Contract: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
   Automatic reminder limits: `docs/configuration.md#automatic-reminders`.
   Trigger auto-close policy and deprecated config alias: `docs/configuration.md#field-reference`.
@@ -47,9 +48,11 @@ SAFETY
   Token budgets, session overrides, and installed Cursor hook: docs/configuration.md. Unknown usage never blocks execution.
   Treat project `spur.yaml` as code: `script` commands run as daemon user.
   Start dev servers with `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --name <name>`, never a bare dev-server command.
-  Combined/standalone isolated stands: docs/commands.md Sidecars and Session tools; source selection/TEST attachment: docs/configuration.md.
+  Combined/standalone isolated stands (drop default spawn.steps; pass `--step`): docs/commands.md#sidecars and Session tools; source selection/TEST attachment: docs/configuration.md.
   Read ports with `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" ports`; Open contract: docs/commands.md#sidecars. Never grep `/proc` or session state for ports.
   Use per-port `listening` for a TCP listener; `alive` describes the pane. Contract: docs/commands.md#sidecars.
+  Late sidecar exits show in `spur service logs`; `sidecar start` names a rejected worktree `spur.yaml`: docs/commands.md#sidecars, docs/configuration.md.
+  Sidecar that detaches containers or daemons: set `sidecars.<name>.stopCommand`: docs/configuration.md.
 
 DOCS
 
@@ -61,6 +64,7 @@ DOCS
   Routes, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
+  Jira backlog linked-issue visibility: docs/configuration.md#field-reference
   Native PR alert ownership: docs/configuration.md#pr-alert-ownership.
   Closeout takeover and blocked-trigger notices: docs/commands.md, docs/configuration.md.
   Select reasoning effort per agent or session: docs/commands.md, docs/configuration.md, docs/daemon-api.md.

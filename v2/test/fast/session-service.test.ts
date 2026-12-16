@@ -267,7 +267,9 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parse as parseYaml } from "yaml";
 import { resolveBootstrapConfigReferencePath } from "../../src/bootstrap-prompt.js";
+import { buildIsolatedProjectConfig } from "../../src/isolated-project-config.js";
 import { readPrAlertOwnership, writeWorkspaceState } from "../../src/workspace-store.js";
 import type * as CloseoutArchive from "../../src/closeout-archive.js";
 import { writeCloseoutArchive } from "../../src/closeout-archive.js";
@@ -7173,6 +7175,32 @@ describe("SessionService", () => {
     },
   );
 
+  it.each(["spawn", "background"] as const)(
+    "runs preflight when an explicit branch cleans to empty (%s path)",
+    async (path) => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        projects: {
+          api: { ...baseConfig().projects.api, preflight: { prompt: "Choose a branch" } },
+        },
+      });
+      runSpawnPreflightMock.mockResolvedValueOnce({ branch: "feature/from-preflight" });
+      const sessions = createSessionStore();
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      const request = { project: "api", prompt: "hello", branch: "HEAD" };
+      const result =
+        path === "spawn" ? await service.spawn(request) : await service.spawnInBackground(request);
+      await vi.waitFor(() => expect(sessions.get(result.id)?.status).toBe("running"));
+      expect(runSpawnPreflightMock).toHaveBeenCalledTimes(1);
+      expect(sessions.get(result.id)).toMatchObject({
+        branch: "feature/from-preflight",
+        branchSource: "preflight",
+      });
+      service.dispose();
+    },
+  );
+
   it("rejects an unavailable explicit OpenCode model before preparing a background spawn", async () => {
     validateOpenCodeModelMock.mockRejectedValueOnce(
       new Error('OpenCode model "openai/missing" is not available'),
@@ -7298,6 +7326,21 @@ describe("SessionService", () => {
         expect(sessions.get("api-4")?.closeoutOwner).toBe(false);
         expect(sessions.get("api-3")?.closeoutOwner).toBe(true);
         expect(takenEvents()).toHaveLength(1);
+      },
+    );
+
+    it.each(["spawn", "spawnInBackground"] as const)(
+      "%s inherits the shared checkout when an explicit branch cleans to empty",
+      async (path) => {
+        const sessions = seedWorkspace({ branch: "Feature-Foo" });
+        reserveNextSessionIdMock.mockResolvedValueOnce("api-3").mockResolvedValueOnce("api-4");
+        const service = await newService();
+
+        await reuseSpawn(service, path, { branch: "HEAD" });
+        expect(sessions.get("api-3")?.branch).toBe("Feature-Foo");
+
+        await reuseSpawn(service, path, { branch: "Feature Foo" });
+        expect(sessions.get("api-4")?.branch).toBe("Feature-Foo");
       },
     );
 
@@ -12280,6 +12323,59 @@ describe("SessionService", () => {
       awaitingStepIndex: 0,
       status: "running",
     });
+    expect(sendMessageToTmuxMock).toHaveBeenNthCalledWith(
+      1,
+      "api-1",
+      expect.stringContaining("[Spur step 1/1: review]"),
+      { agent: "claude" },
+    );
+  });
+
+  function isolatedApiSpawnConfig(): ReturnType<typeof baseConfig> {
+    const isolated = parseYaml(
+      buildIsolatedProjectConfig(
+        "projects:\n  api:\n    path: /tmp/api\n    spawn:\n      steps: [research, test]\n",
+        "/tmp/not-the-api-repo",
+      ),
+    ) as { projects: { api: { spawn?: Record<string, unknown> } } };
+    return {
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          spawn: isolated.projects.api.spawn,
+        },
+      },
+    } as ReturnType<typeof baseConfig>;
+  }
+
+  it("sends a prompt-only spawn without a pipeline when the isolated config dropped default spawn steps", async () => {
+    loadConfigMock.mockReturnValue(isolatedApiSpawnConfig());
+    const { SessionService } = await loadSessionServiceModule();
+    createSessionStore();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({ project: "api", prompt: "ship the task" });
+
+    expect(result.pipeline).toBeUndefined();
+    const firstMessage = String(sendMessageToTmuxMock.mock.calls[0]?.[1]);
+    expect(firstMessage).toContain("ship the task");
+    expect(firstMessage).not.toContain("[Spur step");
+  });
+
+  it("runs request spawn steps when the project has no default steps (isolated config)", async () => {
+    loadConfigMock.mockReturnValue(isolatedApiSpawnConfig());
+    const { SessionService } = await loadSessionServiceModule();
+    createSessionStore();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "ship the task",
+      steps: ["review"],
+    });
+
+    expect(result.pipeline).toMatchObject({ steps: ["review"] });
     expect(sendMessageToTmuxMock).toHaveBeenNthCalledWith(
       1,
       "api-1",
@@ -30775,6 +30871,13 @@ describe("SessionService", () => {
       durableConfig();
       setRecoveryMemory(7_000_000_000);
       const sessions = createSessionStore(sessionRecord({ id: "watched-1", status: "completed" }));
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      const storeWrite = writeSessionMock.getMockImplementation();
+      if (!storeWrite) throw new Error("Missing session store writer");
+      writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+        metadata.writeSession(dataDir, record);
+        storeWrite(dataDir, record);
+      });
       authAccountsReadMock.mockReturnValue({
         schema: 1,
         accounts: [{ id: "selected", provider: "claude", createdAt: "2026-03-18T09:00:00.000Z" }],
@@ -30788,22 +30891,25 @@ describe("SessionService", () => {
       });
       const { SessionService } = await loadSessionServiceModule();
       const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
-      const accepted = await first.spawnInBackground({
+      const request: SpawnSessionRequest = {
         project: "api",
         prompt: "durable task",
-        claudeAccountId: "selected",
+        authAccountId: "selected",
+        idempotencyKey: "durable-auth-profile",
         model: "sonnet",
         reasoningEffort: "high",
         attachments: [
           { name: "notes.txt", data: Buffer.from("durable evidence").toString("base64") },
         ],
         subscriptions: [{ targetSessionId: "watched-1", states: ["needs_input"], message: "ping" }],
-      });
+      };
+      const accepted = await first.spawnFromRequest(request, "background");
       await first.send(accepted.id, { message: "follow up", queue: true });
       const persisted = clone(sessions.get(accepted.id));
+      expect(metadata.readSession(TEST_DATA_DIR, accepted.id)).toEqual(persisted);
       expect(persisted).toMatchObject({
         spawnReceipt: { version: 1 },
-        spawnIntent: { version: 1, phase: "queued" },
+        spawnIntent: { version: 1, phase: "queued", request: { authAccountId: "selected" } },
         auth: {
           sessionId: accepted.id,
           provider: "claude",
@@ -30846,6 +30952,9 @@ describe("SessionService", () => {
       );
       first.dispose();
       await first.settleBackgroundSpawns();
+      const checkpoint = metadata.readSession(TEST_DATA_DIR, accepted.id);
+      if (!checkpoint) throw new Error("Missing accepted account checkpoint");
+      sessions.set(accepted.id, checkpoint);
       expect(sessions.get(accepted.id)).toMatchObject({
         status: "spawning",
         auth: persisted?.auth,
@@ -30855,6 +30964,13 @@ describe("SessionService", () => {
       });
 
       const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
+      expect(await restored.spawnFromRequest(request, "background")).toMatchObject({
+        id: accepted.id,
+        replayed: true,
+      });
+      await expect(
+        restored.spawnFromRequest({ ...request, authAccountId: null }, "background"),
+      ).rejects.toThrow("different spawn request");
       const internals = restored as unknown as DurableService;
       expect(internals.pendingSpawnIds.has(accepted.id)).toBe(true);
       expect(internals.spawnsInFlight.has(accepted.id)).toBe(true);
@@ -30900,6 +31016,10 @@ describe("SessionService", () => {
       await internals.runMemoryShedTick();
       expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
+      expect(await restored.spawnFromRequest(request, "background")).toMatchObject({
+        id: accepted.id,
+        replayed: true,
+      });
     });
 
     it.each(["kill", "complete"] as const)(
@@ -46843,9 +46963,63 @@ describe("SessionService", () => {
       projectId: "api",
       sessionId: "api-1",
       defaultBranch: "main",
-      branch: "feature-foo",
+      branch: "Feature-Foo",
       symlinks: [".env"],
     });
+  });
+
+  it("keeps the case and punctuation of an explicit worktree branch without branchNaming", async () => {
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "hello",
+      branch: "claude-PROJ_5542",
+    });
+
+    expect(createWorktreeMock).toHaveBeenCalledWith({
+      repoPath: "/repo/api",
+      worktreeBaseDir: "/tmp/spur-worktrees",
+      projectId: "api",
+      sessionId: "api-1",
+      defaultBranch: "main",
+      branch: "claude-PROJ_5542",
+      symlinks: [".env"],
+    });
+    expect(result.branchSource).toBe("explicit");
+  });
+
+  it("keeps a preflight-style uppercase branch that matches a case-sensitive branchNaming", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          branchNaming: { regex: "^claude-[A-Z]+-\\d+$" },
+        },
+      },
+    });
+    const { SessionService } = await loadSessionServiceModule();
+    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+    const result = await service.spawn({
+      project: "api",
+      prompt: "hello",
+      branch: "claude-PROJ-5542",
+    });
+
+    expect(createWorktreeMock).toHaveBeenCalledWith({
+      repoPath: "/repo/api",
+      worktreeBaseDir: "/tmp/spur-worktrees",
+      projectId: "api",
+      sessionId: "api-1",
+      defaultBranch: "main",
+      branch: "claude-PROJ-5542",
+      symlinks: [".env"],
+    });
+    expect(result.branch).toBe("claude-PROJ-5542");
+    expect(result.branchSource).toBe("explicit");
   });
 
   it("rejects implicit fallback worktree branches that do not match project branch naming", async () => {
@@ -53284,6 +53458,44 @@ describe("SessionService", () => {
     expect(envFor("claude", "spur-page-films")["CLAUDE_CODE_SANDBOXED"]).toBe("1");
     expect(envFor("claude", "api")).not.toHaveProperty("CLAUDE_CODE_SANDBOXED");
     expect(envFor("codex", "spur-page-films")).not.toHaveProperty("CLAUDE_CODE_SANDBOXED");
+  });
+
+  it("buildSessionEnv is the tool keys over the pure session env base", async () => {
+    const { _buildSessionEnvForTests, _sessionEnvBaseForTests } =
+      await import("../../src/session-service.js");
+    const args = {
+      agent: "claude" as const,
+      projectId: "api",
+      sessionId: "s-1",
+      artifactsSessionId: "s-1",
+      dataDir: TEST_DATA_DIR,
+      repoPath: "/tmp/repo",
+      symlinks: [],
+      extraEnv: { EXTRA: "1" },
+    };
+    const base = _sessionEnvBaseForTests(args);
+    const full = _buildSessionEnvForTests({ ...args, sessionToolDir: "/tmp/tools/s-1" });
+
+    for (const key of ["SPUR_SESSION_TOOL_DIR", "SPUR_SLOT_COMMAND", "PATH"]) {
+      expect(base).not.toHaveProperty(key);
+    }
+    expect(full).toEqual({
+      SPUR_SESSION_TOOL_DIR: "/tmp/tools/s-1",
+      SPUR_SLOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_TODO_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_SNAPSHOT_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_STATUS_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      SPUR_AGENT_STATE_COMMAND: expect.stringMatching(/^\/tmp\/tools\/s-1\//),
+      PATH: expect.stringMatching(/^\/tmp\/tools\/s-1:/),
+      ...base,
+    });
+    expect(
+      _buildSessionEnvForTests({
+        ...args,
+        sessionToolDir: "/tmp/tools/s-1",
+        extraEnv: { PATH: "/custom" },
+      })["PATH"],
+    ).toBe("/custom");
   });
 
   it("fresh-launch restore of a page agent sends its spawn prompt without the restore prefix", async () => {
@@ -62310,11 +62522,13 @@ describe("SessionService", () => {
       }
 
       it("moves open and held items to the successor before launch and cancels source items after finalize", async () => {
-        const { service, sourceIds } = await seedHandoff();
+        const { service, sessions, sourceIds } = await seedHandoff();
         const actualTodo = await vi.importActual<typeof todoModule>("../../src/todo.js");
+        let markerAtLaunch: string | undefined;
         let ledgerAtLaunch: TodoProjection | null | undefined;
         sendMessageToTmuxMock.mockImplementation(async (name: string) => {
           if (name === "api-2" && ledgerAtLaunch === undefined) {
+            markerAtLaunch = sessions.get("api-2")?.handoffSourceId;
             ledgerAtLaunch = actualTodo.readTodoIfPresent(TEST_DATA_DIR, "api-2");
           }
         });
@@ -62322,6 +62536,7 @@ describe("SessionService", () => {
         const response = await service.handoff("api-1", { agent: "cursor" });
 
         expect(response.movedTodoItems).toBe(2);
+        expect(markerAtLaunch).toBe("api-1");
         expect(ledgerAtLaunch?.items).toHaveLength(2);
         const successor = await service.readTodo("api-2");
         expect(successor.items.map((item) => [item.text, item.status])).toEqual([
@@ -62573,6 +62788,103 @@ describe("SessionService", () => {
         reserveNextSessionIdMock.mockReset().mockResolvedValue("api-3");
         const response = await service.handoff("api-1", { agent: "cursor" });
         expect(response.movedTodoItems).toBe(2);
+        service.dispose();
+      });
+
+      it("reboot restore skips an unlaunched handoff successor and leaves the source items open", async () => {
+        const { service: seeder, sessions } = await seedCrashWindow("spawning", undefined, {
+          handoffSourceId: "api-1",
+        });
+        seeder.dispose();
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+        });
+        const service = await createDisposedSessionService();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+
+        const pending = service.reconcileStoppedSessions();
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await pending;
+        await service.restoreRebootedSessions(result.driftedSessions);
+
+        expect(result.scanned).toBe(1);
+        expect(result.drifted).toBe(1);
+        expect(result.driftedSessions).toEqual([]);
+        expect(restoreSpy).not.toHaveBeenCalled();
+        expect(sessions.get("api-2")).toMatchObject({
+          status: "stopped",
+          stopReason: "runtime_lost",
+        });
+        expect((await service.readTodo("api-1")).items.map((item) => item.status)).toEqual([
+          "open",
+          "held",
+        ]);
+        service.dispose();
+      });
+
+      it("reboot restore skips an unlaunched handoff successor with no ledger copies", async () => {
+        const { service: seeder, sessions } = await seedHandoff(
+          { status: "stopped", stopReason: "manual_pause" },
+          { items: false },
+        );
+        sessions.set(
+          "api-2",
+          sessionRecord({
+            id: "api-2",
+            workspaceId: "api-1",
+            status: "spawning",
+            worktreePath: "/tmp/spur-worktrees/api/api-1",
+            handoffSourceId: "api-1",
+          }),
+        );
+        seeder.dispose();
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+        });
+        const service = await createDisposedSessionService();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+
+        const pending = service.reconcileStoppedSessions();
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await pending;
+        await service.restoreRebootedSessions(result.driftedSessions);
+
+        expect(result.driftedSessions).toEqual([]);
+        expect(restoreSpy).not.toHaveBeenCalled();
+        service.dispose();
+      });
+
+      it("reboot restore still relaunches a handoff successor that began its launch", async () => {
+        const { service: seeder, sessions } = await seedCrashWindow(
+          "spawning",
+          { status: "stopped", stopReason: "manual_pause" },
+          { agentLaunchId: "launch-1", handoffSourceId: "api-1" },
+        );
+        seeder.dispose();
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: { api: { ...config.projects.api, restoreAfterReboot: true } },
+        });
+        const service = await createDisposedSessionService();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        const restoreSpy = vi.spyOn(service, "restore").mockResolvedValue({} as never);
+
+        const pending = service.reconcileStoppedSessions();
+        await vi.advanceTimersByTimeAsync(250);
+        const result = await pending;
+        await service.restoreRebootedSessions(result.driftedSessions);
+
+        expect(result.driftedSessions).toEqual([{ id: "api-2", project: "api" }]);
+        expect(restoreSpy).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledWith("api-2");
+        expect(sessions.get("api-2")).toMatchObject({ status: "stopped" });
         service.dispose();
       });
 
@@ -86031,6 +86343,381 @@ describe("SessionService", () => {
         await service.get("api-1");
         expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
         expect(eventsNamed("session.submit.released")).toHaveLength(0);
+        service.dispose();
+      });
+    });
+
+    describe("launch hold past the ceiling", () => {
+      const LAUNCH_HOLD_DETAIL = "State: needs_input (launch prompt unconfirmed)";
+      const beforeLaunchHold = Date.parse(PENDING_LAUNCH_AT) - 1_000;
+
+      async function launchCeilingFixture(
+        agent: (typeof holdAgents)[number],
+        state: "waiting" | "working",
+        offsetMs: number,
+        options: { activityAtMs?: number; extra?: Partial<SessionRecord> } = {},
+      ) {
+        const sessions = createSessionStore();
+        sessions.set(
+          "api-1",
+          runningSession({
+            agent,
+            launchCommand: agentLaunchCommands[agent],
+            agentSessionId: "ses_1",
+            submitUnconfirmedAt: PENDING_LAUNCH_AT,
+            queuedMessages: { messages: ["later"], awaitingPrompt: true },
+            ...options.extra,
+          }),
+        );
+        mockAgentActivity(agent, options.activityAtMs ?? beforeLaunchHold, state);
+        const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + offsetMs);
+        return { sessions, service: await deferredService() };
+      }
+
+      const launchHoldDetails = () =>
+        eventsNamed("session.state.classified").filter(
+          (entry) => (entry as { message?: string }).message === LAUNCH_HOLD_DETAIL,
+        );
+      const classifiedMessages = () =>
+        logSpurEventMock.mock.calls
+          .map(([, entry]) => entry as { event: string; message?: string })
+          .filter((entry) => entry.event === "session.state.classified")
+          .map((entry) => entry.message);
+
+      it.each(holdAgents)(
+        "raises needs_input once for a %s launch hold past the ceiling",
+        async (agent) => {
+          const { sessions, service } = await launchCeilingFixture(agent, "waiting", 1_000);
+          const events: unknown[] = [];
+          service.attentionEvents.subscribe((event) => events.push(event));
+
+          const view = await service.get("api-1");
+          expect(view.state).toBe("needs_input");
+          expect(view.request).toBeUndefined();
+          expect(view.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+          expect(view).not.toHaveProperty("submitFailedMessage");
+          const internals = sessionServiceInternals(service);
+          for (let poll = 0; poll < 3; poll += 1) await internals.pollAttentionStates(false);
+
+          expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+          expect(sendDesktopNotificationMock).toHaveBeenLastCalledWith({
+            title: "Spur needs input [api-1]",
+            message:
+              "Launch prompt not confirmed after 10 min.\nPress Submit prompt in the web view, or pause and restore the session.",
+            urgent: false,
+          });
+          expect(events).toEqual([
+            expect.objectContaining({
+              kind: "attention",
+              attention: "needs_input",
+              origin: "detected",
+            }),
+          ]);
+          expect(events[0]).not.toHaveProperty("request");
+          expect(eventsNamed("session.submit.released")).toEqual([]);
+          expect(classifiedMessages().filter((message) => message === LAUNCH_HOLD_DETAIL)).toEqual([
+            LAUNCH_HOLD_DETAIL,
+          ]);
+          expect(tmuxTexts()).toEqual([]);
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["later"]);
+          expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+          service.dispose();
+        },
+      );
+
+      type HoldPollStep = "hold" | "working" | "dialog" | "clear" | "newhold";
+      const HOLD_ALERT_TEXT =
+        "Launch prompt not confirmed after 10 min.\nPress Submit prompt in the web view, or pause and restore the session.";
+      const DIALOG_ALERT_TEXT =
+        "Agent is waiting for a reply or approval.\nRun `spur list` to respond.";
+      const CODEX_MCP_DIALOG = [
+        "  Field 1/1",
+        '  Allow the playwright MCP server to run tool "browser_navigate"?',
+        "",
+        "  › 1. Allow                   Run the tool and continue.",
+        "    2. Allow for this session  Run the tool and remember this choice for this session.",
+        "    3. Always allow            Run the tool and remember this choice for future tool calls.",
+        "    4. Cancel                  Cancel this tool call",
+        "  enter to submit | esc to cancel",
+      ].join("\n");
+
+      it.each<[string, HoldPollStep[], string[]]>([
+        ["hold,hold,hold", ["hold", "hold", "hold"], [HOLD_ALERT_TEXT]],
+        ["hold,working,hold (same hold)", ["hold", "working", "hold"], [HOLD_ALERT_TEXT]],
+        ["hold,dialog", ["hold", "dialog"], [HOLD_ALERT_TEXT, DIALOG_ALERT_TEXT]],
+        [
+          "hold,working,dialog",
+          ["hold", "working", "dialog"],
+          [HOLD_ALERT_TEXT, DIALOG_ALERT_TEXT],
+        ],
+        ["dialog,hold", ["dialog", "hold"], [DIALOG_ALERT_TEXT, HOLD_ALERT_TEXT]],
+        [
+          "hold, cleared, new hold",
+          ["hold", "clear", "newhold"],
+          [HOLD_ALERT_TEXT, HOLD_ALERT_TEXT],
+        ],
+      ])("alerts per launch hold edge: %s", async (_name, steps, expectedTexts) => {
+        const { sessions, service } = await launchCeilingFixture("codex", "waiting", 1_000);
+        const events: unknown[] = [];
+        service.attentionEvents.subscribe((event) => events.push(event));
+        const internals = sessionServiceInternals(service);
+
+        for (const step of steps) {
+          if (step === "dialog") {
+            // Hookless codex keeps status provenance under the dialog override.
+            readAgentHookStateMock.mockReturnValue(null);
+            captureTmuxPaneMock.mockResolvedValue(CODEX_MCP_DIALOG);
+            const scanned = await internals.classifySessionRecord(
+              sessions.get("api-1") as SessionRecord,
+              { scanPane: true },
+            );
+            expect(scanned.state).toBe("needs_input");
+            expect(internals.codexMcpDialogOverrides.has("api-1")).toBe(true);
+          } else {
+            internals.codexMcpDialogOverrides.delete("api-1");
+            captureTmuxPaneMock.mockResolvedValue("");
+            mockAgentActivity(
+              "codex",
+              beforeLaunchHold,
+              step === "working" ? "working" : "waiting",
+            );
+            if (step === "clear") {
+              const { submitUnconfirmedAt: _cleared, ...rest } = sessions.get(
+                "api-1",
+              ) as SessionRecord;
+              sessions.set("api-1", rest);
+            } else if (step === "newhold") {
+              sessions.set("api-1", {
+                ...(sessions.get("api-1") as SessionRecord),
+                submitUnconfirmedAt: new Date(Date.parse(PENDING_LAUNCH_AT) + 500).toISOString(),
+              });
+            }
+          }
+          await internals.pollAttentionStates(false);
+        }
+
+        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.message)).toEqual(
+          expectedTexts,
+        );
+        expect(events).toHaveLength(expectedTexts.length);
+        service.dispose();
+      });
+
+      it("keeps a launch hold under the ceiling waiting", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", -1_000);
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("keeps a launch hold past the ceiling working while the agent works", async () => {
+        const { service } = await launchCeilingFixture("claude", "working", 1_000);
+
+        expect((await service.get("api-1")).state).toBe("working");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("clears a launch hold past the ceiling on transcript activity without raising needs_input", async () => {
+        const { sessions, service } = await launchCeilingFixture("claude", "waiting", 1_000, {
+          activityAtMs: Date.parse(PENDING_LAUNCH_AT) + 1_000,
+        });
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
+        expect(eventsNamed("session.submit.confirmed")).toHaveLength(1);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        service.dispose();
+      });
+
+      it("holds the next pipeline step past the ceiling while the launch prompt is pending", async () => {
+        mockTimerPromisesSleepWithFakeTimers();
+        mockClaudeJsonlState("waiting");
+        const sessions = createSessionStore();
+        sessions.set(
+          "api-1",
+          runningSession({
+            submitUnconfirmedAt: PENDING_LAUNCH_AT,
+            updatedAt: "2026-03-18T10:00:00.000Z",
+            pipeline: {
+              steps: ["research", "test"],
+              nextStepIndex: 1,
+              awaitingStepIndex: 0,
+              status: "running",
+            },
+          }),
+        );
+        const { SessionService, SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + 1_000);
+        const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(tmuxTexts()).toEqual([]);
+        expect(sessions.get("api-1")?.pipeline?.awaitingStepIndex).toBe(0);
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        service.dispose();
+      });
+
+      it("refuses an immediate send past the ceiling naming the launch hold age and needs_input", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000);
+
+        // loadSessionServiceModule resets modules, so match the error by shape, not class.
+        await expect(
+          service.send("api-1", { message: "now", queue: false, interrupt: true }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          submitUnconfirmedAt: PENDING_LAUNCH_AT,
+          message: expect.stringMatching(
+            /^Agent has not confirmed the last prompt: api-1\. Waiting for its transcript activity; unconfirmed for 10 min and the session shows needs_input\./,
+          ),
+        });
+        expect(tmuxTexts()).toEqual([]);
+        service.dispose();
+      });
+
+      it("records one needs_input transition and wakes a needs_input subscriber once for a launch hold past the ceiling", async () => {
+        const { sessions, service } = await launchCeilingFixture("claude", "waiting", -1_000);
+        sessions.set("subscriber", runningSession({ id: "subscriber", tmuxSession: "subscriber" }));
+        const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        const subscriber = await service.get("subscriber");
+        const sent = vi.spyOn(service, "send").mockResolvedValue(subscriber);
+        service.subscribeToSessionStates("subscriber", {
+          targetSessionId: "api-1",
+          states: ["needs_input"],
+        });
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + 1_000);
+        for (let read = 0; read < 3; read += 1) await service.get("api-1");
+
+        await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+        for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
+        expect(sent).toHaveBeenCalledTimes(1);
+        const transitions = logSpurEventMock.mock.calls
+          .map(([, entry]) => entry as { event: string; sessionId?: string; details?: object })
+          .filter(
+            (entry) => entry.event === "session.state.transition" && entry.sessionId === "api-1",
+          );
+        expect(transitions).toHaveLength(1);
+        expect(transitions[0]?.details).toMatchObject({
+          fromState: "waiting",
+          toState: "needs_input",
+          source: "status",
+        });
+        const history = (
+          service as unknown as { stateHistory: Map<string, SessionStateTransition[]> }
+        ).stateHistory.get("api-1");
+        expect(history?.map((entry) => entry.state)).toEqual(["waiting", "needs_input"]);
+        service.dispose();
+      });
+
+      it("keeps a current task-status declaration over a launch hold past the ceiling", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000, {
+          extra: {
+            agentLaunchId: "launch-a",
+            taskStatusRevision: 1,
+            taskStatus: {
+              state: "completed",
+              revision: 1,
+              agentLaunchId: "launch-a",
+              updatedAt: PENDING_LAUNCH_AT,
+            },
+          },
+        });
+
+        const view = await service.get("api-1");
+        expect(view.state).toBe("completed");
+        expect(view.stateSource).toBe("task_status");
+        expect(view.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("does not force needs_input past the ceiling while the runtime probe is unresponsive", async () => {
+        const { service } = await launchCeilingFixture("codex", "waiting", 1_000, {
+          extra: { agentLaunchId: "launch-codex-1" },
+        });
+        readAgentHookStateMock.mockReturnValue(null);
+        const rolloutAt = (ageMs: number) => ({
+          rollout: {
+            state: "waiting" as const,
+            timestamp: new Date(Date.now() - ageMs).toISOString(),
+            timestampMs: Date.now() - ageMs,
+            filePath: "/tmp/ses_1/rollout.jsonl",
+            reason: "task_complete",
+          },
+          rateLimit: null,
+          threadId: "ses_1",
+        });
+        vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+          runtimeAlive: false,
+          paneUsable: false,
+          processAlive: false,
+          probeUnresponsive: true,
+          diagnostic: "ps failed: The operation was aborted",
+        });
+
+        // A stale rollout leaves the probe error; a fresh one recovers the state to waiting.
+        readCodexRolloutStateMock.mockResolvedValue(rolloutAt(61_000));
+        expect((await service.get("api-1")).state).toBe("error");
+        readCodexRolloutStateMock.mockResolvedValue(rolloutAt(5_000));
+        const view = await service.get("api-1");
+        expect(view.state).toBe("waiting");
+        expect(view.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("does not force needs_input past the ceiling once the session is no longer running", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000);
+        vi.spyOn(sessionServiceInternals(service), "settleSubmitHold").mockImplementation(
+          async (session) => ({ ...session, status: "stopped" }),
+        );
+
+        expect((await service.get("api-1")).state).toBe("waiting");
+        expect(launchHoldDetails()).toEqual([]);
+        service.dispose();
+      });
+
+      it("keeps the generic alert text when an authentication failure coincides with an overdue launch hold", async () => {
+        const { service } = await launchCeilingFixture("claude", "waiting", 1_000);
+        readClaudeJsonlStateMock.mockResolvedValue({
+          state: "needs_input",
+          serverError: false,
+          reader: {
+            filePath: "test.jsonl",
+            lastOffset: 0,
+            lastMtimeMs: beforeLaunchHold,
+            tailRecords: [
+              {
+                type: "assistant",
+                role: "assistant",
+                stopReason: "stop_sequence",
+                authenticationFailed: true,
+                timestampMs: beforeLaunchHold,
+              },
+            ],
+          },
+        });
+
+        expect((await service.get("api-1")).state).toBe("needs_input");
+        await sessionServiceInternals(service).pollAttentionStates(false);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenLastCalledWith({
+          title: "Spur needs input [api-1]",
+          message: "Agent is waiting for a reply or approval.\nRun `spur list` to respond.",
+          urgent: false,
+        });
+        expect(launchHoldDetails()).toEqual([]);
         service.dispose();
       });
     });

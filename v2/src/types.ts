@@ -446,6 +446,7 @@ export interface BacklogConfig {
   query: string;
   intervalMs: number;
   runOnStart: boolean;
+  hideLinkedTasksAfterClose?: boolean;
 }
 
 export interface GitHubCiSourceConfig extends BaseSourceConfig {
@@ -611,6 +612,8 @@ export interface SidecarConfig {
   mcp?: SidecarMcpConfig;
   /** Overrides sidecarGc.idleTtlMinutes for this sidecar only. */
   idleTtlMinutes?: number;
+  /** Shell command run before Spur signals this sidecar's pane on stop, reap and session teardown. */
+  stopCommand?: string;
 }
 
 export interface SidecarPortConfig {
@@ -1378,6 +1381,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: source session of the handoff that created this one; set at placeholder write. */
+  handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1642,6 +1647,7 @@ export interface SessionView extends Omit<
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1724,6 +1730,7 @@ export type DashboardOmittedField =
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1763,6 +1770,10 @@ export type SidecarStopReport =
   | { outcome: "nothing-to-stop" };
 
 export type SidecarStopView = SessionView & { sidecarStop: SidecarStopReport };
+
+export type SidecarStartView = SessionView & {
+  configRejected?: { path: string; error: string };
+};
 
 // Dropped from the list projection because they are the byte-heavy or
 // filesystem-walk-backed fields: `artifacts`/`artifactsTruncated` require a

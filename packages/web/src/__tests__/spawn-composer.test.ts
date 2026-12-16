@@ -33,7 +33,7 @@ describe("spawn composer payload builders", () => {
     expect(
       buildSpawnSessionPayload(
         composer({
-          branch: "!!!",
+          branch: "?*:",
           model: null,
           steps: [{ id: 1, value: " " }],
         }),
@@ -77,13 +77,22 @@ describe("spawn composer payload builders", () => {
       mode: "manager",
       authAccountId: "acc-work",
       attachments: [{ name: "bad_name.png", data: "abc" }],
-      branch: "feature-auth",
+      branch: "Feature-Auth!",
       planMode: true,
       selfDestruct: { enabled: true, conditions: "after tests" },
       steps: ["research"],
       slots: { links: [{ label: "tracker", url: "https://example.com/issues/42" }] },
       overrides: { worktree: true, defaultBranch: "main" },
     });
+  });
+
+  it("keeps a git-valid branch verbatim in the spawn payload", () => {
+    expect(buildSpawnSessionPayload(composer({ branch: "claude-PROJ-5542" })).branch).toBe(
+      "claude-PROJ-5542",
+    );
+    expect(buildSpawnSessionPayload(composer({ branch: "feature/PROJ_123" })).branch).toBe(
+      "feature/PROJ_123",
+    );
   });
 
   it("builds respawn payload without agent unless changed", () => {
