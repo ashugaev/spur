@@ -37924,7 +37924,7 @@ describe("SessionService", () => {
         sessions.set("api-2", {
           ...record,
           agentLaunchId: "successor",
-          stateSubscriptions: record.stateSubscriptions?.map((entry) => ({
+          stateSubscriptions: requireFixtureValue(record.stateSubscriptions).map((entry) => ({
             ...entry,
             lastDeliveredTransitionId: "successor-owned",
           })),
@@ -37968,7 +37968,7 @@ describe("SessionService", () => {
         sessions.set("api-2", {
           ...record,
           agentLaunchId: "successor",
-          stateSubscriptions: record.stateSubscriptions?.map((entry) => ({
+          stateSubscriptions: requireFixtureValue(record.stateSubscriptions).map((entry) => ({
             ...entry,
             lastDeliveredTransitionId: "successor-owned",
           })),
