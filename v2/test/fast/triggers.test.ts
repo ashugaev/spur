@@ -8039,10 +8039,11 @@ describe("startConfiguredTriggers", () => {
         ...waitingSession(staleActivity(), "stopped"),
         status: "stopped",
         runtimeAlive: false,
+        lifecycle: { operation: null },
       };
       const restoreTelegramConversation = vi
         .fn(async () => {
-          session = { ...waitingSession(staleActivity()), runtimeAlive: true };
+          session = { ...session, ...waitingSession(staleActivity()), runtimeAlive: true };
           writeSession(dataDir, { ...record, status: "running", agentLaunchId: "launch" });
           expect(await controller.queueStoppedTelegramText("api", "tg", second)).toBe("queued");
         })

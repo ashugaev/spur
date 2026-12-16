@@ -960,6 +960,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
   let flushTimer: NodeJS.Timeout | null = null;
   let autoCloseTimer: NodeJS.Timeout | null = null;
   let stopped = false;
+  const isStopped = (): boolean => stopped;
   const interactiveFlushTimers = new Set<NodeJS.Timeout>();
 
   const leaseForRoute = (
@@ -1868,7 +1869,6 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return;
       }
       if (
-        stopped ||
         memoryHoldEngaged() ||
         !isSendTriggerAllowed(current, batch.triggerId) ||
         !ownsTelegramTextTopic(config, batch.projectId, batch.sourceId, message)
@@ -1876,7 +1876,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return;
       checkpointTelegramUpdate(config.dataDir, batch.projectId, batch.sourceId, resume.updateId);
       let view = await deps.sessionService.get(sessionId);
-      if (stopped || view.lifecycle?.operation?.phase === "pending") return;
+      if (isStopped() || view.lifecycle.operation?.phase === "pending") return;
       if (view.status === "stopped" && isRestorableSession(view)) {
         if (!ownsTelegramTextTopic(config, batch.projectId, batch.sourceId, message)) return;
         try {
@@ -2077,7 +2077,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     stoppedText?: {
       queueKey: string;
       metadata: NonNullable<PersistedPendingBatch["stoppedTelegramText"]>;
-      admitted: () => void;
+      admitted: boolean;
     },
   ): Promise<void> => {
     const queueKey =
@@ -2094,7 +2094,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         const cached = pendingBatches.get(queueKey);
         const persisted = readPendingSendBatches(deps.config.dataDir).get(queueKey);
         if (stoppedText && persisted?.stoppedTelegramText) {
-          stoppedText.admitted();
+          stoppedText.admitted = true;
           return;
         }
         if (cached && !persisted) {
@@ -2211,7 +2211,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     });
     scheduleFlushLoop();
     if (stoppedText) {
-      stoppedText.admitted();
+      stoppedText.admitted = true;
       return;
     }
     if (activeClaim) return;
@@ -2544,7 +2544,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         (record) =>
           record.batch.sessionId === session.id &&
           record.stoppedTelegramText !== undefined &&
-          record.stoppedTelegramText?.agentSessionId === session.agentSessionId,
+          record.stoppedTelegramText.agentSessionId === session.agentSessionId,
       );
       if (session.status !== "stopped" && !(session.status === "running" && held)) return "pass";
       if (!ownsTelegramTextTopic(config, projectId, sourceId, message)) return "unavailable";
@@ -2565,20 +2565,25 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         trigger.send.prompt,
       )(message);
       if (!sendBatch) return "unavailable";
-      let queued = false;
-      await handleSendEvent(projectId, triggerId, TELEGRAM_MESSAGE_EVENT, trigger, sendBatch, {
+      const receipt = {
         queueKey,
         metadata: { updateId: message.updateId, agentSessionId: session.agentSessionId ?? null },
-        admitted: () => {
-          queued = true;
-        },
-      });
-      if (queued && !session.agentSessionId) {
+        admitted: false,
+      };
+      await handleSendEvent(
+        projectId,
+        triggerId,
+        TELEGRAM_MESSAGE_EVENT,
+        trigger,
+        sendBatch,
+        receipt,
+      );
+      if (receipt.admitted && !session.agentSessionId) {
         logger.warn(
           `[trigger:${projectId}/${triggerId}] Telegram input retained for ${session.id}: original conversation ID is unavailable`,
         );
       }
-      return queued ? "queued" : "unavailable";
+      return receipt.admitted ? "queued" : "unavailable";
     },
     nudgeSession(sessionId: string): void {
       if (stopped) return;
