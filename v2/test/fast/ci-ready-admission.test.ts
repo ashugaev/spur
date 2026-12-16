@@ -937,6 +937,7 @@ test("parallel CI lanes retain every real validation command and checkout identi
   const ci = await workflow("ci.yml");
   const commands = {
     quality: [
+      "printf 'logical_cpus=%s\\n' \"$(getconf _NPROCESSORS_ONLN)\"\nprintf 'memory_bytes=%s\\n' \"$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))\"\n",
       "pnpm install --frozen-lockfile",
       "pnpm format:check",
       "pnpm lint",

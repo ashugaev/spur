@@ -31,6 +31,10 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.quality-admission.result == 'success') }}
     steps:
       - uses: actions/checkout@v5
+      - name: Runner capacity
+        run: |
+          printf 'logical_cpus=%s\n' "$(getconf _NPROCESSORS_ONLN)"
+          printf 'memory_bytes=%s\n' "$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))"
       - uses: pnpm/action-setup@v5
         with:
           dest: ${{ runner.temp }}/pnpm-setup
