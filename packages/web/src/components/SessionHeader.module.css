@@ -125,8 +125,16 @@
   color: var(--desk-tone);
 }
 
-.readyAction {
+.closeMenuAction {
+  color: var(--color-text-secondary);
+}
+
+.selectedDeskTab .closeMenuAction svg {
   color: var(--color-status-ready);
+}
+
+.selectedDeskTab [role="menu"] .killMenuIcon {
+  color: var(--color-status-error);
 }
 
 .deskMoreTarget:hover,

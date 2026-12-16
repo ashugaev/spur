@@ -12,6 +12,15 @@ export const SESSION_MENU_ITEM_CLASS = cn(
   FOCUS_RING_CLASS,
 );
 
+export function restoreHeaderFocus(button: HTMLButtonElement | null): void {
+  if (
+    !button?.isConnected || button.disabled || button.getAttribute("aria-disabled") === "true" ||
+    button.getClientRects().length === 0 || button.closest("[inert]")
+  ) return;
+  const { visibility } = getComputedStyle(button);
+  if (visibility !== "hidden" && visibility !== "collapse") button.focus();
+}
+
 interface HeaderMenuProps {
   label: string;
   trigger: ReactNode;
@@ -19,7 +28,7 @@ interface HeaderMenuProps {
   triggerClassName: string;
   disabled?: boolean;
   anchorToSelectedTab?: boolean;
-  children: (close: () => void) => ReactNode;
+  children: (close: () => void, restoreFocus: () => void) => ReactNode;
 }
 
 function selectedTabRect(button: HTMLButtonElement): DOMRect {
@@ -152,7 +161,7 @@ export function SessionHeaderMenu({
           role="menu"
           style={menuStyle}
         >
-          {children(() => setOpen(false))}
+          {children(() => setOpen(false), () => restoreHeaderFocus(buttonRef.current))}
         </div>
       ) : null}
     </div>

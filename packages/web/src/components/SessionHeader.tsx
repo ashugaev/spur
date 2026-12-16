@@ -22,6 +22,7 @@ import {
   SessionHeaderMenu,
   SessionHeaderMenuItem,
   SESSION_MENU_ITEM_CLASS,
+  restoreHeaderFocus,
 } from "@/components/SessionHeaderMenu";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import { SessionMutes } from "@/components/SessionMutes";
@@ -65,9 +66,9 @@ interface SessionHeaderProps {
   wake: ReactNode;
   copyIcon: ReactNode;
   moreIcon: ReactNode;
-  onRename: () => void;
-  onAddAgent: () => void;
-  onHandoff: () => void;
+  onRename: (returnFocus?: () => void) => void;
+  onAddAgent: (returnFocus?: () => void) => void;
+  onHandoff: (returnFocus?: () => void) => void;
   onSwitchAccount: () => void;
   onPause: () => Promise<unknown>;
   onRestart: () => Promise<unknown>;
@@ -153,10 +154,12 @@ function SessionTitle({
   title,
   disabled,
   onRename,
+  phone,
 }: {
   title: string;
   disabled: boolean;
-  onRename: () => void;
+  onRename: (returnFocus?: () => void) => void;
+  phone: boolean;
 }) {
   const tooltipId = useId();
   const [tooltip, setTooltip] = useState(false);
@@ -179,10 +182,11 @@ function SessionTitle({
         aria-label={`Rename: ${title}`}
         className={cn(styles.title, FOCUS_RING_CLASS, disabled && "cursor-not-allowed opacity-50")}
         onBlur={() => setTooltip(false)}
-        onClick={() => {
+        onClick={(event) => {
           if (disabled) return;
           setTooltip(false);
-          onRename();
+          const button = event.currentTarget;
+          onRename(phone ? undefined : () => restoreHeaderFocus(button));
         }}
         onFocus={(event) => inspectTitle(event.currentTarget)}
         onKeyDown={(event) => {
@@ -282,7 +286,7 @@ function SessionActions({
         phone ? "size-11 text-[var(--color-text-secondary)] aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]" : cn(styles.desktopMenuTarget, styles.agentMenuTrigger, "size-5 border-transparent"),
       )}
     >
-      {(close) => {
+      {(close, restoreFocus) => {
         const launch = (action: () => void) => () => {
           close();
           action();
@@ -302,7 +306,7 @@ function SessionActions({
                     <path d="M4 7h13M13 3l4 4-4 4M20 17H7M11 13l-4 4 4 4" />
                   </SessionHeaderIcon>
                 }
-                onClick={launch(onHandoff)}
+                onClick={launch(() => onHandoff(phone ? undefined : restoreFocus))}
                 title="Pass this task to another agent in the same workspace"
               >
                 Handoff to another agent
@@ -391,7 +395,7 @@ function SessionActions({
               <SessionHeaderMenuItem
                 busyLabel={busyAction === "complete" ? "Closing session" : undefined}
                 disabled={disabled}
-                className="text-[var(--color-status-ready)]"
+                className={phone ? "text-[var(--color-status-ready)]" : styles.closeMenuAction}
                 icon={<CloseSessionIcon />}
                 onClick={run(onComplete)}
                 title={CLOSE_SESSION_TOOLTIP}
@@ -404,7 +408,7 @@ function SessionActions({
                 busyLabel={busyAction === "kill" ? "Killing session" : undefined}
                 disabled={disabled}
                 className="text-[var(--color-status-error)]"
-                icon={<AlertIcon className="size-3.5 shrink-0" />}
+                icon={<AlertIcon className={cn("size-3.5 shrink-0", !phone && styles.killMenuIcon)} />}
                 onClick={run(onKill)}
                 shortcut="Shift+K"
               >
@@ -467,7 +471,7 @@ export function SessionHeader(props: SessionHeaderProps) {
           key={action.id}
           aria-label={busyAction === action.id ? STRIP_BUSY_LABELS[action.id] : action.label}
           aria-busy={busyAction === action.id || undefined}
-          className={cn(action.primary ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS, styles.stripControl, action.id === "complete" && styles.readyAction)}
+          className={cn(action.primary ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS, styles.stripControl)}
           disabled={mutationDisabled}
           onClick={action.run}
           title={action.id === "complete" ? CLOSE_SESSION_TOOLTIP : undefined}
@@ -522,6 +526,7 @@ export function SessionHeader(props: SessionHeaderProps) {
             disabled={Boolean(session.lifecyclePending) || busyAction !== null}
             title={title}
             onRename={onRename}
+            phone={phone}
           />
         </nav>
         <div className={cn(styles.tags, "shrink-0")}>

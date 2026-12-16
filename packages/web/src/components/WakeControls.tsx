@@ -58,6 +58,7 @@ interface WakeControlsProps {
   onRefresh: () => Promise<void>;
   showSuccessToast: (message: string) => number;
   showErrorToast: (message: string) => number;
+  inputFieldEdges?: boolean;
 }
 
 export function WakeControls({
@@ -66,6 +67,7 @@ export function WakeControls({
   onRefresh,
   showSuccessToast,
   showErrorToast,
+  inputFieldEdges = false,
 }: WakeControlsProps) {
   const summaries = useMemo(() => getWakeSummaries(session), [session]);
   const [open, setOpen] = useState(false);
@@ -239,7 +241,10 @@ export function WakeControls({
                 Message
                 <textarea
                   aria-label={`${summary.label} message`}
-                  className="mt-1 block w-full min-h-[4.5rem] resize-y border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]"
+                  className={cn(
+                    "mt-1 block w-full min-h-[4.5rem] resize-y border bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]",
+                    inputFieldEdges ? "border-[var(--color-input-border)]" : "border-[var(--color-border-default)]",
+                  )}
                   disabled={rowBusy}
                   onChange={(event) => {
                     const value = event.target.value;

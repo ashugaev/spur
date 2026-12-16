@@ -248,7 +248,7 @@ export function SessionDesk({
 }: {
   activity: string | null;
   busy: boolean;
-  onAdd: () => void;
+  onAdd: (returnFocus?: () => void) => void;
   projectId?: string;
   session: DashboardSession;
   agentMenu?: ReactNode;
@@ -356,7 +356,7 @@ export function SessionDesk({
           "aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]",
         )}
       >
-        {(close) => (
+        {(close, restoreFocus) => (
           <>
             {overflow.length ? (
               <>
@@ -397,7 +397,7 @@ export function SessionDesk({
               icon={<AddDeskAgentIcon />}
               onClick={() => {
                 close();
-                onAdd();
+                onAdd(mobile ? undefined : restoreFocus);
               }}
               title={deskAgentTitle(session)}
             >

@@ -59,6 +59,93 @@ function boxesOverlap(first: ElementBox, second: ElementBox): boolean {
   );
 }
 
+async function controlContrastSample(target: Locator, kind: "edge" | "ink") {
+  const state = await target.evaluate((element, sampleKind) => {
+    const style = getComputedStyle(element);
+    const probe = document.createElement("span");
+    probe.style.color = sampleKind === "edge" ? "var(--color-input-border)" : "var(--color-text-primary)";
+    element.parentElement!.appendChild(probe);
+    const tokenColor = getComputedStyle(probe).color;
+    probe.remove();
+    const box = element.getBoundingClientRect();
+    const svg = element.querySelector("svg");
+    return {
+      box: { x: box.x, y: box.y, width: box.width, height: box.height },
+      color: sampleKind === "edge" ? style.borderTopColor : style.color,
+      tokenColor,
+      glyphColor: svg ? getComputedStyle(svg).color : null,
+      paddingLeft: style.paddingLeft, paddingTop: style.paddingTop,
+      borderWidth: style.borderTopWidth,
+    };
+  }, kind);
+  expect(state.color).toBe(state.tokenColor);
+  const clip = {
+    x: Math.max(0, Math.floor(state.box.x) - 2),
+    y: Math.max(0, Math.floor(state.box.y) - 2),
+    width: 0, height: 0,
+  };
+  clip.width = Math.ceil(state.box.x + state.box.width) - clip.x + 2;
+  clip.height = Math.ceil(state.box.y + state.box.height) - clip.y + 2;
+  const raster = await target.page().screenshot({ clip, scale: "css", animations: "disabled", caret: "hide" });
+  const pixels = await target.page().evaluate(async ({ png, box, origin, sampleKind, tokenColor }) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${png}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Screenshot pixel context unavailable");
+    context.drawImage(image, 0, 0);
+    const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const at = (x: number, y: number) => {
+      if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) throw new Error("Pixel outside control patch");
+      const index = (y * canvas.width + x) * 4;
+      return [rgba[index], rgba[index + 1], rgba[index + 2]];
+    };
+    const channels = tokenColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+    if (!channels) throw new Error(`Unsupported computed ink: ${tokenColor}`);
+    const expected = channels.slice(1).map(Number);
+    let foreground = expected;
+    let backgrounds: number[][];
+    let matchingInkPixels = 0;
+    if (sampleKind === "edge") {
+      const x = Math.round(box.x + box.width / 2) - origin.x;
+      const y = Math.round(box.y) - origin.y;
+      foreground = at(x, y);
+      backgrounds = [at(x, y - 1), at(x, y + 1)];
+      matchingInkPixels = foreground.every((channel, index) => channel === expected[index]) ? 1 : 0;
+    } else {
+      const counts = new Map<string, { rgb: number[]; count: number }>();
+      for (let y = Math.ceil(box.y - origin.y) + 2; y < Math.floor(box.y + box.height - origin.y) - 2; y += 1) {
+        for (let x = Math.ceil(box.x - origin.x) + 2; x < Math.floor(box.x + box.width - origin.x) - 2; x += 1) {
+          const rgb = at(x, y);
+          if (rgb.every((channel, index) => channel === expected[index])) matchingInkPixels += 1;
+          else {
+            const key = rgb.join(",");
+            const previous = counts.get(key);
+            counts.set(key, { rgb, count: (previous?.count ?? 0) + 1 });
+          }
+        }
+      }
+      const ground = [...counts.values()].sort((a, b) => b.count - a.count)[0];
+      if (!ground) throw new Error("No actual control ground in screenshot");
+      backgrounds = [ground.rgb];
+    }
+    const luminance = (rgb: number[]) => rgb.map((value) => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+    const ratios = backgrounds.map((background) => {
+      const first = luminance(foreground);
+      const second = luminance(background);
+      return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+    });
+    return { foreground, backgrounds, matchingInkPixels, ratios };
+  }, { png: raster.toString("base64"), box: state.box, origin: clip, sampleKind: kind, tokenColor: state.tokenColor });
+  return { state, pixels, raster };
+}
+
 // Reads each character's rendered x-center via Range.getBoundingClientRect() and asserts
 // the x-centers are non-decreasing left to right, i.e. the visual order matches the
 // original string order. DOM-text assertions (getByText) are unchanged by bidi reordering
@@ -811,22 +898,26 @@ test.describe("S1: Session detail header", () => {
 
     await page.goto(`/sessions/${session.id}`);
     const dialog = page.getByRole("dialog", { name: /edit title/i });
+    const origin = page.getByRole("button", { name: "Rename: Agent title", exact: true });
 
     await openTitleMenu(page);
     await expect(dialog).toBeVisible();
     await expect(page.getByLabel("Session title")).toBeFocused();
     await page.getByRole("button", { name: /^cancel$/i }).click();
     await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
 
     await openTitleMenu(page);
     await expect(dialog).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
 
     await openTitleMenu(page);
     await expect(dialog).toBeVisible();
     await page.mouse.click(2, 2);
     await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
   });
 
   test("title save failing with 409 shows a toast and keeps the draft", async ({ page }) => {
@@ -851,6 +942,9 @@ test.describe("S1: Session detail header", () => {
     await expect(page.getByText("title editing unavailable")).toBeVisible();
     await expect(page.getByLabel("Session title")).toHaveValue("Manual title");
     await expect(page.locator("h1")).toContainText("Agent title");
+    await page.getByRole("button", { name: /^cancel$/i }).click();
+    await expect(page.getByRole("dialog", { name: /edit title/i })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Rename: Agent title", exact: true })).toBeFocused();
   });
 
   test("edit title always prefills with the currently displayed title", async ({ page }) => {
@@ -2106,6 +2200,52 @@ test.describe("S2: Actions bar", () => {
     });
   });
 
+  test("desktop Handoff Cancel returns focus after one held refusal", async ({ page }) => {
+    await page.setViewportSize({ width: 744, height: 1000 });
+    let calls = 0;
+    let body: Record<string, unknown> | null = null;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const session = makeWorkingSession({ id: "detail-handoff-return-focus", agent: "codex" });
+    await mockSessionDetail(page, session);
+    await mockAgentModels(page, { claude: [{ id: "fixture-target", label: "Fixture target" }] });
+    await mockSpawnDefaults(page);
+    await page.route(`**/api/sessions/${session.id}/handoff`, async (route) => {
+      calls += 1;
+      body = route.request().postDataJSON() as Record<string, unknown>;
+      await held;
+      await route.fulfill({
+        status: 409, contentType: "application/json",
+        body: JSON.stringify({ error: "Fixture handoff refusal" }),
+      });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    const origin = page.getByRole("button", { name: "Agent actions", exact: true });
+    await origin.focus();
+    await origin.press("ArrowDown");
+    await page.getByRole("menuitem", { name: "Handoff to another agent", exact: true }).press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Handoff", exact: true });
+    const agent = dialog.getByRole("combobox", { name: "Handoff agent" });
+    await expect(agent).toHaveValue("claude");
+    await expect(dialog.getByRole("button", { name: "Handoff model" })).toHaveText(/Fixture target/);
+    const notes = dialog.getByRole("textbox", { name: "Handoff notes" });
+    await notes.fill("Retain handoff notes");
+    await dialog.getByRole("button", { name: /^handoff$/i }).click();
+    await expect.poll(() => calls).toBe(1);
+    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+    release();
+    await expect(page.getByText("Fixture handoff refusal")).toBeVisible();
+    await expect(notes).toHaveValue("Retain handoff notes");
+    await expect(agent).toHaveValue("claude");
+    expect(body).toMatchObject({ agent: "claude", model: "fixture-target", notes: "Retain handoff notes" });
+    await expect(origin).not.toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
+    await expect(origin).toHaveAttribute("aria-expanded", "false");
+    expect(calls).toBe(1);
+  });
+
   test("Desk agent modal sends fixed session context with model, branch, plan, and steps", async ({
     page,
   }) => {
@@ -2275,6 +2415,50 @@ test.describe("S2: Actions bar", () => {
     await expect.poll(() => spawnCalls).toBe(1);
     releaseSpawn?.();
     await expect(page).toHaveURL(/\/sessions\/detail-s2-desk-single-next/);
+  });
+
+  test("desktop Spawn Cancel returns focus after one held quota refusal", async ({ page }) => {
+    await page.setViewportSize({ width: 744, height: 1000 });
+    let spawnCalls = 0;
+    let releaseSpawn!: () => void;
+    const held = new Promise<void>((resolve) => { releaseSpawn = resolve; });
+    const session = makeWorkingSession({ id: "detail-desk-return-focus" });
+    await mockSessionDetail(page, session);
+    await mockAgentModels(page, { claude: [{ id: "opus", label: "Opus" }] });
+    await mockSpawnDefaults(page);
+    await page.route("**/api/spawn", async (route) => {
+      spawnCalls += 1;
+      await held;
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: "account_cooldown", provider: "claude", error: "Fixture cooldown", cooldownUntil: null,
+        }),
+      });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    const origin = page.getByRole("button", { name: "Desk actions", exact: true });
+    await origin.focus();
+    await origin.press("ArrowDown");
+    await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Spawn agent" });
+    const prompt = dialog.getByRole("textbox", { name: "Desk agent prompt" });
+    await prompt.fill("Retain fixture draft");
+    const submit = dialog.getByRole("button", { name: /^spawn$/i });
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => spawnCalls).toBe(1);
+    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+    releaseSpawn();
+    await expect(dialog.getByRole("button", { name: "Create anyway" })).toBeVisible();
+    await expect(prompt).toHaveValue("Retain fixture draft");
+    await expect(origin).not.toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
+    await expect(origin).toHaveAttribute("aria-expanded", "false");
+    expect(spawnCalls).toBe(1);
   });
 
   test("link workspace access entries are visible when configured", async ({ page }) => {
@@ -5721,25 +5905,160 @@ for (const touch of [false, true]) {
   });
 }
 
-test.describe("Desktop completed header tone", () => {
+test.describe("Desktop Close presentation", () => {
   test.use({ viewport: { width: 744, height: 1000 } });
+
+  const closeColors = (target: Locator) => target.evaluate((element) => {
+    const resolve = (token: string) => {
+      const probe = document.createElement("span");
+      probe.style.color = `var(${token})`;
+      element.appendChild(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    };
+    return {
+      secondary: resolve("--color-text-secondary"), ready: resolve("--color-status-ready"),
+      error: resolve("--color-status-error"), working: resolve("--color-status-working"),
+    };
+  });
+
   for (const theme of ["dark", "light"] as const) {
-    test(`keeps the completed Close session text in ready tone in ${theme}`, async ({ page }) => {
+    test(`keeps completed strip Close label and icon secondary in ${theme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: theme });
       const session = makeWorkingSession({ id: `detail-completed-tone-${theme}`, state: "completed" });
       await mockSessionDetail(page, session);
       await page.goto(`/sessions/${session.id}`);
       const close = page.getByRole("button", { name: "Close Session", exact: true });
-      const ready = await close.evaluate((element) => {
-        const probe = document.createElement("span");
-        probe.style.color = "var(--color-status-ready)";
-        element.appendChild(probe);
-        const color = getComputedStyle(probe).color;
-        probe.remove();
-        return color;
+      const colors = await closeColors(close);
+      await expect(close).toHaveCSS("color", colors.secondary);
+      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS("color", colors.secondary);
+      await expect(close.locator("svg")).toHaveCSS("color", colors.secondary);
+      await expect(page.getByRole("button", { name: "Agent actions", exact: true }).locator("svg")).toHaveCSS("color", colors.ready);
+    });
+
+    test(`keeps Agent menu Close label secondary and icon ready in ${theme}`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({ id: `detail-menu-close-tone-${theme}` });
+      await mockSessionDetail(page, session);
+      await page.goto(`/sessions/${session.id}`);
+      await page.getByRole("button", { name: "Agent actions", exact: true }).click();
+      const close = page.getByRole("menuitem", { name: "Close Session", exact: true });
+      const colors = await closeColors(close);
+      await expect(close).toHaveCSS("color", colors.secondary);
+      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS("color", colors.secondary);
+      await expect(close.locator("svg")).toHaveCSS("color", colors.ready);
+    });
+
+    test(`keeps Agent menu Kill label and filled glyph in error tone in ${theme}`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({ id: `detail-menu-kill-tone-${theme}` });
+      await mockSessionDetail(page, session);
+      await page.goto(`/sessions/${session.id}`);
+      const origin = page.getByRole("button", { name: "Agent actions", exact: true });
+      await origin.click();
+      const kill = page.getByRole("menuitem", { name: "Kill", exact: true });
+      const colors = await closeColors(kill);
+      await expect(kill).toHaveCSS("color", colors.error);
+      await expect(kill.getByText("Kill", { exact: true })).toHaveCSS("color", colors.error);
+      await expect(kill.locator("svg")).toHaveCSS("color", colors.error);
+      await expect(kill.locator("svg")).toHaveCSS("fill", colors.error);
+      const close = page.getByRole("menuitem", { name: "Close Session", exact: true });
+      await expect(close).toHaveCSS("color", colors.secondary);
+      await expect(close.locator("svg")).toHaveCSS("color", colors.ready);
+      await expect(page.getByRole("menuitem", { name: "Logs", exact: true }).locator("svg")).toHaveCSS("color", colors.secondary);
+      await expect(origin.locator("svg")).toHaveCSS("color", colors.working);
+      await expect(origin.locator("xpath=ancestor::*[@aria-current='page'][1]").locator("svg").first()).toHaveCSS("color", colors.secondary);
+    });
+  }
+});
+
+test.describe("Desktop control contrast", () => {
+  test.use({ viewport: { width: 744, height: 1000 } });
+
+  for (const theme of ["light", "dark"] as const) {
+    for (const width of [744, 1440]) {
+      test(`Wake Message edges meet 3:1 at ${width} in ${theme}`, async ({ page }, testInfo) => {
+        await page.setViewportSize({ width, height: 1000 });
+        await page.emulateMedia({ colorScheme: theme });
+        const session = makeWorkingSession({
+          id: `detail-wake-contrast-${width}-${theme}`,
+          intervalWake: {
+            nextDueAt: new Date(Date.now() + 300_000).toISOString(),
+            intervalMs: 300_000, message: "Interval fixture message",
+          },
+          scheduledWake: {
+            dueAt: new Date(Date.now() + 600_000).toISOString(), message: "Scheduled fixture message",
+          },
+        });
+        await mockSessionDetail(page, session);
+        await page.goto(`/sessions/${session.id}`);
+        await page.getByRole("button", { name: "2 wakes configured" }).click();
+        for (const label of ["Interval wake message", "Wake message"]) {
+          const field = page.getByRole("textbox", { name: label, exact: true });
+          await expect(field).toBeEnabled();
+          const sample = await controlContrastSample(field, "edge");
+          expect(sample.state.borderWidth).toBe("1px");
+          expect(sample.state.paddingLeft).toBe("8px");
+          expect(sample.state.paddingTop).toBe("6px");
+          expect(sample.state.box.height).toBeGreaterThanOrEqual(72);
+          expect(sample.pixels.matchingInkPixels).toBe(1);
+          expect(sample.pixels.ratios).toHaveLength(2);
+          for (const ratio of sample.pixels.ratios) expect(ratio).toBeGreaterThanOrEqual(3);
+          await testInfo.attach(`${label}-${width}-${theme}.png`, { body: sample.raster, contentType: "image/png" });
+          await testInfo.attach(`${label}-${width}-${theme}.json`, {
+            body: JSON.stringify({ state: sample.state, pixels: sample.pixels }), contentType: "application/json",
+          });
+        }
       });
-      await expect(close).toHaveCSS("color", ready);
-      await expect(page.getByRole("button", { name: "Agent actions", exact: true }).locator("svg")).toHaveCSS("color", ready);
+    }
+
+    test(`Spawn error dismiss meets 4.5:1 on its actual ${theme} ground`, async ({ page }, testInfo) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({ id: `detail-dismiss-contrast-${theme}`, agent: "claude" });
+      let calls = 0;
+      await mockSessionDetail(page, session);
+      await mockAgentModels(page, { claude: [{ id: "fixture-model", label: "Fixture model" }] });
+      await mockSpawnDefaults(page);
+      await page.route("**/api/spawn", async (route) => {
+        calls += 1;
+        await route.fulfill({
+          status: 409, contentType: "application/json",
+          body: JSON.stringify({ code: "account_cooldown", provider: "claude", error: "Fixture cooldown", cooldownUntil: null }),
+        });
+      });
+      await page.goto(`/sessions/${session.id}`);
+      await clickSessionAction(page, "Add agent to desk");
+      const dialog = page.getByRole("dialog", { name: "Spawn agent" });
+      const prompt = dialog.getByRole("textbox", { name: "Desk agent prompt" });
+      await prompt.fill("Retain fixture draft");
+      const submit = dialog.getByRole("button", { name: /^spawn$/i });
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      const dismiss = dialog.getByRole("button", { name: "Dismiss spawn error" });
+      await expect(dismiss).toBeEnabled();
+      for (const state of ["idle", "hover", "focus"] as const) {
+        await page.mouse.move(1, 1);
+        if (state === "hover") await dismiss.hover();
+        if (state === "focus") await dismiss.focus();
+        const sample = await controlContrastSample(dismiss, "ink");
+        expect(sample.state.glyphColor).toBe(sample.state.tokenColor);
+        expect(sample.state.box.width).toBe(32);
+        expect(sample.state.box.height).toBe(32);
+        expect(sample.pixels.matchingInkPixels).toBeGreaterThan(0);
+        expect(sample.pixels.ratios[0]).toBeGreaterThanOrEqual(4.5);
+        await testInfo.attach(`spawn-dismiss-${state}-${theme}.png`, { body: sample.raster, contentType: "image/png" });
+        await testInfo.attach(`spawn-dismiss-${state}-${theme}.json`, {
+          body: JSON.stringify({ state: sample.state, pixels: sample.pixels }), contentType: "application/json",
+        });
+      }
+      await expect(prompt).toHaveValue("Retain fixture draft");
+      expect(calls).toBe(1);
+      await dismiss.click();
+      await expect(dialog.getByRole("alert")).toBeHidden();
+      await expect(dialog).toBeVisible();
+      await expect(prompt).toHaveValue("Retain fixture draft");
+      expect(calls).toBe(1);
     });
   }
 });

@@ -301,6 +301,304 @@ describe("SessionDetail reasoning validity", () => {
   );
 });
 
+describe("SessionDetail desktop dialog return focus", () => {
+  let requests: string[];
+  let spawnResponse: () => Promise<Response>;
+  let titleResponse: () => Promise<Response>;
+  let handoffResponse: () => Promise<Response>;
+  let phone: boolean;
+  let phoneListeners: Array<(event: MediaQueryListEvent) => void>;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    pushMock.mockReset();
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/sessions/api-a1");
+    requests = [];
+    phone = false;
+    phoneListeners = [];
+    spawnResponse = async () => Response.json({
+      code: "account_cooldown", provider: "claude", error: "Fixture cooldown", cooldownUntil: null,
+    }, { status: 409 });
+    titleResponse = async () => Response.json({ error: "Fixture title refusal" }, { status: 409 });
+    handoffResponse = async () => Response.json({ error: "Fixture handoff refusal" }, { status: 409 });
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches: query === "(width < 40rem)" && phone, media: query, onchange: null,
+      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+        if (query === "(width < 40rem)") phoneListeners.push(listener);
+      },
+      removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+        phoneListeners = phoneListeners.filter((entry) => entry !== listener);
+      },
+      addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    } as MediaQueryList));
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function () {
+      return { length: this.isConnected && getComputedStyle(this).display !== "none" ? 1 : 0 } as DOMRectList;
+    });
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/spawn") {
+        requests.push(url);
+        return spawnResponse();
+      }
+      if (url === "/api/sessions/api-a1/title") {
+        requests.push(url);
+        return titleResponse();
+      }
+      if (url === "/api/sessions/api-a1/handoff") {
+        requests.push(url);
+        return handoffResponse();
+      }
+      if (url === "/api/sessions/api-a1" || url === "/api/sessions/api-a2")
+        return Response.json(sessionFixture({ id: url.split("/").at(-1)! }));
+      if (url.includes("/conversation")) return Response.json(conversationFixture());
+      if (url.startsWith("/api/models"))
+        return Response.json({ models: [{ id: "sonnet", label: "Sonnet" }] });
+      if (url.includes("spawn-defaults"))
+        return Response.json({ model: "sonnet", worktree: true, reasoningEffort: null });
+      if (url === "/api/runtime/voice") return Response.json({ available: false });
+      return Response.json({});
+    });
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  function switchToPhone() {
+    act(() => {
+      phone = true;
+      for (const listener of phoneListeners) listener({ matches: true } as MediaQueryListEvent);
+    });
+  }
+
+  async function openSpawn() {
+    const origin = await screen.findByRole("button", { name: "Desk actions" });
+    origin.focus();
+    fireEvent.keyDown(origin, { key: "ArrowDown" });
+    const action = screen.getByRole("menuitem", { name: "Spawn agent" });
+    expect(action).toHaveFocus();
+    fireEvent.click(action);
+    const dialog = screen.getByRole("dialog", { name: "Spawn agent" });
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: /^spawn$/i })).toBeEnabled());
+    return { origin, dialog };
+  }
+
+  async function openTitle() {
+    const origin = await screen.findByRole("button", { name: /^Rename:/ });
+    origin.focus();
+    fireEvent.click(origin);
+    const dialog = screen.getByRole("dialog", { name: "Edit title" });
+    expect(within(dialog).getByLabelText("Session title")).toHaveFocus();
+    return { origin, dialog };
+  }
+
+  async function openHandoff() {
+    const origin = await screen.findByRole("button", { name: "Agent actions" });
+    origin.focus();
+    fireEvent.keyDown(origin, { key: "ArrowDown" });
+    const action = screen.getByRole("menuitem", { name: "Handoff to another agent" });
+    expect(action).toHaveFocus();
+    fireEvent.click(action);
+    const dialog = screen.getByRole("dialog", { name: "Handoff" });
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: /^handoff$/i })).toBeEnabled());
+    return { origin, dialog };
+  }
+
+  it.each(["Cancel", "✕", "backdrop"])(
+    "returns desktop Handoff dialog focus after one refused request and %s",
+    async (dismissal) => {
+      let release!: (response: Response) => void;
+      handoffResponse = () => new Promise((resolve) => { release = resolve; });
+      render(<SessionDetail sessionId="api-a1" />);
+      const { origin, dialog } = await openHandoff();
+      const agent = within(dialog).getByRole("combobox", { name: "Handoff agent" }) as HTMLSelectElement;
+      const selectedAgent = agent.value;
+      const notes = within(dialog).getByPlaceholderText("Optional notes for the next agent...");
+      fireEvent.change(notes, { target: { value: "Retain handoff notes" } });
+      const submit = within(dialog).getByRole("button", { name: /^handoff$/i });
+      submit.focus();
+      fireEvent.click(submit);
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      fireEvent.click(dialog);
+      expect(dialog).toBeInTheDocument();
+      await act(async () => release(Response.json({ error: "Fixture handoff refusal" }, { status: 409 })));
+      await screen.findByText("Fixture handoff refusal");
+      expect(notes).toHaveValue("Retain handoff notes");
+      expect(agent).toHaveValue(selectedAgent);
+      expect(origin).not.toHaveFocus();
+      expect(fetch).toHaveBeenCalledWith("/api/sessions/api-a1/handoff", expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ agent: selectedAgent, model: "sonnet", notes: "Retain handoff notes" }),
+      }));
+      if (dismissal === "backdrop") fireEvent.click(dialog);
+      else {
+        const close = within(dialog).getByRole("button", { name: dismissal, exact: true });
+        close.focus();
+        fireEvent.click(close);
+      }
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(origin).toHaveFocus();
+      expect(origin).toHaveAttribute("aria-expanded", "false");
+      expect(requests).toEqual(["/api/sessions/api-a1/handoff"]);
+    },
+  );
+
+  it("does not replay Handoff return focus after success or a later legacy phone open", async () => {
+    handoffResponse = async () => Response.json(sessionFixture({ id: "api-created" }), { status: 201 });
+    render(<SessionDetail sessionId="api-a1" />);
+    const { origin, dialog } = await openHandoff();
+    const submit = within(dialog).getByRole("button", { name: /^handoff$/i });
+    submit.focus();
+    fireEvent.click(submit);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(pushMock).toHaveBeenCalledOnce();
+    expect(origin).not.toHaveFocus();
+    switchToPhone();
+    fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Handoff to another agent" }));
+    const legacy = screen.getByRole("dialog", { name: "Handoff" });
+    const cancel = within(legacy).getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    fireEvent.click(cancel);
+    await waitFor(() => expect(legacy).not.toBeInTheDocument());
+    expect(origin).not.toHaveFocus();
+    expect(requests).toEqual(["/api/sessions/api-a1/handoff"]);
+  });
+
+  it("does not replay Handoff return focus after the desktop origin is replaced by the phone menu", async () => {
+    render(<SessionDetail sessionId="api-a1" />);
+    const { origin, dialog } = await openHandoff();
+    switchToPhone();
+    expect(origin).not.toBeInTheDocument();
+    const phoneOrigin = screen.getByRole("button", { name: "More session actions" });
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    fireEvent.click(cancel);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(origin).not.toHaveFocus();
+    expect(phoneOrigin).not.toHaveFocus();
+    expect(requests).toEqual([]);
+  });
+
+  it.each(["Cancel", "Close", "backdrop"])(
+    "returns desktop Spawn dialog focus after cooldown refusal and %s",
+    async (dismissal) => {
+      let release!: (response: Response) => void;
+      spawnResponse = () => new Promise((resolve) => { release = resolve; });
+      render(<SessionDetail sessionId="api-a1" />);
+      const { origin, dialog } = await openSpawn();
+      const prompt = within(dialog).getByRole("textbox", { name: "Desk agent prompt" });
+      fireEvent.change(prompt, { target: { value: "Retain fixture draft" } });
+      const submit = within(dialog).getByRole("button", { name: /^spawn$/i });
+      submit.focus();
+      fireEvent.click(submit);
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      fireEvent.click(dialog);
+      expect(dialog).toBeInTheDocument();
+      await act(async () => release(Response.json({
+        code: "account_cooldown", provider: "claude", error: "Fixture cooldown", cooldownUntil: null,
+      }, { status: 409 })));
+      await screen.findByRole("button", { name: "Create anyway" });
+      expect(prompt).toHaveValue("Retain fixture draft");
+      expect(origin).not.toHaveFocus();
+      if (dismissal === "backdrop") fireEvent.click(dialog);
+      else {
+        const close = within(dialog).getByRole("button", { name: dismissal, exact: true });
+        close.focus();
+        fireEvent.click(close);
+      }
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(origin).toHaveFocus();
+      expect(origin).toHaveAttribute("aria-expanded", "false");
+      expect(requests).toEqual(["/api/spawn"]);
+    },
+  );
+
+  it.each(["Cancel", "Cancel title edit", "backdrop", "Escape"])(
+    "returns desktop title-origin focus after refused save and %s",
+    async (dismissal) => {
+      let release!: (response: Response) => void;
+      titleResponse = () => new Promise((resolve) => { release = resolve; });
+      render(<SessionDetail sessionId="api-a1" />);
+      const { origin, dialog } = await openTitle();
+      const input = within(dialog).getByLabelText("Session title");
+      fireEvent.change(input, { target: { value: "Retain title draft" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      expect(within(dialog).getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(dialog).toBeInTheDocument();
+      await act(async () => release(Response.json({ error: "Fixture title refusal" }, { status: 409 })));
+      await screen.findByText("Fixture title refusal");
+      expect(input).toHaveValue("Retain title draft");
+      expect(origin).not.toHaveFocus();
+      if (dismissal === "backdrop") fireEvent.click(dialog);
+      else if (dismissal === "Escape") fireEvent.keyDown(input, { key: "Escape" });
+      else fireEvent.click(within(dialog).getByRole("button", { name: dismissal, exact: true }));
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(origin).toHaveFocus();
+      expect(requests).toEqual(["/api/sessions/api-a1/title"]);
+    },
+  );
+
+  it.each(["Spawn", "title"])("does not replay %s return focus to a hidden or replaced origin", async (kind) => {
+    const view = render(<SessionDetail sessionId="api-a1" />);
+    const first = await (kind === "Spawn" ? openSpawn() : openTitle());
+    first.origin.style.visibility = "hidden";
+    const other = document.createElement("button");
+    document.body.appendChild(other);
+    other.focus();
+    fireEvent.click(within(first.dialog).getByRole("button", { name: "Cancel", exact: true }));
+    await waitFor(() => expect(first.dialog).not.toBeInTheDocument());
+    expect(other).toHaveFocus();
+    first.origin.style.visibility = "";
+    const second = await (kind === "Spawn" ? openSpawn() : openTitle());
+    view.rerender(<SessionDetail sessionId="api-a2" />);
+    await waitFor(() => expect(second.origin).not.toBeInTheDocument());
+    other.focus();
+    fireEvent.click(within(second.dialog).getByRole("button", { name: "Cancel", exact: true }));
+    await waitFor(() => expect(second.dialog).not.toBeInTheDocument());
+    expect(other).toHaveFocus();
+    other.remove();
+  });
+
+  it("does not replay Spawn return focus after success or a later legacy phone open", async () => {
+    spawnResponse = async () => Response.json(sessionFixture({ id: "api-created" }), { status: 201 });
+    render(<SessionDetail sessionId="api-a1" />);
+    const { origin, dialog } = await openSpawn();
+    const submit = within(dialog).getByRole("button", { name: /^spawn$/i });
+    submit.focus();
+    fireEvent.click(submit);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(pushMock).toHaveBeenCalledOnce();
+    expect(origin).not.toHaveFocus();
+    switchToPhone();
+    fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add agent to desk" }));
+    const legacy = screen.getByRole("dialog", { name: "Desk agent" });
+    const cancel = within(legacy).getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    fireEvent.click(cancel);
+    await waitFor(() => expect(legacy).not.toBeInTheDocument());
+    expect(origin).not.toHaveFocus();
+    expect(requests).toEqual(["/api/spawn"]);
+  });
+
+  it("does not replay desktop title origin after a phone transition or a legacy phone open", async () => {
+    render(<SessionDetail sessionId="api-a1" />);
+    const { origin, dialog } = await openTitle();
+    switchToPhone();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel", exact: true }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(origin).not.toHaveFocus();
+    const legacy = await openTitle();
+    const input = within(legacy.dialog).getByLabelText("Session title");
+    expect(input).toHaveFocus();
+    fireEvent.click(within(legacy.dialog).getByRole("button", { name: "Cancel", exact: true }));
+    await waitFor(() => expect(legacy.dialog).not.toBeInTheDocument());
+    expect(legacy.origin).not.toHaveFocus();
+    expect(requests).toEqual([]);
+  });
+});
+
 describe("SessionDetail header", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -10072,6 +10370,25 @@ describe("SessionDetail lifecycle operation", () => {
     );
     await advance();
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+  });
+
+  it("shows historical diagnostics and Restore for an authoritatively stopped session", async () => {
+    const diagnostic = "Session status detection failed: tmux probe aborted";
+    mockLifecycleFetch(
+      () =>
+        sessionFixture({
+          status: "stopped",
+          state: "stopped",
+          runtimeAlive: false,
+          error: diagnostic,
+        }),
+      async () => new Response("{}"),
+    );
+    render(<SessionDetail sessionId="api-a1" />);
+    await advance();
+    expect(screen.getByText(diagnostic)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(screen.getByText("stopped")).toBeInTheDocument();
   });
 
   it("recovers backend pending restore across remount and uses actual settled error", async () => {

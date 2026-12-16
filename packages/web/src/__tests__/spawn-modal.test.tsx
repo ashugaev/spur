@@ -410,6 +410,24 @@ describe("SpawnModal", () => {
     expect(screen.getByRole("button", { name: "Dismiss spawn error" })).toBeDisabled();
   });
 
+  it.each([
+    ["primary", false], ["primary", true], [undefined, false], [undefined, true],
+  ] as const)("keeps opted-in error dismiss dispatch and pending gates for ink=%s, submitting=%s", (dismissInk, submitting) => {
+    const onDismiss = vi.fn();
+    const { onSubmit, onClose } = renderModal(deskMode, {
+      submitting,
+      error: { message: "Fixture cooldown", onDismiss, dismissInk },
+    });
+    const dismiss = screen.getByRole("button", { name: "Dismiss spawn error" });
+    if (submitting) expect(dismiss).toBeDisabled();
+    else expect(dismiss).toBeEnabled();
+    fireEvent.click(dismiss);
+    expect(onDismiss).toHaveBeenCalledTimes(submitting ? 0 : 1);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Fixture cooldown");
+  });
+
   it("renders a plain error without an action", () => {
     renderModal(spawnMode, { error: { message: "Failed to spawn", onDismiss: vi.fn() } });
     expect(screen.getByRole("alert")).toHaveTextContent("Failed to spawn");

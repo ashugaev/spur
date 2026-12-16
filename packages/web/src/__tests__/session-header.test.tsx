@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getActivityConfig } from "@/components/ActivityDot";
 import { SessionHeader } from "@/components/SessionHeader";
 import { WakeControls } from "@/components/WakeControls";
+import { PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { formatClockTime } from "@/lib/format";
 import { toDashboardSession, type SpurSessionView } from "@/lib/types";
 
@@ -345,6 +346,33 @@ describe("session header", () => {
       onRestore: asyncNoop,
     });
     expect(screen.getByRole("button", { name: "Restoring session" })).toBeDisabled();
+  });
+
+  it.each([
+    [false, "completed"],
+    [false, "working"],
+    [true, "working"],
+  ] as const)("retains Close dispatch and menu ownership for phone=%s, state=%s", async (phone, state) => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: phone && query === PHONE_QUERY,
+    }));
+    const onComplete = vi.fn(asyncNoop);
+    renderHeader(sessionFixture({ state }), { activity: state, onComplete });
+    const inStrip = !phone && state === "completed";
+    const trigger = screen.getByRole("button", { name: phone ? "More session actions" : "Agent actions" });
+    if (!inStrip) fireEvent.click(trigger);
+    const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: "Close Session" });
+    expect(close).toBeEnabled();
+    await act(async () => { fireEvent.click(close); });
+    expect(onComplete).toHaveBeenCalledOnce();
+    if (inStrip) {
+      fireEvent.click(trigger);
+      expect(screen.queryByRole("menuitem", { name: "Close Session" })).not.toBeInTheDocument();
+    } else {
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    }
   });
 
   it.each([null, "reopen"] as const)("orders respawn before reopen without changing callbacks or busy gates: %s", (busyAction) => {

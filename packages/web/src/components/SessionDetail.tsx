@@ -1807,6 +1807,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
+  const titleReturnFocusRef = useRef<(() => void) | null>(null);
   const sendingRef = useRef(false);
   const [answerConflict, setAnswerConflict] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
@@ -2480,6 +2481,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     onForceKill: () => handleAction("kill", { force: true }, { skipKillConfirm: true }),
     pageBusy: busyAction !== null,
     deskTitle: phone ? "Desk agent" : "Spawn agent",
+    deskErrorDismissInk: phone ? undefined : "primary",
     onBusyChange: setBusyAction,
   });
 
@@ -2691,8 +2693,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   }, [error, session, title]);
 
   const promptView = useMemo(() => (session ? parseSessionPromptView(session) : null), [session]);
-  const openTitleEditor = useCallback(() => {
+  const openTitleEditor = useCallback((returnFocus?: () => void) => {
     if (!session) return;
+    titleReturnFocusRef.current = returnFocus ?? null;
     // Always prefill with the title currently shown in the <h1> — the
     // derived/fallback string when the session has no stored title, not an
     // empty input.
@@ -2700,8 +2703,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     setTitleEditing(true);
   }, [session, title]);
   const closeTitleEditor = useCallback(() => {
+    const returnFocus = titleReturnFocusRef.current;
+    titleReturnFocusRef.current = null;
     setTitleEditing(false);
-  }, []);
+    if (!phone) returnFocus?.();
+  }, [phone]);
   const updateManualTitle = useCallback(
     async (nextTitle: string | null) => {
       if (!session || titleSaving) return;
@@ -2719,6 +2725,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         const accepted = lifecycleRef.current.acceptUpdate(payload);
         if (accepted && accepted.id === currentSessionIdRef.current)
           publishLifecycleSession(accepted);
+        titleReturnFocusRef.current = null;
         setTitleEditing(false);
         setTitleDraft("");
       } catch (titleError) {
@@ -3079,11 +3086,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               key={session.id}
               links={surfacedLinks}
               moreIcon={<KebabIcon />}
-              onAddAgent={() => actionDialogs.openDeskSpawn(session)}
+              onAddAgent={(returnFocus) => actionDialogs.openDeskSpawn(session, returnFocus)}
               onComplete={() => handleAction("complete")}
               onCopyBranch={copyBranch}
               onCopyId={() => void copyLabeledValue("Session id", session.id)}
-              onHandoff={() => actionDialogs.openHandoff(session)}
+              onHandoff={(returnFocus) => actionDialogs.openHandoff(session, returnFocus)}
               onKill={() => handleAction("kill", { force: true })}
               onLogs={() => void openLogs()}
               onPause={() => handleAction("pause")}
@@ -3108,6 +3115,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               wake={
                 wakeSummary ? (
                   <WakeControls
+                    inputFieldEdges={!phone}
                     onRefresh={loadSession}
                     onSessionUpdated={applySessionUpdate}
                     session={session}
