@@ -1581,6 +1581,7 @@ export function getAttentionLevel(session: DashboardSession): AttentionLevel {
 
   if (
     !session.runtimeAlive &&
+    session.workspaceExists &&
     (session.status === "paused" || session.status === "stopped") &&
     (session.state === "stopped" || session.state === "stale")
   ) {

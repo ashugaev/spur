@@ -129,6 +129,10 @@ describe("SessionRow actions menu", () => {
       ["Desk agent", "Handoff", "Restore", "Close Session", "Kill"],
     ],
     [
+      { status: "stopped", state: "stopped", runtimeAlive: false, workspaceExists: false },
+      ["Recover", "Close Session", "Kill"],
+    ],
+    [
       {
         status: "budget_limited",
         state: "budget_limited",

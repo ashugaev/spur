@@ -101,6 +101,25 @@ describe("getAttentionLevel", () => {
     },
   );
 
+  it.each(["stopped", "stale"] as const)(
+    "keeps dead %s sessions with missing workspace in Respond unless errors remain",
+    (state) => {
+      const session = toDashboardSession(
+        baseView({
+          status: "stopped",
+          state,
+          runtimeAlive: false,
+          workspaceExists: false,
+        }),
+      );
+      expect(getAttentionLevel(session)).toBe("respond");
+      expect(isRestorable(session)).toBe(false);
+      expect(getAttentionLevel({ ...session, error: "historical diagnostic" })).toBe("error");
+      expect(getAttentionLevel({ ...session, hasServiceIssues: true })).toBe("error");
+      expect(getAttentionLevel({ ...session, status: "budget_limited" })).toBe("respond");
+    },
+  );
+
   it("puts stopped sessions with explicit errors in the error lane", () => {
     const session = toDashboardSession(
       baseView({
