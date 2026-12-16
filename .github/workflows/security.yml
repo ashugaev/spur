@@ -38,6 +38,10 @@ jobs:
           fetch-depth: 0 # Full history for comprehensive scan
       - name: Install Gitleaks
         run: go install github.com/zricethezav/gitleaks/v8@v8.24.2 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
       - name: Run Gitleaks
         # Scope to the current branch's history (HEAD ancestry) only. Default
         # detect scans every ref in the clone; on the reused self-hosted runner
@@ -47,7 +51,19 @@ jobs:
           result=0
           gitleaks detect --source . --log-opts=HEAD --redact=100 --log-level warn --report-format json --report-path "$report" || result=$?
           if [ -f "$report" ]; then
-            jq '{count: length, findings: (.[0:20] | map({RuleID, File, StartLine, Commit}))}' "$report"
+            node --input-type=module - "$report" <<'NODE'
+          import { readFileSync } from "node:fs";
+          let findings;
+          try {
+            findings = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          } catch {
+            throw new Error("Invalid redacted Gitleaks report");
+          }
+          console.log(JSON.stringify({
+            count: findings.length,
+            findings: findings.slice(0, 20).map(({ RuleID, File, StartLine, Commit }) => ({ RuleID, File, StartLine, Commit })),
+          }));
+          NODE
           fi
           exit "$result"
 

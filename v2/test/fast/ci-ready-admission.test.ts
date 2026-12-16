@@ -852,6 +852,7 @@ type Workflow = {
           ref?: string;
           "persist-credentials"?: boolean;
           "go-version-file"?: string;
+          "node-version"?: number;
           cache?: boolean;
           name?: string;
           path?: string;
@@ -889,7 +890,15 @@ process.exit(${exitCode});
 `,
       );
       await chmod(stub, 0o700);
+      const forbiddenJq = join(root, "jq");
+      await writeFile(forbiddenJq, "#!/bin/sh\necho unexpected-jq >&2\nexit 127\n");
+      await chmod(forbiddenJq, 0o700);
       const definition = await workflow("security.yml");
+      expect(present(definition.jobs.gitleaks).steps).toContainEqual({
+        name: "Setup Node.js",
+        uses: "actions/setup-node@v5",
+        with: { "node-version": 22 },
+      });
       const step = present(present(definition.jobs.gitleaks).steps).find(
         (step) => step.name === "Run Gitleaks",
       );
