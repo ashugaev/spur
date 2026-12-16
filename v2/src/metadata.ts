@@ -1690,6 +1690,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const preflightTokenUsage = normalizePreflightTokenUsage(normalizedSession.preflightTokenUsage);
   const rateLimitClearFence = normalizeRateLimitClearFence(normalizedSession.rateLimitClearFence);
   const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
+  const finalQuestionAnswers = normalizeFinalQuestionAnswers(
+    normalizedSession.finalQuestionAnswers,
+  );
   const parsedAuth =
     normalizedSession.auth === undefined
       ? undefined
@@ -1836,13 +1839,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
-    ...(normalizedSession.finalQuestionAnswers !== undefined
-      ? {
-          finalQuestionAnswers: normalizeFinalQuestionAnswers(
-            normalizedSession.finalQuestionAnswers,
-          ),
-        }
-      : {}),
+    ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
       ? { submitRequeuedMessage: normalizedSession.submitRequeuedMessage }
