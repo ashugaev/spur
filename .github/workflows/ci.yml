@@ -65,8 +65,8 @@ jobs:
 
   install-candidate:
     name: Install Candidate
-    if: github.event_name == 'pull_request'
-    needs: quality
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.quality-admission.result == 'success' }}
+    needs: quality-admission
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -109,7 +109,6 @@ jobs:
           retention-days: 3
 
   playwright-admission:
-    needs: quality
     if: github.event_name == 'pull_request'
     uses: ./.github/workflows/ci-ready-admission.yml
     with:
@@ -118,8 +117,8 @@ jobs:
   playwright:
     name: Playwright E2E
     runs-on: ubuntu-latest
-    needs: [quality, playwright-admission]
-    if: ${{ !cancelled() && needs.quality.result == 'success' && (github.event_name != 'pull_request' || needs.playwright-admission.result == 'success') }}
+    needs: playwright-admission
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.playwright-admission.result == 'success') }}
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
@@ -137,7 +136,6 @@ jobs:
       - run: pnpm --dir packages/web exec playwright test
 
   runtime-integration-admission:
-    needs: quality
     if: github.event_name == 'pull_request'
     uses: ./.github/workflows/ci-ready-admission.yml
     with:
@@ -146,8 +144,8 @@ jobs:
   runtime-integration:
     name: Runtime Integration
     runs-on: ubuntu-latest
-    needs: [quality, runtime-integration-admission]
-    if: ${{ !cancelled() && needs.quality.result == 'success' && (github.event_name != 'pull_request' || needs.runtime-integration-admission.result == 'success') }}
+    needs: runtime-integration-admission
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.runtime-integration-admission.result == 'success') }}
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
@@ -167,7 +165,6 @@ jobs:
       - run: pnpm --dir v2 exec vitest run --config vitest.runtime.config.ts --reporter=verbose
 
   real-agent-smoke-admission:
-    needs: quality
     if: github.event_name == 'pull_request'
     uses: ./.github/workflows/ci-ready-admission.yml
     with:
@@ -176,8 +173,8 @@ jobs:
   real-agent-smoke:
     name: Real-Agent Smoke
     runs-on: ubuntu-latest
-    needs: [quality, real-agent-smoke-admission]
-    if: ${{ !cancelled() && needs.quality.result == 'success' && (github.event_name != 'pull_request' || needs.real-agent-smoke-admission.result == 'success') }}
+    needs: real-agent-smoke-admission
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.real-agent-smoke-admission.result == 'success') }}
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v5
