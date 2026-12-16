@@ -397,7 +397,19 @@ class QualityHostLock(unittest.TestCase):
         self.assertEqual(workflow.count("python3 scripts/ci-quality-test.py"), 1)
         self.assertEqual(workflow.count("python3 tests/ci/test_quality_host_lock.py"), 1)
         self.assertEqual(workflow.count("python3 tests/ci/test_quality_suites.py"), 1)
-        self.assertIn("      - run: pnpm build\n      - run: python3 tests/ci/test_quality_host_lock.py\n      - run: python3 tests/ci/test_quality_suites.py\n      - run: python3 scripts/ci-quality-test.py\n      - name: Telegram call offline boundaries", workflow)
+        units = workflow.split("\n  quality-tests:\n", 1)[1].split("\n  quality-fixtures:\n", 1)[0]
+        fixtures = workflow.split("\n  quality-fixtures:\n", 1)[1].split("\n  install-candidate:\n", 1)[0]
+        self.assertIn("      - run: pnpm build\n      - run: python3 tests/ci/test_quality_host_lock.py\n      - run: python3 tests/ci/test_quality_suites.py\n      - run: python3 scripts/ci-quality-test.py\n", units)
+        self.assertNotIn("Telegram call offline boundaries", units)
+        self.assertIn("      - name: Telegram call offline boundaries", fixtures)
+        for command in (
+            '"$VOICE_TEST_VENV/bin/python" -m unittest discover -s scripts/telegram-call -p \'test_*.py\'',
+            "pnpm test:deploy",
+            "bash v2/test/npm-init.test.sh",
+            "bash v2/test/install-and-restart.test.sh",
+        ):
+            self.assertIn(command, fixtures)
+        self.assertNotIn("python3 scripts/ci-quality-test.py", fixtures)
         self.assertNotIn("      - run: pnpm test\n", workflow)
 
     def test_fork_during_cleanup_cannot_release_lease(self):
