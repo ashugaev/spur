@@ -56,8 +56,8 @@ A mode is a prompt suffix naming a skill, set via `projects.<id>.modes.<name>.{s
 `chatId<0` selects canonical agent forum; missing/positive `chatId` disables agent communication; `allowedUsers`/`allowedChats` gates manual access — `v2/src/session-service.ts`, `v2/src/event-sources/telegram.ts`.
 Task launch, attention cards, topic lifecycle: [`/new`, `/work`, `/complete`, `/kill`](commands.md#source-reply); complete/kill topic deletion requires bot administrator `can_delete_messages`.
 A daily daemon sweep deletes topics still bound to completed/killed/archived/missing sessions (20 sessions per sweep, first sweep 24h after first boot) and posts a `removed by daily cleanup` notice in the group main topic — `v2/src/session-service.ts`.
-[`source reply`](commands.md#source-reply), questions, attention and typing use assigned topic; Telegram spawn assigns before launch; legacy destinations migrate on input/output — `v2/src/session-service.ts`.
-Bound handoff retains its Telegram source/forum in a successor-owned topic — `v2/src/session-service.ts`.
+[`source reply`](commands.md#source-reply), declared questions, menus and consent use the session-owned topic selected by valid binding or instance default — `v2/src/session-service.ts`.
+Handoff retains its source or selects the instance default for a successor-owned topic; unresolved predecessor allocations block handoff — `v2/src/session-service.ts`.
 DMs support commands/spawn tasks; existing-agent text, buttons and voice outside assigned topic redirect without delivery — `v2/src/event-sources/telegram.ts`.
 Telegram attachments (photo/document/audio/video/animation/voice/video_note/sticker): spawn/followup artifact references, optional captions, 10 files × 5 MiB; grouped albums reject late members — `v2/src/event-sources/telegram.ts`, `v2/src/types.ts`.
 Failed inbound update from an allowed user answers `Message not delivered. Send it again.` once in the same chat/topic (a forum-topic session lookup failure replaces the delivery ack); taps on buttons older than 48h answer in the group main — `v2/src/event-sources/telegram.ts`.
@@ -70,13 +70,15 @@ Queued Telegram sends suppress the waiting rename and ToDo nudges — `v2/src/se
 Assigned-topic typing: delivered, unanswered messages while session works; 10 min cap — `v2/src/session-service.ts`.
 Agent Markdown: bold, strike, inline/fenced code, HTTP(S) links and headings render as HTML; Telegram parse rejection retries plain text — `v2/src/telegram-markdown.ts`, `v2/src/telegram-source-state.ts`.
 Forum topic names: status emoji, title, session id, agent; names capped at 128 UTF-16 units, title truncation preserves identity when it fits — `v2/src/session-service.ts`.
-Generated Telegram launch instructions require source `chatId<0` and matching `telegram:message` send trigger — `v2/src/session-service.ts`.
+Generated Telegram launch instructions require source `chatId<0` and a permitted matching `telegram:message` send trigger — `v2/src/session-service.ts`.
 
 ## Event log retention
 
 `events.jsonl`, `user-actions.jsonl` under `dataDir`, sharded per session. `eventLog`/`userActionLog` cap+rotate via `hotBytes`/`shardHotBytes`/`retainArchives`; `eventLog.collapseWindowMs` (default `60000`) collapses repeated warn/error. Instance config only.
 
 ## Field reference
+
+- `telegram.defaultSource.{projectId,sourceId}` (instance only, optional): existing inline or registered Telegram forum source; omitted selects the sole eligible source, several require explicit selection, none disables unbound routing; valid bindings take precedence — `v2/src/config.ts`, `v2/src/telegram-routing.ts`.
 
 Type/constraint/default per key; full validation source `v2/src/config.ts`.
 

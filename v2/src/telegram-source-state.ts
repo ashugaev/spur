@@ -101,9 +101,25 @@ class TelegramApiError extends Error {
     readonly description: string,
     readonly status?: number,
     readonly retryAfterMs?: number,
+    readonly rejected = false,
   ) {
     super(`Telegram reply failed: ${description}`);
   }
+}
+
+export function telegramCreateWasRejected(error: unknown): boolean {
+  return telegramMutationWasRejected(error);
+}
+
+function telegramMutationWasRejected(error: unknown): boolean {
+  return (
+    error instanceof TelegramApiError &&
+    error.rejected &&
+    error.status !== undefined &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -138,7 +154,11 @@ async function callTelegram<T>(
   config: Pick<TelegramSourceConfig, "token">,
   method: string,
   body: Record<string, unknown> | FormData,
-  options: { retry?: false; transport?: TelegramTransport | undefined; create?: true } = {},
+  options: {
+    retry?: false;
+    transport?: TelegramTransport | undefined;
+    rejectionOnlyRetry?: true;
+  } = {},
 ): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
     const controller = options.transport ? new AbortController() : undefined;
@@ -172,7 +192,7 @@ async function callTelegram<T>(
         signal?.throwIfAborted();
         // Use status text below.
       }
-      if (response.ok && payload?.ok !== false && payload && "result" in payload) {
+      if (response.ok && payload?.ok === true && "result" in payload) {
         return payload.result;
       }
       throw new TelegramApiError(
@@ -181,13 +201,17 @@ async function callTelegram<T>(
         typeof payload?.parameters?.retry_after === "number"
           ? payload.parameters.retry_after * 1_000
           : undefined,
+        payload?.ok === false,
       );
     } catch (error) {
       options.transport?.signal.throwIfAborted();
       const delayMs =
         options.retry === false ||
         (options.transport && attempt >= 2) ||
-        (options.create && !(error instanceof TelegramApiError && error.status === 429))
+        (options.rejectionOnlyRetry &&
+          (attempt >= 2 ||
+            !telegramMutationWasRejected(error) ||
+            !(error instanceof TelegramApiError && error.status === 429)))
           ? null
           : retryDelay(error, attempt);
       if (options.transport && delayMs !== null && delayMs > 5_000) throw error;
@@ -242,7 +266,7 @@ export async function createTelegramTopic(
         chat_id: chatId,
         name,
       },
-      { transport, create: true },
+      { transport, rejectionOnlyRetry: true },
     );
     if (!topic || !Number.isInteger(topic.message_thread_id) || topic.message_thread_id <= 1) {
       throw new Error("Telegram topic creation returned no valid topic id");
@@ -326,20 +350,44 @@ async function sendTelegramPhotos(
   if (messageThreadId !== undefined) form.set("message_thread_id", String(messageThreadId));
   const file = (photo: TelegramPhoto): File =>
     new File([Buffer.from(photo.data)], photo.name, { type: photo.contentType });
-  const messageId = (sent: { message_id?: unknown } | undefined): number[] =>
-    Number.isInteger(sent?.message_id) ? [sent?.message_id as number] : [];
+  const messageId = (sent: unknown): number | undefined => {
+    const id =
+      typeof sent === "object" && sent !== null && "message_id" in sent
+        ? sent.message_id
+        : undefined;
+    return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : undefined;
+  };
   const [only] = photos;
   if (only && photos.length === 1) {
     form.set("photo", file(only));
-    return messageId(await callTelegram<{ message_id?: unknown }>(config, "sendPhoto", form));
+    const id = messageId(
+      await callTelegram<unknown>(config, "sendPhoto", form, { rejectionOnlyRetry: true }),
+    );
+    if (id === undefined) {
+      throw new Error("Telegram photo outcome unknown: no valid message id; not resent");
+    }
+    return [id];
   }
   form.set(
     "media",
     JSON.stringify(photos.map((_, index) => ({ type: "photo", media: `attach://p${index}` }))),
   );
   for (const [index, photo] of photos.entries()) form.set(`p${index}`, file(photo));
-  const sent = await callTelegram<{ message_id?: unknown }[]>(config, "sendMediaGroup", form);
-  return Array.isArray(sent) ? sent.flatMap(messageId) : [];
+  const sent = await callTelegram<unknown>(config, "sendMediaGroup", form, {
+    rejectionOnlyRetry: true,
+  });
+  const ids = Array.isArray(sent)
+    ? sent.flatMap((message: unknown) => {
+        const id = messageId(message);
+        return id === undefined ? [] : [id];
+      })
+    : [];
+  if (!Array.isArray(sent) || sent.length !== photos.length || ids.length !== sent.length) {
+    throw new Error(
+      `Telegram album outcome unknown: incomplete message ids (known message ids: ${ids.join(", ") || "none"}); not resent`,
+    );
+  }
+  return ids;
 }
 
 async function deleteTelegramMessage(
@@ -394,6 +442,7 @@ interface OutgoingChunk {
 function isParseError(error: unknown): boolean {
   return (
     error instanceof TelegramApiError &&
+    telegramMutationWasRejected(error) &&
     error.status === 400 &&
     error.description.toLowerCase().includes("can't parse entities")
   );
@@ -402,6 +451,8 @@ function isParseError(error: unknown): boolean {
 function isNotModifiedError(error: unknown): boolean {
   return (
     error instanceof TelegramApiError &&
+    telegramMutationWasRejected(error) &&
+    error.status === 400 &&
     error.description.toLowerCase().includes("message is not modified")
   );
 }
@@ -425,9 +476,12 @@ async function sendPlainTelegramMessage(
       ...(messageThreadId !== undefined ? { message_thread_id: messageThreadId } : {}),
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     },
-    { transport },
+    { transport, rejectionOnlyRetry: true },
   );
-  return Number.isInteger(sent?.message_id) ? (sent?.message_id as number) : undefined;
+  if (!Number.isInteger(sent?.message_id) || (sent?.message_id as number) <= 0) {
+    throw new Error("Telegram message outcome unknown: no valid message id; not resent");
+  }
+  return sent?.message_id as number;
 }
 
 /** Sends the HTML form; a parse rejection resends the raw text once. */
@@ -472,8 +526,8 @@ async function editTelegramMessage(
   replyMarkup?: TelegramInlineKeyboard,
   transport?: TelegramTransport,
 ): Promise<void> {
-  const edit = (text: string, parseMode?: "HTML"): Promise<unknown> =>
-    callTelegram(
+  const edit = async (text: string, parseMode?: "HTML"): Promise<void> => {
+    const result = await callTelegram<true | { message_id?: unknown } | null>(
       config,
       "editMessageText",
       {
@@ -483,8 +537,12 @@ async function editTelegramMessage(
         ...(parseMode ? { parse_mode: parseMode } : {}),
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       },
-      { transport },
+      { transport, rejectionOnlyRetry: true },
     );
+    if (result !== true && result?.message_id !== messageId) {
+      throw new Error("Telegram edit outcome unknown: no valid result; not resent");
+    }
+  };
   try {
     await edit(chunk.html, "HTML");
   } catch (error) {
@@ -547,6 +605,13 @@ async function sendTelegramReplyWithTransport(
     if (id !== undefined) messageIds.push(id);
   };
   const images = options.images ?? [];
+  const partialFailure = (error: unknown): Error => {
+    const cause = error instanceof Error ? error.message : String(error);
+    return new Error(
+      `Telegram reply failed after ${images.length} photo(s) were sent (message ids: ${messageIds.join(", ")}); later text may have been accepted; nothing resent: ${cause}`,
+      { cause: error },
+    );
+  };
   if (target.statusMessageId !== undefined && images.length === 0) {
     try {
       await editTelegramMessage(
@@ -562,6 +627,7 @@ async function sendTelegramReplyWithTransport(
       if (isNotModifiedError(error)) {
         messageIds.push(target.statusMessageId);
       } else {
+        if (!telegramMutationWasRejected(error)) throw error;
         // The edit failed for good: send new, as plain text (no second HTML attempt).
         collect(
           await sendPlainTelegramMessage(
@@ -576,17 +642,21 @@ async function sendTelegramReplyWithTransport(
         );
       }
     }
-    for (const [index, chunk] of chunks.slice(1).entries()) {
-      collect(
-        await sendTelegramMessage(
-          config,
-          target.chatId,
-          chunk,
-          target.messageThreadId,
-          chunkMarkup(index + 1),
-          transport,
-        ),
-      );
+    try {
+      for (const [index, chunk] of chunks.slice(1).entries()) {
+        collect(
+          await sendTelegramMessage(
+            config,
+            target.chatId,
+            chunk,
+            target.messageThreadId,
+            chunkMarkup(index + 1),
+            transport,
+          ),
+        );
+      }
+    } catch (error) {
+      throw partialFailure(error);
     }
     return { statusMessageIdConsumed: true, messageIds };
   }
@@ -610,12 +680,8 @@ async function sendTelegramReplyWithTransport(
       );
     }
   } catch (error) {
-    if (images.length === 0) throw error;
-    const cause = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Telegram reply failed after ${images.length} photo(s) were sent; resend the text only: ${cause}`,
-      { cause: error },
-    );
+    if (images.length === 0 && messageIds.length === 0) throw error;
+    throw partialFailure(error);
   }
   if (target.statusMessageId !== undefined) {
     await deleteTelegramMessage(config, target.chatId, target.statusMessageId);

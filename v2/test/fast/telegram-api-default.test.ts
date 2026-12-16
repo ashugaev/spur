@@ -1,0 +1,1873 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import type * as Tmux from "../../src/runtime-tmux.js";
+import type * as Processes from "../../src/agent-processes.js";
+import type * as Reaper from "../../src/sidecars/reap.js";
+import type * as Agents from "../../src/agents/index.js";
+import type * as Fs from "node:fs";
+import type * as ChildProcess from "node:child_process";
+import type * as Os from "node:os";
+import type * as PlaywrightSidecar from "../../src/sidecars/playwright.js";
+import type * as AgentExecutable from "../../src/agents/executable.js";
+import type * as AgentModels from "../../src/agents/models.js";
+import type * as CursorJsonlState from "../../src/cursor-jsonl-state.js";
+import type * as ClaudeJsonlState from "../../src/claude-jsonl-state.js";
+import type * as Gh from "../../src/gh.js";
+import type * as Version from "../../src/version.js";
+import type * as DiskSpace from "../../src/disk-space.js";
+import type { SessionAttentionEvent } from "../../src/session-request.js";
+import type {
+  SessionRecord,
+  TelegramRouteSnapshot,
+  TelegramTopicAllocation,
+} from "../../src/types.js";
+
+// External boundaries only. Routing, metadata, requests, source controller,
+// EventBus, triggers, batches and SessionService methods remain real.
+const native = vi.hoisted(() => {
+  const fs = process.getBuiltinModule("node:fs");
+  const phaseHome = process.env["HOME"];
+  if (!phaseHome) throw new Error("Qualified private HOME required");
+  const home = fs.mkdtempSync(`${phaseHome}/spur-telegram-native-import-`);
+  return {
+    initialHome: home,
+    home,
+    panes: new Set<string>(),
+    roots: new Set<string>(),
+    unexpectedProcesses: [] as string[],
+    sessionIds: new Map<string, string>(),
+    inputs: [] as { session: string; text: string }[],
+    launches: [] as string[],
+    prompts: [] as string[],
+    menu: false,
+    menuId: "synthetic-menu",
+    working: false,
+    activityAt: undefined as number | undefined,
+    beforeLaunch: undefined as ((id: string) => void) | undefined,
+    beforeLaunchCheck: undefined as (() => void) | undefined,
+    failRename: "",
+    bots: [] as { token: string; handlers: Map<string, (ctx: unknown) => Promise<void>> }[],
+  };
+});
+
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof ChildProcess>();
+  const path = process.getBuiltinModule("node:path");
+  const refuse = (operation: string): never => {
+    native.unexpectedProcesses.push(operation);
+    throw new Error(`Unexpected fixture child-process effect: ${operation}`);
+  };
+  const check = (args: readonly unknown[]): void => {
+    const [file, argv, options] = args;
+    const cwd =
+      typeof options === "object" && options !== null && "cwd" in options ? options.cwd : undefined;
+    const owned =
+      typeof cwd === "string" &&
+      [...native.roots].some(
+        (root) => path.resolve(cwd) === root || path.resolve(cwd).startsWith(`${root}${path.sep}`),
+      );
+    if (
+      typeof options === "object" &&
+      options !== null &&
+      (("shell" in options && options.shell) || ("env" in options && options.env))
+    )
+      refuse("git options");
+    if (
+      file !== "git" ||
+      !owned ||
+      !Array.isArray(argv) ||
+      !argv.every((arg: unknown) => typeof arg === "string")
+    )
+      refuse(String(file));
+    const read = JSON.stringify(argv);
+    if (
+      ![
+        JSON.stringify(["rev-parse", "--abbrev-ref", "HEAD"]),
+        JSON.stringify(["rev-parse", "HEAD"]),
+        JSON.stringify(["status", "--porcelain"]),
+        JSON.stringify(["rev-parse", "--is-inside-work-tree"]),
+        JSON.stringify(["rev-parse", "--git-dir"]),
+        JSON.stringify(["rev-parse", "--git-common-dir"]),
+      ].includes(read)
+    )
+      refuse(`git ${read}`);
+  };
+  const execFile = ((...args: Parameters<typeof actual.execFile>) => {
+    check(args);
+    return actual.execFile(...args);
+  }) as typeof actual.execFile;
+  const custom = Symbol.for("nodejs.util.promisify.custom");
+  Object.defineProperty(execFile, custom, {
+    value: (...args: unknown[]) => {
+      check(args);
+      const run: unknown = Reflect.get(actual.execFile, custom);
+      if (typeof run !== "function") return refuse("missing execFile promisify adapter");
+      return Reflect.apply(run, actual.execFile, args) as Promise<unknown>;
+    },
+  });
+  const guarded = {
+    ...actual,
+    execFile,
+    execFileSync: ((...args: Parameters<typeof actual.execFileSync>) => {
+      check(args);
+      return actual.execFileSync(...args);
+    }) as typeof actual.execFileSync,
+    exec: () => refuse("exec"),
+    execSync: () => refuse("execSync"),
+    spawn: () => refuse("spawn"),
+    spawnSync: () => refuse("spawnSync"),
+    fork: () => refuse("fork"),
+  };
+  return { ...guarded, default: guarded };
+});
+
+vi.mock("node:os", async (original) => {
+  const actual = await original<typeof Os>();
+  return {
+    ...actual,
+    homedir: () => {
+      if (!native.home) throw new Error("Fixture home not installed");
+      return native.home;
+    },
+    userInfo: () => ({
+      uid: 1000,
+      gid: 1000,
+      username: "fixture",
+      homedir: native.home,
+      shell: "/bin/sh",
+    }),
+  };
+});
+vi.mock("node:fs", async (original) => {
+  const actual = await original<typeof Fs>();
+  return {
+    ...actual,
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      if (native.failRename && String(args[1]).endsWith(native.failRename)) {
+        native.failRename = "";
+        throw new Error("Synthetic filesystem publication interruption");
+      }
+      return actual.renameSync(...args);
+    },
+  };
+});
+vi.mock("grammy", () => ({
+  Bot: class {
+    readonly handlers = new Map<string, (ctx: unknown) => Promise<void>>();
+    readonly api = {
+      getMe: async () => ({ id: 44, username: "FixtureBot" }),
+      setMyCommands: async () => true,
+      setChatMenuButton: async () => true,
+    };
+    constructor(readonly token: string) {
+      native.bots.push(this);
+    }
+    catch(): void {}
+    on(events: string | string[], handler: (ctx: unknown) => Promise<void>): void {
+      for (const event of typeof events === "string" ? [events] : events)
+        this.handlers.set(event, handler);
+    }
+  },
+}));
+vi.mock("@grammyjs/runner", () => ({
+  run: () => ({ task: () => undefined, stop: async () => {} }),
+}));
+vi.mock("../../src/runtime-tmux.js", async (original) => {
+  const actual = await original<typeof Tmux>();
+  const input = async (session: string, text: string) => {
+    native.inputs.push({ session, text });
+    if (native.activityAt !== undefined) native.activityAt = Date.now();
+  };
+  const rejectUnexpectedWriter = (operation: string): never => {
+    native.unexpectedProcesses.push(operation);
+    throw new Error(`Unexpected fixture native writer: ${operation}`);
+  };
+  return {
+    ...actual,
+    listTmuxSessionNames: async () => new Set(native.panes),
+    readTmuxServerPid: async () => ({ status: "absent" as const }),
+    tmuxSessionExists: async (id: string) => native.panes.has(id),
+    getTmuxSessionPresence: async (id: string) => ({
+      present: native.panes.has(id),
+      unresponsive: false,
+    }),
+    getTmuxPanePresence: async (id: string) => ({
+      dead: !native.panes.has(id),
+      unresponsive: false,
+    }),
+    tmuxPaneDead: async (id: string) => !native.panes.has(id),
+    tmuxPaneDeadStatus: async () => null,
+    getTmuxSessionActivity: async () => null,
+    probeTmuxProcessMatch: async (id: string) =>
+      native.panes.has(id)
+        ? { alive: true, via: "matcher" }
+        : { alive: false, unresponsive: false },
+    lookupTmuxPanePid: async (id: string) => ({
+      status: "ok",
+      panePid: native.panes.has(id) ? 2147483000 : null,
+      paneDead: false,
+    }),
+    getTmuxPanePid: async (id: string) => (native.panes.has(id) ? 2147483000 : null),
+    lookupTmuxSessionPanePids: async () => ({ status: "ok", panePids: [] }),
+    refreshTmuxFleetSnapshot: async () => {},
+    getFleetSessionRssBytes: async () => new Map<string, number>(),
+    captureTmuxPane: async () => "synthetic native prompt",
+    captureTmuxPaneOrEmpty: async () => "synthetic native prompt",
+    createTmuxSession: async (options: Parameters<typeof actual.createTmuxSession>[0]) => {
+      native.beforeLaunchCheck?.();
+      options.beforeLaunch?.();
+      native.beforeLaunch?.(options.sessionName);
+      native.launches.push(options.sessionName);
+      native.panes.add(options.sessionName);
+    },
+    killTmuxSession: async (id: string) => {
+      native.panes.delete(id);
+    },
+    killTmuxSessionTree: async () => rejectUnexpectedWriter("killTmuxSessionTree"),
+    waitForTmuxReady: async () => {},
+    sendMessageToTmux: input,
+    sendSensitiveMessageToTmux: input,
+    sendSubmitKeyToTmux: async () => rejectUnexpectedWriter("sendSubmitKeyToTmux"),
+    sendInterruptKeysToTmux: async () => rejectUnexpectedWriter("sendInterruptKeysToTmux"),
+    sendMenuSelectionKeys: async (session: string, index: number) => {
+      native.inputs.push({ session, text: `menu:${index}` });
+      native.menu = false;
+    },
+    createTmuxSidecarSession: async () => {
+      throw new Error("Unexpected synthetic sidecar launch");
+    },
+    createTmuxCommandSession: async () => {
+      throw new Error("Unexpected synthetic command launch");
+    },
+  };
+});
+vi.mock("../../src/agent-processes.js", async (original) => {
+  const actual = await original<typeof Processes>();
+  return {
+    ...actual,
+    capturePaneAgentProcesses: async () => ({ status: "ok", processes: [] }),
+    captureDetachedAgentProcesses: async () => ({ status: "ok", processes: [], complete: true }),
+    listDetachedSessionOwners: async () => ({ status: "ok", sessionIds: [] }),
+    terminateAgentProcesses: async () => ({ status: "clear" }),
+    terminateDetachedSessionProcesses: async () => ({ status: "clear" }),
+  };
+});
+vi.mock("../../src/sidecars/reap.js", async (original) => {
+  const actual = await original<typeof Reaper>();
+  return {
+    ...actual,
+    snapshotProcesses: async () => ({ ok: true, byPid: new Map(), byPgid: new Map() }),
+    readProcessStarttime: async () => 12345,
+  };
+});
+vi.mock("../../src/sidecars/playwright.js", async (original) => ({
+  ...(await original<typeof PlaywrightSidecar>()),
+  sweepLeakedPlaywright: async () => 0,
+}));
+vi.mock("../../src/agents/executable.js", async (original) => {
+  const actual = await original<typeof AgentExecutable>();
+  return {
+    ...actual,
+    resolveAgentExecutable: () => ({ command: "synthetic-native", path: null, source: "path" }),
+  };
+});
+vi.mock("../../src/agents/index.js", async (original) => {
+  const actual = await original<typeof Agents>();
+  return {
+    ...actual,
+    buildAgentLaunchPlan: (_agent: string, prompt: string) => {
+      native.prompts.push(prompt);
+      return { launchCommand: "synthetic-native", initialMessage: prompt, readyMarkers: [] };
+    },
+    createAgentSubmitAckBinding: async () => null,
+    resumeAgentSubmitAckBinding: async () => null,
+    agentHasLaunchSubmitAck: () => false,
+    agentWaitsForSubmitAck: () => false,
+    findAgentSessionId: async (...args: Parameters<typeof actual.findAgentSessionId>) => {
+      if (args[0] !== "cursor") return null;
+      const key = args[2]?.cursorConfigDir ?? args[1];
+      let id = native.sessionIds.get(key);
+      if (!id) {
+        id = randomUUID();
+        native.sessionIds.set(key, id);
+      }
+      return id;
+    },
+    setupAgentHooks: async () => ({}),
+  };
+});
+vi.mock("../../src/agents/models.js", async (original) => ({
+  ...(await original<typeof AgentModels>()),
+  resolveCursorLaunchModel: async (model: string | undefined) => model,
+  listAgentModelCatalog: async () => ({ models: [], defaultReasoningEfforts: [] }),
+}));
+vi.mock("../../src/cursor-jsonl-state.js", async (original) => ({
+  ...(await original<typeof CursorJsonlState>()),
+  readCursorJsonlState: async () => ({
+    state: native.working ? "working" : "waiting",
+    reader: {
+      filePath: "synthetic.jsonl",
+      lastOffset: 0,
+      lastMtimeMs: native.activityAt ?? Date.now(),
+      tailRecords: [],
+      trailingRecords: [],
+      usesTurnEnded: false,
+      turnEnded: !native.working,
+    },
+    rateLimit: null,
+  }),
+}));
+vi.mock("../../src/claude-jsonl-state.js", async (original) => ({
+  ...(await original<typeof ClaudeJsonlState>()),
+  readClaudeJsonlState: async () => ({
+    state: native.working ? "working" : native.menu ? "needs_input" : "waiting",
+    reader: {
+      filePath: "synthetic.jsonl",
+      lastOffset: 0,
+      lastMtimeMs: Date.now(),
+      tailRecords:
+        native.menu && !native.working
+          ? [
+              {
+                type: "assistant",
+                requestsUserInput: true,
+                pendingMenu: {
+                  id: native.menuId,
+                  question: "Choose fixture",
+                  options: [{ text: "Continue", index: 0 }],
+                },
+              },
+            ]
+          : [],
+    },
+    rateLimit: null,
+  }),
+}));
+vi.mock("../../src/gh.js", async (original) => ({
+  ...(await original<typeof Gh>()),
+  initializeGhPath: async () => ({
+    status: "unavailable",
+    message: "No external GitHub in fixture",
+  }),
+}));
+vi.mock("../../src/version.js", async (original) => ({
+  ...(await original<typeof Version>()),
+  getVersion: () => "0.0.0-fixture",
+}));
+vi.mock("../../src/desktop-notify.js", () => ({ sendDesktopNotification: async () => {} }));
+vi.mock("../../src/disk-space.js", async (original) => {
+  const actual = await original<typeof DiskSpace>();
+  return {
+    ...actual,
+    // Synthetic OS capacity, not a host measurement; retain real spawn preflight.
+    readFreeKb: vi.fn<typeof actual.readFreeKb>().mockResolvedValue(100 * 1024 * 1024),
+  };
+});
+
+import { startServer, type StartedServer } from "../../src/server.js";
+import { SessionService } from "../../src/session-service.js";
+import {
+  readSession,
+  listSessions,
+  writeSession,
+  readTelegramBindings,
+  writeTelegramBindings,
+  readTelegramReplyTarget,
+  writeTelegramReplyTarget,
+  readTelegramAllocation,
+  readPendingSendBatches,
+  writeTelegramAllocation,
+  writeTelegramTopicGcClock,
+  writeInterfaceConsent,
+} from "../../src/metadata.js";
+import { writeConfigRegistryFile } from "../../src/registry.js";
+import { sessionArtifactsDir } from "../../src/session-artifacts.js";
+import { EventBus } from "../../src/event-bus.js";
+import type { SpurEvent } from "../../src/event-sources/types.js";
+import { readEventLog } from "../../src/event-log.js";
+import { proposeConsent } from "../../src/review-interface-consent.js";
+import { createTempDir, startOnFreePort } from "../helpers/common.js";
+import { DISK_PROBE_TIMEOUT_MS, readFreeKb } from "../../src/disk-space.js";
+
+type ApiBody = Record<string, unknown>;
+interface TelegramCall {
+  method: string;
+  token: string;
+  body: ApiBody;
+}
+const fixtures: { stop(): Promise<void> }[] = [];
+const fetchNetwork = globalThis.fetch;
+
+afterEach(async () => {
+  const stopped = await Promise.allSettled(fixtures.splice(0).map((fixture) => fixture.stop()));
+  const unexpected = [...native.unexpectedProcesses];
+  const capacityCalls = [...vi.mocked(readFreeKb).mock.calls];
+  const ownedDataDirs = [...native.roots].map((root) => join(root, "data"));
+  vi.mocked(readFreeKb).mockClear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  native.panes.clear();
+  native.sessionIds.clear();
+  native.inputs.length = 0;
+  native.launches.length = 0;
+  native.prompts.length = 0;
+  native.bots.length = 0;
+  native.menu = false;
+  native.menuId = "synthetic-menu";
+  native.working = false;
+  native.activityAt = undefined;
+  native.failRename = "";
+  native.beforeLaunch = undefined;
+  native.home = native.initialHome;
+  native.beforeLaunchCheck = undefined;
+  native.roots.clear();
+  native.unexpectedProcesses.length = 0;
+  const failed = stopped.find((result) => result.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
+  expect(unexpected).toEqual([]);
+  for (const [target, timeoutMs] of capacityCalls) {
+    expect(ownedDataDirs).toContain(target);
+    expect(timeoutMs).toBe(DISK_PROBE_TIMEOUT_MS);
+  }
+});
+afterAll(async () => {
+  await rm(native.initialHome, { recursive: true, force: true });
+});
+
+async function fixture() {
+  const root = await createTempDir("spur-telegram-default-api-");
+  native.roots.add(root);
+  const pendingCreates = new Set<(error: Error) => void>();
+  const pendingNotices = new Set<Promise<void>>();
+  let server: StartedServer | undefined;
+  fixtures.push({
+    async stop() {
+      for (const cancel of pendingCreates) cancel(new Error("Owned fixture teardown"));
+      try {
+        await Promise.allSettled([...pendingNotices]);
+        if (server) await server.stop();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  });
+  native.home = join(root, "home");
+  await mkdir(native.home, { recursive: true });
+  for (const key of [
+    "SPUR_SESSION",
+    "SPUR_SESSION_TOOL_DIR",
+    "SPUR_PROJECT_CONFIG_PATH",
+    "SPUR_ISOLATED_CONFIG",
+    "SPUR_ISOLATED_UI_ENDPOINT_FILE",
+    "SPUR_REVIEW_APP_CONFIG",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+  ])
+    vi.stubEnv(key, undefined);
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
+  vi.stubEnv("GIT_CONFIG_SYSTEM", "/dev/null");
+  vi.stubEnv("HOME", native.home);
+  vi.stubEnv("SPUR_REAL_HOME", native.home);
+  const dataDir = join(root, "data");
+  const configPath = join(root, "instance.yaml");
+  const sourcePath = join(root, "registered.yaml");
+  const worktree = join(root, "workspace");
+  await mkdir(worktree, { recursive: true });
+  await writeFile(
+    sourcePath,
+    `projects:\n  source:\n    path: ${worktree}\n    sessionPrefix: src\n    sources:\n      bot: {type: telegram, token: fixture-token, chatId: -1001, allowedUsers: [123], allowedChats: [-1001], autoSpawn: {enabled: false}}\n    triggers:\n      inbox: {source: bot, event: 'telegram:message', send: {interrupt: false}}\n  recipient:\n    path: ${worktree}\n    sessionPrefix: dst\n    worktree: false\n    snapshots: {enabled: false}\n`,
+  );
+  await mkdir(dataDir, { recursive: true });
+  writeConfigRegistryFile(dataDir, { configPaths: [sourcePath], unconfiguredProjects: [] });
+  const calls: TelegramCall[] = [];
+  let createEffect: (() => Promise<number | Response>) | undefined;
+  let deleteEffect: (() => Promise<Response>) | undefined;
+  let sendEffect: ((call: TelegramCall) => Promise<void>) | undefined;
+  let topicId = 40;
+  let messageId = 100;
+  const create = (): Promise<number | Response> => {
+    let cancel: (error: Error) => void;
+    return new Promise<number | Response>((resolve, reject) => {
+      cancel = reject;
+      pendingCreates.add(cancel);
+      Promise.resolve()
+        .then(() => (createEffect ? createEffect() : ++topicId))
+        .then(resolve, reject);
+    }).finally(() => {
+      pendingCreates.delete(cancel);
+    });
+  };
+  let origin = "";
+  vi.stubGlobal("fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === origin) return fetchNetwork(input, init);
+    if (url.hostname !== "api.telegram.org")
+      throw new Error("Unexpected external fixture network effect");
+    const match = url.pathname.match(/^\/bot([^/]+)\/(\w+)$/);
+    if (!match?.[1] || !match[2]) throw new Error("Unexpected Telegram fixture route");
+    let body: ApiBody;
+    if (init?.body instanceof FormData) body = Object.fromEntries(init.body.entries());
+    else {
+      try {
+        body = JSON.parse(String(init?.body)) as ApiBody;
+      } catch {
+        throw new Error("Invalid controlled Telegram request");
+      }
+    }
+    calls.push({ method: match[2], token: match[1], body });
+    if (sendEffect && ["sendMessage", "sendPhoto", "sendMediaGroup"].includes(match[2]))
+      await sendEffect({ method: match[2], token: match[1], body });
+    const created = match[2] === "createForumTopic" ? await create() : undefined;
+    if (created instanceof Response) return created;
+    if (match[2] === "deleteForumTopic" && deleteEffect) return deleteEffect();
+    const result =
+      match[2] === "createForumTopic"
+        ? { message_thread_id: created }
+        : match[2] === "deleteForumTopic" || match[2] === "editForumTopic"
+          ? true
+          : {
+              message_id: ++messageId,
+              chat: { id: body.chat_id },
+              message_thread_id: body.message_thread_id,
+            };
+    return new Response(JSON.stringify({ ok: true, result }), {
+      headers: { "content-type": "application/json" },
+    });
+  });
+  // Disable periodic fleet work; requested service/API operations and attention remain real.
+  vi.spyOn(SessionService.prototype, "startBackgroundLoops").mockImplementation(() => {});
+  // Call through unchanged core logic; retain its real async completion for negative assertions.
+  const noticePrototype = SessionService.prototype as unknown as {
+    telegramAttention(event: SessionAttentionEvent): Promise<void>;
+  };
+  const forwardNotice = noticePrototype.telegramAttention;
+  vi.spyOn(noticePrototype, "telegramAttention").mockImplementation(function (
+    this: SessionService,
+    event: SessionAttentionEvent,
+  ) {
+    const run = forwardNotice.call(this, event);
+    pendingNotices.add(run);
+    void run.then(
+      () => pendingNotices.delete(run),
+      () => pendingNotices.delete(run),
+    );
+    return run;
+  });
+  const drainNotices = async () => {
+    while (pendingNotices.size > 0) await Promise.all([...pendingNotices]);
+  };
+  let emitSource: ((event: SpurEvent) => void) | undefined;
+  let sourceEvent: SpurEvent | undefined;
+  let sourceEventCount = 0;
+  const emit = EventBus.prototype.emit;
+  vi.spyOn(EventBus.prototype, "emit").mockImplementation(function (
+    this: EventBus,
+    event: SpurEvent,
+  ) {
+    if (event.name === "telegram:message") {
+      emitSource = (nextEvent) => this.emit(nextEvent);
+      sourceEvent = event;
+      sourceEventCount += 1;
+    }
+    emit.call(this, event);
+  });
+  const start = async () => {
+    const started = await startOnFreePort(
+      (_port, path) => startServer(path, { info: () => {}, warn: () => {} }),
+      async (port) => {
+        await writeFile(
+          configPath,
+          `server: {host: 127.0.0.1, port: ${port}}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\nmodels: {codexHome: ${join(root, "codex")}}\ntmux: {socketName: fixture-${port}}\nadmission: {enabled: false}\ntelegram: {defaultSource: {projectId: source, sourceId: bot}}\n`,
+        );
+        vi.stubEnv("SPUR_CONFIG", configPath);
+        return configPath;
+      },
+    );
+    server = started.server;
+    origin = `http://127.0.0.1:${started.port}`;
+  };
+  await start();
+  await mkdir(join(dataDir, "shepherd"), { recursive: true });
+  const seed = (id = "shp-1", project = "spur-shepherd", extra: Partial<SessionRecord> = {}) => {
+    const now = new Date().toISOString();
+    writeSession(dataDir, {
+      id,
+      project,
+      agent: "cursor",
+      agentSessionId: randomUUID(),
+      agentLaunchId: `synthetic-${id}`,
+      taskStatusRevision: 0,
+      prompt: "Fixture task",
+      branch: "feature/telegram-default",
+      worktree: false,
+      worktreePath: project === "spur-shepherd" ? join(dataDir, "shepherd") : worktree,
+      tmuxSession: id,
+      launchCommand: "synthetic-native",
+      status: "running",
+      createdAt: now,
+      updatedAt: now,
+      ...extra,
+    });
+    native.panes.add(id);
+  };
+  seed();
+  seed("dst-1", "recipient");
+  const api = (id: string, suffix: string, body?: ApiBody, headers: Record<string, string> = {}) =>
+    fetch(`${origin}/sessions/${encodeURIComponent(id)}/${suffix}`, {
+      method: body ? "POST" : "GET",
+      headers: { "content-type": "application/json", ...headers },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  return {
+    root,
+    dataDir,
+    configPath,
+    sourcePath,
+    calls,
+    seed,
+    api,
+    async prepareHandoff() {
+      const actor = { kind: "agent", agent: "cursor", sessionId: "shp-1" } as const;
+      await required(server).mutateTodo(
+        "shp-1",
+        { action: "add", text: "Continue fixture work", reason: "Handoff prerequisite" },
+        actor,
+      );
+      expect((await required(server).readTodo("shp-1")).counts.open).toBe(1);
+      await required(server).writeSnapshot("shp-1", {
+        content: "Fixture handoff state",
+        final: false,
+      });
+    },
+    handoff: (body: ApiBody = { agent: "cursor" }) =>
+      api("shp-1", "handoff", body, {
+        "x-spur-origin": "cli",
+        "x-spur-caller-session": "shp-1",
+      }),
+    diagnostics: () =>
+      JSON.stringify({
+        inputs: native.inputs,
+        sourceEvents: sourceEventCount,
+        pendingBatches: [...readPendingSendBatches(dataDir).values()],
+        sessions: listSessions(dataDir).map(({ id, status, queuedMessages }) => ({
+          id,
+          status,
+          queuedMessages,
+        })),
+        events: readEventLog(dataDir)
+          .slice(-12)
+          .map(({ event, sessionId, details }) => ({
+            event,
+            sessionId,
+            details,
+          })),
+      }),
+    service: () => required(server),
+    setCreate(effect?: () => Promise<number | Response>) {
+      createEffect = effect;
+    },
+    setDelete(effect?: () => Promise<Response>) {
+      deleteEffect = effect;
+    },
+    setSend(effect?: (call: TelegramCall) => Promise<void>) {
+      sendEffect = effect;
+    },
+    drainNotices,
+    tick: async (baseline = false) => {
+      await (
+        required(server) as unknown as { runAttentionMonitor(baseline: boolean): Promise<void> }
+      ).runAttentionMonitor(baseline);
+      await drainNotices();
+    },
+    emitWithProvenance(projectId: string, sourceId: string) {
+      required(emitSource)({
+        ...required(sourceEvent),
+        occurrenceId: randomUUID(),
+        projectId,
+        sourceId,
+      });
+    },
+    sourceEvents: () => sourceEventCount,
+    async restart() {
+      await required(server).stop();
+      server = undefined;
+      await start();
+    },
+    route: (): TelegramRouteSnapshot => ({
+      projectId: "source",
+      sourceId: "bot",
+      chatId: -1001,
+      credentialHash: createHash("sha256").update("fixture-token").digest("hex"),
+      provenance: "default",
+    }),
+  };
+}
+
+function required<T>(value: T | null | undefined): T {
+  if (value === null || value === undefined) throw new Error("Missing fixture value");
+  return value;
+}
+
+async function expectHandoffResponse(
+  response: Response,
+  status: number,
+  error?: string,
+): Promise<void> {
+  const body = await response.clone().text();
+  expect(response.status, body).toBe(status);
+  if (error !== undefined) expect(body, body).toContain(error);
+}
+
+function expectTelegramLaunchCapability(prompt: string | undefined): void {
+  const launchPrompt = required(prompt);
+  const replyCommand = '"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"';
+  expect(launchPrompt.split(replyCommand)).toHaveLength(2);
+  expect(launchPrompt).toContain('--button "Yes"');
+  expect(launchPrompt).toContain("a click carries the button value");
+  expect(launchPrompt).not.toContain("the user reads this session in Telegram");
+}
+
+function context(thread: number, text: string, user = 123) {
+  return {
+    me: { username: "FixtureBot" },
+    message: {
+      message_id: 900,
+      message_thread_id: thread,
+      is_topic_message: true,
+      text,
+      chat: { id: -1001 },
+      from: { id: user },
+    },
+    reply: vi.fn().mockResolvedValue({ message_id: 901 }),
+    api: {
+      editMessageText: vi.fn().mockResolvedValue(true),
+      editMessageReplyMarkup: vi.fn().mockResolvedValue(true),
+    },
+  };
+}
+
+function callback(thread: number, data: string, user = 123) {
+  return {
+    callbackQuery: {
+      id: "fixture-callback",
+      data,
+      from: { id: user },
+      message: {
+        message_id: 100,
+        date: Math.floor(Date.now() / 1000),
+        message_thread_id: thread,
+        is_topic_message: true,
+        chat: { id: -1001 },
+      },
+    },
+    answerCallbackQuery: vi.fn().mockResolvedValue(true),
+    editMessageReplyMarkup: vi.fn().mockResolvedValue(true),
+    reply: vi.fn().mockResolvedValue({ message_id: 902 }),
+    api: { editMessageReplyMarkup: vi.fn().mockResolvedValue(true) },
+  };
+}
+
+async function noticePhoto(f: Awaited<ReturnType<typeof fixture>>, owner: string): Promise<void> {
+  const artifacts = sessionArtifactsDir(f.dataDir, owner);
+  await mkdir(artifacts, { recursive: true });
+  await writeFile(
+    join(artifacts, "notice.png"),
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  );
+}
+
+async function pendingNoticeConsent(f: Awaited<ReturnType<typeof fixture>>, summary: string) {
+  const session = required(readSession(f.dataDir, "shp-1"));
+  await noticePhoto(f, session.id);
+  const consent = proposeConsent(
+    {
+      session: session.id,
+      projectId: session.project,
+      repository: "example/fixture",
+      branch: session.branch,
+      baseBranch: "main",
+      manifest: {
+        version: 1,
+        repository: "example/fixture",
+        baseBranch: "main",
+        surfaces: [
+          { kind: "CLI", id: "fixture", before: ["Before"], after: [summary], constraints: [] },
+        ],
+      },
+      summary,
+      manifestArtifact: "fixture-consent.md",
+      images: ["notice.png"],
+    },
+    null,
+  );
+  writeInterfaceConsent(f.dataDir, consent);
+  await writeFile(
+    join(sessionArtifactsDir(f.dataDir, session.id), "fixture-consent.md"),
+    "Local pending fixture; no protected consent receipt.\n",
+  );
+  writeSession(f.dataDir, {
+    ...session,
+    taskStatus: {
+      state: "needs_input",
+      revision: session.taskStatusRevision ?? 0,
+      agentLaunchId: required(session.agentLaunchId),
+      updatedAt: new Date().toISOString(),
+      consentChallenge: consent.challenge,
+    },
+  });
+  return consent;
+}
+
+describe("global Telegram default real service/store/API", () => {
+  it("unbound Shepherd sends through a registered-only default and owns a durable topic", async () => {
+    const f = await fixture();
+    const before = await f.api("shp-1", "source-info");
+    expect(await before.json()).toEqual({ sessionId: "shp-1", source: null });
+    expect((await f.api("shp-1", "source-reply", { message: "hello" })).status).toBe(200);
+    const target = required(readTelegramReplyTarget(f.dataDir, "shp-1"));
+    expect(target).toMatchObject({
+      projectId: "source",
+      sourceId: "bot",
+      chatId: -1001,
+      messageThreadId: 41,
+    });
+    expect(readTelegramBindings(f.dataDir, "source", "bot").get("-1001:41")?.sessionId).toBe(
+      "shp-1",
+    );
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+    await f.restart();
+    expect((await f.api("shp-1", "source-reply", { message: "again" })).status).toBe(200);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    expect((await f.api("dst-1", "source-reply", { message: "separate" })).status).toBe(200);
+    expect(readTelegramReplyTarget(f.dataDir, "dst-1")?.messageThreadId).not.toBe(
+      target.messageThreadId,
+    );
+  });
+
+  it("concurrent reply and declared attention share one allocation", async () => {
+    const f = await fixture();
+    let release: (topic: number) => void = () => {
+      throw new Error("Missing creation barrier");
+    };
+    f.setCreate(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    expect(
+      (
+        await f.api(
+          "shp-1",
+          "task-status",
+          {
+            state: "needs_input",
+            revision: 0,
+            agentLaunchId: "synthetic-shp-1",
+            questions: [{ question: "Concurrent question" }],
+          },
+          { "x-spur-caller-session": "shp-1" },
+        )
+      ).status,
+    ).toBe(200);
+    const attention = f.tick();
+    const first = f.api("shp-1", "source-reply", { message: "one" });
+    const second = f.api("shp-1", "source-reply", { message: "two" });
+    await vi.waitFor(() =>
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1),
+    );
+    release(51);
+    await attention;
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+  });
+
+  it("preserves an explicit valid binding despite another global default", async () => {
+    const f = await fixture();
+    const project = required(f.service().config.projects.source);
+    project.sources.other = { type: "telegram", token: "other-token", chatId: -2002 };
+    writeTelegramBindings(f.dataDir, "source", "other", [
+      { sessionId: "shp-1", chatId: -2002, messageThreadId: 66 },
+    ]);
+    writeTelegramReplyTarget(f.dataDir, {
+      sessionId: "shp-1",
+      projectId: "source",
+      sourceId: "other",
+      chatId: -2002,
+      messageThreadId: 66,
+    });
+    expect((await f.api("shp-1", "source-reply", { message: "bound" })).status).toBe(200);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+    expect(f.calls.find((call) => call.method === "sendMessage")).toMatchObject({
+      token: "other-token",
+      body: { chat_id: -2002, message_thread_id: 66 },
+    });
+    writeTelegramBindings(f.dataDir, "source", "other", [
+      { sessionId: "dst-1", chatId: -2002, messageThreadId: 66 },
+    ]);
+    expect((await f.api("shp-1", "source-reply", { message: "refuse theft" })).status).toBe(400);
+  });
+
+  it("UNKNOWN survives restart, caller retry and predecessor handoff without a successor", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    f.setCreate(async () => {
+      throw new TypeError("Synthetic accepted create response lost");
+    });
+    expect((await f.api("shp-1", "source-reply", { message: "lost" })).status).toBe(400);
+    const journal = required(readTelegramAllocation(f.dataDir, "shp-1"));
+    expect(journal.phase).toBe("unknown");
+    await f.restart();
+    expect((await f.api("shp-1", "source-reply", { message: "retry" })).status).toBe(400);
+    const before = listSessions(f.dataDir).map((session) => session.id);
+    await expectHandoffResponse(
+      await f.handoff(),
+      400,
+      "Telegram handoff unavailable: unresolved unknown allocation",
+    );
+    expect(listSessions(f.dataDir).map((session) => session.id)).toEqual(before);
+    expect(readSession(f.dataDir, "shp-1")?.status).toBe("running");
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toEqual(journal);
+    expect(native.launches).toHaveLength(0);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+  });
+
+  it.each(["allocated", "cleanup_pending"] as const)(
+    "predecessor %s journal blocks handoff until settled",
+    async (phase) => {
+      const f = await fixture();
+      await f.prepareHandoff();
+      writeTelegramAllocation(f.dataDir, {
+        sessionId: "shp-1",
+        attemptId: "partial",
+        route: f.route(),
+        phase,
+        messageThreadId: 71,
+        topicName: "synthetic topic",
+      });
+      await expectHandoffResponse(
+        await f.handoff(),
+        400,
+        `Telegram handoff unavailable: unresolved ${phase} allocation`,
+      );
+      expect(native.launches).toHaveLength(0);
+      expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe(phase);
+      expect(f.calls).toHaveLength(0);
+    },
+  );
+
+  it.each(["reply-targets/shp-1.json", "source/bot.json"])(
+    "resumes partial publication after filesystem fault %s without create replay",
+    async (suffix) => {
+      const f = await fixture();
+      native.failRename = suffix;
+      expect((await f.api("shp-1", "source-reply", { message: "interrupted" })).status).toBe(500);
+      expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("allocated");
+      await f.restart();
+      expect((await f.api("shp-1", "source-reply", { message: "resume" })).status).toBe(200);
+      expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.messageThreadId).toBe(41);
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    },
+  );
+
+  it("target-only partial publication restores its inverse owner without another create", async () => {
+    const f = await fixture();
+    writeTelegramAllocation(f.dataDir, {
+      sessionId: "shp-1",
+      attemptId: "target-only",
+      route: f.route(),
+      phase: "allocated",
+      messageThreadId: 75,
+      topicName: "known",
+    });
+    writeTelegramReplyTarget(f.dataDir, {
+      sessionId: "shp-1",
+      projectId: "source",
+      sourceId: "bot",
+      chatId: -1001,
+      messageThreadId: 75,
+    });
+    expect((await f.api("shp-1", "source-reply", { message: "recover known" })).status).toBe(200);
+    expect(readTelegramBindings(f.dataDir, "source", "bot").get("-1001:75")?.sessionId).toBe(
+      "shp-1",
+    );
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+  });
+
+  it.each(["allocated", "unknown"] as const)(
+    "terminal GC discovers journal-only %s state and preserves UNKNOWN",
+    async (phase) => {
+      const f = await fixture();
+      f.seed("shp-1", "spur-shepherd", { status: "completed" });
+      const common = { sessionId: "shp-1", attemptId: "terminal", route: f.route() };
+      writeTelegramAllocation(
+        f.dataDir,
+        phase === "unknown"
+          ? { ...common, phase }
+          : { ...common, phase, messageThreadId: 76, topicName: "terminal known topic" },
+      );
+      writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+      await (
+        f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+      ).runTelegramTopicGcSweep();
+      if (phase === "unknown") {
+        expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("unknown");
+        expect(f.calls).toHaveLength(0);
+      } else {
+        expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+        expect(f.calls.filter((call) => call.method === "deleteForumTopic")).toHaveLength(1);
+      }
+    },
+  );
+
+  it("normal handoff owns a successor topic before native launch and retires only predecessor topic", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    expect((await f.api("shp-1", "source-reply", { message: "before" })).status).toBe(200);
+    native.beforeLaunch = (id) => {
+      expect(readTelegramReplyTarget(f.dataDir, id)?.messageThreadId).toBe(42);
+      expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.messageThreadId).toBe(41);
+    };
+    const response = await f.handoff({ agent: "cursor", idempotencyKey: "once" });
+    await expectHandoffResponse(response, 200);
+    const successor = (await response.json()) as { id: string };
+    expect((await f.service().readTodo(successor.id)).counts.open).toBe(1);
+    expect((await f.service().readTodo("shp-1")).counts.open).toBe(0);
+    expect(readSession(f.dataDir, "shp-1")?.status).toBe("completed");
+    expect(readTelegramReplyTarget(f.dataDir, successor.id)?.messageThreadId).toBe(42);
+    expect(
+      f.calls
+        .filter((call) => call.method === "deleteForumTopic")
+        .map((call) => call.body.message_thread_id),
+    ).toEqual([41]);
+    expect(
+      (
+        await f.api(
+          successor.id,
+          "source-reply",
+          { message: "after handoff" },
+          { "x-spur-caller-session": successor.id },
+        )
+      ).status,
+    ).toBe(200);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(2);
+    expect(
+      f.calls.filter((call) => call.method === "sendMessage").at(-1)?.body.message_thread_id,
+    ).toBe(42);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")).toBeNull();
+    expect(readSession(f.dataDir, "dst-1")?.status).toBe("running");
+    expect(readTelegramReplyTarget(f.dataDir, "dst-1")).toBeNull();
+    const replay = await f.handoff({ agent: "cursor", idempotencyKey: "once" });
+    await expectHandoffResponse(replay, 200);
+    expect(native.launches).toHaveLength(1);
+    expect(readFreeKb).toHaveBeenCalledExactlyOnceWith(f.dataDir, DISK_PROBE_TIMEOUT_MS);
+    expectTelegramLaunchCapability(native.prompts[0]);
+    expect(readTelegramReplyTarget(f.dataDir, successor.id)?.lastInboundAt).toBeUndefined();
+  });
+
+  it("unbound handoff allocates only successor and carries default routing without forged ingress", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    const response = await f.handoff();
+    await expectHandoffResponse(response, 200);
+    const successor = (await response.json()) as { id: string };
+    expect((await f.service().readTodo(successor.id)).counts.open).toBe(1);
+    expect((await f.service().readTodo("shp-1")).counts.open).toBe(0);
+    expect(readTelegramReplyTarget(f.dataDir, successor.id)?.messageThreadId).toBe(41);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    expect(readTelegramReplyTarget(f.dataDir, successor.id)?.lastInboundAt).toBeUndefined();
+    expect(readSession(f.dataDir, "shp-1")?.status).toBe("completed");
+    expect(readFreeKb).toHaveBeenCalledExactlyOnceWith(f.dataDir, DISK_PROBE_TIMEOUT_MS);
+    expectTelegramLaunchCapability(native.prompts[0]);
+  });
+
+  it("new default after an absent handoff snapshot refuses native launch", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    const source = required(f.service().config.projects.source?.sources.bot);
+    if (source.type !== "telegram") throw new Error("Expected synthetic Telegram source");
+    source.chatId = 123;
+    f.service().config.telegram = undefined;
+    native.beforeLaunchCheck = () => {
+      source.chatId = -1001;
+      f.service().config.telegram = { defaultSource: { projectId: "source", sourceId: "bot" } };
+    };
+    await expectHandoffResponse(
+      await f.handoff(),
+      400,
+      "Telegram handoff unavailable: source changed",
+    );
+    expect(native.launches).toHaveLength(0);
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+    expect(readSession(f.dataDir, "shp-1")).toMatchObject({
+      status: "stopped",
+      stopReason: "manual_pause",
+    });
+    expect(native.panes.has("shp-1")).toBe(false);
+    expect((await f.service().readTodo("shp-1")).counts.open).toBe(1);
+    const successors = listSessions(f.dataDir).filter(
+      (record) => record.id !== "shp-1" && record.id !== "dst-1",
+    );
+    expect(successors).toHaveLength(1);
+    const failed = required(successors[0]);
+    expect(failed).toMatchObject({
+      status: "errored",
+      error: "Telegram handoff unavailable: source changed",
+    });
+    expect(
+      readEventLog(f.dataDir).some(
+        (entry) =>
+          entry.event === "session.spawn.failed" &&
+          entry.sessionId === failed.id &&
+          entry.details?.stage === "tmux.create",
+      ),
+      f.diagnostics(),
+    ).toBe(true);
+    expect(native.panes.has(failed.id)).toBe(false);
+    expect(readTelegramReplyTarget(f.dataDir, failed.id)).toBeNull();
+    const inherited = await f.service().readTodo(failed.id);
+    expect(inherited.counts.open).toBe(0);
+    expect(inherited.counts.held).toBe(0);
+    expect(inherited.items).toHaveLength(1);
+    expect(inherited.items[0]).toMatchObject({
+      status: "cancelled",
+      handoffFrom: { sessionId: "shp-1" },
+    });
+    expect(readSession(f.dataDir, "dst-1")?.status).toBe("running");
+    expect(readTelegramReplyTarget(f.dataDir, "dst-1")).toBeNull();
+    expect(readFreeKb).toHaveBeenCalledExactlyOnceWith(f.dataDir, DISK_PROBE_TIMEOUT_MS);
+  });
+
+  it("observational diagnostics survive ambiguous and invalid defaults without calls or writes", async () => {
+    const f = await fixture();
+    const source = required(f.service().config.projects.source);
+    source.sources.other = { type: "telegram", token: "other-token", chatId: -2002 };
+    delete f.service().config.telegram;
+    const retained = JSON.stringify(listSessions(f.dataDir));
+    expect((await f.api("shp-1", "source-info?diagnostics=1")).status).toBe(200);
+    expect((await f.api("shp-1", "source-reply", { message: "ambiguous" })).status).toBe(400);
+    f.service().config.telegram = { defaultSource: { projectId: "absent", sourceId: "bot" } };
+    const diagnostic = await f.api("shp-1", "source-info?diagnostics=1");
+    expect(diagnostic.status).toBe(200);
+    expect(await diagnostic.json()).toMatchObject({
+      provenance: "configured",
+      sourcePresent: false,
+      bindingValid: false,
+    });
+    expect(JSON.stringify(listSessions(f.dataDir))).toBe(retained);
+    expect(f.calls).toHaveLength(0);
+    expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+  });
+
+  it("reloads a default-reference-only edit without changing registered projects", async () => {
+    const f = await fixture();
+    const before = JSON.stringify(f.service().config.projects);
+    const text = await readFile(f.configPath, "utf8");
+    await writeFile(f.configPath, text.replace("sourceId: bot", "sourceId: missing"));
+    const preview = f.service().previewConfigReload(f.configPath);
+    expect(preview.changed).toBe(true);
+    expect(JSON.stringify(preview.config.projects)).toBe(before);
+    f.service().applyConfig(preview.config, preview.registryPaths);
+    expect(
+      (await f.api("shp-1", "source-reply", { message: "must refuse stale default" })).status,
+    ).toBe(400);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("allocation racing handoff preparation leaves UNKNOWN with no successor", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    let release: () => void = () => {
+      throw new Error("Missing race barrier");
+    };
+    f.setCreate(
+      () =>
+        new Promise((_resolve, reject) => {
+          release = () => reject(new Error("Synthetic response lost"));
+        }),
+    );
+    const reply = f.api("shp-1", "source-reply", { message: "race" });
+    await vi.waitFor(() =>
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1),
+    );
+    const handoff = f.handoff();
+    release();
+    expect((await reply).status).toBe(400);
+    await expectHandoffResponse(
+      await handoff,
+      400,
+      "Telegram handoff unavailable: unresolved unknown allocation",
+    );
+    expect(
+      listSessions(f.dataDir)
+        .map((record) => record.id)
+        .sort(),
+    ).toEqual(["dst-1", "shp-1"]);
+    expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("unknown");
+    expect(native.launches).toHaveLength(0);
+  });
+
+  it.each(["chat", "token", "default", "removed"] as const)(
+    "drift during create fences %s and never redirects a body",
+    async (change) => {
+      const f = await fixture();
+      let release: (topic: number) => void = () => {
+        throw new Error("Missing drift barrier");
+      };
+      f.setCreate(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      const reply = f.api("shp-1", "source-reply", { message: "never redirect" });
+      await vi.waitFor(() =>
+        expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1),
+      );
+      const project = required(f.service().config.projects.source);
+      const bot = project.sources.bot;
+      if (bot?.type !== "telegram") throw new Error("Missing Telegram fixture");
+      if (change === "chat") bot.chatId = -3003;
+      if (change === "token") bot.token = "changed-token";
+      if (change === "default")
+        f.service().config.telegram = { defaultSource: { projectId: "absent", sourceId: "bot" } };
+      if (change === "removed") delete project.sources.bot;
+      release(88);
+      expect((await reply).status).toBe(400);
+      expect(readTelegramReplyTarget(f.dataDir, "shp-1")).toBeNull();
+      expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+      expect(f.calls.find((call) => call.method === "deleteForumTopic")).toMatchObject({
+        token: "fixture-token",
+        body: { chat_id: -1001, message_thread_id: 88 },
+      });
+    },
+  );
+
+  it("failed known-topic cleanup retains its locator across restart and cannot create again", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    writeTelegramAllocation(f.dataDir, {
+      sessionId: "shp-1",
+      attemptId: "cleanup",
+      route: f.route(),
+      phase: "cleanup_pending",
+      messageThreadId: 77,
+      topicName: "owned",
+    } satisfies TelegramTopicAllocation);
+    f.setDelete(
+      async () =>
+        new Response(JSON.stringify({ ok: false, description: "Forbidden" }), { status: 403 }),
+    );
+    expect((await f.api("shp-1", "source-reply", { message: "refuse" })).status).toBe(400);
+    await f.restart();
+    await expectHandoffResponse(
+      await f.handoff(),
+      400,
+      "Telegram handoff unavailable: unresolved cleanup_pending allocation",
+    );
+    expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("cleanup_pending");
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(0);
+    expect(native.launches).toHaveLength(0);
+  });
+
+  it.each([401, 403])(
+    "definite Bot API %s rejection never selects another source or personal login",
+    async (status) => {
+      const f = await fixture();
+      f.setCreate(
+        async () =>
+          new Response(JSON.stringify({ ok: false, description: "Unauthorized fixture" }), {
+            status,
+          }),
+      );
+      expect((await f.api("shp-1", "source-reply", { message: "denied" })).status).toBe(400);
+      expect(readTelegramAllocation(f.dataDir, "shp-1")).toBeNull();
+      expect(f.calls.map((call) => call.token)).toEqual(["fixture-token"]);
+      expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+      expect(await readdir(native.home)).not.toContain(".telegram");
+    },
+  );
+
+  it("corrupt allocation is never treated as permission for another create", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    const dir = join(f.dataDir, "source-state", "telegram-topic-allocations");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "shp-1.json"), "{invalid");
+    expect((await f.api("shp-1", "source-reply", { message: "blocked" })).status).toBe(500);
+    await expectHandoffResponse(await f.handoff(), 500, "Unreadable Telegram allocation");
+    expect(f.calls).toHaveLength(0);
+    expect(native.launches).toHaveLength(0);
+  });
+
+  it("known create followed by journal publication failure remains fenced after restart", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    f.setCreate(async () => {
+      native.failRename = "telegram-topic-allocations/shp-1.json";
+      return 91;
+    });
+    expect((await f.api("shp-1", "source-reply", { message: "lost persistence" })).status).toBe(
+      500,
+    );
+    expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("creating");
+    await f.restart();
+    expect((await f.api("shp-1", "source-reply", { message: "do not repeat" })).status).toBe(400);
+    await expectHandoffResponse(
+      await f.handoff(),
+      400,
+      "Telegram handoff unavailable: unresolved creating allocation",
+    );
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    expect(native.launches).toHaveLength(0);
+  });
+
+  it.each(["malformed", "server-error"])(
+    "ambiguous %s create response retains UNKNOWN",
+    async (outcome) => {
+      const f = await fixture();
+      f.setCreate(async () =>
+        outcome === "malformed"
+          ? new Response(JSON.stringify({ ok: true, result: {} }))
+          : new Response(JSON.stringify({ ok: false, description: "Server error" }), {
+              status: 500,
+            }),
+      );
+      expect((await f.api("shp-1", "source-reply", { message: "unknown" })).status).toBe(400);
+      expect(readTelegramAllocation(f.dataDir, "shp-1")?.phase).toBe("unknown");
+      expect((await f.api("shp-1", "source-reply", { message: "repeat" })).status).toBe(400);
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    },
+  );
+
+  it("zero eligible forum sources disables unbound output without inventing a destination", async () => {
+    const f = await fixture();
+    delete f.service().config.telegram;
+    const project = required(f.service().config.projects.source);
+    delete project.sources.bot;
+    expect((await f.api("shp-1", "source-reply", { message: "disabled" })).status).toBe(400);
+    expect(await (await f.api("shp-1", "source-info")).json()).toEqual({
+      sessionId: "shp-1",
+      source: null,
+    });
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("default automatically delivers native menu and local consent fixture without creating protected proof", async () => {
+    const f = await fixture();
+    f.seed("dst-1", "recipient", { agent: "claude" });
+    for (const id of ["shp-1", "dst-1"]) {
+      const actor = {
+        kind: "agent",
+        agent: required(readSession(f.dataDir, id)).agent,
+        sessionId: id,
+      } as const;
+      const todo = await f.service().mutateTodo(
+        id,
+        {
+          action: "add",
+          text: "Prepare menu fixture",
+          reason: "Settle unrelated waiting-session reminders",
+        },
+        actor,
+      );
+      await f.service().mutateTodo(
+        id,
+        {
+          action: "complete",
+          itemId: required(todo.items[0]).id,
+          reason: "Menu fixture prepared",
+        },
+        actor,
+      );
+    }
+    await f.service().writeSnapshot("shp-1", { content: "Menu fixture prepared", final: false });
+    native.menu = true;
+    await f.tick();
+    await vi.waitFor(() =>
+      expect(
+        f.calls.some(
+          (call) =>
+            call.method === "sendMessage" && String(call.body.text).includes("Choose fixture"),
+        ),
+      ).toBe(true),
+    );
+    const menuThread = required(readTelegramReplyTarget(f.dataDir, "dst-1")?.messageThreadId);
+    expect(
+      readTelegramBindings(f.dataDir, "source", "bot").get(`-1001:${menuThread}`)?.sessionId,
+    ).toBe("dst-1");
+    const menuMessage = required(
+      f.calls.find(
+        (call) =>
+          call.method === "sendMessage" && String(call.body.text).includes("Choose fixture"),
+      ),
+    );
+    const markup = menuMessage.body.reply_markup as {
+      inline_keyboard: { callback_data: string }[][];
+    };
+    const menuToken = required(required(markup.inline_keyboard[0])[0]).callback_data;
+    const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+    await required(bot.handlers.get("callback_query:data"))(callback(menuThread, menuToken));
+    expect(native.inputs, f.diagnostics()).toEqual([{ session: "dst-1", text: "menu:0" }]);
+    const consent = proposeConsent(
+      {
+        session: "shp-1",
+        projectId: "spur-shepherd",
+        repository: "example/fixture",
+        branch: "feature/telegram-default",
+        baseBranch: "main",
+        manifest: {
+          version: 1,
+          repository: "example/fixture",
+          baseBranch: "main",
+          surfaces: [
+            { kind: "CLI", id: "fixture", before: ["Before"], after: ["After"], constraints: [] },
+          ],
+        },
+        summary: "Approve isolated fixture?",
+        manifestArtifact: "fixture-consent.md",
+      },
+      null,
+    );
+    writeInterfaceConsent(f.dataDir, consent);
+    await mkdir(sessionArtifactsDir(f.dataDir, "shp-1"), { recursive: true });
+    await writeFile(
+      join(sessionArtifactsDir(f.dataDir, "shp-1"), "fixture-consent.md"),
+      "Local consent fixture; no protected receipt.\n",
+    );
+    f.seed("shp-1", "spur-shepherd", {
+      taskStatus: {
+        state: "needs_input",
+        revision: 0,
+        agentLaunchId: "synthetic-shp-1",
+        updatedAt: new Date().toISOString(),
+        consentChallenge: consent.challenge,
+      },
+    });
+    await f.tick();
+    await vi.waitFor(() =>
+      expect(
+        f.calls.some(
+          (call) =>
+            call.method === "sendMessage" &&
+            String(call.body.text).includes("Approve isolated fixture"),
+        ),
+      ).toBe(true),
+    );
+    expect(consent.decision).toBe("pending");
+    expect(consent.outbox).toBe("pending");
+    expect(native.inputs, f.diagnostics()).toEqual([{ session: "dst-1", text: "menu:0" }]);
+  });
+
+  it("default delivers a declared question once and real authorized answer advances only its owner", async () => {
+    const f = await fixture();
+    const artifacts = sessionArtifactsDir(f.dataDir, "shp-1");
+    await mkdir(artifacts, { recursive: true });
+    await writeFile(
+      join(artifacts, "fixture.png"),
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    const body = {
+      state: "needs_input",
+      revision: 0,
+      agentLaunchId: "synthetic-shp-1",
+      questions: [
+        {
+          question: "Choose fixture",
+          options: [{ text: "Continue", value: "go" }],
+          images: ["fixture.png"],
+        },
+      ],
+    };
+    const response = await f.api("shp-1", "task-status", body, {
+      "x-spur-caller-session": "shp-1",
+    });
+    expect(response.status).toBe(200);
+    await f.tick();
+    expect(f.calls.filter((call) => call.method === "sendPhoto")).toHaveLength(1);
+    await vi.waitFor(() =>
+      expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(1),
+    );
+    expect(
+      (await f.api("shp-1", "task-status", body, { "x-spur-caller-session": "shp-1" })).status,
+    ).toBe(200);
+    expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(1);
+    const thread = required(readTelegramReplyTarget(f.dataDir, "shp-1")?.messageThreadId);
+    const handler = required(
+      required(native.bots.find((bot) => bot.token === "fixture-token")).handlers.get(
+        "message:text",
+      ),
+    );
+    await handler(context(thread, "1", 999));
+    expect((await f.service().readTaskStatus("shp-1")).request?.answers).toHaveLength(0);
+    await handler(context(thread, "1"));
+    expect((await f.service().readTaskStatus("shp-1")).request).toBeUndefined();
+    expect(readSession(f.dataDir, "dst-1")?.taskStatus).toBeUndefined();
+  });
+
+  it.each(["menu", "consent"] as const)(
+    "automatic %s accepted loss is claimed before send across unchanged ticks reentry and restart",
+    async (kind) => {
+      const f = await fixture();
+      const owner = kind === "menu" ? "dst-1" : "shp-1";
+      let requestId: string;
+      if (kind === "menu") {
+        f.seed(owner, "recipient", { agent: "claude" });
+        native.menu = true;
+        requestId = native.menuId;
+      } else {
+        requestId = (await pendingNoticeConsent(f, "Approve durable notice fixture?")).challenge;
+      }
+      const initial = required(readSession(f.dataDir, owner));
+      const seen: string[] = [];
+      const observe = () =>
+        f.service().attentionEvents.subscribe((event) => {
+          if (event.kind === "attention" && event.sessionId === owner)
+            seen.push(event.request?.id ?? "");
+        });
+      observe();
+      let claimedAtAcceptance = false;
+      f.setSend(async (call) => {
+        if (call.method !== "sendMessage") return;
+        claimedAtAcceptance =
+          readTelegramReplyTarget(f.dataDir, owner)?.attemptedNotices?.some(
+            (attempt) => attempt.kind === kind && attempt.id === requestId,
+          ) ?? false;
+        throw new Error("Synthetic remote acceptance followed by response loss");
+      });
+      await f.tick();
+      expect(claimedAtAcceptance).toBe(true);
+      expect(seen).toEqual([requestId]);
+      const payloads = () =>
+        f.calls.filter((call) =>
+          ["sendMessage", "sendPhoto", "sendMediaGroup"].includes(call.method),
+        );
+      const firstPayloads = payloads().length;
+      expect(firstPayloads).toBe(kind === "consent" ? 2 : 1);
+      expect(
+        readEventLog(f.dataDir).some(
+          (entry) => entry.event === "source.telegram.notify_failed" && entry.sessionId === owner,
+        ),
+      ).toBe(true);
+      await f.tick();
+      expect(payloads()).toHaveLength(firstPayloads);
+      expect(seen).toEqual([requestId]);
+
+      const showSameRequest = async () => {
+        native.working = false;
+        await vi.waitFor(
+          async () => {
+            const view = await f.service().get(owner);
+            expect(view.state).toBe("needs_input");
+            expect(view.request?.id).toBe(requestId);
+          },
+          { timeout: 6_000, interval: 50 },
+        );
+        await f.tick();
+      };
+      native.working = true;
+      await f.tick();
+      expect((await f.service().get(owner)).state).toBe("working");
+      await showSameRequest();
+      expect(seen).toEqual([requestId, requestId]);
+      expect(payloads()).toHaveLength(firstPayloads);
+
+      native.working = true;
+      await f.restart();
+      observe();
+      await f.tick(true);
+      expect((await f.service().get(owner)).state).toBe("working");
+      expect((await f.service().get(owner)).request).toBeUndefined();
+      await showSameRequest();
+      expect(seen).toEqual([requestId, requestId, requestId]);
+      expect(payloads()).toHaveLength(firstPayloads);
+      expect(readSession(f.dataDir, owner)?.agentLaunchId).toBe(initial.agentLaunchId);
+      expect(readSession(f.dataDir, owner)?.taskStatusRevision).toBe(initial.taskStatusRevision);
+      expect(readTelegramReplyTarget(f.dataDir, owner)?.attemptedNotices).toEqual([
+        { kind, id: requestId },
+      ]);
+
+      f.setSend();
+      const oldId = requestId;
+      if (kind === "menu") {
+        native.menuId = "synthetic-menu-next";
+        requestId = native.menuId;
+      } else {
+        requestId = (await pendingNoticeConsent(f, "Approve a new notice identity?")).challenge;
+      }
+      expect(requestId).not.toBe(oldId);
+      await f.tick();
+      expect(payloads()).toHaveLength(firstPayloads * 2);
+      expect(readTelegramReplyTarget(f.dataDir, owner)?.attemptedNotices).toEqual([
+        { kind, id: oldId },
+        { kind, id: requestId },
+      ]);
+      await f.tick();
+      expect(payloads()).toHaveLength(firstPayloads * 2);
+    },
+  );
+
+  it("question accepted loss survives reentry restart and preserves new index identity and intentional source replies", async () => {
+    const f = await fixture();
+    await noticePhoto(f, "shp-1");
+    const declaration = {
+      state: "needs_input",
+      revision: 0,
+      agentLaunchId: "synthetic-shp-1",
+      questions: [
+        {
+          question: "First durable question",
+          options: [{ text: "Continue", value: "go" }],
+          images: ["notice.png"],
+        },
+        { question: "Second durable question", options: [{ text: "Continue", value: "go" }] },
+      ],
+    };
+    expect(
+      (await f.api("shp-1", "task-status", declaration, { "x-spur-caller-session": "shp-1" }))
+        .status,
+    ).toBe(200);
+    const request = required((await f.service().readTaskStatus("shp-1")).request);
+    const launch = required(readSession(f.dataDir, "shp-1"));
+    let markerAtAcceptance: string | undefined;
+    f.setSend(async (call) => {
+      if (call.method !== "sendMessage") return;
+      markerAtAcceptance = readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion;
+      throw new Error("Synthetic accepted question text; response lost");
+    });
+    await f.tick();
+    expect(markerAtAcceptance).toBe(`${request.id}:0`);
+    const messages = () => f.calls.filter((call) => call.method === "sendMessage");
+    const photos = () => f.calls.filter((call) => call.method === "sendPhoto");
+    expect(messages()).toHaveLength(1);
+    expect(photos()).toHaveLength(1);
+    await f.tick();
+    expect(messages()).toHaveLength(1);
+
+    const showQuestion = async () => {
+      native.working = false;
+      await vi.waitFor(
+        async () => {
+          const view = await f.service().get("shp-1");
+          expect(view.state).toBe("needs_input");
+          expect(view.request?.id).toBe(request.id);
+        },
+        { timeout: 6_000, interval: 50 },
+      );
+      await f.tick();
+    };
+    native.working = true;
+    await f.tick();
+    expect((await f.service().get("shp-1")).state).toBe("working");
+    expect((await f.service().get("shp-1")).request).toBeUndefined();
+    await showQuestion();
+    expect(messages()).toHaveLength(1);
+    native.working = true;
+    await f.restart();
+    await f.tick(true);
+    expect((await f.service().get("shp-1")).state).toBe("working");
+    await showQuestion();
+    expect(messages()).toHaveLength(1);
+    expect(photos()).toHaveLength(1);
+    expect((await f.service().readTaskStatus("shp-1")).request?.id).toBe(request.id);
+    expect(readSession(f.dataDir, "shp-1")?.agentLaunchId).toBe(launch.agentLaunchId);
+    expect(readSession(f.dataDir, "shp-1")?.taskStatusRevision).toBe(launch.taskStatusRevision);
+
+    f.setSend();
+    const target = required(readTelegramReplyTarget(f.dataDir, "shp-1"));
+    const first = required(messages()[0]);
+    const markup = first.body.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+    const token = required(required(markup.inline_keyboard[0])[0]).callback_data;
+    const bot = required(native.bots.filter((entry) => entry.token === "fixture-token").at(-1));
+    const click = required(bot.handlers.get("callback_query:data"));
+    await click(callback(required(target.messageThreadId), token, 999));
+    expect((await f.service().readTaskStatus("shp-1")).request?.answers).toHaveLength(0);
+    await click(callback(required(target.messageThreadId), token));
+    await f.drainNotices();
+    expect((await f.service().readTaskStatus("shp-1")).request?.answers).toHaveLength(1);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(`${request.id}:1`);
+    expect(messages()).toHaveLength(2);
+    expect(String(messages()[1]?.body.text)).toContain("Second durable question");
+    await f.tick();
+    expect(messages()).toHaveLength(2);
+
+    for (let operation = 0; operation < 2; operation += 1) {
+      expect(
+        (
+          await f.api(
+            "shp-1",
+            "source-reply",
+            { message: "First durable question" },
+            { "x-spur-caller-session": "shp-1" },
+          )
+        ).status,
+      ).toBe(200);
+    }
+    expect(messages()).toHaveLength(4);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(`${request.id}:1`);
+    expect(
+      (
+        await f.api(
+          "shp-1",
+          "task-status",
+          { ...declaration, questions: [{ question: "New durable question identity" }] },
+          { "x-spur-caller-session": "shp-1" },
+        )
+      ).status,
+    ).toBe(200);
+    const next = required((await f.service().readTaskStatus("shp-1")).request);
+    expect(next.id).not.toBe(request.id);
+    await f.tick();
+    expect(messages()).toHaveLength(5);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(`${next.id}:0`);
+    expect(photos()).toHaveLength(1);
+  });
+
+  it.each([
+    { policy: "all", allowedTriggers: undefined },
+    { policy: "permitted", allowedTriggers: ["inbox"] },
+    { policy: "refused", allowedTriggers: [] },
+  ])(
+    "source A ordinary button and typed callbacks cross real trigger/batch/deliver: $policy",
+    async ({ allowedTriggers }) => {
+      const f = await fixture();
+      // A quiet synthetic transcript keeps its mtime until a real pane write.
+      // Reading it must not reset the trigger's real two-second idle window.
+      native.activityAt = Date.now();
+      f.seed(
+        "dst-1",
+        "recipient",
+        allowedTriggers === undefined ? {} : { allowedTriggers: [...allowedTriggers] },
+      );
+      expect(
+        (
+          await f.api("dst-1", "source-reply", {
+            message: "offer",
+            buttons: [{ text: "Continue", value: "ordinary-go" }],
+          })
+        ).status,
+      ).toBe(200);
+      const thread = required(readTelegramReplyTarget(f.dataDir, "dst-1")?.messageThreadId);
+      const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+      const sent = required(f.calls.find((call) => call.method === "sendMessage"));
+      const markup = sent.body.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+      const data = required(required(markup.inline_keyboard[0])[0]).callback_data;
+      await required(bot.handlers.get("callback_query:data"))(callback(thread, data));
+      await required(bot.handlers.get("message:text"))(context(thread, "ordinary typed followup"));
+      if (allowedTriggers?.length === 0) {
+        await vi.waitFor(() =>
+          expect(
+            readEventLog(f.dataDir).some(
+              (entry) =>
+                entry.event === "trigger.send.dropped" &&
+                entry.details?.reason === "trigger_not_allowed",
+            ),
+          ).toBe(true),
+        );
+        expect(native.inputs).toHaveLength(0);
+      } else {
+        await vi.waitFor(
+          () => {
+            const diagnostic = f.diagnostics();
+            expect(
+              native.inputs.some(
+                (input) => input.session === "dst-1" && input.text.includes("ordinary-go"),
+              ),
+              diagnostic,
+            ).toBe(true);
+            expect(
+              native.inputs.some(
+                (input) =>
+                  input.session === "dst-1" && input.text.includes("ordinary typed followup"),
+              ),
+              diagnostic,
+            ).toBe(true);
+            expect(
+              readEventLog(f.dataDir).some(
+                (entry) => entry.event === "trigger.send.delivered" && entry.sessionId === "dst-1",
+              ),
+              diagnostic,
+            ).toBe(true);
+            expect(readPendingSendBatches(f.dataDir).size, diagnostic).toBe(0);
+          },
+          { timeout: 6_000, interval: 50 },
+        );
+        expect(
+          native.inputs.every((input) => input.session === "dst-1"),
+          f.diagnostics(),
+        ).toBe(true);
+        const count = native.inputs.length;
+        const delivered = readEventLog(f.dataDir).filter(
+          (entry) => entry.event === "trigger.send.delivered",
+        ).length;
+        const pending = [...readPendingSendBatches(f.dataDir).values()];
+        f.emitWithProvenance("recipient", "bot");
+        f.emitWithProvenance("source", "foreign");
+        await f.service().get("dst-1");
+        expect(native.inputs, f.diagnostics()).toHaveLength(count);
+        expect([...readPendingSendBatches(f.dataDir).values()], f.diagnostics()).toEqual(pending);
+        expect(
+          readEventLog(f.dataDir).filter((entry) => entry.event === "trigger.send.delivered"),
+          f.diagnostics(),
+        ).toHaveLength(delivered);
+      }
+    },
+  );
+
+  it("unauthorized user/chat and stale or other-owner callbacks deliver no native input", async () => {
+    const f = await fixture();
+    expect(
+      (
+        await f.api("dst-1", "source-reply", {
+          message: "guarded offer",
+          buttons: [{ text: "Continue", value: "guarded" }],
+        })
+      ).status,
+    ).toBe(200);
+    const thread = required(readTelegramReplyTarget(f.dataDir, "dst-1")?.messageThreadId);
+    const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+    const sent = required(f.calls.find((call) => call.method === "sendMessage"));
+    const markup = sent.body.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+    const data = required(required(markup.inline_keyboard[0])[0]).callback_data;
+    const click = required(bot.handlers.get("callback_query:data"));
+    await click(callback(thread, data, 999));
+    const wrongChat = callback(thread, data);
+    wrongChat.callbackQuery.message.chat.id = -2002;
+    await click(wrongChat);
+    await click(callback(thread + 1, data));
+    await required(bot.handlers.get("message:text"))(context(thread, "unauthorized", 999));
+    const wrongTypedChat = context(thread, "wrong chat");
+    wrongTypedChat.message.chat.id = -2002;
+    await required(bot.handlers.get("message:text"))(wrongTypedChat);
+    expect(f.sourceEvents()).toBe(0);
+    writeTelegramBindings(f.dataDir, "source", "bot", [
+      { sessionId: "shp-1", chatId: -1001, messageThreadId: thread },
+    ]);
+    await Promise.allSettled([click(callback(thread, data))]);
+    expect(f.sourceEvents()).toBe(0);
+    expect(native.inputs).toHaveLength(0);
+    expect(readSession(f.dataDir, "dst-1")?.taskStatus).toBeUndefined();
+    expect(readTelegramBindings(f.dataDir, "source", "bot").get(`-1001:${thread}`)?.sessionId).toBe(
+      "shp-1",
+    );
+  });
+});

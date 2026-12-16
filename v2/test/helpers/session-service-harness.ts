@@ -567,6 +567,9 @@ const consentPolicyMock: Mock = vi.fn();
 const consentRepositoryMock: Mock = vi.fn();
 const readTelegramBindingsMock: Mock = vi.fn();
 const readTelegramReplyTargetMock: Mock = vi.fn();
+const readTelegramAllocationMock: Mock = vi.fn();
+const writeTelegramAllocationMock: Mock = vi.fn();
+const deleteTelegramAllocationMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
@@ -942,6 +945,9 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readSession: readSessionMock,
     readTelegramBindings: readTelegramBindingsMock,
     readTelegramReplyTarget: readTelegramReplyTargetMock,
+    readTelegramAllocation: readTelegramAllocationMock,
+    writeTelegramAllocation: writeTelegramAllocationMock,
+    deleteTelegramAllocation: deleteTelegramAllocationMock,
     readArchivedSession: readArchivedSessionMock,
     listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
     readTelegramTopicGcClock: readTelegramTopicGcClockMock,
@@ -1922,6 +1928,9 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
       : new Map();
   });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
+  readTelegramAllocationMock.mockReset().mockReturnValue(null);
+  writeTelegramAllocationMock.mockReset();
+  deleteTelegramAllocationMock.mockReset();
   readArchivedSessionMock.mockReset().mockReturnValue(null);
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);

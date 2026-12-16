@@ -19,6 +19,9 @@ import {
   readTelegramTopicGcClock,
   writeTelegramTopicGcClock,
   readTelegramTopicGcFailures,
+  readTelegramAllocation,
+  writeTelegramAllocation,
+  deleteTelegramAllocation,
   writeTelegramTopicGcFailures,
   deletePendingSendBatch,
   deletePendingSendBatchConditional,
@@ -336,6 +339,33 @@ describe("final question answer metadata", () => {
       expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeNull();
       expect(readSession(dataDir, session.id)?.queuedMessages?.messages).toEqual([binding.message]);
     }
+  });
+});
+
+describe("Telegram allocation journal", () => {
+  it("retains UNKNOWN across reads and indexes journal-only sessions for cleanup", async () => {
+    const dataDir = await newDataDir();
+    const allocation = {
+      sessionId: "shp-1",
+      attemptId: "attempt",
+      phase: "unknown" as const,
+      route: {
+        projectId: "registered",
+        sourceId: "bot",
+        chatId: -1001,
+        credentialHash: "a".repeat(64),
+        provenance: "default" as const,
+      },
+    };
+    writeTelegramAllocation(dataDir, allocation);
+    expect(readTelegramAllocation(dataDir, "shp-1")).toEqual(allocation);
+    expect(listTelegramTopicSessionIds(dataDir, [])).toContain("shp-1");
+    const path = join(dataDir, "source-state", "telegram-topic-allocations", "shp-1.json");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    writeFileSync(path, "{broken");
+    expect(() => readTelegramAllocation(dataDir, "shp-1")).toThrow("reconcile retained attempt");
+    deleteTelegramAllocation(dataDir, "shp-1");
+    expect(readTelegramAllocation(dataDir, "shp-1")).toBeNull();
   });
 });
 

@@ -43,6 +43,8 @@ import {
   type TelegramChoice,
   type TelegramMessageOwner,
   type TelegramReplyTarget,
+  type TelegramRouteSnapshot,
+  type TelegramTopicAllocation,
   type TokenUsageTotals,
   type WorkItemLifecycleRecord,
   type WorkItemLifecycleState,
@@ -183,6 +185,87 @@ function telegramReplyTargetFilePath(dataDir: string, sessionId: string): string
     "reply-targets",
     `${encodeURIComponent(sessionId)}.json`,
   );
+}
+
+function telegramAllocationFilePath(dataDir: string, sessionId: string): string {
+  return join(
+    dataDir,
+    "source-state",
+    "telegram-topic-allocations",
+    `${encodeURIComponent(sessionId)}.json`,
+  );
+}
+
+function isTelegramRouteSnapshot(value: unknown): value is TelegramRouteSnapshot {
+  if (typeof value !== "object" || value === null) return false;
+  const route = value as Partial<TelegramRouteSnapshot>;
+  return (
+    typeof route.projectId === "string" &&
+    route.projectId.length > 0 &&
+    typeof route.sourceId === "string" &&
+    route.sourceId.length > 0 &&
+    typeof route.chatId === "number" &&
+    Number.isSafeInteger(route.chatId) &&
+    route.chatId < 0 &&
+    typeof route.credentialHash === "string" &&
+    /^[a-f0-9]{64}$/.test(route.credentialHash) &&
+    (route.provenance === "retained" || route.provenance === "default")
+  );
+}
+
+export function readTelegramAllocation(
+  dataDir: string,
+  sessionId: string,
+): TelegramTopicAllocation | null {
+  const path = telegramAllocationFilePath(dataDir, sessionId);
+  if (!existsSync(path)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new Error("Unreadable Telegram allocation; reconcile retained attempt before retry");
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Partial<TelegramTopicAllocation>;
+    if (
+      record.sessionId === sessionId &&
+      typeof record.attemptId === "string" &&
+      record.attemptId.length > 0 &&
+      isTelegramRouteSnapshot(record.route)
+    ) {
+      if (record.phase === "creating" || record.phase === "unknown") {
+        return { sessionId, attemptId: record.attemptId, route: record.route, phase: record.phase };
+      }
+      if (
+        (record.phase === "allocated" || record.phase === "cleanup_pending") &&
+        typeof record.messageThreadId === "number" &&
+        Number.isSafeInteger(record.messageThreadId) &&
+        record.messageThreadId > 1 &&
+        typeof record.topicName === "string"
+      ) {
+        return {
+          sessionId,
+          attemptId: record.attemptId,
+          route: record.route,
+          phase: record.phase,
+          messageThreadId: record.messageThreadId,
+          topicName: record.topicName,
+        };
+      }
+    }
+  }
+  throw new Error("Invalid Telegram allocation; reconcile retained attempt before retry");
+}
+
+export function writeTelegramAllocation(
+  dataDir: string,
+  allocation: TelegramTopicAllocation,
+): void {
+  writePrivateJsonFile(telegramAllocationFilePath(dataDir, allocation.sessionId), allocation);
+}
+
+export function deleteTelegramAllocation(dataDir: string, sessionId: string): void {
+  rmSync(telegramAllocationFilePath(dataDir, sessionId), { force: true });
 }
 
 function runtimeLogCursorDir(dataDir: string, sessionId: string): string {
@@ -623,6 +706,15 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
     (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
+    (target.attemptedNotices === undefined ||
+      (Array.isArray(target.attemptedNotices) &&
+        target.attemptedNotices.every(
+          (attempt: unknown) =>
+            isRecord(attempt) &&
+            (attempt.kind === "menu" || attempt.kind === "consent") &&
+            typeof attempt.id === "string" &&
+            attempt.id.length > 0,
+        ))) &&
     (target.lastInboundAt === undefined || typeof target.lastInboundAt === "string") &&
     (target.lastReplyAt === undefined || typeof target.lastReplyAt === "string") &&
     typeof target.updatedAt === "string"
@@ -1358,6 +1450,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "submission",
       "pane",
       "telegramOrigin",
+      "telegramRoute",
       "closeoutTakenFrom",
     ],
     "intent",
@@ -1579,6 +1672,9 @@ function validateDurableSpawnFields(session: SessionRecord): void {
         pane["starttime"] >= 0,
       "pane identity",
     );
+  }
+  if (intent["telegramRoute"] !== undefined) {
+    durableCheck(isTelegramRouteSnapshot(intent["telegramRoute"]), "Telegram route");
   }
   if (intent["telegramOrigin"] !== undefined) {
     const origin = durableObject(
@@ -3526,8 +3622,11 @@ export function listTelegramTopicSessionIds(
       }
     }
   }
-  const targetDir = join(dataDir, "source-state", "telegram", "reply-targets");
-  if (existsSync(targetDir)) {
+  for (const targetDir of [
+    join(dataDir, "source-state", "telegram", "reply-targets"),
+    join(dataDir, "source-state", "telegram-topic-allocations"),
+  ]) {
+    if (!existsSync(targetDir)) continue;
     for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {

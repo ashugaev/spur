@@ -838,6 +838,9 @@ function recordTelegramReplyTarget(
     ...(sameTarget && previous.lastPostedQuestion !== undefined
       ? { lastPostedQuestion: previous.lastPostedQuestion }
       : {}),
+    ...(sameTarget && previous.attemptedNotices !== undefined
+      ? { attemptedNotices: previous.attemptedNotices }
+      : {}),
     ...(previous?.lastReplyAt !== undefined ? { lastReplyAt: previous.lastReplyAt } : {}),
     lastInboundAt,
   });
