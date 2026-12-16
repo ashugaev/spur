@@ -38,7 +38,7 @@ jobs:
 
   onboarding-test:
     name: Test Fresh Onboarding
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     needs: onboarding-test-admission
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.onboarding-test-admission.result == 'success') }}
     timeout-minutes: 20
