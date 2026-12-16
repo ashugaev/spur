@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the real suite runner with private, controlled pnpm children."""
 
+import ctypes
 import json
 import os
 from pathlib import Path
 import shutil
+import runpy
 import signal
 import subprocess
 import sys
@@ -16,6 +18,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "scripts/ci-quality-suites.mjs"
 WRAPPER = ROOT / "scripts/ci-quality-test.py"
+LIVE_GROUP = runpy.run_path(str(WRAPPER))["live_group"]
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
 STUB = r'''#!/usr/bin/env python3
 import json
 import os
@@ -53,19 +58,74 @@ class QualitySuites(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
         self.jobs = []
+        # Adopt the nested runner if its wrapper dies, retaining waitable PID
+        # identities until the fixture independently kills and reaps its groups.
+        self.libc = ctypes.CDLL(None)
+        self.previous_subreaper = ctypes.c_int()
+        self.assertEqual(self.libc.prctl(PR_GET_CHILD_SUBREAPER,
+                                        ctypes.byref(self.previous_subreaper), 0, 0, 0), 0)
+        self.assertEqual(self.libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0), 0)
 
     def tearDown(self):
-        for child in self.jobs:
-            if child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    child.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.communicate(timeout=2)
-            for stream in (child.stdout, child.stderr):
-                stream.close()
-        self.temp.cleanup()
+        try:
+            self.cleanup_jobs()
+        finally:
+            self.temp.cleanup()
+            self.assertEqual(self.libc.prctl(PR_SET_CHILD_SUBREAPER,
+                                            self.previous_subreaper.value, 0, 0, 0), 0)
+
+    def owned_children(self):
+        children = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if int(fields[1]) != os.getpid():
+                continue
+            pid, group = int(entry.name), int(fields[2])
+            self.assertNotEqual(group, os.getpgrp())
+            # WNOWAIT keeps each adopted child reserved through group cleanup.
+            try:
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                continue
+            children.append((pid, group))
+        return children
+
+    def cleanup_jobs(self):
+        try:
+            for child in self.jobs:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=2)
+        finally:
+            # Wrapper stdout may still be held by orphaned suites; drain it only
+            # after independently settling every adopted, identity-reserved group.
+            deadline = time.monotonic() + 10
+            while children := self.owned_children():
+                groups = {group for _, group in children}
+                for group in groups:
+                    try:
+                        os.killpg(group, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                while any(LIVE_GROUP(group) for group in groups):
+                    if time.monotonic() >= deadline:
+                        self.fail("owned suite group survived fixture cleanup")
+                    time.sleep(0.01)
+                for pid, _ in children:
+                    os.waitpid(pid, 0)
+            for child in self.jobs:
+                child.communicate(timeout=2)
+                for stream in (child.stdout, child.stderr):
+                    stream.close()
 
     def start(self, name="run", missing_pnpm=False):
         directory = self.root / name
@@ -151,6 +211,17 @@ class QualitySuites(unittest.TestCase):
         self.finish(child, 128 + signal.SIGTERM)
         for entry in entered.values():
             self.wait_for(lambda: self.stopped(entry["pid"]))
+
+    def test_supervisor_failure_cleans_nested_suite_group(self):
+        child, directory = self.start()
+        entered = self.entered(directory)
+        child.kill()
+        child.wait(timeout=5)
+        self.cleanup_jobs()
+        for entry in entered.values():
+            self.assertTrue(self.stopped(entry["pid"]))
+            self.assertFalse(LIVE_GROUP(entry["group"]))
+        self.assertEqual(self.owned_children(), [])
 
 
 if __name__ == "__main__":
