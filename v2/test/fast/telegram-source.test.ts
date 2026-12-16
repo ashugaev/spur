@@ -4920,6 +4920,10 @@ describe("telegramSourceModule", () => {
     expect(queueStoppedTelegramText).toHaveBeenCalledTimes(1);
     await required(bot).emitText(telegramContext({ updateId: 11, message_id: 11 }));
     expect(metadataModule.readTelegramLastUpdateId(dataDir, "api", "telegram")).toBe(10);
+    await required(bot).emitText(
+      telegramContext({ updateId: 12, message_id: 12, text: " /help@another_bot" }),
+    );
+    expect(queueStoppedTelegramText).toHaveBeenCalledTimes(2);
     expect(emit).not.toHaveBeenCalled();
   });
 

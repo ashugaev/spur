@@ -1973,6 +1973,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
           latest.agentSessionId === agentSessionId &&
           latest.agentLaunchId === launchId &&
           isSendTriggerAllowed(latest, batch.triggerId) &&
+          !readTaskStatus(latest).request &&
           ownsTelegramTextTopic(config, batch.projectId, batch.sourceId, message)
         );
       };

@@ -8036,6 +8036,22 @@ describe("startConfiguredTriggers", () => {
         updatedAt: staleActivity(),
       };
       writeSession(dataDir, record);
+      const running = { ...record, status: "running" as const, agentLaunchId: "launch" };
+      const withQuestion: SessionRecord = {
+        ...running,
+        taskStatus: {
+          state: "needs_input",
+          revision: 0,
+          agentLaunchId: "launch",
+          updatedAt: staleActivity(),
+          request: {
+            id: "question",
+            askedAt: staleActivity(),
+            answers: [],
+            questions: [{ question: "Proceed?", options: [], images: [] }],
+          },
+        },
+      };
       let session = {
         ...waitingSession(staleActivity(), "stopped"),
         status: "stopped",
@@ -8045,7 +8061,7 @@ describe("startConfiguredTriggers", () => {
       const restoreTelegramConversation = vi
         .fn(async () => {
           session = { ...session, ...waitingSession(staleActivity()), runtimeAlive: true };
-          writeSession(dataDir, { ...record, status: "running", agentLaunchId: "launch" });
+          writeSession(dataDir, running);
           expect(await controller.queueStoppedTelegramText("api", "tg", second)).toBe("queued");
         })
         .mockRejectedValueOnce(new Error("fixture restore failure"));
@@ -8059,6 +8075,9 @@ describe("startConfiguredTriggers", () => {
           },
         ) => {
           expect(options.allowDelivery()).toBe(true);
+          writeSession(dataDir, withQuestion);
+          expect(options.allowDelivery()).toBe(false);
+          writeSession(dataDir, running);
           options.observeDelivery("input-started");
           options.observeDelivery("accepted");
           expect(() => options.observeDelivery("input-started")).toThrow("held for confirmation");
@@ -8118,22 +8137,7 @@ describe("startConfiguredTriggers", () => {
         expect(deliver.mock.calls[0]?.[1]).toContain("first payload");
         expect(readPendingSendBatchesMock().size).toBe(2);
 
-        const running = { ...record, status: "running" as const, agentLaunchId: "launch" };
-        writeSession(dataDir, {
-          ...running,
-          taskStatus: {
-            state: "needs_input",
-            revision: 0,
-            agentLaunchId: "launch",
-            updatedAt: staleActivity(),
-            request: {
-              id: "question",
-              askedAt: staleActivity(),
-              answers: [],
-              questions: [{ question: "Proceed?", options: [], images: [] }],
-            },
-          },
-        });
+        writeSession(dataDir, withQuestion);
         visibleQuestion = true;
         expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
         visibleQuestion = false;

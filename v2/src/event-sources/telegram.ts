@@ -2035,6 +2035,7 @@ async function acceptStoppedTopicText(
     !queue ||
     !from ||
     !text ||
+    text.startsWith("/") ||
     message.chat.id >= 0 ||
     threadId === undefined ||
     threadId <= 1 ||
