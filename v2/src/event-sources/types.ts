@@ -15,6 +15,7 @@ import {
   type TelegramSpawnOrigin,
   type TelegramBotIdentity,
   type TelegramConversation,
+  type TelegramMessageEventData,
 } from "../types.js";
 
 export interface SpurEvent<T = unknown> {
@@ -97,6 +98,13 @@ export interface SourceProjectListItem {
   name: string;
 }
 
+export interface StoppedTelegramText extends TelegramMessageEventData {
+  messageThreadId: number;
+  updateId: number;
+}
+
+export type StoppedTelegramTextAdmission = "queued" | "pass" | "unavailable";
+
 export interface SourceStartDeps<TConfig extends SourceConfig = SourceConfig> {
   sourceId: string;
   projectId: string;
@@ -111,6 +119,7 @@ export interface SourceStartDeps<TConfig extends SourceConfig = SourceConfig> {
     ensureTopic(sessionId: string, origin: TelegramSpawnOrigin): Promise<TelegramConversation>;
     unwatch(sessionId: string, origin: TelegramSpawnOrigin): Promise<boolean>;
   };
+  queueStoppedTelegramText?(message: StoppedTelegramText): Promise<StoppedTelegramTextAdmission>;
   emit<TEvent = unknown>(name: string, data?: TEvent): void;
   signal: AbortSignal;
   logger: SourceLogger;

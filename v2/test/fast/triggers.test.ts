@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8001,6 +8002,127 @@ describe("startConfiguredTriggers", () => {
       });
       return { bus, controller, deliverMock };
     }
+
+    it("deduplicates durable stopped-topic input and waits for native proof after a failed restore", async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-telegram-stopped-"));
+      const config = telegramConfig();
+      config.dataDir = dataDir;
+      Object.assign(config.projects.api.sources.tg, { chatId: -123, allowedUsers: [7] });
+      const {
+        readTelegramLastUpdateId,
+        writeSession,
+        writeTelegramBindings,
+        writeTelegramReplyTarget,
+      } = await import("../../src/metadata.js");
+      const binding = { sessionId: "api-1", chatId: -123, messageThreadId: 22 };
+      const first = { ...binding, updateId: 10, messageId: 10, userId: 7, text: "first payload" };
+      const second = { ...first, updateId: 11, messageId: 11, text: "second payload" };
+      writeTelegramBindings(dataDir, "api", "tg", [binding]);
+      writeTelegramReplyTarget(dataDir, { ...binding, projectId: "api", sourceId: "tg" });
+      const record: SessionRecord = {
+        id: "api-1",
+        project: "api",
+        agent: "codex",
+        agentSessionId: "native-session",
+        prompt: "task",
+        branch: "feature/test",
+        worktree: false,
+        worktreePath: dataDir,
+        tmuxSession: "test",
+        launchCommand: "codex",
+        status: "stopped",
+        createdAt: staleActivity(),
+        updatedAt: staleActivity(),
+      };
+      writeSession(dataDir, record);
+      let session = {
+        ...waitingSession(staleActivity(), "stopped"),
+        status: "stopped",
+        runtimeAlive: false,
+      };
+      const restoreTelegramConversation = vi
+        .fn(async () => {
+          session = { ...waitingSession(staleActivity()), runtimeAlive: true };
+          writeSession(dataDir, { ...record, status: "running", agentLaunchId: "launch" });
+          expect(await controller.queueStoppedTelegramText("api", "tg", second)).toBe("queued");
+        })
+        .mockRejectedValueOnce(new Error("fixture restore failure"));
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _text: string,
+          options: {
+            allowDelivery: () => boolean;
+            observeDelivery: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          expect(options.allowDelivery()).toBe(true);
+          options.observeDelivery("input-started");
+          options.observeDelivery("accepted");
+          expect(() => options.observeDelivery("input-started")).toThrow("held for confirmation");
+        },
+      );
+      let confirmedDigest: string | undefined;
+      const confirmTelegramConversationInput = vi.fn(
+        async (_id: string, nativeId: string, attempt: { digest: string }) =>
+          nativeId === "native-session" && attempt.digest === confirmedDigest,
+      );
+      const autoPing = new AutoPingService(dataDir);
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const start = () =>
+        startConfiguredTriggers({
+          config: config as never,
+          bus: new EventBus(),
+          autoPing,
+          sessionService: {
+            get: async () => session,
+            restoreTelegramConversation,
+            deliverTelegramConversationInput: deliver,
+            confirmTelegramConversationInput,
+          } as never,
+          logger: { warn: vi.fn() },
+        });
+      let controller = start();
+      try {
+        expect(
+          await Promise.all([
+            controller.queueStoppedTelegramText("api", "tg", first),
+            controller.queueStoppedTelegramText("api", "tg", first),
+          ]),
+        ).toEqual(["queued", "queued"]);
+        expect(readPendingSendBatchesMock().size).toBe(1);
+        expect(readTelegramLastUpdateId(dataDir, "api", "tg")).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(readTelegramLastUpdateId(dataDir, "api", "tg")).toBe(10);
+        expect(restoreTelegramConversation).toHaveBeenCalledExactlyOnceWith(
+          "api-1",
+          "native-session",
+        );
+        expect(deliver).not.toHaveBeenCalled();
+        expect(readPendingSendBatchesMock().size).toBe(1);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(restoreTelegramConversation).toHaveBeenCalledTimes(2);
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(deliver.mock.calls[0]?.[1]).toContain("first payload");
+        expect(readPendingSendBatchesMock().size).toBe(2);
+
+        await controller.stop();
+        controller = start();
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(deliver).toHaveBeenCalledTimes(1);
+        confirmedDigest = createHash("sha256")
+          .update(deliver.mock.calls[0]?.[1] ?? "")
+          .digest("hex");
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(deliver).toHaveBeenCalledTimes(2);
+        expect(deliver.mock.calls[1]?.[1]).toContain("second payload");
+        expect(readPendingSendBatchesMock().size).toBe(1);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
 
     it("delivers a telegram message to a waiting agent 2s after it arrives", async () => {
       const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity()));

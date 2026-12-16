@@ -40,6 +40,7 @@ import type {
   SourceSpawnSessionRequest,
   SourceSessionListItem,
   SourceStartDeps,
+  StoppedTelegramTextAdmission,
 } from "./types.js";
 import { formatTelegramSessionLabel, telegramTopicIsDeleting } from "../telegram-source-state.js";
 import { telegramStatusEmoji } from "../telegram-status-emoji.js";
@@ -317,6 +318,13 @@ function mergePersistedBindings(
   }
 }
 
+function lastTelegramUpdateId({ deps, lastUpdateId }: TelegramRuntime): number {
+  return Math.max(
+    lastUpdateId ?? -1,
+    readTelegramLastUpdateId(deps.dataDir, deps.projectId, deps.sourceId) ?? -1,
+  );
+}
+
 async function rememberUpdate(
   runtime: TelegramRuntime,
   update?: { update_id?: number },
@@ -324,7 +332,7 @@ async function rememberUpdate(
 ): Promise<boolean> {
   const updateId = update?.update_id;
   if (typeof updateId === "number" && Number.isInteger(updateId)) {
-    if (runtime.lastUpdateId !== undefined && updateId <= runtime.lastUpdateId) return false;
+    if (updateId <= lastTelegramUpdateId(runtime)) return false;
     runtime.lastUpdateId = updateId;
   } else if (reconcileKey === undefined) return true;
   try {
@@ -2012,6 +2020,79 @@ function requestAnswerOf(choice: TelegramChoice): RequestAnswer | null | undefin
   return undefined;
 }
 
+async function acceptStoppedTopicText(
+  runtime: TelegramRuntime,
+  ctx: TelegramTextContext,
+  message: TelegramTextMessage,
+): Promise<boolean> {
+  const deps = runtime.deps;
+  const queue = deps.queueStoppedTelegramText;
+  const from = message.from;
+  const threadId = message.message_thread_id;
+  const updateId = ctx.update?.update_id;
+  if (
+    !queue ||
+    !from ||
+    !message.text.trim() ||
+    message.chat.id >= 0 ||
+    threadId === undefined ||
+    threadId <= 1 ||
+    updateId === undefined ||
+    !Number.isSafeInteger(updateId) ||
+    !isAllowed(deps.config, message.chat.id, from)
+  )
+    return false;
+  const pending = peekPendingSpawn(runtime, message.chat.id, threadId, from.id);
+  if (pending === "expired" || pending?.project !== undefined) return false;
+  const key = telegramBindingKey(message.chat.id, threadId);
+  let binding: TelegramBinding | undefined;
+  try {
+    binding = readTelegramBindings(deps.dataDir, deps.projectId, deps.sourceId, {
+      strict: true,
+    }).get(key);
+  } catch {
+    await ctx.reply("Topic binding is unavailable. Inspect the session in /work.");
+    return true;
+  }
+  if (!binding) {
+    const cached = runtime.bindings.get(key);
+    if (!cached || readSession(deps.dataDir, cached.sessionId)?.status !== "stopped") return false;
+    await ctx.reply("Topic binding is unavailable. Inspect the session in /work.");
+    return true;
+  }
+  if (updateId <= lastTelegramUpdateId(runtime)) return true;
+  let admission: StoppedTelegramTextAdmission;
+  try {
+    admission = await queue({
+      ...eventData(message, binding.sessionId, message.text.trim()),
+      messageThreadId: threadId,
+      updateId,
+    });
+  } catch (error) {
+    deps.logger.warn?.(
+      `[source:${deps.projectId}/${deps.sourceId}] Telegram queue admission failed: ${redactedErrorText(deps, error)}`,
+    );
+    await ctx.reply("Message receipt is uncertain. Check /work before resending.");
+    return true;
+  }
+  if (admission === "pass") return false;
+  if (admission === "unavailable") {
+    await ctx.reply("Message could not be queued. Inspect the session in /work.");
+    return true;
+  }
+  // A resumed-session batch cannot deliver until the durable cursor covers it.
+  if (runtime.lastUpdateId !== undefined && updateId <= runtime.lastUpdateId) return true;
+  await rememberUpdate(runtime, ctx.update);
+  try {
+    await ctx.reply("Message queued for the session.");
+  } catch (error) {
+    deps.logger.warn?.(
+      `[source:${deps.projectId}/${deps.sourceId}] Telegram receipt reply failed: ${redactedErrorText(deps, error)}`,
+    );
+  }
+  return true;
+}
+
 async function handleTelegramText(
   ctx: TelegramTextContext,
   runtime: TelegramRuntime,
@@ -2021,6 +2102,7 @@ async function handleTelegramText(
     : undefined;
   const deps = runtime.deps;
   const command = message?.text ? parseTelegramCommand(message.text, ctx.me?.username) : null;
+  if (!command && message?.text && (await acceptStoppedTopicText(runtime, ctx, message))) return;
   const lifecycle = command?.kind === "complete" || command?.kind === "kill";
   if (lifecycle && (!message || !isAllowed(deps.config, message.chat.id, message.from))) return;
   const lifecycleKey =

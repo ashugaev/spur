@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type * as Grammy from "grammy";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -235,6 +235,7 @@ async function startSource(
     telegramConversations?: SourceStartDeps["telegramConversations"] | null;
     prepareSessionMessage?: SourceStartDeps["prepareSessionMessage"] | null;
     answerRequest?: SourceStartDeps["answerRequest"];
+    queueStoppedTelegramText?: SourceStartDeps["queueStoppedTelegramText"];
   } = {},
 ) {
   const listSessions =
@@ -379,6 +380,9 @@ async function startSource(
         }),
     ...(overrides.workbench ? { workbench: overrides.workbench } : {}),
     ...(overrides.answerRequest ? { answerRequest: overrides.answerRequest } : {}),
+    ...(overrides.queueStoppedTelegramText
+      ? { queueStoppedTelegramText: overrides.queueStoppedTelegramText }
+      : {}),
     resolveWebBaseUrl:
       overrides.resolveWebBaseUrl ??
       (() =>
@@ -4891,6 +4895,66 @@ describe("telegramSourceModule", () => {
     expect(textCtx.reply).toHaveBeenCalledTimes(1);
     expect(emit).not.toHaveBeenCalled();
     expect([...readTelegramBindings(dataDir, "api", "telegram").values()]).toHaveLength(1);
+  });
+
+  it("checkpoints stopped-topic input only after durable queue admission", async () => {
+    const dataDir = await createTempDir("spur-telegram-stopped-");
+    tempDirs.push(dataDir);
+    assignTopic(dataDir);
+    const receipt: { accept?: (value: "queued") => void } = {};
+    const queueStoppedTelegramText = vi
+      .fn<NonNullable<SourceStartDeps["queueStoppedTelegramText"]>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            receipt.accept = resolve;
+          }),
+      )
+      .mockResolvedValue("unavailable");
+    const { bot, emit } = await startSource(dataDir, vi.fn(), vi.fn(), {
+      queueStoppedTelegramText,
+    });
+    const ctx = telegramContext({ updateId: 10 });
+    const waiting = required(bot).emitText(ctx);
+    await vi.waitFor(() =>
+      expect(queueStoppedTelegramText).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionId: "api-1", messageThreadId: 22, updateId: 10 }),
+      ),
+    );
+    expect(metadataModule.readTelegramLastUpdateId(dataDir, "api", "telegram")).toBeUndefined();
+    expect(ctx.reply).not.toHaveBeenCalled();
+    required(receipt.accept)("queued");
+    await waiting;
+    expect(metadataModule.readTelegramLastUpdateId(dataDir, "api", "telegram")).toBe(10);
+    expect(ctx.reply).toHaveBeenCalledWith("Message queued for the session.");
+
+    await required(bot).emitText(telegramContext({ updateId: 10 }));
+    expect(queueStoppedTelegramText).toHaveBeenCalledTimes(1);
+    await required(bot).emitText(telegramContext({ updateId: 11, message_id: 11 }));
+    expect(metadataModule.readTelegramLastUpdateId(dataDir, "api", "telegram")).toBe(10);
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("leaves a forum topic alone when stopped-text routing cannot read persisted bindings", async () => {
+    const dataDir = await createTempDir("spur-telegram-unreadable-");
+    tempDirs.push(dataDir);
+    const queueStoppedTelegramText = vi.fn();
+    const spawnSession = vi.fn();
+    const { bot } = await startSource(dataDir, vi.fn(), spawnSession, {
+      queueStoppedTelegramText,
+      config: { autoSpawn: { enabled: true } },
+    });
+    const dir = join(dataDir, "source-state", "telegram", "api");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "telegram.json"), '{"bindings":[{}]}');
+    const ctx = telegramContext({ updateId: 10 });
+    await required(bot).emitText(ctx);
+
+    expect(ctx.reply).toHaveBeenCalledWith(
+      "Topic binding is unavailable. Inspect the session in /work.",
+    );
+    expect(queueStoppedTelegramText).not.toHaveBeenCalled();
+    expect(spawnSession).not.toHaveBeenCalled();
   });
 
   it("DM spawns receive separate topics and DM replies cannot deliver to either agent", async () => {

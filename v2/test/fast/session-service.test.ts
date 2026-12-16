@@ -239,7 +239,7 @@ import {
   agentInterruptKeysMock,
   codexHookHomePathMock,
 } from "../helpers/session-service-harness.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type * as timersPromisesModule from "node:timers/promises";
 import type * as childProcessModule from "node:child_process";
 import type * as fsPromisesModule from "node:fs/promises";
@@ -88923,6 +88923,53 @@ describe("SessionService", () => {
       return new SessionService("/tmp/spur.yaml", new Date().toISOString());
     }
 
+    it("refuses a stopped Telegram restore for a different native conversation", async () => {
+      seedGc([], {
+        live: [{ ...gcRecord("api-1", "stopped"), agentSessionId: "different-conversation" }],
+      });
+      const service = await startService();
+
+      await expect(
+        service.restoreTelegramConversation("api-1", "retained-conversation"),
+      ).rejects.toThrow("Stopped session conversation changed before restore");
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("confirms Telegram input only from the pinned native conversation's user text", async () => {
+      seedGc([], {
+        live: [{ ...gcRecord("api-1", "running"), agentSessionId: "retained-conversation" }],
+      });
+      const service = await startService();
+      const text = "fixture message and grant";
+      const attempt = {
+        length: text.length,
+        digest: createHash("sha256").update(text).digest("hex"),
+      };
+      readAgentConversationMock.mockResolvedValueOnce([
+        { kind: "message", role: "assistant", text },
+      ]);
+      readAgentConversationMock.mockResolvedValueOnce([
+        { kind: "message", role: "user", text: `Answers\n\n${text}` },
+      ]);
+
+      await expect(
+        service.confirmTelegramConversationInput("api-1", "other", attempt),
+      ).resolves.toBe(false);
+      await expect(
+        service.confirmTelegramConversationInput("api-1", "retained-conversation", attempt),
+      ).resolves.toBe(false);
+      await expect(
+        service.confirmTelegramConversationInput("api-1", "retained-conversation", attempt),
+      ).resolves.toBe(true);
+      expect(readAgentConversationMock).toHaveBeenCalledTimes(2);
+      expect(readAgentConversationMock).toHaveBeenCalledWith(
+        "claude",
+        expect.objectContaining({ agentSessionId: "retained-conversation" }),
+      );
+      service.dispose();
+    });
+
     it("T1 retires the topic of a killed session on a due sweep with one notice", async () => {
       const { state, clock, telegramSource } = seedGc(
         [{ id: "api-1", thread: 22, binding: true, target: true }],
@@ -89169,6 +89216,45 @@ describe("SessionService", () => {
           .map(([, entry]) => entry)
           .filter((entry) => entry.event === "source.telegram.topic_gc.managed_orphan"),
       ).toEqual([expect.objectContaining({ sessionId: "api-1" })]);
+      service.dispose();
+    });
+
+    it("continues verified bound cleanup when the managed receipt report fails", async () => {
+      seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
+        live: [gcRecord("api-1", "completed")],
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      listUnboundManagedTelegramTopicsMock.mockImplementation(() => {
+        throw new Error("fixture receipt is unreadable");
+      });
+      const service = await startService();
+      await tick();
+
+      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+    });
+
+    it("caps retries when a separate unbound reply target needs to stay on disk", async () => {
+      const { state, failures } = seedGc(
+        [{ id: "api-1", thread: 23, binding: false, target: true }],
+        {
+          live: [gcRecord("api-1", "completed")],
+          clockAgeMs: 25 * 60 * 60_000,
+        },
+      );
+      readTelegramBindingsMock.mockReturnValue(
+        new Map([["-1001:22", { sessionId: "api-1", chatId: -1001, messageThreadId: 22 }]]),
+      );
+      deleteTelegramTopicMock.mockRejectedValue(new Error("fixture request failed"));
+      const service = await startService();
+
+      await tick();
+      await nextDaySweep();
+      await nextDaySweep();
+      await nextDaySweep();
+      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(3);
+      expect(failures.value).toEqual({ "api-1": 3 });
+      expect(state.get("api-1")?.target).toBe(true);
       service.dispose();
     });
 

@@ -253,6 +253,31 @@ function isPersistedPendingBatch(value: unknown): value is PersistedPendingBatch
   }
   const batch = value["batch"];
   if (!isRecord(batch)) return false;
+  const stoppedText = value["stoppedTelegramText"];
+  if (stoppedText !== undefined) {
+    if (
+      batch["kind"] !== "telegram" ||
+      !Array.isArray(batch["messages"]) ||
+      batch["messages"].length !== 1 ||
+      !isRecord(stoppedText) ||
+      typeof stoppedText["updateId"] !== "number" ||
+      !Number.isSafeInteger(stoppedText["updateId"]) ||
+      (stoppedText["agentSessionId"] !== null && typeof stoppedText["agentSessionId"] !== "string")
+    )
+      return false;
+    const attempt = stoppedText["attempt"];
+    if (
+      attempt !== undefined &&
+      (!isRecord(attempt) ||
+        typeof attempt["launchId"] !== "string" ||
+        typeof attempt["digest"] !== "string" ||
+        !/^[a-f0-9]{64}$/.test(attempt["digest"]) ||
+        typeof attempt["length"] !== "number" ||
+        !Number.isSafeInteger(attempt["length"]) ||
+        attempt["length"] <= 0)
+    )
+      return false;
+  }
   const admissionCapRetryAt = value["admissionCapRetryAt"];
   if (
     admissionCapRetryAt !== undefined &&
@@ -831,6 +856,13 @@ function readPendingSendBatchesFile(
       if (!isPersistedPendingBatch(record)) {
         if (strict) throw new Error("Invalid pending send batch");
         continue;
+      }
+      if (
+        strict &&
+        record.batch.kind === "telegram" &&
+        (typeof record.batch.sessionId !== "string" || !record.batch.sessionId.trim())
+      ) {
+        throw new Error("Pending Telegram input has no session owner");
       }
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
@@ -3119,11 +3151,18 @@ export function readTelegramBindings(
   dataDir: string,
   projectId: string,
   sourceId: string,
+  options?: { strict: true },
 ): Map<string, TelegramBinding> {
   const path = telegramBindingFilePath(dataDir, projectId, sourceId);
   if (!existsSync(path)) return new Map();
   try {
     const parsed = readTelegramStateFile(path);
+    if (
+      options?.strict &&
+      (!Array.isArray(parsed.bindings) || !parsed.bindings.every(isTelegramBinding))
+    ) {
+      throw new Error("Invalid Telegram bindings");
+    }
     const values = Array.isArray(parsed.bindings) ? parsed.bindings : [];
     return new Map(
       values
@@ -3131,6 +3170,7 @@ export function readTelegramBindings(
         .map((binding) => [telegramBindingKey(binding.chatId, binding.messageThreadId), binding]),
     );
   } catch {
+    if (options?.strict) throw new Error("Unreadable Telegram binding state");
     return new Map();
   }
 }
@@ -3150,6 +3190,21 @@ export function readTelegramLastUpdateId(
   } catch {
     return undefined;
   }
+}
+
+export function checkpointTelegramUpdate(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  updateId: number,
+): void {
+  const path = telegramBindingFilePath(dataDir, projectId, sourceId);
+  const state = readTelegramStateFile(path);
+  if (!Array.isArray(state.bindings) || !state.bindings.every(isTelegramBinding)) {
+    throw new Error("Cannot checkpoint input with invalid Telegram binding state");
+  }
+  if (typeof state.lastUpdateId === "number" && state.lastUpdateId >= updateId) return;
+  writeJsonFile(path, { ...state, lastUpdateId: updateId });
 }
 
 export function writeTelegramBindings(
@@ -3174,17 +3229,17 @@ export function writeTelegramBindings(
     existing.set(telegramBindingKey(binding.chatId, binding.messageThreadId), binding);
   }
   const existingLastUpdateId = readTelegramLastUpdateId(dataDir, projectId, sourceId);
+  const lastUpdateId =
+    options.lastUpdateId === undefined
+      ? existingLastUpdateId
+      : Math.max(existingLastUpdateId ?? options.lastUpdateId, options.lastUpdateId);
   writeJsonFile(telegramBindingFilePath(dataDir, projectId, sourceId), {
     bindings: [...existing.values()].sort((left, right) => {
       const chatOrder = left.chatId - right.chatId;
       if (chatOrder !== 0) return chatOrder;
       return (left.messageThreadId ?? 0) - (right.messageThreadId ?? 0);
     }),
-    ...(options.lastUpdateId !== undefined
-      ? { lastUpdateId: options.lastUpdateId }
-      : existingLastUpdateId !== undefined
-        ? { lastUpdateId: existingLastUpdateId }
-        : {}),
+    ...(lastUpdateId === undefined ? {} : { lastUpdateId }),
   });
 }
 
@@ -3530,11 +3585,13 @@ export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string
   const topics = new Map<string, Set<string>>();
   if (!existsSync(bindingRoot)) return topics;
   for (const project of readdirSync(bindingRoot, { withFileTypes: true })) {
-    if (!project.isDirectory() || project.name === "reply-targets") continue;
+    if (!project.isDirectory()) continue;
     const projectDir = join(bindingRoot, project.name);
     for (const source of readdirSync(projectDir, { withFileTypes: true })) {
       if (!source.isFile() || !source.name.endsWith(".json")) continue;
-      const { bindings } = readTelegramStateFile(join(projectDir, source.name));
+      const state = readTelegramStateFile(join(projectDir, source.name));
+      if (project.name === "reply-targets" && isTelegramReplyTarget(state)) continue;
+      const { bindings } = state;
       if (!Array.isArray(bindings) || !bindings.every(isTelegramBinding)) {
         throw new Error("Invalid Telegram binding state; repair it before reconciling topics");
       }

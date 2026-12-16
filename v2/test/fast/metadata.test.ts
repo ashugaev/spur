@@ -104,6 +104,10 @@ it("reconciles positive topic creation evidence against all durable bindings", a
   recordManagedTelegramTopic(dataDir, topic);
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([topic]);
 
+  writeTelegramBindings(dataDir, "reply-targets", "tg", [topic]);
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
+  writeTelegramBindings(dataDir, "reply-targets", "tg", []);
+
   writeTelegramBindings(dataDir, "former-project", "former-source", [
     {
       chatId: topic.chatId,
@@ -122,6 +126,27 @@ it("reconciles positive topic creation evidence against all durable bindings", a
   forgetManagedTelegramTopic(dataDir, topic.chatId, topic.messageThreadId);
   forgetManagedTelegramTopic(dataDir, topic.chatId, topic.messageThreadId);
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
+});
+
+it("rejects an unknown Telegram input owner during strict reconciliation", async () => {
+  const dataDir = await newDataDir();
+  writeFileSync(
+    join(dataDir, "pending-send-batches.json"),
+    JSON.stringify({
+      records: [
+        {
+          queueKey: "key",
+          projectId: "api",
+          sourceId: "tg",
+          triggerId: "send",
+          batch: { kind: "telegram" },
+        },
+      ],
+    }),
+  );
+  expect(() => hasPendingTelegramSend(dataDir, "api-1", { strict: true })).toThrow(
+    "Unreadable pending send state",
+  );
 });
 
 it("round-trips pending spawn ownership and rejects stale checkpoints and malformed births", async () => {

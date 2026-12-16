@@ -3,6 +3,7 @@ import {
   resetSessionServiceHarness,
   disposeSessionServiceHarness,
   createAgentSubmitAckBindingMock,
+  createTmuxSessionMock,
   isProcessRunningInTmuxMock,
   probeTmuxProcessMatchMock,
   sendMessageToTmuxMock,
@@ -58,6 +59,27 @@ describe("SessionService sensitive deliver", () => {
     const { service } = await setup();
     await service.deliver("api-1", "plain body");
     expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
+    expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
+    service.dispose();
+  });
+
+  it("defers Telegram conversation input when the fresh runtime probe detects a dead pane", async () => {
+    const { service } = await setup();
+    vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+      processAlive: false,
+      runtimeAlive: false,
+      paneUsable: false,
+      probeUnresponsive: false,
+    });
+    const observeDelivery = vi.fn();
+
+    await service.deliverTelegramConversationInput("api-1", MESSAGE, {
+      allowDelivery: () => true,
+      observeDelivery,
+    });
+
+    expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    expect(observeDelivery).not.toHaveBeenCalled();
     expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
     service.dispose();
   });
