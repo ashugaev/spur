@@ -844,9 +844,15 @@ type Workflow = {
         id?: string;
         name?: string;
         shell?: string;
+        if?: string;
         uses?: string;
         run?: string;
-        env?: { SPUR_TEST_DEPLOY_EXPORT_DIR?: string };
+        env?: {
+          SPUR_TEST_DEPLOY_EXPORT_DIR?: string;
+          QUALITY_STATIC_RESULT?: string;
+          QUALITY_TESTS_RESULT?: string;
+          QUALITY_FIXTURES_RESULT?: string;
+        };
         with?: {
           script?: string;
           ref?: string;
@@ -976,7 +982,14 @@ test.each([
 });
 test("required jobs retain independent admission, hosted runners and readonly permissions", async () => {
   const expected = {
-    "ci.yml": ["quality", "playwright", "runtime-integration", "real-agent-smoke"],
+    "ci.yml": [
+      "quality-static",
+      "quality-tests",
+      "quality-fixtures",
+      "playwright",
+      "runtime-integration",
+      "real-agent-smoke",
+    ],
     "security.yml": ["gitleaks", "npm-audit"],
     "onboarding-test.yml": ["onboarding-test"],
   };
@@ -988,24 +1001,25 @@ test("required jobs retain independent admission, hosted runners and readonly pe
           .filter(([, job]) => job["runs-on"] === "ubuntu-latest")
           .map(([id]) => id),
       ),
-    ).toEqual(new Set([...ids, ...(file === "ci.yml" ? ["install-candidate"] : [])]));
+    ).toEqual(new Set([...ids, ...(file === "ci.yml" ? ["quality", "install-candidate"] : [])]));
     expect(definition.permissions).toEqual({
       contents: "read",
       "pull-requests": "read",
       actions: "read",
     });
     for (const id of ids) {
+      const admissionId = id.startsWith("quality-") ? "quality" : id;
       const job = present(definition.jobs[id]),
-        gate = present(definition.jobs[`${id}-admission`]);
+        gate = present(definition.jobs[`${admissionId}-admission`]);
       expect(gate.uses).toBe("./.github/workflows/ci-ready-admission.yml");
       expect(gate.if).toBe("github.event_name == 'pull_request'");
-      expect(gate.with?.stage).toBe(id);
-      expect([job.needs].flat()).toContain(`${id}-admission`);
+      expect(gate.with?.stage).toBe(admissionId);
+      expect([job.needs].flat()).toContain(`${admissionId}-admission`);
       expect(job.if).toContain("!cancelled()");
       expect(job.if).toContain("github.event_name != 'pull_request'");
       expect(job.if).not.toContain("always()");
       expect(gate.needs).toBeUndefined();
-      expect(job.needs).toBe(`${id}-admission`);
+      expect(job.needs).toBe(`${admissionId}-admission`);
     }
   }
   const ci = await workflow("ci.yml");
@@ -1021,8 +1035,7 @@ test("required jobs retain independent admission, hosted runners and readonly pe
 test("parallel CI lanes retain every real validation command and checkout identity", async () => {
   const ci = await workflow("ci.yml");
   const commands = {
-    quality: [
-      "printf 'logical_cpus=%s\\n' \"$(getconf _NPROCESSORS_ONLN)\"\nprintf 'memory_bytes=%s\\n' \"$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))\"\n",
+    "quality-static": [
       "pnpm install --frozen-lockfile",
       "pnpm format:check",
       "pnpm lint",
@@ -1030,10 +1043,17 @@ test("parallel CI lanes retain every real validation command and checkout identi
       "go -C companion/auth-proxy test -race -p 2 ./...",
       "bash tests/package/auth-proxy-package.test.sh",
       "bash v2/test/auth-proxy-licenses.test.sh",
+    ],
+    "quality-tests": [
+      "printf 'logical_cpus=%s\\n' \"$(getconf _NPROCESSORS_ONLN)\"\nprintf 'memory_bytes=%s\\n' \"$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))\"\n",
+      "pnpm install --frozen-lockfile",
       "pnpm build",
       "python3 tests/ci/test_quality_host_lock.py",
       "python3 tests/ci/test_quality_suites.py",
       "python3 scripts/ci-quality-test.py",
+    ],
+    "quality-fixtures": [
+      "pnpm install --frozen-lockfile",
       'python3 -m venv "$VOICE_TEST_VENV"\n"$VOICE_TEST_VENV/bin/python" -m pip install -r scripts/telegram-call/requirements.txt\n"$VOICE_TEST_VENV/bin/python" -m unittest discover -s scripts/telegram-call -p \'test_*.py\'\n',
       "pnpm test:deploy",
       "bash v2/test/npm-init.test.sh",
@@ -1069,6 +1089,68 @@ test("parallel CI lanes retain every real validation command and checkout identi
     expect(ci.jobs[id]).not.toHaveProperty("continue-on-error");
     expect(ci.jobs[id]).not.toHaveProperty("strategy");
   }
+});
+
+test("exact Quality check requires every real workload without a conditional success path", async () => {
+  const ci = await workflow("ci.yml");
+  const job = present(ci.jobs.quality);
+  expect(job.name).toBe("Quality");
+  expect(job.needs).toEqual(["quality-static", "quality-tests", "quality-fixtures"]);
+  expect(job.if).toBe("${{ always() }}");
+  expect(job).not.toHaveProperty("continue-on-error");
+  expect(job).not.toHaveProperty("strategy");
+  const steps = present(job.steps);
+  expect(steps).toHaveLength(2);
+  expect(steps[0]?.if).toBe("${{ always() }}");
+  expect(steps[0]).not.toHaveProperty("continue-on-error");
+  expect(steps[0]?.env).toEqual({
+    QUALITY_STATIC_RESULT: "${{ needs.quality-static.result }}",
+    QUALITY_TESTS_RESULT: "${{ needs.quality-tests.result }}",
+    QUALITY_FIXTURES_RESULT: "${{ needs.quality-fixtures.result }}",
+  });
+  expect(steps[1]).toEqual({
+    name: "Reject workflow cancellation",
+    if: "${{ cancelled() }}",
+    run: "exit 1",
+  });
+});
+
+const qualityResults = {
+  QUALITY_STATIC_RESULT: "success",
+  QUALITY_TESTS_RESULT: "success",
+  QUALITY_FIXTURES_RESULT: "success",
+};
+async function verifyQuality(results: NodeJS.ProcessEnv, cancelled = false) {
+  const job = present((await workflow("ci.yml")).jobs.quality);
+  for (const step of present(job.steps)) {
+    const enabled = new Script(present(step.if).slice(3, -2)).runInNewContext({
+      always: () => true,
+      cancelled: () => cancelled,
+    }) as boolean;
+    if (enabled)
+      await promisify(execFile)("bash", ["-eo", "pipefail", "-c", present(step.run)], {
+        env: { PATH: process.env.PATH, ...results },
+        timeout: 5_000,
+      });
+  }
+}
+test("actual Quality aggregate succeeds only after all three real workloads succeed", async () => {
+  await expect(verifyQuality(qualityResults)).resolves.toBeUndefined();
+});
+test.each(
+  ["QUALITY_STATIC_RESULT", "QUALITY_TESTS_RESULT", "QUALITY_FIXTURES_RESULT"].flatMap((worker) =>
+    ["failure", "cancelled", "skipped", "neutral", "in_progress", "", undefined].map((result) => ({
+      worker,
+      result,
+    })),
+  ),
+)("actual Quality aggregate rejects $worker=$result", async ({ worker, result }) => {
+  await expect(verifyQuality({ ...qualityResults, [worker]: result })).rejects.toMatchObject({
+    code: 1,
+  });
+});
+test("actual Quality aggregate rejects workflow cancellation despite successful workers", async () => {
+  await expect(verifyQuality(qualityResults, true)).rejects.toMatchObject({ code: 1 });
 });
 
 test.each(["ci.yml", "security.yml", "onboarding-test.yml"])(
@@ -1109,7 +1191,7 @@ test("PR install artifact shares Quality admission independently and binds canon
     "${{ !cancelled() && github.event_name == 'pull_request' && needs.quality-admission.result == 'success' }}",
   );
   expect(job.needs).toBe("quality-admission");
-  expect(present(definition.jobs.quality).needs).toBe("quality-admission");
+  expect(present(definition.jobs["quality-tests"]).needs).toBe("quality-admission");
   expect(job["runs-on"]).toBe("ubuntu-latest");
   expect(job["timeout-minutes"]).toBe(20);
   expect(job.env).toEqual({ SPUR_BUILD_RESTART: "0" });
@@ -1246,23 +1328,28 @@ async function realChild(
     cancelled: () => cancelled,
     github: { event_name: event },
     needs: {
-      [`${jobId === "install-candidate" ? "quality" : jobId}-admission`]: { result: gate },
+      [`${jobId === "install-candidate" || jobId.startsWith("quality-") ? "quality" : jobId}-admission`]:
+        { result: gate },
     },
   }) as boolean;
 }
-test.each(["quality", "playwright", "runtime-integration", "real-agent-smoke"])(
-  "%s requires its own PR admission without sibling dependencies",
-  async (jobId) => {
-    expect(await realChild("success", "pull_request", false, jobId)).toBe(true);
-    for (const state of ["failure", "cancelled", "skipped"] as const)
-      expect(await realChild(state, "pull_request", false, jobId)).toBe(false);
-    for (const event of ["push", "workflow_dispatch"]) {
-      expect(await realChild("skipped", event, false, jobId)).toBe(true);
-      expect(await realChild("skipped", event, true, jobId)).toBe(false);
-    }
-    expect(await realChild("success", "pull_request", true, jobId)).toBe(false);
-  },
-);
+test.each([
+  "quality-static",
+  "quality-tests",
+  "quality-fixtures",
+  "playwright",
+  "runtime-integration",
+  "real-agent-smoke",
+])("%s requires its own PR admission without sibling dependencies", async (jobId) => {
+  expect(await realChild("success", "pull_request", false, jobId)).toBe(true);
+  for (const state of ["failure", "cancelled", "skipped"] as const)
+    expect(await realChild(state, "pull_request", false, jobId)).toBe(false);
+  for (const event of ["push", "workflow_dispatch"]) {
+    expect(await realChild("skipped", event, false, jobId)).toBe(true);
+    expect(await realChild("skipped", event, true, jobId)).toBe(false);
+  }
+  expect(await realChild("success", "pull_request", true, jobId)).toBe(false);
+});
 test("install candidate requires shared admission and only runs for an uncancelled PR", async () => {
   expect(await realChild("success", "pull_request", false, "install-candidate")).toBe(true);
   for (const gate of ["failure", "cancelled", "skipped"] as const)
