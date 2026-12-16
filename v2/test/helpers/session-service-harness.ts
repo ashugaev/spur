@@ -945,6 +945,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readTelegramAllocation: actual.readTelegramAllocation,
     writeTelegramAllocation: actual.writeTelegramAllocation,
     readTelegramHandoffAllocation: actual.readTelegramHandoffAllocation,
+    readTelegramHandoffForSuccessor: actual.readTelegramHandoffForSuccessor,
     writeTelegramHandoffAllocation: actual.writeTelegramHandoffAllocation,
     reconcileTelegramHandoffAllocation: actual.reconcileTelegramHandoffAllocation,
     finishTelegramAllocation: actual.finishTelegramAllocation,

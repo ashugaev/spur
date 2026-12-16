@@ -1423,6 +1423,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: exact Telegram successor whose handoff completed with this source. */
+  telegramHandoffCompletion?: Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
   /** Internal: source session of the handoff that created this one; set at placeholder write. */
   handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
@@ -1692,6 +1694,7 @@ export interface SessionView extends Omit<
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
   | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
@@ -1776,6 +1779,7 @@ export type DashboardOmittedField =
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
   | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"

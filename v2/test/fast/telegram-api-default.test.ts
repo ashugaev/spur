@@ -18,6 +18,8 @@ import type * as Gh from "../../src/gh.js";
 import type * as Version from "../../src/version.js";
 import type * as DiskSpace from "../../src/disk-space.js";
 import type * as Workspace from "../../src/workspace.js";
+import * as TelegramTransport from "../../src/telegram-source-state.js";
+import * as SessionSlots from "../../src/session-slots.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
 import type {
   SessionRecord,
@@ -50,6 +52,7 @@ const native = vi.hoisted(() => {
     beforeLaunchCheck: undefined as (() => void) | undefined,
     failRename: "",
     failRemove: "",
+    retirementFault: undefined as { path: string; attempts: number } | undefined,
     bots: [] as { token: string; handlers: Map<string, (ctx: unknown) => Promise<void>> }[],
   };
 });
@@ -147,6 +150,10 @@ vi.mock("node:fs", async (original) => {
   return {
     ...actual,
     renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      if (native.retirementFault && String(args[1]) === native.retirementFault.path) {
+        native.retirementFault.attempts++;
+        throw new Error("Synthetic persistent retirement write failure");
+      }
       if (native.failRename && String(args[1]).endsWith(native.failRename)) {
         native.failRename = "";
         throw new Error("Synthetic filesystem publication interruption");
@@ -400,6 +407,7 @@ import {
   listSessions,
   writeSession,
   readTelegramBindings,
+  readTelegramLastUpdateId,
   writeTelegramBindings,
   readTelegramReplyTarget,
   findTelegramQuestionMessages,
@@ -423,6 +431,7 @@ import { createTempDir, startOnFreePort } from "../helpers/common.js";
 import { DISK_PROBE_TIMEOUT_MS, readFreeKb } from "../../src/disk-space.js";
 
 type ApiBody = Record<string, unknown>;
+const FIRST_TELEGRAM_MESSAGE_ID = 101;
 interface TelegramCall {
   method: string;
   token: string;
@@ -452,6 +461,7 @@ afterEach(async () => {
   native.activityAt = undefined;
   native.failRename = "";
   native.failRemove = "";
+  native.retirementFault = undefined;
   native.beforeLaunch = undefined;
   native.home = native.initialHome;
   native.beforeLaunchCheck = undefined;
@@ -469,7 +479,7 @@ afterAll(async () => {
   await rm(native.initialHome, { recursive: true, force: true });
 });
 
-async function fixture(options: { dmOnly?: boolean } = {}) {
+async function fixture(options: { dmOnly?: boolean; carriedForum?: boolean } = {}) {
   const root = await createTempDir("spur-telegram-default-api-");
   native.roots.add(root);
   const pendingCreates = new Set<(error: Error) => void>();
@@ -517,7 +527,11 @@ async function fixture(options: { dmOnly?: boolean } = {}) {
   await mkdir(worktree, { recursive: true });
   await writeFile(
     sourcePath,
-    `projects:\n  source:\n    path: ${worktree}\n    sessionPrefix: src\n    sources:\n      bot: {type: telegram, token: fixture-token, allowedUsers: [123], autoSpawn: {enabled: false}${options.dmOnly ? ", allowedChats: [123]" : ", chatId: -1001, allowedChats: [-1001]"}}\n    triggers:\n      inbox: {source: bot, event: 'telegram:message', send: {interrupt: false}}\n` +
+    `projects:\n  source:\n    path: ${worktree}\n    sessionPrefix: src\n    sources:\n      bot: {type: telegram, token: fixture-token, allowedUsers: [123], autoSpawn: {enabled: false}${options.dmOnly ? ", allowedChats: [123]" : ", chatId: -1001, allowedChats: [-1001]"}}\n` +
+      (options.carriedForum
+        ? "      other: {type: telegram, token: other-token, chatId: -2002, allowedUsers: [123], allowedChats: [-2002], autoSpawn: {enabled: false}}\n"
+        : "") +
+      "    triggers:\n      inbox: {source: bot, event: 'telegram:message', send: {interrupt: false}}\n" +
       (options.dmOnly
         ? "    worktree: false\n"
         : `  recipient:\n    path: ${worktree}\n    sessionPrefix: dst\n    worktree: false\n    snapshots: {enabled: false}\n`),
@@ -529,7 +543,7 @@ async function fixture(options: { dmOnly?: boolean } = {}) {
   let deleteEffect: (() => Promise<Response>) | undefined;
   let sendEffect: ((call: TelegramCall) => Promise<void>) | undefined;
   let topicId = 40;
-  let messageId = 100;
+  let messageId = FIRST_TELEGRAM_MESSAGE_ID - 1;
   const create = (): Promise<number | Response> => {
     let cancel: (error: Error) => void;
     return new Promise<number | Response>((resolve, reject) => {
@@ -568,10 +582,10 @@ async function fixture(options: { dmOnly?: boolean } = {}) {
     const result =
       match[2] === "createForumTopic"
         ? { message_thread_id: created }
-        : match[2] === "deleteForumTopic" || match[2] === "editForumTopic"
+        : ["deleteForumTopic", "editForumTopic", "deleteMessage"].includes(match[2])
           ? true
           : {
-              message_id: ++messageId,
+              message_id: match[2] === "editMessageText" ? body.message_id : ++messageId,
               chat: { id: body.chat_id },
               message_thread_id: body.message_thread_id,
             };
@@ -992,26 +1006,36 @@ describe("global Telegram default real service/store/API", () => {
   });
 
   it.each([
-    { outcome: "published", status: 500 },
-    { outcome: "rejected", status: 500 },
-    { outcome: "deleted", status: 400 },
+    { outcome: "published", status: 500, retirement: "confirmed" },
+    { outcome: "published", status: 500, retirement: "ambiguous" },
+    { outcome: "rejected", status: 500, retirement: "confirmed" },
+    { outcome: "deleted", status: 400, retirement: "confirmed" },
   ] as const)(
-    "recovers $outcome successor settlement after interrupted retirement",
-    async ({ outcome, status }) => {
+    "reconciles $outcome successor settlement with $retirement retirement",
+    async ({ outcome, status, retirement }) => {
       const f = await fixture();
       await f.prepareHandoff();
       const request = { agent: "cursor", idempotencyKey: "interrupted-settlement" };
+      if (outcome === "published") {
+        const ensureTools = SessionSlots.ensureSessionSlotTool;
+        const setup = vi.spyOn(SessionSlots, "ensureSessionSlotTool").mockImplementation((args) => {
+          const fence = readTelegramHandoffAllocation(f.dataDir, "shp-1");
+          if (fence?.sessionId === args.sessionId && fence.outcome === "published") {
+            expect(readTelegramAllocation(f.dataDir, args.sessionId)?.phase).toBe("allocated");
+            setup.mockRestore();
+            throw new Error("Synthetic setup failure after topic publication");
+          }
+          return ensureTools(args);
+        });
+      }
       f.setCreate(async () => {
-        const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
-        native.failRemove =
-          outcome === "published"
-            ? join(
-                f.dataDir,
-                "source-state",
-                "telegram-topic-allocations",
-                `${fence.sessionId}.json`,
-              )
-            : join(f.dataDir, "source-state", "telegram-handoff-allocations", "shp-1.json");
+        if (outcome !== "published")
+          native.failRemove = join(
+            f.dataDir,
+            "source-state",
+            "telegram-handoff-allocations",
+            "shp-1.json",
+          );
         if (outcome === "rejected") {
           return Response.json(
             { ok: false, error_code: 400, description: "Synthetic definite rejection" },
@@ -1025,7 +1049,11 @@ describe("global Telegram default real service/store/API", () => {
         }
         return 41;
       });
-      await expectHandoffResponse(await f.handoff(request), status);
+      await expectHandoffResponse(
+        await f.handoff(request),
+        status,
+        outcome === "published" ? "Synthetic setup failure after topic publication" : undefined,
+      );
       expect(native.failRemove).toBe("");
       expect(native.launches).toHaveLength(0);
       const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
@@ -1059,14 +1087,193 @@ describe("global Telegram default real service/store/API", () => {
         expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
         writeTelegramAllocation(f.dataDir, retained);
       }
-      f.setCreate(async () => 42);
+      const bindings = () => readTelegramBindings(f.dataDir, "source", "bot");
+      if (outcome === "published") {
+        expect(bindings().get("-1001:41")?.sessionId).toBe(fence.sessionId);
+        await expectHandoffResponse(
+          await f.api(fence.sessionId, "source-reply", { message: "Still fenced" }),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+        expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+        if (!retained) throw new Error("Expected the published successor journal");
+        const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+        const unwatch = required(bot.handlers.get("message:text"));
+        const beforeUnwatch = readTelegramReplyTarget(f.dataDir, fence.sessionId);
+        const effects = f.calls.length;
+        await unwatch({ ...context(41, "/unwatch"), update: { update_id: 101 } });
+        expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)).toEqual(beforeUnwatch);
+        expect(bindings().get("-1001:41")?.sessionId).toBe(fence.sessionId);
+        expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toEqual(retained);
+        expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+        expect(f.calls).toHaveLength(effects);
+        const journal = join(
+          f.dataDir,
+          "source-state",
+          "telegram-topic-allocations",
+          `${fence.sessionId}.json`,
+        );
+        const registry = bindings();
+        const oldBinding = required(registry.get("-1001:41"));
+        registry.set("-1001:41", { ...oldBinding, sessionId: "another-owner" });
+        writeTelegramBindings(f.dataDir, "source", "bot", registry.values());
+        await expectHandoffResponse(
+          await f.handoff(request),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(deletes()).toHaveLength(0);
+        expect(bindings().get("-1001:41")?.sessionId).toBe("another-owner");
+        registry.set("-1001:41", oldBinding);
+        writeTelegramBindings(f.dataDir, "source", "bot", registry.values());
+        const failed = required(readSession(f.dataDir, fence.sessionId));
+        writeSession(f.dataDir, { ...failed, status: "running" });
+        await expectHandoffResponse(
+          await f.handoff(request),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(deletes()).toHaveLength(0);
+        writeSession(f.dataDir, failed);
+        const source = required(f.service().config.projects.source?.sources.bot);
+        if (source.type !== "telegram") throw new Error("Expected synthetic Telegram source");
+        const token = source.token;
+        source.token = "different-fixture-token";
+        await expectHandoffResponse(
+          await f.handoff(request),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(deletes()).toHaveLength(0);
+        source.token = token;
+        source.chatId = -2002;
+        await expectHandoffResponse(
+          await f.handoff(request),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(deletes()).toHaveLength(0);
+        source.chatId = -1001;
+        // The confirmed branch also models a legacy fence without a journal.
+        if (retirement === "confirmed") await rm(journal);
+        await expectHandoffResponse(
+          await f.api(fence.sessionId, "kill", { prAction: "leave_open" }),
+          200,
+        );
+        expect(readSession(f.dataDir, fence.sessionId)?.status).toBe("killed");
+        writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+        await (
+          f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+        ).runTelegramTopicGcSweep();
+        expect(deletes()).toHaveLength(0);
+        expect(bindings().get("-1001:41")?.sessionId).toBe(fence.sessionId);
+        expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)?.messageThreadId).toBe(41);
+        expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+        if (retirement === "confirmed") {
+          await expectHandoffResponse(
+            await f.handoff(request),
+            400,
+            "unresolved successor allocation",
+          );
+          expect(deletes()).toHaveLength(0);
+          // Restore the original private fixture evidence before testing known settlement.
+          writeTelegramAllocation(f.dataDir, retained);
+          f.setDelete(async () =>
+            Response.json(
+              { ok: false, error_code: 400, description: "MESSAGE_THREAD_NOT_FOUND" },
+              { status: 400 },
+            ),
+          );
+        }
+      }
+      if (retirement === "ambiguous") {
+        let loseResponse: (() => void) | undefined;
+        f.setDelete(
+          () =>
+            new Promise<Response>((_resolve, reject) => {
+              loseResponse = () => reject(new Error("Synthetic successor delete response lost"));
+            }),
+        );
+        const handoff = f.handoff(request);
+        try {
+          await vi.waitFor(() => expect(loseResponse).toBeDefined());
+          const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+          const handler = required(bot.handlers.get("message:text"));
+          await handler({ ...context(99, ""), update: { update_id: 321 } });
+          expect(readTelegramLastUpdateId(f.dataDir, "source", "bot")).toBe(321);
+          expect(bindings().get("-1001:41")?.sessionId).toBe(fence.sessionId);
+        } finally {
+          loseResponse?.();
+        }
+        await expectHandoffResponse(await handoff, 400, "unresolved successor allocation");
+        expect(deletes()).toHaveLength(1);
+        await f.restart();
+        await expectHandoffResponse(
+          await f.handoff({ agent: "cursor", idempotencyKey: "another-retirement-attempt" }),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(deletes()).toHaveLength(1);
+        expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+        expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+        expect(readTelegramAllocation(f.dataDir, fence.sessionId)?.phase).toBe("cleanup_pending");
+        expect(bindings().get("-1001:41")?.sessionId).toBe(fence.sessionId);
+        expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)?.messageThreadId).toBe(41);
+        return;
+      }
+      f.setCreate(async () => {
+        if (outcome === "published") {
+          expect(deletes()).toHaveLength(1);
+          expect(bindings().has("-1001:41")).toBe(false);
+          expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)).toBeNull();
+        }
+        return 42;
+      });
       await expectHandoffResponse(await f.handoff(request), 200);
       expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toBeNull();
       expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toBeNull();
       expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(2);
-      expect(deletes()).toHaveLength(outcome === "deleted" ? 1 : 0);
+      expect(deletes()).toHaveLength(outcome === "rejected" ? 0 : 1);
+      if (outcome === "published") {
+        expect(deletes()[0]?.body).toMatchObject({ chat_id: -1001, message_thread_id: 41 });
+        expect(bindings().get("-1001:42")?.sessionId).toBe(native.launches[0]);
+      }
     },
   );
+
+  it("reuses the committed successor after the journal unlink precedes an interrupted fence unlink", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    native.failRemove = join(
+      f.dataDir,
+      "source-state",
+      "telegram-handoff-allocations",
+      "shp-1.json",
+    );
+    const request = { agent: "cursor", idempotencyKey: "committed-successor" };
+    await expectHandoffResponse(await f.handoff(request), 200);
+    expect(native.failRemove).toBe("");
+    const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
+    expect(fence.outcome).toBe("committed");
+    expect(readSession(f.dataDir, "shp-1")?.status).toBe("completed");
+    expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toBeNull();
+    expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)?.messageThreadId).toBe(41);
+    await f.restart();
+    const replay = await f.handoff(request);
+    await expectHandoffResponse(replay.clone(), 200);
+    expect(await replay.json()).toMatchObject({ id: fence.sessionId, replayed: true });
+    await expectHandoffResponse(
+      await f.api(fence.sessionId, "source-reply", { message: "Use committed topic" }),
+      200,
+    );
+    expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toBeNull();
+    expect(readTelegramBindings(f.dataDir, "source", "bot").get("-1001:41")?.sessionId).toBe(
+      fence.sessionId,
+    );
+    expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+    expect(f.calls.filter((call) => call.method === "deleteForumTopic")).toHaveLength(0);
+  });
 
   it("does not treat an absent successor journal as proof of handoff settlement", async () => {
     const f = await fixture();
@@ -1079,77 +1286,337 @@ describe("global Telegram default real service/store/API", () => {
     expect(native.launches).toHaveLength(0);
   });
 
-  it("keeps the accepted photo and suppresses stale text when a web answer lands mid-upload", async () => {
+  it("returns the committed handoff receipt and cleans up worktree despite persistent retirement failure", async () => {
     const f = await fixture();
-    await noticePhoto(f, "shp-1");
-    await expectHandoffResponse(
-      await f.api(
-        "shp-1",
-        "task-status",
-        {
-          state: "needs_input",
-          revision: 0,
-          agentLaunchId: "synthetic-shp-1",
-          questions: [
-            {
-              question: "Photo question already answered",
-              options: [{ text: "Continue", value: "go" }],
-              images: ["notice.png"],
-            },
-            {
-              question: "Next live question",
-              options: [{ text: "Next", value: "next" }],
-            },
-          ],
-        },
-        { "x-spur-caller-session": "shp-1" },
-      ),
-      200,
-    );
-    const request = required((await f.service().readTaskStatus("shp-1")).request);
-    let releaseUpload: () => void = () => {
-      throw new Error("Upload barrier was not initialized");
+    await f.prepareHandoff();
+    const fault = {
+      path: join(f.dataDir, "source-state", "telegram-handoff-allocations", "shp-1.json"),
+      attempts: 0,
     };
-    f.setSend(async (call) => {
-      if (call.method === "sendPhoto")
-        await new Promise<void>((resolve) => {
-          releaseUpload = resolve;
-        });
+    native.beforeLaunch = () => {
+      native.retirementFault = fault;
+    };
+    const request = { agent: "cursor", idempotencyKey: "persistent-retirement-failure" };
+    const first = await f.handoff(request);
+    await expectHandoffResponse(first, 200);
+    const receipt = await first.json();
+    const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
+    const successor = fence.sessionId;
+    expect(receipt.id).toBe(successor);
+    expect(readSession(f.dataDir, "shp-1")?.telegramHandoffCompletion).toEqual({
+      sessionId: successor,
+      attemptId: fence.attemptId,
     });
-    const notice = f.tick();
-    await vi.waitFor(() =>
-      expect(f.calls.filter((call) => call.method === "sendPhoto")).toHaveLength(1),
+    expect(fence.outcome).toBe("published");
+    expect(fault.attempts).toBe(1);
+    const journalPath = join(
+      f.dataDir,
+      "source-state",
+      "telegram-topic-allocations",
+      `${successor}.json`,
     );
-    try {
-      let answered: Response | undefined;
-      const answer = f
-        .api("shp-1", "answer", { requestId: request.id, questionIndex: 0, value: "go" })
-        .then((response) => {
-          answered = response;
-        });
-      // The upload stays in flight until the answer completes.
-      await vi.waitFor(() => expect(answered?.status).toBe(200), { timeout: 2_000 });
-      await answer;
-    } finally {
-      releaseUpload();
-    }
-    await notice;
-    await f.drainNotices();
-    const messages = f.calls.filter((call) => call.method === "sendMessage");
-    expect(messages).toHaveLength(1);
-    expect(messages[0]?.body.text).toContain("Next live question");
-    expect(f.calls.filter((call) => call.method === "sendPhoto")).toHaveLength(1);
-    expect(
-      findTelegramQuestionMessages(f.dataDir, "source", "bot", -1001, `${request.id}:0`),
-    ).toHaveLength(1);
-    expect(
-      findTelegramQuestionMessages(f.dataDir, "source", "bot", -1001, `${request.id}:1`),
-    ).toHaveLength(1);
-    expect(readTelegramChoices(f.dataDir, "source", "bot")).toMatchObject([
-      { requestId: request.id, questionIndex: 1, value: "next" },
-    ]);
-    expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(`${request.id}:1`);
+    const journalBefore = await readFile(journalPath, "utf8");
+    const fenceBefore = await readFile(fault.path, "utf8");
+    const binding = readTelegramBindings(f.dataDir, "source", "bot").get("-1001:41");
+    const target = readTelegramReplyTarget(f.dataDir, successor);
+    const effects = f.calls.length;
+    await f.restart();
+
+    const replay = await f.handoff(request);
+    await expectHandoffResponse(replay, 200);
+    expect(await replay.json()).toMatchObject({
+      id: successor,
+      movedTodoItems: receipt.movedTodoItems,
+      replayed: true,
+    });
+    expect(fault.attempts).toBe(2);
+    expect(f.calls).toHaveLength(effects);
+
+    const worktree = join(f.root, "terminal-worktree");
+    await mkdir(worktree);
+    writeSession(f.dataDir, {
+      ...required(readSession(f.dataDir, successor)),
+      project: "source",
+      workspaceId: successor,
+      worktree: true,
+      worktreePath: worktree,
+    });
+    await expectHandoffResponse(await f.api(successor, "kill", { prAction: "leave_open" }), 200);
+    expect(readSession(f.dataDir, successor)?.status).toBe("killed");
+    await expect(readdir(worktree)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(fault.attempts).toBe(3);
+    expect(f.calls).toHaveLength(effects);
+    expect(await readFile(journalPath, "utf8")).toBe(journalBefore);
+    expect(await readFile(fault.path, "utf8")).toBe(fenceBefore);
+    expect(readTelegramBindings(f.dataDir, "source", "bot").get("-1001:41")).toEqual(binding);
+    expect(readTelegramReplyTarget(f.dataDir, successor)).toEqual(target);
   });
+
+  it.each(["keyed marker write", "unkeyed marker write", "committed journal unlink"] as const)(
+    "recovers exact nondefault ownership after an interrupted %s",
+    async (interruption) => {
+      const f = await fixture({ carriedForum: true });
+      await f.prepareHandoff();
+      const target = {
+        sessionId: "shp-1",
+        projectId: "source",
+        sourceId: "other",
+        chatId: -2002,
+        messageThreadId: 66,
+      };
+      writeTelegramReplyTarget(f.dataDir, target);
+      writeTelegramBindings(f.dataDir, "source", "other", [target]);
+      const currentTools = SessionSlots.ensureSessionSlotTool;
+      const setup = vi.spyOn(SessionSlots, "ensureSessionSlotTool").mockImplementation((args) => {
+        const fence = readTelegramHandoffAllocation(f.dataDir, "shp-1");
+        if (fence?.sessionId === args.sessionId && fence.outcome === "published") {
+          if (interruption === "committed journal unlink")
+            native.failRemove = join(
+              f.dataDir,
+              "source-state",
+              "telegram-topic-allocations",
+              `${args.sessionId}.json`,
+            );
+          else native.failRename = "telegram-handoff-allocations/shp-1.json";
+          setup.mockRestore();
+        }
+        return currentTools(args);
+      });
+      const request =
+        interruption === "keyed marker write"
+          ? { agent: "cursor", idempotencyKey: "completed-before-marker" }
+          : { agent: "cursor" };
+      const response = await f.handoff(request);
+      await expectHandoffResponse(response, 200);
+      const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
+      expect((await response.json()).id).toBe(fence.sessionId);
+      expect(fence.outcome).toBe(
+        interruption === "committed journal unlink" ? "committed" : "published",
+      );
+      expect(native.failRemove).toBe("");
+      expect(native.failRename).toBe("");
+      const completed = required(readSession(f.dataDir, "shp-1"));
+      expect(completed.status).toBe("completed");
+      expect(completed.telegramHandoffCompletion).toEqual({
+        sessionId: fence.sessionId,
+        attemptId: fence.attemptId,
+      });
+      expect(readTelegramReplyTarget(f.dataDir, "shp-1")).toBeNull();
+      expect(readTelegramAllocation(f.dataDir, fence.sessionId)?.phase).toBe("allocated");
+      expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)?.chatId).toBe(-2002);
+      await f.restart();
+      if (interruption === "keyed marker write") {
+        writeSession(f.dataDir, {
+          ...completed,
+          telegramHandoffCompletion: {
+            sessionId: fence.sessionId,
+            attemptId: "unproven-attempt",
+          },
+        });
+        const effects = f.calls.length;
+        await expectHandoffResponse(
+          await f.api(fence.sessionId, "source-reply", { message: "Unproven completion" }),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(f.calls).toHaveLength(effects);
+        expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+        writeSession(f.dataDir, completed);
+        const replay = await f.handoff(request);
+        await expectHandoffResponse(replay, 200);
+        expect(await replay.json()).toMatchObject({ id: fence.sessionId, replayed: true });
+        await expectHandoffResponse(
+          await f.api(fence.sessionId, "source-reply", { message: "Keep the nondefault topic" }),
+          200,
+        );
+        expect(
+          f.calls.find(
+            (call) =>
+              call.method === "sendMessage" &&
+              String(call.body.text).includes("Keep the nondefault topic"),
+          ),
+        ).toMatchObject({ token: "other-token", body: { chat_id: -2002, message_thread_id: 41 } });
+        expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+        expect(readTelegramBindings(f.dataDir, "source", "other").get("-2002:41")?.sessionId).toBe(
+          fence.sessionId,
+        );
+      } else {
+        expect(completed.handoffIdempotency).toBeUndefined();
+        await f
+          .service()
+          .writeSnapshot(fence.sessionId, { content: "Onward handoff", final: false });
+        const onward = await f.api(
+          fence.sessionId,
+          "handoff",
+          { agent: "cursor" },
+          {
+            "x-spur-origin": "cli",
+            "x-spur-caller-session": fence.sessionId,
+          },
+        );
+        await expectHandoffResponse(onward, 200);
+        const onwardId = (await onward.json()).id;
+        expect(readTelegramReplyTarget(f.dataDir, onwardId)).toMatchObject({
+          sourceId: "other",
+          chatId: -2002,
+          messageThreadId: 42,
+        });
+        expect(
+          f.calls
+            .filter((call) => call.method === "createForumTopic")
+            .map(({ body }) => body.chat_id),
+        ).toEqual([-2002, -2002]);
+        expect(
+          f.calls
+            .filter((call) => call.method === "deleteForumTopic")
+            .map(({ body }) => body.message_thread_id),
+        ).toEqual([66, 41]);
+      }
+      expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toBeNull();
+      expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toBeNull();
+    },
+  );
+
+  it("holds a legacy outcome-less successor delete across terminal cleanup and GC", async () => {
+    const f = await fixture();
+    const sessionId = "shp-2";
+    f.seed(sessionId, "spur-shepherd", { status: "errored", handoffSourceId: "shp-1" });
+    const allocation = {
+      sessionId,
+      attemptId: "legacy-delete",
+      handoffSourceId: "shp-1",
+      route: f.route(),
+      phase: "cleanup_pending",
+      messageThreadId: 76,
+      topicName: "legacy ambiguous delete",
+    } as const;
+    const target = {
+      sessionId,
+      projectId: "source",
+      sourceId: "bot",
+      chatId: -1001,
+      messageThreadId: 76,
+    };
+    writeTelegramAllocation(f.dataDir, allocation);
+    writeTelegramHandoffAllocation(f.dataDir, "shp-1", allocation);
+    writeTelegramReplyTarget(f.dataDir, target);
+    writeTelegramBindings(f.dataDir, "source", "bot", [target]);
+    await expectHandoffResponse(await f.api(sessionId, "kill", { prAction: "leave_open" }), 200);
+    await f.restart();
+    writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+    await (
+      f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+    ).runTelegramTopicGcSweep();
+    expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(allocation);
+    expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual({
+      sessionId,
+      attemptId: "legacy-delete",
+    });
+    expect(readTelegramReplyTarget(f.dataDir, sessionId)).toMatchObject(target);
+    expect(readTelegramBindings(f.dataDir, "source", "bot").get("-1001:76")?.sessionId).toBe(
+      sessionId,
+    );
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it.each(["before outbound effect", "during photo upload"] as const)(
+    "settles the old question placeholder when a web answer lands %s",
+    async (when) => {
+      const f = await fixture();
+      await f.service().ensureTelegramTopic("shp-1");
+      const oldPlaceholder = 901;
+      const newPlaceholder = 902;
+      writeTelegramReplyTarget(f.dataDir, {
+        ...required(readTelegramReplyTarget(f.dataDir, "shp-1")),
+        statusMessageId: oldPlaceholder,
+      });
+      await noticePhoto(f, "shp-1");
+      await expectHandoffResponse(
+        await f.api(
+          "shp-1",
+          "task-status",
+          {
+            state: "needs_input",
+            revision: 0,
+            agentLaunchId: "synthetic-shp-1",
+            questions: [
+              {
+                question: "Photo question already answered",
+                options: [{ text: "Continue", value: "go" }],
+                ...(when === "during photo upload" ? { images: ["notice.png"] } : {}),
+              },
+              {
+                question: "Next live question",
+                options: [{ text: "Next", value: "next" }],
+              },
+            ],
+          },
+          { "x-spur-caller-session": "shp-1" },
+        ),
+        200,
+      );
+      const request = required((await f.service().readTaskStatus("shp-1")).request);
+      let release: (() => void) | undefined;
+      const barrier = () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      if (when === "during photo upload") {
+        f.setSend(async (call) => {
+          if (call.method === "sendPhoto") await barrier();
+        });
+      } else {
+        const send = TelegramTransport.sendTelegramReply;
+        vi.spyOn(TelegramTransport, "sendTelegramReply").mockImplementation(async (...args) => {
+          if (args[2].includes("Photo question already answered")) await barrier();
+          return send(...args);
+        });
+      }
+      const notice = f.tick();
+      try {
+        await vi.waitFor(() => expect(release).toBeDefined());
+        const claimed = required(readTelegramReplyTarget(f.dataDir, "shp-1"));
+        expect(claimed.statusMessageId).toBeUndefined();
+        writeTelegramReplyTarget(f.dataDir, { ...claimed, statusMessageId: newPlaceholder });
+        let answered: Response | undefined;
+        const answer = f
+          .api("shp-1", "answer", { requestId: request.id, questionIndex: 0, value: "go" })
+          .then((response) => {
+            answered = response;
+          });
+        await vi.waitFor(() => expect(answered?.status).toBe(200), { timeout: 2_000 });
+        await answer;
+      } finally {
+        release?.();
+      }
+      await notice;
+      await f.drainNotices();
+      expect(f.calls.filter((call) => call.method === "sendMessage")).toHaveLength(0);
+      const edits = f.calls.filter((call) => call.method === "editMessageText");
+      expect(edits).toHaveLength(1);
+      expect(edits[0]?.body).toMatchObject({
+        message_id: newPlaceholder,
+        text: expect.stringContaining("Next live question"),
+      });
+      expect(f.calls.filter((call) => call.method === "deleteMessage")).toMatchObject([
+        { body: { chat_id: -1001, message_id: oldPlaceholder } },
+      ]);
+      const photos = when === "during photo upload" ? 1 : 0;
+      expect(f.calls.filter((call) => call.method === "sendPhoto")).toHaveLength(photos);
+      expect(
+        findTelegramQuestionMessages(f.dataDir, "source", "bot", -1001, `${request.id}:0`),
+      ).toEqual(photos ? [FIRST_TELEGRAM_MESSAGE_ID] : []);
+      expect(
+        findTelegramQuestionMessages(f.dataDir, "source", "bot", -1001, `${request.id}:1`),
+      ).toEqual([newPlaceholder]);
+      expect(readTelegramChoices(f.dataDir, "source", "bot")).toMatchObject([
+        { requestId: request.id, questionIndex: 1, value: "next" },
+      ]);
+      expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(
+        `${request.id}:1`,
+      );
+    },
+  );
 
   it("posts only the current question when a web answer waits behind the first topic create", async () => {
     const f = await fixture();

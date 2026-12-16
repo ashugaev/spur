@@ -312,23 +312,27 @@ export async function deleteTelegramTopic(
   config: Pick<TelegramSourceConfig, "token">,
   chatId: number,
   messageThreadId: number,
+  retry?: false,
 ): Promise<"deleted" | "already_absent"> {
   return lifecycleTransport(async (transport) => {
     try {
-      await callTelegram(
+      const deleted = await callTelegram<boolean>(
         config,
         "deleteForumTopic",
         {
           chat_id: chatId,
           message_thread_id: messageThreadId,
         },
-        { transport },
+        { transport, ...(retry === false ? { retry } : {}) },
       );
+      if (retry === false && deleted !== true)
+        throw new Error("Telegram topic deletion outcome unknown");
       return "deleted";
     } catch (error) {
       if (
         error instanceof TelegramApiError &&
         error.status === 400 &&
+        (retry !== false || error.rejected) &&
         /(?:TOPIC_DELETED|MESSAGE_THREAD_NOT_FOUND|message thread not found)/i.test(
           error.description,
         )
@@ -634,6 +638,11 @@ async function sendTelegramReplyWithTransport(
     if (id !== undefined) messageIds.push(id);
   };
   const images = options.images ?? [];
+  const settlePlaceholder = async (): Promise<TelegramReplySendResult> => {
+    if (target.statusMessageId === undefined) return { messageIds };
+    await deleteTelegramMessage(config, target.chatId, target.statusMessageId);
+    return { statusMessageIdConsumed: true, messageIds };
+  };
   const partialFailure = (error: unknown): Error => {
     const cause = error instanceof Error ? error.message : String(error);
     return new Error(
@@ -642,6 +651,7 @@ async function sendTelegramReplyWithTransport(
     );
   };
   if (target.statusMessageId !== undefined && images.length === 0) {
+    let placeholderEdited = false;
     try {
       await editTelegramMessage(
         config,
@@ -652,10 +662,12 @@ async function sendTelegramReplyWithTransport(
         transport,
       );
       messageIds.push(target.statusMessageId);
+      placeholderEdited = true;
     } catch (error) {
-      if (error instanceof TelegramNoticeRetired) return { messageIds };
+      if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
       if (isNotModifiedError(error)) {
         messageIds.push(target.statusMessageId);
+        placeholderEdited = true;
       } else {
         if (!telegramMutationWasRejected(error)) throw error;
         // The edit failed for good: send new, as plain text (no second HTML attempt).
@@ -672,7 +684,7 @@ async function sendTelegramReplyWithTransport(
             ),
           );
         } catch (fallbackError) {
-          if (fallbackError instanceof TelegramNoticeRetired) return { messageIds };
+          if (fallbackError instanceof TelegramNoticeRetired) return settlePlaceholder();
           throw fallbackError;
         }
       }
@@ -692,7 +704,9 @@ async function sendTelegramReplyWithTransport(
       }
     } catch (error) {
       if (error instanceof TelegramNoticeRetired)
-        return { statusMessageIdConsumed: true, messageIds };
+        return placeholderEdited
+          ? { statusMessageIdConsumed: true, messageIds }
+          : settlePlaceholder();
       throw partialFailure(error);
     }
     return { statusMessageIdConsumed: true, messageIds };
@@ -712,7 +726,7 @@ async function sendTelegramReplyWithTransport(
         )),
       );
     } catch (error) {
-      if (error instanceof TelegramNoticeRetired) return { messageIds };
+      if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
       throw error;
     }
   }
@@ -730,13 +744,10 @@ async function sendTelegramReplyWithTransport(
       );
     }
   } catch (error) {
-    if (error instanceof TelegramNoticeRetired) return { messageIds };
+    if (error instanceof TelegramNoticeRetired) return settlePlaceholder();
     if (images.length === 0 && messageIds.length === 0) throw error;
     throw partialFailure(error);
   }
-  if (target.statusMessageId !== undefined) {
-    await deleteTelegramMessage(config, target.chatId, target.statusMessageId);
-    return { statusMessageIdConsumed: true, messageIds };
-  }
+  if (target.statusMessageId !== undefined) return settlePlaceholder();
   return messageThreadId !== undefined ? { messageThreadId, messageIds } : { messageIds };
 }

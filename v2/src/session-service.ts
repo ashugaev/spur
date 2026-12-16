@@ -361,6 +361,7 @@ import {
   finishTelegramAllocation,
   readTelegramAllocation,
   readTelegramHandoffAllocation,
+  readTelegramHandoffForSuccessor,
   reconcileTelegramHandoffAllocation,
   writeTelegramAllocation,
   writeTelegramHandoffAllocation,
@@ -11589,14 +11590,19 @@ export class SessionService {
   }
 
   private async cleanupTerminalTelegram(session: SessionRecord): Promise<void> {
-    let allocation: TelegramTopicAllocation | null;
     try {
-      allocation = readTelegramAllocation(this.config.dataDir, session.id);
+      const allocation = readTelegramAllocation(this.config.dataDir, session.id);
+      if (
+        (!allocation && !this.canCleanTelegramWithoutJournal(session.id)) ||
+        (allocation &&
+          !(await this.cleanupTelegramAllocation(session, allocation)) &&
+          allocation.handoffSourceId)
+      )
+        return;
     } catch (error) {
-      this.logTelegramNoticeFailure(session.id, "terminal allocation read", error);
+      this.logTelegramNoticeFailure(session.id, "terminal allocation cleanup", error);
       return;
     }
-    if (allocation) await this.cleanupTelegramAllocation(session, allocation);
     const latest = readTelegramReplyTarget(this.config.dataDir, session.id);
     const targets: { target: TelegramReplyTarget; owned: boolean }[] = [];
     const projectIds = new Set([
@@ -11636,7 +11642,12 @@ export class SessionService {
   private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<void> {
     const dataDir = this.config.dataDir;
     const allocation = readTelegramAllocation(dataDir, owner.id);
-    if (allocation && !(await this.cleanupTelegramAllocation(owner, allocation))) return;
+    if (
+      allocation
+        ? !(await this.cleanupTelegramAllocation(owner, allocation))
+        : !this.canCleanTelegramWithoutJournal(owner.id)
+    )
+      return;
     const latest = readTelegramReplyTarget(dataDir, owner.id);
     const projectIds = new Set([
       ...Object.keys(this.config.projects),
@@ -11715,6 +11726,43 @@ export class SessionService {
         message: `Telegram topic GC gave up on ${owner.id} after ${failedSweeps} failed sweeps`,
       });
     }
+  }
+
+  private canCleanTelegramWithoutJournal(sessionId: string): boolean {
+    const dataDir = this.config.dataDir;
+    const held = readTelegramHandoffForSuccessor(dataDir, sessionId);
+    return !held || reconcileTelegramHandoffAllocation(dataDir, held.predecessorId, held.fence);
+  }
+
+  private reconcileSucceededTelegramHandoff(successorId: string, predecessorId: string): boolean {
+    const dataDir = this.config.dataDir;
+    const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+    if (fence?.sessionId !== successorId) return false;
+    if (fence.outcome === "committed")
+      return reconcileTelegramHandoffAllocation(dataDir, predecessorId, fence);
+    if (fence.outcome !== "published") return false;
+    const predecessor =
+      readSession(dataDir, predecessorId) ?? readArchivedSession(dataDir, predecessorId);
+    const proof = predecessor?.telegramHandoffCompletion;
+    if (
+      predecessor?.status !== "completed" ||
+      proof?.sessionId !== successorId ||
+      proof.attemptId !== fence.attemptId
+    )
+      return false;
+    const allocation = readTelegramAllocation(dataDir, successorId);
+    const successor =
+      readSession(dataDir, successorId) ?? readArchivedSession(dataDir, successorId);
+    if (
+      allocation?.phase !== "allocated" ||
+      allocation.attemptId !== fence.attemptId ||
+      allocation.handoffSourceId !== predecessorId ||
+      successor?.handoffSourceId !== predecessorId ||
+      !this.matchesTelegramPublication(successor, allocation)
+    )
+      return false;
+    finishTelegramAllocation(dataDir, allocation, "committed");
+    return true;
   }
 
   // Dead = completed | killed (live or archived record) | missing. A read
@@ -20886,12 +20934,14 @@ export class SessionService {
     expected?: TelegramRouteSnapshot | null,
     successorAllocation?: TelegramTopicAllocation,
   ): TelegramRouteSnapshot | undefined {
+    if (session.handoffSourceId)
+      this.reconcileSucceededTelegramHandoff(session.id, session.handoffSourceId);
     const fence = readTelegramHandoffAllocation(this.config.dataDir, session.id);
     if (
       fence &&
       (fence.outcome === undefined ||
         !reconcileTelegramHandoffAllocation(this.config.dataDir, session.id, fence)) &&
-      (fence.outcome !== undefined ||
+      ((fence.outcome !== undefined && fence.outcome !== "published") ||
         successorAllocation?.handoffSourceId !== session.id ||
         fence.sessionId !== successorAllocation.sessionId ||
         fence.attemptId !== successorAllocation.attemptId)
@@ -20947,7 +20997,21 @@ export class SessionService {
     const predecessor = readSession(this.config.dataDir, session.handoffSourceId);
     if (!predecessor)
       throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source missing");
-    this.handoffTelegramRoute(predecessor, route ?? allocation?.route ?? null, allocation);
+    if (isTerminalSessionStatus(predecessor.status))
+      throw new InvalidSourceReplyInputError(
+        "Telegram handoff unavailable: unresolved successor allocation",
+      );
+    const pending =
+      allocation ?? readTelegramAllocation(this.config.dataDir, session.id) ?? undefined;
+    if (
+      pending?.phase === "allocated" &&
+      readTelegramHandoffAllocation(this.config.dataDir, predecessor.id)?.outcome === "published" &&
+      !this.matchesTelegramPublication(session, pending)
+    )
+      throw new InvalidSourceReplyInputError(
+        "Telegram handoff unavailable: successor publication changed",
+      );
+    this.handoffTelegramRoute(predecessor, route ?? pending?.route ?? null, pending);
   }
 
   async ensureTelegramTopic(
@@ -20997,11 +21061,15 @@ export class SessionService {
     ) {
       throw new InvalidSourceReplyInputError("Telegram source differs from session origin");
     }
-    let pending = readTelegramAllocation(this.config.dataDir, sessionId);
+    const dataDir = this.config.dataDir;
+    let pending = readTelegramAllocation(dataDir, sessionId);
+    if (pending?.handoffSourceId && pending.handoffSourceId !== session.handoffSourceId)
+      throw new InvalidSourceReplyInputError(
+        "Telegram handoff unavailable: unresolved successor allocation; reconcile retained attempt before retry",
+      );
     if (
-      pending?.handoffSourceId &&
-      pending.handoffSourceId === session.handoffSourceId &&
-      reconcileTelegramHandoffAllocation(this.config.dataDir, pending.handoffSourceId, pending)
+      session.handoffSourceId &&
+      this.reconcileSucceededTelegramHandoff(sessionId, session.handoffSourceId)
     )
       pending = null;
     this.assertTelegramHandoffRoute(session, route, pending ?? undefined);
@@ -21131,6 +21199,29 @@ export class SessionService {
       source.chatId === target.chatId &&
       createHash("sha256").update(source.token).digest("hex") === allocation.route.credentialHash;
     if (
+      allocation.handoffSourceId &&
+      readTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId)?.outcome ===
+        "published"
+    ) {
+      if (
+        allocation.phase !== "allocated" ||
+        !current ||
+        isTerminalSessionStatus(current.status) ||
+        !this.matchesTelegramPublication(current, allocation)
+      )
+        throw new InvalidSourceReplyInputError(
+          "Telegram handoff unavailable: unresolved successor allocation",
+        );
+      this.assertTelegramHandoffRoute(current, route, allocation);
+      return {
+        kind: "topic",
+        projectId: target.projectId,
+        sourceId: target.sourceId,
+        chatId: target.chatId,
+        messageThreadId: allocation.messageThreadId,
+      };
+    }
+    if (
       allocation.phase === "cleanup_pending" ||
       !current ||
       isTerminalSessionStatus(current.status) ||
@@ -21176,11 +21267,20 @@ export class SessionService {
     owner: TelegramTopicOwner,
     allocation: TelegramTopicAllocation,
     creationSource?: Pick<TelegramSourceConfig, "token">,
+    retirePublished = false,
   ): Promise<boolean> {
     if (allocation.handoffSourceId) {
       const fence = readTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId);
       if (fence?.sessionId !== owner.id || fence.attemptId !== allocation.attemptId) return false;
-      if (fence.outcome !== undefined)
+      if (fence.outcome === undefined && allocation.phase === "cleanup_pending") return false;
+      if (
+        fence.outcome === "published" &&
+        this.reconcileSucceededTelegramHandoff(owner.id, allocation.handoffSourceId)
+      )
+        return true;
+      if (retirePublished) {
+        if (fence.outcome !== "published" || allocation.phase !== "allocated") return false;
+      } else if (fence.outcome !== undefined)
         return reconcileTelegramHandoffAllocation(
           this.config.dataDir,
           allocation.handoffSourceId,
@@ -21194,7 +21294,8 @@ export class SessionService {
       messageThreadId: allocation.messageThreadId,
       updatedAt: nowIso(),
     };
-    writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
+    if (!retirePublished)
+      writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
     if (this.telegramTopicHasOtherOwner(owner, target)) return false;
     const configured = this.config.projects[target.projectId]?.sources[target.sourceId];
     const source =
@@ -21212,7 +21313,16 @@ export class SessionService {
     );
     if (!release) return false;
     try {
-      await deleteTelegramTopic(source, target.chatId, allocation.messageThreadId);
+      // For an interrupted publication, this durable phase claims the single delete.
+      // Any interruption before confirmed settlement leaves the predecessor fenced.
+      if (retirePublished)
+        writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
+      await deleteTelegramTopic(
+        source,
+        target.chatId,
+        allocation.messageThreadId,
+        ...(retirePublished ? ([false] as const) : ([] as const)),
+      );
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
       const binding = readTelegramBindings(
         this.config.dataDir,
@@ -21244,6 +21354,13 @@ export class SessionService {
 
   async unwatchTelegramTopic(sessionId: string, origin: TelegramSpawnOrigin): Promise<boolean> {
     return this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const allocation = readTelegramAllocation(this.config.dataDir, sessionId);
+      if (
+        allocation?.handoffSourceId
+          ? !this.reconcileSucceededTelegramHandoff(sessionId, allocation.handoffSourceId)
+          : !this.canCleanTelegramWithoutJournal(sessionId)
+      )
+        return false;
       const bindings = readTelegramBindings(this.config.dataDir, origin.projectId, origin.sourceId);
       const key = telegramBindingKey(origin.chatId, origin.messageThreadId);
       if (bindings.get(key)?.sessionId !== sessionId) return false;
@@ -26431,6 +26548,7 @@ export class SessionService {
       todoActor?: TodoActor;
       handoffDetails?: HandoffEventDetails;
       handoffReceipt?: HandoffIdempotencyReceipt;
+      telegramHandoffCompletion?: SessionRecord["telegramHandoffCompletion"];
       eventAction?: ManualStatusAction;
       stopReason?: SessionRecord["stopReason"];
       restoreOperation?: RestoreOperationContext;
@@ -26448,6 +26566,7 @@ export class SessionService {
       todoActor?: TodoActor;
       handoffDetails?: HandoffEventDetails;
       handoffReceipt?: HandoffIdempotencyReceipt;
+      telegramHandoffCompletion?: SessionRecord["telegramHandoffCompletion"];
       eventAction?: ManualStatusAction;
       stopReason?: SessionRecord["stopReason"];
       restoreOperation?: RestoreOperationContext;
@@ -26458,6 +26577,12 @@ export class SessionService {
     const reopenClaim = this.reopensInFlight.get(sessionId);
     if (reopenClaim) reopenClaim.invalidated = true;
     const pauseReason = options?.stopReason ?? "manual_pause";
+    const handoffCompletion = {
+      ...(options?.handoffReceipt ? { handoffIdempotency: options.handoffReceipt } : {}),
+      ...(options?.telegramHandoffCompletion
+        ? { telegramHandoffCompletion: options.telegramHandoffCompletion }
+        : {}),
+    };
     const currentSession = readSession(this.config.dataDir, sessionId);
     if (!currentSession) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -26547,7 +26672,7 @@ export class SessionService {
               status: targetStatus,
               updatedAt: nowIso(),
               // This write marks the source completed first; the receipt must land with it.
-              ...(options?.handoffReceipt ? { handoffIdempotency: options.handoffReceipt } : {}),
+              ...handoffCompletion,
             },
             [],
             false,
@@ -26608,6 +26733,7 @@ export class SessionService {
       ...(targetStatus === "stopped" ? { stopReason: pauseReason } : {}),
       updatedAt: nowIso(),
       ...(options?.retainInList ? { retainInList: true } : {}),
+      ...handoffCompletion,
     };
     if (targetStatus === "completed") {
       record.terminalSlotsCaptured = true;
@@ -26627,7 +26753,6 @@ export class SessionService {
     if (startupAttachmentsCleaned) {
       delete record.startupAttachmentIds;
     }
-    if (options?.handoffReceipt) record.handoffIdempotency = options.handoffReceipt;
     writeSession(this.config.dataDir, record);
     if (targetStatus === "completed") {
       const detached = await this.terminateDetachedSessionProcesses(record);
@@ -29748,6 +29873,17 @@ export class SessionService {
           receipt.successorId,
         );
       }
+      await this.withWorkspaceLifecycleLocks(receipt.successorId, async () => {
+        try {
+          this.reconcileSucceededTelegramHandoff(receipt.successorId, sessionId);
+        } catch (error) {
+          this.logTelegramNoticeFailure(
+            receipt.successorId,
+            "handoff publication retirement",
+            error,
+          );
+        }
+      });
       return {
         ...(await this.get(receipt.successorId)),
         movedTodoItems: receipt.movedTodoItems,
@@ -29877,9 +30013,22 @@ export class SessionService {
       ...waiting,
       session: settledOwner === undefined ? unowned : { ...unowned, closeoutOwner: settledOwner },
     };
-    const prepared = await this.withWorkspaceLifecycleLocks(sessionId, () =>
-      this.prepareHandoffLocked(sessionId, request, options, admitted),
-    );
+    const dataDir = this.config.dataDir;
+    const fence = readTelegramHandoffAllocation(dataDir, sessionId);
+    const oldSuccessor =
+      fence?.outcome === "published" ? readSession(dataDir, fence.sessionId) : null;
+    const prepare = () =>
+      this.prepareHandoffLocked(sessionId, request, options, admitted, oldSuccessor);
+    const sourceBeforeLock = oldSuccessor ? readSession(dataDir, sessionId) : null;
+    const prepared = oldSuccessor
+      ? await this.withSessionLifecycleLocks(
+          [
+            ...(sourceBeforeLock ? this.lifecycleIdsFor(sourceBeforeLock) : [sessionId]),
+            ...this.lifecycleIdsFor(oldSuccessor),
+          ],
+          prepare,
+        )
+      : await this.withWorkspaceLifecycleLocks(sessionId, prepare);
     // spawnOnce rolls back its own failures. From here, the successor holds the copies until the
     // source commit: any earlier failure cancels them, any later one keeps them (successor is live).
     let successorId: string | undefined;
@@ -29949,10 +30098,22 @@ export class SessionService {
               ) {
                 throw new Error(`Handoff state changed before finalization for ${sessionId}`);
               }
-              this.handoffTelegramRoute(source, prepared.spawnOptions.telegramRoute ?? null);
-              if (prepared.spawnOptions.telegramRoute) {
-                this.handoffTelegramRoute(successor, prepared.spawnOptions.telegramRoute);
-              }
+              const telegramRoute = prepared.spawnOptions.telegramRoute;
+              const publication = telegramRoute
+                ? readTelegramAllocation(dataDir, successor.id)
+                : null;
+              if (
+                telegramRoute &&
+                (publication?.phase !== "allocated" ||
+                  publication.handoffSourceId !== sessionId ||
+                  !isDeepStrictEqual(publication.route, telegramRoute) ||
+                  !this.matchesTelegramPublication(successor, publication) ||
+                  hasPendingTelegramSend(dataDir, successor.id))
+              )
+                throw new InvalidSourceReplyInputError(
+                  "Telegram handoff unavailable: successor publication changed",
+                );
+              this.handoffTelegramRoute(source, telegramRoute ?? null, publication ?? undefined);
 
               if (prepared.carryTags.length > 0) {
                 const workspaceState = resolveWorkspaceState(this.config.dataDir, successor);
@@ -29997,6 +30158,14 @@ export class SessionService {
                   eventAction: "handoff",
                   handoffDetails: prepared.handoffDetails,
                   closeoutHeadSha,
+                  ...(publication
+                    ? {
+                        telegramHandoffCompletion: {
+                          sessionId: publication.sessionId,
+                          attemptId: publication.attemptId,
+                        },
+                      }
+                    : {}),
                   ...(idempotency
                     ? {
                         handoffReceipt: {
@@ -30008,6 +30177,18 @@ export class SessionService {
                     : {}),
                 },
               );
+              if (publication) {
+                try {
+                  finishTelegramAllocation(dataDir, publication, "committed");
+                } catch (error) {
+                  // Source completion is durable. Keep the receipt and reconcile before cleanup.
+                  this.logTelegramNoticeFailure(
+                    successor.id,
+                    "handoff publication retirement",
+                    error,
+                  );
+                }
+              }
               const latest = readSession(this.config.dataDir, spawned.id);
               if (!latest)
                 throw new SessionResourceNotFoundError(`Session not found: ${spawned.id}`);
@@ -30295,11 +30476,70 @@ export class SessionService {
     }
   }
 
+  private async retireInterruptedHandoffTopic(
+    predecessorId: string,
+    expected: SessionRecord,
+  ): Promise<void> {
+    const dataDir = this.config.dataDir;
+    const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+    if (fence?.outcome !== "published" || fence.sessionId !== expected.id) return;
+    const successor = readSession(dataDir, expected.id);
+    if (
+      !successor ||
+      (successor.status !== "errored" && !isTerminalSessionStatus(successor.status)) ||
+      successor.launchCommand !== "" ||
+      successor.spawnIntent ||
+      successor.updatedAt !== expected.updatedAt ||
+      this.lifecycleIdsFor(successor).join("\0") !== this.lifecycleIdsFor(expected).join("\0") ||
+      this.spawnsInFlight.has(successor.id) ||
+      this.handoffsInFlight.has(successor.id)
+    )
+      return;
+    const allocation = readTelegramAllocation(dataDir, successor.id);
+    if (
+      allocation?.phase !== "allocated" ||
+      allocation.attemptId !== fence.attemptId ||
+      allocation.handoffSourceId !== predecessorId
+    )
+      return;
+    const presence = await getTmuxSessionPresence(successor.tmuxSession, { fresh: true });
+    if (presence.present || presence.unresponsive || presence.diagnostic) return;
+    if (!this.matchesTelegramPublication(successor, allocation)) return;
+    await this.cleanupTelegramAllocation(successor, allocation, undefined, true);
+  }
+
+  private matchesTelegramPublication(
+    successor: SessionRecord,
+    allocation: Extract<TelegramTopicAllocation, { phase: "allocated" }>,
+  ): boolean {
+    const dataDir = this.config.dataDir;
+    const { projectId, sourceId, chatId } = allocation.route;
+    const threadId = allocation.messageThreadId;
+    const target = readTelegramReplyTarget(dataDir, successor.id);
+    const source = this.config.projects[projectId]?.sources[sourceId];
+    const binding = readTelegramBindings(dataDir, projectId, sourceId).get(
+      telegramBindingKey(chatId, threadId),
+    );
+    return (
+      target?.sessionId === successor.id &&
+      target.projectId === projectId &&
+      target.sourceId === sourceId &&
+      target.chatId === chatId &&
+      target.messageThreadId === threadId &&
+      binding?.sessionId === successor.id &&
+      source?.type === "telegram" &&
+      source.chatId === chatId &&
+      createHash("sha256").update(source.token).digest("hex") === allocation.route.credentialHash &&
+      !this.telegramTopicHasOtherOwner(successor, target)
+    );
+  }
+
   private async prepareHandoffLocked(
     sessionId: string,
     request: HandoffSessionRequest,
     options: { todoActor?: TodoActor } | undefined,
     waiting: HandoffAdmission,
+    oldSuccessor: SessionRecord | null,
   ): Promise<PreparedHandoff> {
     const { session, projection, snapshotGate } = this.validateHandoffSource(sessionId, options);
     const admissionReservation = waiting.admissionReservation;
@@ -30314,6 +30554,7 @@ export class SessionService {
 
     try {
       const agent = parseAgentName(request.agent);
+      if (oldSuccessor) await this.retireInterruptedHandoffTopic(session.id, oldSuccessor);
       const telegramRoute = this.handoffTelegramRoute(session);
       const launchSelection = waiting.launchSelection;
       const notes = request.notes?.trim();
@@ -34420,6 +34661,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      telegramHandoffCompletion: _telegramHandoffCompletion,
       handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
@@ -34931,6 +35173,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      telegramHandoffCompletion: _telegramHandoffCompletion,
       handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,

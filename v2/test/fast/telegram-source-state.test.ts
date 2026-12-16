@@ -814,6 +814,31 @@ describe("Telegram message acceptance uncertainty", () => {
     );
     expect(fetch).toHaveBeenCalledTimes(3);
   });
+
+  it("keeps a delivered placeholder edit when the continuation retires", async () => {
+    vi.mocked(fetch).mockResolvedValue(Response.json({ ok: true, result: { message_id: 77 } }));
+    let allowed = true;
+    const startRequest = vi.fn(async (start: () => Promise<Response>) => {
+      if (!allowed) return null;
+      allowed = false;
+      return { request: start() };
+    });
+    await expect(
+      sendTelegramReply(
+        config,
+        { chatId: -1001, messageThreadId: 7, statusMessageId: 77 },
+        "x".repeat(6000),
+        {
+          startRequest,
+        },
+      ),
+    ).resolves.toEqual({ statusMessageIdConsumed: true, messageIds: [77] });
+    expect(startRequest).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/\/editMessageText$/),
+      expect.anything(),
+    );
+  });
 });
 
 describe("sendTelegramReply formatting", () => {
