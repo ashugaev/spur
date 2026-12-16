@@ -570,6 +570,7 @@ const readTelegramReplyTargetMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
+const listUnboundManagedTelegramTopicsMock: Mock = vi.fn();
 const writeTelegramTopicGcClockMock: Mock = vi.fn();
 const readTelegramTopicGcFailuresMock: Mock = vi.fn();
 const writeTelegramTopicGcFailuresMock: Mock = vi.fn();
@@ -941,9 +942,18 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readServiceInstance: readServiceInstanceMock,
     readSession: readSessionMock,
     readTelegramBindings: readTelegramBindingsMock,
+    readTelegramTopicOwners: (dataDir: string) => {
+      const bindings = readTelegramBindingsMock(dataDir) as ReturnType<
+        typeof actual.readTelegramBindings
+      >;
+      return new Map([...bindings].map(([key, binding]) => [key, new Set([binding.sessionId])]));
+    },
     readTelegramReplyTarget: readTelegramReplyTargetMock,
     readArchivedSession: readArchivedSessionMock,
     listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
+    listUnboundManagedTelegramTopics: listUnboundManagedTelegramTopicsMock,
+    recordManagedTelegramTopic: vi.fn(),
+    forgetManagedTelegramTopic: vi.fn(),
     readTelegramTopicGcClock: readTelegramTopicGcClockMock,
     writeTelegramTopicGcClock: writeTelegramTopicGcClockMock,
     readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
@@ -1925,6 +1935,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readArchivedSessionMock.mockReset().mockReturnValue(null);
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
+  listUnboundManagedTelegramTopicsMock.mockReset().mockReturnValue([]);
   writeTelegramTopicGcClockMock.mockReset();
   readTelegramTopicGcFailuresMock.mockReset().mockReturnValue({});
   writeTelegramTopicGcFailuresMock.mockReset();
@@ -2566,6 +2577,7 @@ export {
   readArchivedSessionMock,
   listTelegramTopicSessionIdsMock,
   readTelegramTopicGcClockMock,
+  listUnboundManagedTelegramTopicsMock,
   writeTelegramTopicGcClockMock,
   readTelegramTopicGcFailuresMock,
   writeTelegramTopicGcFailuresMock,

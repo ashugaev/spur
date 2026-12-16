@@ -15,6 +15,9 @@ import {
   archiveSessions,
   listArchivedSessions,
   listTelegramTopicSessionIds,
+  listUnboundManagedTelegramTopics,
+  recordManagedTelegramTopic,
+  forgetManagedTelegramTopic,
   readArchivedSession,
   readTelegramTopicGcClock,
   writeTelegramTopicGcClock,
@@ -86,6 +89,40 @@ import type {
 import { createTempDir } from "../helpers/common.js";
 
 const tempDirs: string[] = [];
+
+it("reconciles positive topic creation evidence against all durable bindings", async () => {
+  const dataDir = await newDataDir();
+  const topic = {
+    projectId: "api",
+    sourceId: "tg",
+    sessionId: "api-1",
+    chatId: -123,
+    messageThreadId: 22,
+  };
+  writeTelegramReplyTarget(dataDir, { ...topic, messageThreadId: 23 });
+  recordManagedTelegramTopic(dataDir, topic);
+  recordManagedTelegramTopic(dataDir, topic);
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([topic]);
+
+  writeTelegramBindings(dataDir, "former-project", "former-source", [
+    {
+      chatId: topic.chatId,
+      messageThreadId: topic.messageThreadId,
+      sessionId: "another-session",
+    },
+  ]);
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
+  writeFileSync(
+    join(dataDir, "source-state", "telegram", "former-project", "former-source.json"),
+    '{"bindings":[{}]}',
+  );
+  expect(() => listUnboundManagedTelegramTopics(dataDir)).toThrow("Invalid Telegram binding state");
+
+  writeTelegramBindings(dataDir, "former-project", "former-source", []);
+  forgetManagedTelegramTopic(dataDir, topic.chatId, topic.messageThreadId);
+  forgetManagedTelegramTopic(dataDir, topic.chatId, topic.messageThreadId);
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
+});
 
 it("round-trips pending spawn ownership and rejects stale checkpoints and malformed births", async () => {
   const dataDir = await newDataDir();

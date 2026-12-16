@@ -815,15 +815,23 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
   return value === "pending" || value === "running" || value === "failed" || value === "completed";
 }
 
-function readPendingSendBatchesFile(path: string): Map<string, PersistedPendingBatch> {
+function readPendingSendBatchesFile(
+  path: string,
+  strict = false,
+): Map<string, PersistedPendingBatch> {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    if (!isRecord(parsed)) return new Map();
-    const records = parsed["records"];
-    if (!Array.isArray(records)) return new Map();
+    const records = isRecord(parsed) ? parsed["records"] : undefined;
+    if (!Array.isArray(records)) {
+      if (strict) throw new Error("Invalid pending send batches");
+      return new Map();
+    }
     const result = new Map<string, PersistedPendingBatch>();
     for (const record of records) {
-      if (!isPersistedPendingBatch(record)) continue;
+      if (!isPersistedPendingBatch(record)) {
+        if (strict) throw new Error("Invalid pending send batch");
+        continue;
+      }
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
       }
@@ -831,6 +839,8 @@ function readPendingSendBatchesFile(path: string): Map<string, PersistedPendingB
     }
     return result;
   } catch {
+    if (strict)
+      throw new Error("Unreadable pending send state; repair it before reconciling topics");
     return new Map();
   }
 }
@@ -2967,9 +2977,14 @@ export function deletePendingSpawnWork(dataDir: string, workId: string, revision
 export function hasPendingTelegramSend(
   dataDir: string,
   sessionId: string,
-  options: { unclaimedOnly?: true } = {},
+  options: { unclaimedOnly?: true; strict?: true } = {},
 ): boolean {
-  for (const record of readPendingSendBatches(dataDir).values()) {
+  const path = pendingSendBatchesFilePath(dataDir);
+  const batches =
+    options.strict && existsSync(path)
+      ? readPendingSendBatchesFile(path, true)
+      : readPendingSendBatches(dataDir);
+  for (const record of batches.values()) {
     if (record.batch.kind !== "telegram" || record.batch.sessionId !== sessionId) continue;
     if (options.unclaimedOnly && record.claim) continue;
     return true;
@@ -3484,6 +3499,96 @@ export function listTelegramTopicSessionIds(
     }
   }
   return ids;
+}
+
+export type ManagedTelegramTopic = Pick<
+  TelegramReplyTarget,
+  "projectId" | "sourceId" | "sessionId" | "chatId"
+> & { messageThreadId: number };
+
+function managedTelegramTopicDir(dataDir: string): string {
+  return join(dataDir, "source-state", "telegram-managed-topics");
+}
+
+export function recordManagedTelegramTopic(dataDir: string, topic: ManagedTelegramTopic): void {
+  const key = telegramBindingKey(topic.chatId, topic.messageThreadId);
+  writePrivateJsonFile(join(managedTelegramTopicDir(dataDir), `${key}.json`), topic);
+}
+
+export function forgetManagedTelegramTopic(
+  dataDir: string,
+  chatId: number,
+  threadId: number,
+): void {
+  rmSync(join(managedTelegramTopicDir(dataDir), `${telegramBindingKey(chatId, threadId)}.json`), {
+    force: true,
+  });
+}
+
+export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string>> {
+  const bindingRoot = join(dataDir, "source-state", "telegram");
+  const topics = new Map<string, Set<string>>();
+  if (!existsSync(bindingRoot)) return topics;
+  for (const project of readdirSync(bindingRoot, { withFileTypes: true })) {
+    if (!project.isDirectory() || project.name === "reply-targets") continue;
+    const projectDir = join(bindingRoot, project.name);
+    for (const source of readdirSync(projectDir, { withFileTypes: true })) {
+      if (!source.isFile() || !source.name.endsWith(".json")) continue;
+      const { bindings } = readTelegramStateFile(join(projectDir, source.name));
+      if (!Array.isArray(bindings) || !bindings.every(isTelegramBinding)) {
+        throw new Error("Invalid Telegram binding state; repair it before reconciling topics");
+      }
+      for (const binding of bindings) {
+        if (binding.chatId >= 0 || (binding.messageThreadId ?? 0) <= 1) continue;
+        const key = telegramBindingKey(binding.chatId, binding.messageThreadId);
+        const owners = topics.get(key) ?? new Set<string>();
+        owners.add(binding.sessionId);
+        topics.set(key, owners);
+      }
+    }
+  }
+  return topics;
+}
+
+export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
+  const dir = managedTelegramTopicDir(dataDir);
+  if (!existsSync(dir)) return [];
+  const bound = readTelegramTopicOwners(dataDir);
+  const candidates: ManagedTelegramTopic[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(join(dir, entry.name), "utf8"));
+    } catch {
+      throw new Error("Unreadable managed Telegram topic receipt");
+    }
+    if (
+      !isRecord(raw) ||
+      !isTelegramBinding(raw) ||
+      typeof raw["projectId"] !== "string" ||
+      typeof raw["sourceId"] !== "string" ||
+      raw.chatId >= 0 ||
+      raw.messageThreadId === undefined ||
+      raw.messageThreadId <= 1
+    ) {
+      throw new Error(
+        "Invalid managed Telegram topic receipt; repair it before reconciling topics",
+      );
+    }
+    const key = telegramBindingKey(raw.chatId, raw.messageThreadId);
+    if (entry.name !== `${key}.json`)
+      throw new Error("Managed Telegram topic receipt key mismatch");
+    if (!bound.has(key))
+      candidates.push({
+        projectId: raw["projectId"],
+        sourceId: raw["sourceId"],
+        sessionId: raw.sessionId,
+        chatId: raw.chatId,
+        messageThreadId: raw.messageThreadId,
+      });
+  }
+  return candidates;
 }
 
 function telegramTopicGcClockPath(dataDir: string): string {
