@@ -947,6 +947,7 @@ test("parallel CI lanes retain every real validation command and checkout identi
       "bash v2/test/auth-proxy-licenses.test.sh",
       "pnpm build",
       "python3 tests/ci/test_quality_host_lock.py",
+      "python3 tests/ci/test_quality_suites.py",
       "python3 scripts/ci-quality-test.py",
       'python3 -m venv "$VOICE_TEST_VENV"\n"$VOICE_TEST_VENV/bin/python" -m pip install -r scripts/telegram-call/requirements.txt\n"$VOICE_TEST_VENV/bin/python" -m unittest discover -s scripts/telegram-call -p \'test_*.py\'\n',
       "pnpm test:deploy",

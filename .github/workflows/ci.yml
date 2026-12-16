@@ -55,6 +55,7 @@ jobs:
       - run: bash v2/test/auth-proxy-licenses.test.sh
       - run: pnpm build
       - run: python3 tests/ci/test_quality_host_lock.py
+      - run: python3 tests/ci/test_quality_suites.py
       - run: python3 scripts/ci-quality-test.py
       - name: Telegram call offline boundaries
         env:
