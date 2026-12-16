@@ -280,6 +280,7 @@ async function install(page: Page, rig: Rig): Promise<void> {
 async function open(page: Page, rig: Rig): Promise<void> {
   await install(page, rig);
   await page.goto(`/sessions/${SESSION_ID}`);
+  await page.getByRole("tab", { name: /^Widgets/ }).click();
 }
 
 test("host-owned chat voice preserves the draft on denial and explicit Send works in the sandbox", async ({
@@ -1096,6 +1097,7 @@ test.describe("snippets: revision, state and chat summary", () => {
     ];
     await open(page, rig);
     // two in the Dialog, one in Queued messages
+    await page.getByRole("tab", { name: "Chat", exact: true }).click();
     const summaries = page.locator("[data-spur-action-summary]");
     await expect(summaries).toHaveCount(3);
     for (const index of [0, 1, 2]) {

@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
 } from "react";
 import { ActivityDot, getActivityConfig } from "@/components/ActivityDot";
 import {
@@ -71,11 +72,13 @@ function DeskTab({
   projectId,
   selected,
   hidden,
+  actions,
 }: {
   member: SessionDeskMember;
   projectId?: string;
   selected: boolean;
   hidden: boolean;
+  actions?: ReactNode;
 }) {
   const previewId = useId();
   const linkRef = useRef<HTMLAnchorElement>(null);
@@ -138,6 +141,11 @@ function DeskTab({
   const closed = isTerminalSession(member);
   const accessibleLabel = `${agent} ${id}`;
   const showPreview = requested && prompt && !hidden && !selected;
+  const content = <>
+    {!selected ? <ActivityDot activity={closed ? "closed" : state} dotOnly size={8} /> : null}
+    <DeskAgentMark agent={agent} />
+    {truncateMiddle(id, 18)}
+  </>;
 
   return (
     <div
@@ -167,7 +175,10 @@ function DeskTab({
         if (!event.currentTarget.contains(document.activeElement)) closePreview();
       }}
     >
-      <Link
+      {selected ? <div aria-current="page" className={cn(DESK_TAB_CLASS, styles.selectedDeskTab)} title={describeDeskMember(member)}>
+        <span aria-label={accessibleLabel} className="inline-flex items-center gap-1.5">{content}</span>
+        {actions}
+      </div> : <Link
         aria-current={selected ? "page" : undefined}
         aria-describedby={showPreview && !full ? previewId : undefined}
         aria-label={accessibleLabel}
@@ -179,10 +190,8 @@ function DeskTab({
         tabIndex={hidden ? -1 : undefined}
         title={describeDeskMember(member)}
       >
-        {!selected ? <ActivityDot activity={closed ? "closed" : state} dotOnly size={8} /> : null}
-        <DeskAgentMark agent={agent} />
-        {truncateMiddle(id, 18)}
-      </Link>
+        {content}
+      </Link>}
       {showPreview ? (
         <div
           className="absolute top-full z-30 w-72 max-w-[calc(100vw-1rem)] border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] p-2 shadow-overlay"
@@ -233,12 +242,18 @@ export function SessionDesk({
   onAdd,
   projectId,
   session,
+  agentMenu,
+  stripControls,
+  detail,
 }: {
   activity: string | null;
   busy: boolean;
   onAdd: () => void;
   projectId?: string;
   session: DashboardSession;
+  agentMenu?: ReactNode;
+  stripControls?: ReactNode;
+  detail?: string;
 }) {
   const [showClosed, setShowClosed] = useState(false);
   const [visibleIds, setVisibleIds] = useState<Set<string> | null>(null);
@@ -337,7 +352,7 @@ export function SessionDesk({
           ICON_BUTTON_CLASS,
           mobile
             ? styles.phoneDesk
-            : "ml-1 size-5 border-[var(--color-border-default)] text-[var(--color-text-secondary)]",
+            : cn(styles.desktopMenuTarget, styles.deskMoreTarget, "ml-1 size-5 border-[var(--color-border-default)] text-[var(--color-text-secondary)]"),
           "aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]",
         )}
       >
@@ -386,7 +401,7 @@ export function SessionDesk({
               }}
               title={deskAgentTitle(session)}
             >
-              Add agent
+              {mobile ? "Add agent" : "Spawn agent"}
             </SessionHeaderMenuItem>
             {completedNeighbours > 0 ? (
               <SessionHeaderMenuItem
@@ -416,13 +431,14 @@ export function SessionDesk({
             member={member}
             projectId={projectId}
             selected={member.id === session.id}
+            actions={member.id === session.id ? agentMenu : null}
           />
         ))}
         <div className="shrink-0 self-center" data-desk-menu>
           {deskMenu(false)}
         </div>
       </nav>
-      <div className={styles.strip}>
+      <div className={styles.strip} data-session-strip>
         <span className="size-1.5 shrink-0 rounded-dot bg-current" aria-hidden="true" />
         <span className="flex items-center gap-3" role="status">
           {config.label}
@@ -430,6 +446,8 @@ export function SessionDesk({
             <span className="text-[var(--color-status-error)]">offline</span>
           ) : null}
         </span>
+        {!phone && detail ? <span className={styles.stripDetail} title={detail}>{detail}</span> : null}
+        {!phone ? <div className={styles.stripActions}>{stripControls}</div> : null}
         {deskMenu(true)}
       </div>
     </div>

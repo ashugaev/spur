@@ -61,3 +61,14 @@ export function BranchIcon() {
     </SessionHeaderIcon>
   );
 }
+
+export function WidgetsIcon() {
+  return (
+    <SessionHeaderIcon>
+      <rect x="3" y="3" width="7" height="7" />
+      <rect x="14" y="3" width="7" height="7" />
+      <rect x="3" y="14" width="7" height="7" />
+      <rect x="14" y="14" width="7" height="7" />
+    </SessionHeaderIcon>
+  );
+}

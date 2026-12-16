@@ -18,7 +18,14 @@ interface HeaderMenuProps {
   className: string;
   triggerClassName: string;
   disabled?: boolean;
+  anchorToSelectedTab?: boolean;
   children: (close: () => void) => ReactNode;
+}
+
+function selectedTabRect(button: HTMLButtonElement): DOMRect {
+  const tab = button.closest<HTMLElement>('[aria-current="page"]');
+  if (!tab) throw new Error("Selected agent tab anchor missing");
+  return tab.getBoundingClientRect();
 }
 
 export function SessionHeaderMenu({
@@ -27,6 +34,7 @@ export function SessionHeaderMenu({
   className,
   triggerClassName,
   disabled,
+  anchorToSelectedTab = false,
   children,
 }: HeaderMenuProps) {
   const [open, setOpen] = useState(false);
@@ -35,7 +43,8 @@ export function SessionHeaderMenu({
     onClose: () => setOpen(false),
     contentDeps: [],
     preferredSide: "below",
-    align: "end",
+    align: anchorToSelectedTab ? "start" : "end",
+    getAnchorRect: anchorToSelectedTab ? selectedTabRect : undefined,
     closeOnEscape: false,
   });
 

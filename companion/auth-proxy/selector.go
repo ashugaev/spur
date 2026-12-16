@@ -75,16 +75,36 @@ func (r *router) nextEligibleLocked(p provider, sessionID, exclude string, candi
 	return accounts[0].ID
 }
 
+// cooldownError is a refusal caused by an active quota cooldown; the control reply codes it account_cooldown.
+type cooldownError string
+
+func (e cooldownError) Error() string { return string(e) }
+
+const sharedCooldownRefusal = cooldownError("no account is ready outside the shared cooldown")
+
+// cooledReadyLocked reports whether a ready account of the provider is held only by its cooldown.
+func (r *router) cooledReadyLocked(p provider) bool {
+	for id := range r.accounts {
+		if r.accountReadyLocked(id, p) && r.state.Cooldowns[id].After(time.Now()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	current := b.Session.EffectiveAccountID
 	p := b.Session.Provider
 	auto := b.Session.Mode == "auto"
-	if current == "" || r.removing[current] || r.accounts[current].Provider != p || r.readyAccount == nil || !r.readyAccount(current, p) {
+	if !r.accountReadyLocked(current, p) {
 		if !auto {
 			return errors.New("selected account requires sign in")
 		}
 		// Auto leaves an account that needs sign-in without spending quota budget.
 		next := r.nextEligibleLocked(p, b.Session.SessionID, current, candidates)
+		if next == "" && r.cooledReadyLocked(p) {
+			return sharedCooldownRefusal
+		}
 		if next == "" {
 			return errors.New("no account is ready; sign in to an account")
 		}
@@ -100,9 +120,15 @@ func (r *router) rotateLocked(b *binding, candidates map[string]bool) error {
 	}
 	// Auto treats an account the SDK withheld from candidates as cooling.
 	if !auto || !r.pools[p].AutoRotate || b.Episode.Rotations >= r.policy.MaxRotationsPerEpisode {
+		if cooled {
+			return cooldownError("account quota exhausted; rotation unavailable")
+		}
 		return errors.New("account quota exhausted; rotation unavailable")
 	}
 	next := r.nextEligibleLocked(p, b.Session.SessionID, current, candidates)
+	if next == "" && cooled {
+		return sharedCooldownRefusal
+	}
 	if next == "" {
 		return errors.New("no account is ready outside the shared cooldown")
 	}
@@ -291,6 +317,21 @@ func (r *router) projectionDone(id string) bool {
 	return false
 }
 
+func sharedQuotaRefusal(result coreauth.Result) bool {
+	return !result.SkipQuotaObservation && result.Error != nil &&
+		result.Error.HTTPStatus == http.StatusTooManyRequests && result.Error.Code != coreauth.ErrorCodeTransientRateLimit
+}
+
+// Spur persists shared account cooldowns. Keep the SDK from also excluding those accounts
+// through a separate credential or model cooldown.
+func applySharedQuotaPolicy(_ context.Context, result coreauth.Result) coreauth.Result {
+	if sharedQuotaRefusal(result) {
+		quotaError := *result.Error
+		result.Error = quotaError.MarkRequestScoped()
+	}
+	return result
+}
+
 func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 	if result.SkipQuotaObservation {
 		return
@@ -302,9 +343,8 @@ func (r *router) OnResult(_ context.Context, result coreauth.Result) {
 		requestID = result.Options.Headers.Get(requestHeader)
 	}
 	a := r.requests[requestID]
-	quota := result.Error != nil && result.Error.HTTPStatus == http.StatusTooManyRequests && result.Error.Code != coreauth.ErrorCodeTransientRateLimit
 	changed := false
-	if quota {
+	if sharedQuotaRefusal(result) {
 		duration := time.Duration(r.policy.CooldownMinutes) * time.Minute
 		if result.RetryAfter != nil && *result.RetryAfter > 0 {
 			duration = *result.RetryAfter
@@ -383,6 +423,9 @@ func (r *router) middleware(probeKey string) gin.HandlerFunc {
 		}
 		if err := r.rotateLocked(&b, nil); err != nil {
 			until := r.state.Cooldowns[b.Session.EffectiveAccountID]
+			if until.After(time.Now()) {
+				r.noteCooldownBlockedLocked(b.Session.EffectiveAccountID)
+			}
 			r.mu.Unlock()
 			if until.After(time.Now()) {
 				c.Header("Retry-After", until.UTC().Format(http.TimeFormat))

@@ -158,7 +158,7 @@ func TestClearCooldownReopensAccountForAutoSession(t *testing.T) {
 	}
 	c := &control{out: &strings.Builder{}, router: r}
 	observedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	if got := clearCooldownCall(t, c, "account-b", observedAt); !got.OK || string(got.Result) != `{"cleared":true}` {
+	if got := clearCooldownCall(t, c, "account-b", observedAt); !got.OK || string(got.Result) != `{"cleared":true,"active":false}` {
 		t.Fatalf("observed cooldown not cleared: %+v", got)
 	}
 	if got := clearCooldownCall(t, c, "account-x", observedAt); got.OK {
@@ -203,12 +203,12 @@ func TestClearCooldownKeepsRejectionSeenDuringUsageRead(t *testing.T) {
 		t.Fatal("shorter Retry-After replaced the cooldown")
 	}
 	for _, id := range []string{"account-a", "account-b"} {
-		if got := clearCooldownCall(t, c, id, observedAt.UTC().Format(time.RFC3339Nano)); !got.OK || string(got.Result) != `{"cleared":false}` {
+		if got := clearCooldownCall(t, c, id, observedAt.UTC().Format(time.RFC3339Nano)); !got.OK || string(got.Result) != `{"cleared":false,"active":true}` {
 			t.Errorf("%s: rejection during the usage read was cleared: %+v", id, got)
 		}
 	}
 	later := time.Now().UTC().Format(time.RFC3339Nano)
-	if got := clearCooldownCall(t, c, "account-a", later); string(got.Result) != `{"cleared":true}` {
+	if got := clearCooldownCall(t, c, "account-a", later); string(got.Result) != `{"cleared":true,"active":false}` {
 		t.Fatalf("read started after the last rejection did not clear: %+v", got)
 	}
 }

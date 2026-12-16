@@ -7,6 +7,7 @@ import { PANEL_BUTTON_WEIGHT_CLASS, TOUCH_BUTTON_CLASS } from "@/components/Foot
 import { StatusBar } from "@/components/StatusBar";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
 import { CHECKBOX_CLASS, FOCUS_RING_CLASS, PRIMARY_BUTTON_CLASS } from "@/design/classes";
+import { formatClockTime } from "@/lib/format";
 import type {
   AuthAccountSummary,
   AuthAccountsResponse,
@@ -15,6 +16,7 @@ import type {
 } from "@/lib/types";
 
 const COOLDOWN_UNTIL = "2026-01-01T14:05:00.000Z";
+const UNTIL = formatClockTime(COOLDOWN_UNTIL);
 const FETCHED_AT = "2026-01-01T12:00:00.000Z";
 
 const base = {
@@ -153,7 +155,7 @@ async function openMenu() {
 }
 
 describe("AuthAccountsMenu", () => {
-  it("shows identity per account without quota, and no status words", async () => {
+  it("shows identity per account with percent left on the plan line, reset only on hover", async () => {
     const claude = await openMenu();
     const codex = within(screen.getByTestId("auth-section-codex"));
 
@@ -166,9 +168,20 @@ describe("AuthAccountsMenu", () => {
     expect(screen.getByTestId("auth-account-claude-work").className).toContain(
       "grid-cols-[minmax(0,1fr)_auto_28px]",
     );
+    expect(screen.getByTestId("auth-account-meta-claude-work").textContent).toBe(
+      "Intelas·62% left",
+    );
+    const workQuota = screen.getByTestId("auth-account-quota-claude-work");
+    expect(workQuota.className).not.toContain("status-attention");
+    expect(workQuota.getAttribute("title")).toBe(`5h 62% left · resets ${UNTIL}`);
     const home = within(screen.getByTestId("auth-account-claude-home"));
-    expect(home.queryByText(/% left|resets/)).toBeNull();
-    expect(panel.textContent).not.toMatch(/% left/);
+    expect(screen.getByTestId("auth-account-meta-claude-home").textContent).toBe(
+      "Personal·0% left",
+    );
+    expect(panel.textContent).not.toMatch(/Clear/);
+    expect(home.getByText("0% left").className).toContain("status-attention");
+    expect(home.getByText("0% left").getAttribute("title")).toBe(`resets ${UNTIL}`);
+    expect(panel.textContent).not.toMatch(/resets|until/);
     const key = within(screen.getByTestId("auth-account-claude-key"));
     expect(key.getByText("API key ····7Q2c")).toBeTruthy();
     expect(key.getByText("Anthropic API")).toBeTruthy();
@@ -238,6 +251,24 @@ describe("AuthAccountsMenu", () => {
     const home = within(screen.getByTestId("auth-account-claude-home"));
     expect(home.queryByRole("img", { name: "In use" })).toBeNull();
     expect(home.getByRole("button", { name: "Switch Claude to home@x.com" })).toBeTruthy();
+  });
+
+  it("shows Limited with the reset only on hover for a limited row with fresh quota", async () => {
+    const limitedFresh = {
+      ...HOME,
+      quota: { ...WORK.quota!, leftPercent: 100 },
+    };
+    routes["GET /api/auth-accounts"] = () => ({
+      payload: { ...ACCOUNTS, accounts: [WORK, limitedFresh, KEY] },
+    });
+    await openMenu();
+    const home = within(screen.getByTestId("auth-account-claude-home"));
+    expect(home.getByText("Limited").className).toContain("status-attention");
+    expect(home.getByText("Limited").getAttribute("title")).toBe(
+      `until ${UNTIL}\n5h 62% left · resets ${UNTIL}`,
+    );
+    expect(home.queryByText(/until/)).toBeNull();
+    expect(home.queryByRole("button", { name: /Clear/ })).toBeNull();
   });
 
   it("shows Sign in only for accounts that are not ready", async () => {

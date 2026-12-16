@@ -298,6 +298,7 @@ export function WakeControls({
         aria-description={headerWakeDescription}
         className={cn(
           "inline-flex items-center gap-1 whitespace-nowrap text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] max-sm:size-11 max-sm:justify-center",
+          styles.wakeTarget,
           FOCUS_RING_CLASS,
         )}
         onClick={() => setOpen((value) => !value)}

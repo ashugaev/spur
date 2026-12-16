@@ -2,6 +2,7 @@ import { act, render } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
+import { tagCatalogQueryKey } from "@/hooks/useTagCatalog";
 import type * as BackendConnectionModule from "@/lib/backend-connection-context";
 
 vi.mock("next/font/google", () => ({
@@ -20,6 +21,7 @@ vi.mock("@/lib/backend-connection-context", async (importOriginal) => ({
 }));
 
 const BASE_MS = 5_000;
+const TAGS = [{ name: "bug", description: "A defect", color: "hsl(0 62% 64%)" }];
 
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
@@ -37,6 +39,8 @@ describe("Dashboard sessions poll", () => {
   let sessionsOk: boolean;
   let sessionsReadMs: number;
   let sessionsCalls: number[];
+  let tagsOk: boolean;
+  let tagsCalls: number;
   let t0: number;
 
   beforeEach(() => {
@@ -49,6 +53,8 @@ describe("Dashboard sessions poll", () => {
     sessionsOk = true;
     sessionsReadMs = 0;
     sessionsCalls = [];
+    tagsOk = true;
+    tagsCalls = 0;
     t0 = Date.now();
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : (input as Request).url;
@@ -66,7 +72,11 @@ describe("Dashboard sessions poll", () => {
           }),
         );
       }
-      if (url === "/api/tags") return new Response('{"tags":[]}');
+      if (url === "/api/tags") {
+        tagsCalls += 1;
+        if (!tagsOk) return new Response("{}", { status: 503 });
+        return new Response(JSON.stringify({ tags: TAGS }));
+      }
       if (url.startsWith("/api/runtime/")) return new Response('{"available":false}');
       return new Response("{}");
     });
@@ -196,6 +206,46 @@ describe("Dashboard sessions poll", () => {
     expect(sessionsCalls).toHaveLength(failedCalls + 1);
     await advance(1);
     expect(sessionsCalls).toHaveLength(failedCalls + 2);
+    view.unmount();
+  });
+
+  it("refetches a failed tag catalog at once on backend reconnect", async () => {
+    tagsOk = false;
+    const client = new QueryClient({
+      defaultOptions: { queries: { staleTime: 5_000, retry: 1, retryDelay: 10 } },
+    });
+    const view = render(tree(client));
+    await advance(100);
+    expect(client.getQueryData(tagCatalogQueryKey)).toBeUndefined();
+
+    backend.phase = "disconnected";
+    view.rerender(tree(client));
+    await advance(1);
+
+    tagsOk = true;
+    backend.phase = "connected";
+    view.rerender(tree(client));
+    await advance(0);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(TAGS);
+    view.unmount();
+  });
+
+  it("retries a failed tag catalog every 15s and stops once it loads", async () => {
+    tagsOk = false;
+    const view = mount();
+    await advance(100);
+    // retry: 1 — two requests per failed load.
+    expect(tagsCalls).toBe(2);
+    await advance(14_800);
+    expect(tagsCalls).toBe(2);
+    await advance(300);
+    expect(tagsCalls).toBe(4);
+
+    tagsOk = true;
+    await advance(15_000);
+    expect(tagsCalls).toBe(5);
+    await advance(120_000);
+    expect(tagsCalls).toBe(5);
     view.unmount();
   });
 });

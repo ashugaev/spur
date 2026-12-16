@@ -40,6 +40,8 @@ export interface DaemonOperation {
   responses: readonly ContractResponse[];
   examples: readonly DaemonOperationExample[];
   sources: readonly string[];
+  /** Daemon-to-daemon route; never listed or dispatched as an agent MCP operation. */
+  agentHidden?: true;
 }
 
 const field = (
@@ -104,6 +106,13 @@ const overrides = field(
   "{worktree?:boolean,defaultBranch?:string}",
   "Override project workspace settings.",
 );
+const forceQuota = field(
+  "forceQuota",
+  "boolean",
+  "Human override of a usage limit: clears the account cooldown or session limit that refuses the request. MCP origin or caller-session header: 403.",
+  false,
+  false,
+);
 const subscriptionFields = [
   field("targetSessionId", "string", "Session whose state transitions trigger delivery.", true),
   field(
@@ -165,6 +174,7 @@ const spawn = body("SpawnSessionRequest", [
     "string",
     "1-128 chars, no control characters. Same key and request returns the existing session with replayed:true (201); different request or project returns 409 idempotency_key_conflict {code,sessionId,error}. Global; kept until spur gc archives the session; a key whose spawn errored keeps returning that session.",
   ),
+  forceQuota,
 ]);
 const send = body("SendMessageRequest", [
   field("message", "string", "Message text; attachments may accompany the message.", true),
@@ -175,6 +185,7 @@ const send = body("SendMessageRequest", [
     "boolean",
     "Requires queue:false; interrupts active work, killing the tool call in flight. Repeats within 5 seconds queue at the tail; waiting sessions receive ordinary delivery.",
   ),
+  forceQuota,
 ]);
 const restore = body("RestoreSessionRequest", [
   field("operationId", "string", "Optional lifecycle operation ID for receipt reconciliation."),
@@ -193,13 +204,14 @@ const restore = body("RestoreSessionRequest", [
     false,
   ),
   field("overrideTokenBudget", "boolean", "Override token budget restriction.", false, false),
+  forceQuota,
 ]);
 const limit = field("limit", "integer", "Maximum returned entries.", false, 200);
 const project = field("configPath", "string", "Nonblank project configuration path.", true);
 const cronJobIdentity = [
   field("project", "string", "Existing project ID.", true),
   field("source", "string", "Existing Cron source ID.", true),
-  field("trigger", "string", "Existing spawn trigger bound to the source.", true),
+  field("trigger", "string", "Bound spawn trigger ID. Omit for source settings.", false),
 ];
 const cronJobValidation: readonly ContractResponse[] = [
   {
@@ -213,10 +225,11 @@ const cronJobUpdate: ContractBody = {
   ...body("CronJobEditUpdate", [
     field("revision", "string", "64 lowercase SHA256 hex characters from the disk draft.", true),
     field("schedule", "string", "Cron schedule shared by all triggers on this source.", true),
+    field("enabled", "boolean", "Enable the cron source. Omission preserves its disk value."),
     field(
       "blocks",
       "CronJobEditBlock[]",
-      "Existing block order/count; all properties required; null clears an override.",
+      "Empty for source settings. For spawn triggers, keep block order/count; null clears an override.",
       true,
     ),
   ]),
@@ -389,6 +402,7 @@ const requestBodies = {
     agent,
     model,
     nullableEffort,
+    forceQuota,
   ]),
   handoff: body("HandoffSessionRequest", [
     { ...agent, required: true },
@@ -422,6 +436,7 @@ interface OperationOptions {
   catchAllPathParams?: readonly string[];
   source?: string;
   extraResponses?: readonly ContractResponse[];
+  agentHidden?: true;
 }
 
 function operation(
@@ -529,6 +544,7 @@ function operation(
       ...example,
     })),
     sources: ["v2/src/server.ts", options.source ?? "v2/src/types.ts"],
+    ...(options.agentHidden ? { agentHidden: true as const } : {}),
   };
 }
 
@@ -598,6 +614,16 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "clear_auth_account_limit",
+    "POST",
+    "/auth-accounts/{accountId}/clear-limit",
+    "Human override: clear the account's quota cooldown; returns {accountId,cleared}. MCP origin or caller-session header: 403.",
+    {
+      body: body("ClearAuthAccountLimitRequest", []),
+      examples: [{ body: {} }],
+    },
+  ),
+  operation(
     "list_auth_alerts",
     "GET",
     "/auth-alerts",
@@ -658,6 +684,31 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("autoRotate", "boolean", "Rotate Auto sessions on quota."),
       ]),
     },
+  ),
+  operation(
+    "issue_auth_lease",
+    "POST",
+    "/auth-leases",
+    "Bind an isolated daemon's Codex session to this pool; response carries the routing token.",
+    {
+      body: body("IssueAuthLeaseRequest", [
+        field("provider", '"codex"', "Provider.", true),
+        field("leaseId", "string", "^lease_[0-9a-f]{32}$; never a session ID.", true),
+        field("ownerDir", "string", "Absolute directory holding the running owner.sock.", true),
+      ]),
+      status: 201,
+      response:
+        "AuthRegistration {sessionId,provider,mode,accountId,effectiveAccountId,generation,endpoint,token}",
+      examples: [],
+      agentHidden: true,
+    },
+  ),
+  operation(
+    "release_auth_lease",
+    "DELETE",
+    "/auth-leases/{leaseId}",
+    "Revoke an authorization lease binding; unknown lease IDs succeed.",
+    { examples: [], agentHidden: true },
   ),
   operation(
     "get_usage",
@@ -792,7 +843,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "list_cron_jobs",
     "GET",
     "/projects/cron",
-    "List loaded cron sources, bound triggers, owner-file drift and last observed events.",
+    "List cron sources with enabled state, bound triggers, owner-file drift and last observed events.",
     {
       query: [field("project", "string", "Project id; omit for all projects.", false)],
       examples: [{}, { query: { project: "example-project" } }],
@@ -803,12 +854,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_cron_job_draft",
     "GET",
     "/projects/cron/edit",
-    "Read the selected Cron spawn job's raw YAML draft and revision.",
+    "Read the cron source settings and optional spawn settings from YAML.",
     {
       query: cronJobIdentity,
-      examples: [{ query: { project: "example-project", source: "nightly", trigger: "audit" } }],
+      examples: [
+        { query: { project: "example-project", source: "nightly", trigger: "audit" } },
+        { query: { project: "example-project", source: "nightly" } },
+      ],
       response:
-        "CronJobEditDraft; selected disk values, owner, revision and shared-source trigger IDs.",
+        "CronJobEditDraft; disk values including enabled, owner, revision and shared-source trigger IDs.",
       source: "v2/src/cron-job-editor.ts",
       extraResponses: cronJobValidation,
     },
@@ -817,7 +871,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "save_cron_job_draft",
     "PATCH",
     "/projects/cron/edit",
-    "Save validated Cron spawn settings to YAML and reload daemon automation.",
+    "Save cron source settings and optional spawn settings to YAML and reload automation.",
     {
       query: cronJobIdentity,
       body: cronJobUpdate,
@@ -837,9 +891,17 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
             ],
           },
         },
+        {
+          query: { project: "example-project", source: "nightly" },
+          body: {
+            revision: "a".repeat(64),
+            schedule: "0 4 * * *",
+            enabled: false,
+            blocks: [],
+          },
+        },
       ],
-      response:
-        'CronJobEditResult; saved:true, activation:"applied"|"failed"; reloads automation, restarts all sources.',
+      response: 'CronJobEditResult; saved:true, activation:"applied"|"failed"; reloads automation.',
       source: "v2/src/cron-job-editor.ts",
       extraResponses: cronJobValidation,
     },
@@ -1393,7 +1455,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "clear_session_rate_limit",
     "POST",
     "/sessions/{sessionId}/rate-limit/clear",
-    "Clear a live session's stale rate limit after checking provider quota.",
+    "Clear a live session's stale rate limit after checking provider quota; a managed session reads its account usage, which must start after the limit.",
     {
       body: body("RateLimitClearRequest", [
         field("force", "boolean", "Skip provider quota check.", false, false),
@@ -2028,8 +2090,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   ),
 ];
 
+/** Operations agents may list and dispatch through MCP. */
+export const AGENT_OPERATIONS: readonly DaemonOperation[] = DAEMON_OPERATIONS.filter(
+  (entry) => !entry.agentHidden,
+);
+
 export function getDaemonOperation(operationId: string): DaemonOperation | undefined {
-  return DAEMON_OPERATIONS.find((entry) => entry.operationId === operationId);
+  return AGENT_OPERATIONS.find((entry) => entry.operationId === operationId);
 }
 
 export type DaemonOperationSummary = Pick<
@@ -2079,10 +2146,10 @@ export function describeDaemonOperations(
   }
   const nextOffset = offset + pageLimit;
   return {
-    operations: DAEMON_OPERATIONS.slice(offset, nextOffset).map(
+    operations: AGENT_OPERATIONS.slice(offset, nextOffset).map(
       ({ operationId, method, path, summary }) => ({ operationId, method, path, summary }),
     ),
-    total: DAEMON_OPERATIONS.length,
-    ...(nextOffset < DAEMON_OPERATIONS.length ? { nextOffset } : {}),
+    total: AGENT_OPERATIONS.length,
+    ...(nextOffset < AGENT_OPERATIONS.length ? { nextOffset } : {}),
   };
 }

@@ -12,6 +12,7 @@ STACK
   vitest for tests.
 
 REVIEW FOCUS
+  Optimistic UI: enforce AGENTS.md optimistic-mutation rules; flag missing immediate shared-view feedback, duplicate/stale-event fences, reconciliation, rollback/error, UNKNOWN no-replay or concrete exception.
   Scope: start on available diff; inspect changed code/direct callers. Never inspect/query/wait for CI. Run only named affected-module test files, plus required named checks from AGENTS.md ALWAYS-ON RULES; GitHub CI owns full suites/build/typecheck/lint/e2e. Require live/browser rows only for actual runtime/UI-flow changes.
   Security: command injection (shell/tmux/git commands), unsanitized user input in API routes, GraphQL injection.
   Shell execution: execFile over exec. Flag exec or string-concatenated shell commands.

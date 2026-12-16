@@ -2,6 +2,13 @@
 
 import Link from "next/link";
 import { useId, useState, type ReactNode } from "react";
+import { BusyContent } from "@/components/BusyContent";
+import { TerminalIcon } from "@/components/icons/TerminalIcon";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { AccountsIcon } from "@/components/icons/AccountsIcon";
+import { SessionSidecarShortcuts } from "@/components/SessionSidecars";
+import { useMediaQuery, PHONE_QUERY } from "@/hooks/useMediaQuery";
+import { requestAnswers } from "@/lib/request-answers";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import {
   CloseSessionIcon,
@@ -10,12 +17,7 @@ import {
   RestoreIcon,
 } from "@/components/icons/SessionActionIcons";
 import { BranchIcon, SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
-import {
-  AddDeskAgentIcon,
-  SessionDesk,
-  deskAgentTitle,
-  deskAgentUnavailable,
-} from "@/components/SessionDesk";
+import { SessionDesk, AddDeskAgentIcon, deskAgentTitle, deskAgentUnavailable } from "@/components/SessionDesk";
 import {
   SessionHeaderMenu,
   SessionHeaderMenuItem,
@@ -25,7 +27,12 @@ import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import { SessionMutes } from "@/components/SessionMutes";
 import { Skeleton } from "@/components/Skeleton";
 import { TagEditor } from "@/components/TagEditor";
-import { FOCUS_RING_CLASS, ICON_BUTTON_CLASS } from "@/design/classes";
+import {
+  FOCUS_RING_CLASS,
+  ICON_BUTTON_CLASS,
+  PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
+} from "@/design/classes";
 import { cn } from "@/lib/cn";
 import { truncateMiddle } from "@/lib/format";
 import { buildDashboardPath } from "@/lib/project-routes";
@@ -35,6 +42,10 @@ import {
   canHandoff,
   canPause,
   canRespawn,
+  canRecover,
+  canReopen,
+  isRestorable,
+  isTokenBudgetBlocked,
   canSwitchAuth,
   hasServiceProblems,
   isTerminalSession,
@@ -66,6 +77,76 @@ interface SessionHeaderProps {
   onCopyBranch: (branch: string) => void;
   onComplete: () => Promise<unknown>;
   onKill: () => Promise<unknown>;
+  terminalEligible?: boolean;
+  onTerminal?: () => void;
+  onRestore?: () => Promise<unknown>;
+  onReopen?: () => Promise<unknown>;
+  onRecover?: () => void;
+  onAnswer?: () => void;
+  onServices?: () => void;
+  onSidecarTerminal?: (target: string) => void;
+  onSidecarAction?: (name: string, action: "start" | "stop") => Promise<void>;
+  pendingSidecars?: ReadonlySet<string>;
+}
+
+type StripAction = {
+  id: "restore" | "recover" | "reopen" | "respawn" | "answer" | "switch-auth" | "complete" | "pause";
+  label: string;
+  run: () => void;
+  primary?: boolean;
+};
+
+const STRIP_BUSY_LABELS: Record<StripAction["id"], string> = {
+  restore: "Restoring session",
+  recover: "Recovering session",
+  reopen: "Reopening session",
+  respawn: "Respawning session",
+  answer: "Answering request",
+  "switch-auth": "Switching account",
+  complete: "Closing session",
+  pause: "Pausing session",
+};
+
+function stripActions(props: SessionHeaderProps): StripAction[] {
+  const { session, activity, busyAction } = props;
+  if (props.onRestore && (isRestorable(session) || busyAction === "restore")) {
+    return [{
+      id: "restore",
+      label: isTokenBudgetBlocked(session) ? "Continue anyway" : "Restore",
+      run: () => void props.onRestore?.(),
+      primary: true,
+    }];
+  }
+  if (props.onRecover && canRecover(session)) {
+    return [{ id: "recover", label: "Recover", run: props.onRecover, primary: true }];
+  }
+  if (props.onReopen && (canReopen(session) || busyAction === "reopen")) {
+    return [
+      ...(canRespawn(session)
+        ? [{ id: "respawn" as const, label: "Edit and respawn", run: props.onRespawn }]
+        : []),
+      { id: "reopen", label: "Reopen", run: () => void props.onReopen?.(), primary: true },
+    ];
+  }
+  if (canRespawn(session)) {
+    return [{ id: "respawn", label: "Edit and respawn", run: props.onRespawn, primary: true }];
+  }
+  if (
+    activity === "needs_input" && session.request &&
+    !requestAnswers.consumed(session) && props.onAnswer
+  ) {
+    return [{ id: "answer", label: "Answer", run: props.onAnswer, primary: true }];
+  }
+  if (activity === "rate_limited" && canSwitchAuth(session)) {
+    return [{ id: "switch-auth", label: "Switch account", run: props.onSwitchAccount, primary: true }];
+  }
+  if ((activity === "completed" && canComplete(session)) || busyAction === "complete") {
+    return [{ id: "complete", label: "Close Session", run: () => void props.onComplete() }];
+  }
+  if (canPause(session) || busyAction === "pause") {
+    return [{ id: "pause", label: "Pause", run: () => void props.onPause() }];
+  }
+  return [];
 }
 
 function SessionTitle({
@@ -132,23 +213,30 @@ function SessionTitle({
 function ServiceIssue({
   session,
   closeMenu,
+  onReveal,
 }: {
   session: DashboardSession;
   closeMenu?: () => void;
+  onReveal?: () => void;
 }) {
   if (!hasServiceProblems(session)) return null;
   return session.services.length ? (
     <a
       className={cn(
         closeMenu && SESSION_MENU_ITEM_CLASS,
+        !closeMenu && styles.stripControl,
         "whitespace-nowrap text-[var(--color-status-attention)] hover:bg-[var(--color-hover-overlay)]",
         FOCUS_RING_CLASS,
       )}
       href="#session-services"
-      onClick={closeMenu}
+      onClick={() => {
+        closeMenu?.();
+        onReveal?.();
+      }}
       role={closeMenu ? "menuitem" : undefined}
     >
-      Service issue
+      {!closeMenu ? <span className="sm:hidden"><AlertIcon className="size-3.5" /></span> : null}
+      <span className={!closeMenu ? "max-sm:sr-only" : undefined}>Service issue</span>
     </a>
   ) : (
     <span className="whitespace-nowrap text-[var(--color-status-attention)]">Service issue</span>
@@ -159,11 +247,12 @@ function SessionActions({
   session,
   busyAction,
   requestBusy = false,
-  deskSpawning,
   moreIcon,
   copyIcon,
   onRename,
   onAddAgent,
+  deskSpawning,
+  onServices,
   onHandoff,
   onSwitchAccount,
   onPause,
@@ -173,7 +262,9 @@ function SessionActions({
   onCopyId,
   onComplete,
   onKill,
-}: SessionHeaderProps) {
+  hiddenActions,
+  phone,
+}: SessionHeaderProps & { hiddenActions: ReadonlySet<string>; phone: boolean }) {
   const busy = busyAction !== null;
   const disabled = busy || Boolean(session.lifecyclePending);
   const canStop = canPause(session);
@@ -181,13 +272,14 @@ function SessionActions({
   const showComplete = canComplete(session) || busyAction === "complete";
   return (
     <SessionHeaderMenu
-      className={cn(styles.actionMenu, "shrink-0")}
+      className={phone ? cn(styles.actionMenu, "shrink-0") : "relative shrink-0"}
       disabled={requestBusy}
-      label="More session actions"
-      trigger={moreIcon}
+      anchorToSelectedTab={!phone}
+      label={phone ? "More session actions" : "Agent actions"}
+      trigger={phone ? moreIcon : <SessionHeaderIcon><path d="m6 9 6 6 6-6" /></SessionHeaderIcon>}
       triggerClassName={cn(
         ICON_BUTTON_CLASS,
-        "size-8 text-[var(--color-text-secondary)] aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)] max-sm:size-11",
+        phone ? "size-11 text-[var(--color-text-secondary)] aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]" : cn(styles.desktopMenuTarget, styles.agentMenuTrigger, "size-5 border-transparent"),
       )}
     >
       {(close) => {
@@ -200,14 +292,7 @@ function SessionActions({
         };
         return (
           <>
-            <SessionHeaderMenuItem
-              disabled={disabled}
-              icon={<EditIcon />}
-              onClick={launch(onRename)}
-              shortcut="r"
-            >
-              Rename
-            </SessionHeaderMenuItem>
+            {phone ? <SessionHeaderMenuItem disabled={disabled} icon={<EditIcon />} onClick={launch(onRename)} shortcut="r">Rename</SessionHeaderMenuItem> : null}
             {canHandoff(session) ? (
               <SessionHeaderMenuItem
                 busyLabel={busyAction === "handoff" ? "Handing off session" : undefined}
@@ -223,15 +308,8 @@ function SessionActions({
                 Handoff to another agent
               </SessionHeaderMenuItem>
             ) : null}
-            <SessionHeaderMenuItem
-              disabled={deskAgentUnavailable(session, busy || deskSpawning)}
-              icon={<AddDeskAgentIcon />}
-              onClick={launch(onAddAgent)}
-              title={deskAgentTitle(session)}
-            >
-              Add agent to desk
-            </SessionHeaderMenuItem>
-            {canSwitchAuth(session) ? (
+            {phone ? <SessionHeaderMenuItem disabled={deskAgentUnavailable(session, busy || deskSpawning)} icon={<AddDeskAgentIcon />} onClick={launch(onAddAgent)} title={deskAgentTitle(session)}>Add agent to desk</SessionHeaderMenuItem> : null}
+            {canSwitchAuth(session) && !hiddenActions.has("switch-auth") ? (
               <SessionHeaderMenuItem
                 disabled={disabled}
                 icon={
@@ -245,7 +323,7 @@ function SessionActions({
                 Switch account
               </SessionHeaderMenuItem>
             ) : null}
-            {canStop || busyAction === "pause" ? (
+            {(canStop || busyAction === "pause") && !hiddenActions.has("pause") ? (
               <SessionHeaderMenuItem
                 busyLabel={busyAction === "pause" ? "Pausing session" : undefined}
                 className="text-[var(--color-status-attention)]"
@@ -268,7 +346,7 @@ function SessionActions({
                 Restart session
               </SessionHeaderMenuItem>
             ) : null}
-            {canRespawn(session) ? (
+            {canRespawn(session) && !hiddenActions.has("respawn") ? (
               <SessionHeaderMenuItem
                 busyLabel={busyAction === "respawn" ? "Respawning session" : undefined}
                 disabled={disabled}
@@ -304,12 +382,12 @@ function SessionActions({
                 variant="menu"
                 menuItemClassName={SESSION_MENU_ITEM_CLASS}
               />
-              {!disabled ? <ServiceIssue closeMenu={close} session={session} /> : null}
+              {phone && !disabled ? <ServiceIssue closeMenu={close} onReveal={onServices} session={session} /> : null}
             </div>
             {showComplete || !terminal || busyAction === "kill" ? (
               <hr className="my-1 border-[var(--color-border-default)]" />
             ) : null}
-            {showComplete ? (
+            {showComplete && !hiddenActions.has("complete") ? (
               <SessionHeaderMenuItem
                 busyLabel={busyAction === "complete" ? "Closing session" : undefined}
                 disabled={disabled}
@@ -355,6 +433,58 @@ export function SessionHeader(props: SessionHeaderProps) {
     wake,
   } = props;
   const branch = session.branch;
+  const phone = useMediaQuery(PHONE_QUERY);
+  const actions = stripActions(props);
+  const hiddenActions = new Set(phone ? [] : actions.map((action) => action.id));
+  const mutationDisabled = busyAction !== null || Boolean(session.lifecyclePending);
+  const agentMenu = <SessionActions {...props} hiddenActions={hiddenActions} phone={phone} />;
+  const stripControls = (
+    <>
+      {props.terminalEligible ? (
+        <button
+          aria-label="Terminal"
+          className={cn(SECONDARY_BUTTON_CLASS, styles.stripControl)}
+          onClick={props.onTerminal}
+          type="button"
+        >
+          <TerminalIcon /><span className="max-sm:hidden">Terminal</span>
+        </button>
+      ) : null}
+      {wake}
+      <ServiceIssue session={session} onReveal={props.onServices} />
+      {props.onSidecarTerminal && props.onSidecarAction ? (
+        <SessionSidecarShortcuts
+          session={session}
+          canAttach={Boolean(props.terminalEligible)}
+          busyAction={busyAction}
+          pendingSidecars={props.pendingSidecars}
+          onTerminal={props.onSidecarTerminal}
+          onAction={props.onSidecarAction}
+        />
+      ) : null}
+      {actions.map((action) => (
+        <button
+          key={action.id}
+          aria-label={busyAction === action.id ? STRIP_BUSY_LABELS[action.id] : action.label}
+          aria-busy={busyAction === action.id || undefined}
+          className={cn(action.primary ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS, styles.stripControl, action.id === "complete" && styles.readyAction)}
+          disabled={mutationDisabled}
+          onClick={action.run}
+          title={action.id === "complete" ? CLOSE_SESSION_TOOLTIP : undefined}
+          type="button"
+        >
+          <BusyContent busy={busyAction === action.id}>
+            {action.id === "pause" ? <PauseIcon /> :
+              action.id === "complete" ? <CloseSessionIcon /> :
+              action.id === "respawn" ? <EditIcon /> :
+              action.id === "answer" ? <ChatIcon /> :
+              action.id === "switch-auth" ? <AccountsIcon /> : <RestoreIcon />}
+            <span className="max-sm:sr-only">{action.label}</span>
+          </BusyContent>
+        </button>
+      ))}
+    </>
+  );
   return (
     <header role="banner">
       <div className={styles.row}>
@@ -417,14 +547,9 @@ export function SessionHeader(props: SessionHeaderProps) {
               {truncateMiddle(branch, 34)}
             </button>
           ) : null}
-          {hasServiceProblems(session) ? (
-            <div className={styles.service}>
-              <ServiceIssue session={session} />
-            </div>
-          ) : null}
-          {wake}
+          {phone ? wake : null}
         </div>
-        <SessionActions {...props} />
+        {phone ? agentMenu : null}
       </div>
       <SessionDesk
         activity={activity}
@@ -433,6 +558,9 @@ export function SessionHeader(props: SessionHeaderProps) {
         onAdd={onAddAgent}
         projectId={projectId}
         session={session}
+        agentMenu={phone ? null : agentMenu}
+        stripControls={stripControls}
+        detail={title}
       />
     </header>
   );

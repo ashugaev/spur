@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { useRequestAnswers } from "@/hooks/useRequestAnswers";
+import { requestAnswers } from "@/lib/request-answers";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
@@ -22,6 +24,7 @@ import { SessionLoadState, type SessionLoadFailure } from "@/components/SessionL
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { InputHistoryButton } from "@/components/InputHistory";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
+import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { artifactUrl, useSessionActionDialogs } from "@/components/SessionActionDialogs";
 import { TitleEditDialog } from "@/components/TitleEditDialog";
@@ -35,7 +38,8 @@ import { focusableElements } from "@/hooks/useDialogFocus";
 import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { useTagCatalog } from "@/hooks/useTagCatalog";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
-import { StopSquareIcon, VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
+import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
+import { SessionSidecarRows } from "@/components/SessionSidecars";
 import { useInputHistory } from "@/hooks/useInputHistory";
 import {
   ArtifactList,
@@ -52,6 +56,12 @@ import { browserSnippetStorage } from "@/components/snippets/SnippetPanel";
 import { SnippetsSection } from "@/components/snippets/SnippetsSection";
 import { pruneSnippetRecords } from "@/lib/snippets/snippet-store";
 import { TerminalModal } from "@/components/TerminalModal";
+import { DirectTerminal } from "@/components/DirectTerminal";
+import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
+import { TerminalIcon } from "@/components/icons/TerminalIcon";
+import { SessionHeaderIcon, WidgetsIcon } from "@/components/icons/SessionHeaderIcons";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import styles from "./SessionHeader.module.css";
 import { ToastViewport } from "@/components/Toast";
 import { IconActionButton } from "@/components/IconActionButton";
 import { IconCloseButton } from "@/components/IconCloseButton";
@@ -80,7 +90,6 @@ import {
   formatAbsoluteTime,
   formatBytes,
   formatRelativeTime,
-  formatSidecarAge,
   getSessionTitle,
 } from "@/lib/format";
 import { ARTIFACT_HTML_SANDBOX, isHtmlMimeType } from "@/lib/artifact-html";
@@ -120,12 +129,13 @@ import {
   PRIMARY_SUBMIT_HINT,
 } from "@/lib/submit-hotkeys";
 import {
+  canSendMessage,
   canRecover,
   canReopen,
-  canSendMessage,
+  isRestorable,
   isGithubPrCheckUnavailablePayload,
   isOpenPrActionRequiredPayload,
-  isRestorable,
+  isQuotaBlockedPayload,
   isSessionNotRestorablePayload,
   isTokenBudgetBlocked,
   isTerminalSession,
@@ -134,6 +144,7 @@ import {
   type DashboardSession,
   type GithubPrCheckUnavailablePayload,
   type OpenPrAction,
+  type QuotaBlockedPayload,
   type OpenPrActionRequiredPayload,
   type SpurSidecarPortConflict,
   type SpurSidecarPortConflictCandidate,
@@ -188,19 +199,11 @@ function splitSessionLinks(links: DashboardSession["links"]): {
   return { surfacedLinks, visibleLinks };
 }
 
-function PlayIcon() {
-  return (
-    <svg aria-hidden="true" className="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 16 16">
-      <path d="M4 3.25v9.5L12 8 4 3.25Z" />
-    </svg>
-  );
-}
-
-function ArtifactFileIcon() {
+function ArtifactFileIcon({ className = "h-5 w-5" }: { className?: string }) {
   return (
     <svg
       aria-hidden="true"
-      className="h-5 w-5"
+      className={className}
       fill="none"
       stroke="currentColor"
       strokeLinecap="round"
@@ -1756,10 +1759,26 @@ async function readSidecarPortConflict(
   }
 }
 
+type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
+
 export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
-  const [session, setSession] = useState<DashboardSession | null>(null);
+  const phone = useMediaQuery(PHONE_QUERY);
+  const [rawSession, setSession] = useState<DashboardSession | null>(null);
+  const answerVersion = useRequestAnswers();
+  const session = useMemo(
+    () => (rawSession ? requestAnswers.project(rawSession) : null),
+    [answerVersion, rawSession],
+  );
   const [message, setMessage] = useState("");
+  const [pane, setPane] = useState<SessionPane>("chat");
+  const [expandedPane, setExpandedPane] = useState<SessionPane | null>(null);
+  const [terminalOpenedFor, setTerminalOpenedFor] = useState<string | null>(null);
+  const [terminalFocus, setTerminalFocus] = useState(0);
+  const [overlayContainer, setOverlayContainer] = useState<HTMLDivElement | null>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
+  const fullscreenButtonRef = useRef<HTMLButtonElement>(null);
+  const exitFullscreenRef = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState<SessionLoadFailure | null>(null);
   const [busyRequestAction, setBusyAction] = useState<string | null>(null);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
@@ -1780,6 +1799,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     body?: Record<string, unknown>;
     payload: GithubPrCheckUnavailablePayload;
   } | null>(null);
+  const [quotaOverride, setQuotaOverride] = useState<{
+    action: "send" | "restore" | "reopen";
+    body?: Record<string, unknown>;
+    payload: QuotaBlockedPayload;
+  } | null>(null);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
@@ -1796,6 +1820,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     null,
   );
   const [selectedClearPort, setSelectedClearPort] = useState<number | null>(null);
+  const pendingSidecarsRef = useRef(new Map<string, {
+    owner: SessionLifecycleConsumer;
+    generation: string | undefined;
+    name: string;
+    label: string;
+  }>());
+  const [pendingSidecars, setPendingSidecars] = useState<ReadonlySet<string>>(new Set());
   const messageHistory = useInputHistory(SESSION_MESSAGE_HISTORY_STORAGE_KEY);
   const voice = useVoiceInput({
     contextKey: `session:${sessionId}`,
@@ -1856,6 +1887,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   useEffect(() => {
     lifecycleRef.current = new SessionLifecycleConsumer();
+    setPane("chat");
+    setExpandedPane(null);
+    setTerminalOpenedFor(null);
+    setTerminalFocus(0);
+    setPendingSidecars(new Set());
+    setAskOpen(false);
+    setMessage("");
+    setAttachments([]);
+    setSelectedArtifactId(null);
     rawSessionRef.current = null;
     lifecycleActionRef.current = null;
     lifecycleReconcileRef.current = null;
@@ -1878,6 +1918,25 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   const publishLifecycleSession = useCallback(
     (row: SpurSessionView) => {
+      const generation = row.lifecycle?.instanceId;
+      const sidecars = pendingSidecarsRef.current;
+      const retiredLabels = new Set<string>();
+      for (const [key, pending] of sidecars) {
+        if (pending.owner === lifecycleRef.current && pending.generation !== generation) {
+          retiredLabels.add(pending.label);
+          sidecars.delete(key);
+        }
+      }
+      if (retiredLabels.size > 0) {
+        const remaining = Array.from(sidecars.values()).filter(
+          (pending) => pending.owner === lifecycleRef.current && pending.generation === generation,
+        );
+        setPendingSidecars(new Set(remaining.map((pending) => pending.name)));
+        setBusyAction((current) =>
+          current && retiredLabels.has(current) ? remaining[0]?.label ?? null : current,
+        );
+      }
+      requestAnswers.observe(row);
       rawSessionRef.current = row;
       const projected = lifecycleRef.current.project([row])[0];
       if (projected) setSession(toDashboardSession(projected));
@@ -2265,6 +2324,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           setPrCheckUnavailable({ action, body, payload });
           return false;
         }
+        if (
+          (action === "send" || action === "restore" || action === "reopen") &&
+          isQuotaBlockedPayload(payload)
+        ) {
+          setQuotaOverride({ action, body, payload });
+          return false;
+        }
         if (action === "restore" && isSessionNotRestorablePayload(payload)) {
           if (session) actionDialogs.openRecover(session, payload);
           setError(null);
@@ -2382,6 +2448,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     }
   };
 
+  const handleQuotaOverride = async () => {
+    if (!quotaOverride) return;
+    const done = await handleAction(
+      quotaOverride.action,
+      { ...(quotaOverride.body ?? {}), forceQuota: true },
+      { skipKillConfirm: true },
+    );
+    if (done) setQuotaOverride(null);
+  };
+
   const handlePrCheckRetry = async () => {
     if (!prCheckUnavailable) return;
     const done = await handleAction(prCheckUnavailable.action, prCheckUnavailable.body, {
@@ -2403,6 +2479,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     },
     onForceKill: () => handleAction("kill", { force: true }, { skipKillConfirm: true }),
     pageBusy: busyAction !== null,
+    deskTitle: phone ? "Desk agent" : "Spawn agent",
     onBusyChange: setBusyAction,
   });
 
@@ -2411,7 +2488,19 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     action: "start" | "stop",
     clearPort?: number,
   ) => {
-    setBusyAction(`sidecar:${action}:${sidecarName}`);
+    const generation = session?.lifecycle?.instanceId;
+    const key = JSON.stringify([sessionId, generation, sidecarName]);
+    const owner = lifecycleRef.current;
+    if (pendingSidecarsRef.current.get(key)?.owner === owner) return;
+    const label = `sidecar:${action}:${sidecarName}`;
+    pendingSidecarsRef.current.set(key, { owner, generation, name: sidecarName, label });
+    setPendingSidecars((current) => new Set(current).add(sidecarName));
+    const currentOwner = () =>
+      lifecycleRef.current === owner &&
+      owner.instanceId === generation &&
+      currentSessionIdRef.current === sessionId &&
+      sessionRef.current?.lifecycle?.instanceId === generation;
+    setBusyAction(label);
     try {
       const init: RequestInit =
         clearPort === undefined
@@ -2425,9 +2514,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         `/api/sessions/${encodeURIComponent(sessionId)}/sidecars/${encodeURIComponent(sidecarName)}/${action}`,
         init,
       );
+      if (!currentOwner()) return;
       if (!response.ok) {
         if (action === "start" && response.status === 409) {
           const conflict = await readSidecarPortConflict(response.clone());
+          if (!currentOwner()) return;
           if (conflict) {
             setSidecarPortConflict(conflict);
             // Never default onto a clearable:false candidate — it renders
@@ -2445,6 +2536,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         );
       }
       const payload = (await response.json()) as SpurSessionView & Partial<SpurSidecarStopResponse>;
+      if (!currentOwner()) return;
       const accepted = lifecycleRef.current.acceptUpdate(payload);
       if (accepted && accepted.id === currentSessionIdRef.current)
         publishLifecycleSession(accepted);
@@ -2459,9 +2551,24 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         );
       }
     } catch (sidecarError) {
-      showErrorToast(errorMessage(sidecarError, `Failed to ${action} sidecar ${sidecarName}`));
+      if (currentOwner()) {
+        showErrorToast(errorMessage(sidecarError, `Failed to ${action} sidecar ${sidecarName}`));
+      }
     } finally {
-      setBusyAction(null);
+      if (pendingSidecarsRef.current.get(key)?.owner === owner) pendingSidecarsRef.current.delete(key);
+      if (currentOwner()) {
+        setPendingSidecars((current) => {
+          const next = new Set(current);
+          next.delete(sidecarName);
+          return next;
+        });
+        const remaining = Array.from(pendingSidecarsRef.current.values()).find(
+          (pending) => pending.owner === owner,
+        );
+        setBusyAction((current) =>
+          current === label ? remaining?.label ?? null : current,
+        );
+      }
     }
   };
 
@@ -2523,17 +2630,25 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       // A pending question takes the text as its answer. On 409 (answered or
       // changed meanwhile) the text stays in the composer and nothing is sent.
       const request = session?.request;
-      if (request?.kind === "question" && attachments.length === 0) {
+      if (session && request?.kind === "question" && attachments.length === 0) {
+        if (requestAnswers.consumed(session))
+          throw new Error("Answer already submitted. Refresh to check its status.");
         setBusyAction("send");
-        let response: Response;
+        let response: Response | undefined;
         try {
-          response = await postRequestAnswer(sessionId, {
+          response = await postRequestAnswer(session, {
             requestId: request.id,
             questionIndex: request.current,
             text: trimmed,
           });
         } finally {
           setBusyAction(null);
+        }
+        if (!response) {
+          // A newer read confirmed the index, not necessarily this submitted text.
+          setAnswerConflict(true);
+          await loadSession();
+          return;
         }
         if (response.ok) {
           messageHistory.saveEntry(trimmed);
@@ -2829,6 +2944,46 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         session.sidecars.some((sc) => sc.tmuxSession === requestedTerminalSessionId))),
   );
   const terminalOpen = Boolean(canAttach && isSessionTerminal);
+  const mainTerminalOpen = !phone && terminalOpen && requestedTerminalSessionId === session?.id;
+  const sidecarTerminalOpen = terminalOpen && !mainTerminalOpen;
+  const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
+  const fullscreen = !phone && (mainTerminalOpen || expandedPane !== null);
+  const paneId = `session-${sessionId}-view`;
+  const terminalIdentity = session?.tmuxSession ? `${session.id}:${session.tmuxSession}` : null;
+
+  useEffect(() => {
+    setTerminalFocus(0);
+  }, [terminalIdentity]);
+
+  useEffect(() => {
+    if (phone || !canAttach || !terminalIdentity) {
+      setTerminalOpenedFor(null);
+      setTerminalFocus(0);
+      if (phone) setExpandedPane(null);
+    } else if (activePane === "terminal") {
+      setTerminalOpenedFor(terminalIdentity);
+    }
+  }, [activePane, canAttach, phone, terminalIdentity]);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const previousOverflow = document.body.style.overflow;
+    const previousFocus = document.activeElement;
+    document.body.style.overflow = "hidden";
+    exitFullscreenRef.current?.focus();
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      if (
+        previousFocus instanceof HTMLElement &&
+        previousFocus.isConnected &&
+        previousFocus.getClientRects().length
+      ) {
+        previousFocus.focus();
+      } else {
+        fullscreenButtonRef.current?.focus();
+      }
+    };
+  }, [fullscreen]);
 
   useEffect(() => {
     if (!requestedTerminalSessionId || !session || typeof window === "undefined") return;
@@ -2846,12 +3001,32 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const syncTerminalFilter = (terminalSessionId: string | null) => {
     if (typeof window === "undefined") return;
     const query = withTerminalQuery(window.location.search, terminalSessionId);
+    if (query === window.location.search) return;
     window.history.pushState(
       null,
       "",
       `${window.location.pathname}${query}${window.location.hash}`,
     );
     setLocationSearch(window.location.search);
+  };
+
+  const closeFullscreen = () => {
+    if (mainTerminalOpen) syncTerminalFilter(null);
+    else setExpandedPane(null);
+  };
+
+  const openTerminalPane = () => {
+    setPane("terminal");
+    setTerminalFocus((current) => current + 1);
+  };
+
+  const revealServices = () => {
+    setPane("chat");
+    window.requestAnimationFrame(() => {
+      const section = document.getElementById("session-services");
+      section?.scrollIntoView({ block: "nearest" });
+      section?.focus();
+    });
   };
 
   const copyLabeledValue = useCallback(
@@ -2888,6 +3063,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     <main className="mx-auto flex min-h-dvh w-full max-w-[1500px] flex-col px-2 py-4 sm:px-5 lg:px-6">
       {session ? (
         <>
+          <div inert={fullscreen || undefined}>
           <TagsContext.Provider value={tagsContextValue}>
             <SessionHeader
               activity={
@@ -2915,6 +3091,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               onRespawn={() => actionDialogs.openRespawn(session)}
               onRestart={() => handleAction("restore", { restart: true })}
               onSwitchAccount={() => actionDialogs.openSwitchAuth(session)}
+              terminalEligible={Boolean(canAttach)}
+              onTerminal={openTerminalPane}
+              onRestore={() => handleAction("restore", tokenBudgetBlocked ? { overrideTokenBudget: true } : undefined)}
+              onReopen={() => handleAction("reopen")}
+              onRecover={() => actionDialogs.openRecover(session)}
+              onAnswer={() => { setPane("chat"); setAskOpen(true); }}
+              onServices={revealServices}
+              onSidecarTerminal={syncTerminalFilter}
+              onSidecarAction={handleSidecarAction}
+              pendingSidecars={pendingSidecars}
               projectId={projectId}
               requestBusy={busyRequestAction !== null}
               session={session}
@@ -2932,6 +3118,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               }
             />
           </TagsContext.Provider>
+          </div>
           {titleEditing ? (
             <TitleEditDialog
               draft={titleDraft}
@@ -2941,74 +3128,34 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               onCancel={closeTitleEditor}
             />
           ) : null}
-          {canAttach || isRestorable(session) || canReopen(session) || canRecover(session) ? (
+          {phone && (canAttach || isRestorable(session) || canReopen(session) || canRecover(session)) ? (
             <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-border-default)] py-3">
-              {canAttach ? (
-                <button
-                  type="button"
-                  className="border border-[var(--color-accent)] bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)]"
-                  onClick={() => syncTerminalFilter(session.id)}
-                >
-                  Terminal
-                </button>
-              ) : null}
+              {canAttach ? <button type="button" className="border border-[var(--color-accent)] bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)]" onClick={() => syncTerminalFilter(session.id)}>Terminal</button> : null}
               {isRestorable(session) ? (
                 <button
                   aria-busy={busyAction === "restore" || undefined}
-                  aria-label={
-                    busyAction === "restore"
-                      ? tokenBudgetBlocked
-                        ? "Approving and restoring session"
-                        : "Restoring session"
-                      : undefined
-                  }
-                  type="button"
+                  aria-label={busyAction === "restore" ? tokenBudgetBlocked ? "Approving and restoring session" : "Restoring session" : undefined}
+                  className={tokenBudgetBlocked
+                    ? "border border-[var(--color-status-attention)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
+                    : "border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"}
                   disabled={busyAction !== null}
-                  onClick={() =>
-                    void handleAction(
-                      "restore",
-                      tokenBudgetBlocked ? { overrideTokenBudget: true } : undefined,
-                    )
-                  }
-                  title={
-                    tokenBudgetBlocked
-                      ? "Ignore the token budget for this session and resume work"
-                      : undefined
-                  }
-                  className={
-                    tokenBudgetBlocked
-                      ? "border border-[var(--color-status-attention)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                      : "border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                  }
-                >
-                  <BusyContent busy={busyAction === "restore"}>
-                    {tokenBudgetBlocked ? "Continue anyway" : "Restore"}
-                  </BusyContent>
-                </button>
+                  onClick={() => void handleAction("restore", tokenBudgetBlocked ? { overrideTokenBudget: true } : undefined)}
+                  title={tokenBudgetBlocked ? "Ignore the token budget for this session and resume work" : undefined}
+                  type="button"
+                ><BusyContent busy={busyAction === "restore"}>{tokenBudgetBlocked ? "Continue anyway" : "Restore"}</BusyContent></button>
               ) : null}
               {canReopen(session) ? (
                 <button
                   aria-busy={busyAction === "reopen" || undefined}
                   aria-label={busyAction === "reopen" ? "Reopening session" : undefined}
-                  type="button"
+                  className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
                   disabled={busyAction !== null}
                   onClick={() => void handleAction("reopen")}
-                  className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
                   title="Restart this closed session in place, keeping its id and history. Its Telegram topic and artifacts stay gone."
-                >
-                  <BusyContent busy={busyAction === "reopen"}>Reopen</BusyContent>
-                </button>
-              ) : null}
-              {canRecover(session) ? (
-                <button
                   type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => actionDialogs.openRecover(session)}
-                  className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                >
-                  Recover
-                </button>
+                ><BusyContent busy={busyAction === "reopen"}>Reopen</BusyContent></button>
               ) : null}
+              {canRecover(session) ? <button type="button" disabled={busyAction !== null} onClick={() => actionDialogs.openRecover(session)} className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50">Recover</button> : null}
             </div>
           ) : null}
           {session.error ? (
@@ -3022,9 +3169,104 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
           {/* Content */}
           <div className="mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start">
-            <div className="order-2 min-w-0 space-y-4 lg:order-1">
+            <div
+              aria-label={fullscreen ? `${activePane === "terminal" ? "Terminal" : activePane} ${session.id}` : undefined}
+              aria-modal={fullscreen || undefined}
+              className={fullscreen ? styles.fullscreenPane : phone ? "order-2 min-w-0 space-y-4 lg:order-1" : "order-2 min-w-0 lg:order-1"}
+              ref={paneRef}
+              role={fullscreen ? "dialog" : undefined}
+              onKeyDown={(event) => {
+                if (!fullscreen || !(event.target instanceof HTMLElement)) return;
+                if (
+                  event.target.closest(".xterm, iframe") ||
+                  event.target.closest('[role="dialog"]') !== event.currentTarget
+                ) return;
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  closeFullscreen();
+                }
+                if (event.key === "Tab") {
+                  const elements = focusableElements(event.currentTarget);
+                  const first = elements[0];
+                  const last = elements.at(-1);
+                  if (event.shiftKey && document.activeElement === first) {
+                    event.preventDefault();
+                    last?.focus();
+                  } else if (!event.shiftKey && document.activeElement === last) {
+                    event.preventDefault();
+                    first?.focus();
+                  }
+                }
+              }}
+            >
+              {!phone ? <div className={styles.paneBar}>
+                {fullscreen ? <span className="font-bold uppercase">{activePane}</span> : (
+                  <Segmented
+                    idPrefix={paneId}
+                    separatePanels
+                    label="Session view"
+                    role="tab"
+                    size="session"
+                    value={activePane}
+                    onChange={setPane}
+                    options={[
+                      { value: "terminal", label: "Terminal", icon: <TerminalIcon /> },
+                      { value: "chat", label: "Chat", icon: <ChatIcon className="size-3.5" /> },
+                      { value: "widgets", label: "Widgets", icon: <WidgetsIcon />, count: snippetPartition.owned.length },
+                      { value: "artifacts", label: "Artifacts", icon: <ArtifactFileIcon className="size-3.5" />, count: genericArtifacts.length },
+                    ]}
+                  />
+                )}
+                <button
+                  aria-label={fullscreen ? "Exit fullscreen" : "Open pane fullscreen"}
+                  className={`${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`}
+                  onClick={() => {
+                    if (fullscreen) closeFullscreen();
+                    else if (activePane === "terminal" && canAttach) syncTerminalFilter(session.id);
+                    else setExpandedPane(activePane);
+                  }}
+                  ref={fullscreen ? exitFullscreenRef : fullscreenButtonRef}
+                  type="button"
+                >
+                  <SessionHeaderIcon><path d={fullscreen ? "M6 6l12 12M18 6 6 18" : "M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"} /></SessionHeaderIcon>
+                </button>
+              </div> : null}
+              <div
+                hidden={phone || activePane !== "terminal"}
+                role="tabpanel"
+                id={segmentedPanelId(paneId, "terminal")}
+                aria-label={fullscreen ? "Terminal" : undefined}
+                aria-labelledby={fullscreen ? undefined : segmentedTabId(paneId, "terminal")}
+                className={styles.terminalPane}
+              >
+                {!phone && canAttach && terminalOpenedFor === terminalIdentity ? (
+                  <DirectTerminal
+                    key={terminalIdentity}
+                    sessionId={session.tmuxSession!}
+                    apiSessionId={session.id}
+                    agent={session.agent}
+                    model={session.model}
+                    activity={session.state}
+                    title={title}
+                    visible={activePane === "terminal" && !sidecarTerminalOpen}
+                    autoFocus={false}
+                    focusRequest={terminalFocus}
+                    overlayContainer={overlayContainer}
+                  />
+                ) : <p className="p-4 text-[var(--color-text-secondary)]">{canAttach ? "Opening terminal" : "Terminal unavailable. Use the session controls above."}</p>}
+              </div>
+              <div
+                hidden={!phone && activePane !== "chat" && activePane !== "widgets"}
+                role={phone || activePane === "widgets" ? undefined : "tabpanel"}
+                id={segmentedPanelId(paneId, "chat")}
+                aria-label={fullscreen ? "Chat" : undefined}
+                aria-labelledby={phone || fullscreen || activePane === "widgets" ? undefined : segmentedTabId(paneId, "chat")}
+                className="space-y-4"
+              >
+              <div hidden={!phone && activePane !== "chat"}>
               {/* Conversation dialog - all agents */}
               <ConversationView
+                visible={phone || activePane === "chat"}
                 entries={conversation?.entries ?? []}
                 messages={conversation?.messages ?? []}
                 durationMs={conversation?.durationMs ?? 0}
@@ -3038,15 +3280,17 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 agent={session.agent}
                 onAnswer={handleAnswer}
               />
-
-              {snippetSessionView && snippetPartition.owned.length > 0 ? (
-                <SnippetsSection
-                  files={snippetPartition.owned}
-                  session={snippetSessionView}
-                  sessionId={session.id}
-                />
-              ) : null}
-
+              </div>
+              <div
+                hidden={phone ? snippetPartition.owned.length === 0 : activePane !== "widgets"}
+                role={phone ? undefined : "tabpanel"}
+                id={segmentedPanelId(paneId, "widgets")}
+                aria-label={fullscreen ? "Widgets" : undefined}
+                aria-labelledby={phone || fullscreen ? undefined : segmentedTabId(paneId, "widgets")}
+              >
+                {snippetSessionView && snippetPartition.owned.length > 0 ? <SnippetsSection files={snippetPartition.owned} session={snippetSessionView} sessionId={session.id} /> : <p className="p-4 text-[var(--color-text-secondary)]">No widgets.</p>}
+              </div>
+              <div hidden={!phone && activePane !== "chat"} className="space-y-4">
               {/* Queued messages */}
               {session.queuedMessages.messages.length > 0 ||
               (session.queuedMessages.pipelineMessages?.length ?? 0) > 0 ? (
@@ -3147,14 +3391,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 <NeedsInputSentCard total={answersSent} />
               ) : session.state === "needs_input" ? (
                 <NeedsInputCard session={session} />
-              ) : null}
-              {askOpen ? (
-                <NeedsInputDialog
-                  session={session}
-                  onAnswered={() => void loadSession()}
-                  onClose={() => setAskOpen(false)}
-                  onSent={setAnswersSent}
-                />
               ) : null}
 
               {/* Message */}
@@ -3313,6 +3549,29 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </section>
               ) : null}
 
+              {session.services.length > 0 ? (
+                <section id="session-services" tabIndex={-1}>
+                  <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+                    Services
+                    <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
+                  </h2>
+                  {session.services.map((service) => (
+                    <div key={`${session.id}-${service.serviceId}`} className="data-row flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] px-2 py-2">
+                      <div><span className="font-mono text-[var(--color-text-primary)]">{service.serviceId}</span><span className="ml-2 text-[var(--color-text-tertiary)]">{service.command}</span></div>
+                      <span className="text-[var(--color-text-secondary)]">{service.state}{typeof service.port === "number" ? ` :${service.port}` : ""}</span>
+                    </div>
+                  ))}
+                </section>
+              ) : null}
+              </div>
+              </div>
+              <div
+                hidden={!phone && activePane !== "artifacts"}
+                role={phone ? undefined : "tabpanel"}
+                id={segmentedPanelId(paneId, "artifacts")}
+                aria-label={fullscreen ? "Artifacts" : undefined}
+                aria-labelledby={phone || fullscreen ? undefined : segmentedTabId(paneId, "artifacts")}
+              >
               {genericArtifacts.length > 0 || session.artifactsTruncated ? (
                 <section>
                   <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
@@ -3470,37 +3729,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </section>
               ) : null}
 
-              {/* Services */}
-              {session.services.length > 0 ? (
-                <section id="session-services">
-                  <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                    Services
-                    <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-                  </h2>
-                  {session.services.map((service) => (
-                    <div
-                      key={`${session.id}-${service.serviceId}`}
-                      className="data-row flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] px-2 py-2"
-                    >
-                      <div>
-                        <span className="font-mono text-[var(--color-text-primary)]">
-                          {service.serviceId}
-                        </span>
-                        <span className="ml-2 text-[var(--color-text-tertiary)]">
-                          {service.command}
-                        </span>
-                      </div>
-                      <span className="text-[var(--color-text-secondary)]">
-                        {service.state}
-                        {typeof service.port === "number" ? ` :${service.port}` : ""}
-                      </span>
-                    </div>
-                  ))}
-                </section>
-              ) : null}
+              {!phone && genericArtifacts.length === 0 && !session.artifactsTruncated ? <p className="p-4 text-[var(--color-text-secondary)]">No artifacts.</p> : null}
+              </div>
             </div>
 
-            <div className="contents lg:order-2 lg:block lg:space-y-4">
+            <div inert={fullscreen || undefined} className="contents lg:order-2 lg:block lg:space-y-4">
               <div className="order-1 min-w-0">
                 <SessionTodo sessionId={session.id} />
               </div>
@@ -3723,90 +3956,23 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     Sidecars
                     <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
                   </h2>
-                  <div className="space-y-2">
-                    {session.sidecars.map((sc) => {
-                      const sidecarOpenUrl = sc.url;
-                      return (
-                        <div
-                          key={sc.name}
-                          className="border-b border-[var(--color-border-subtle)] py-1.5"
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-                              <span
-                                className={`inline-block h-2 w-2 shrink-0 rounded-dot ${sc.alive ? "bg-[var(--color-status-ready)]" : "bg-[var(--color-text-tertiary)]"}`}
-                                data-testid={`sidecar-status-${sc.name}`}
-                              />
-                              <span className="min-w-0 break-all text-[var(--color-text-secondary)]">
-                                {sc.name}
-                              </span>
-                              {sc.ports?.map((port) => (
-                                <span
-                                  key={port.env}
-                                  className="shrink-0 text-[var(--color-text-tertiary)]"
-                                >
-                                  :{port.port}
-                                </span>
-                              ))}
-                              {sc.ageSeconds !== undefined ? (
-                                <span
-                                  className={`shrink-0 ${sc.ageWarn ? "text-[var(--color-status-attention)]" : "text-[var(--color-text-tertiary)]"}`}
-                                  data-testid={`sidecar-age-${sc.name}`}
-                                >
-                                  {formatSidecarAge(sc.ageSeconds)}
-                                </span>
-                              ) : null}
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              {(sc.alive || sc.deadPane) && canAttach ? (
-                                <button
-                                  type="button"
-                                  className="border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]"
-                                  onClick={() => syncTerminalFilter(sc.tmuxSession)}
-                                >
-                                  Terminal
-                                </button>
-                              ) : null}
-                              {sidecarOpenUrl ? (
-                                <a
-                                  className="border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
-                                  href={sidecarOpenUrl}
-                                  rel="noreferrer"
-                                  target="_blank"
-                                >
-                                  Open
-                                </a>
-                              ) : null}
-                              <button
-                                aria-label={`${sc.alive ? "Stop" : "Start"} sidecar ${sc.name}`}
-                                className="inline-flex h-6 w-6 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:cursor-not-allowed disabled:opacity-50"
-                                disabled={
-                                  busyAction === `sidecar:start:${sc.name}` ||
-                                  busyAction === `sidecar:stop:${sc.name}`
-                                }
-                                onClick={() =>
-                                  void handleSidecarAction(sc.name, sc.alive ? "stop" : "start")
-                                }
-                                type="button"
-                              >
-                                {sc.alive ? (
-                                  <StopSquareIcon className="h-3.5 w-3.5" />
-                                ) : (
-                                  <PlayIcon />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <SessionSidecarRows session={session} canAttach={Boolean(canAttach)} busyAction={busyAction} pendingSidecars={pendingSidecars} onTerminal={syncTerminalFilter} onAction={handleSidecarAction} />
                 </section>
               ) : null}
             </div>
           </div>
 
           {/* Logs modal */}
+          <div className="relative z-[100]" ref={setOverlayContainer}>
+          {askOpen ? (
+            <NeedsInputDialog
+              session={session}
+              overlayContainer={overlayContainer}
+              onAnswered={() => void loadSession()}
+              onClose={() => setAskOpen(false)}
+              onSent={setAnswersSent}
+            />
+          ) : null}
           {logsOpen ? (
             <div
               className="fixed inset-0 z-50 flex flex-col bg-[var(--color-bg-base)]"
@@ -3892,7 +4058,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           ) : null}
 
           {/* Terminal modal */}
-          {terminalOpen && canAttach ? (
+          {sidecarTerminalOpen && canAttach ? (
             <TerminalModal
               onClose={() => syncTerminalFilter(null)}
               session={session}
@@ -3919,6 +4085,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               onAction={(action) => void handleOpenPrAction(action)}
               onCancel={() => setOpenPrAction(null)}
               payload={openPrAction.payload}
+            />
+          ) : null}
+          {quotaOverride ? (
+            <QuotaOverrideDialog
+              busy={busyAction === quotaOverride.action}
+              onCancel={() => setQuotaOverride(null)}
+              onConfirm={() => void handleQuotaOverride()}
+              payload={quotaOverride.payload}
+              verb={QUOTA_OVERRIDE_VERBS[quotaOverride.action]}
             />
           ) : null}
           {prCheckUnavailable ? (
@@ -4076,6 +4251,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 : "loading"
             }
           />
+          </div>
         </>
       ) : error ? (
         <>

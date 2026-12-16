@@ -645,6 +645,44 @@ describe("ConversationView", () => {
   });
 });
 
+describe("ConversationView visibility", () => {
+  const tail: TranscriptEntry[] = [{ kind: "message", role: "assistant", text: "tail", timestampMs: 1 }];
+
+  it("defers a pending prepend anchor until nonzero revealed layout", () => {
+    const onLoadOlder = vi.fn();
+    const props = { entries: tail, messages: [], durationMs: 0, startIndex: 100, hasMore: true, hasOlderLoaded: true, isWorking: false, agent: "claude", onAnswer: vi.fn(), onLoadOlder };
+    const view = render(<ConversationView {...props} />);
+    const scroll = screen.getByTestId("conversation-scroll");
+    let height = 1000;
+    Object.defineProperty(scroll, "scrollHeight", { configurable: true, get: () => height });
+    scroll.scrollTop = 20;
+    fireEvent.scroll(scroll);
+    expect(onLoadOlder).toHaveBeenCalledOnce();
+    height = 0;
+    const entries: TranscriptEntry[] = [{ kind: "message", role: "user", text: "older", timestampMs: 0 }, ...tail];
+    view.rerender(<ConversationView {...props} entries={entries} startIndex={99} visible={false} />);
+    expect(scroll.scrollTop).toBe(20);
+    height = 1800;
+    view.rerender(<ConversationView {...props} entries={entries} startIndex={99} visible />);
+    expect(scroll.scrollTop).toBe(820);
+    expect(onLoadOlder).toHaveBeenCalledOnce();
+  });
+
+  it("does not consume a hidden live-tail update before reveal", () => {
+    const props = { entries: tail, messages: [], durationMs: 0, isWorking: true, agent: "claude", onAnswer: vi.fn() };
+    const view = render(<ConversationView {...props} visible={false} />);
+    const scroll = screen.getByTestId("conversation-scroll");
+    const scrollTo = vi.fn();
+    scroll.scrollTo = scrollTo;
+    Object.defineProperty(scroll, "scrollHeight", { value: 800 });
+    const entries: TranscriptEntry[] = [...tail, { kind: "message", role: "assistant", text: "new tail", timestampMs: 2 }];
+    view.rerender(<ConversationView {...props} entries={entries} visible={false} />);
+    expect(scrollTo).not.toHaveBeenCalled();
+    view.rerender(<ConversationView {...props} entries={entries} visible />);
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 800, behavior: "smooth" });
+  });
+});
+
 describe("ConversationView spur-action summary", () => {
   // Pinned to the daemon-built envelope fixture (v2/src/store-actions.ts).
   const prompt = readFileSync(

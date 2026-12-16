@@ -270,6 +270,8 @@ export const TELEGRAM_MESSAGE_EVENT = "telegram:message" as const;
 export const WEBHOOK_RECEIVED_EVENT = "webhook:received" as const;
 /** Callback-data prefix for an agent-offered inline button. */
 export const TELEGRAM_CHOICE_CALLBACK_PREFIX = "spur_choice:" as const;
+/** Lifetime of a plain (not request-bound) inline-button offer: agent `--button`, voice retry. */
+export const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 export const GITHUB_CI_RUN_COMPLETED_EVENT = "github-ci:run.completed" as const;
 export const JIRA_WORK_ITEM_NEW_EVENT = "jira:work_item.new" as const;
 export const SCRIPT_ITEM_NEW_EVENT = "script:item.new" as const;
@@ -368,6 +370,7 @@ interface BaseSourceConfig {
 export interface CronSourceConfig extends BaseSourceConfig {
   type: "cron";
   schedule: string;
+  enabled: boolean;
 }
 
 export interface ScriptSourceConfig extends BaseSourceConfig {
@@ -443,6 +446,7 @@ export interface BacklogConfig {
   query: string;
   intervalMs: number;
   runOnStart: boolean;
+  hideLinkedTasksAfterClose?: boolean;
 }
 
 export interface GitHubCiSourceConfig extends BaseSourceConfig {
@@ -511,7 +515,7 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
-  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
+  /** At most one of interfaceConsent, requestId, menu, voiceRetry binds the choice. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
   /** Declared request id; a click answers question `questionIndex` with `value`. */
   requestId?: string;
@@ -519,6 +523,16 @@ export interface TelegramChoice {
   questionIndex?: number;
   /** Claude menu; a click selects `optionIndex`. */
   menu?: { id: string; optionIndex: number };
+  /**
+   * Telegram voice note whose delivery failed after retries; a click re-runs
+   * it. `stage` "transcription": the original audio already reached the session.
+   */
+  voiceRetry?: {
+    stage: "download" | "transcription";
+    fileId: string;
+    messageId: number;
+    fileSize?: number;
+  };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */
@@ -598,6 +612,8 @@ export interface SidecarConfig {
   mcp?: SidecarMcpConfig;
   /** Overrides sidecarGc.idleTtlMinutes for this sidecar only. */
   idleTtlMinutes?: number;
+  /** Shell command run before Spur signals this sidecar's pane on stop, reap and session teardown. */
+  stopCommand?: string;
 }
 
 export interface SidecarPortConfig {
@@ -1199,6 +1215,8 @@ export interface AppConfig {
     maxRotationsPerEpisode: number;
     // Legacy Claude session-menu visibility; managed selection is always available.
     switchAuth: boolean;
+    // Loopback daemon whose Codex pool this instance leases from.
+    leaseUrl?: string;
   };
   diskRetention: {
     warnFreeGb: number;
@@ -1363,6 +1381,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: source session of the handoff that created this one; set at placeholder write. */
+  handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1490,7 +1510,13 @@ export interface SessionRecord {
     paneLatched: boolean;
   };
   /** One continue ping per account change: key is `generation:effectiveAccountId`, written before the send. */
-  authChangePing?: { key: string; attempts: number; pinged: boolean };
+  authChangePing?: {
+    key: string;
+    attempts: number;
+    pinged: boolean;
+    /** Quota release has not completed its clear; no provider delivery has started. */
+    clearPending?: boolean;
+  };
   serverErrorAt?: string;
   serverErrorReactivationAttempts?: number;
   todoNudge?: { fingerprint: string; attempts: number };
@@ -1621,6 +1647,7 @@ export interface SessionView extends Omit<
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1632,8 +1659,10 @@ export interface SessionView extends Omit<
   | "errorSource"
   | "terminalSlotsCaptured"
   | "snapshotNudge"
+  | "authChangePing"
   | "pipeline"
 > {
+  authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
   spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
@@ -1701,6 +1730,7 @@ export type DashboardOmittedField =
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1709,9 +1739,11 @@ export type DashboardOmittedField =
   | "preflightTokenUsage"
   | "errorSource"
   | "terminalSlotsCaptured"
-  | "snapshotNudge";
+  | "snapshotNudge"
+  | "authChangePing";
 
 export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmittedField> {
+  authChangePing?: SessionView["authChangePing"];
   spawnIntent?: SessionView["spawnIntent"];
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
@@ -1738,6 +1770,10 @@ export type SidecarStopReport =
   | { outcome: "nothing-to-stop" };
 
 export type SidecarStopView = SessionView & { sidecarStop: SidecarStopReport };
+
+export type SidecarStartView = SessionView & {
+  configRejected?: { path: string; error: string };
+};
 
 // Dropped from the list projection because they are the byte-heavy or
 // filesystem-walk-backed fields: `artifacts`/`artifactsTruncated` require a
@@ -1824,6 +1860,8 @@ export interface SpawnSessionRequest {
   claudeAccountId?: string;
   subscriptions?: SubscribeSessionStatesRequest[];
   idempotencyKey?: string;
+  /** Human override: start on an account in quota cooldown and clear that cooldown. Never persisted. */
+  forceQuota?: boolean;
 }
 
 export interface SpawnSessionResponse extends SessionView {
@@ -1838,7 +1876,7 @@ export interface DurableSpawnReceipt {
 export interface DurableSpawnIntent {
   version: 1;
   phase: "queued" | "workspace_ready" | "launching" | "submitted";
-  request: Omit<SpawnSessionRequest, "attachments" | "configPath">;
+  request: Omit<SpawnSessionRequest, "attachments" | "configPath" | "forceQuota">;
   mode?: { name: string; skill: string };
   defaultBranch: string;
   preflightBatchId: string;
@@ -1882,6 +1920,8 @@ export interface SendMessageRequest {
   attachments?: SendMessageAttachment[];
   queue?: boolean;
   interrupt?: boolean;
+  /** Human override: clear the session usage limit before delivery. */
+  forceQuota?: boolean;
 }
 
 export interface TelegramBotIdentity {
@@ -2185,6 +2225,8 @@ export interface RestoreSessionRequest {
   restart?: boolean;
   force?: boolean;
   overrideTokenBudget?: boolean;
+  /** Human override: bind on an account in quota cooldown and clear that cooldown. */
+  forceQuota?: boolean;
 }
 
 export interface OpenPrActionRequiredPayload {
@@ -2223,6 +2265,22 @@ export interface IdempotencyKeyConflictPayload {
   error: string;
 }
 
+/** 409: every candidate account of the provider is in quota cooldown. */
+export interface AccountCooldownPayload {
+  code: "account_cooldown";
+  error: string;
+  provider: "claude" | "codex" | null;
+  cooldownUntil: string | null;
+}
+
+/** 409: the session is latched on a usage limit. */
+export interface SessionRateLimitedPayload {
+  code: "session_rate_limited";
+  error: string;
+  sessionId: string;
+  resetAt: string | null;
+}
+
 export interface RespawnSessionRequest {
   prompt?: string;
   attachments?: SendMessageAttachment[];
@@ -2232,6 +2290,8 @@ export interface RespawnSessionRequest {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort | null;
+  /** Human override: start on an account in quota cooldown and clear that cooldown. */
+  forceQuota?: boolean;
 }
 
 export interface HandoffSessionRequest {
@@ -2345,6 +2405,7 @@ export interface CronTriggerView {
 export interface CronSourceView {
   sourceId: string;
   schedule: string;
+  enabled: boolean;
   runOnStart: boolean;
   disk: CronDiskState;
   recentTicks: string[];
@@ -2374,14 +2435,16 @@ export interface CronJobEditUpdate {
   revision: string;
   schedule: string;
   blocks: CronJobEditBlock[];
+  enabled?: boolean;
 }
 
 export interface CronJobEditDraft extends CronJobEditUpdate {
   projectId: string;
   sourceId: string;
-  triggerId: string;
+  triggerId?: string;
   ownerPath: string;
   sourceTriggerIds: string[];
+  enabled: boolean;
 }
 
 export interface CronJobEditResult extends CronJobEditDraft {

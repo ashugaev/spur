@@ -108,6 +108,7 @@ export interface CronTriggerView {
 export interface CronSourceView {
   sourceId: string;
   schedule: string;
+  enabled: boolean;
   runOnStart: boolean;
   disk: CronDiskState;
   recentTicks: string[];
@@ -211,14 +212,16 @@ export interface CronJobEditUpdate {
   revision: string;
   schedule: string;
   blocks: CronJobEditBlock[];
+  enabled?: boolean;
 }
 
 export interface CronJobEditDraft extends CronJobEditUpdate {
   projectId: string;
   sourceId: string;
-  triggerId: string;
+  triggerId?: string;
   ownerPath: string;
   sourceTriggerIds: string[];
+  enabled: boolean;
 }
 
 export interface CronJobEditResult extends CronJobEditDraft {
@@ -655,6 +658,45 @@ export function isSessionNotRestorablePayload(
     Array.isArray(availableActions) &&
     availableActions.every((item) => item === "force_kill" || item === "respawn")
   );
+}
+
+/** 409 from spawn, restore, reopen, respawn: every candidate account is in quota cooldown. */
+export interface AccountCooldownPayload {
+  code: "account_cooldown";
+  error: string;
+  provider: "claude" | "codex" | null;
+  cooldownUntil: string | null;
+}
+
+/** 409 from send: the session is latched on a usage limit. */
+export interface SessionRateLimitedPayload {
+  code: "session_rate_limited";
+  error: string;
+  sessionId: string;
+  resetAt: string | null;
+}
+
+export type QuotaBlockedPayload = AccountCooldownPayload | SessionRateLimitedPayload;
+
+export function isQuotaBlockedPayload(value: unknown): value is QuotaBlockedPayload {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record["error"] !== "string") return false;
+  if (record["code"] === "account_cooldown") {
+    return record["cooldownUntil"] === null || typeof record["cooldownUntil"] === "string";
+  }
+  return (
+    record["code"] === "session_rate_limited" &&
+    typeof record["sessionId"] === "string" &&
+    (record["resetAt"] === null || typeof record["resetAt"] === "string")
+  );
+}
+
+/** The instant a quota-blocked payload names: cooldown end or session reset, when known. */
+export function quotaBlockedUntil(payload: QuotaBlockedPayload): string | null {
+  return payload.code === "account_cooldown" ? payload.cooldownUntil : payload.resetAt;
 }
 
 export interface SessionDeskMember {

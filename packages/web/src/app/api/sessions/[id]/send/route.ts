@@ -11,6 +11,7 @@ interface SendBody {
   attachments?: Array<{ name: string; data: string }>;
   queue?: boolean;
   interrupt?: boolean;
+  forceQuota?: boolean;
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
@@ -29,6 +30,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
         attachments: body.attachments,
         ...(body.queue !== undefined ? { queue: body.queue } : {}),
         ...(body.interrupt !== undefined ? { interrupt: body.interrupt } : {}),
+        ...(body.forceQuota === true ? { forceQuota: true } : {}),
       }),
     );
     return NextResponse.json(await readResponsePayload(response), { status: response.status });

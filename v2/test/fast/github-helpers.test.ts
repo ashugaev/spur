@@ -53,6 +53,7 @@ const {
 const {
   _resetGitHubReviewBatchForTests,
   collectGitHubSignalsBatch,
+  stageGitHubSignalsBatch,
   resolveBoundPrSummary,
   hasActiveChecks,
   checksFromPrNode,
@@ -224,6 +225,55 @@ function sourceSession(worktreePath: string): SessionRecord {
     createdAt: "2026-03-18T10:00:00.000Z",
     updatedAt: "2026-03-18T10:00:00.000Z",
   };
+}
+
+// A PR whose reviews connection has an older page (a cursor to persist) and one comment
+// the session wrote itself (an ignored-feedback key to persist).
+function reviewPaginationPrNode(
+  id: string,
+  number: number,
+  hasPreviousPage: boolean,
+  ownerSessionId: string | null = "api-1",
+): Record<string, unknown> {
+  return {
+    id,
+    number,
+    title: "Paged",
+    url: `https://github.com/acme/api/pull/${number}`,
+    reviewDecision: null,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    isDraft: false,
+    state: "OPEN",
+    commits: { nodes: [] },
+    reviewThreads: { nodes: [] },
+    reviews: { nodes: [], pageInfo: { hasPreviousPage, startCursor: "cursor-0" } },
+    comments: {
+      nodes:
+        ownerSessionId === null
+          ? []
+          : [
+              {
+                databaseId: number,
+                body: `x\nWritten by Spur · ${ownerSessionId}`,
+                author: { login: "me" },
+              },
+            ],
+    },
+  };
+}
+
+function reviewPaginationPage(index: number): string {
+  return JSON.stringify({
+    data: {
+      s0: {
+        reviews: {
+          nodes: [],
+          pageInfo: { hasPreviousPage: true, startCursor: `cursor-${index}` },
+        },
+      },
+    },
+  });
 }
 
 function reviewBatchEnvelope(
@@ -1749,7 +1799,7 @@ describe("GitHub review batching", () => {
     { name: "missing push destination", head: "acme/api", pushUrl: null, owns: false },
     { name: "push targets another branch", head: "acme/api", pushUrl: null, owns: false },
     { name: "custom fetch map", head: "acme/api", pushUrl: null, owns: false },
-    { name: "past explicit push without upstream", head: "acme/api", pushUrl: null, owns: false },
+    { name: "no push evidence without upstream", head: "acme/api", pushUrl: null, owns: false },
     {
       name: "case-insensitive repository",
       head: "ACME/API",
@@ -2451,6 +2501,133 @@ describe("GitHub review batching", () => {
     expect(collected.collected.snapshot.has("review:1011")).toBe(true);
     expect(readGitHubReviewPagination(dataDir, "api", "pr-watch")).toEqual(new Map());
   });
+
+  it("commits review cursors and ignored feedback on the provider path", async () => {
+    const dataDir = await makeDataDir();
+    ghMock.mockResolvedValueOnce(
+      JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+    );
+    for (let index = 1; index <= 10; index += 1) {
+      ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
+    }
+
+    const collected = await githubReviewProvider.collectSignals(
+      sourceSession("/tmp/api-1"),
+      dataDir,
+      "api",
+      "pr-watch",
+    );
+
+    expect(collected).not.toBeNull();
+    expect(readGitHubReviewPagination(dataDir, "api", "pr-watch").size).toBe(1);
+    expect(readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size).toBe(1);
+  });
+
+  // Main wrote the cursors before any ignored key and caught an ignored write per session
+  // (that session's result became an error); a failed cursor write failed the whole poll.
+  // A file where the project directory belongs: the commit-time cursor write throws.
+  const blockCursorDir = async (dataDir: string): Promise<void> => {
+    const root = join(dataDir, "source-state", "github-review-pagination");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "api"), "");
+  };
+  // A directory where one session's ignored file belongs, made after staging: only that
+  // session's commit-time write throws.
+  const blockIgnoredFile = async (dataDir: string, sessionId: string): Promise<void> => {
+    await mkdir(
+      join(
+        dataDir,
+        "source-state",
+        "github-ignored-feedback",
+        "api",
+        "pr-watch",
+        `${sessionId}.json`,
+      ),
+      { recursive: true },
+    );
+  };
+
+  it.each([
+    {
+      name: "the ignored write of api-1, api-2 still lands",
+      blockCursor: false,
+      blockIgnored: "api-1",
+      throws: false,
+      statuses: { "api-1": "error", "api-2": "ok" },
+      cursors: 1,
+      ignored: { "api-1": 0, "api-2": 1 },
+    },
+    {
+      name: "the ignored write of api-2, api-1 already landed",
+      blockCursor: false,
+      blockIgnored: "api-2",
+      throws: false,
+      statuses: { "api-1": "ok", "api-2": "error" },
+      cursors: 1,
+      ignored: { "api-1": 1, "api-2": 0 },
+    },
+    {
+      name: "the cursor write",
+      blockCursor: true,
+      blockIgnored: null,
+      throws: true,
+      statuses: { "api-1": "ok", "api-2": "ok" },
+      cursors: 0,
+      ignored: { "api-1": 0, "api-2": 0 },
+    },
+  ])(
+    "commit isolates a failed write alone: $name",
+    async ({ blockCursor, blockIgnored, throws, statuses, cursors, ignored }) => {
+      const dataDir = await makeDataDir();
+      if (blockCursor) await blockCursorDir(dataDir);
+      ghMock.mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            r: {
+              a0: reviewPaginationPrNode("PR_42", 42, true, "api-1"),
+              a1: reviewPaginationPrNode("PR_43", 43, false, "api-2"),
+            },
+          },
+        }),
+      );
+      for (let index = 1; index <= 10; index += 1) {
+        ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
+      }
+      const second: SessionRecord = {
+        ...sourceSession("/tmp/api-2"),
+        id: "api-2",
+        workspaceId: "api-2",
+        tmuxSession: "api-2",
+        pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+      };
+
+      const { results, commit } = await stageGitHubSignalsBatch(
+        [sourceSession("/tmp/api-1"), second],
+        dataDir,
+        "api",
+        "pr-watch",
+      );
+      if (blockIgnored) await blockIgnoredFile(dataDir, blockIgnored);
+      if (throws) expect(commit).toThrow();
+      else expect(commit).not.toThrow();
+
+      expect(Object.fromEntries([...results].map(([id, result]) => [id, result.status]))).toEqual(
+        statuses,
+      );
+      expect(readGitHubReviewPagination(dataDir, "api", "pr-watch").size).toBe(cursors);
+      // The blocked session's file is a directory: it cannot be read, nothing was written.
+      expect({
+        "api-1":
+          blockIgnored === "api-1"
+            ? 0
+            : readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
+        "api-2":
+          blockIgnored === "api-2"
+            ? 0
+            : readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-2", 43).size,
+      }).toEqual(ignored);
+    },
+  );
 
   it("surfaces every new same-thread comment returned between polls", async () => {
     const dataDir = await makeDataDir();
@@ -3586,6 +3763,234 @@ describe("github source rearm", () => {
       expect(
         readGitHubMergeConflictRestoreReplay(dataDir, "api", "pr-watch", "api-1"),
       ).toBeUndefined();
+    } finally {
+      controller.abort();
+      handle.stop();
+    }
+  });
+
+  function queuePaginatedGroup(envelope: string, pages: number, onLastPage?: () => void): void {
+    ghMock.mockResolvedValueOnce(envelope);
+    for (let index = 1; index < pages; index += 1) {
+      ghMock.mockResolvedValueOnce(reviewPaginationPage(index));
+    }
+    ghMock.mockImplementationOnce(async () => {
+      onLastPage?.();
+      return reviewPaginationPage(pages);
+    });
+  }
+
+  const pushUrl = "git@github.com:acme/api.git";
+
+  type AbortRow = {
+    name: string;
+    persisted: { cursors: number; ignored: number };
+    sessions?: (worktreePath: string) => SessionRecord[];
+    arrange: (controller: AbortController) => void;
+  };
+
+  it.each<AbortRow>([
+    {
+      name: "does not abort",
+      persisted: { cursors: 1, ignored: 1 },
+      arrange: () => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+        );
+      },
+    },
+    {
+      name: "aborts before the cursor write",
+      persisted: { cursors: 0, ignored: 0 },
+      arrange: (controller: AbortController) => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+          () => controller.abort(),
+        );
+      },
+    },
+    {
+      name: "aborts after the cursor write, reading the push url",
+      persisted: { cursors: 0, ignored: 0 },
+      arrange: (controller: AbortController) => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+        );
+        readBranchPushUrlMock.mockImplementationOnce(async () => {
+          controller.abort();
+          return pushUrl;
+        });
+      },
+    },
+    {
+      name: "aborts during a second repo group",
+      persisted: { cursors: 0, ignored: 0 },
+      sessions: (worktreePath: string): SessionRecord[] => [
+        sourceSession(worktreePath),
+        {
+          ...sourceSession(worktreePath),
+          id: "web-1",
+          workspaceId: "web-1",
+          tmuxSession: "web-1",
+          pr: { number: 7, repo: "acme/web", url: "https://github.com/acme/web/pull/7" },
+        },
+      ],
+      arrange: (controller: AbortController) => {
+        queuePaginatedGroup(
+          JSON.stringify({ data: { r: { a0: reviewPaginationPrNode("PR_42", 42, true) } } }),
+          10,
+        );
+        ghMock.mockImplementationOnce(async () => {
+          controller.abort();
+          return JSON.stringify({
+            data: { r: { a0: reviewPaginationPrNode("PR_7", 7, false, null) } },
+          });
+        });
+      },
+    },
+    {
+      name: "aborts after an ignored-feedback write, reading a later session's push url",
+      persisted: { cursors: 0, ignored: 0 },
+      sessions: (worktreePath: string): SessionRecord[] => [
+        sourceSession(worktreePath),
+        {
+          ...sourceSession(worktreePath),
+          id: "api-2",
+          workspaceId: "api-2",
+          tmuxSession: "api-2",
+          worktreePath: `${worktreePath}-2`,
+          pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+        },
+      ],
+      arrange: (controller: AbortController) => {
+        ghMock.mockResolvedValueOnce(
+          JSON.stringify({
+            data: {
+              r: {
+                a0: reviewPaginationPrNode("PR_42", 42, false),
+                a1: reviewPaginationPrNode("PR_43", 43, false, null),
+              },
+            },
+          }),
+        );
+        readBranchPushUrlMock.mockImplementation(async (path: string) => {
+          if (path.endsWith("-2")) controller.abort();
+          return pushUrl;
+        });
+      },
+    },
+  ])(
+    "persists and emits nothing when the poll $name",
+    async ({ persisted, arrange, sessions: sessionsFor }) => {
+      const { dataDir, worktreePath } = await createRuntimeState();
+      const sessions = sessionsFor?.(worktreePath) ?? [sourceSession(worktreePath)];
+      for (const session of sessions) {
+        await mkdir(session.worktreePath, { recursive: true });
+        writeSession(dataDir, session);
+      }
+      const controller = new AbortController();
+      arrange(controller);
+
+      const events: Array<{ name: string; data?: unknown }> = [];
+      const handle = await githubSourceModule.start({
+        sourceId: "pr-watch",
+        projectId: "api",
+        dataDir,
+        config: { type: "github", intervalMs: 60_000, runOnStart: false, emitExisting: false },
+        emit(name, data) {
+          events.push({ name, data });
+        },
+        signal: controller.signal,
+        logger: {},
+        resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+      });
+
+      try {
+        expect({
+          cursors: readGitHubReviewPagination(dataDir, "api", "pr-watch").size,
+          ignored: readIgnoredGitHubFeedback(dataDir, "api", "pr-watch", "api-1", 42).size,
+        }).toEqual(persisted);
+        if (controller.signal.aborted) expect(events).toEqual([]);
+      } finally {
+        controller.abort();
+        handle.stop();
+        readBranchPushUrlMock.mockReset().mockResolvedValue(pushUrl);
+      }
+    },
+  );
+
+  it("keeps polling when one session's ignored-feedback write fails", async () => {
+    const { dataDir, worktreePath } = await createRuntimeState();
+    const second: SessionRecord = {
+      ...sourceSession(`${worktreePath}-2`),
+      id: "api-2",
+      workspaceId: "api-2",
+      tmuxSession: "api-2",
+      pr: { number: 43, repo: "acme/api", url: "https://github.com/acme/api/pull/43" },
+    };
+    await mkdir(second.worktreePath, { recursive: true });
+    writeSession(dataDir, sourceSession(worktreePath));
+    writeSession(dataDir, second);
+    requestGitHubMergeConflictRestoreReplay(dataDir, "api", "pr-watch", "api-2");
+    // api-1's ignored key cannot be written: a file sits where the project directory belongs.
+    const ignoredRoot = join(dataDir, "source-state", "github-ignored-feedback");
+    await mkdir(ignoredRoot, { recursive: true });
+    await writeFile(join(ignoredRoot, "api"), "");
+    // Session listing order is unspecified: answer each alias by the PR number it asks for.
+    ghMock.mockImplementation(async (_cwd: string, ...args: string[]) => {
+      if (args[0] === "search") return "[]";
+      const r: Record<string, unknown> = {};
+      for (const arg of args) {
+        const asked = /^n(\d+)=(\d+)$/.exec(arg);
+        if (!asked) continue;
+        r[`a${asked[1]}`] =
+          asked[2] === "42"
+            ? reviewPaginationPrNode("PR_42", 42, false)
+            : {
+                ...reviewPaginationPrNode("PR_43", 43, false, null),
+                headRefName: "feature/test",
+                headRepository: { nameWithOwner: "acme/api" },
+                mergeable: "CONFLICTING",
+                mergeStateStatus: "DIRTY",
+              };
+      }
+      return JSON.stringify({ data: { r } });
+    });
+
+    const events: Array<{ name: string; data?: unknown }> = [];
+    const warnings: string[] = [];
+    const controller = new AbortController();
+    const handle = await githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir,
+      config: {
+        type: "github",
+        intervalMs: 60_000,
+        runOnStart: false,
+        emitExisting: false,
+        query: "repo:acme/api",
+      },
+      emit(name, data) {
+        events.push({ name, data });
+      },
+      signal: controller.signal,
+      logger: { warn: (message: string) => warnings.push(message) },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+
+    try {
+      expect(events).toEqual([
+        expect.objectContaining({
+          name: "github:merge_conflict",
+          data: expect.objectContaining({ sessionId: "api-2", prNumber: 43 }),
+        }),
+      ]);
+      expect(ghMock.mock.calls.some((call) => call[1] === "search")).toBe(true);
+      expect(warnings.some((message) => message.includes("api-1"))).toBe(true);
     } finally {
       controller.abort();
       handle.stop();

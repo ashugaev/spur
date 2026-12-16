@@ -463,7 +463,7 @@ const sessionIndexCache = new Map<string, CachedSessionIndex>();
 const EMPTY_INDEX: Readonly<Record<string, string>> = Object.freeze({});
 
 /** Cap on pending inline-button choices kept per Telegram source. */
-const MAX_TELEGRAM_CHOICES = 200;
+const MAX_TELEGRAM_CHOICES = 1000;
 
 /** Cap on bot-message owners kept per Telegram source; oldest evicted first. */
 const MAX_TELEGRAM_MESSAGES = 1000;
@@ -562,9 +562,19 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   const choice = value as Partial<TelegramChoice>;
   const purpose = (value as Record<string, unknown>).interfaceConsent;
   const menu = (value as Record<string, unknown>).menu;
-  const bindings = [purpose, choice.requestId, menu].filter((entry) => entry !== undefined);
+  const voice = (value as Record<string, unknown>).voiceRetry;
+  const bindings = [purpose, choice.requestId, menu, voice].filter((entry) => entry !== undefined);
   return (
     bindings.length <= 1 &&
+    (voice === undefined ||
+      (isRecord(voice) &&
+        (voice.stage === "download" || voice.stage === "transcription") &&
+        typeof voice.fileId === "string" &&
+        voice.fileId.length > 0 &&
+        typeof voice.messageId === "number" &&
+        Number.isSafeInteger(voice.messageId) &&
+        (voice.fileSize === undefined ||
+          (typeof voice.fileSize === "number" && Number.isSafeInteger(voice.fileSize))))) &&
     (choice.requestId === undefined
       ? choice.questionIndex === undefined
       : typeof choice.requestId === "string" &&
@@ -1339,12 +1349,19 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "slots",
       "selfDestruct",
       "bootstrap",
+      "authAccountId",
       "claudeAccountId",
       "subscriptions",
     ],
     "request",
   );
   durableCheck(request["project"] === session.project, "request project");
+  durableCheck(
+    request["authAccountId"] === undefined ||
+      request["authAccountId"] === null ||
+      durableString(request["authAccountId"]),
+    "request authAccountId",
+  );
   for (const key of [
     "model",
     "mode",
@@ -1601,6 +1618,11 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     receipt.movedTodoItems >= 0
       ? { handoffIdempotency: receipt }
       : {};
+  const handoffSourceId =
+    typeof normalizedSession.handoffSourceId === "string" &&
+    normalizedSession.handoffSourceId.length > 0
+      ? { handoffSourceId: normalizedSession.handoffSourceId }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
@@ -1665,6 +1687,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     project: normalizedSession.project,
     ...triggerBirth,
     ...handoffIdempotency,
+    ...handoffSourceId,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself
@@ -2016,28 +2039,35 @@ export function readArchivedSession(dataDir: string, sessionId: string): Session
   return null;
 }
 
-// Archived records whose (project, id) pass `include`, uncached. The predicate runs before the
-// file is parsed, so callers pay only for the sessions they want. Invalid files are skipped.
+// Scope projects before listing directories and apply the predicate before reading records.
 export function listArchivedSessions(
   dataDir: string,
   include: (projectId: string, sessionId: string) => boolean,
+  projects?: ReadonlySet<string>,
 ): SessionRecord[] {
   const root = join(dataDir, "sessions-archive");
-  if (!existsSync(root)) return [];
   const sessions: SessionRecord[] = [];
-  for (const projectEntry of readdirSync(root, { withFileTypes: true })) {
+  const visited = new Set<string>();
+  const visitedDirs = new Set<string>();
+  for (const projectEntry of readUnlessVanished(() => readdirSync(root, { withFileTypes: true })) ??
+    []) {
     if (!projectEntry.isDirectory()) continue;
+    if (projects && !projects.has(projectEntry.name)) continue;
     const projectDir = join(root, projectEntry.name);
-    for (const fileName of readdirSync(projectDir)) {
-      if (!fileName.endsWith(".json")) continue;
+    visitedDirs.add(projectDir);
+    for (const fileName of listSessionDirJsonNames(projectDir)) {
+      const filePath = join(projectDir, fileName);
+      visited.add(filePath);
       if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
       try {
-        sessions.push(readSessionFile(join(projectDir, fileName)));
+        sessions.push(readSessionFileCached(filePath));
       } catch (error) {
-        if (!(error instanceof InvalidSessionMetadataError)) throw error;
+        if (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error)) throw error;
       }
     }
   }
+  pruneStaleSessionFileCacheEntries(root, visited);
+  pruneStaleSessionDirListingEntries(root, visitedDirs);
   return sessions;
 }
 
@@ -2057,16 +2087,34 @@ export function listArchivedSessions(
 export function archiveSessions(
   dataDir: string,
   members: readonly Pick<SessionRecord, "id" | "project">[],
+  resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
 ): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
   const archiveDir = join(dataDir, "sessions-archive");
   const archivedIds: string[] = [];
   const retainedAnchorIds: string[] = [];
-  const memberIds = new Set(members.map((member) => member.id));
+  const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
+  const current = listSessions(dataDir);
   const heldAnchorIds = new Set(
-    listSessions(dataDir)
-      .filter((record) => !memberIds.has(record.id))
-      .map(workspaceIdOf),
+    current.filter((record) => !memberProjects.has(record.id)).map(workspaceIdOf),
   );
+  if (resolveSlots) {
+    // Resolve before renaming so siblings can still read legacy anchors.
+    for (const record of current) {
+      if (
+        memberProjects.get(record.id) !== record.project ||
+        heldAnchorIds.has(record.id) ||
+        record.status !== "stopped" ||
+        !record.launchCommand.trim()
+      )
+        continue;
+      const snapshot = resolveSlots(record);
+      if (!snapshot) continue;
+      const captured = { ...record, terminalSlotsCaptured: true };
+      if (snapshot.slots) captured.slots = snapshot.slots;
+      else delete captured.slots;
+      writeJsonFile(sessionFilePath(dataDir, record.project, record.id), captured);
+    }
+  }
   for (const member of members) {
     if (heldAnchorIds.has(member.id)) {
       retainedAnchorIds.push(member.id);
@@ -3232,9 +3280,18 @@ export function readTelegramChoices(
   );
 }
 
+function isRequestBoundChoice(choice: TelegramChoice): boolean {
+  return (
+    choice.interfaceConsent !== undefined ||
+    choice.requestId !== undefined ||
+    choice.menu !== undefined
+  );
+}
+
 /**
  * Evicts whole offers, oldest first: half an offer would leave live buttons
- * beside dead ones in the same Telegram message.
+ * beside dead ones in the same Telegram message. Plain agent offers go first;
+ * request-bound offers only once no plain offer remains. The newest offer stays.
  */
 function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   if (choices.length <= MAX_TELEGRAM_CHOICES) return choices;
@@ -3242,15 +3299,17 @@ function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   for (const choice of choices) {
     sizes.set(choice.offerId, (sizes.get(choice.offerId) ?? 0) + 1);
   }
+  const newest = choices[choices.length - 1]?.offerId;
   const evicted = new Set<string>();
   let remaining = choices.length;
-  for (const choice of choices) {
-    if (remaining <= MAX_TELEGRAM_CHOICES) break;
-    if (evicted.has(choice.offerId)) continue;
-    // Never evict the newest offer: it is the one the user is looking at.
-    if (sizes.size - evicted.size === 1) break;
-    evicted.add(choice.offerId);
-    remaining -= sizes.get(choice.offerId) ?? 0;
+  for (const requestBound of [false, true]) {
+    for (const choice of choices) {
+      if (remaining <= MAX_TELEGRAM_CHOICES) break;
+      if (evicted.has(choice.offerId) || choice.offerId === newest) continue;
+      if (isRequestBoundChoice(choice) !== requestBound) continue;
+      evicted.add(choice.offerId);
+      remaining -= sizes.get(choice.offerId) ?? 0;
+    }
   }
   return choices.filter((choice) => !evicted.has(choice.offerId));
 }
@@ -3267,34 +3326,34 @@ function writeTelegramChoices(
 }
 
 /**
- * Records one offer for a session in a chat, retiring that session's previous
- * offer there. Empty `choices` retires without recording: two live questions
- * would let a click answer the wrong one, since the reply carries the value
- * alone. `keepInterfaceConsent` spares request-bound choices (interface approval,
- * declared question, Claude menu): their click is bound to that request, not to
- * the latest question.
+ * Appends one offer (the choices of one Telegram message). Earlier offers stay
+ * clickable; a click spends only its own offer.
  */
 export function writeTelegramOffer(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  offer: {
-    sessionId: string;
-    chatId: number;
-    choices: TelegramChoice[];
-    keepInterfaceConsent: boolean;
-  },
+  choices: TelegramChoice[],
 ): void {
-  const kept = readTelegramChoices(dataDir, projectId, sourceId).filter(
-    (choice) =>
-      choice.sessionId !== offer.sessionId ||
-      choice.chatId !== offer.chatId ||
-      (offer.keepInterfaceConsent &&
-        (choice.interfaceConsent !== undefined ||
-          choice.requestId !== undefined ||
-          choice.menu !== undefined)),
+  writeTelegramChoices(dataDir, projectId, sourceId, [
+    ...readTelegramChoices(dataDir, projectId, sourceId),
+    ...choices,
+  ]);
+}
+
+/** Retires every choice of one session in one chat, request-bound included. */
+export function retireTelegramSessionChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  chatId: number,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) => choice.sessionId !== sessionId || choice.chatId !== chatId,
   );
-  writeTelegramChoices(dataDir, projectId, sourceId, [...kept, ...offer.choices]);
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }
 
 /**

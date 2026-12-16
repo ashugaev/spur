@@ -123,7 +123,7 @@ describe("session header", () => {
     fireEvent.click(rename);
     expect(onRename).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
+    fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
     expect(screen.getByRole("menuitem", { name: "Handoff to another agent" })).toBeDisabled();
     expect(screen.getByRole("menuitem", { name: "Logs" })).toBeEnabled();
   });
@@ -132,24 +132,23 @@ describe("session header", () => {
     vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue({
       length: 1,
     } as DOMRectList);
-    const onRename = vi.fn();
     const onKill = vi.fn(asyncNoop);
-    renderHeader(undefined, { onRename, onKill });
-    const trigger = screen.getByRole("button", { name: "More session actions" });
+    renderHeader(undefined, { onKill });
+    const trigger = screen.getByRole("button", { name: "Agent actions" });
     fireEvent.keyDown(trigger, { key: "K", shiftKey: true });
     expect(onKill).not.toHaveBeenCalled();
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    const rename = screen.getByRole("menuitem", { name: "Rename" });
-    expect(rename).toHaveFocus();
-    fireEvent.keyDown(rename, { key: "ArrowDown" });
     const handoff = screen.getByRole("menuitem", { name: "Handoff to another agent" });
     expect(handoff).toHaveFocus();
-    fireEvent.keyDown(handoff, { key: "Escape" });
+    fireEvent.keyDown(handoff, { key: "ArrowDown" });
+    const restart = screen.getByRole("menuitem", { name: "Restart session" });
+    expect(restart).toHaveFocus();
+    fireEvent.keyDown(restart, { key: "Escape" });
     expect(trigger).toHaveFocus();
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Rename" }), { key: "r" });
-    expect(onRename).toHaveBeenCalledOnce();
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Handoff to another agent" }), { key: "K", shiftKey: true });
+    expect(onKill).toHaveBeenCalledOnce();
   });
 
   it("ensures the selected member survives narrow width and retains every overflow link", () => {
@@ -200,7 +199,7 @@ describe("session header", () => {
       }),
     );
     const desk = screen.getByRole("navigation", { name: "Desk" });
-    expect(within(desk).getByRole("link", { name: "claude demo-a1" })).toHaveAttribute(
+    expect(within(desk).getByLabelText("claude demo-a1").closest('[aria-current="page"]')).toHaveAttribute(
       "aria-current",
       "page",
     );
@@ -222,13 +221,13 @@ describe("session header", () => {
     renderHeader(sessionFixture({ status: "killed", state: "killed", runtimeAlive: false }), {
       activity: "closed",
     });
-    expect(screen.getByRole("link", { name: "claude demo-a1" })).toHaveAttribute(
+    expect(screen.getByLabelText("claude demo-a1").closest('[aria-current="page"]')).toHaveAttribute(
       "aria-current",
       "page",
     );
     expect(screen.getByRole("banner")).toHaveTextContent("closed");
-    fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
-    expect(screen.getByRole("menuitem", { name: "Edit & Respawn" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Edit and respawn" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
     expect(screen.queryByRole("menuitem", { name: "Kill" })).not.toBeInTheDocument();
   });
 
@@ -319,9 +318,90 @@ describe("session header", () => {
     act(() => link.focus());
     await act(async () => vi.advanceTimersByTimeAsync(400));
     const request = fetch.mock.calls[0][1];
-    act(() => screen.getByRole("link", { name: "claude demo-a1" }).focus());
+    act(() => screen.getByRole("button", { name: "Agent actions" }).focus());
     expect(request?.signal?.aborted).toBe(true);
     await act(async () => resolveResponse(new Response(JSON.stringify({ prompt: "Old preview" }))));
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("places native Terminal and state actions inside the tint and deduplicates the agent menu", () => {
+    const onTerminal = vi.fn();
+    const onPause = vi.fn(asyncNoop);
+    renderHeader(undefined, { terminalEligible: true, onTerminal, onPause });
+    const strip = screen.getByRole("status").closest("[data-session-strip]")!;
+    fireEvent.click(within(strip as HTMLElement).getByRole("button", { name: "Terminal" }));
+    expect(onTerminal).toHaveBeenCalledOnce();
+    fireEvent.click(within(strip as HTMLElement).getByRole("button", { name: "Pause" }));
+    expect(onPause).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Pause" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Rename" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Restart session" })).toBeEnabled();
+  });
+
+  it("keeps pending recovery visible and disabled through lifecycle projection", () => {
+    renderHeader(sessionFixture({ lifecyclePending: "restore", runtimeAlive: false }), {
+      busyAction: "restore",
+      onRestore: asyncNoop,
+    });
+    expect(screen.getByRole("button", { name: "Restoring session" })).toBeDisabled();
+  });
+
+  it.each([null, "reopen"] as const)("orders respawn before reopen without changing callbacks or busy gates: %s", (busyAction) => {
+    const onReopen = vi.fn(asyncNoop);
+    const onRespawn = vi.fn();
+    renderHeader(sessionFixture({ status: "completed", state: "closed", runtimeAlive: false }), {
+      activity: "closed", busyAction, onReopen, onRespawn,
+    });
+    const strip = screen.getByRole("status").closest<HTMLElement>("[data-session-strip]")!;
+    const secondary = within(strip).getByRole("button", { name: "Edit and respawn" });
+    const primary = within(strip).getByRole("button", { name: busyAction ? "Reopening session" : "Reopen" });
+    expect(secondary.compareDocumentPosition(primary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    if (busyAction) {
+      expect(secondary).toBeDisabled();
+      expect(primary).toBeDisabled();
+    } else {
+      fireEvent.click(secondary);
+      fireEvent.click(primary);
+      expect(onRespawn).toHaveBeenCalledOnce();
+      expect(onReopen).toHaveBeenCalledOnce();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
+    const menu = screen.getByRole("menu", { name: "Agent actions" });
+    expect(within(menu).queryByRole("menuitem", { name: /respawn|reopen/i })).not.toBeInTheDocument();
+  });
+
+  it("anchors Agent actions to the selected tab with clamp/flip while Desk keeps trigger-end positioning", () => {
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    let selected: HTMLElement | null = null;
+    let agent: HTMLElement | null = null;
+    let desk: HTMLElement | null = null;
+    let anchor = new DOMRect(100, 180, 200, 32);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === selected) return anchor;
+      if (this === agent) return new DOMRect(260, 180, 20, 20);
+      if (this === desk) return new DOMRect(400, 180, 20, 20);
+      return this.getAttribute("role") === "menu" ? new DOMRect(0, 0, 200, 120) : originalRect.call(this);
+    });
+    renderHeader();
+    agent = screen.getByRole("button", { name: "Agent actions" });
+    selected = agent.closest<HTMLElement>('[aria-current="page"]')!;
+    fireEvent.click(agent);
+    const menu = screen.getByRole("menu", { name: "Agent actions" });
+    expect(menu.style.left).toBe("100px");
+    expect(menu.style.top).toBe("220px");
+    anchor = new DOMRect(-20, window.innerHeight - 16, 200, 32);
+    fireEvent.resize(window);
+    expect(menu.style.left).toBe("8px");
+    expect(menu.style.top).toBe(`${window.innerHeight - 144}px`);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(agent).toHaveFocus();
+    desk = screen.getByRole("button", { name: "Desk actions" });
+    fireEvent.click(desk);
+    const deskMenu = screen.getByRole("menu", { name: "Desk actions" });
+    expect(deskMenu.style.left).toBe("220px");
+    expect(deskMenu.style.top).toBe("208px");
+    fireEvent.keyDown(deskMenu, { key: "Escape" });
+    expect(desk).toHaveFocus();
   });
 });

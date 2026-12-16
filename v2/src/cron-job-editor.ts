@@ -39,7 +39,7 @@ export class CronJobEditError extends Error {
 export interface CronJobIdentity {
   projectId: string;
   sourceId: string;
-  triggerId: string;
+  triggerId?: string;
 }
 
 export interface CronJobEditorContext {
@@ -69,10 +69,14 @@ function mapping(value: unknown): YAMLMap<unknown, unknown> {
   return value;
 }
 
-function editableScalar(map: YAMLMap<unknown, unknown>, key: string): void {
+function editableScalar(
+  map: YAMLMap<unknown, unknown>,
+  key: string,
+  type: "string" | "boolean" = "string",
+): void {
   if (!map.has(key)) return;
   const node = map.get(key, true);
-  if (!isScalar(node) || node.anchor || typeof node.value !== "string") unsupported();
+  if (!isScalar(node) || node.anchor || typeof node.value !== type) unsupported();
 }
 
 function exactObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -91,29 +95,37 @@ export function cronJobIdentity(params: URLSearchParams): CronJobIdentity {
   const projectId = params.get("project")?.trim();
   const sourceId = params.get("source")?.trim();
   const triggerId = params.get("trigger")?.trim();
-  if (!projectId || !sourceId || !triggerId) {
+  if (!projectId || !sourceId || triggerId === "") {
     throw new CronJobEditError(
       400,
       "invalid_identity",
-      "Project, source and trigger are required.",
+      "Project and source are required. Trigger must be nonblank if supplied.",
     );
   }
-  return { projectId, sourceId, triggerId };
+  return { projectId, sourceId, ...(triggerId ? { triggerId } : {}) };
 }
 
-function parseUpdate(value: unknown): CronJobEditUpdate {
-  const body = exactObject(value, ["revision", "schedule", "blocks"]);
+function parseUpdate(value: unknown, identity: CronJobIdentity): CronJobEditUpdate {
+  const body = exactObject(value, ["revision", "schedule", "blocks", "enabled"]);
+  const enabled = body["enabled"];
   if (
     typeof body["revision"] !== "string" ||
     !/^[a-f0-9]{64}$/.test(body["revision"]) ||
     typeof body["schedule"] !== "string" ||
     !Array.isArray(body["blocks"]) ||
-    body["blocks"].length === 0
+    (enabled !== undefined && typeof enabled !== "boolean")
   ) {
     throw new CronJobEditError(
       400,
       "invalid_body",
-      "Revision, schedule and existing blocks are required.",
+      "Revision, schedule and blocks are required. Enabled must be a boolean if supplied.",
+    );
+  }
+  if (identity.triggerId ? body["blocks"].length === 0 : body["blocks"].length !== 0) {
+    throw new CronJobEditError(
+      400,
+      "invalid_body",
+      "Provide existing blocks for a spawn trigger or empty blocks for source settings.",
     );
   }
   const blocks = body["blocks"].map((value: unknown, index: number): CronJobEditBlock => {
@@ -147,7 +159,12 @@ function parseUpdate(value: unknown): CronJobEditUpdate {
       throw new CronJobEditError(422, "invalid_block", message, field);
     }
   });
-  return { revision: body["revision"], schedule: body["schedule"], blocks };
+  return {
+    revision: body["revision"],
+    schedule: body["schedule"],
+    blocks,
+    ...(enabled === undefined ? {} : { enabled }),
+  };
 }
 
 function validateSchedule(schedule: string): void {
@@ -160,6 +177,25 @@ function validateSchedule(schedule: string): void {
   } finally {
     cron?.stop();
   }
+}
+
+function editableSpawnBlocks(projectNode: YAMLMap<unknown, unknown>, triggerId: string) {
+  const triggers = mapping(projectNode.get("triggers", true));
+  const triggerNode = mapping(triggers.get(triggerId, true));
+  const spawn = triggerNode.get("spawn", true);
+  const blockContainer = isSeq(spawn) ? spawn : mapping(spawn).get("blocks", true);
+  let blockNodes: YAMLMap<unknown, unknown>[];
+  if (isSeq(blockContainer)) {
+    if (blockContainer.anchor) unsupported();
+    blockNodes = blockContainer.items.map(mapping);
+  } else {
+    if (blockContainer !== undefined) unsupported();
+    blockNodes = [mapping(spawn)];
+  }
+  for (const block of blockNodes) {
+    for (const key of ["prompt", "agent", "model", "reasoningEffort"]) editableScalar(block, key);
+  }
+  return blockNodes;
 }
 
 function snapshot(context: CronJobEditorContext, identity: CronJobIdentity) {
@@ -207,20 +243,23 @@ function snapshot(context: CronJobEditorContext, identity: CronJobIdentity) {
   if (!project) {
     throw new CronJobEditError(404, "not_found", "Project no longer exists on disk.");
   }
-  const source = project.sources[sourceId];
-  const trigger = project.triggers[triggerId];
-  if (!source || !trigger || trigger.source !== sourceId) {
+  const source = Object.hasOwn(project.sources, sourceId) ? project.sources[sourceId] : undefined;
+  const trigger =
+    triggerId !== undefined && Object.hasOwn(project.triggers, triggerId)
+      ? project.triggers[triggerId]
+      : undefined;
+  if (!source || (triggerId !== undefined && trigger?.source !== sourceId)) {
     throw new CronJobEditError(
       404,
       "not_found",
       "Cron source or trigger no longer exists on disk.",
     );
   }
-  if (source.type !== "cron" || !("spawn" in trigger)) {
+  if (source.type !== "cron" || (trigger && !("spawn" in trigger))) {
     throw new CronJobEditError(
       422,
       "unsupported_action",
-      "Only Cron spawn triggers can be edited.",
+      "Only cron sources and their spawn triggers can be edited.",
     );
   }
   const doc = parseDocument(text);
@@ -232,27 +271,15 @@ function snapshot(context: CronJobEditorContext, identity: CronJobIdentity) {
   const projectNode = mapping(projects.get(projectId, true));
   const sources = mapping(projectNode.get("sources", true));
   const sourceNode = mapping(sources.get(sourceId, true));
-  const triggers = mapping(projectNode.get("triggers", true));
-  const triggerNode = mapping(triggers.get(triggerId, true));
   editableScalar(sourceNode, "schedule");
-  const spawn = triggerNode.get("spawn", true);
-  const blockContainer = isSeq(spawn) ? spawn : mapping(spawn).get("blocks", true);
-  let blockNodes: YAMLMap<unknown, unknown>[];
-  if (isSeq(blockContainer)) {
-    if (blockContainer.anchor) unsupported();
-    blockNodes = blockContainer.items.map(mapping);
-  } else {
-    if (blockContainer !== undefined) unsupported();
-    blockNodes = [mapping(spawn)];
-  }
-  for (const block of blockNodes) {
-    for (const key of ["prompt", "agent", "model", "reasoningEffort"]) editableScalar(block, key);
-  }
+  editableScalar(sourceNode, "enabled", "boolean");
+  const blockNodes = triggerId === undefined ? [] : editableSpawnBlocks(projectNode, triggerId);
   const draft: CronJobEditDraft = {
     ...identity,
     ownerPath: owner.path,
     revision,
     schedule: sourceNode.get("schedule") as string,
+    enabled: source.enabled,
     sourceTriggerIds: Object.entries(project.triggers)
       .filter(([, entry]) => entry.source === sourceId)
       .map(([id]) => id),
@@ -291,7 +318,7 @@ export function saveCronJobDraft(
   identity: CronJobIdentity,
   value: unknown,
 ): Omit<CronJobEditResult, "activation"> {
-  const update = parseUpdate(value);
+  const update = parseUpdate(value, identity);
   validateSchedule(update.schedule);
   let tempPath: string | undefined;
   try {
@@ -299,21 +326,25 @@ export function saveCronJobDraft(
     const { draft } = current;
     if (update.revision !== draft.revision) conflict();
     if (update.blocks.length !== current.blockNodes.length) conflict();
-    if (
-      update.schedule === draft.schedule &&
-      JSON.stringify(update.blocks) === JSON.stringify(draft.blocks)
-    ) {
+    const enabled = update.enabled ?? draft.enabled;
+    const scheduleChanged = update.schedule !== draft.schedule;
+    const enabledChanged = enabled !== draft.enabled;
+    const blocksChanged = JSON.stringify(update.blocks) !== JSON.stringify(draft.blocks);
+    if (!scheduleChanged && !enabledChanged && !blocksChanged) {
       return { ...draft, saved: true };
     }
-    current.sourceNode.set("schedule", update.schedule);
-    update.blocks.forEach((block, index) => {
-      const node = current.blockNodes[index];
-      if (!node) conflict();
-      for (const key of ["prompt", "agent", "model", "reasoningEffort"] as const) {
-        if (block[key] === null) node.delete(key);
-        else node.set(key, block[key]);
-      }
-    });
+    if (scheduleChanged) current.sourceNode.set("schedule", update.schedule);
+    if (enabledChanged) current.sourceNode.set("enabled", enabled);
+    if (blocksChanged) {
+      update.blocks.forEach((block, index) => {
+        const node = current.blockNodes[index];
+        if (!node) conflict();
+        for (const key of ["prompt", "agent", "model", "reasoningEffort"] as const) {
+          if (block[key] === null) node.delete(key);
+          else node.set(key, block[key]);
+        }
+      });
+    }
     const candidate = current.doc.toString();
     try {
       parseConfigText(draft.ownerPath, candidate, current.projectDefaults);
@@ -345,6 +376,7 @@ export function saveCronJobDraft(
       ...draft,
       revision: hash(candidate),
       schedule: update.schedule,
+      enabled,
       blocks: update.blocks,
       saved: true,
     };

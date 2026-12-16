@@ -188,8 +188,7 @@ test.describe("spawn modal capture", () => {
     });
     await mockSessionDetail(page, respawnSession);
     await page.goto(`/sessions/${respawnSession.id}`);
-    await page.getByRole("button", { name: "More session actions" }).click();
-    await page.getByRole("menuitem", { name: "Edit & Respawn", exact: true }).click();
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     await expect(page.getByRole("combobox", { name: "Respawn agent" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Respawn model" })).toBeVisible();
     await modalShot(page, "Edit & Respawn", "spawn-modal-03-respawn-layout.png");
@@ -204,10 +203,10 @@ test.describe("spawn modal capture", () => {
     });
     await mockSessionDetail(page, deskSession);
     await page.goto(`/sessions/${deskSession.id}`);
-    await page.getByRole("button", { name: "More session actions" }).click();
-    await page.getByRole("menuitem", { name: "Add agent to desk", exact: true }).click();
+    await page.getByRole("button", { name: "Desk actions" }).click();
+    await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).click();
     const deskModal = page
-      .getByRole("heading", { name: "Desk agent" })
+      .getByRole("heading", { name: "Spawn agent" })
       .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
     await expect(deskModal.getByRole("button", { name: "Slash" })).toBeVisible();
     await expect(deskModal.getByRole("button", { name: /^spawn$/i })).toContainText("⌘ + ⏎");

@@ -44,6 +44,7 @@ projects:
             start: 4400
             end: 4409
         idleTtlMinutes: 30
+        stopCommand: ./scripts/dev-api-down.sh
       web:
         command: ./scripts/dev-web.sh
         autoStart: true
