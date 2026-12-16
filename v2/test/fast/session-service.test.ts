@@ -15487,26 +15487,31 @@ describe("SessionService", () => {
           scenario === "replacement pane"
             ? service.send("api-1", { message: "body", queue: false })
             : service.flushQueuedMessage("api-1", "body");
-        await Promise.race([
-          lookupEntered,
-          delivery.then(() => {
-            throw new Error("Delivery completed before the generation lookup barrier");
-          }),
-        ]);
-        expect(lookupHeld).toBe(true);
-        if (scenario !== "no edit") {
-          await service.updateSlots("api-1", {
-            title: "Concurrent title",
-            links: [{ label: "pr", url: "https://github.com/org/repo/pull/42" }],
-          });
+        let beforeCommit: ReturnType<typeof sessions.get>;
+        let workspace: ReturnType<typeof readWorkspaceState>;
+        try {
+          await Promise.race([
+            lookupEntered,
+            delivery.then(() => {
+              throw new Error("Delivery completed before the generation lookup barrier");
+            }),
+          ]);
+          expect(lookupHeld).toBe(true);
+          if (scenario !== "no edit") {
+            await service.updateSlots("api-1", {
+              title: "Concurrent title",
+              links: [{ label: "pr", url: "https://github.com/org/repo/pull/42" }],
+            });
+          }
+          beforeCommit = sessions.get("api-1");
+          workspace = readWorkspaceState(TEST_DATA_DIR, "api-1");
+          if (scenario === "replacement pane") {
+            lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid + 1 });
+          }
+        } finally {
+          releaseLookup();
+          await delivery;
         }
-        const beforeCommit = sessions.get("api-1");
-        const workspace = readWorkspaceState(TEST_DATA_DIR, "api-1");
-        if (scenario === "replacement pane") {
-          lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid + 1 });
-        }
-        releaseLookup();
-        await delivery;
         const committed = sessions.get("api-1");
         if (scenario !== "no edit") {
           expect(workspace?.slots?.title).toBe("Concurrent title");
