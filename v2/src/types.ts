@@ -582,8 +582,10 @@ export type TelegramTopicAllocation = {
   attemptId: string;
   route: TelegramRouteSnapshot;
 } & (
-  | { phase: "creating" | "unknown" }
-  | { phase: "allocated" | "cleanup_pending"; messageThreadId: number; topicName: string }
+  | { phase: "creating" }
+  | { phase: "unknown" }
+  | { phase: "allocated"; messageThreadId: number; topicName: string }
+  | { phase: "cleanup_pending"; messageThreadId: number; topicName: string }
 );
 
 export type SourceConfig =

@@ -92,7 +92,12 @@ describe("registry.buildMergedConfig", () => {
     expect(configuredTelegramDefault(merged)?.sourceId).toBe("bot");
     const registered = merged.projects.registered;
     if (!registered) throw new Error("Missing fixture project");
-    registered.sources.other = { type: "telegram", token: "other-token", chatId: -1002 };
+    registered.sources.other = {
+      type: "telegram",
+      token: "other-token",
+      chatId: -1002,
+      runOnStart: false,
+    };
     expect(inspectTelegramDefault(merged).kind).toBe("unavailable");
     expect(() => configuredTelegramDefault(merged)).toThrow("telegram.defaultSource");
     merged.telegram = { defaultSource: { projectId: "registered", sourceId: "bot" } };

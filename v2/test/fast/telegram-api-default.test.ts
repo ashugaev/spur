@@ -899,7 +899,12 @@ describe("global Telegram default real service/store/API", () => {
   it("preserves an explicit valid binding despite another global default", async () => {
     const f = await fixture();
     const project = required(f.service().config.projects.source);
-    project.sources.other = { type: "telegram", token: "other-token", chatId: -2002 };
+    project.sources.other = {
+      type: "telegram",
+      token: "other-token",
+      chatId: -2002,
+      runOnStart: false,
+    };
     writeTelegramBindings(f.dataDir, "source", "other", [
       { sessionId: "shp-1", chatId: -2002, messageThreadId: 66 },
     ]);
@@ -1102,7 +1107,7 @@ describe("global Telegram default real service/store/API", () => {
     const source = required(f.service().config.projects.source?.sources.bot);
     if (source.type !== "telegram") throw new Error("Expected synthetic Telegram source");
     source.chatId = 123;
-    f.service().config.telegram = undefined;
+    delete f.service().config.telegram;
     native.beforeLaunchCheck = () => {
       source.chatId = -1001;
       f.service().config.telegram = { defaultSource: { projectId: "source", sourceId: "bot" } };
@@ -1156,7 +1161,12 @@ describe("global Telegram default real service/store/API", () => {
   it("observational diagnostics survive ambiguous and invalid defaults without calls or writes", async () => {
     const f = await fixture();
     const source = required(f.service().config.projects.source);
-    source.sources.other = { type: "telegram", token: "other-token", chatId: -2002 };
+    source.sources.other = {
+      type: "telegram",
+      token: "other-token",
+      chatId: -2002,
+      runOnStart: false,
+    };
     delete f.service().config.telegram;
     const retained = JSON.stringify(listSessions(f.dataDir));
     expect((await f.api("shp-1", "source-info?diagnostics=1")).status).toBe(200);
