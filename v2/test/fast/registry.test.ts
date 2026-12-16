@@ -20,6 +20,8 @@ import {
   type UnconfiguredProjectEntry,
 } from "../../src/registry.js";
 import { createTempDir } from "../helpers/common.js";
+import { loadConfig } from "../../src/config.js";
+import { configuredTelegramDefault, inspectTelegramDefault } from "../../src/telegram-routing.js";
 
 const tempDirs: string[] = [];
 
@@ -64,6 +66,54 @@ afterEach(async () => {
 });
 
 describe("registry.buildMergedConfig", () => {
+  it("resolves a Telegram default only after its registered project merges", async () => {
+    const root = await createTempDir("spur-registered-telegram-default-");
+    tempDirs.push(root);
+    const instance = await writeConfig(
+      root,
+      "instance.yaml",
+      `dataDir: ${join(root, "data")}\ntelegram: {defaultSource: {projectId: registered, sourceId: bot}}\n`,
+    );
+    const project = await writeConfig(
+      root,
+      "project.yaml",
+      `projects:\n  registered:\n    path: ${root}\n    sources:\n      bot: {type: telegram, token: fixture-token, chatId: -1001, allowedUsers: [123]}\n`,
+    );
+    const raw = loadConfig(instance);
+    expect(inspectTelegramDefault(raw).kind).toBe("unavailable");
+    const merged = buildMergedConfig(instance, [project]).config;
+    expect(configuredTelegramDefault(merged)).toMatchObject({
+      projectId: "registered",
+      sourceId: "bot",
+      chatId: -1001,
+    });
+    expect(merged.telegram).toEqual(raw.telegram);
+    delete merged.telegram;
+    expect(configuredTelegramDefault(merged)?.sourceId).toBe("bot");
+    const registered = merged.projects.registered;
+    if (!registered) throw new Error("Missing fixture project");
+    registered.sources.other = {
+      type: "telegram",
+      token: "other-token",
+      chatId: -1002,
+      runOnStart: false,
+    };
+    expect(inspectTelegramDefault(merged).kind).toBe("unavailable");
+    expect(() => configuredTelegramDefault(merged)).toThrow("telegram.defaultSource");
+    merged.telegram = { defaultSource: { projectId: "registered", sourceId: "bot" } };
+    const bot = registered.sources.bot;
+    if (bot?.type !== "telegram") throw new Error("Missing fixture source");
+    bot.chatId = 1;
+    expect(() => configuredTelegramDefault(merged)).toThrow("forum source");
+    registered.sources.bot = {
+      type: "webhook",
+      host: "127.0.0.1",
+      port: 18080,
+      path: "/hook",
+      secret: "fixture-only-secret",
+    };
+    expect(() => configuredTelegramDefault(merged)).toThrow("forum source");
+  });
   it("rejects a registered webhook that may overlap a daemon hostname", async () => {
     const rootDir = await createTempDir("spur-registry-webhook-daemon-hostname-");
     tempDirs.push(rootDir);

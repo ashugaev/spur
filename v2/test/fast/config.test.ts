@@ -36,6 +36,37 @@ const initialSpurConfig = process.env["SPUR_CONFIG"];
 const WORKTREE_PATH_SHELL_TOKEN = "$" + "{worktreePathShell}";
 const WORKTREE_PATH_URL_TOKEN = "$" + "{worktreePathUrl}";
 
+describe("instance Telegram default reference", () => {
+  it("parses a registered-only reference before project registry loading", async () => {
+    const root = await createTempDir("spur-telegram-default-config-");
+    tempDirs.push(root);
+    const config = parseConfigText(
+      join(root, "telegram-default.yaml"),
+      "telegram: {defaultSource: {projectId: registered, sourceId: bot}}\n",
+    );
+    expect(config.telegram?.defaultSource).toEqual({ projectId: "registered", sourceId: "bot" });
+    expect(config.projects.registered).toBeUndefined();
+    const local = parseConfigText(
+      join(root, "project.yaml"),
+      `telegram: {defaultSource: {projectId: foreign, sourceId: other}}\nprojects: {local: {path: ${root}}}`,
+      config,
+    );
+    expect(local.telegram).toEqual(config.telegram);
+  });
+
+  it.each([
+    "{defaultSource: null}",
+    "{defaultSource: {projectId: registered}}",
+    "{defaultSource: {projectId: '', sourceId: bot}}",
+    "{defaultSource: {projectId: registered, sourceId: bot, chatId: -1001}}",
+    "{token: secret}",
+  ])("rejects malformed default syntax %s", (value) => {
+    expect(() => parseConfigText("/tmp/telegram-default.yaml", `telegram: ${value}`)).toThrow(
+      "telegram",
+    );
+  });
+});
+
 describe("cron source enabled state", () => {
   const read = (field: string) =>
     parseConfigText(
