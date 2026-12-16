@@ -4246,7 +4246,7 @@ projects:
     );
   });
 
-  it("sets medium provider reasoning for the sp project", async () => {
+  it("sets launch defaults for the sp project", async () => {
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
     vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
     vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
@@ -4254,6 +4254,7 @@ projects:
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.reasoningEffort).toEqual({ claude: "medium", codex: "medium" });
+    expect(config.projects["sp"]?.defaultModels?.codex).toBe("gpt-6.2-sol");
     expect(config.projects["sp"]?.defaultModels?.cursor).toBe("auto");
     expect(config.projects["sp"]?.codexArgs).toEqual(["-c", 'service_tier="default"']);
   });
