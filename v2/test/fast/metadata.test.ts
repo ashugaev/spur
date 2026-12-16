@@ -76,6 +76,7 @@ import {
 import { appendEventLog, readEventLog } from "../../src/event-log.js";
 import type {
   DurableSpawnIntent,
+  FinalQuestionAnswerBinding,
   PersistedPendingBatch,
   PersistedSpawnWork,
   SessionRecord,
@@ -209,6 +210,134 @@ async function newDataDir(): Promise<string> {
   tempDirs.push(dir);
   return dir;
 }
+
+describe("final question answer metadata", () => {
+  function fixture(dataDir: string): {
+    session: SessionRecord;
+    binding: FinalQuestionAnswerBinding;
+  } {
+    const session: SessionRecord = {
+      id: "api-1",
+      project: "api",
+      agent: "claude",
+      agentLaunchId: "launch-a",
+      agentSessionId: "native-a",
+      workspaceId: "api-1",
+      prompt: "answer questions",
+      branch: "feature/answers",
+      worktree: true,
+      worktreePath: join(dataDir, "workspace"),
+      tmuxSession: "fixture-pane",
+      launchCommand: "claude",
+      status: "running",
+      createdAt: "2026-03-18T10:00:00.000Z",
+      updatedAt: "2026-03-18T10:00:00.000Z",
+    };
+    const binding: FinalQuestionAnswerBinding = {
+      message: "Answers to your questions:\n1. Pick?\nb, a",
+      requestId: "request-a",
+      revision: 409,
+      owner: {
+        id: session.id,
+        agent: session.agent,
+        agentLaunchId: "launch-a",
+        agentSessionId: "native-a",
+        workspaceId: "api-1",
+        tmuxSession: session.tmuxSession,
+        launchCommand: session.launchCommand,
+        worktreePath: session.worktreePath,
+        project: session.project,
+      },
+    };
+    return { session, binding };
+  }
+
+  it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
+    const dataDir = await newDataDir();
+    const { session, binding } = fixture(dataDir);
+    const queued: SessionRecord & {
+      queuedMessages: NonNullable<SessionRecord["queuedMessages"]>;
+    } = {
+      ...session,
+      taskStatusRevision: 410,
+      queuedMessages: { messages: [binding.message], awaitingPrompt: false },
+      finalQuestionAnswers: [binding],
+    };
+    writeSession(dataDir, queued);
+    expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toEqual([binding]);
+    const { queuedMessages: _queue, ...base } = queued;
+    const typed: SessionRecord = {
+      ...base,
+      queuedMessageTyped: {
+        message: binding.message,
+        typedAt: session.updatedAt,
+        ackBaseline: { agent: "claude", file: join(dataDir, "turn.jsonl"), size: 0 },
+      },
+      submitUnconfirmedAt: session.updatedAt,
+    };
+    writeSession(dataDir, typed);
+    expect(readSession(dataDir, session.id)).toMatchObject({
+      finalQuestionAnswers: [binding],
+      queuedMessageTyped: typed.queuedMessageTyped,
+    });
+    const { queuedMessageTyped: _typed, submitUnconfirmedAt: _hold, ...failedBase } = typed;
+    writeSession(dataDir, {
+      ...failedBase,
+      submitFailedMessage: { message: binding.message, at: session.updatedAt },
+    });
+    expect(readSession(dataDir, session.id)).toMatchObject({
+      finalQuestionAnswers: [binding],
+      submitFailedMessage: { message: binding.message },
+    });
+    writeSession(dataDir, queued);
+    expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toEqual([binding]);
+    // Acceptance metadata is absent on legacy ordinary entries.
+    writeSession(dataDir, { ...session, queuedMessages: queued.queuedMessages });
+    expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeUndefined();
+  });
+
+  it.each([
+    { metadata: null },
+    { metadata: [] },
+    { metadata: {} },
+    { metadata: [null] },
+    { metadata: [{ message: "answers" }] },
+  ])("retains malformed final-answer metadata fail-closed: %j", async ({ metadata }) => {
+    const dataDir = await newDataDir();
+    const { session, binding } = fixture(dataDir);
+    writeRawSession(dataDir, session.id, {
+      ...session,
+      queuedMessages: { messages: [binding.message], awaitingPrompt: false },
+      finalQuestionAnswers: metadata,
+    });
+    const stored = readSession(dataDir, session.id);
+    expect(stored?.queuedMessages?.messages).toEqual([binding.message]);
+    expect(stored?.finalQuestionAnswers).toBeNull();
+    if (!stored) throw new Error("missing fixture session");
+    writeSession(dataDir, stored);
+    expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeNull();
+  });
+
+  it("rejects duplicate content keys and malformed owner generations without dropping queued text", async () => {
+    const dataDir = await newDataDir();
+    const { session, binding } = fixture(dataDir);
+    for (const bindings of [
+      [binding, binding],
+      [{ ...binding, owner: { ...binding.owner, agentLaunchId: "" } }],
+    ]) {
+      const path = writeRawSession(dataDir, session.id, {
+        ...session,
+        queuedMessages: { messages: [binding.message], awaitingPrompt: true },
+        finalQuestionAnswers: bindings,
+      });
+      // Invalidate the stat-gated reader without mutating any shared fixture.
+      const stamp = statSync(path).mtimeMs + 1_000;
+      utimesSync(path, stamp / 1_000, stamp / 1_000);
+      expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeNull();
+      expect(readSession(dataDir, session.id)?.queuedMessages?.messages).toEqual([binding.message]);
+    }
+  });
+});
 
 describe("work-item registry", () => {
   it("round-trips PR alert rollback source observation IDs and rejects malformed IDs", async () => {

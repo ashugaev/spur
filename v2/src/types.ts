@@ -1291,6 +1291,17 @@ export interface SessionQueuedMessagesState {
   awaitingPrompt: boolean;
 }
 
+/** Ownership of one accepted final-question bundle, through queue/submit/ack. */
+export interface FinalQuestionAnswerBinding {
+  message: string;
+  requestId: string;
+  revision: number;
+  owner: Pick<
+    SessionRecord,
+    "id" | "agent" | "agentSessionId" | "tmuxSession" | "launchCommand" | "worktreePath" | "project"
+  > & { workspaceId: string; agentLaunchId: string };
+}
+
 // View-only shape: `messages` carries only real queued entries (the ones a
 // remove/flush control can act on), `pipelineMessages` carries derived future
 // pipeline step text separately and is omitted when empty. Kept distinct
@@ -1463,6 +1474,8 @@ export interface SessionRecord {
   sidecarLaunches?: Record<string, string>;
   pipeline?: SessionPipelineState;
   queuedMessages?: SessionQueuedMessagesState;
+  /** Internal final-answer fences; null retains malformed metadata fail-closed. */
+  finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
   /**
    * ISO time of a launch or send whose submit never confirmed. Every typed
    * send holds while set. A launch hold clears on the first transcript
@@ -1639,6 +1652,7 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeStatusOwner"
@@ -1715,6 +1729,7 @@ export type SendOutcome =
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"

@@ -21474,15 +21474,19 @@ describe("SessionService", () => {
       agent: "claude",
     });
     expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["first"]);
+    expect(sessions.get("api-1")?.submitUnconfirmedAt).toBeUndefined();
     expect(sessionServiceInternals(service).deliveryRuns.has("api-1")).toBe(true);
 
     // The armed loop picks up the earlier message on its own, with no
     // second explicit call.
-    await advanceSeconds(2);
+    for (let seconds = 0; seconds < 8 && sendMessageToTmuxMock.mock.calls.length === 1; seconds++) {
+      await advanceSeconds(1);
+    }
 
     expect(sendMessageToTmuxMock).toHaveBeenCalledWith("api-1", "first", {
       agent: "claude",
     });
+    expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["second", "first"]);
     expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]);
   });
 
@@ -22226,8 +22230,9 @@ describe("SessionService", () => {
       let successor: SessionRecord | undefined;
       vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementation(
         async () => {
-          const current = sessions.get("api-1")!;
-          const at = current.submitUnconfirmedAt!;
+          const current = sessions.get("api-1");
+          if (!current?.submitUnconfirmedAt) throw new Error("Missing pending input fence");
+          const at = current.submitUnconfirmedAt;
           sessionServiceInternals(service).lifecycle.begin("restore", ["api-1"]);
           successor = {
             ...current,
@@ -23645,9 +23650,15 @@ describe("SessionService", () => {
       await liveService();
 
       await waitForRealTime(() => {
-        expect(sessions.get("api-1")).not.toHaveProperty("queuedMessageTyped");
+        expect(scan).toHaveBeenCalledWith("typed");
+        expect(sessions.get("api-1")?.queuedMessageTyped?.message).not.toBe("typed");
       });
-      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["later"]);
+      // Recovery can arm the next queued message as soon as it clears the
+      // acknowledged marker.
+      expect([
+        ...typedMessages(),
+        ...(sessions.get("api-1")?.queuedMessages?.messages ?? []),
+      ]).toEqual(["later"]);
       expect(logSpurEventMock).not.toHaveBeenCalledWith(
         TEST_DATA_DIR,
         expect.objectContaining({ event: "session.message.requeued" }),
