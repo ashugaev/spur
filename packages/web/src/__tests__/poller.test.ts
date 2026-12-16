@@ -122,6 +122,51 @@ describe("startPoller", () => {
     poller.stop();
   });
 
+  it("opts into bounded hidden reads with backoff and resets to visible cadence", async () => {
+    setVisibility("hidden");
+    const run = vi.fn<(signal: AbortSignal) => Promise<PollOutcome>>()
+      .mockResolvedValueOnce("failed").mockResolvedValue("ok");
+    const poller = startPoller({ intervalMs: 1_000, hiddenIntervalMs: 30_000, run });
+    await advance(59_999);
+    expect(run).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(run).toHaveBeenCalledTimes(2);
+    await advance(29_999);
+    expect(run).toHaveBeenCalledTimes(2);
+    setVisibility("visible");
+    await advance(0);
+    expect(run).toHaveBeenCalledTimes(3);
+    await advance(1_000);
+    expect(run).toHaveBeenCalledTimes(4);
+    poller.stop();
+  });
+
+  it("aborts on hide and coalesces resume, pageshow, online and refresh recovery", async () => {
+    const signals: AbortSignal[] = [];
+    const run = vi.fn<(signal: AbortSignal) => Promise<PollOutcome>>((signal) => {
+      signals.push(signal);
+      return new Promise<PollOutcome>(() => {});
+    });
+    const poller = startPoller({ intervalMs: 1_000, hiddenIntervalMs: 30_000, run });
+    setVisibility("hidden");
+    expect(signals[0]?.aborted).toBe(true);
+    await advance(30_000);
+    expect(run).toHaveBeenCalledTimes(2);
+    setVisibility("visible");
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+    void poller.refresh();
+    await advance(0);
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(signals[1]?.aborted).toBe(true);
+    poller.stop();
+    expect(signals[2]?.aborted).toBe(true);
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+    await advance(60_000);
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+
   it("refresh aborts the in-flight run, runs now, and resolves on settle", async () => {
     const signals: AbortSignal[] = [];
     const run = vi.fn<(signal: AbortSignal) => Promise<PollOutcome>>((signal) => {

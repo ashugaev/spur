@@ -21,6 +21,7 @@ export interface Poller {
 
 export interface PollerOptions {
   intervalMs: number;
+  hiddenIntervalMs?: number;
   run: (signal: AbortSignal) => Promise<PollOutcome>;
 }
 
@@ -31,7 +32,7 @@ function isHidden(): boolean {
 // Single-flight poll scheduler: the next run starts only after the previous one
 // settles, spaced by nextPollDelayMs. A hidden document starts no run; the
 // first visible moment runs once if the last settle is older than the delay.
-export function startPoller({ intervalMs, run }: PollerOptions): Poller {
+export function startPoller({ intervalMs, hiddenIntervalMs, run }: PollerOptions): Poller {
   let stopped = false;
   let controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -39,17 +40,20 @@ export function startPoller({ intervalMs, run }: PollerOptions): Poller {
   let lastDurationMs = 0;
   let lastSettledAt: number | null = null;
   let followUp = false;
+  let recovery: Promise<void> | null = null;
 
-  const delayMs = () => nextPollDelayMs(intervalMs, failures, lastDurationMs);
+  const paused = () => isHidden() && hiddenIntervalMs === undefined;
+  const delayMs = () =>
+    nextPollDelayMs(isHidden() ? (hiddenIntervalMs ?? intervalMs) : intervalMs, failures, lastDurationMs);
 
   const arm = () => {
     clearTimeout(timer);
     timer = undefined;
-    if (stopped || controller || isHidden() || lastSettledAt === null) return;
+    if (stopped || controller || paused() || lastSettledAt === null) return;
     timer = setTimeout(
       () => {
         timer = undefined;
-        if (!stopped && !controller && !isHidden()) void execute();
+        if (!stopped && !controller && !paused()) void execute();
       },
       Math.max(0, lastSettledAt + delayMs() - Date.now()),
     );
@@ -74,7 +78,7 @@ export function startPoller({ intervalMs, run }: PollerOptions): Poller {
     lastDurationMs = Date.now() - startedAt;
     lastSettledAt = Date.now();
     if (stopped) return;
-    if (followUp && !isHidden()) {
+    if (followUp && !paused()) {
       followUp = false;
       void execute();
       return;
@@ -82,11 +86,33 @@ export function startPoller({ intervalMs, run }: PollerOptions): Poller {
     arm();
   };
 
+  // Recovery events from one browser turn share one replacement read.
+  const recover = (): Promise<void> => {
+    if (recovery) return recovery;
+    recovery = Promise.resolve().then(() => {
+      recovery = null;
+      if (stopped) return;
+      followUp = false;
+      return execute();
+    });
+    return recovery;
+  };
+
   const onVisibilityChange = () => {
     if (stopped) return;
     if (isHidden()) {
       clearTimeout(timer);
       timer = undefined;
+      if (hiddenIntervalMs !== undefined) {
+        controller?.abort();
+        controller = null;
+        lastSettledAt = Date.now();
+        arm();
+      }
+      return;
+    }
+    if (hiddenIntervalMs !== undefined) {
+      void recover();
       return;
     }
     if (controller) return;
@@ -101,13 +127,18 @@ export function startPoller({ intervalMs, run }: PollerOptions): Poller {
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
-  if (!isHidden()) void execute();
+  const onRecovery = () => { void recover(); };
+  if (hiddenIntervalMs !== undefined && typeof window !== "undefined") {
+    window.addEventListener("pageshow", onRecovery);
+    window.addEventListener("online", onRecovery);
+  }
+  if (!paused()) void execute();
 
   return {
-    refresh: () => (stopped ? Promise.resolve() : execute()),
+    refresh: () => (stopped ? Promise.resolve() : recover()),
     request: () => {
       if (stopped) return;
-      if (controller || isHidden()) {
+      if (controller || paused()) {
         followUp = true;
         return;
       }
@@ -121,6 +152,10 @@ export function startPoller({ intervalMs, run }: PollerOptions): Poller {
       controller = null;
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      if (hiddenIntervalMs !== undefined && typeof window !== "undefined") {
+        window.removeEventListener("pageshow", onRecovery);
+        window.removeEventListener("online", onRecovery);
       }
     },
   };

@@ -11,14 +11,14 @@ export type PollLoad = (signal: AbortSignal) => Promise<PollOutcome>;
 // mutation's follow-up read never waits behind a slow poll. A new `load`
 // identity or unmount aborts the in-flight run; `load` must drop its result
 // when `signal.aborted` and return "ok" for an aborted run.
-export function usePoll(load: PollLoad, intervalMs: number): () => Promise<void> {
+export function usePoll(load: PollLoad, intervalMs: number, hiddenIntervalMs?: number): () => Promise<void> {
   const refreshRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
-    const poller = startPoller({ intervalMs, run: load });
+    const poller = startPoller({ intervalMs, hiddenIntervalMs, run: load });
     refreshRef.current = poller.refresh;
     return () => poller.stop();
-  }, [load, intervalMs]);
+  }, [load, intervalMs, hiddenIntervalMs]);
 
   return useCallback(() => refreshRef.current(), []);
 }

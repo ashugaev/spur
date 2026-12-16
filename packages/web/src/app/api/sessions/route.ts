@@ -10,12 +10,13 @@ import type {
   SpurSessionsResponse,
 } from "@/lib/types";
 
-export async function GET(_request: Request) {
+export async function GET(request: Request) {
   try {
+    const statusOnly = new URL(request.url).searchParams.get("view") === "status";
     const [response, projects, backlog] = await Promise.all([
       spurRequest("/sessions?includeCompleted=1&view=dashboard"),
-      spurRequestJson<ProjectInfo[]>("/projects"),
-      spurRequestJson<AvailableBacklogItem[]>("/backlog/available"),
+      statusOnly ? undefined : spurRequestJson<ProjectInfo[]>("/projects"),
+      statusOnly ? undefined : spurRequestJson<AvailableBacklogItem[]>("/backlog/available"),
     ]);
     const payload = await readResponsePayload(response);
     if (!response.ok)
