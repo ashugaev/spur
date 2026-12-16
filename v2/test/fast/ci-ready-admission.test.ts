@@ -880,7 +880,9 @@ test("required jobs retain admission, fan out after Quality and preserve readonl
       ),
     ).toEqual(new Set(executionIds));
     for (const id of executionIds) {
-      expect(present(definition.jobs[id])["runs-on"]).toBe("ubuntu-latest");
+      expect(present(definition.jobs[id])["runs-on"]).toBe(
+        file === "ci.yml" && id === "playwright" ? "ubuntu-24.04" : "ubuntu-latest",
+      );
     }
     expect(definition.permissions).toEqual({
       contents: "read",
