@@ -780,6 +780,20 @@ async function expectHandoffResponse(
   if (error !== undefined) expect(body, body).toContain(error);
 }
 
+async function readHandoffReceipt(response: Response) {
+  const body: unknown = await response.json();
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !("id" in body) ||
+    typeof body.id !== "string" ||
+    !("movedTodoItems" in body) ||
+    typeof body.movedTodoItems !== "number"
+  )
+    throw new Error("Invalid fixture handoff receipt");
+  return { id: body.id, movedTodoItems: body.movedTodoItems };
+}
+
 function expectTelegramLaunchCapability(prompt: string | undefined): void {
   const launchPrompt = required(prompt);
   const replyCommand = '"$SPUR_SESSION_TOOL_DIR/spur" source reply "<message>"';
@@ -1299,7 +1313,7 @@ describe("global Telegram default real service/store/API", () => {
     const request = { agent: "cursor", idempotencyKey: "persistent-retirement-failure" };
     const first = await f.handoff(request);
     await expectHandoffResponse(first, 200);
-    const receipt = await first.json();
+    const receipt = await readHandoffReceipt(first);
     const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
     const successor = fence.sessionId;
     expect(receipt.id).toBe(successor);
@@ -1389,7 +1403,7 @@ describe("global Telegram default real service/store/API", () => {
       const response = await f.handoff(request);
       await expectHandoffResponse(response, 200);
       const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
-      expect((await response.json()).id).toBe(fence.sessionId);
+      expect((await readHandoffReceipt(response)).id).toBe(fence.sessionId);
       expect(fence.outcome).toBe(
         interruption === "committed journal unlink" ? "committed" : "published",
       );
@@ -1455,7 +1469,7 @@ describe("global Telegram default real service/store/API", () => {
           },
         );
         await expectHandoffResponse(onward, 200);
-        const onwardId = (await onward.json()).id;
+        const onwardId = (await readHandoffReceipt(onward)).id;
         expect(readTelegramReplyTarget(f.dataDir, onwardId)).toMatchObject({
           sourceId: "other",
           chatId: -2002,
