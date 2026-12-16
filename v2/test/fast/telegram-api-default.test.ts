@@ -49,6 +49,7 @@ const native = vi.hoisted(() => {
     beforeLaunch: undefined as ((id: string) => void) | undefined,
     beforeLaunchCheck: undefined as (() => void) | undefined,
     failRename: "",
+    failRemove: "",
     bots: [] as { token: string; handlers: Map<string, (ctx: unknown) => Promise<void>> }[],
   };
 });
@@ -151,6 +152,13 @@ vi.mock("node:fs", async (original) => {
         throw new Error("Synthetic filesystem publication interruption");
       }
       return actual.renameSync(...args);
+    },
+    rmSync: (...args: Parameters<typeof actual.rmSync>) => {
+      if (native.failRemove && String(args[0]) === native.failRemove) {
+        native.failRemove = "";
+        throw new Error("Synthetic allocation retirement interruption");
+      }
+      return actual.rmSync(...args);
     },
   };
 });
@@ -394,10 +402,13 @@ import {
   readTelegramBindings,
   writeTelegramBindings,
   readTelegramReplyTarget,
+  findTelegramQuestionMessages,
+  readTelegramChoices,
   writeTelegramReplyTarget,
   readTelegramAllocation,
   readPendingSendBatches,
   readTelegramHandoffAllocation,
+  writeTelegramHandoffAllocation,
   writeTelegramAllocation,
   writeTelegramTopicGcClock,
   writeInterfaceConsent,
@@ -440,6 +451,7 @@ afterEach(async () => {
   native.working = false;
   native.activityAt = undefined;
   native.failRename = "";
+  native.failRemove = "";
   native.beforeLaunch = undefined;
   native.home = native.initialHome;
   native.beforeLaunchCheck = undefined;
@@ -963,6 +975,11 @@ describe("global Telegram default real service/store/API", () => {
     await expectHandoffResponse(await f.handoff(request), 400, "unresolved successor allocation");
     await f.restart();
     await expectHandoffResponse(await f.handoff(request), 400, "unresolved successor allocation");
+    await expectHandoffResponse(
+      await f.handoff({ ...request, idempotencyKey: "fresh-unknown-successor" }),
+      400,
+      "unresolved successor allocation",
+    );
     expect(
       listSessions(f.dataDir)
         .map(({ id }) => id)
@@ -972,6 +989,166 @@ describe("global Telegram default real service/store/API", () => {
     expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
     expect(f.calls.filter((call) => call.method === "deleteForumTopic")).toHaveLength(0);
     expect(native.launches).toHaveLength(0);
+  });
+
+  it.each([
+    { outcome: "published", status: 500 },
+    { outcome: "rejected", status: 500 },
+    { outcome: "deleted", status: 400 },
+  ] as const)(
+    "recovers $outcome successor settlement after interrupted retirement",
+    async ({ outcome, status }) => {
+      const f = await fixture();
+      await f.prepareHandoff();
+      const request = { agent: "cursor", idempotencyKey: "interrupted-settlement" };
+      f.setCreate(async () => {
+        const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
+        native.failRemove =
+          outcome === "published"
+            ? join(
+                f.dataDir,
+                "source-state",
+                "telegram-topic-allocations",
+                `${fence.sessionId}.json`,
+              )
+            : join(f.dataDir, "source-state", "telegram-handoff-allocations", "shp-1.json");
+        if (outcome === "rejected") {
+          return Response.json(
+            { ok: false, error_code: 400, description: "Synthetic definite rejection" },
+            { status: 400 },
+          );
+        }
+        if (outcome === "deleted") {
+          const source = required(f.service().config.projects.source?.sources.bot);
+          if (source.type !== "telegram") throw new Error("Expected synthetic Telegram source");
+          source.chatId = -2002;
+        }
+        return 41;
+      });
+      await expectHandoffResponse(await f.handoff(request), status);
+      expect(native.failRemove).toBe("");
+      expect(native.launches).toHaveLength(0);
+      const fence = required(readTelegramHandoffAllocation(f.dataDir, "shp-1"));
+      expect(fence.outcome).toBe(outcome);
+      const retained = readTelegramAllocation(f.dataDir, fence.sessionId);
+      if (outcome === "published") {
+        expect(retained).toMatchObject({
+          sessionId: fence.sessionId,
+          attemptId: fence.attemptId,
+          handoffSourceId: "shp-1",
+          phase: "allocated",
+        });
+        expect(readTelegramReplyTarget(f.dataDir, fence.sessionId)?.messageThreadId).toBe(41);
+      } else {
+        expect(retained).toBeNull();
+      }
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+      const deletes = () => f.calls.filter((call) => call.method === "deleteForumTopic");
+      expect(deletes()).toHaveLength(outcome === "deleted" ? 1 : 0);
+      await f.restart();
+      if (retained) {
+        const mismatch = { ...retained, attemptId: "another-attempt" };
+        writeTelegramAllocation(f.dataDir, mismatch);
+        await expectHandoffResponse(
+          await f.handoff(request),
+          400,
+          "unresolved successor allocation",
+        );
+        expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+        expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toEqual(mismatch);
+        expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(1);
+        writeTelegramAllocation(f.dataDir, retained);
+      }
+      f.setCreate(async () => 42);
+      await expectHandoffResponse(await f.handoff(request), 200);
+      expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toBeNull();
+      expect(readTelegramAllocation(f.dataDir, fence.sessionId)).toBeNull();
+      expect(f.calls.filter((call) => call.method === "createForumTopic")).toHaveLength(2);
+      expect(deletes()).toHaveLength(outcome === "deleted" ? 1 : 0);
+    },
+  );
+
+  it("does not treat an absent successor journal as proof of handoff settlement", async () => {
+    const f = await fixture();
+    await f.prepareHandoff();
+    const fence = { sessionId: "absent-successor", attemptId: "unproven-attempt" };
+    writeTelegramHandoffAllocation(f.dataDir, "shp-1", fence);
+    await expectHandoffResponse(await f.handoff(), 400, "unresolved successor allocation");
+    expect(readTelegramHandoffAllocation(f.dataDir, "shp-1")).toEqual(fence);
+    expect(f.calls).toHaveLength(0);
+    expect(native.launches).toHaveLength(0);
+  });
+
+  it("keeps the accepted photo and suppresses stale text when a web answer lands mid-upload", async () => {
+    const f = await fixture();
+    await noticePhoto(f, "shp-1");
+    await expectHandoffResponse(
+      await f.api(
+        "shp-1",
+        "task-status",
+        {
+          state: "needs_input",
+          revision: 0,
+          agentLaunchId: "synthetic-shp-1",
+          questions: [
+            {
+              question: "Photo question already answered",
+              options: [{ text: "Continue", value: "go" }],
+              images: ["notice.png"],
+            },
+            {
+              question: "Next live question",
+              options: [{ text: "Next", value: "next" }],
+            },
+          ],
+        },
+        { "x-spur-caller-session": "shp-1" },
+      ),
+      200,
+    );
+    const request = required((await f.service().readTaskStatus("shp-1")).request);
+    let releaseUpload: () => void = () => {
+      throw new Error("Upload barrier was not initialized");
+    };
+    f.setSend(async (call) => {
+      if (call.method === "sendPhoto")
+        await new Promise<void>((resolve) => {
+          releaseUpload = resolve;
+        });
+    });
+    const notice = f.tick();
+    await vi.waitFor(() =>
+      expect(f.calls.filter((call) => call.method === "sendPhoto")).toHaveLength(1),
+    );
+    try {
+      let answered: Response | undefined;
+      const answer = f
+        .api("shp-1", "answer", { requestId: request.id, questionIndex: 0, value: "go" })
+        .then((response) => {
+          answered = response;
+        });
+      // The upload stays in flight until the answer completes.
+      await vi.waitFor(() => expect(answered?.status).toBe(200), { timeout: 2_000 });
+      await answer;
+    } finally {
+      releaseUpload();
+    }
+    await notice;
+    await f.drainNotices();
+    const messages = f.calls.filter((call) => call.method === "sendMessage");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.body.text).toContain("Next live question");
+    expect(f.calls.filter((call) => call.method === "sendPhoto")).toHaveLength(1);
+    expect(
+      findTelegramQuestionMessages(f.dataDir, "source", "bot", -1001, `${request.id}:0`),
+    ).toHaveLength(1);
+    expect(
+      findTelegramQuestionMessages(f.dataDir, "source", "bot", -1001, `${request.id}:1`),
+    ).toHaveLength(1);
+    expect(readTelegramChoices(f.dataDir, "source", "bot")).toMatchObject([
+      { requestId: request.id, questionIndex: 1, value: "next" },
+    ]);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")?.lastPostedQuestion).toBe(`${request.id}:1`);
   });
 
   it("posts only the current question when a web answer waits behind the first topic create", async () => {

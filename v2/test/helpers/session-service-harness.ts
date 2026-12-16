@@ -567,9 +567,6 @@ const consentPolicyMock: Mock = vi.fn();
 const consentRepositoryMock: Mock = vi.fn();
 const readTelegramBindingsMock: Mock = vi.fn();
 const readTelegramReplyTargetMock: Mock = vi.fn();
-const readTelegramAllocationMock: Mock = vi.fn();
-const writeTelegramAllocationMock: Mock = vi.fn();
-const deleteTelegramAllocationMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
@@ -945,9 +942,12 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readSession: readSessionMock,
     readTelegramBindings: readTelegramBindingsMock,
     readTelegramReplyTarget: readTelegramReplyTargetMock,
-    readTelegramAllocation: readTelegramAllocationMock,
-    writeTelegramAllocation: writeTelegramAllocationMock,
-    deleteTelegramAllocation: deleteTelegramAllocationMock,
+    readTelegramAllocation: actual.readTelegramAllocation,
+    writeTelegramAllocation: actual.writeTelegramAllocation,
+    readTelegramHandoffAllocation: actual.readTelegramHandoffAllocation,
+    writeTelegramHandoffAllocation: actual.writeTelegramHandoffAllocation,
+    reconcileTelegramHandoffAllocation: actual.reconcileTelegramHandoffAllocation,
+    finishTelegramAllocation: actual.finishTelegramAllocation,
     readArchivedSession: readArchivedSessionMock,
     listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
     readTelegramTopicGcClock: readTelegramTopicGcClockMock,
@@ -1912,25 +1912,28 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
   consentRepositoryMock.mockReset();
-  readTelegramBindingsMock.mockReset().mockImplementation(() => {
-    const target = readTelegramReplyTargetMock();
-    return target?.messageThreadId !== undefined
-      ? new Map([
-          [
-            `${target.chatId}:${target.messageThreadId}`,
-            {
-              chatId: target.chatId,
-              messageThreadId: target.messageThreadId,
-              sessionId: target.sessionId,
-            },
-          ],
-        ])
-      : new Map();
-  });
+  readTelegramBindingsMock
+    .mockReset()
+    .mockImplementation((dataDir: string, projectId: string, sourceId: string) => {
+      const bindings = actualMetadataModule.readTelegramBindings(dataDir, projectId, sourceId);
+      const target = readTelegramReplyTargetMock();
+      if (
+        target?.projectId === projectId &&
+        target.sourceId === sourceId &&
+        target.messageThreadId !== undefined
+      ) {
+        const key = actualMetadataModule.telegramBindingKey(target.chatId, target.messageThreadId);
+        if (!bindings.has(key)) {
+          bindings.set(key, {
+            chatId: target.chatId,
+            messageThreadId: target.messageThreadId,
+            sessionId: target.sessionId,
+          });
+        }
+      }
+      return bindings;
+    });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
-  readTelegramAllocationMock.mockReset().mockReturnValue(null);
-  writeTelegramAllocationMock.mockReset();
-  deleteTelegramAllocationMock.mockReset();
   readArchivedSessionMock.mockReset().mockReturnValue(null);
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
@@ -1945,7 +1948,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   pendingTriggerSendWorkIdsMock.mockReset().mockReturnValue([]);
   editTelegramTopicMock.mockReset().mockResolvedValue(true);
   closeTelegramTopicMock.mockReset().mockResolvedValue(undefined);
-  writeTelegramBindingsMock.mockReset();
+  writeTelegramBindingsMock
+    .mockReset()
+    .mockImplementation((...args: Parameters<typeof metadataModule.writeTelegramBindings>) =>
+      actualMetadataModule.writeTelegramBindings(...args),
+    );
   writeTelegramReplyTargetMock
     .mockReset()
     .mockImplementation((_dir: string, target: Record<string, unknown>) => {

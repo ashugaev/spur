@@ -358,10 +358,10 @@ import {
   deleteServiceSourceStatesForService,
   deleteServiceSourceStatesForSession,
   deleteTelegramReplyTarget,
-  deleteTelegramAllocation,
-  clearTelegramHandoffAllocation,
+  finishTelegramAllocation,
   readTelegramAllocation,
   readTelegramHandoffAllocation,
+  reconcileTelegramHandoffAllocation,
   writeTelegramAllocation,
   writeTelegramHandoffAllocation,
   deleteTelegramSourceStateForSession,
@@ -11895,30 +11895,26 @@ export class SessionService {
       const question = options.question;
       const attempt = options.noticeAttempt;
       const questionMarker = question && `${question.id}:${question.index}`;
-      const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+      const requestIsCurrent = async (): Promise<boolean> => {
         const session = readSession(this.config.dataDir, sessionId);
-        if (!session || isTerminalSessionStatus(session.status)) return null;
+        if (!session || isTerminalSessionStatus(session.status)) return false;
         if (question || attempt?.kind === "consent") {
           const request = this.sessionRequestView(session, "needs_input", "task_status", undefined);
-          if (question) {
-            if (
-              request?.kind !== "question" ||
-              request.id !== question.id ||
-              request.current !== question.index
-            )
-              return null;
-          } else if (request?.kind !== "consent" || request.id !== attempt?.id) {
-            return null;
-          }
-        } else if (attempt?.kind === "menu") {
-          const request = (await this.get(sessionId)).request;
-          if (
-            request?.kind !== "menu" ||
-            request.id !== attempt.id ||
-            this.answeredMenus.has(attempt.id)
-          )
-            return null;
+          return question
+            ? request?.kind === "question" &&
+                request.id === question.id &&
+                request.current === question.index
+            : request?.kind === "consent" && request.id === attempt?.id;
         }
+        if (attempt?.kind === "menu") {
+          const request = (await this.enrich(session, [])).request;
+          return request?.kind === "menu" && request.id === attempt.id;
+        }
+        return true;
+      };
+      const menuAnswered = () => attempt?.kind === "menu" && this.answeredMenus.has(attempt.id);
+      const resolved = await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+        if (!(await requestIsCurrent()) || menuAnswered()) return null;
         const current = this.resolveTelegramNotice(sessionId);
         if (!current || !this.telegramAssignmentMatches(sessionId, assignment)) return null;
         if (questionMarker !== undefined) {
@@ -11945,7 +11941,29 @@ export class SessionService {
         if (choices.length > 0)
           writeTelegramOffer(this.config.dataDir, target.projectId, target.sourceId, choices);
         this.claimTelegramPlaceholder(sessionId, target);
-        const sending = sendTelegramReply(current.source, target, text, {
+        return { ...current, choices };
+      });
+      if (!resolved) return;
+      const { target, source, choices } = resolved;
+      let result: TelegramReplySendResult | undefined;
+      try {
+        result = await sendTelegramReply(source, target, text, {
+          startRequest: (start) =>
+            this.withWorkspaceLifecycleLocks(sessionId, async () => {
+              if (!(await requestIsCurrent()) || menuAnswered()) return null;
+              if (!this.telegramAssignmentMatches(sessionId, target)) return null;
+              const current = readTelegramReplyTarget(this.config.dataDir, sessionId);
+              if (
+                (questionMarker !== undefined && current?.lastPostedQuestion !== questionMarker) ||
+                (attempt !== undefined &&
+                  !current?.attemptedNotices?.some(
+                    (entry) => entry.kind === attempt.kind && entry.id === attempt.id,
+                  ))
+              )
+                return null;
+              // The lock owns request initiation; the transport awaits the response outside it.
+              return { request: start() };
+            }),
           ...(choices.length > 0
             ? {
                 buttons: choices.map((choice) => ({
@@ -11956,13 +11974,6 @@ export class SessionService {
             : {}),
           ...(options.images?.length ? { images: options.images } : {}),
         });
-        return { target, sending };
-      });
-      if (!resolved) return;
-      const { target, sending } = resolved;
-      let result: TelegramReplySendResult | undefined;
-      try {
-        result = await sending;
       } finally {
         await this.withWorkspaceLifecycleLocks(sessionId, async () => {
           if (!this.telegramAssignmentMatches(sessionId, target)) return;
@@ -18719,7 +18730,9 @@ export class SessionService {
             : undefined;
         writeTelegramReplyTarget(this.config.dataDir, {
           sessionId,
-          ...options.telegramOrigin,
+          projectId: options.telegramOrigin.projectId,
+          sourceId: options.telegramOrigin.sourceId,
+          chatId: options.telegramOrigin.chatId,
           ...(retained?.lastPostedQuestion !== undefined
             ? { lastPostedQuestion: retained.lastPostedQuestion }
             : {}),
@@ -20876,13 +20889,18 @@ export class SessionService {
     const fence = readTelegramHandoffAllocation(this.config.dataDir, session.id);
     if (
       fence &&
-      (successorAllocation?.handoffSourceId !== session.id ||
+      (fence.outcome === undefined ||
+        !reconcileTelegramHandoffAllocation(this.config.dataDir, session.id, fence)) &&
+      (fence.outcome !== undefined ||
+        successorAllocation?.handoffSourceId !== session.id ||
         fence.sessionId !== successorAllocation.sessionId ||
         fence.attemptId !== successorAllocation.attemptId)
     )
       throw new InvalidSourceReplyInputError(
         "Telegram handoff unavailable: unresolved successor allocation; reconcile retained attempt before retry",
       );
+    if (successorAllocation?.handoffSourceId === session.id && !fence)
+      throw new InvalidSourceReplyInputError("Telegram handoff allocation fence is missing");
     const allocation = readTelegramAllocation(this.config.dataDir, session.id);
     if (allocation)
       throw new InvalidSourceReplyInputError(
@@ -20979,7 +20997,13 @@ export class SessionService {
     ) {
       throw new InvalidSourceReplyInputError("Telegram source differs from session origin");
     }
-    const pending = readTelegramAllocation(this.config.dataDir, sessionId);
+    let pending = readTelegramAllocation(this.config.dataDir, sessionId);
+    if (
+      pending?.handoffSourceId &&
+      pending.handoffSourceId === session.handoffSourceId &&
+      reconcileTelegramHandoffAllocation(this.config.dataDir, pending.handoffSourceId, pending)
+    )
+      pending = null;
     this.assertTelegramHandoffRoute(session, route, pending ?? undefined);
     if (pending) return this.settleTelegramAllocation(session, pending, route);
     const selectedRoute = origin ?? route;
@@ -21050,8 +21074,7 @@ export class SessionService {
       topicId = await createTelegramTopic(creationSource, chatId, name);
     } catch (error) {
       if (telegramCreateWasRejected(error)) {
-        deleteTelegramAllocation(this.config.dataDir, sessionId);
-        clearTelegramHandoffAllocation(this.config.dataDir, allocation);
+        finishTelegramAllocation(this.config.dataDir, allocation, "rejected");
         throw new InvalidSourceReplyInputError(
           "Telegram topic creation rejected; check bot token and forum permissions",
         );
@@ -21139,8 +21162,7 @@ export class SessionService {
       session.id,
       target,
     );
-    deleteTelegramAllocation(this.config.dataDir, session.id);
-    clearTelegramHandoffAllocation(this.config.dataDir, allocation);
+    finishTelegramAllocation(this.config.dataDir, allocation, "published");
     return {
       kind: "topic",
       projectId: target.projectId,
@@ -21155,6 +21177,16 @@ export class SessionService {
     allocation: TelegramTopicAllocation,
     creationSource?: Pick<TelegramSourceConfig, "token">,
   ): Promise<boolean> {
+    if (allocation.handoffSourceId) {
+      const fence = readTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId);
+      if (fence?.sessionId !== owner.id || fence.attemptId !== allocation.attemptId) return false;
+      if (fence.outcome !== undefined)
+        return reconcileTelegramHandoffAllocation(
+          this.config.dataDir,
+          allocation.handoffSourceId,
+          allocation,
+        );
+    }
     if (allocation.phase === "creating" || allocation.phase === "unknown") return false;
     const target = {
       sessionId: owner.id,
@@ -21200,8 +21232,7 @@ export class SessionService {
         stored.messageThreadId === target.messageThreadId
       )
         deleteTelegramReplyTarget(this.config.dataDir, owner.id);
-      deleteTelegramAllocation(this.config.dataDir, owner.id);
-      clearTelegramHandoffAllocation(this.config.dataDir, allocation);
+      finishTelegramAllocation(this.config.dataDir, allocation, "deleted");
       return true;
     } catch (error) {
       this.logTelegramNoticeFailure(owner.id, "allocation cleanup", error);

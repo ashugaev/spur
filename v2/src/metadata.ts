@@ -197,6 +197,16 @@ function telegramAllocationFilePath(dataDir: string, sessionId: string): string 
 }
 
 type TelegramAllocationIdentity = Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
+type TelegramAllocationOutcome = "published" | "rejected" | "deleted";
+type TelegramHandoffAllocation = TelegramAllocationIdentity & {
+  outcome?: TelegramAllocationOutcome;
+};
+
+const telegramOutcomePhase = {
+  published: "allocated",
+  rejected: "creating",
+  deleted: "cleanup_pending",
+} as const;
 
 function telegramHandoffAllocationPath(dataDir: string, predecessorId: string): string {
   return join(
@@ -210,7 +220,7 @@ function telegramHandoffAllocationPath(dataDir: string, predecessorId: string): 
 export function readTelegramHandoffAllocation(
   dataDir: string,
   predecessorId: string,
-): TelegramAllocationIdentity | null {
+): TelegramHandoffAllocation | null {
   const path = telegramHandoffAllocationPath(dataDir, predecessorId);
   if (!existsSync(path)) return null;
   let value: unknown;
@@ -227,9 +237,17 @@ export function readTelegramHandoffAllocation(
     value.sessionId.length > 0 &&
     value.sessionId !== predecessorId &&
     typeof value.attemptId === "string" &&
-    value.attemptId.length > 0
+    value.attemptId.length > 0 &&
+    (value.outcome === undefined ||
+      value.outcome === "published" ||
+      value.outcome === "rejected" ||
+      value.outcome === "deleted")
   ) {
-    return { sessionId: value.sessionId, attemptId: value.attemptId };
+    return {
+      sessionId: value.sessionId,
+      attemptId: value.attemptId,
+      ...(value.outcome === undefined ? {} : { outcome: value.outcome }),
+    };
   }
   throw new Error("Invalid Telegram handoff allocation; reconcile retained attempt before retry");
 }
@@ -245,15 +263,63 @@ export function writeTelegramHandoffAllocation(
   });
 }
 
-export function clearTelegramHandoffAllocation(
+function sameTelegramAllocation(
+  left: TelegramAllocationIdentity,
+  right: TelegramAllocationIdentity,
+): boolean {
+  return left.sessionId === right.sessionId && left.attemptId === right.attemptId;
+}
+
+export function reconcileTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+  expected: TelegramAllocationIdentity,
+): boolean {
+  const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+  if (!fence?.outcome || !sameTelegramAllocation(fence, expected)) return false;
+  const pending = readTelegramAllocation(dataDir, fence.sessionId);
+  if (pending) {
+    if (
+      !sameTelegramAllocation(fence, pending) ||
+      pending.handoffSourceId !== predecessorId ||
+      pending.phase !== telegramOutcomePhase[fence.outcome]
+    )
+      return false;
+    deleteTelegramAllocation(dataDir, pending.sessionId);
+  }
+  rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+  return true;
+}
+
+export function finishTelegramAllocation(
   dataDir: string,
   allocation: TelegramTopicAllocation,
+  outcome: TelegramAllocationOutcome,
 ): void {
   const predecessorId = allocation.handoffSourceId;
-  if (!predecessorId) return;
-  const current = readTelegramHandoffAllocation(dataDir, predecessorId);
-  if (current?.sessionId === allocation.sessionId && current.attemptId === allocation.attemptId)
-    rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+  if (!predecessorId) {
+    deleteTelegramAllocation(dataDir, allocation.sessionId);
+    return;
+  }
+  const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+  const pending = readTelegramAllocation(dataDir, allocation.sessionId);
+  if (
+    !fence ||
+    !sameTelegramAllocation(fence, allocation) ||
+    (fence.outcome !== undefined && fence.outcome !== outcome) ||
+    !pending ||
+    !sameTelegramAllocation(pending, allocation) ||
+    pending.handoffSourceId !== predecessorId ||
+    pending.phase !== telegramOutcomePhase[outcome]
+  )
+    throw new Error("Telegram handoff allocation changed before settlement");
+  // Keep the outcome on the predecessor until both records can be retired.
+  writePrivateJsonFile(telegramHandoffAllocationPath(dataDir, predecessorId), {
+    ...fence,
+    outcome,
+  });
+  if (!reconcileTelegramHandoffAllocation(dataDir, predecessorId, allocation))
+    throw new Error("Telegram handoff allocation changed during retirement");
 }
 
 function isTelegramRouteSnapshot(value: unknown): value is TelegramRouteSnapshot {

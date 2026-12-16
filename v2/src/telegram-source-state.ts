@@ -71,9 +71,16 @@ export function claimTelegramTopicDeletion(
   };
 }
 
+type TelegramRequestStart = (
+  start: () => Promise<Response>,
+) => Promise<{ request: Promise<Response> } | null>;
+
 interface TelegramTransport {
-  signal: AbortSignal;
+  signal?: AbortSignal;
+  startRequest?: TelegramRequestStart;
 }
+
+class TelegramNoticeRetired extends Error {}
 
 async function lifecycleTransport<T>(
   task: (transport: TelegramTransport) => Promise<T>,
@@ -160,29 +167,35 @@ async function callTelegram<T>(
     rejectionOnlyRetry?: true;
   } = {},
 ): Promise<T> {
+  const lifecycleSignal = options.transport?.signal;
   for (let attempt = 0; ; attempt += 1) {
-    const controller = options.transport ? new AbortController() : undefined;
+    const controller = lifecycleSignal ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), 10_000) : undefined;
     const signal =
-      controller && options.transport
-        ? AbortSignal.any([controller.signal, options.transport.signal])
+      controller && lifecycleSignal
+        ? AbortSignal.any([controller.signal, lifecycleSignal])
         : undefined;
     try {
-      const request = fetch(
-        `https://api.telegram.org/bot${config.token}/${method}`,
-        body instanceof FormData
-          ? {
-              method: "POST",
-              body,
-              ...(signal ? { signal } : {}),
-            }
-          : {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify(body),
-              ...(signal ? { signal } : {}),
-            },
-      );
+      const start = () =>
+        fetch(
+          `https://api.telegram.org/bot${config.token}/${method}`,
+          body instanceof FormData
+            ? {
+                method: "POST",
+                body,
+                ...(signal ? { signal } : {}),
+              }
+            : {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(body),
+                ...(signal ? { signal } : {}),
+              },
+        );
+      const request = options.transport?.startRequest
+        ? (await options.transport.startRequest(start))?.request
+        : start();
+      if (!request) throw new TelegramNoticeRetired();
       const response = await (signal ? abortable(request, signal) : request);
       let payload: TelegramApiResponse<T> | null = null;
       try {
@@ -204,19 +217,20 @@ async function callTelegram<T>(
         payload?.ok === false,
       );
     } catch (error) {
-      options.transport?.signal.throwIfAborted();
+      lifecycleSignal?.throwIfAborted();
       const delayMs =
         options.retry === false ||
-        (options.transport && attempt >= 2) ||
+        error instanceof TelegramNoticeRetired ||
+        (lifecycleSignal && attempt >= 2) ||
         (options.rejectionOnlyRetry &&
           (attempt >= 2 ||
             !telegramMutationWasRejected(error) ||
             !(error instanceof TelegramApiError && error.status === 429)))
           ? null
           : retryDelay(error, attempt);
-      if (options.transport && delayMs !== null && delayMs > 5_000) throw error;
+      if (lifecycleSignal && delayMs !== null && delayMs > 5_000) throw error;
       if (delayMs === null) throw error;
-      await sleep(delayMs, options.transport?.signal);
+      await sleep(delayMs, lifecycleSignal);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -344,6 +358,7 @@ async function sendTelegramPhotos(
   chatId: number,
   messageThreadId: number | undefined,
   photos: TelegramPhoto[],
+  transport?: TelegramTransport,
 ): Promise<number[]> {
   const form = new FormData();
   form.set("chat_id", String(chatId));
@@ -361,7 +376,10 @@ async function sendTelegramPhotos(
   if (only && photos.length === 1) {
     form.set("photo", file(only));
     const id = messageId(
-      await callTelegram<unknown>(config, "sendPhoto", form, { rejectionOnlyRetry: true }),
+      await callTelegram<unknown>(config, "sendPhoto", form, {
+        transport,
+        rejectionOnlyRetry: true,
+      }),
     );
     if (id === undefined) {
       throw new Error("Telegram photo outcome unknown: no valid message id; not resent");
@@ -374,6 +392,7 @@ async function sendTelegramPhotos(
   );
   for (const [index, photo] of photos.entries()) form.set(`p${index}`, file(photo));
   const sent = await callTelegram<unknown>(config, "sendMediaGroup", form, {
+    transport,
     rejectionOnlyRetry: true,
   });
   const ids = Array.isArray(sent)
@@ -556,6 +575,7 @@ interface TelegramReplyOptions {
   sessionLabel?: string;
   lifecycle?: boolean;
   images?: TelegramPhoto[];
+  startRequest?: TelegramRequestStart;
 }
 
 export async function sendTelegramReply(
@@ -566,9 +586,18 @@ export async function sendTelegramReply(
 ): Promise<TelegramReplySendResult> {
   return options.lifecycle
     ? lifecycleTransport((transport) =>
-        sendTelegramReplyWithTransport(config, target, text, options, transport),
+        sendTelegramReplyWithTransport(config, target, text, options, {
+          ...transport,
+          ...(options.startRequest ? { startRequest: options.startRequest } : {}),
+        }),
       )
-    : sendTelegramReplyWithTransport(config, target, text, options);
+    : sendTelegramReplyWithTransport(
+        config,
+        target,
+        text,
+        options,
+        options.startRequest ? { startRequest: options.startRequest } : undefined,
+      );
 }
 
 async function sendTelegramReplyWithTransport(
@@ -624,22 +653,28 @@ async function sendTelegramReplyWithTransport(
       );
       messageIds.push(target.statusMessageId);
     } catch (error) {
+      if (error instanceof TelegramNoticeRetired) return { messageIds };
       if (isNotModifiedError(error)) {
         messageIds.push(target.statusMessageId);
       } else {
         if (!telegramMutationWasRejected(error)) throw error;
         // The edit failed for good: send new, as plain text (no second HTML attempt).
-        collect(
-          await sendPlainTelegramMessage(
-            config,
-            target.chatId,
-            firstChunk.plain,
-            target.messageThreadId,
-            firstChunkMarkup,
-            undefined,
-            transport,
-          ),
-        );
+        try {
+          collect(
+            await sendPlainTelegramMessage(
+              config,
+              target.chatId,
+              firstChunk.plain,
+              target.messageThreadId,
+              firstChunkMarkup,
+              undefined,
+              transport,
+            ),
+          );
+        } catch (fallbackError) {
+          if (fallbackError instanceof TelegramNoticeRetired) return { messageIds };
+          throw fallbackError;
+        }
       }
     }
     try {
@@ -656,6 +691,8 @@ async function sendTelegramReplyWithTransport(
         );
       }
     } catch (error) {
+      if (error instanceof TelegramNoticeRetired)
+        return { statusMessageIdConsumed: true, messageIds };
       throw partialFailure(error);
     }
     return { statusMessageIdConsumed: true, messageIds };
@@ -664,7 +701,20 @@ async function sendTelegramReplyWithTransport(
   // Photos go first, the text below them in the same thread. A placeholder
   // would stay above the photos, so it is deleted after the text, not edited.
   if (images.length > 0) {
-    messageIds.push(...(await sendTelegramPhotos(config, target.chatId, messageThreadId, images)));
+    try {
+      messageIds.push(
+        ...(await sendTelegramPhotos(
+          config,
+          target.chatId,
+          messageThreadId,
+          images,
+          transport?.startRequest ? { startRequest: transport.startRequest } : undefined,
+        )),
+      );
+    } catch (error) {
+      if (error instanceof TelegramNoticeRetired) return { messageIds };
+      throw error;
+    }
   }
   try {
     for (const [index, chunk] of chunks.entries()) {
@@ -680,6 +730,7 @@ async function sendTelegramReplyWithTransport(
       );
     }
   } catch (error) {
+    if (error instanceof TelegramNoticeRetired) return { messageIds };
     if (images.length === 0 && messageIds.length === 0) throw error;
     throw partialFailure(error);
   }
