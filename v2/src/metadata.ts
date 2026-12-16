@@ -3613,15 +3613,15 @@ export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string
       } catch {
         throw invalidState();
       }
-      const bindingEnvelope = isRecord(state) && Object.hasOwn(state, "bindings");
+      if (!isRecord(state)) throw invalidState();
       if (
-        !bindingEnvelope &&
+        !Object.hasOwn(state, "bindings") &&
         project.name === "reply-targets" &&
         isTelegramReplyTarget(state) &&
         source.name === `${encodeURIComponent(state.sessionId)}.json`
       )
         continue;
-      const bindings = bindingEnvelope ? state["bindings"] : undefined;
+      const bindings = state["bindings"];
       if (!Array.isArray(bindings) || !bindings.every(isTelegramBinding)) {
         throw invalidState();
       }
