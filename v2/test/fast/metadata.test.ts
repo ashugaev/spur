@@ -25,6 +25,7 @@ import {
   writeTelegramTopicGcFailures,
   deletePendingSendBatch,
   deletePendingSendBatchConditional,
+  deleteTelegramReplyTarget,
   deleteTelegramSourceStateForSession,
   deleteWorkItemLifecycle,
   hasPendingTelegramSend,
@@ -107,6 +108,20 @@ it("reconciles positive topic creation evidence against all durable bindings", a
   writeTelegramBindings(dataDir, "reply-targets", "tg", [topic]);
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
   writeTelegramBindings(dataDir, "reply-targets", "tg", []);
+  const replyHistory = join(dataDir, "source-state", "telegram-reply-targets");
+  writeFileSync(join(replyHistory, "api-old.json"), "{");
+  writeFileSync(join(replyHistory, "api-null.json"), "null");
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([topic]);
+  const legacy = join(dataDir, "source-state", "telegram", "reply-targets");
+  writeFileSync(join(legacy, "old-source.json"), "{");
+  expect(() => listUnboundManagedTelegramTopics(dataDir)).toThrow(
+    "Invalid Telegram binding state in reply-targets/old-source.json",
+  );
+  writeFileSync(join(legacy, "old-source.json"), "null");
+  expect(() => listUnboundManagedTelegramTopics(dataDir)).toThrow("Invalid Telegram binding state");
+  writeFileSync(join(legacy, "old-source.json"), JSON.stringify({ bindings: [topic, {}] }));
+  expect(() => listUnboundManagedTelegramTopics(dataDir)).toThrow("Invalid Telegram binding state");
+  writeTelegramBindings(dataDir, "reply-targets", "old-source", []);
 
   writeTelegramBindings(dataDir, "former-project", "former-source", [
     {
@@ -125,6 +140,40 @@ it("reconciles positive topic creation evidence against all durable bindings", a
   writeTelegramBindings(dataDir, "former-project", "former-source", []);
   forgetManagedTelegramTopic(dataDir, topic.chatId, topic.messageThreadId);
   forgetManagedTelegramTopic(dataDir, topic.chatId, topic.messageThreadId);
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
+});
+
+it("migrates legacy Telegram reply history without deleting a colliding binding file", async () => {
+  const dataDir = await newDataDir();
+  const target = {
+    projectId: "api",
+    sourceId: "tg",
+    sessionId: "api-1",
+    chatId: -123,
+    messageThreadId: 22,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const legacyDir = join(dataDir, "source-state", "telegram", "reply-targets");
+  const path = join(legacyDir, "api-1.json");
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(path, JSON.stringify(target));
+  recordManagedTelegramTopic(dataDir, target);
+  expect(readTelegramReplyTarget(dataDir, target.sessionId)).toEqual(target);
+  expect(listTelegramTopicSessionIds(dataDir, [])).toEqual(new Set([target.sessionId]));
+  expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([
+    { projectId: "api", sourceId: "tg", sessionId: "api-1", chatId: -123, messageThreadId: 22 },
+  ]);
+  writeTelegramReplyTarget(dataDir, { ...target, topicName: "Updated" });
+  expect(existsSync(path)).toBe(false);
+  expect(readTelegramReplyTarget(dataDir, target.sessionId)?.topicName).toBe("Updated");
+  writeFileSync(path, JSON.stringify(target));
+  deleteTelegramReplyTarget(dataDir, target.sessionId);
+  expect(readTelegramReplyTarget(dataDir, target.sessionId)).toBeNull();
+
+  writeTelegramBindings(dataDir, "reply-targets", target.sessionId, [target]);
+  writeTelegramReplyTarget(dataDir, target);
+  deleteTelegramReplyTarget(dataDir, target.sessionId);
+  expect(existsSync(path)).toBe(true);
   expect(listUnboundManagedTelegramTopics(dataDir)).toEqual([]);
 });
 

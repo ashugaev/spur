@@ -2028,12 +2028,13 @@ async function acceptStoppedTopicText(
   const deps = runtime.deps;
   const queue = deps.queueStoppedTelegramText;
   const from = message.from;
+  const text = message.text?.trim();
   const threadId = message.message_thread_id;
   const updateId = ctx.update?.update_id;
   if (
     !queue ||
     !from ||
-    !message.text.trim() ||
+    !text ||
     message.chat.id >= 0 ||
     threadId === undefined ||
     threadId <= 1 ||
@@ -2064,7 +2065,7 @@ async function acceptStoppedTopicText(
   let admission: StoppedTelegramTextAdmission;
   try {
     admission = await queue({
-      ...eventData(message, binding.sessionId, message.text.trim()),
+      ...eventData(message, binding.sessionId, text),
       messageThreadId: threadId,
       updateId,
     });

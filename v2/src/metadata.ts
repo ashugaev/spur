@@ -174,14 +174,14 @@ function telegramMessageFilePath(dataDir: string, projectId: string, sourceId: s
   return join(dataDir, "source-state", "telegram", projectId, "messages", `${sourceId}.json`);
 }
 
-function telegramReplyTargetFilePath(dataDir: string, sessionId: string): string {
-  return join(
-    dataDir,
-    "source-state",
-    "telegram",
-    "reply-targets",
-    `${encodeURIComponent(sessionId)}.json`,
-  );
+function telegramReplyTargetDir(dataDir: string, legacy = false): string {
+  return legacy
+    ? join(dataDir, "source-state", "telegram", "reply-targets")
+    : join(dataDir, "source-state", "telegram-reply-targets");
+}
+
+function telegramReplyTargetFilePath(dataDir: string, sessionId: string, legacy = false): string {
+  return join(telegramReplyTargetDir(dataDir, legacy), `${encodeURIComponent(sessionId)}.json`);
 }
 
 function runtimeLogCursorDir(dataDir: string, sessionId: string): string {
@@ -2889,9 +2889,12 @@ export function deleteWorkItemLifecycle(
   writeWorkItemLifecycles(dataDir, projectId, sourceId, records);
 }
 
-export function readPendingSendBatches(dataDir: string): Map<string, PersistedPendingBatch> {
+export function readPendingSendBatches(
+  dataDir: string,
+  options?: { strict?: true },
+): Map<string, PersistedPendingBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
-  return existsSync(path) ? readPendingSendBatchesFile(path) : new Map();
+  return existsSync(path) ? readPendingSendBatchesFile(path, options?.strict) : new Map();
 }
 
 export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpawnWork> {
@@ -3011,12 +3014,7 @@ export function hasPendingTelegramSend(
   sessionId: string,
   options: { unclaimedOnly?: true; strict?: true } = {},
 ): boolean {
-  const path = pendingSendBatchesFilePath(dataDir);
-  const batches =
-    options.strict && existsSync(path)
-      ? readPendingSendBatchesFile(path, true)
-      : readPendingSendBatches(dataDir);
-  for (const record of batches.values()) {
+  for (const record of readPendingSendBatches(dataDir, options).values()) {
     if (record.batch.kind !== "telegram" || record.batch.sessionId !== sessionId) continue;
     if (options.unclaimedOnly && record.claim) continue;
     return true;
@@ -3060,9 +3058,12 @@ export function deletePendingSendBatch(dataDir: string, queueKey: string): void 
 export function readPendingSendBatch(
   dataDir: string,
   workId: string,
+  options?: { strict?: true },
 ): PersistedPendingBatch | null {
   return (
-    [...readPendingSendBatches(dataDir).values()].find((record) => record.workId === workId) ?? null
+    [...readPendingSendBatches(dataDir, options).values()].find(
+      (record) => record.workId === workId,
+    ) ?? null
   );
 }
 
@@ -3515,10 +3516,21 @@ export function readTelegramReplyTarget(
   sessionId: string,
 ): TelegramReplyTarget | null {
   const path = telegramReplyTargetFilePath(dataDir, sessionId);
+  return readTelegramReplyTargetFile(
+    existsSync(path) ? path : telegramReplyTargetFilePath(dataDir, sessionId, true),
+    sessionId,
+  );
+}
+
+function readTelegramReplyTargetFile(path: string, sessionId: string): TelegramReplyTarget | null {
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    return isTelegramReplyTarget(parsed) ? parsed : null;
+    return isTelegramReplyTarget(parsed) &&
+      !Object.hasOwn(parsed, "bindings") &&
+      parsed.sessionId === sessionId
+      ? parsed
+      : null;
   } catch {
     return null;
   }
@@ -3542,12 +3554,14 @@ export function listTelegramTopicSessionIds(
       }
     }
   }
-  const targetDir = join(dataDir, "source-state", "telegram", "reply-targets");
-  if (existsSync(targetDir)) {
+  for (const legacy of [false, true]) {
+    const targetDir = telegramReplyTargetDir(dataDir, legacy);
+    if (!existsSync(targetDir)) continue;
     for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {
-        ids.add(decodeURIComponent(entry.name.slice(0, -".json".length)));
+        const id = decodeURIComponent(entry.name.slice(0, -".json".length));
+        if (!legacy || readTelegramReplyTargetFile(join(targetDir, entry.name), id)) ids.add(id);
       } catch {
         continue;
       }
@@ -3589,11 +3603,27 @@ export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string
     const projectDir = join(bindingRoot, project.name);
     for (const source of readdirSync(projectDir, { withFileTypes: true })) {
       if (!source.isFile() || !source.name.endsWith(".json")) continue;
-      const state = readTelegramStateFile(join(projectDir, source.name));
-      if (project.name === "reply-targets" && isTelegramReplyTarget(state)) continue;
-      const { bindings } = state;
+      const invalidState = () =>
+        new Error(
+          `Invalid Telegram binding state in ${project.name}/${source.name}; repair it before reconciling topics`,
+        );
+      let state: unknown;
+      try {
+        state = readTelegramStateFile(join(projectDir, source.name));
+      } catch {
+        throw invalidState();
+      }
+      const bindingEnvelope = isRecord(state) && Object.hasOwn(state, "bindings");
+      if (
+        !bindingEnvelope &&
+        project.name === "reply-targets" &&
+        isTelegramReplyTarget(state) &&
+        source.name === `${encodeURIComponent(state.sessionId)}.json`
+      )
+        continue;
+      const bindings = bindingEnvelope ? state["bindings"] : undefined;
       if (!Array.isArray(bindings) || !bindings.every(isTelegramBinding)) {
-        throw new Error("Invalid Telegram binding state; repair it before reconciling topics");
+        throw invalidState();
       }
       for (const binding of bindings) {
         if (binding.chatId >= 0 || (binding.messageThreadId ?? 0) <= 1) continue;
@@ -3706,10 +3736,17 @@ export function writeTelegramReplyTarget(
     ...target,
     updatedAt: new Date().toISOString(),
   });
+  deleteLegacyTelegramReplyTarget(dataDir, target.sessionId);
 }
 
 export function deleteTelegramReplyTarget(dataDir: string, sessionId: string): void {
+  deleteLegacyTelegramReplyTarget(dataDir, sessionId);
   rmSync(telegramReplyTargetFilePath(dataDir, sessionId), { force: true });
+}
+
+function deleteLegacyTelegramReplyTarget(dataDir: string, sessionId: string): void {
+  const path = telegramReplyTargetFilePath(dataDir, sessionId, true);
+  if (readTelegramReplyTargetFile(path, sessionId)) rmSync(path, { force: true });
 }
 
 export function retireTelegramLegacyState(

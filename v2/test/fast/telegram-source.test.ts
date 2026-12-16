@@ -1904,13 +1904,7 @@ describe("telegramSourceModule", () => {
     });
     const statePath = join(dataDir, "source-state", "telegram", "api", "telegram.json");
     await expect(readFile(statePath, "utf8")).resolves.toContain('"sessionId": "api-1"');
-    const replyTargetPath = join(
-      dataDir,
-      "source-state",
-      "telegram",
-      "reply-targets",
-      "api-1.json",
-    );
+    const replyTargetPath = join(dataDir, "source-state", "telegram-reply-targets", "api-1.json");
     await expect(readFile(replyTargetPath, "utf8")).resolves.toContain('"sourceId": "telegram"');
   });
 
@@ -4050,13 +4044,7 @@ describe("telegramSourceModule", () => {
       "telegram:message",
       expect.objectContaining({ text: "hello agent" }),
     );
-    const replyTargetPath = join(
-      dataDir,
-      "source-state",
-      "telegram",
-      "reply-targets",
-      "api-1.json",
-    );
+    const replyTargetPath = join(dataDir, "source-state", "telegram-reply-targets", "api-1.json");
     await expect(readFile(replyTargetPath, "utf8")).resolves.toContain('"statusMessageId": 77');
     expect(findTelegramMessageSession(dataDir, "api", "telegram", -1001, 77)).toBe("api-1");
   });
@@ -5132,13 +5120,7 @@ describe("telegramSourceModule", () => {
       "telegram:message",
       expect.objectContaining({ text: "hello agent" }),
     );
-    const replyTargetPath = join(
-      dataDir,
-      "source-state",
-      "telegram",
-      "reply-targets",
-      "api-1.json",
-    );
+    const replyTargetPath = join(dataDir, "source-state", "telegram-reply-targets", "api-1.json");
     const persisted = JSON.parse(await readFile(replyTargetPath, "utf8")) as {
       lastInboundAt?: string;
     };
@@ -5579,7 +5561,7 @@ describe("telegramSourceModule", () => {
     expect(ctx1.reply).toHaveBeenCalledWith("Spawn failed: boom <telegram-token>");
     const statePath = join(dataDir, "source-state", "telegram", "api", "telegram.json");
     await expect(readFile(statePath, "utf8")).rejects.toThrow();
-    const replyTargetsDir = join(dataDir, "source-state", "telegram", "reply-targets");
+    const replyTargetsDir = join(dataDir, "source-state", "telegram-reply-targets");
     await expect(readFile(join(replyTargetsDir, "shp-4.json"), "utf8")).rejects.toThrow();
 
     const ctx2 = telegramContext({ text: "second try" });

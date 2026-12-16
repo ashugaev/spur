@@ -1151,7 +1151,7 @@ const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
 const expectedRestoreConversation = Symbol("expectedRestoreConversation");
 type ConversationRestoreRequest = RestoreSessionRequest & {
-  [expectedRestoreConversation]?: string;
+  [expectedRestoreConversation]?: { agentSessionId: string; stillAssigned: () => boolean };
 };
 
 // Session-like owner of Telegram topic state; "missing" = no record on disk.
@@ -20727,8 +20727,14 @@ export class SessionService {
     );
   }
 
-  restoreTelegramConversation(sessionId: string, agentSessionId: string): Promise<SessionView> {
-    const request: ConversationRestoreRequest = { [expectedRestoreConversation]: agentSessionId };
+  restoreTelegramConversation(
+    sessionId: string,
+    agentSessionId: string,
+    stillAssigned: () => boolean,
+  ): Promise<SessionView> {
+    const request: ConversationRestoreRequest = {
+      [expectedRestoreConversation]: { agentSessionId, stillAssigned },
+    };
     return this.restore(sessionId, request);
   }
 
@@ -27462,7 +27468,14 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
-    const expectedConversation = request[expectedRestoreConversation];
+    const conversation = request[expectedRestoreConversation];
+    const expectedConversation = conversation?.agentSessionId;
+    const assertTopicAssignment = () => {
+      if (conversation && !conversation.stillAssigned()) {
+        throw new Error("Telegram topic assignment changed before restore");
+      }
+    };
+    assertTopicAssignment();
     if (
       expectedConversation &&
       (session.status !== "stopped" || session.agentSessionId !== expectedConversation)
@@ -27836,6 +27849,7 @@ export class SessionService {
         if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
+        assertTopicAssignment();
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -27925,12 +27939,14 @@ export class SessionService {
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
 
+      assertTopicAssignment();
       await createTmuxSession({
         sessionName: current.tmuxSession,
         cwd: current.worktreePath,
         launchCommand: restoreLaunchCommand,
         launchScriptDir: sessionToolDir,
         ...(operation ? { operation } : {}),
+        ...(conversation ? { beforeLaunch: assertTopicAssignment } : {}),
         env,
       });
       operation?.assertActive();

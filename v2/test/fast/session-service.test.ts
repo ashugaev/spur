@@ -88930,8 +88930,21 @@ describe("SessionService", () => {
       const service = await startService();
 
       await expect(
-        service.restoreTelegramConversation("api-1", "retained-conversation"),
+        service.restoreTelegramConversation("api-1", "retained-conversation", () => true),
       ).rejects.toThrow("Stopped session conversation changed before restore");
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("refuses stopped Telegram restore after the topic is unassigned", async () => {
+      seedGc([], {
+        live: [{ ...gcRecord("api-1", "stopped"), agentSessionId: "retained-conversation" }],
+      });
+      const service = await startService();
+
+      await expect(
+        service.restoreTelegramConversation("api-1", "retained-conversation", () => false),
+      ).rejects.toThrow("Telegram topic assignment changed before restore");
       expect(createTmuxSessionMock).not.toHaveBeenCalled();
       service.dispose();
     });
