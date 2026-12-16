@@ -63,7 +63,7 @@ import type { RollbackState } from "../../src/update-state.js";
 
 const EMPTY_STATE: RollbackState = { version: 1, lastKnownGood: null, inProgress: null };
 
-// Reinit fixtures install units below their fake HOME, independently of the runner.
+// Unit fixtures use temporary HOME paths, independent of the runner's XDG setting.
 beforeEach(() => vi.stubEnv("XDG_CONFIG_HOME", undefined));
 afterEach(() => vi.unstubAllEnvs());
 
