@@ -409,6 +409,7 @@ type DemandMode =
   | "required"
   | "before-quality"
   | "after-quality"
+  | "quality-workload"
   | "all-success"
   | "cancelled"
   | "old-head"
@@ -420,6 +421,7 @@ function harness(
   mode: DemandMode = "required",
   stage: Stage = "quality",
   base = B,
+  qualityName = "Quality Build and Unit Tests",
 ) {
   let time = 0;
   const own = fixture(1, "d".repeat(40), base),
@@ -466,6 +468,7 @@ function harness(
   });
   let candidateJobs = [job("Quality", 0)];
   if (mode === "before-quality") candidateJobs = [job("quality-admission / Admission", 0)];
+  if (mode === "quality-workload") candidateJobs = [job(qualityName, 0)];
   if (mode === "after-quality")
     candidateJobs = [
       job("Quality", 0, "completed", "success"),
@@ -622,7 +625,7 @@ test.each([
   expect(result.classification).toBe("ordinary");
   expect(result.waitMs).toBe(0);
 });
-test.each(["required", "before-quality", "after-quality"] as DemandMode[])(
+test.each(["required", "before-quality", "after-quality", "quality-workload"] as DemandMode[])(
   "%s genuine unfinished demand holds ordinary work and revalidates after completion",
   async (mode) => {
     const h = harness(false, mode);
@@ -787,10 +790,14 @@ test.each(["quality", "playwright", "runtime-integration", "real-agent-smoke"] a
   },
 );
 
-test.each(["producer", "head", "name", "attempt"] as const)(
-  "parallel admission rejects candidate %s mismatch before creating a hold",
-  async (field) => {
-    const h = harness(false, "before-quality", "runtime-integration");
+test.each(
+  (["before-quality", "quality-workload"] as const).flatMap((mode) =>
+    (["producer", "head", "name", "attempt"] as const).map((field) => ({ mode, field })),
+  ),
+)(
+  "parallel admission rejects $mode candidate $field mismatch before creating a hold",
+  async ({ mode, field }) => {
+    const h = harness(false, mode, "runtime-integration");
     const transport = h.input.fetch;
     h.input.fetch = async (url, options) => {
       const response = await transport(url, options);
@@ -818,6 +825,42 @@ test.each(["producer", "head", "name", "attempt"] as const)(
       field === "attempt" ? "ci-job-provenance-mismatch" : "ci-check-provenance-mismatch",
     );
     expect(result.waitMs).toBe(0);
+  },
+);
+
+test.each(["quality-static", "quality-tests", "quality-fixtures"])(
+  "%s real workload creates verified unfinished demand before the Quality check exists",
+  async (id) => {
+    const name = present(present((await workflow("ci.yml")).jobs[id]).name);
+    const h = harness(false, "quality-workload", "quality", B, name);
+    h.input.wait = async (ms) => {
+      h.advance(ms);
+      h.finishDemand();
+    };
+    expect((await controller.runAdmission(h.input)).waitMs).toBe(30_000);
+    expect(h.trace).toContain(`/repos/${repository}/check-runs/50`);
+  },
+);
+test.each(["failure", "cancelled", "skipped"])(
+  "Quality workload %s cannot create a hold",
+  async (conclusion) => {
+    const h = harness(false, "quality-workload");
+    const transport = h.input.fetch;
+    h.input.fetch = async (url, options) => {
+      const response = await transport(url, options);
+      if (String(url).includes("/runs/20/attempts/1/jobs")) {
+        const listing = (await response.json()) as {
+          jobs: Array<{ status: string; conclusion: string | null }>;
+        };
+        for (const job of listing.jobs) {
+          job.status = "completed";
+          job.conclusion = conclusion;
+        }
+        return Response.json(listing);
+      }
+      return response;
+    };
+    expect((await controller.runAdmission(h.input)).waitMs).toBe(0);
   },
 );
 

@@ -18,6 +18,11 @@ export const REQUIRED_CONTEXTS = [
   "Runtime Integration",
   "Real-Agent Smoke",
 ];
+const QUALITY_WORKLOADS = [
+  "Quality Static and Go",
+  "Quality Build and Unit Tests",
+  "Quality Offline and Deploy Fixtures",
+];
 const HASH = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
@@ -623,12 +628,18 @@ async function unfinishedCi(api, policy, pr) {
     .filter(([, stage]) => stage.workflow === "ci.yml")
     .map(([stage]) => `${stage}-admission / Admission`);
   const admissions = jobs.filter((job) => admissionNames.includes(job.name));
+  const workloads = jobs.filter((job) => QUALITY_WORKLOADS.includes(job.name));
+  const tracked = [...required, ...admissions, ...workloads];
   // Hosted admission is unfinished CI, including before the first real job exists.
   // An unrelated optional job cannot create demand after all four real jobs finish.
-  if (!required.length && !admissions.length) return run.status === "queued" && jobs.length === 0;
-  if (required.some((job) => job.status === "completed" && job.conclusion !== "success"))
+  if (!tracked.length) return run.status === "queued" && jobs.length === 0;
+  if (
+    [...required, ...workloads].some(
+      (job) => job.status === "completed" && job.conclusion !== "success",
+    )
+  )
     return false;
-  for (const job of [...required, ...admissions]) {
+  for (const job of tracked) {
     insist(
       job.run_attempt === run.run_attempt && job.head_sha === pr.head.sha,
       "ci-job-provenance-mismatch",
@@ -643,7 +654,7 @@ async function unfinishedCi(api, policy, pr) {
       "ci-check-provenance-mismatch",
     );
   }
-  return [...required, ...admissions].some((job) =>
+  return tracked.some((job) =>
     ["queued", "in_progress", "waiting", "pending"].includes(job.status),
   );
 }
