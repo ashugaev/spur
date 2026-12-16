@@ -63,7 +63,7 @@ import type { RollbackState } from "../../src/update-state.js";
 
 const EMPTY_STATE: RollbackState = { version: 1, lastKnownGood: null, inProgress: null };
 
-// Reinit fixtures install units below their fake HOME, independently of the runner.
+// Unit fixtures use temporary HOME paths, independent of the runner's XDG setting.
 beforeEach(() => vi.stubEnv("XDG_CONFIG_HOME", undefined));
 afterEach(() => vi.unstubAllEnvs());
 
@@ -531,30 +531,35 @@ describe("reinitUnits", () => {
     else process.env["PATH"] = originalPath;
   });
 
-  it("preserves the deployed web port and external exposure when reinstalling units", async () => {
-    const home = await mkdtemp(join(tmpdir(), "spur-update-reinit-"));
-    const unitDir = join(home, ".config", "systemd", "user");
-    await mkdir(unitDir, { recursive: true });
-    await writeFile(
-      join(unitDir, "spur-daemon.service"),
-      "[Service]\nExecStart=/usr/bin/node cli.js\n",
-      "utf-8",
-    );
-    await writeFile(
-      join(unitDir, "spur-web.service"),
-      "[Service]\nEnvironment=PORT=6200\nEnvironment=WEB_HOST=0.0.0.0\n",
-      "utf-8",
-    );
-    process.env["HOME"] = home;
+  it.each(["home", "xdg"] as const)(
+    "preserves the deployed web port and external exposure with %s config",
+    async (location) => {
+      const home = await mkdtemp(join(tmpdir(), "spur-update-reinit-"));
+      const configHome = join(home, location === "xdg" ? "custom-config" : ".config");
+      if (location === "xdg") vi.stubEnv("XDG_CONFIG_HOME", configHome);
+      const unitDir = join(configHome, "systemd", "user");
+      await mkdir(unitDir, { recursive: true });
+      await writeFile(
+        join(unitDir, "spur-daemon.service"),
+        "[Service]\nExecStart=/usr/bin/node cli.js\n",
+        "utf-8",
+      );
+      await writeFile(
+        join(unitDir, "spur-web.service"),
+        "[Service]\nEnvironment=PORT=6200\nEnvironment=WEB_HOST=0.0.0.0\n",
+        "utf-8",
+      );
+      process.env["HOME"] = home;
 
-    reinitUnits("/tmp/cli.js");
+      reinitUnits("/tmp/cli.js");
 
-    expect(runNpmInitMock).toHaveBeenCalledWith("/tmp/cli.js", {
-      webPort: "6200",
-      exposeWeb: true,
-      tailscale: "off",
-    });
-  });
+      expect(runNpmInitMock).toHaveBeenCalledWith("/tmp/cli.js", {
+        webPort: "6200",
+        exposeWeb: true,
+        tailscale: "off",
+      });
+    },
+  );
 
   it("defaults to loopback:5555 when the web unit carries no overrides", async () => {
     const home = await mkdtemp(join(tmpdir(), "spur-update-reinit-"));

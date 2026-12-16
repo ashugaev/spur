@@ -1930,6 +1930,7 @@ interface SessionStateResult {
   source: StateSource;
   historySourcePath?: string | null;
   workspacePresent: boolean;
+  workspaceDiagnostic?: string;
   serverError: boolean;
   serverErrorEvidence?: "error" | "recovered";
   rateLimitResetAt?: string;
@@ -2250,6 +2251,28 @@ function statusFallbackState(
 // State of a record that is not live: nothing to probe, the record decides.
 function statusDerivedState(session: SessionRecord): SessionState {
   return hasRetainedSessionError(session) ? "error" : statusFallbackState(session);
+}
+
+function projectDeliberateStop(
+  session: SessionRecord,
+  state: SessionState,
+  runtime: SessionRuntimeSnapshot,
+  workspaceDiagnostic: string | undefined,
+): SessionState {
+  if (
+    state !== "error" ||
+    runtime.runtimeAlive ||
+    runtime.probeUnresponsive ||
+    workspaceDiagnostic ||
+    (session.status !== "paused" &&
+      (session.status !== "stopped" ||
+        (session.stopReason !== "manual_pause" &&
+          session.stopReason !== "stale_timeout" &&
+          session.stopReason !== "memory_shed" &&
+          session.stopReason !== "token_budget")))
+  )
+    return state;
+  return isStaleParked(session) ? "stale" : "stopped";
 }
 
 // True only while a reported rate limit is both flagged AND, when it carries
@@ -33023,6 +33046,7 @@ export class SessionService {
         source: "status",
         historySourcePath: null,
         workspacePresent: workspace.exists,
+        ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
         serverError: false,
         agentActivityAt: null,
       };
@@ -33095,6 +33119,7 @@ export class SessionService {
         source: "status",
         historySourcePath: null,
         workspacePresent: workspace.exists,
+        ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
         serverError: false,
         agentActivityAt: null,
       };
@@ -33946,6 +33971,18 @@ export class SessionService {
       classifiedDetail = "State: needs_input (launch prompt unconfirmed)";
     }
 
+    const projectedState = projectDeliberateStop(
+      effectiveSession,
+      state,
+      runtime,
+      workspace.diagnostic,
+    );
+    if (projectedState !== state) {
+      state = projectedState;
+      stateSource = "status";
+      classifiedDetail = `State: ${state}`;
+    }
+
     if (!readSession(this.config.dataDir, session.id) || classifiedDetail === undefined) {
       this.lastClassifiedLogStates.delete(session.id);
     } else {
@@ -33970,6 +34007,7 @@ export class SessionService {
       serverError: state === "error" && hasServerErrorRecord,
       ...(serverErrorEvidence ? { serverErrorEvidence } : {}),
       workspacePresent: workspace.exists,
+      ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
       agentActivityAt,
       ...(rateLimitExpiredAtMs !== undefined ? { rateLimitExpiredAtMs } : {}),
       ...(state === "rate_limited" && activeRateLimitResetAt
@@ -34075,7 +34113,12 @@ export class SessionService {
       rateLimitResetAt: _oldReset,
       ...dashboardSession
     } = session;
-    const rawState = hasRetainedSessionError(session) ? "error" : classified.state;
+    const rawState = projectDeliberateStop(
+      session,
+      hasRetainedSessionError(session) ? "error" : classified.state,
+      classified.runtime,
+      classified.workspaceDiagnostic,
+    );
     const state = projectTaskStatus(
       session,
       rawState,
@@ -34506,7 +34549,14 @@ export class SessionService {
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
     classified.session = session;
-    if (hasRetainedSessionError(session)) classified.state = "error";
+    const projectedState = projectDeliberateStop(
+      session,
+      hasRetainedSessionError(session) ? "error" : classified.state,
+      classified.runtime,
+      classified.workspaceDiagnostic,
+    );
+    if (projectedState !== classified.state) classified.source = "status";
+    classified.state = projectedState;
     const state = projectTaskStatus(
       session,
       classified.state,
