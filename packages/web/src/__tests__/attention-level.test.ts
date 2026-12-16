@@ -63,6 +63,9 @@ describe("getAttentionLevel", () => {
       baseView({ status: "budget_limited", state: "budget_limited", runtimeAlive: false }),
     );
     expect(getAttentionLevel(session)).toBe("respond");
+    expect(getAttentionLevel({ ...session, state: "error", error: "historical diagnostic" })).toBe(
+      "respond",
+    );
     expect(isRestorable(session)).toBe(true);
   });
   it("puts errored sessions in the error lane", () => {
@@ -77,6 +80,26 @@ describe("getAttentionLevel", () => {
 
     expect(getAttentionLevel(session)).toBe("error");
   });
+
+  it.each(["stopped", "stale"] as const)(
+    "keeps authoritative dead %s sessions with historical errors in Stopped",
+    (state) => {
+      const session = toDashboardSession(
+        baseView({
+          status: "stopped",
+          state,
+          runtimeAlive: false,
+          error: "Session status detection failed: tmux probe aborted",
+        }),
+      );
+      expect(getAttentionLevel(session)).toBe("stopped");
+      expect(isRestorable(session)).toBe(true);
+      expect(session.error).toBe("Session status detection failed: tmux probe aborted");
+      expect(getAttentionLevel({ ...session, hasServiceIssues: true })).toBe("error");
+      expect(getAttentionLevel({ ...session, runtimeAlive: true })).toBe("error");
+      expect(getAttentionLevel({ ...session, state: "error" })).toBe("error");
+    },
+  );
 
   it("puts stopped sessions with explicit errors in the error lane", () => {
     const session = toDashboardSession(
