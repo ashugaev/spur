@@ -1964,6 +1964,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           return "ok";
         }
         if (!response.ok) {
+          if (statusOnly && response.status === 404) return "failed";
           if (response.status === 404) {
             const baseline = await fetch("/api/runtime/info", { cache: "no-store", signal });
             if (
@@ -2002,13 +2003,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (statusOnly) {
           const snapshot = result as SpurSessionsResponse;
           const row = snapshot.sessions.find((candidate) => candidate.id === requestedSessionId);
-          if (!row) {
-            if (consumer.accept(snapshot.lifecycleInstanceId, [], read)) {
-              clearLifecycleSession();
-              throw new SessionLoadHttpError("Session not found", 404);
-            }
-            return "ok";
-          }
+          // A dashboard cache miss does not establish that the session is gone.
+          if (!row) return "ok";
           if (row.lifecycle.instanceId !== snapshot.lifecycleInstanceId)
             throw new Error("Invalid session lifecycle identity");
           const current = rawSessionRef.current;

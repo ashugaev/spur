@@ -1463,8 +1463,13 @@ export function Dashboard() {
   // tag catalog reloads too, or tags render grey until the next page load.
   const previousBackendPhaseRef = useRef(backendPhase);
   const recoveryRef = useRef<{ hidden: boolean } | null>(null);
+  const tagCatalogRecoveryPendingRef = useRef(false);
   const recoverSessions = useCallback(() => {
     const hidden = document.visibilityState === "hidden";
+    if (!hidden && tagCatalogRecoveryPendingRef.current) {
+      tagCatalogRecoveryPendingRef.current = false;
+      void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
+    }
     if (recoveryRef.current?.hidden === hidden) return;
     const owner = { hidden };
     recoveryRef.current = owner;
@@ -1502,10 +1507,9 @@ export function Dashboard() {
       previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
     previousBackendPhaseRef.current = backendPhase;
     if (!recovered) return;
+    tagCatalogRecoveryPendingRef.current = true;
     recoverSessions();
-    if (document.visibilityState !== "hidden")
-      void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
-  }, [backendPhase, queryClient, recoverSessions]);
+  }, [backendPhase, recoverSessions]);
 
   useEffect(() => {
     if (!sessionsError) {

@@ -8966,6 +8966,7 @@ describe("SessionDetail favicon", () => {
 
   it("refreshes hidden canonical status, title and request without heavy reads or stale Claude override", async () => {
     vi.useFakeTimers();
+    let statusFeed: "row" | "omitted" | "missing" = "row";
     let canonical = sessionFixture({
       slots: { title: "First title", links: [] },
       error: "Old diagnostic",
@@ -8999,10 +9000,15 @@ describe("SessionDetail favicon", () => {
       const url = typeof input === "string" ? input : input.url;
       calls.push(url);
       if (url === "/api/sessions/api-a1") return new Response(JSON.stringify(full));
-      if (url === "/api/sessions?view=status")
+      if (url === "/api/sessions?view=status") {
+        if (statusFeed === "missing") return new Response(null, { status: 404 });
         return new Response(
-          JSON.stringify({ lifecycleInstanceId: "test-instance", sessions: [canonical] }),
+          JSON.stringify({
+            lifecycleInstanceId: "test-instance",
+            sessions: statusFeed === "omitted" ? [] : [canonical],
+          }),
         );
+      }
       if (url.startsWith("/api/sessions/api-a1/conversation"))
         return new Response(JSON.stringify(conversationFixture({ state: "working" })));
       return new Response("{}");
@@ -9044,12 +9050,26 @@ describe("SessionDetail favicon", () => {
       expect(faviconMarkup()).toContain('stroke="#ff4d4d"');
       expect(screen.getByText("Hidden question?")).toBeInTheDocument();
       expect(calls).not.toContain("/api/sessions/api-a1/opened");
-      canonical = sessionFixture({ state: "waiting" });
-      await advance(30_000);
+      for (const unavailable of ["omitted", "missing"] as const) {
+        statusFeed = unavailable;
+        await advance(30_000);
+        expect(document.title).toBe("Hidden question");
+        expect(faviconMarkup()).toContain('stroke="#ff4d4d"');
+        expect(screen.getByText("Hidden question?")).toBeInTheDocument();
+        expect(screen.getByText("proof.txt")).toBeInTheDocument();
+        expect(screen.queryByTestId("session-load-failed")).not.toBeInTheDocument();
+      }
+      statusFeed = "row";
+      canonical = sessionFixture({
+        state: "waiting",
+        slots: { title: "Hidden session recovered", links: [] },
+      });
+      await advance(60_000);
+      expect(document.title).toBe("Hidden session recovered");
       expect(screen.queryByText("Hidden question?")).not.toBeInTheDocument();
       expect(calls.filter((url) => url !== "/api/sessions?view=status")).toEqual(heavyCalls);
       const statusCalls = calls.filter((url) => url === "/api/sessions?view=status").length;
-      expect(statusCalls).toBe(3);
+      expect(statusCalls).toBe(5);
       await act(async () => {
         visibility("visible");
         window.dispatchEvent(new Event("pageshow"));

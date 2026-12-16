@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { tagCatalogQueryKey } from "@/hooks/useTagCatalog";
 import type * as BackendConnectionModule from "@/lib/backend-connection-context";
-import type { ProjectInfo, SpurSessionView, SpurSessionsResponse } from "@/lib/types";
+import type {
+  ProjectInfo,
+  SpurSessionView,
+  SpurSessionsResponse,
+  SpurTagDefinition,
+} from "@/lib/types";
 
 vi.mock("next/font/google", () => ({
   JetBrains_Mono: () => ({ variable: "--font-jetbrains-mono" }),
@@ -63,6 +68,7 @@ describe("Dashboard sessions poll", () => {
   let projects: ProjectInfo[];
   let tagsOk: boolean;
   let tagsCalls: number;
+  let tags: SpurTagDefinition[];
   let t0: number;
 
   beforeEach(() => {
@@ -80,6 +86,7 @@ describe("Dashboard sessions poll", () => {
     projects = [];
     tagsOk = true;
     tagsCalls = 0;
+    tags = TAGS;
     t0 = Date.now();
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : (input as Request).url;
@@ -99,7 +106,7 @@ describe("Dashboard sessions poll", () => {
       if (url === "/api/tags") {
         tagsCalls += 1;
         if (!tagsOk) return new Response("{}", { status: 503 });
-        return new Response(JSON.stringify({ tags: TAGS }));
+        return new Response(JSON.stringify({ tags }));
       }
       if (url.startsWith("/api/runtime/")) return new Response('{"available":false}');
       return new Response("{}");
@@ -303,6 +310,34 @@ describe("Dashboard sessions poll", () => {
     expect(tagsCalls).toBe(5);
     await advance(120_000);
     expect(tagsCalls).toBe(5);
+    view.unmount();
+  });
+
+  it("defers a hidden backend recovery tag refresh until the board becomes visible", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
+    });
+    const view = render(tree(client));
+    await advance(0);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(TAGS);
+    expect(tagsCalls).toBe(1);
+
+    act(() => setVisibility("hidden"));
+    backend.phase = "disconnected";
+    view.rerender(tree(client));
+    tags = [{ name: "fresh", description: "Updated catalog", color: "hsl(100 62% 64%)" }];
+    backend.phase = "connected";
+    view.rerender(tree(client));
+    await advance(0);
+    expect(tagsCalls).toBe(1);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(TAGS);
+
+    await act(async () => {
+      setVisibility("visible");
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(tagsCalls).toBe(2);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(tags);
     view.unmount();
   });
 });
