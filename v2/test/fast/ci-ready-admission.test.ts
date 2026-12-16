@@ -853,6 +853,7 @@ type Workflow = {
           "persist-credentials"?: boolean;
           "go-version-file"?: string;
           "node-version"?: number;
+          "package-manager-cache"?: boolean;
           cache?: boolean;
           name?: string;
           path?: string;
@@ -897,7 +898,7 @@ process.exit(${exitCode});
       expect(present(definition.jobs.gitleaks).steps).toContainEqual({
         name: "Setup Node.js",
         uses: "actions/setup-node@v5",
-        with: { "node-version": 22 },
+        with: { "node-version": 22, "package-manager-cache": false },
       });
       const step = present(present(definition.jobs.gitleaks).steps).find(
         (step) => step.name === "Run Gitleaks",

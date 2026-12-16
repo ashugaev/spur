@@ -42,6 +42,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: 22
+          package-manager-cache: false
       - name: Run Gitleaks
         # Scope to the current branch's history (HEAD ancestry) only. Default
         # detect scans every ref in the clone; on the reused self-hosted runner
