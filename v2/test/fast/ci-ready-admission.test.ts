@@ -871,13 +871,17 @@ test("required jobs retain admission, fan out after Quality and preserve readonl
   };
   for (const [file, ids] of Object.entries(expected)) {
     const definition = await workflow(file);
+    const executionIds = [...ids, ...(file === "ci.yml" ? ["install-candidate"] : [])];
     expect(
       new Set(
         Object.entries(definition.jobs)
           .filter(([, job]) => job["runs-on"] !== undefined)
           .map(([id]) => id),
       ),
-    ).toEqual(new Set([...ids, ...(file === "ci.yml" ? ["install-candidate"] : [])]));
+    ).toEqual(new Set(executionIds));
+    for (const id of executionIds) {
+      expect(present(definition.jobs[id])["runs-on"]).toBe("ubuntu-latest");
+    }
     expect(definition.permissions).toEqual({
       contents: "read",
       "pull-requests": "read",
