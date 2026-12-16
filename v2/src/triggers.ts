@@ -1834,17 +1834,18 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     const resume = persisted?.stoppedTelegramText;
     const message = persisted?.batch.kind === "telegram" ? persisted.batch.messages[0] : undefined;
     if (!persisted || !resume || !message || !resume.agentSessionId) return;
+    const agentSessionId = resume.agentSessionId;
     const sessionId = message.sessionId;
     const raw = () => readSession(config.dataDir, sessionId);
     const current = raw();
-    if (!current || current.agentSessionId !== resume.agentSessionId) return;
+    if (!current || current.agentSessionId !== agentSessionId) return;
 
     const confirm = async (record: PersistedPendingBatch): Promise<boolean> => {
       const attempt = record.stoppedTelegramText?.attempt;
       if (!attempt) return false;
       const confirmed = await deps.sessionService.confirmTelegramConversationInput(
         sessionId,
-        current.agentSessionId,
+        agentSessionId,
         attempt,
       );
       if (
@@ -1879,7 +1880,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       if (view.status === "stopped" && isRestorableSession(view)) {
         if (!ownsTelegramTextTopic(config, batch.projectId, batch.sourceId, message)) return;
         try {
-          await deps.sessionService.restoreTelegramConversation(sessionId, resume.agentSessionId);
+          await deps.sessionService.restoreTelegramConversation(sessionId, agentSessionId);
           batch.notBeforeAt = Date.now();
           view = await deps.sessionService.get(sessionId);
         } catch (error) {
@@ -1921,7 +1922,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         return (
           !stopped &&
           latest?.status === "running" &&
-          latest.agentSessionId === resume.agentSessionId &&
+          latest.agentSessionId === agentSessionId &&
           latest.agentLaunchId === launchId &&
           isSendTriggerAllowed(latest, batch.triggerId) &&
           ownsTelegramTextTopic(config, batch.projectId, batch.sourceId, message)
