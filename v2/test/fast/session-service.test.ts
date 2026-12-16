@@ -15468,11 +15468,16 @@ describe("SessionService", () => {
           releaseLookup = resolve;
         });
         let lookupHeld = false;
+        let enterLookup!: () => void;
+        const lookupEntered = new Promise<void>((resolve) => {
+          enterLookup = resolve;
+        });
         const matches = internals.paneGenerationMatches.bind(internals);
         vi.spyOn(internals, "paneGenerationMatches").mockImplementation(
           async (session, generation) => {
             if (acknowledged) {
               lookupHeld = true;
+              enterLookup();
               await lookupGate;
             }
             return matches(session, generation);
@@ -15482,7 +15487,13 @@ describe("SessionService", () => {
           scenario === "replacement pane"
             ? service.send("api-1", { message: "body", queue: false })
             : service.flushQueuedMessage("api-1", "body");
-        await vi.waitFor(() => expect(lookupHeld).toBe(true));
+        await Promise.race([
+          lookupEntered,
+          delivery.then(() => {
+            throw new Error("Delivery completed before the generation lookup barrier");
+          }),
+        ]);
+        expect(lookupHeld).toBe(true);
         if (scenario !== "no edit") {
           await service.updateSlots("api-1", {
             title: "Concurrent title",
