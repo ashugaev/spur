@@ -78700,7 +78700,7 @@ describe("SessionService", () => {
         expect(result.state).toBe("stale");
       });
 
-      it("still reports error over stale_timeout when explicit error evidence is present", async () => {
+      it("keeps a dead stale_timeout record stale while retaining historical error evidence", async () => {
         const sessions = createSessionStore();
         sessions.set(
           "api-1",
@@ -78716,7 +78716,10 @@ describe("SessionService", () => {
         const service = await createDisposedSessionService();
         const result = await service.get("api-1");
 
-        expect(result.state).toBe("error");
+        expect(result.state).toBe("stale");
+        expect(result.error).toBe("agent exited 1");
+        expect(sessions.get("api-1")?.error).toBe("agent exited 1");
+        expect(hasRetainedSessionError(sessions.get("api-1")!)).toBe(true);
       });
     });
 
