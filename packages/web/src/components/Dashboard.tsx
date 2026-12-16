@@ -56,7 +56,7 @@ import {
 } from "@/lib/file-attachments";
 import { JiraIcon, isReviewLinkLabel, usePrReadyUrls } from "@/lib/link-icons";
 import { matchesSessionSearch } from "@/lib/session-search";
-import { nextPollDelayMs } from "@/lib/poller";
+import { isHidden, nextPollDelayMs } from "@/lib/poller";
 import { getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
 import { normalizeBranchName } from "@/lib/branch-name";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
@@ -1366,7 +1366,7 @@ export function Dashboard() {
       const startedAt = Date.now();
       try {
         const read = lifecycleRef.current.beginRead();
-        const statusOnly = document.visibilityState === "hidden";
+        const statusOnly = isHidden();
         const response = await fetch(statusOnly ? "/api/sessions?view=status" : "/api/sessions", {
           signal,
         });
@@ -1402,9 +1402,7 @@ export function Dashboard() {
     // slow-read spacing share nextPollDelayMs with the other pollers.
     refetchInterval: (query) =>
       nextPollDelayMs(
-        document.visibilityState === "hidden"
-          ? HIDDEN_STATUS_POLL_INTERVAL_MS
-          : SESSIONS_POLL_INTERVAL_MS,
+        isHidden() ? HIDDEN_STATUS_POLL_INTERVAL_MS : SESSIONS_POLL_INTERVAL_MS,
         sessionsFailures(query.state),
         sessionsReadMsRef.current,
       ),
@@ -1465,7 +1463,7 @@ export function Dashboard() {
   const recoveryRef = useRef<{ hidden: boolean } | null>(null);
   const tagCatalogRecoveryPendingRef = useRef(false);
   const recoverSessions = useCallback(() => {
-    const hidden = document.visibilityState === "hidden";
+    const hidden = isHidden();
     if (!hidden && tagCatalogRecoveryPendingRef.current) {
       tagCatalogRecoveryPendingRef.current = false;
       void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
@@ -1486,7 +1484,7 @@ export function Dashboard() {
   }, [queryClient, sessionsQueryKey]);
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState !== "hidden") recoverSessions();
+      if (!isHidden()) recoverSessions();
       else {
         recoveryRef.current = null;
         void queryClient.cancelQueries({ queryKey: sessionsQueryKey, exact: true });

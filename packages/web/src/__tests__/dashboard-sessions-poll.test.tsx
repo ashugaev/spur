@@ -1,5 +1,6 @@
 import { act, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { tagCatalogQueryKey } from "@/hooks/useTagCatalog";
@@ -137,6 +138,19 @@ describe("Dashboard sessions poll", () => {
       </QueryClientProvider>,
     );
   }
+
+  it("renders the Dashboard on the server without a document", () => {
+    const client = new QueryClient();
+    vi.stubGlobal("window", undefined);
+    vi.stubGlobal("document", undefined);
+    try {
+      expect(renderToString(tree(client))).toContain('aria-label="Loading dashboard"');
+      expect(sessionsCalls).toHaveLength(0);
+      expect(statusCalls).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("reads only lightweight status while hidden and catches up once on visible", async () => {
     const view = mount();

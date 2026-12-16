@@ -27,7 +27,7 @@ export interface PollerOptions {
   run: (signal: AbortSignal) => Promise<PollOutcome>;
 }
 
-function isHidden(): boolean {
+export function isHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
