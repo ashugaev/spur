@@ -26,55 +26,6 @@ jobs:
 
   quality:
     name: Quality
-    needs: [quality-static, quality-tests, quality-fixtures]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify every Quality workload succeeded
-        if: ${{ always() }}
-        env:
-          QUALITY_STATIC_RESULT: ${{ needs.quality-static.result }}
-          QUALITY_TESTS_RESULT: ${{ needs.quality-tests.result }}
-          QUALITY_FIXTURES_RESULT: ${{ needs.quality-fixtures.result }}
-        run: |
-          for result in "$QUALITY_STATIC_RESULT" "$QUALITY_TESTS_RESULT" "$QUALITY_FIXTURES_RESULT"; do
-            if [ "$result" != success ]; then
-              printf 'Quality workload did not succeed: %s\n' "$result" >&2
-              exit 1
-            fi
-          done
-      - name: Reject workflow cancellation
-        if: ${{ cancelled() }}
-        run: exit 1
-
-  quality-static:
-    name: Quality Static and Go
-    runs-on: ubuntu-latest
-    needs: quality-admission
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.quality-admission.result == 'success') }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v5
-        with:
-          dest: ${{ runner.temp }}/pnpm-setup
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: companion/auth-proxy/go.mod
-          cache-dependency-path: companion/auth-proxy/go.sum
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm format:check
-      - run: pnpm lint
-      - run: pnpm typecheck
-      - name: Test managed account proxy
-        run: go -C companion/auth-proxy test -race -p 2 ./...
-      - run: bash tests/package/auth-proxy-package.test.sh
-      - run: bash v2/test/auth-proxy-licenses.test.sh
-
-  quality-tests:
-    name: Quality Build and Unit Tests
     runs-on: ubuntu-latest
     needs: quality-admission
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.quality-admission.result == 'success') }}
@@ -95,29 +46,17 @@ jobs:
           go-version-file: companion/auth-proxy/go.mod
           cache-dependency-path: companion/auth-proxy/go.sum
       - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - name: Test managed account proxy
+        run: go -C companion/auth-proxy test -race -p 2 ./...
+      - run: bash tests/package/auth-proxy-package.test.sh
+      - run: bash v2/test/auth-proxy-licenses.test.sh
       - run: pnpm build
       - run: python3 tests/ci/test_quality_host_lock.py
       - run: python3 tests/ci/test_quality_suites.py
       - run: python3 scripts/ci-quality-test.py
-
-  quality-fixtures:
-    name: Quality Offline and Deploy Fixtures
-    runs-on: ubuntu-latest
-    needs: quality-admission
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.quality-admission.result == 'success') }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v5
-        with:
-          dest: ${{ runner.temp }}/pnpm-setup
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: companion/auth-proxy/go.mod
-          cache-dependency-path: companion/auth-proxy/go.sum
-      - run: pnpm install --frozen-lockfile
       - name: Telegram call offline boundaries
         env:
           VOICE_TEST_VENV: ${{ runner.temp }}/telegram-call-venv

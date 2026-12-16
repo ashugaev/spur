@@ -4,10 +4,7 @@ Pull-request test stages pass through admission before requesting GitHub-hosted 
 Existing queued or running jobs keep their GitHub scheduling order.
 Admission reserves no runner and promises no FIFO ordering.
 
-Playwright E2E, Runtime Integration, and Real-Agent Smoke run independently after their own admission jobs.
-Quality admission starts independent static/Go, clean-build/unit-test, and offline/deploy-fixture workloads.
-The required Quality check succeeds only when all three workloads succeed without workflow cancellation.
-Missing, skipped, cancelled, and failed workloads fail Quality.
+Quality, Playwright E2E, Runtime Integration, and Real-Agent Smoke run independently after their own admission jobs.
 Install Candidate shares Quality admission and builds the exact PR head independently.
 
 ## Scheduling classes
