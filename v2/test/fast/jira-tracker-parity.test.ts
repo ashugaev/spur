@@ -238,13 +238,13 @@ it("runs both startup polls once and persists even the suppressed tail across re
   const f = await fixture("startup");
   try {
     await vi.advanceTimersByTimeAsync(0);
-    expect(f.requests.toSorted()).toEqual([sourceQuery, backlogQuery]);
+    expect([...f.requests].sort()).toEqual([sourceQuery, backlogQuery]);
     expect(f.observations).toHaveLength(11);
     expect(f.observations.at(-1)?.event.data).toMatchObject({ key: "DEV-1" });
     expect(f.seen().size).toBe(13);
     await f.restart();
     await vi.advanceTimersByTimeAsync(0);
-    expect(f.requests.toSorted()).toEqual([sourceQuery, sourceQuery, backlogQuery, backlogQuery]);
+    expect([...f.requests].sort()).toEqual([sourceQuery, sourceQuery, backlogQuery, backlogQuery]);
     expect(f.observations).toHaveLength(11);
   } finally {
     await f.close();
