@@ -23651,17 +23651,15 @@ export class SessionService {
         }
         await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
-        const write = () =>
-          sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
-            agent: session.agent,
-            ...(options?.operation ? { operation: options.operation } : {}),
-            ...(options?.verifyPlacement ? { verifyPlacement: true as const } : {}),
-            ...(session.agent === "codex" && options?.interrupt === false
-              ? { interrupt: false as const }
-              : {}),
-          });
-        if (options?.writeMessageInput) await options.writeMessageInput(write);
-        else await write();
+        await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
+          agent: session.agent,
+          ...(options?.operation ? { operation: options.operation } : {}),
+          ...(options?.verifyPlacement ? { verifyPlacement: true as const } : {}),
+          ...(options?.writeMessageInput ? { writeMessageInput: options.writeMessageInput } : {}),
+          ...(session.agent === "codex" && options?.interrupt === false
+            ? { interrupt: false as const }
+            : {}),
+        });
       }
       options?.operation?.assertActive();
       this.recordPaneWrite(session, pastedAt);

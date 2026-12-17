@@ -1712,6 +1712,61 @@ describe("runtime-tmux", () => {
     ]);
   });
 
+  it.each(["load-buffer", "paste-buffer", "Enter"] as const)(
+    "wraps the first buffered message bytes and cleans up after %s fails",
+    async (failedCommand) => {
+      const message = "First answer\nSecond answer";
+      let tempPath: string | undefined;
+      let buffer: string | undefined;
+      execFileAsyncMock.mockImplementation(async (_file, args) => {
+        if (args[0] === "load-buffer") {
+          buffer = args[2];
+          tempPath = args[3];
+          if (!tempPath) throw new Error("Missing load-buffer path");
+          expect(readFileSync(tempPath, "utf8")).toBe(message);
+        }
+        const command = args.at(-1) === "Enter" ? "Enter" : args[0];
+        if (command === failedCommand) throw new Error(`${failedCommand} failed`);
+        return { stdout: "", stderr: "" };
+      });
+      const writeMessageInput = vi.fn(async (write: () => Promise<void>) => {
+        expect(execFileAsyncMock.mock.calls.at(-1)?.[1][0]).toBe("load-buffer");
+        await write();
+      });
+      const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+      await expect(sendMessageToTmux("api-1", message, { writeMessageInput })).rejects.toThrow(
+        `${failedCommand} failed`,
+      );
+      const commands = execFileAsyncMock.mock.calls.map(([, args]) => args);
+      const attempts = failedCommand === "load-buffer" ? 0 : 1;
+      expect(writeMessageInput).toHaveBeenCalledTimes(attempts);
+      expect(commands.filter((args) => args[0] === "paste-buffer")).toHaveLength(attempts);
+      const enterIndex = commands.findIndex((args) => args.includes("Enter"));
+      const cleanupIndex = commands.findIndex((args) => args[0] === "delete-buffer");
+      expect(commands[cleanupIndex]).toEqual(["delete-buffer", "-b", buffer]);
+      if (failedCommand === "Enter") expect(enterIndex).toBeGreaterThan(cleanupIndex);
+      else expect(enterIndex).toBe(-1);
+      if (!tempPath) throw new Error("No temporary buffer was created");
+      expect(existsSync(tempPath)).toBe(false);
+    },
+  );
+
+  it("wraps short literal bytes after C-u and before Enter", async () => {
+    execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const writeMessageInput = vi.fn(async (write: () => Promise<void>) => {
+      expect(execFileAsyncMock.mock.calls.at(-1)?.[1].at(-1)).toBe("C-u");
+      await write();
+      expect(execFileAsyncMock.mock.calls.at(-1)?.[1].slice(-2)).toEqual(["-l", "answer"]);
+    });
+    const { sendMessageToTmux } = await import("../../src/runtime-tmux.js");
+
+    await sendMessageToTmux("api-1", "answer", { writeMessageInput });
+
+    expect(writeMessageInput).toHaveBeenCalledOnce();
+    expect(execFileAsyncMock.mock.calls.at(-1)?.[1].at(-1)).toBe("Enter");
+  });
+
   it("uses the default send path for cursor sends", async () => {
     execFileAsyncMock.mockResolvedValue({ stdout: "", stderr: "" });
 

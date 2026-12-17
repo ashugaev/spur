@@ -3449,9 +3449,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       })}
                     </ol>
                   ) : null}
-                  {session.queuedMessages.awaitingPrompt ? (
+                  {inputUnknown || session.queuedMessages.awaitingPrompt ? (
                     <p className="mt-2 text-[var(--color-text-secondary)]">
-                      Awaiting agent prompt — queued messages will send automatically.
+                      {inputUnknown
+                        ? "Queued delivery is paused while the last input is unconfirmed."
+                        : "Awaiting agent prompt — queued messages will send automatically."}
                     </p>
                   ) : null}
                   {(session.queuedMessages.pipelineMessages?.length ?? 0) > 0 ? (

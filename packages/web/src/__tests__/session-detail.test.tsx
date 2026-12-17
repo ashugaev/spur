@@ -4387,6 +4387,7 @@ describe("SessionDetail voice input", () => {
       expect(
         await screen.findByText(/Agent has not confirmed the last prompt/),
       ).toBeInTheDocument();
+      expect(screen.getByText(/queued messages will send automatically/i)).toBeInTheDocument();
       const textarea = screen.getByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Later" } });
       expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
@@ -4448,6 +4449,11 @@ describe("SessionDetail voice input", () => {
           const banner = screen.getByText(/Delivery unconfirmed/).closest('[role="status"]');
           expect(banner).not.toHaveTextContent("Held follow-up");
           expect(banner).not.toHaveTextContent("Prior input");
+          expect(screen.getByText("Held follow-up")).toBeVisible();
+          expect(
+            screen.getByText("Queued delivery is paused while the last input is unconfirmed."),
+          ).toBeVisible();
+          expect(screen.queryByText(/queued messages will send automatically/i)).toBeNull();
           expect(screen.getByText(/Previous unconfirmed message: “Prior input”/)).toBeVisible();
           for (const name of ["Submit prompt", "Retry", "Dismiss"]) {
             expect(screen.queryByRole("button", { name, exact: true })).not.toBeInTheDocument();
@@ -4465,6 +4471,10 @@ describe("SessionDetail voice input", () => {
             await vi.advanceTimersByTimeAsync(4_000);
           });
           expect(screen.queryByText(/Delivery unconfirmed/)).not.toBeInTheDocument();
+          expect(
+            screen.queryByText("Queued delivery is paused while the last input is unconfirmed."),
+          ).toBeNull();
+          expect(screen.getByText(/queued messages will send automatically/i)).toBeVisible();
           const submit = screen.queryByRole("button", { name: "Submit prompt" });
           const sendNow = screen.getByRole("button", { name: /Send now/ });
           const flush = screen.getByRole("button", { name: "Send queued message #1 now" });

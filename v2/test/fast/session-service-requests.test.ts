@@ -43,6 +43,7 @@ import type { SessionAttentionEvent } from "../../src/session-request.js";
 import type { TelegramPhoto } from "../../src/telegram-source-state.js";
 import type { SessionRecord, SessionView } from "../../src/types.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
+import type { sendMessageToTmux } from "../../src/runtime-tmux.js";
 
 const CODEX_DIALOG = [
   'Allow the docs MCP server to run tool "search"?',
@@ -167,9 +168,22 @@ function noticeImages(call = 0): string[] {
 
 describe("SessionService requests", () => {
   let testAccounts: TestAccount[] = [];
+  const sendMessageInputMock = vi.fn<(message: string) => Promise<void>>();
   beforeEach(async () => {
     testAccounts = [];
     await resetSessionServiceHarness(() => testAccounts);
+    sendMessageInputMock.mockReset().mockResolvedValue(undefined);
+    sendMessageToTmuxMock.mockImplementation(
+      async (
+        _session: string,
+        message: string,
+        options?: Parameters<typeof sendMessageToTmux>[2],
+      ) => {
+        const write = () => sendMessageInputMock(message);
+        if (options?.writeMessageInput) await options.writeMessageInput(write);
+        else await write();
+      },
+    );
     mockClaudeJsonlState("waiting");
   });
   afterEach(async () => {
@@ -446,7 +460,7 @@ describe("SessionService requests", () => {
       const listed = async () => (await service.list({ view: "dashboard" })).map((row) => row.id);
       expect(await listed()).toEqual(["api-1"]);
       const duringDelivery: string[][] = [];
-      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+      sendMessageInputMock.mockImplementationOnce(async () => {
         duringDelivery.push(await listed());
       });
       await service.answerRequest("api-1", {
@@ -621,7 +635,15 @@ describe("SessionService requests", () => {
         const dashboard = async () => (await f.service.list({ view: "dashboard" }))[0];
         expect(await dashboard()).toBeDefined();
         expect(await dashboard()).not.toHaveProperty("submitInputUnknown");
-        sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        const beforeSetup = structuredClone(f.current());
+        sendMessageToTmuxMock.mockRejectedValueOnce(new Error("load-buffer setup failed"));
+        await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+          "load-buffer setup failed",
+        );
+        expect(sendMessageInputMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(beforeSetup);
+
+        sendMessageInputMock.mockImplementationOnce(async () => {
           expect(f.current()).toMatchObject({
             submitInputReceipt: {
               requestId: f.requestId,
@@ -637,7 +659,7 @@ describe("SessionService requests", () => {
         await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
           "native input may have started",
         );
-        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+        expect(sendMessageInputMock).toHaveBeenCalledExactlyOnceWith(bundle);
         expect(f.current().queuedMessageTyped).toBeUndefined();
         expect(f.current().finalQuestionAnswers).toEqual(originalBinding);
         const restarted = await createService();
@@ -672,7 +694,7 @@ describe("SessionService requests", () => {
             expect(view).toHaveProperty("submitInputUnknown", true);
             expect(view).not.toHaveProperty("submitInputReceipt");
           }
-          expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+          expect(sendMessageInputMock).toHaveBeenCalledExactlyOnceWith(bundle);
           expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
           expect(f.current().queuedMessages?.messages).toEqual([bundle]);
           expect(f.current().finalQuestionAnswers).toEqual(originalBinding);
@@ -732,7 +754,7 @@ describe("SessionService requests", () => {
           await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
             "receipt write failed",
           );
-          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(sendMessageInputMock).not.toHaveBeenCalled();
           if (committed) {
             expect(f.current()).toMatchObject({
               submitInputReceipt: { requestId: f.requestId },
@@ -781,7 +803,7 @@ describe("SessionService requests", () => {
         await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
           "Final question answer changed during delivery",
         );
-        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sendMessageInputMock).not.toHaveBeenCalled();
         expect(f.current().submitInputReceipt).toMatchObject({ requestId: f.requestId });
         expect(f.current().queuedMessages?.messages).toEqual([bundle]);
       } finally {
@@ -794,7 +816,7 @@ describe("SessionService requests", () => {
       try {
         await f.finish();
         await f.internals.runDashboardCacheTick();
-        sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        sendMessageInputMock.mockImplementationOnce(async () => {
           await f.internals.runDashboardCacheTick();
           expect((await f.service.list({ view: "dashboard" }))[0]).toHaveProperty(
             "submitInputUnknown",
