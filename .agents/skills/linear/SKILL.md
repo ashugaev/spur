@@ -1,6 +1,6 @@
 ---
 name: linear
-description: Guides Linear MCP and GraphQL access. Use when asked to connect Linear or read or write Linear issues or comments. Don't use for Spur Board tasks.
+description: Guides Linear access and optional Spur work tracking. Use when asked to connect Linear, read or write Linear issues or comments, or track Spur work in Linear. Don't use for Spur Board tasks.
 ---
 
 CONNECTION
@@ -22,3 +22,11 @@ OPERATIONS
   - Reconcile ambiguous writes against Linear state. Retry only after confirming no write occurred.
   - Respect [Linear rate limits](https://linear.app/developers/rate-limiting).
   - Report affected issue IDs and links. Include comment IDs and links for comment writes.
+
+OPTIONAL SPUR TRACKING
+
+  - Enable tracking for requested scope and cadence. Keep core Spur work independent of Linear availability.
+  - Match source URL or stable work ID before creating a card. Link source issue and PR.
+  - Use status for progress and a Focus label for current priorities.
+  - Put old work in Validate relevance until its current scope is confirmed.
+  - Record owner, blocker and next action. Refresh from authoritative GitHub and Spur state at requested cadence.
