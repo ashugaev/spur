@@ -214,6 +214,7 @@ export function VersionMenu() {
     key: number;
   }>({ version: null, key: 0 });
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const autoUpdateRef = useRef<HTMLInputElement | null>(null);
   const queryClient = useQueryClient();
 
   const infoQuery = useQuery<RuntimeInfoResponse>({
@@ -398,7 +399,15 @@ export function VersionMenu() {
     <div
       ref={popover.containerRef}
       className="min-w-0"
-      onBlur={popover.onBlur}
+      onBlur={(event) => {
+        const checkbox = autoUpdateRef.current;
+        if (checkbox?.disabled && event.target === checkbox && event.relatedTarget === null) {
+          // Disabling a focused checkbox can blur it without moving focus outside the menu.
+          if (!phone) triggerRef.current?.focus({ preventScroll: true });
+          return;
+        }
+        popover.onBlur(event);
+      }}
       onMouseEnter={popover.onMouseEnter}
       onMouseLeave={popover.onMouseLeave}
     >
@@ -490,6 +499,7 @@ export function VersionMenu() {
               </b>
             </span>
             <input
+              ref={autoUpdateRef}
               aria-label="Auto update"
               checked={autoUpdateOn}
               // Phone sheet draws the large 16px box.

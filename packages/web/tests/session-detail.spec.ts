@@ -319,10 +319,7 @@ async function clickSessionAction(page: Page, name: string): Promise<void> {
     await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).click();
     return;
   }
-  const strip = page.getByRole("button", {
-    name: name === "Edit & Respawn" ? "Edit and respawn" : name,
-    exact: true,
-  });
+  const strip = page.getByRole("button", { name, exact: true });
   if (await strip.isVisible()) {
     await strip.click();
     return;
@@ -1140,7 +1137,9 @@ test.describe("S1: Session detail header", () => {
   test("wake controls open, save, and wake now", async ({ page }) => {
     const artifactsDir = process.env.SPUR_SESSION_ARTIFACTS_DIR ?? "playwright-artifacts";
     mkdirSync(join(artifactsDir, "wake-ui"), { recursive: true });
+    await page.setViewportSize({ width: 1440, height: 1000 });
 
+    const wakeRequests: Array<{ method: string; body: unknown }> = [];
     let session = makeWorkingSession({
       id: "detail-s1-wake-controls",
       intervalWake: {
@@ -1176,6 +1175,7 @@ test.describe("S1: Session detail header", () => {
         message?: string;
         dispatch?: boolean;
       };
+      wakeRequests.push({ method: route.request().method(), body });
       if (body.dispatch) {
         await route.fulfill({
           status: 200,
@@ -1198,26 +1198,57 @@ test.describe("S1: Session detail header", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByRole("button", { name: "3 wakes configured" })).toBeVisible();
-    await page.screenshot({ path: join(artifactsDir, "wake-ui", "closed.png"), fullPage: true });
-
-    await page.getByRole("button", { name: "3 wakes configured" }).click();
-    await expect(page.getByRole("dialog", { name: "Wake controls" })).toBeVisible();
-    await page.screenshot({
-      path: join(artifactsDir, "wake-ui", "open-all-shapes.png"),
-      fullPage: true,
+    const wakeTrigger = page.getByRole("banner").getByRole("button", {
+      name: "3 wakes configured",
+      exact: true,
     });
+    const wakeDialog = page.getByRole("dialog", { name: "Wake controls", exact: true });
+    const intervalRow = wakeDialog.locator("section").filter({
+      has: page.getByRole("textbox", { name: "Interval wake message", exact: true }),
+    });
+    const intervalMessage = intervalRow.getByRole("textbox");
 
-    await page.getByLabel("Interval wake message").fill("Updated CI");
-    await page.getByRole("button", { name: "Save message" }).first().click();
-    await expect(page.getByText("Wake message saved")).toBeVisible();
-    await page.screenshot({ path: join(artifactsDir, "wake-ui", "saving.png"), fullPage: true });
+    await expect(wakeTrigger).toBeVisible();
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "closed.png") });
 
-    await page.getByRole("button", { name: "Wake now" }).first().click();
-    await expect(page.getByText("Wake message sent")).toBeVisible();
+    await wakeTrigger.click();
+    await expect(wakeDialog).toBeVisible();
+    await expect(intervalMessage).toHaveValue("Check CI");
+    await expect(
+      wakeDialog.getByRole("textbox", { name: "Daily wake message", exact: true }),
+    ).toHaveValue("Daily check");
+    await expect(
+      wakeDialog.getByRole("textbox", { name: "Wake message", exact: true }),
+    ).toHaveValue("One-shot check");
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "open-all-shapes.png") });
+
+    await intervalMessage.fill("Updated CI");
+    await intervalRow.getByRole("button", { name: "Save message", exact: true }).click();
+    await expect(page.getByText("Wake message saved", { exact: true })).toBeVisible();
+    const saveRequest = { method: "POST", body: { target: "interval", message: "Updated CI" } };
+    expect(wakeRequests).toEqual([saveRequest]);
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "saving.png") });
+
+    await page.reload();
+    await wakeTrigger.click();
+    await expect(intervalMessage).toHaveValue("Updated CI");
+    await intervalRow.getByRole("button", { name: "Wake now", exact: true }).click();
+    await expect(page.getByText("Wake message sent", { exact: true })).toBeVisible();
+    expect(wakeRequests).toEqual([
+      saveRequest,
+      { method: "POST", body: { target: "interval", dispatch: true } },
+    ]);
+    await expect(wakeDialog.getByRole("alert")).toHaveCount(0);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({ path: join(artifactsDir, "wake-ui", "mobile.png"), fullPage: true });
+    await expect(
+      page.getByRole("button", { name: "More session actions", exact: true }),
+    ).toBeVisible();
+    await expect(wakeDialog).toHaveCount(0);
+    await wakeTrigger.click();
+    await expect(wakeDialog).toBeVisible();
+    await expect(intervalMessage).toHaveValue("Updated CI");
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "mobile.png") });
   });
 
   test("opening detail marks an unseen needs_input session opened", async ({ page }) => {
@@ -2158,7 +2189,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await clickSessionAction(page, "Edit & Respawn");
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     const textarea = page.getByPlaceholder("Initial message...");
     await expect(textarea).toHaveValue("Retry with screenshot");
     await page.getByRole("button", { name: "Clear respawn prompt" }).click();
@@ -2177,7 +2208,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await clickSessionAction(page, "Edit & Respawn");
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     await expect(page.getByRole("button", { name: "Slash" })).toBeVisible();
     await expect(page.getByRole("button", { name: "History" })).toBeVisible();
     await expect(page.getByRole("button", { name: /^respawn$/i })).toContainText("⌘ + ⏎");
