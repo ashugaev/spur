@@ -26891,37 +26891,41 @@ describe("SessionService", () => {
     service.dispose();
   });
 
-  it("still detects and auto-confirms the usage-limit menu via on-demand enrich even though the dashboard tick skips the pane scan", async () => {
-    const sessions = createSessionStore();
-    sessions.set("api-1", runningSession());
-    mockClaudeSessionStatus("needs_input", "waiting");
-    mockClaudeJsonlState("waiting");
-    captureTmuxPaneMock.mockResolvedValue(
-      [
-        "What do you want to do?",
-        "",
-        "> 1. Stop and wait for limit to reset",
-        "  2. Ask your admin for more usage",
-        "",
-        "Enter to confirm · Esc to cancel",
-      ].join("\n"),
-    );
+  it.each([false, true])(
+    "detects the usage-limit menu via on-demand enrich with unknown input=%s",
+    async (held) => {
+      const sessions = createSessionStore();
+      sessions.set("api-1", runningSession(held ? { submitInputReceipt: null } : {}));
+      mockClaudeSessionStatus("needs_input", "waiting");
+      mockClaudeJsonlState("waiting");
+      captureTmuxPaneMock.mockResolvedValue(
+        [
+          "What do you want to do?",
+          "",
+          "> 1. Stop and wait for limit to reset",
+          "  2. Ask your admin for more usage",
+          "",
+          "Enter to confirm · Esc to cancel",
+        ].join("\n"),
+      );
 
-    const { SessionService } = await loadSessionServiceModule();
-    const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-    // The 2s dashboard tick resolves state from structured sources only —
-    // needs_input from claude status, no rate-limit menu scan.
-    const dashboardListed = await service.list({ view: "dashboard" });
-    expect(dashboardListed[0]).toMatchObject({ id: "api-1", state: "needs_input" });
+      // The 2s dashboard tick resolves state from structured sources only —
+      // needs_input from claude status, no rate-limit menu scan.
+      const dashboardListed = await service.list({ view: "dashboard" });
+      expect(dashboardListed[0]).toMatchObject({ id: "api-1", state: "needs_input" });
 
-    // The on-demand full enrich of the viewed session still scans the pane,
-    // detects the menu, and auto-confirms it.
-    const result = await service.get("api-1");
-    expect(result.state).toBe("rate_limited");
-    expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledWith("api-1");
-    service.dispose();
-  });
+      // The on-demand full enrich of the viewed session still scans the pane,
+      // detects the menu, and auto-confirms it only when native input is safe.
+      const result = await service.get("api-1");
+      expect(result.state).toBe("rate_limited");
+      if (held) expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      else expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledExactlyOnceWith("api-1");
+      service.dispose();
+    },
+  );
 
   it("returns null for this test file's own raw contents (self-match regression guard)", () => {
     const source = readFileSync(resolve(__dirname, "session-service.test.ts"), "utf8");
@@ -84739,6 +84743,27 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it("bound final input custody stops a pipeline step already waiting for the pane lock", async () => {
+      const service = await createDisposedSessionService();
+      const pipeline = { steps: ["test"], nextStepIndex: 0, status: "running" as const };
+      const record = runningSession({ pipeline });
+      const store = createSessionStore(record);
+      const internals = service as unknown as {
+        runDeliveryLoop(sessionId: string): Promise<void>;
+        withPaneWriteLock(pane: string, task: () => Promise<void>): Promise<void>;
+      };
+      const { promise, resolve: release } = Promise.withResolvers<void>();
+      const blocking = internals.withPaneWriteLock(record.tmuxSession, () => promise);
+      const pipelineRun = internals.runDeliveryLoop(record.id);
+      store.set(record.id, { ...record, submitInputReceipt: null });
+      release();
+      await Promise.all([blocking, pipelineRun]);
+      expect(store.get(record.id)?.pipeline).toEqual(pipeline);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
     it("clears the pending-launch marker on the first transcript activity seen by any enrich", async () => {
       const sessions = createSessionStore();
       sessions.set("api-1", runningSession({ submitUnconfirmedAt: PENDING_LAUNCH_AT }));
@@ -88358,6 +88383,87 @@ describe("SessionService", () => {
           queuedMessages: record.queuedMessages,
         });
         expect(sessions.get(record.id)?.launchCommand).not.toBe("");
+      },
+    );
+
+    it.each(["success", "launched-error"] as const)(
+      "bound final input custody preserves retained evidence and a concurrent remove on restore: %s",
+      async (result) => {
+        const service = await createDisposedSessionService();
+        const store = createSessionStore();
+        const record = sessionRecord({
+          id: "api-1",
+          status: "stopped",
+          stopReason: "manual_pause",
+          agentLaunchId: "launch-a",
+          agentSessionId: "native-a",
+        });
+        const at = new Date().toISOString();
+        const message = "finished question answer";
+        const receipt = { requestId: "request-a", revision: 4, at };
+        const binding = {
+          message,
+          requestId: receipt.requestId,
+          revision: receipt.revision,
+          owner: {
+            id: record.id,
+            agent: record.agent,
+            agentLaunchId: "launch-a",
+            agentSessionId: "native-a",
+            workspaceId: record.id,
+            tmuxSession: record.tmuxSession,
+            launchCommand: record.launchCommand,
+            worktreePath: record.worktreePath,
+            project: record.project,
+          },
+        };
+        store.set(record.id, {
+          ...record,
+          submitInputReceipt: receipt,
+          submitUnconfirmedAt: at,
+          queuedMessageTyped: { message, typedAt: at },
+          queuedMessages: { messages: [message, "unrelated tail"], awaitingPrompt: true },
+          finalQuestionAnswers: [binding],
+        });
+        const observedProvisional = vi.fn();
+        const removeTail = async () => {
+          const provisional = store.get(record.id);
+          observedProvisional(provisional?.agentLaunchId);
+          expect(provisional?.agentLaunchId).not.toBe(record.agentLaunchId);
+          expect(provisional?.queuedMessageTyped).toBeUndefined();
+          expect(provisional?.submitInputReceipt).toEqual(receipt);
+          await service.removeQueuedMessage(record.id, "unrelated tail");
+        };
+        if (result === "success") {
+          const internals = service as unknown as {
+            captureAgentSessionId(session: SessionRecord): Promise<SessionRecord>;
+          };
+          vi.spyOn(internals, "captureAgentSessionId").mockImplementationOnce(async (candidate) => {
+            await removeTail();
+            return candidate;
+          });
+          await expect(service.restore(record.id)).resolves.toMatchObject({
+            submitInputUnknown: true,
+          });
+        } else {
+          waitForTmuxReadyMock.mockImplementationOnce(async () => {
+            await removeTail();
+            throw new Error("readiness failed after launch");
+          });
+          await expect(service.restore(record.id)).rejects.toThrow("readiness failed after launch");
+          expect(store.get(record.id)?.error).toContain("readiness failed after launch");
+        }
+        expect(observedProvisional).toHaveBeenCalledOnce();
+        expect(store.get(record.id)).toMatchObject({
+          submitUnconfirmedAt: at,
+          submitInputReceipt: receipt,
+          finalQuestionAnswers: [binding],
+          queuedMessages: { messages: [message] },
+        });
+        expect(store.get(record.id)?.queuedMessageTyped).toBeUndefined();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        service.dispose();
       },
     );
 
