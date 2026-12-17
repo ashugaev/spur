@@ -197,6 +197,24 @@ describe("bound Linear reader", () => {
     expect(await fixture(Response.json({ errors }, { status })).read()).toEqual(quota);
   });
 
+  it("excludes healthy global buckets from the endpoint throttle window", async () => {
+    const reset = String(Date.now() + 3_600_000);
+    const headers = {
+      "Retry-After": "10",
+      "X-RateLimit-Requests-Remaining": "12",
+      "X-RateLimit-Requests-Reset": reset,
+      "X-RateLimit-Complexity-Remaining": "800",
+      "X-RateLimit-Complexity-Reset": reset,
+      "X-RateLimit-Endpoint-Requests-Remaining": "0",
+      "X-RateLimit-Endpoint-Requests-Reset": String(Date.now() + 5_000),
+    };
+    const { read } = fixture(new Response(null, { status: 429, headers }));
+    expect(await read()).toEqual({
+      ok: false,
+      failure: { ...quota.failure, retryAfterMs: 10_000 },
+    });
+  });
+
   it("keeps the latest valid quota deadline even after cancellation", async () => {
     const { controller, read, transport } = fixture();
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
@@ -207,6 +225,7 @@ describe("bound Linear reader", () => {
           status: 429,
           headers: {
             "Retry-After": "15",
+            "X-RateLimit-Requests-Remaining": "0",
             "X-RateLimit-Requests-Reset": "1800000020000",
             "X-RateLimit-Complexity-Reset": "invalid",
           },
@@ -266,13 +285,18 @@ describe("bound Linear reader", () => {
     }
   });
 
-  it("discards a final page cancelled between request resolution and reader resumption", async () => {
+  it.each([
+    { stage: "scope", before: [], data: null },
+    { stage: "invalid page", before: [membership], data: null },
+    { stage: "wrong scope", before: [membership], data: page([{ ...row, team: project }]) },
+    { stage: "final page", before: [membership, page([row], "a", true)], data: page([row]) },
+  ])("discards $stage cancelled before reader resumption", async ({ before, data }) => {
     const response = new Response();
-    const { controller, read } = fixture(membership, page([row], "a", true), response);
+    const { controller, read } = fixture(...before, response);
     vi.spyOn(response, "json").mockImplementation(() => {
       // Let the request continuation run first, then abort before read resumes.
       queueMicrotask(() => queueMicrotask(() => controller.abort()));
-      return Promise.resolve({ data: page([row]) });
+      return Promise.resolve({ data });
     });
     expect(await read()).toEqual(cancelled);
   });

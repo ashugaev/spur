@@ -82,7 +82,9 @@ function throttle(headers: Headers) {
   const now = Date.now();
   const after = headers.get("retry-after") ?? "";
   const delays = ["requests", "complexity", "endpoint-requests"].map((name) => {
-    const value = headers.get("x-ratelimit-" + name + "-reset") ?? "";
+    const prefix = "x-ratelimit-" + name;
+    if (headers.get(prefix + "-remaining") !== "0") return 0;
+    const value = headers.get(prefix + "-reset") ?? "";
     return /^\d+$/.test(value) ? Number(value) - now : 0;
   });
   if (/^\d+$/.test(after)) delays.push(Number(after) * 1000);
@@ -160,8 +162,9 @@ export function bindLinearReader(
   let verified = false;
   return {
     async read(signal) {
-      const isCancelled = () => signal.aborted;
-      if (isCancelled()) return cancelled;
+      const shouldDiscard = (result?: Awaited<ReturnType<typeof request>>) =>
+        signal.aborted && (!result || result.ok || result.failure.retry !== "bucket");
+      if (shouldDiscard()) return cancelled;
       if (!parsed.success || !/^\S+$/.test(token)) {
         return fail({ reason: "configuration", retry: "blocked" });
       }
@@ -182,6 +185,7 @@ export function bindLinearReader(
           ...variables,
           count: states.length,
         });
+        if (shouldDiscard(result)) return cancelled;
         if (!result.ok) return result;
         const parsedScope = membership.safeParse(result.data);
         if (!parsedScope.success) return invalid;
@@ -209,6 +213,7 @@ export function bindLinearReader(
           ...variables,
           after,
         });
+        if (shouldDiscard(result)) return cancelled;
         if (!result.ok) return result;
         const parsedPage = page.safeParse(result.data);
         if (!parsedPage.success) return invalid;
@@ -241,7 +246,7 @@ export function bindLinearReader(
         const externalId = "linear:v1:" + Buffer.from(tuple).toString("base64url");
         return { externalId, key: row.identifier, title: row.title, url: row.url };
       });
-      if (isCancelled()) return cancelled;
+      if (shouldDiscard()) return cancelled;
       return { ok: true, items, truncated };
     },
   };
