@@ -71421,7 +71421,10 @@ describe("SessionService", () => {
         await advanceSeconds(3);
 
         expectWakeInputCustody(stage, sessions, "Retry wake");
-        expect(sessionServiceInternals(service).scheduledWakeClaims.size).toBe(0);
+        const internals = sessionServiceInternals(service) as SessionServiceInternals & {
+          scheduledWakeClaims: ReadonlyMap<string, unknown>;
+        };
+        expect(internals.scheduledWakeClaims.size).toBe(0);
         expect(
           logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "session.wake.failed"),
         ).toHaveLength(0);
