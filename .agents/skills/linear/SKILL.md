@@ -28,5 +28,5 @@ OPTIONAL SPUR TRACKING
   - Enable tracking for requested scope and cadence. Keep core Spur work independent of Linear availability.
   - Match source URL or stable work ID before creating a card. Link source issue and PR.
   - Use status for progress and a Focus label for current priorities.
-  - Put old work in Validate relevance until its current scope is confirmed.
+  - Use the team's verified relevance status for old work, or record the relevance check and keep the current status.
   - Record owner, blocker and next action. Refresh from authoritative GitHub and Spur state at requested cadence.
