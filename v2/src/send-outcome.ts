@@ -16,6 +16,7 @@ export function isInputConfirmationUnknown(
   const receipt = activeInputReceipt(session);
   if (receipt)
     return (
+      receipt.restoreGenerationUnknown === true ||
       session.queuedMessageTyped?.typedAt !== receipt.at ||
       session.queuedMessageTyped.message !== receipt.message
     );

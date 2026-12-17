@@ -2825,6 +2825,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   // The daemon refuses every immediate send (409) while the last prompt is
   // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
   const launchPending = Boolean(session?.submitUnconfirmedAt);
+  const inputConfirmationUnknown = session !== null && isInputConfirmationUnknown(session);
   const sendNowBlocked = sessionStarting || launchPending;
   const hasSession = Boolean(session);
   const faviconLinkRef = useRef<HTMLLinkElement | null>(null);
@@ -3628,8 +3629,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         key={session.submitUnconfirmedAt}
                         sessionId={sessionId}
                         onSubmitted={loadSession}
-                        typed={session.queuedMessageTyped?.typedAt === session.submitUnconfirmedAt}
-                        uncertain={isInputConfirmationUnknown(session)}
+                        typed={
+                          !inputConfirmationUnknown &&
+                          session.queuedMessageTyped?.typedAt === session.submitUnconfirmedAt
+                        }
+                        uncertain={inputConfirmationUnknown}
                       />
                     ) : null}
                     {session.submitFailedMessage ? (
@@ -3639,7 +3643,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         onResolved={loadSession}
                         uncertain={
                           launchPending &&
-                          (session.queuedMessageTyped?.typedAt !== session.submitUnconfirmedAt ||
+                          (inputConfirmationUnknown ||
+                            session.queuedMessageTyped?.typedAt !== session.submitUnconfirmedAt ||
                             session.queuedMessageTyped?.message ===
                               session.submitFailedMessage.message)
                         }

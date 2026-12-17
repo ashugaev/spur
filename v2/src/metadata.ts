@@ -1848,6 +1848,12 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
           submitInputReceipt: {
             message: normalizedSession.submitInputReceipt.message,
             at: normalizedSession.submitInputReceipt.at,
+            ...(typeof normalizedSession.submitInputReceipt.matchingFailedAt === "string"
+              ? { matchingFailedAt: normalizedSession.submitInputReceipt.matchingFailedAt }
+              : {}),
+            ...(normalizedSession.submitInputReceipt.restoreGenerationUnknown === true
+              ? { restoreGenerationUnknown: true as const }
+              : {}),
           },
         }
       : {}),

@@ -804,7 +804,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("link", "string[]", "Repeatable link label or label=URL; all must match."),
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
-      response: "SessionListView[]; x-spur-lifecycle-instance-id header",
+      response:
+        "SessionListView[] with optional submitInputUnknown:true for uncertain current input; x-spur-lifecycle-instance-id header",
     },
   ),
   operation(
@@ -1006,7 +1007,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "GET",
     "/sessions/{sessionId}",
     "Read complete session state, lifecycle, services and artifacts.",
-    { response: "SessionView" },
+    { response: "SessionView with optional submitInputUnknown:true for uncertain current input" },
   ),
   operation(
     "list_session_memory",

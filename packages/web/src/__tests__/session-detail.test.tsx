@@ -4341,7 +4341,10 @@ describe("SessionDetail voice input", () => {
     const holdAt = "2026-04-02T10:00:05.000Z";
     function mockPendingLaunchFetch(
       options: {
-        evidence?: Pick<SpurSessionView, "queuedMessageTyped" | "submitFailedMessage">;
+        evidence?: Pick<
+          SpurSessionView,
+          "queuedMessageTyped" | "submitFailedMessage" | "submitInputUnknown"
+        >;
         refusalStatus?: 404 | 409;
       } = {},
     ) {
@@ -4408,7 +4411,7 @@ describe("SessionDetail voice input", () => {
       });
     });
 
-    it("submits the pending prompt from the banner and clears the hold", async () => {
+    it("submits a genuine pending launch without an UNKNOWN flag and clears the hold", async () => {
       const fetchMock = mockPendingLaunchFetch();
       render(<SessionDetail sessionId="api-a1" />);
 
@@ -4427,6 +4430,42 @@ describe("SessionDetail voice input", () => {
       expect(
         fetchMock.mock.calls.some(([url]) => String(url) === "/api/sessions/api-a1/send"),
       ).toBe(false);
+    });
+
+    it("hides Submit after reload for a proven UNKNOWN hold without failure history", async () => {
+      mockPendingLaunchFetch({ evidence: { submitInputUnknown: true } });
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const banner = (
+        await screen.findByText(/Delivery unconfirmed\. Inspect the session to check its status/)
+      ).closest('[role="status"]');
+      expect(banner).not.toHaveTextContent("Held follow-up");
+      expect(screen.queryByText(/Previous unconfirmed message/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Submit prompt" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+    });
+
+    it("clears the UNKNOWN flag when the next authoritative read omits it", async () => {
+      const evidence: Pick<SpurSessionView, "submitInputUnknown"> = { submitInputUnknown: true };
+      mockPendingLaunchFetch({ evidence });
+      vi.useFakeTimers();
+      try {
+        render(<SessionDetail sessionId="api-a1" />);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getByText(/Delivery unconfirmed\. Inspect the session/)).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Submit prompt" })).not.toBeInTheDocument();
+
+        delete evidence.submitInputUnknown;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(4_000);
+        });
+        expect(screen.getByRole("button", { name: "Submit prompt" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: /Send now/ })).toBeDisabled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each([404, 409] as const)(

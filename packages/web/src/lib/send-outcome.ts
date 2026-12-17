@@ -5,13 +5,15 @@ export type SendOutcome =
 
 export function isInputConfirmationUnknown(session: {
   submitUnconfirmedAt?: string;
+  submitInputUnknown?: true;
   submitFailedMessage?: { message: string; at: string };
   queuedMessageTyped?: { message: string; typedAt: string };
 }): boolean {
   return (
-    session.submitUnconfirmedAt !== undefined &&
-    session.submitFailedMessage !== undefined &&
-    session.queuedMessageTyped === undefined
+    session.submitInputUnknown === true ||
+    (session.submitUnconfirmedAt !== undefined &&
+      session.submitFailedMessage !== undefined &&
+      session.queuedMessageTyped === undefined)
   );
 }
 

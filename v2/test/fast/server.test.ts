@@ -86,6 +86,23 @@ async function startFixtureServer(
   );
 }
 
+function seedSendTarget(dataDir: string, repoDir: string): void {
+  writeSession(dataDir, {
+    id: "demo-1",
+    project: "demo",
+    agent: "claude",
+    prompt: "fixture",
+    branch: "main",
+    worktree: false,
+    worktreePath: repoDir,
+    tmuxSession: "demo-1",
+    launchCommand: "claude",
+    status: "stopped",
+    createdAt: "2026-04-15T00:00:00.000Z",
+    updatedAt: "2026-04-15T00:00:00.000Z",
+  });
+}
+
 describe("startServer", () => {
   it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
@@ -2128,11 +2145,11 @@ describe("startServer", () => {
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
     await mkdir(repoDir, { recursive: true });
+    seedSendTarget(dataDir, repoDir);
 
-    const originalSend = SessionService.prototype.send;
-    SessionService.prototype.send = async function mockSend(_sessionId, _body) {
+    const send = vi.spyOn(SessionService.prototype, "send").mockImplementation(async () => {
       throw new SessionRateLimitedError("Session demo-1 is rate limited", "demo-1");
-    };
+    });
 
     const { server, port } = await startOnFreePort(
       (_port, configPath) =>
@@ -2158,15 +2175,25 @@ describe("startServer", () => {
       },
     );
 
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/sessions/demo-1/send`, {
+    const postSend = (sessionId: string) =>
+      fetch(`http://127.0.0.1:${port}/sessions/${sessionId}/send`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ message: "hi", queue: false }),
       });
+    try {
+      const missing = await postSend("demo-missing");
+      expect(missing.status).toBe(404);
+      await expect(missing.json()).resolves.toMatchObject({
+        error: "Session not found: demo-missing",
+      });
+      expect(send).not.toHaveBeenCalled();
+
+      const response = await postSend("demo-1");
       expect(response.status).toBe(409);
+      expect(send).toHaveBeenCalledOnce();
     } finally {
-      SessionService.prototype.send = originalSend;
+      send.mockRestore();
       await server.stop();
     }
   });
@@ -2240,6 +2267,7 @@ describe("startServer", () => {
     const dataDir = join(root, "data");
     const worktreeDir = join(root, "worktrees");
     await mkdir(repoDir, { recursive: true });
+    seedSendTarget(dataDir, repoDir);
 
     const originalSend = SessionService.prototype.send;
     const originalFlush = SessionService.prototype.flushQueuedMessage;
@@ -2330,7 +2358,9 @@ describe("startServer", () => {
   it("routes /answer by body shape, maps request errors, and marks human sends", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-server-test-"));
     const repoDir = join(root, "repo");
+    const dataDir = join(root, "data");
     await mkdir(repoDir, { recursive: true });
+    seedSendTarget(dataDir, repoDir);
     const originalSend = SessionService.prototype.send;
     const originalAnswer = SessionService.prototype.answerQuestion;
     const originalRequest = SessionService.prototype.answerRequest;
@@ -2367,7 +2397,7 @@ describe("startServer", () => {
             "  host: 127.0.0.1",
             `  port: ${port}`,
             `tmux: {socketName: ${basename(root)}}`,
-            `dataDir: ${join(root, "data")}`,
+            `dataDir: ${dataDir}`,
             `worktreeDir: ${join(root, "worktrees")}`,
             "projects:",
             "  demo:",

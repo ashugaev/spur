@@ -1486,7 +1486,12 @@ export interface SessionRecord {
    */
   submitUnconfirmedAt?: string;
   /** Internal association between the active hold and its requested input. */
-  submitInputReceipt?: { message: string; at: string };
+  submitInputReceipt?: {
+    message: string;
+    at: string;
+    matchingFailedAt?: string;
+    restoreGenerationUnknown?: true;
+  };
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
@@ -1688,6 +1693,8 @@ export interface SessionView extends Omit<
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  /** The current input hold cannot safely be submitted. */
+  submitInputUnknown?: true;
   /** Pending question, Claude menu or interface consent the session waits on. */
   request?: SessionRequestView;
   /** Detected native dialog a human message cancels before delivery. */
@@ -1772,6 +1779,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  submitInputUnknown?: true;
   request?: SessionRequestView;
   nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;
