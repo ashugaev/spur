@@ -992,7 +992,9 @@ test("required jobs retain independent admission, hosted runners and readonly pe
     ).toEqual(new Set(executionIds));
     for (const id of executionIds) {
       expect(present(definition.jobs[id])["runs-on"]).toBe(
-        file === "ci.yml" && id === "playwright" ? "ubuntu-24.04" : "ubuntu-latest",
+        file === "ci.yml" && (id === "playwright" || id === "install-candidate")
+          ? "ubuntu-24.04"
+          : "ubuntu-latest",
       );
     }
     expect(definition.permissions).toEqual({
@@ -1116,7 +1118,7 @@ test("PR install artifact shares Quality admission independently and binds canon
   );
   expect(job.needs).toBe("quality-admission");
   expect(present(definition.jobs.quality).needs).toBe("quality-admission");
-  expect(job["runs-on"]).toBe(present(definition.jobs.quality)["runs-on"]);
+  expect(job["runs-on"]).toBe("ubuntu-24.04");
   expect(job["timeout-minutes"]).toBe(20);
   expect(job.env).toEqual({ SPUR_BUILD_RESTART: "0" });
   const steps = present(job.steps);
