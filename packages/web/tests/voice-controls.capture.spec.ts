@@ -139,31 +139,29 @@ test.describe("voice controls capture", () => {
     await mockVoiceTranscribe(page, "Sample transcribed message for the screenshot");
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
-    const terminalDialog = page.getByRole("dialog", { name: /terminal/i });
-    await expect(terminalDialog.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+    await page.getByRole("button", { name: "Terminal", exact: true }).click();
+    const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+    await expect(terminal.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
       "data-ws-status",
       "connected",
     );
 
     // Idle: single mic button.
-    const micButton = terminalDialog.getByRole("button", { name: /start voice recording/i });
+    const micButton = terminal.getByRole("button", { name: /start voice recording/i });
     await expect(micButton).toBeVisible();
     await micButton.screenshot({ path: `${ARTIFACTS_DIR}/voice-idle.png` });
 
     // Recording: footer mic slot becomes stop/send; edit/queue/cancel actions stack above it.
     await micButton.click();
-    const pencil = terminalDialog.getByRole("button", { name: /edit voice transcript/i });
-    const queue = terminalDialog.getByRole("button", { name: /send voice to queue/i });
-    const stop = terminalDialog.getByRole("button", { name: /stop and send voice/i });
-    const cancel = terminalDialog.getByRole("button", { name: /cancel voice recording/i });
+    const pencil = terminal.getByRole("button", { name: /edit voice transcript/i });
+    const queue = terminal.getByRole("button", { name: /send voice to queue/i });
+    const stop = terminal.getByRole("button", { name: /stop and send voice/i });
+    const cancel = terminal.getByRole("button", { name: /cancel voice recording/i });
     await expect(pencil).toBeVisible();
     await expect(queue).toBeVisible();
     await expect(stop).toBeVisible();
     await expect(cancel).toBeVisible();
-    await expect(terminalDialog.getByRole("button", { name: /stop voice recording/i })).toHaveCount(
-      0,
-    );
+    await expect(terminal.getByRole("button", { name: /stop voice recording/i })).toHaveCount(0);
     // Tight crop around the vertical actions stack.
     const recordingActions = pencil.locator("..");
     await recordingActions.screenshot({ path: `${ARTIFACTS_DIR}/voice-recording.png` });

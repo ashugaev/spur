@@ -676,7 +676,11 @@ test.describe("S1: Session detail header", () => {
     await page.goto(`/sessions/${session.id}`);
 
     const nav = page.getByRole("navigation", { name: "Desk" });
-    await expect(nav.getByRole("link", { name: /codex.*detail-s1-desk-active/i })).toBeVisible();
+    await expect(
+      nav
+        .locator('[aria-current="page"]')
+        .filter({ has: page.getByLabel(/codex.*detail-s1-desk-active/i) }),
+    ).toBeVisible();
     await expect(nav.getByRole("link", { name: /claude.*detail-s1-desk-complete/i })).toHaveCount(
       0,
     );
@@ -2112,7 +2116,7 @@ test.describe("S2: Actions bar", () => {
     await mockSpawnDefaults(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await clickSessionAction(page, "Edit & Respawn");
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     const respawnDialog = page.getByRole("dialog", { name: "Edit & Respawn" });
     await expect(respawnDialog.getByRole("button", { name: "Respawn model" })).toContainText(
       "Opus",
@@ -2842,6 +2846,7 @@ test.describe("S2a: Logs modal", () => {
     ]);
 
     await page.goto(`/sessions/${session.id}`);
+    await showArtifacts(page);
     await page.getByRole("button", { name: "Attached (1)" }).click();
     await clickSessionAction(page, "Logs");
 
@@ -3942,7 +3947,6 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await showArtifacts(page);
     await page
       .getByRole("tablist", { name: "Artifact view" })
       .getByRole("button", { name: "List" })
@@ -4077,7 +4081,6 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await showArtifacts(page);
     await expect(page.getByRole("tablist", { name: "Artifact category" })).toBeVisible();
     await expect(page.getByRole("tablist", { name: "Artifact format" })).toBeVisible();
 
@@ -4322,7 +4325,7 @@ test.describe("S4b: Artifacts section", () => {
         },
       );
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview long.txt" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview long.txt" });
@@ -4384,7 +4387,7 @@ test.describe("S4b: Artifacts section", () => {
         });
       });
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview pinch.png" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview pinch.png" });
@@ -4438,7 +4441,7 @@ test.describe("S4b: Artifacts section", () => {
     try {
       await mockSessionDetail(page, session);
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview first.png" }).click({ force: true });
 
       const firstDialog = page.getByRole("dialog", { name: "Artifact preview first.png" });
@@ -4557,7 +4560,7 @@ test.describe("S4b: Artifacts section", () => {
       );
 
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview wrapped.txt" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview wrapped.txt" });
@@ -4624,7 +4627,7 @@ test.describe("S4b: Artifacts section", () => {
         });
       }
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview portrait.svg" }).click({ force: true });
 
       const firstDialog = page.getByRole("dialog", { name: "Artifact preview portrait.svg" });
@@ -4746,7 +4749,7 @@ test.describe("S4b: Artifacts section", () => {
         });
       });
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview notes-12.txt" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview notes-12.txt" });
@@ -4803,7 +4806,7 @@ test.describe("S4b: Artifacts section", () => {
     try {
       await mockSessionDetail(page, session);
       await page.goto(`/sessions/${session.id}`);
-      await showArtifacts(page);
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await expect(page.locator("main")).toHaveCSS("padding-left", "8px");
 
       const first = await page.getByLabel(/artifact one\.png$/).boundingBox();
@@ -5042,7 +5045,6 @@ test.describe("S4b: Artifacts section", () => {
     await page.goto(`/sessions/${session.id}`);
 
     const collection = page.locator("[data-artifact-collection]");
-    await showArtifacts(page);
     await expect(collection).toBeVisible();
     for (const mode of ["Grid", "List"]) {
       await page.getByRole("button", { name: mode }).click();
@@ -5108,12 +5110,12 @@ test.describe("S4b: Artifacts section", () => {
     const zeroSession = makeWorkingSession({
       id: "detail-s4b-zero-artifacts",
       artifacts: [],
+      slots: { title: "No artifacts", links: [] },
     });
     await mockSessionDetail(page, fewSession);
     await mockSessionDetail(page, zeroSession);
     await page.setViewportSize({ width: 390, height: 640 });
     await page.goto(`/sessions/${fewSession.id}`);
-    await showArtifacts(page);
 
     const collection = page.locator("[data-artifact-collection]");
     await expect(collection).toBeVisible();
@@ -5125,7 +5127,7 @@ test.describe("S4b: Artifacts section", () => {
     expect(geometry.clientHeight).toBeLessThan(640 * 0.55);
 
     await page.goto(`/sessions/${zeroSession.id}`);
-    await showArtifacts(page);
+    await expect(page.getByRole("heading", { name: "No artifacts", exact: true })).toBeVisible();
     await expect(page.locator("[data-artifact-collection]")).toHaveCount(0);
   });
 
@@ -6020,8 +6022,10 @@ test.describe("Desktop Close presentation", () => {
         state: "completed",
       });
       await mockSessionDetail(page, session);
+      await mockSessionConversation(page, session.id, "waiting");
       await page.goto(`/sessions/${session.id}`);
       const close = page.getByRole("button", { name: "Close Session", exact: true });
+      await expect(close).toBeVisible();
       const colors = await closeColors(close);
       await expect(close).toHaveCSS("color", colors.secondary);
       await expect(close.getByText("Close Session", { exact: true })).toHaveCSS(

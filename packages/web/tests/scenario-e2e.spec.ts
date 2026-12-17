@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import {
   devices,
   test,
@@ -234,12 +235,24 @@ async function openTerminal(page: Page, session: WorkingSession) {
   await mockSessionDetail(page, session);
   await mockTerminal(page);
   await page.goto(`/sessions/${session.id}`);
-  await page.getByRole("button", { name: /^terminal$/i }).click();
-  await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+  return openTerminalPresentation(page, session.id);
+}
+
+async function openTerminalPresentation(page: Page, sessionId: string) {
+  const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
+  const terminalButton = page.getByRole("button", { name: "Terminal", exact: true });
+  const presentationButton = page.locator(
+    phone ? "button:not([data-session-strip] button)" : "[data-session-strip] button",
+  );
+  await terminalButton.and(presentationButton).click();
+  const terminal = phone
+    ? page.getByRole("dialog", { name: `Terminal ${sessionId}`, exact: true })
+    : page.getByRole("tabpanel", { name: "Terminal", exact: true });
+  await expect(terminal.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
     "data-ws-status",
     "connected",
   );
-  return page.getByRole("dialog", { name: /terminal/i });
+  return terminal;
 }
 
 async function terminalSentData(page: Page): Promise<string[]> {
@@ -600,11 +613,7 @@ test.describe("scenario migration E2E: terminal voice", () => {
     await expect(page.getByText(/Failed to transcribe audio after 3 attempts/i)).toBeVisible();
 
     await page.reload();
-    terminal = page.getByRole("dialog", { name: /terminal/i });
-    await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
-      "data-ws-status",
-      "connected",
-    );
+    terminal = await openTerminalPresentation(page, session.id);
     await expect(
       terminal.getByRole("button", { name: /retry failed voice recording/i }),
     ).toBeVisible();
@@ -782,13 +791,15 @@ test.describe("scenario migration E2E: terminal links", () => {
     await expect(trigger).toHaveCount(0);
     await captureTerminalLinksState(page, "empty");
 
-    await emitTerminalOutput(page, "First https://one.example/path");
+    const firstOutput = "First https://one.example/path";
+    await emitTerminalOutput(page, firstOutput);
     await expect(trigger).toHaveText("1");
     await captureTerminalLinksState(page, "one");
 
     const longUrl =
       "https://long.example/projects/terminal-links/builds/2026-08-13/results?source=terminal&mode=responsive#latest-artifact";
-    await emitTerminalOutput(page, `\r\nLatest ${longUrl}`);
+    const latestOutput = `\r\nLatest ${longUrl}`;
+    await emitTerminalOutput(page, latestOutput);
     await expect(trigger).toHaveText("2");
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     const idleTriggerStyle = await trigger.evaluate((element) => {
@@ -899,9 +910,14 @@ test.describe("scenario migration E2E: terminal links", () => {
     await popup.close();
 
     await page.setViewportSize({ width: 320, height: 844 });
-    await trigger.click();
+    const phoneTerminal = await openTerminalPresentation(page, session.id);
+    const phoneTrigger = phoneTerminal.getByRole("button", { name: "Open terminal links" });
+    await emitTerminalOutput(page, firstOutput);
+    await emitTerminalOutput(page, latestOutput);
+    await expect(phoneTrigger).toHaveText("2");
+    await phoneTrigger.click();
     await expect(panel).toBeVisible();
-    await expectTerminalLinksWithinViewport(page, terminal, trigger, panel);
+    await expectTerminalLinksWithinViewport(page, phoneTerminal, phoneTrigger, panel);
     await captureTerminalLinksState(page, "mobile-open");
   });
 });

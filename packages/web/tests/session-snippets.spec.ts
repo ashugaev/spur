@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import { test, expect, makeWorkingSession, mockSessions, type Page } from "./fixtures.js";
 
 // Real-browser proof for interactive snippets: sandbox and CSP, focus and
@@ -280,7 +281,8 @@ async function install(page: Page, rig: Rig): Promise<void> {
 async function open(page: Page, rig: Rig): Promise<void> {
   await install(page, rig);
   await page.goto(`/sessions/${SESSION_ID}`);
-  await page.getByRole("tab", { name: /^Widgets/ }).click();
+  const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
+  if (!phone) await page.getByRole("tab", { name: /^Widgets/ }).click();
 }
 
 test("host-owned chat voice preserves the draft on denial and explicit Send works in the sandbox", async ({
