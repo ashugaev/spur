@@ -84752,11 +84752,11 @@ describe("SessionService", () => {
         runDeliveryLoop(sessionId: string): Promise<void>;
         withPaneWriteLock(pane: string, task: () => Promise<void>): Promise<void>;
       };
-      const { promise, resolve: release } = Promise.withResolvers<void>();
+      const { promise, resolve: release } = Promise.withResolvers<undefined>();
       const blocking = internals.withPaneWriteLock(record.tmuxSession, () => promise);
       const pipelineRun = internals.runDeliveryLoop(record.id);
       store.set(record.id, { ...record, submitInputReceipt: null });
-      release();
+      release(undefined);
       await Promise.all([blocking, pipelineRun]);
       expect(store.get(record.id)?.pipeline).toEqual(pipeline);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();

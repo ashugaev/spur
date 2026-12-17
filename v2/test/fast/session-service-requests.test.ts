@@ -801,10 +801,10 @@ describe("SessionService requests", () => {
             true,
           );
         });
-        const { promise: scanning, resolve: scanStarted } = Promise.withResolvers<void>();
+        const { promise: scanning, resolve: scanStarted } = Promise.withResolvers<undefined>();
         const { promise: ack, resolve: confirm } = Promise.withResolvers<{ found: true }>();
         f.scan.mockImplementation(async () => {
-          scanStarted();
+          scanStarted(undefined);
           return ack;
         });
         const delivery = f.service.flushQueuedMessage("api-1", bundle);

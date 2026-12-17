@@ -1029,13 +1029,13 @@ function normalizeSubmitInputReceipt(
     value.at !== holdAt
   )
     return null;
-  const matches = finalAnswers?.filter(
+  const matches = (finalAnswers ?? []).filter(
     (entry) => entry.requestId === value.requestId && entry.revision === value.revision,
   );
-  const binding = matches?.[0];
+  const binding = matches[0];
   if (
     !binding ||
-    matches?.length !== 1 ||
+    matches.length !== 1 ||
     queue?.messages.filter((message) => message === binding.message).length !== 1
   )
     return null;
