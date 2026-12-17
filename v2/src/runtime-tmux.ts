@@ -1515,11 +1515,14 @@ export async function createTmuxCommandSession(input: {
   }
 }
 
+type WriteMessageInput = (write: () => Promise<void>) => Promise<void>;
+
 async function pasteLiteral(
   sessionName: string,
   payload: string,
   bracketed = false,
   operation?: RestoreOperationContext,
+  writeMessageInput?: WriteMessageInput,
 ): Promise<void> {
   operation?.assertActive();
   const target = exactPaneTarget(sessionName);
@@ -1532,7 +1535,9 @@ async function pasteLiteral(
     if (bracketed) {
       args.splice(1, 0, "-p");
     }
-    await mutateTmux(operation, ...args);
+    const write = () => mutateTmux(operation, ...args);
+    if (writeMessageInput) await writeMessageInput(write);
+    else await write();
   } finally {
     try {
       unlinkSync(tempPath);
@@ -1551,6 +1556,7 @@ async function sendLiteral(
   sessionName: string,
   message: string,
   operation?: RestoreOperationContext,
+  writeMessageInput?: WriteMessageInput,
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   if (message.includes("\n") || message.length > 200) {
@@ -1558,11 +1564,13 @@ async function sendLiteral(
     // that enabled bracketed paste gets one paste event, so an embedded newline
     // never submits a partial turn; tmux sends plain text to panes that did not
     // enable it.
-    await pasteLiteral(sessionName, message, true, operation);
+    await pasteLiteral(sessionName, message, true, operation, writeMessageInput);
     return;
   }
 
-  await mutateTmux(operation, "send-keys", "-t", target, "-l", message);
+  const write = () => mutateTmux(operation, "send-keys", "-t", target, "-l", message);
+  if (writeMessageInput) await writeMessageInput(write);
+  else await write();
 }
 
 const DEFAULT_SUBMIT_DELAY_MS = 300;
@@ -1909,6 +1917,8 @@ export async function sendMessageToTmux(
     agent?: AgentName;
     interrupt?: false;
     operation?: RestoreOperationContext;
+    /** Wrap the first command that can put message text into the pane. */
+    writeMessageInput?: WriteMessageInput;
     // Pipeline steps only: look at the pane after the paste and send no Enter
     // when the text did not reach the composer.
     verifyPlacement?: true;
@@ -1938,14 +1948,14 @@ export async function sendMessageToTmux(
     // runs on plain tmux input to avoid losing the first resumed prompt send.
     // Submit with a real Enter key so delivery does not depend on newline characters
     // inside the pasted payload or on Codex's paste-burst heuristics.
-    await pasteLiteral(sessionName, message, true, operation);
+    await pasteLiteral(sessionName, message, true, operation, options.writeMessageInput);
     if (placeholder !== undefined && before !== null) {
       await assertPasteLanded(sessionName, message, placeholder, before, operation);
     }
     await mutateTmux(operation, "send-keys", "-t", target, "Enter");
     return;
   }
-  await sendLiteral(sessionName, message, operation);
+  await sendLiteral(sessionName, message, operation, options?.writeMessageInput);
   await waitMs(DEFAULT_SUBMIT_DELAY_MS, operation);
   if (placeholder !== undefined && before !== null) {
     await assertPasteLanded(sessionName, message, placeholder, before, operation);

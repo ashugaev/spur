@@ -854,6 +854,7 @@ export interface SpurSessionView {
   };
   /** Set while the agent has not confirmed the last prompt; sends are held. */
   submitUnconfirmedAt?: string;
+  submitInputUnknown?: true;
   /** A send the agent never confirmed after its retry; shown until retried or dismissed. */
   submitFailedMessage?: { message: string; at: string };
   scheduledWake?: SessionWakeState;
@@ -1315,6 +1316,7 @@ export interface DashboardSession {
     pipelineMessages?: string[];
   };
   submitUnconfirmedAt?: string;
+  submitInputUnknown?: true;
   submitFailedMessage?: { message: string; at: string };
   scheduledWake?: SessionWakeState;
   intervalWake?: SessionIntervalWakeState;
@@ -1407,6 +1409,7 @@ export function toDashboardSession(
     ...(session.artifactsTruncated ? { artifactsTruncated: true } : {}),
     queuedMessages,
     ...(session.submitUnconfirmedAt ? { submitUnconfirmedAt: session.submitUnconfirmedAt } : {}),
+    ...(session.submitInputUnknown === true ? { submitInputUnknown: true } : {}),
     ...(session.submitFailedMessage ? { submitFailedMessage: session.submitFailedMessage } : {}),
     scheduledWake: session.scheduledWake,
     intervalWake: session.intervalWake,

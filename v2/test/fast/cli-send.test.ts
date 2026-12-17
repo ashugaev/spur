@@ -105,6 +105,25 @@ describe("send CLI", () => {
   });
 
   const holdAt = "2026-03-18T10:05:00.000Z";
+
+  it("advises inspection while preserving historical failure text during unresolved input", async () => {
+    postJsonMock.mockResolvedValue(
+      baseSession({
+        submitInputUnknown: true,
+        submitUnconfirmedAt: holdAt,
+        submitFailedMessage: { message: "previous prompt", at: holdAt },
+        queuedMessages: { messages: ["hello"], awaitingPrompt: true },
+      }),
+    );
+
+    await parseSend(["send", "api-1", "hello"]);
+
+    const text = outputText();
+    expect(text).toContain("Final-answer input is unconfirmed. Inspect the session");
+    expect(text).toContain('Agent did not confirm: "previous prompt".');
+    expect(text).not.toMatch(/Submit prompt|Retry or dismiss/);
+  });
+
   const typedHold = (): SessionView =>
     baseSession({
       queuedMessages: { messages: ["hello"], awaitingPrompt: true },
