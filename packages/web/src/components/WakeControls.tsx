@@ -243,7 +243,9 @@ export function WakeControls({
                   aria-label={`${summary.label} message`}
                   className={cn(
                     "mt-1 block w-full min-h-[4.5rem] resize-y border bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]",
-                    inputFieldEdges ? "border-[var(--color-input-border)]" : "border-[var(--color-border-default)]",
+                    inputFieldEdges
+                      ? "border-[var(--color-input-border)]"
+                      : "border-[var(--color-border-default)]",
                   )}
                   disabled={rowBusy}
                   onChange={(event) => {

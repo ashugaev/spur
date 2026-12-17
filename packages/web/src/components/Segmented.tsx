@@ -37,7 +37,8 @@ const OFF_CLASS: Record<SegmentedSize, string> = {
   menu: "text-[var(--color-text-tertiary)]",
   sheet: "text-[var(--color-text-tertiary)]",
   panel: "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]",
-  session: "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-hover-overlay)]",
+  session:
+    "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-hover-overlay)]",
 };
 
 const ON_CLASS =
@@ -115,21 +116,33 @@ export function Segmented<T extends string>({
               cells.current[index] = element;
             }}
             aria-checked={role === "radio" ? on : undefined}
-            aria-controls={role === "tab" && idPrefix ? segmentedPanelId(idPrefix, separatePanels ? option.value : undefined) : undefined}
+            aria-controls={
+              role === "tab" && idPrefix
+                ? segmentedPanelId(idPrefix, separatePanels ? option.value : undefined)
+                : undefined
+            }
             aria-selected={role === "tab" ? on : undefined}
             id={role === "tab" && idPrefix ? segmentedTabId(idPrefix, option.value) : undefined}
             tabIndex={on || (current === -1 && index === 0) ? 0 : -1}
             className={`${CELL_CLASS[size]} font-bold uppercase tracking-meta outline-hidden transition-colors focus-visible:outline-1 focus-visible:outline-solid focus-visible:-outline-offset-2 ${
               index > 0 ? DIVIDER_CLASS[size] : ""
-            } ${on ? size === "session" ? "border-[var(--color-border-default)] border-b-[var(--color-bg-base)] bg-[var(--color-bg-base)] text-[var(--color-text-primary)]" : ON_CLASS : `${OFF_CLASS[size]} focus-visible:outline-[var(--color-accent)]`}`}
+            } ${on ? (size === "session" ? "border-[var(--color-border-default)] border-b-[var(--color-bg-base)] bg-[var(--color-bg-base)] text-[var(--color-text-primary)]" : ON_CLASS) : `${OFF_CLASS[size]} focus-visible:outline-[var(--color-accent)]`}`}
             data-on={on || undefined}
             role={role}
             type="button"
             onClick={() => onChange(option.value)}
           >
-            {option.icon ? <span className="hidden sm:inline-flex" aria-hidden="true">{option.icon}</span> : null}
+            {option.icon ? (
+              <span className="hidden sm:inline-flex" aria-hidden="true">
+                {option.icon}
+              </span>
+            ) : null}
             {option.label}
-            {option.count !== undefined ? <span className="hidden font-normal text-[var(--color-text-tertiary)] sm:inline">{option.count}</span> : null}
+            {option.count !== undefined ? (
+              <span className="hidden font-normal text-[var(--color-text-tertiary)] sm:inline">
+                {option.count}
+              </span>
+            ) : null}
           </button>
         );
       })}

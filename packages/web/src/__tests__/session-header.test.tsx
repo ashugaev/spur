@@ -148,7 +148,10 @@ describe("session header", () => {
     expect(trigger).toHaveFocus();
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
-    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Handoff to another agent" }), { key: "K", shiftKey: true });
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Handoff to another agent" }), {
+      key: "K",
+      shiftKey: true,
+    });
     expect(onKill).toHaveBeenCalledOnce();
   });
 
@@ -200,10 +203,9 @@ describe("session header", () => {
       }),
     );
     const desk = screen.getByRole("navigation", { name: "Desk" });
-    expect(within(desk).getByLabelText("claude demo-a1").closest('[aria-current="page"]')).toHaveAttribute(
-      "aria-current",
-      "page",
-    );
+    expect(
+      within(desk).getByLabelText("claude demo-a1").closest('[aria-current="page"]'),
+    ).toHaveAttribute("aria-current", "page");
     fireEvent.click(within(desk).getByRole("button", { name: "Desk actions" }));
     expect(within(desk).getByRole("menuitem", { name: /cursor · demo-b2/i })).toHaveAttribute(
       "href",
@@ -222,10 +224,9 @@ describe("session header", () => {
     renderHeader(sessionFixture({ status: "killed", state: "killed", runtimeAlive: false }), {
       activity: "closed",
     });
-    expect(screen.getByLabelText("claude demo-a1").closest('[aria-current="page"]')).toHaveAttribute(
-      "aria-current",
-      "page",
-    );
+    expect(
+      screen.getByLabelText("claude demo-a1").closest('[aria-current="page"]'),
+    ).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("banner")).toHaveTextContent("closed");
     expect(screen.getByRole("button", { name: "Edit and respawn" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
@@ -352,52 +353,71 @@ describe("session header", () => {
     [false, "completed"],
     [false, "working"],
     [true, "working"],
-  ] as const)("retains Close dispatch and menu ownership for phone=%s, state=%s", async (phone, state) => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: phone && query === PHONE_QUERY,
-    }));
-    const onComplete = vi.fn(asyncNoop);
-    renderHeader(sessionFixture({ state }), { activity: state, onComplete });
-    const inStrip = !phone && state === "completed";
-    const trigger = screen.getByRole("button", { name: phone ? "More session actions" : "Agent actions" });
-    if (!inStrip) fireEvent.click(trigger);
-    const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: "Close Session" });
-    expect(close).toBeEnabled();
-    await act(async () => { fireEvent.click(close); });
-    expect(onComplete).toHaveBeenCalledOnce();
-    if (inStrip) {
-      fireEvent.click(trigger);
-      expect(screen.queryByRole("menuitem", { name: "Close Session" })).not.toBeInTheDocument();
-    } else {
-      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    }
-  });
+  ] as const)(
+    "retains Close dispatch and menu ownership for phone=%s, state=%s",
+    async (phone, state) => {
+      const matchMedia = window.matchMedia.bind(window);
+      vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...matchMedia(query),
+        matches: phone && query === PHONE_QUERY,
+      }));
+      const onComplete = vi.fn(asyncNoop);
+      renderHeader(sessionFixture({ state }), { activity: state, onComplete });
+      const inStrip = !phone && state === "completed";
+      const trigger = screen.getByRole("button", {
+        name: phone ? "More session actions" : "Agent actions",
+      });
+      if (!inStrip) fireEvent.click(trigger);
+      const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: "Close Session" });
+      expect(close).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(close);
+      });
+      expect(onComplete).toHaveBeenCalledOnce();
+      if (inStrip) {
+        fireEvent.click(trigger);
+        expect(screen.queryByRole("menuitem", { name: "Close Session" })).not.toBeInTheDocument();
+      } else {
+        expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      }
+    },
+  );
 
-  it.each([null, "reopen"] as const)("orders respawn before reopen without changing callbacks or busy gates: %s", (busyAction) => {
-    const onReopen = vi.fn(asyncNoop);
-    const onRespawn = vi.fn();
-    renderHeader(sessionFixture({ status: "completed", state: "closed", runtimeAlive: false }), {
-      activity: "closed", busyAction, onReopen, onRespawn,
-    });
-    const strip = screen.getByRole("status").closest<HTMLElement>("[data-session-strip]")!;
-    const secondary = within(strip).getByRole("button", { name: "Edit and respawn" });
-    const primary = within(strip).getByRole("button", { name: busyAction ? "Reopening session" : "Reopen" });
-    expect(secondary.compareDocumentPosition(primary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    if (busyAction) {
-      expect(secondary).toBeDisabled();
-      expect(primary).toBeDisabled();
-    } else {
-      fireEvent.click(secondary);
-      fireEvent.click(primary);
-      expect(onRespawn).toHaveBeenCalledOnce();
-      expect(onReopen).toHaveBeenCalledOnce();
-    }
-    fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
-    const menu = screen.getByRole("menu", { name: "Agent actions" });
-    expect(within(menu).queryByRole("menuitem", { name: /respawn|reopen/i })).not.toBeInTheDocument();
-  });
+  it.each([null, "reopen"] as const)(
+    "orders respawn before reopen without changing callbacks or busy gates: %s",
+    (busyAction) => {
+      const onReopen = vi.fn(asyncNoop);
+      const onRespawn = vi.fn();
+      renderHeader(sessionFixture({ status: "completed", state: "closed", runtimeAlive: false }), {
+        activity: "closed",
+        busyAction,
+        onReopen,
+        onRespawn,
+      });
+      const strip = screen.getByRole("status").closest<HTMLElement>("[data-session-strip]")!;
+      const secondary = within(strip).getByRole("button", { name: "Edit and respawn" });
+      const primary = within(strip).getByRole("button", {
+        name: busyAction ? "Reopening session" : "Reopen",
+      });
+      expect(
+        secondary.compareDocumentPosition(primary) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      if (busyAction) {
+        expect(secondary).toBeDisabled();
+        expect(primary).toBeDisabled();
+      } else {
+        fireEvent.click(secondary);
+        fireEvent.click(primary);
+        expect(onRespawn).toHaveBeenCalledOnce();
+        expect(onReopen).toHaveBeenCalledOnce();
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
+      const menu = screen.getByRole("menu", { name: "Agent actions" });
+      expect(
+        within(menu).queryByRole("menuitem", { name: /respawn|reopen/i }),
+      ).not.toBeInTheDocument();
+    },
+  );
 
   it("anchors Agent actions to the selected tab with clamp/flip while Desk keeps trigger-end positioning", () => {
     const originalRect = HTMLElement.prototype.getBoundingClientRect;
@@ -405,11 +425,15 @@ describe("session header", () => {
     let agent: HTMLElement | null = null;
     let desk: HTMLElement | null = null;
     let anchor = new DOMRect(100, 180, 200, 32);
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
       if (this === selected) return anchor;
       if (this === agent) return new DOMRect(260, 180, 20, 20);
       if (this === desk) return new DOMRect(400, 180, 20, 20);
-      return this.getAttribute("role") === "menu" ? new DOMRect(0, 0, 200, 120) : originalRect.call(this);
+      return this.getAttribute("role") === "menu"
+        ? new DOMRect(0, 0, 200, 120)
+        : originalRect.call(this);
     });
     renderHeader();
     agent = screen.getByRole("button", { name: "Agent actions" });

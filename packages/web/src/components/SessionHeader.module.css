@@ -226,7 +226,8 @@
   min-width: 0;
   flex-direction: column;
   overflow-y: auto;
-  padding: max(0.5rem, var(--safe-top)) max(0.5rem, var(--safe-right)) max(0.5rem, var(--safe-bottom)) max(0.5rem, var(--safe-left));
+  padding: max(0.5rem, var(--safe-top)) max(0.5rem, var(--safe-right))
+    max(0.5rem, var(--safe-bottom)) max(0.5rem, var(--safe-left));
   background: var(--color-bg-base);
 }
 

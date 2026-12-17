@@ -490,7 +490,9 @@ export function SpawnModal({
             ) : null}
             <IconCloseButton
               disabled={submitting}
-              idleTextClass={error.dismissInk === "primary" ? "text-[var(--color-text-primary)]" : undefined}
+              idleTextClass={
+                error.dismissInk === "primary" ? "text-[var(--color-text-primary)]" : undefined
+              }
               label="Dismiss spawn error"
               onClick={error.onDismiss}
             />

@@ -63,7 +63,8 @@ async function controlContrastSample(target: Locator, kind: "edge" | "ink") {
   const state = await target.evaluate((element, sampleKind) => {
     const style = getComputedStyle(element);
     const probe = document.createElement("span");
-    probe.style.color = sampleKind === "edge" ? "var(--color-input-border)" : "var(--color-text-primary)";
+    probe.style.color =
+      sampleKind === "edge" ? "var(--color-input-border)" : "var(--color-text-primary)";
     element.parentElement!.appendChild(probe);
     const tokenColor = getComputedStyle(probe).color;
     probe.remove();
@@ -74,7 +75,8 @@ async function controlContrastSample(target: Locator, kind: "edge" | "ink") {
       color: sampleKind === "edge" ? style.borderTopColor : style.color,
       tokenColor,
       glyphColor: svg ? getComputedStyle(svg).color : null,
-      paddingLeft: style.paddingLeft, paddingTop: style.paddingTop,
+      paddingLeft: style.paddingLeft,
+      paddingTop: style.paddingTop,
       borderWidth: style.borderTopWidth,
     };
   }, kind);
@@ -82,67 +84,93 @@ async function controlContrastSample(target: Locator, kind: "edge" | "ink") {
   const clip = {
     x: Math.max(0, Math.floor(state.box.x) - 2),
     y: Math.max(0, Math.floor(state.box.y) - 2),
-    width: 0, height: 0,
+    width: 0,
+    height: 0,
   };
   clip.width = Math.ceil(state.box.x + state.box.width) - clip.x + 2;
   clip.height = Math.ceil(state.box.y + state.box.height) - clip.y + 2;
-  const raster = await target.page().screenshot({ clip, scale: "css", animations: "disabled", caret: "hide" });
-  const pixels = await target.page().evaluate(async ({ png, box, origin, sampleKind, tokenColor }) => {
-    const image = new Image();
-    image.src = `data:image/png;base64,${png}`;
-    await image.decode();
-    const canvas = document.createElement("canvas");
-    canvas.width = image.width;
-    canvas.height = image.height;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Screenshot pixel context unavailable");
-    context.drawImage(image, 0, 0);
-    const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
-    const at = (x: number, y: number) => {
-      if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) throw new Error("Pixel outside control patch");
-      const index = (y * canvas.width + x) * 4;
-      return [rgba[index], rgba[index + 1], rgba[index + 2]];
-    };
-    const channels = tokenColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
-    if (!channels) throw new Error(`Unsupported computed ink: ${tokenColor}`);
-    const expected = channels.slice(1).map(Number);
-    let foreground = expected;
-    let backgrounds: number[][];
-    let matchingInkPixels = 0;
-    if (sampleKind === "edge") {
-      const x = Math.round(box.x + box.width / 2) - origin.x;
-      const y = Math.round(box.y) - origin.y;
-      foreground = at(x, y);
-      backgrounds = [at(x, y - 1), at(x, y + 1)];
-      matchingInkPixels = foreground.every((channel, index) => channel === expected[index]) ? 1 : 0;
-    } else {
-      const counts = new Map<string, { rgb: number[]; count: number }>();
-      for (let y = Math.ceil(box.y - origin.y) + 2; y < Math.floor(box.y + box.height - origin.y) - 2; y += 1) {
-        for (let x = Math.ceil(box.x - origin.x) + 2; x < Math.floor(box.x + box.width - origin.x) - 2; x += 1) {
-          const rgb = at(x, y);
-          if (rgb.every((channel, index) => channel === expected[index])) matchingInkPixels += 1;
-          else {
-            const key = rgb.join(",");
-            const previous = counts.get(key);
-            counts.set(key, { rgb, count: (previous?.count ?? 0) + 1 });
+  const raster = await target
+    .page()
+    .screenshot({ clip, scale: "css", animations: "disabled", caret: "hide" });
+  const pixels = await target.page().evaluate(
+    async ({ png, box, origin, sampleKind, tokenColor }) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${png}`;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Screenshot pixel context unavailable");
+      context.drawImage(image, 0, 0);
+      const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      const at = (x: number, y: number) => {
+        if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height)
+          throw new Error("Pixel outside control patch");
+        const index = (y * canvas.width + x) * 4;
+        return [rgba[index], rgba[index + 1], rgba[index + 2]];
+      };
+      const channels = tokenColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+      if (!channels) throw new Error(`Unsupported computed ink: ${tokenColor}`);
+      const expected = channels.slice(1).map(Number);
+      let foreground = expected;
+      let backgrounds: number[][];
+      let matchingInkPixels = 0;
+      if (sampleKind === "edge") {
+        const x = Math.round(box.x + box.width / 2) - origin.x;
+        const y = Math.round(box.y) - origin.y;
+        foreground = at(x, y);
+        backgrounds = [at(x, y - 1), at(x, y + 1)];
+        matchingInkPixels = foreground.every((channel, index) => channel === expected[index])
+          ? 1
+          : 0;
+      } else {
+        const counts = new Map<string, { rgb: number[]; count: number }>();
+        for (
+          let y = Math.ceil(box.y - origin.y) + 2;
+          y < Math.floor(box.y + box.height - origin.y) - 2;
+          y += 1
+        ) {
+          for (
+            let x = Math.ceil(box.x - origin.x) + 2;
+            x < Math.floor(box.x + box.width - origin.x) - 2;
+            x += 1
+          ) {
+            const rgb = at(x, y);
+            if (rgb.every((channel, index) => channel === expected[index])) matchingInkPixels += 1;
+            else {
+              const key = rgb.join(",");
+              const previous = counts.get(key);
+              counts.set(key, { rgb, count: (previous?.count ?? 0) + 1 });
+            }
           }
         }
+        const ground = [...counts.values()].sort((a, b) => b.count - a.count)[0];
+        if (!ground) throw new Error("No actual control ground in screenshot");
+        backgrounds = [ground.rgb];
       }
-      const ground = [...counts.values()].sort((a, b) => b.count - a.count)[0];
-      if (!ground) throw new Error("No actual control ground in screenshot");
-      backgrounds = [ground.rgb];
-    }
-    const luminance = (rgb: number[]) => rgb.map((value) => {
-      const channel = value / 255;
-      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-    }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
-    const ratios = backgrounds.map((background) => {
-      const first = luminance(foreground);
-      const second = luminance(background);
-      return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
-    });
-    return { foreground, backgrounds, matchingInkPixels, ratios };
-  }, { png: raster.toString("base64"), box: state.box, origin: clip, sampleKind: kind, tokenColor: state.tokenColor });
+      const luminance = (rgb: number[]) =>
+        rgb
+          .map((value) => {
+            const channel = value / 255;
+            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+          })
+          .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+      const ratios = backgrounds.map((background) => {
+        const first = luminance(foreground);
+        const second = luminance(background);
+        return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+      });
+      return { foreground, backgrounds, matchingInkPixels, ratios };
+    },
+    {
+      png: raster.toString("base64"),
+      box: state.box,
+      origin: clip,
+      sampleKind: kind,
+      tokenColor: state.tokenColor,
+    },
+  );
   return { state, pixels, raster };
 }
 
@@ -303,7 +331,10 @@ async function clickSessionAction(page: Page, name: string): Promise<void> {
 }
 
 async function openTitleMenu(page: Page): Promise<void> {
-  await page.getByRole("heading", { level: 1 }).getByRole("button", { name: /^Rename:/ }).click();
+  await page
+    .getByRole("heading", { level: 1 })
+    .getByRole("button", { name: /^Rename:/ })
+    .click();
 }
 
 async function revealDetails(page: Page, name: "Task & Handoff" | "Runtime & Access") {
@@ -672,10 +703,11 @@ test.describe("S1: Session detail header", () => {
     const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
     await expect(breadcrumb.getByRole("link", { name: "my-project" })).toBeVisible();
     const desk = page.getByRole("navigation", { name: "Desk" });
-    await expect(desk.locator('[aria-current="page"]').filter({ has: page.getByLabel(/claude.*detail-s1-2/i) })).toHaveAttribute(
-      "aria-current",
-      "page",
-    );
+    await expect(
+      desk
+        .locator('[aria-current="page"]')
+        .filter({ has: page.getByLabel(/claude.*detail-s1-2/i) }),
+    ).toHaveAttribute("aria-current", "page");
   });
 
   test("title is shown uppercase bold", async ({ page }) => {
@@ -944,7 +976,9 @@ test.describe("S1: Session detail header", () => {
     await expect(page.locator("h1")).toContainText("Agent title");
     await page.getByRole("button", { name: /^cancel$/i }).click();
     await expect(page.getByRole("dialog", { name: /edit title/i })).toBeHidden();
-    await expect(page.getByRole("button", { name: "Rename: Agent title", exact: true })).toBeFocused();
+    await expect(
+      page.getByRole("button", { name: "Rename: Agent title", exact: true }),
+    ).toBeFocused();
   });
 
   test("edit title always prefills with the currently displayed title", async ({ page }) => {
@@ -1451,14 +1485,24 @@ test.describe("S2: Actions bar", () => {
       await revealDetails(page, "Runtime & Access");
       await expect(page.getByText("Worktree path")).toBeVisible();
       await page.getByRole("button", { name: "Terminal", exact: true }).click();
-      const desktopPane = await page.getByRole("tab", { name: "Terminal", exact: true }).isVisible();
+      const desktopPane = await page
+        .getByRole("tab", { name: "Terminal", exact: true })
+        .isVisible();
       if (desktopPane) {
-        await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute("aria-selected", "true");
+        await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
         await expect(page).not.toHaveURL(/terminal=/);
         await page.getByRole("button", { name: "Open pane fullscreen" }).click();
       }
       await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
-      await page.getByRole("button", { name: desktopPane ? "Exit fullscreen" : "Close terminal", exact: true }).click();
+      await page
+        .getByRole("button", {
+          name: desktopPane ? "Exit fullscreen" : "Close terminal",
+          exact: true,
+        })
+        .click();
       await expect(page).not.toHaveURL(/terminal=/);
     });
   }
@@ -2205,7 +2249,9 @@ test.describe("S2: Actions bar", () => {
     let calls = 0;
     let body: Record<string, unknown> | null = null;
     let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const session = makeWorkingSession({ id: "detail-handoff-return-focus", agent: "codex" });
     await mockSessionDetail(page, session);
     await mockAgentModels(page, { claude: [{ id: "fixture-target", label: "Fixture target" }] });
@@ -2215,7 +2261,8 @@ test.describe("S2: Actions bar", () => {
       body = route.request().postDataJSON() as Record<string, unknown>;
       await held;
       await route.fulfill({
-        status: 409, contentType: "application/json",
+        status: 409,
+        contentType: "application/json",
         body: JSON.stringify({ error: "Fixture handoff refusal" }),
       });
     });
@@ -2223,11 +2270,15 @@ test.describe("S2: Actions bar", () => {
     const origin = page.getByRole("button", { name: "Agent actions", exact: true });
     await origin.focus();
     await origin.press("ArrowDown");
-    await page.getByRole("menuitem", { name: "Handoff to another agent", exact: true }).press("Enter");
+    await page
+      .getByRole("menuitem", { name: "Handoff to another agent", exact: true })
+      .press("Enter");
     const dialog = page.getByRole("dialog", { name: "Handoff", exact: true });
     const agent = dialog.getByRole("combobox", { name: "Handoff agent" });
     await expect(agent).toHaveValue("claude");
-    await expect(dialog.getByRole("button", { name: "Handoff model" })).toHaveText(/Fixture target/);
+    await expect(dialog.getByRole("button", { name: "Handoff model" })).toHaveText(
+      /Fixture target/,
+    );
     const notes = dialog.getByRole("textbox", { name: "Handoff notes" });
     await notes.fill("Retain handoff notes");
     await dialog.getByRole("button", { name: /^handoff$/i }).click();
@@ -2237,7 +2288,11 @@ test.describe("S2: Actions bar", () => {
     await expect(page.getByText("Fixture handoff refusal")).toBeVisible();
     await expect(notes).toHaveValue("Retain handoff notes");
     await expect(agent).toHaveValue("claude");
-    expect(body).toMatchObject({ agent: "claude", model: "fixture-target", notes: "Retain handoff notes" });
+    expect(body).toMatchObject({
+      agent: "claude",
+      model: "fixture-target",
+      notes: "Retain handoff notes",
+    });
     await expect(origin).not.toBeFocused();
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(dialog).toBeHidden();
@@ -2421,7 +2476,9 @@ test.describe("S2: Actions bar", () => {
     await page.setViewportSize({ width: 744, height: 1000 });
     let spawnCalls = 0;
     let releaseSpawn!: () => void;
-    const held = new Promise<void>((resolve) => { releaseSpawn = resolve; });
+    const held = new Promise<void>((resolve) => {
+      releaseSpawn = resolve;
+    });
     const session = makeWorkingSession({ id: "detail-desk-return-focus" });
     await mockSessionDetail(page, session);
     await mockAgentModels(page, { claude: [{ id: "opus", label: "Opus" }] });
@@ -2433,7 +2490,10 @@ test.describe("S2: Actions bar", () => {
         status: 409,
         contentType: "application/json",
         body: JSON.stringify({
-          code: "account_cooldown", provider: "claude", error: "Fixture cooldown", cooldownUntil: null,
+          code: "account_cooldown",
+          provider: "claude",
+          error: "Fixture cooldown",
+          cooldownUntil: null,
         }),
       });
     });
@@ -5815,11 +5875,16 @@ for (const touch of [false, true]) {
     test.use({ viewport: { width: 744, height: 1000 }, hasTouch: touch });
 
     for (const theme of ["dark", "light"] as const) {
-      test(`keeps the selected focus accent and independent hit regions in ${theme}`, async ({ page }) => {
+      test(`keeps the selected focus accent and independent hit regions in ${theme}`, async ({
+        page,
+      }) => {
         await page.emulateMedia({ colorScheme: theme });
         const session = makeWorkingSession({
           id: `detail-target-${touch ? "touch" : "mouse"}-${theme}`,
-          scheduledWake: { dueAt: new Date(Date.now() + 60_000).toISOString(), message: "Review fixture" },
+          scheduledWake: {
+            dueAt: new Date(Date.now() + 60_000).toISOString(),
+            message: "Review fixture",
+          },
         });
         await mockSessionDetail(page, session);
         await page.goto(`/sessions/${session.id}`);
@@ -5843,16 +5908,23 @@ for (const touch of [false, true]) {
 
         const expectHitRegion = async (target: Locator) => {
           await expect(target).toBeVisible();
-          expect(await target.evaluate((element, minimum) => {
-            const box = element.getBoundingClientRect();
-            const radius = minimum / 2 - 0.5;
-            return [-radius, 0, radius].every((x) =>
-              [-radius, 0, radius].every((y) =>
-                document.elementFromPoint(box.x + box.width / 2 + x, box.y + box.height / 2 + y)
-                  ?.closest("button") === element,
-              ),
-            );
-          }, touch ? 40 : 24)).toBe(true);
+          expect(
+            await target.evaluate(
+              (element, minimum) => {
+                const box = element.getBoundingClientRect();
+                const radius = minimum / 2 - 0.5;
+                return [-radius, 0, radius].every((x) =>
+                  [-radius, 0, radius].every(
+                    (y) =>
+                      document
+                        .elementFromPoint(box.x + box.width / 2 + x, box.y + box.height / 2 + y)
+                        ?.closest("button") === element,
+                  ),
+                );
+              },
+              touch ? 40 : 24,
+            ),
+          ).toBe(true);
         };
         const agent = page.getByRole("button", { name: "Agent actions", exact: true });
         const desk = page.getByRole("button", { name: "Desk actions", exact: true });
@@ -5865,7 +5937,10 @@ for (const touch of [false, true]) {
             probe.remove();
             return color;
           };
-          return { working: resolve("--color-status-working"), secondary: resolve("--color-text-secondary") };
+          return {
+            working: resolve("--color-status-working"),
+            secondary: resolve("--color-text-secondary"),
+          };
         });
         await expect(agent.locator("svg")).toHaveCSS("color", colors.working);
         const selectedTab = agent.locator("xpath=ancestor::*[@aria-current='page'][1]");
@@ -5873,7 +5948,12 @@ for (const touch of [false, true]) {
         await desk.hover();
         await expect(desk).toHaveCSS("color", accent);
         await expect(desk).toHaveCSS("border-top-color", accent);
-        for (const target of [agent, desk, page.getByRole("button", { name: "Wake scheduled", exact: true }), ...await page.getByRole("tab").all()]) {
+        for (const target of [
+          agent,
+          desk,
+          page.getByRole("button", { name: "Wake scheduled", exact: true }),
+          ...(await page.getByRole("tab").all()),
+        ]) {
           await expectHitRegion(target);
         }
         const fullscreen = page.getByRole("button", { name: "Open pane fullscreen" });
@@ -5883,18 +5963,24 @@ for (const touch of [false, true]) {
           const box = await target.boundingBox();
           if (!box) throw new Error("Desktop menu target missing");
           await page.mouse.click(box.x - (touch ? 8 : 1), box.y + box.height / 2);
-          const name = await target.getAttribute("aria-label") ?? "";
+          const name = (await target.getAttribute("aria-label")) ?? "";
           const menu = page.getByRole("menu", { name });
           await expect(menu).toBeVisible();
-          await expect.poll(async () => {
-            const bounds = await menu.boundingBox();
-            if (!bounds) return Number.POSITIVE_INFINITY;
-            const anchor = name === "Agent actions" ? await selectedTab.boundingBox() : await target.boundingBox();
-            if (!anchor) return Number.POSITIVE_INFINITY;
-            const preferred = name === "Agent actions" ? anchor.x : anchor.x + anchor.width - bounds.width;
-            const expected = Math.min(Math.max(8, preferred), 744 - bounds.width - 8);
-            return Math.abs(bounds.x - expected);
-          }).toBeLessThan(1);
+          await expect
+            .poll(async () => {
+              const bounds = await menu.boundingBox();
+              if (!bounds) return Number.POSITIVE_INFINITY;
+              const anchor =
+                name === "Agent actions"
+                  ? await selectedTab.boundingBox()
+                  : await target.boundingBox();
+              if (!anchor) return Number.POSITIVE_INFINITY;
+              const preferred =
+                name === "Agent actions" ? anchor.x : anchor.x + anchor.width - bounds.width;
+              const expected = Math.min(Math.max(8, preferred), 744 - bounds.width - 8);
+              return Math.abs(bounds.x - expected);
+            })
+            .toBeLessThan(1);
           await page.keyboard.press("Escape");
           await expect(target).toBeFocused();
         }
@@ -5908,33 +5994,44 @@ for (const touch of [false, true]) {
 test.describe("Desktop Close presentation", () => {
   test.use({ viewport: { width: 744, height: 1000 } });
 
-  const closeColors = (target: Locator) => target.evaluate((element) => {
-    const resolve = (token: string) => {
-      const probe = document.createElement("span");
-      probe.style.color = `var(${token})`;
-      element.appendChild(probe);
-      const color = getComputedStyle(probe).color;
-      probe.remove();
-      return color;
-    };
-    return {
-      secondary: resolve("--color-text-secondary"), ready: resolve("--color-status-ready"),
-      error: resolve("--color-status-error"), working: resolve("--color-status-working"),
-    };
-  });
+  const closeColors = (target: Locator) =>
+    target.evaluate((element) => {
+      const resolve = (token: string) => {
+        const probe = document.createElement("span");
+        probe.style.color = `var(${token})`;
+        element.appendChild(probe);
+        const color = getComputedStyle(probe).color;
+        probe.remove();
+        return color;
+      };
+      return {
+        secondary: resolve("--color-text-secondary"),
+        ready: resolve("--color-status-ready"),
+        error: resolve("--color-status-error"),
+        working: resolve("--color-status-working"),
+      };
+    });
 
   for (const theme of ["dark", "light"] as const) {
     test(`keeps completed strip Close label and icon secondary in ${theme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: theme });
-      const session = makeWorkingSession({ id: `detail-completed-tone-${theme}`, state: "completed" });
+      const session = makeWorkingSession({
+        id: `detail-completed-tone-${theme}`,
+        state: "completed",
+      });
       await mockSessionDetail(page, session);
       await page.goto(`/sessions/${session.id}`);
       const close = page.getByRole("button", { name: "Close Session", exact: true });
       const colors = await closeColors(close);
       await expect(close).toHaveCSS("color", colors.secondary);
-      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS("color", colors.secondary);
+      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS(
+        "color",
+        colors.secondary,
+      );
       await expect(close.locator("svg")).toHaveCSS("color", colors.secondary);
-      await expect(page.getByRole("button", { name: "Agent actions", exact: true }).locator("svg")).toHaveCSS("color", colors.ready);
+      await expect(
+        page.getByRole("button", { name: "Agent actions", exact: true }).locator("svg"),
+      ).toHaveCSS("color", colors.ready);
     });
 
     test(`keeps Agent menu Close label secondary and icon ready in ${theme}`, async ({ page }) => {
@@ -5946,11 +6043,16 @@ test.describe("Desktop Close presentation", () => {
       const close = page.getByRole("menuitem", { name: "Close Session", exact: true });
       const colors = await closeColors(close);
       await expect(close).toHaveCSS("color", colors.secondary);
-      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS("color", colors.secondary);
+      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS(
+        "color",
+        colors.secondary,
+      );
       await expect(close.locator("svg")).toHaveCSS("color", colors.ready);
     });
 
-    test(`keeps Agent menu Kill label and filled glyph in error tone in ${theme}`, async ({ page }) => {
+    test(`keeps Agent menu Kill label and filled glyph in error tone in ${theme}`, async ({
+      page,
+    }) => {
       await page.emulateMedia({ colorScheme: theme });
       const session = makeWorkingSession({ id: `detail-menu-kill-tone-${theme}` });
       await mockSessionDetail(page, session);
@@ -5966,9 +6068,13 @@ test.describe("Desktop Close presentation", () => {
       const close = page.getByRole("menuitem", { name: "Close Session", exact: true });
       await expect(close).toHaveCSS("color", colors.secondary);
       await expect(close.locator("svg")).toHaveCSS("color", colors.ready);
-      await expect(page.getByRole("menuitem", { name: "Logs", exact: true }).locator("svg")).toHaveCSS("color", colors.secondary);
+      await expect(
+        page.getByRole("menuitem", { name: "Logs", exact: true }).locator("svg"),
+      ).toHaveCSS("color", colors.secondary);
       await expect(origin.locator("svg")).toHaveCSS("color", colors.working);
-      await expect(origin.locator("xpath=ancestor::*[@aria-current='page'][1]").locator("svg").first()).toHaveCSS("color", colors.secondary);
+      await expect(
+        origin.locator("xpath=ancestor::*[@aria-current='page'][1]").locator("svg").first(),
+      ).toHaveCSS("color", colors.secondary);
     });
   }
 });
@@ -5985,10 +6091,12 @@ test.describe("Desktop control contrast", () => {
           id: `detail-wake-contrast-${width}-${theme}`,
           intervalWake: {
             nextDueAt: new Date(Date.now() + 300_000).toISOString(),
-            intervalMs: 300_000, message: "Interval fixture message",
+            intervalMs: 300_000,
+            message: "Interval fixture message",
           },
           scheduledWake: {
-            dueAt: new Date(Date.now() + 600_000).toISOString(), message: "Scheduled fixture message",
+            dueAt: new Date(Date.now() + 600_000).toISOString(),
+            message: "Scheduled fixture message",
           },
         });
         await mockSessionDetail(page, session);
@@ -6005,17 +6113,26 @@ test.describe("Desktop control contrast", () => {
           expect(sample.pixels.matchingInkPixels).toBe(1);
           expect(sample.pixels.ratios).toHaveLength(2);
           for (const ratio of sample.pixels.ratios) expect(ratio).toBeGreaterThanOrEqual(3);
-          await testInfo.attach(`${label}-${width}-${theme}.png`, { body: sample.raster, contentType: "image/png" });
+          await testInfo.attach(`${label}-${width}-${theme}.png`, {
+            body: sample.raster,
+            contentType: "image/png",
+          });
           await testInfo.attach(`${label}-${width}-${theme}.json`, {
-            body: JSON.stringify({ state: sample.state, pixels: sample.pixels }), contentType: "application/json",
+            body: JSON.stringify({ state: sample.state, pixels: sample.pixels }),
+            contentType: "application/json",
           });
         }
       });
     }
 
-    test(`Spawn error dismiss meets 4.5:1 on its actual ${theme} ground`, async ({ page }, testInfo) => {
+    test(`Spawn error dismiss meets 4.5:1 on its actual ${theme} ground`, async ({
+      page,
+    }, testInfo) => {
       await page.emulateMedia({ colorScheme: theme });
-      const session = makeWorkingSession({ id: `detail-dismiss-contrast-${theme}`, agent: "claude" });
+      const session = makeWorkingSession({
+        id: `detail-dismiss-contrast-${theme}`,
+        agent: "claude",
+      });
       let calls = 0;
       await mockSessionDetail(page, session);
       await mockAgentModels(page, { claude: [{ id: "fixture-model", label: "Fixture model" }] });
@@ -6023,8 +6140,14 @@ test.describe("Desktop control contrast", () => {
       await page.route("**/api/spawn", async (route) => {
         calls += 1;
         await route.fulfill({
-          status: 409, contentType: "application/json",
-          body: JSON.stringify({ code: "account_cooldown", provider: "claude", error: "Fixture cooldown", cooldownUntil: null }),
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({
+            code: "account_cooldown",
+            provider: "claude",
+            error: "Fixture cooldown",
+            cooldownUntil: null,
+          }),
         });
       });
       await page.goto(`/sessions/${session.id}`);
@@ -6047,9 +6170,13 @@ test.describe("Desktop control contrast", () => {
         expect(sample.state.box.height).toBe(32);
         expect(sample.pixels.matchingInkPixels).toBeGreaterThan(0);
         expect(sample.pixels.ratios[0]).toBeGreaterThanOrEqual(4.5);
-        await testInfo.attach(`spawn-dismiss-${state}-${theme}.png`, { body: sample.raster, contentType: "image/png" });
+        await testInfo.attach(`spawn-dismiss-${state}-${theme}.png`, {
+          body: sample.raster,
+          contentType: "image/png",
+        });
         await testInfo.attach(`spawn-dismiss-${state}-${theme}.json`, {
-          body: JSON.stringify({ state: sample.state, pixels: sample.pixels }), contentType: "application/json",
+          body: JSON.stringify({ state: sample.state, pixels: sample.pixels }),
+          contentType: "application/json",
         });
       }
       await expect(prompt).toHaveValue("Retain fixture draft");
@@ -6076,7 +6203,10 @@ test.describe("S6: Terminal modal from detail page", () => {
     await termBtn.click();
 
     await expect(page).not.toHaveURL(/terminal=/);
-    await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
     await expect(page.getByTestId("direct-terminal-header")).toBeVisible();

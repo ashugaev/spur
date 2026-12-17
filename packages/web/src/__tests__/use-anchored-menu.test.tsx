@@ -2,19 +2,33 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 
-function Harness(props: Pick<Parameters<typeof useAnchoredMenu>[0], "onClose" | "getAnchorRect" | "preferredSide">) {
-  const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({ open: true, contentDeps: [], ...props });
-  return <div ref={containerRef}>
-    <button aria-label="Trigger" ref={buttonRef}>Trigger</button>
-    <div ref={menuRef} role="menu" style={menuStyle}>Menu</div>
-  </div>;
+function Harness(
+  props: Pick<Parameters<typeof useAnchoredMenu>[0], "onClose" | "getAnchorRect" | "preferredSide">,
+) {
+  const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
+    open: true,
+    contentDeps: [],
+    ...props,
+  });
+  return (
+    <div ref={containerRef}>
+      <button aria-label="Trigger" ref={buttonRef}>
+        Trigger
+      </button>
+      <div ref={menuRef} role="menu" style={menuStyle}>
+        Menu
+      </div>
+    </div>
+  );
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("anchored menu rectangle ownership", () => {
   function mockRects() {
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
       return this.getAttribute("role") === "menu"
         ? new DOMRect(0, 0, 180, 100)
         : new DOMRect(100, 200, 20, 20);

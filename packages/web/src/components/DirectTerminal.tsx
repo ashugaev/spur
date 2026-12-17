@@ -421,7 +421,8 @@ export function DirectTerminal({
     if (!visible || !overlayContainer || !voice.voiceModalOpen) return;
     const previousFocus = document.activeElement;
     return () => {
-      if (visibleRef.current && previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+      if (visibleRef.current && previousFocus instanceof HTMLElement && previousFocus.isConnected)
+        previousFocus.focus();
     };
   }, [overlayContainer, visible, voice.voiceModalOpen]);
 
@@ -728,7 +729,8 @@ export function DirectTerminal({
 
         terminal.open(terminalRef.current);
         fitRef.current = fit;
-        if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current) terminal.focus();
+        if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current)
+          terminal.focus();
         focusTerminal();
         resizeTerminal();
 
@@ -884,7 +886,8 @@ export function DirectTerminal({
             if (websocket !== nextSocket || !terminal) return;
             setStatus("connected");
             setError(null);
-            if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current) terminal.focus();
+            if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current)
+              terminal.focus();
             sendResize();
           };
 
@@ -959,7 +962,8 @@ export function DirectTerminal({
         });
 
         window.addEventListener("resize", resizeHandler);
-        const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sendResize);
+        const observer =
+          typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sendResize);
         observer?.observe(terminalRef.current);
         window.addEventListener("focus", maybeRefreshConnection);
         window.addEventListener("online", maybeRefreshConnection);
@@ -1007,7 +1011,14 @@ export function DirectTerminal({
       fitRef.current = null;
       pendingFocusRef.current = null;
     };
-  }, [clearPendingAckTimers, focusTerminal, rejectPendingAck, resizeTerminal, sendTerminalInput, sessionId]);
+  }, [
+    clearPendingAckTimers,
+    focusTerminal,
+    rejectPendingAck,
+    resizeTerminal,
+    sendTerminalInput,
+    sessionId,
+  ]);
 
   // Swap the live xterm theme when the UI theme changes, without tearing
   // down the websocket connection (that effect intentionally excludes `theme`).
@@ -1042,12 +1053,19 @@ export function DirectTerminal({
       onInsert={submitVoiceDraft}
       onQueue={queueVoiceDraft}
       onRemoveAttachment={(index) =>
-        setVoiceAttachments((current) => current.filter((_, currentIndex) => currentIndex !== index))
+        setVoiceAttachments((current) =>
+          current.filter((_, currentIndex) => currentIndex !== index),
+        )
       }
       voice={voice}
     />
   ) : null;
-  const overlays = <>{voiceConfirmation}<ToastViewport toasts={toasts} onDismiss={dismissToast} /></>;
+  const overlays = (
+    <>
+      {voiceConfirmation}
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </>
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-terminal-bg)] sm:border">

@@ -63,44 +63,56 @@ afterEach(() => {
 });
 
 describe("request image lightbox focus", () => {
-  it.each([false, true])("keeps the viewer in its page overlay host with fullscreen=%s", async (fullscreen) => {
-    vi.spyOn(global, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ available: false }), { status: 200 }),
-    );
-    const host = document.createElement("div");
-    host.style.position = "relative";
-    host.style.zIndex = "100";
-    document.body.appendChild(host);
-    const background = document.createElement("div");
-    background.style.position = "fixed";
-    background.style.zIndex = fullscreen ? "90" : "0";
-    document.body.appendChild(background);
-    const view = render(
-      <NeedsInputDialog
-        session={makeSession(request)}
-        overlayContainer={host}
-        onAnswered={vi.fn()}
-        onClose={vi.fn()}
-      />,
-      { container: host },
-    );
-    try {
-      const thumb = screen.getByRole("button", { name: "Open image 1 of 1" });
-      thumb.focus();
-      fireEvent.click(thumb);
-      const viewer = await screen.findByRole("dialog", { name: "Artifact preview a.png" }, { timeout: 15_000 });
-      await waitFor(() => expect(viewer).toHaveFocus());
-      expect(viewer.closest("[data-needs-input-lightbox]")?.parentElement).toBe(host);
-      expect(host).toContainElement(screen.getByRole("dialog", { name: "Questions from claude" }));
-      fireEvent.keyDown(viewer, { key: "Escape" });
-      expect(screen.queryByRole("dialog", { name: "Artifact preview a.png" })).not.toBeInTheDocument();
-      expect(thumb).toHaveFocus();
-    } finally {
-      view.unmount();
-      host.remove();
-      background.remove();
-    }
-  }, 20_000);
+  it.each([false, true])(
+    "keeps the viewer in its page overlay host with fullscreen=%s",
+    async (fullscreen) => {
+      vi.spyOn(global, "fetch").mockResolvedValue(
+        new Response(JSON.stringify({ available: false }), { status: 200 }),
+      );
+      const host = document.createElement("div");
+      host.style.position = "relative";
+      host.style.zIndex = "100";
+      document.body.appendChild(host);
+      const background = document.createElement("div");
+      background.style.position = "fixed";
+      background.style.zIndex = fullscreen ? "90" : "0";
+      document.body.appendChild(background);
+      const view = render(
+        <NeedsInputDialog
+          session={makeSession(request)}
+          overlayContainer={host}
+          onAnswered={vi.fn()}
+          onClose={vi.fn()}
+        />,
+        { container: host },
+      );
+      try {
+        const thumb = screen.getByRole("button", { name: "Open image 1 of 1" });
+        thumb.focus();
+        fireEvent.click(thumb);
+        const viewer = await screen.findByRole(
+          "dialog",
+          { name: "Artifact preview a.png" },
+          { timeout: 15_000 },
+        );
+        await waitFor(() => expect(viewer).toHaveFocus());
+        expect(viewer.closest("[data-needs-input-lightbox]")?.parentElement).toBe(host);
+        expect(host).toContainElement(
+          screen.getByRole("dialog", { name: "Questions from claude" }),
+        );
+        fireEvent.keyDown(viewer, { key: "Escape" });
+        expect(
+          screen.queryByRole("dialog", { name: "Artifact preview a.png" }),
+        ).not.toBeInTheDocument();
+        expect(thumb).toHaveFocus();
+      } finally {
+        view.unmount();
+        host.remove();
+        background.remove();
+      }
+    },
+    20_000,
+  );
 
   it("takes focus on open, keeps Tab inside, and returns focus to the thumbnail on close", async () => {
     vi.spyOn(global, "fetch").mockResolvedValue(

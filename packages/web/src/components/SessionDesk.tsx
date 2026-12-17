@@ -141,11 +141,13 @@ function DeskTab({
   const closed = isTerminalSession(member);
   const accessibleLabel = `${agent} ${id}`;
   const showPreview = requested && prompt && !hidden && !selected;
-  const content = <>
-    {!selected ? <ActivityDot activity={closed ? "closed" : state} dotOnly size={8} /> : null}
-    <DeskAgentMark agent={agent} />
-    {truncateMiddle(id, 18)}
-  </>;
+  const content = (
+    <>
+      {!selected ? <ActivityDot activity={closed ? "closed" : state} dotOnly size={8} /> : null}
+      <DeskAgentMark agent={agent} />
+      {truncateMiddle(id, 18)}
+    </>
+  );
 
   return (
     <div
@@ -175,23 +177,33 @@ function DeskTab({
         if (!event.currentTarget.contains(document.activeElement)) closePreview();
       }}
     >
-      {selected ? <div aria-current="page" className={cn(DESK_TAB_CLASS, styles.selectedDeskTab)} title={describeDeskMember(member)}>
-        <span aria-label={accessibleLabel} className="inline-flex items-center gap-1.5">{content}</span>
-        {actions}
-      </div> : <Link
-        aria-current={selected ? "page" : undefined}
-        aria-describedby={showPreview && !full ? previewId : undefined}
-        aria-label={accessibleLabel}
-        className={cn(DESK_TAB_CLASS, selected && styles.selectedDeskTab)}
-        data-desk-closed={closed && !selected ? true : undefined}
-        href={buildSessionPath(id, projectId)}
-        prefetch={false}
-        ref={linkRef}
-        tabIndex={hidden ? -1 : undefined}
-        title={describeDeskMember(member)}
-      >
-        {content}
-      </Link>}
+      {selected ? (
+        <div
+          aria-current="page"
+          className={cn(DESK_TAB_CLASS, styles.selectedDeskTab)}
+          title={describeDeskMember(member)}
+        >
+          <span aria-label={accessibleLabel} className="inline-flex items-center gap-1.5">
+            {content}
+          </span>
+          {actions}
+        </div>
+      ) : (
+        <Link
+          aria-current={selected ? "page" : undefined}
+          aria-describedby={showPreview && !full ? previewId : undefined}
+          aria-label={accessibleLabel}
+          className={cn(DESK_TAB_CLASS, selected && styles.selectedDeskTab)}
+          data-desk-closed={closed && !selected ? true : undefined}
+          href={buildSessionPath(id, projectId)}
+          prefetch={false}
+          ref={linkRef}
+          tabIndex={hidden ? -1 : undefined}
+          title={describeDeskMember(member)}
+        >
+          {content}
+        </Link>
+      )}
       {showPreview ? (
         <div
           className="absolute top-full z-30 w-72 max-w-[calc(100vw-1rem)] border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] p-2 shadow-overlay"
@@ -352,7 +364,11 @@ export function SessionDesk({
           ICON_BUTTON_CLASS,
           mobile
             ? styles.phoneDesk
-            : cn(styles.desktopMenuTarget, styles.deskMoreTarget, "ml-1 size-5 border-[var(--color-border-default)] text-[var(--color-text-secondary)]"),
+            : cn(
+                styles.desktopMenuTarget,
+                styles.deskMoreTarget,
+                "ml-1 size-5 border-[var(--color-border-default)] text-[var(--color-text-secondary)]",
+              ),
           "aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]",
         )}
       >
@@ -446,7 +462,11 @@ export function SessionDesk({
             <span className="text-[var(--color-status-error)]">offline</span>
           ) : null}
         </span>
-        {!phone && detail ? <span className={styles.stripDetail} title={detail}>{detail}</span> : null}
+        {!phone && detail ? (
+          <span className={styles.stripDetail} title={detail}>
+            {detail}
+          </span>
+        ) : null}
         {!phone ? <div className={styles.stripActions}>{stripControls}</div> : null}
         {deskMenu(true)}
       </div>

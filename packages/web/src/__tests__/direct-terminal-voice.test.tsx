@@ -183,20 +183,36 @@ describe("DirectTerminal voice confirm", () => {
     mockVoiceState.voiceModalOpen = false;
     mockTerminal.focus.mockClear();
     const view = render(
-      <DirectTerminal sessionId="voice-hidden" visible={false} autoFocus={false} overlayContainer={overlay} />,
+      <DirectTerminal
+        sessionId="voice-hidden"
+        visible={false}
+        autoFocus={false}
+        overlayContainer={overlay}
+      />,
     );
     try {
       await waitFor(() => expect(MockWebSocket).toHaveBeenCalledOnce());
       mockVoiceState.voiceModalOpen = true;
       view.rerender(
-        <DirectTerminal sessionId="voice-hidden" visible={false} autoFocus={false} overlayContainer={overlay} />,
+        <DirectTerminal
+          sessionId="voice-hidden"
+          visible={false}
+          autoFocus={false}
+          overlayContainer={overlay}
+        />,
       );
       expect(screen.queryByRole("button", { name: "Confirm voice input" })).not.toBeInTheDocument();
       expect(mockVoiceState.voiceDraft).toBe("git status");
       expect(mockTerminal.focus).not.toHaveBeenCalled();
       expect(mockUseScreenWakeLock).toHaveBeenLastCalledWith(false);
       view.rerender(
-        <DirectTerminal sessionId="voice-hidden" visible autoFocus={false} focusRequest={1} overlayContainer={overlay} />,
+        <DirectTerminal
+          sessionId="voice-hidden"
+          visible
+          autoFocus={false}
+          focusRequest={1}
+          overlayContainer={overlay}
+        />,
       );
       expect(overlay).toContainElement(screen.getByRole("button", { name: "Confirm voice input" }));
       expect(mockTerminal.focus).not.toHaveBeenCalled();

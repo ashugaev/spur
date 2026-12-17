@@ -39,7 +39,9 @@ export function SessionSidecarRows({
   return (
     <div className="space-y-2">
       {session.sidecars.map((sc) => {
-        const pending = pendingSidecars?.has(sc.name) || busyAction === `sidecar:start:${sc.name}` ||
+        const pending =
+          pendingSidecars?.has(sc.name) ||
+          busyAction === `sidecar:start:${sc.name}` ||
           busyAction === `sidecar:stop:${sc.name}`;
         const linkClass = `${FOCUS_RING_CLASS} border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]`;
         return (
@@ -50,9 +52,13 @@ export function SessionSidecarRows({
                   className={`inline-block h-2 w-2 shrink-0 rounded-dot ${sc.alive ? "bg-[var(--color-status-ready)]" : "bg-[var(--color-text-tertiary)]"}`}
                   data-testid={`sidecar-status-${sc.name}`}
                 />
-                <span className="min-w-0 break-all text-[var(--color-text-secondary)]">{sc.name}</span>
+                <span className="min-w-0 break-all text-[var(--color-text-secondary)]">
+                  {sc.name}
+                </span>
                 {sc.ports?.map((port) => (
-                  <span key={port.env} className="shrink-0 text-[var(--color-text-tertiary)]">:{port.port}</span>
+                  <span key={port.env} className="shrink-0 text-[var(--color-text-tertiary)]">
+                    :{port.port}
+                  </span>
                 ))}
                 {sc.ageSeconds !== undefined ? (
                   <span
@@ -65,12 +71,21 @@ export function SessionSidecarRows({
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {(sc.alive || sc.deadPane) && canAttach ? (
-                  <button type="button" className={linkClass} onClick={() => onTerminal(sc.tmuxSession)}>
+                  <button
+                    type="button"
+                    className={linkClass}
+                    onClick={() => onTerminal(sc.tmuxSession)}
+                  >
                     Terminal
                   </button>
                 ) : null}
                 {sc.url ? (
-                  <a className={`${linkClass} hover:no-underline`} href={sc.url} rel="noreferrer" target="_blank">
+                  <a
+                    className={`${linkClass} hover:no-underline`}
+                    href={sc.url}
+                    rel="noreferrer"
+                    target="_blank"
+                  >
                     Open
                   </a>
                 ) : null}
@@ -82,7 +97,13 @@ export function SessionSidecarRows({
                   onClick={() => void onAction(sc.name, sc.alive ? "stop" : "start")}
                   type="button"
                 >
-                  {pending ? <Spinner className="size-3.5" /> : sc.alive ? <StopSquareIcon className="size-3.5" /> : <PlayIcon />}
+                  {pending ? (
+                    <Spinner className="size-3.5" />
+                  ) : sc.alive ? (
+                    <StopSquareIcon className="size-3.5" />
+                  ) : (
+                    <PlayIcon />
+                  )}
                 </button>
               </div>
             </div>
@@ -110,19 +131,23 @@ export function SessionSidecarShortcuts(props: SidecarProps) {
   if (session.sidecars.length === 0) return null;
   const openable = session.sidecars.filter((sc) => sc.alive && sc.url);
   if (session.sidecars.length <= 2) {
-    return <>{openable.map((sc) => (
-      <a
-        key={sc.name}
-        aria-label={`Open sidecar ${sc.name}`}
-        className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} text-[var(--color-accent)]`}
-        href={sc.url!}
-        target="_blank"
-        rel="noreferrer"
-      >
-        <ArtifactOpenExternalIcon />
-        <span className="max-[50rem]:hidden">{sc.name}</span>
-      </a>
-    ))}</>;
+    return (
+      <>
+        {openable.map((sc) => (
+          <a
+            key={sc.name}
+            aria-label={`Open sidecar ${sc.name}`}
+            className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} text-[var(--color-accent)]`}
+            href={sc.url!}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ArtifactOpenExternalIcon />
+            <span className="max-[50rem]:hidden">{sc.name}</span>
+          </a>
+        ))}
+      </>
+    );
   }
   const rows = (
     <SessionSidecarRows
@@ -138,7 +163,8 @@ export function SessionSidecarShortcuts(props: SidecarProps) {
       className="relative"
       ref={containerRef}
       onBlur={(event) => {
-        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+          setOpen(false);
       }}
     >
       <button
