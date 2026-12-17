@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { AnswerOutcomeUnknown, RequestAnswers } from "../lib/request-answers";
-import type { SessionRequest } from "../lib/types";
+import type { RequestAnswerValue, SessionRequest } from "../lib/types";
 
 function session(id = "request-a") {
   return {
@@ -293,6 +293,46 @@ describe("request answer optimistic cache", () => {
       answers: [{ kind: "text", text: "No, answered elsewhere" }],
     });
   });
+
+  it.each([false, true])(
+    "retains both authoritative indices across stale reads (local submission: %s)",
+    async (submitLocally) => {
+      const store = new RequestAnswers();
+      const row = {
+        ...session(),
+        lifecycle: { instanceId: "daemon-a", revision: 0, operation: null },
+      };
+      if (row.request.kind !== "question") throw new Error("fixture");
+      row.request.questions.push({ question: "Next?", options: [], images: [], imageBytes: [] });
+      const network = delayed();
+      const original = submitLocally ? store.submit(row, answer, () => network.promise) : undefined;
+      expect(store.unsettled(row)).toBe(submitLocally ? "pending" : undefined);
+      const answers: RequestAnswerValue[] = [
+        { kind: "text", text: "Confirmed elsewhere" },
+        { kind: "options", values: ["Second", "First"] },
+      ];
+      const confirmed = { ...row.request, answers, current: 2 };
+      store.observe({ ...row, request: confirmed });
+      const stale = structuredClone(row);
+      store.observe(stale);
+      expect(store.authoritativeRequest(stale)).toEqual(confirmed);
+      expect(store.project(stale).request).toEqual(confirmed);
+      expect(store.consumed(stale)).toBe(true);
+      expect(store.unsettled(stale)).toBeUndefined();
+
+      const next = { ...row, request: { ...row.request, id: "request-b" } };
+      const newGeneration = { ...row, lifecycle: { ...row.lifecycle, instanceId: "daemon-b" } };
+      expect(store.consumed(next)).toBe(false);
+      expect(store.project(newGeneration)).toBe(newGeneration);
+      if (original) {
+        network.resolve(new Response(null, { status: 409 }));
+        expect(await original).toBeUndefined();
+      }
+      expect(store.project(next)).toBe(next);
+      expect(store.consumed(next)).toBe(false);
+      expect(store.authoritativeRequest(stale)).toEqual(confirmed);
+    },
+  );
 
   it.each(["disconnect", "server-error", "definite-refusal"])(
     "keeps authoritative confirmation when the older POST settles as %s",
