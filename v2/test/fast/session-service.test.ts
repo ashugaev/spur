@@ -89099,65 +89099,94 @@ describe("SessionService", () => {
       });
     });
 
-    it("a recovered trigger deliver() re-pastes its digest at most once, then releases", async () => {
+    it("a recovered trigger deliver() holds its digest through an ACK miss until the ceiling", async () => {
       const sessions = createSessionStore();
-      sessions.set(
-        "api-1",
-        runningSession({
-          agent: "claude",
-          launchCommand: agentLaunchCommands.claude,
-          agentSessionId: "ses_1",
-        }),
-      );
       mockTimerPromisesSleepWithFakeTimers();
       mockClaudeJsonlState("waiting");
-      createAgentSubmitAckBindingMock.mockImplementation(async (agent: string) =>
-        agent === "claude"
-          ? {
-              baseline: holdBaselines.claude,
-              scan: vi.fn().mockResolvedValue({ found: false, lastScannedFile: "/t/claude.jsonl" }),
-            }
-          : null,
-      );
-      mockHoldAckScan(false);
       isProcessRunningInTmuxMock.mockResolvedValue(true);
       const service = await deferredService();
-      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockResolvedValue({
-        found: false,
-        lastScannedFile: "/t/claude.jsonl",
+      const { SUBMIT_HOLD_CEILING_MS } = await import("../../src/session-service.js");
+      const queue = { messages: ["later"], awaitingPrompt: true };
+      const record = runningSession({
+        agent: "claude",
+        launchCommand: agentLaunchCommands.claude,
+        agentSessionId: "trigger-digest-native",
+        agentLaunchId: "trigger-digest-launch",
+        queuedMessages: queue,
       });
-      await expect(service.deliver("api-1", "DIGEST")).resolves.toBeDefined();
-      const held = sessions.get("api-1");
-      expect(held?.submitUnconfirmedAt).toBeDefined();
-      expect(held?.queuedMessageTyped?.ackBaseline).toEqual(holdBaselines.claude);
+      sessions.set(record.id, record);
+      const appendTranscript = await mockClaudeAckTranscript(record, "trigger-digest", "DIGEST");
+      vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck").mockImplementation(
+        (binding, message) => binding.scan(message),
+      );
+      try {
+        await service.deliver(record.id, "DIGEST");
+        const held = requireFixtureValue(sessions.get(record.id));
+        const holdAt = requireFixtureValue(held.submitUnconfirmedAt);
+        expect(held.submitInputReceipt).toEqual({ message: "DIGEST", at: holdAt });
+        expect(held.queuedMessageTyped).toEqual({
+          message: "DIGEST",
+          typedAt: holdAt,
+          ackBaseline: { agent: "claude", file: expect.any(String), size: expect.any(Number) },
+        });
+        expect(held.queuedMessages).toEqual(queue);
+        expect(eventsNamed("session.message.delivery_recovered")).toHaveLength(1);
+        expect(tmuxTexts()).toEqual(["DIGEST"]);
 
-      const holdAt1 = Date.parse(held?.submitUnconfirmedAt ?? "");
-      mockAgentActivity("claude", holdAt1 + 1, "waiting");
-      vi.setSystemTime(holdAt1 + 1 + 15_000);
-      await service.get("api-1");
-      await service.get("api-1");
-      // The drain runner pastes the requeued digest, then waits on the new
-      // hold; flush microtasks only, never await the runner itself.
-      await vi.advanceTimersByTimeAsync(0);
-      expect(tmuxTexts().filter((text) => text === "DIGEST")).toHaveLength(2);
+        const turnEndedAt = Date.parse(holdAt) + 1;
+        appendTranscript("A different turn finished", turnEndedAt, "assistant");
+        mockAgentActivity("claude", turnEndedAt, "waiting");
+        vi.setSystemTime(turnEndedAt + 15_000);
+        await service.get(record.id);
+        expect(resumeAgentSubmitAckBindingMock).toHaveBeenCalledWith(
+          "claude",
+          expect.objectContaining({ agentSessionId: record.agentSessionId }),
+          held.queuedMessageTyped?.ackBaseline,
+        );
+        expect(sessions.get(record.id)?.submitUnconfirmedAt).toBe(holdAt);
+        expect(sessions.get(record.id)?.submitInputReceipt).toEqual(held.submitInputReceipt);
+        expect(sessions.get(record.id)?.queuedMessageTyped).toEqual(held.queuedMessageTyped);
+        expect(sessions.get(record.id)?.queuedMessages).toEqual(queue);
+        await expect(service.resolveSubmitFailure(record.id, "retry")).rejects.toThrow(
+          "No failed prompt",
+        );
+        expect(eventsNamed("session.submit.confirmed")).toHaveLength(0);
+        expect(eventsNamed("session.message.requeued")).toHaveLength(0);
+        expect(eventsNamed("session.submit.released")).toHaveLength(0);
+        expect(tmuxTexts()).toEqual(["DIGEST"]);
 
-      const redelivered = sessions.get("api-1");
-      const holdAt2 = Date.parse(redelivered?.submitUnconfirmedAt ?? "");
-      expect(holdAt2).toBeGreaterThan(holdAt1);
-      mockAgentActivity("claude", holdAt2 + 1, "waiting");
-      vi.setSystemTime(holdAt2 + 1 + 15_000);
-      await service.get("api-1");
-      await service.get("api-1");
+        const ceilingAt = Date.parse(holdAt) + SUBMIT_HOLD_CEILING_MS;
+        vi.setSystemTime(ceilingAt);
+        await service.get(record.id);
+        expect(sessions.get(record.id)?.submitFailedMessage).toEqual({
+          message: "DIGEST",
+          at: new Date(ceilingAt).toISOString(),
+        });
+        expect(sessions.get(record.id)?.submitUnconfirmedAt).toBeUndefined();
+        expect(sessions.get(record.id)?.submitInputReceipt).toBeUndefined();
+        expect(sessions.get(record.id)?.queuedMessageTyped).toBeUndefined();
+        expect(sessions.get(record.id)?.queuedMessages).toEqual(queue);
+        expect(eventsNamed("session.submit.released")).toEqual([
+          expect.objectContaining({ details: { messageLength: 6, reason: "ceiling" } }),
+        ]);
+        expect(eventsNamed("session.message.requeued")).toHaveLength(0);
 
-      const record = sessions.get("api-1");
-      expect(tmuxTexts().filter((text) => text === "DIGEST")).toHaveLength(2);
-      expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
-      expect(eventsNamed("session.message.requeued")).toHaveLength(1);
-      expect(eventsNamed("session.submit.released")).toHaveLength(1);
-      expect(record?.submitFailedMessage?.message).toBe("DIGEST");
-      expect(record?.queuedMessages?.messages ?? []).not.toContain("DIGEST");
-      expect(record?.submitUnconfirmedAt).toBeUndefined();
-      service.dispose();
+        vi.setSystemTime(ceilingAt + 5_000);
+        mockAgentActivity("claude", Date.now(), "working");
+        expect((await service.get(record.id)).state).toBe("working");
+        await service.resolveSubmitFailure(record.id, "retry");
+        await expect(service.resolveSubmitFailure(record.id, "retry")).rejects.toThrow(
+          "No failed prompt",
+        );
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["DIGEST", "later"]);
+        expect(eventsNamed("session.message.requeued")).toEqual([
+          expect.objectContaining({ details: { messageLength: 6, reason: "submit_failed_retry" } }),
+        ]);
+        expect(tmuxTexts()).toEqual(["DIGEST"]);
+        expect(sendSensitiveMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
     });
 
     it("retries a failed prompt at the queue head with a fresh budget, once per click", async () => {
