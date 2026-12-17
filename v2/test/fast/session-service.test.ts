@@ -30823,6 +30823,52 @@ describe("SessionService", () => {
       });
     }
 
+    it("spawnShepherd skips a pending Telegram launch before its reply target is saved", async () => {
+      const config = durableConfig();
+      config.projects.api.sources = {
+        reporting: { type: "telegram", token: "test-reporting", chatId: -1001 },
+      };
+      setRecoveryMemory(7_000_000_000);
+      reserveNextSessionIdMock
+        .mockResolvedValueOnce("shp-telegram")
+        .mockResolvedValueOnce("shp-web");
+      const sessions = createSessionStore();
+      const first = await createDisposedSessionService();
+      const origin = { projectId: "api", sourceId: "reporting", chatId: -1001 };
+      try {
+        const accepted = await first.spawn(
+          { project: "spur-shepherd", prompt: "Telegram request" },
+          { telegramOrigin: origin, acceptQueued: true },
+        );
+        expect(accepted.id).toBe("shp-telegram");
+        expect(sessions.get(accepted.id)).toMatchObject({
+          status: "spawning",
+          spawnIntent: { phase: "queued", telegramOrigin: origin },
+        });
+        expect(readTelegramReplyTargetMock()).toMatchObject(origin);
+      } finally {
+        first.dispose();
+        await first.settleBackgroundSpawns();
+      }
+
+      const reserved = structuredClone(sessions.get("shp-telegram"));
+      // Model an interruption between persisting the launch and its reply target.
+      readTelegramReplyTargetMock.mockReturnValue(null);
+      const restored = await createDisposedSessionService();
+      try {
+        const result = await restored.spawnShepherd({ prompt: "Web request" });
+        expect(result.disposition).toBe("spawned");
+        expect(result.session.id).toBe("shp-web");
+        expect(sessions.get("shp-telegram")).toEqual(reserved);
+        expect(sessions.get("shp-web")?.spawnIntent?.telegramOrigin).toBeUndefined();
+        expect(createTelegramTopicMock).not.toHaveBeenCalled();
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      } finally {
+        restored.dispose();
+        await restored.settleBackgroundSpawns();
+      }
+    });
+
     it.each(["fresh launch", "pending runtime recovery"] as const)(
       "persists the real correlated Cursor baseline through %s",
       async (path) => {

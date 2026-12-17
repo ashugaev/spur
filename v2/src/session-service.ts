@@ -20248,6 +20248,7 @@ export class SessionService {
         (session) =>
           session.project === SHEPHERD_PROJECT_ID &&
           ["running", "spawning"].includes(session.status) &&
+          session.spawnIntent?.telegramOrigin === undefined &&
           readTelegramReplyTarget(this.config.dataDir, session.id) === null,
       )
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];

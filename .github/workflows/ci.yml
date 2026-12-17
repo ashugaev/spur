@@ -67,7 +67,7 @@ jobs:
     name: Install Candidate
     if: github.event_name == 'pull_request'
     needs: quality
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       SPUR_BUILD_RESTART: "0"

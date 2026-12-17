@@ -86,26 +86,32 @@ export class RequestAnswers {
   /** Call only on authoritative reads, never on an optimistic cache projection. */
   observe(session: RequestSession) {
     const request = session.request;
-    if (request?.kind !== "question") return;
-    const intents = this.intents.get(this.key(session, request));
-    if (!intents) return;
+    if (request?.kind !== "question" || request.answers.length === 0) return;
+    const key = this.key(session, request);
+    const intents = this.intents.get(key) ?? new Map<number, AnswerIntent>();
     let changed = false;
-    for (const [index, intent] of intents) {
-      if (request.answers.length > index) {
-        if (
-          !intent.confirmed ||
-          JSON.stringify(intent.answer) !== JSON.stringify(request.answers[index])
-        )
-          changed = true;
-        intent.answer = request.answers[index];
+    for (const [index, answer] of request.answers.entries()) {
+      const intent = intents.get(index);
+      if (
+        intent?.confirmed &&
+        intent.state === "accepted" &&
+        JSON.stringify(intent.answer) === JSON.stringify(answer)
+      )
+        continue;
+      if (intent) {
+        // The in-flight POST holds this object and must see the confirmation.
+        intent.answer = answer;
         intent.confirmed = true;
-        if (intent.state !== "accepted") {
-          intent.state = "accepted";
-          changed = true;
-        }
+        intent.state = "accepted";
+      } else {
+        intents.set(index, { answer, confirmed: true, state: "accepted" });
       }
+      changed = true;
     }
-    if (changed) this.publish();
+    if (changed) {
+      this.intents.set(key, intents);
+      this.publish();
+    }
   }
 
   consumed(session: RequestSession): boolean {
