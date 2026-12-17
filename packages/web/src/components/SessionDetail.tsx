@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { requestAnswers } from "@/lib/request-answers";
+import { isInputConfirmationUnknown, readSendOutcome } from "@/lib/send-outcome";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
@@ -1750,6 +1751,20 @@ const LOG_LEVEL_COLORS: Record<string, string> = {
   error: "var(--color-status-error)",
 };
 
+interface ComposerDraft {
+  message: string;
+  attachments: FileAttachment[];
+}
+
+interface UncertainSends {
+  instanceId: string | null;
+  keys: ReadonlySet<string>;
+}
+
+function sendPayloadKey(message: unknown, attachments: unknown): string {
+  return JSON.stringify([message, attachments ?? []]);
+}
+
 interface SessionDetailProps {
   sessionId: string;
   projectId?: string;
@@ -1808,12 +1823,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     action: "send" | "restore" | "reopen";
     body?: Record<string, unknown>;
     payload: QuotaBlockedPayload;
+    draft?: ComposerDraft;
+    consumer: SessionLifecycleConsumer;
+    instanceId: string | null;
   } | null>(null);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
-  const sendingRef = useRef(false);
+  const sendingRef = useRef<symbol | null>(null);
+  const activeSendRef = useRef<symbol | null>(null);
   const [answerConflict, setAnswerConflict] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
   // Question count of the request this page answered last; shown until a new request appears.
@@ -1839,6 +1858,23 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [logsRetrying, setLogsRetrying] = useState(false);
   const logsRequestId = useRef(0);
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
+  const draftRef = useRef<ComposerDraft>({ message, attachments });
+  if (draftRef.current.message !== message || draftRef.current.attachments !== attachments)
+    draftRef.current = { message, attachments };
+  const uncertainSendsRef = useRef<UncertainSends | null>(null);
+  const [uncertainSends, setUncertainSends] = useState<UncertainSends | null>(null);
+  const clearUncertainSends = useCallback(() => {
+    uncertainSendsRef.current = null;
+    setUncertainSends(null);
+  }, []);
+  const sendConfirmationPending =
+    uncertainSends !== null &&
+    uncertainSends.instanceId === lifecycleRef.current.instanceId &&
+    uncertainSends.keys.has(sendPayloadKey(message.trim(), encodeFileAttachments(attachments)));
+  const isQuotaOverrideCurrent = () =>
+    quotaOverride !== null &&
+    quotaOverride.consumer === lifecycleRef.current &&
+    quotaOverride.instanceId === lifecycleRef.current.instanceId;
   const [conversation, setConversation] = useState<ConversationResponse | null>(null);
   // Absolute transcript index of the oldest page currently requested. null
   // means "follow the live tail" (the default, no `from` query param).
@@ -1896,6 +1932,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     setError(null);
     setConversation(null);
     setFromIndex(null);
+    clearUncertainSends();
+    setQuotaOverride(null);
+    activeSendRef.current = null;
+    sendingRef.current = null;
     olderRequestRef.current = null;
     setIsLoadingOlder(false);
     dismissLoadErrorToast();
@@ -1905,11 +1945,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       lifecycleActionRef.current = null;
       lifecycleReconcileRef.current = null;
     };
-  }, [dismissLoadErrorToast, sessionId]);
+  }, [clearUncertainSends, dismissLoadErrorToast, sessionId]);
 
   const publishLifecycleSession = useCallback(
     (row: SpurSessionView) => {
       requestAnswers.observe(row);
+      const uncertain = uncertainSendsRef.current;
+      if (uncertain && uncertain.instanceId !== row.lifecycle.instanceId) clearUncertainSends();
       rawSessionRef.current = row;
       const projected = lifecycleRef.current.project([row])[0];
       if (projected) setSession(toDashboardSession(projected));
@@ -1923,7 +1965,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       if (lifecycleRef.current.takeExpired().includes(row.id))
         showErrorToast("Session did not confirm the change");
     },
-    [showErrorToast],
+    [clearUncertainSends, showErrorToast],
   );
 
   const fetchSession = useCallback(
@@ -2215,11 +2257,28 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const handleAction = async (
     action: "send" | "pause" | "restore" | "reopen" | "complete" | "kill",
     body?: Record<string, unknown>,
-    options: { skipKillConfirm?: boolean } = {},
+    options: { skipKillConfirm?: boolean; submittedDraft?: ComposerDraft } = {},
   ) => {
     const actionLabel = action === "complete" ? "close" : action;
     const daemonOperation = action === "complete" || action === "restore" || action === "reopen";
     const consumer = lifecycleRef.current;
+    const actionGeneration = consumer.generation;
+    const actionInstance = consumer.instanceId;
+    const actionRevision = rawSessionRef.current?.lifecycle.revision;
+    const submittedDraft = options.submittedDraft ?? draftRef.current;
+    const sendKey =
+      action === "send" ? sendPayloadKey(body?.["message"], body?.["attachments"]) : null;
+    const sendToken = Symbol("send");
+    if (sendKey !== null) {
+      const uncertain = uncertainSendsRef.current;
+      if (
+        activeSendRef.current ||
+        (uncertain && uncertain.instanceId === actionInstance && uncertain.keys.has(sendKey))
+      )
+        return false;
+      activeSendRef.current = sendToken;
+    }
+    let receivedResponse = false;
     let owner: LifecycleIntent | null = null;
     if (action !== "send") {
       if (
@@ -2264,12 +2323,37 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       loadRequestIdRef.current += 1;
       publishLifecycleSession(raw);
     }
+    // Uncertainty belongs to the submitted payload even after a newer read or draft edit.
+    const isCurrentSendOwner = () =>
+      activeSendRef.current === sendToken &&
+      currentSessionIdRef.current === sessionId &&
+      consumer === lifecycleRef.current &&
+      consumer.generation === actionGeneration &&
+      consumer.instanceId === actionInstance;
     const isCurrentAction = () =>
       currentSessionIdRef.current === sessionId &&
+      (action !== "send" ||
+        (isCurrentSendOwner() && rawSessionRef.current?.lifecycle.revision === actionRevision)) &&
       (!owner ||
         (consumer === lifecycleRef.current &&
           consumer.isCurrent(owner) &&
           lifecycleActionRef.current === owner));
+    const reportUncertainSend = async () => {
+      if (sendKey === null || !isCurrentSendOwner()) return;
+      const previous = uncertainSendsRef.current;
+      const uncertain = {
+        instanceId: actionInstance,
+        keys: new Set(previous && previous.instanceId === actionInstance ? previous.keys : []).add(
+          sendKey,
+        ),
+      };
+      uncertainSendsRef.current = uncertain;
+      setUncertainSends(uncertain);
+      if (body?.["forceQuota"] === true)
+        setQuotaOverride((current) => (current === quotaOverride ? null : current));
+      showErrorToast("Delivery unconfirmed. Check the session before sending this message again.");
+      if (isCurrentAction()) await loadSession();
+    };
 
     setBusyAction(action);
     try {
@@ -2280,10 +2364,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         headers: requestBody ? { "content-type": "application/json" } : undefined,
         body: requestBody ? JSON.stringify(requestBody) : undefined,
       });
-      if (!isCurrentAction()) return false;
+      if (!(action === "send" ? isCurrentSendOwner() : isCurrentAction())) return false;
       const payload = await readResponsePayload(response);
+      receivedResponse = true;
+      const sendOutcome =
+        action === "send"
+          ? (readSendOutcome(payload) ??
+            (!response.ok && response.status >= 500 ? { kind: "unknown" as const } : undefined))
+          : undefined;
+      if (sendOutcome?.kind === "unknown") {
+        await reportUncertainSend();
+        return false;
+      }
       if (!isCurrentAction()) return false;
-      if (!response.ok) {
+      if (!response.ok && !sendOutcome) {
         if (
           (action === "complete" || action === "kill") &&
           isOpenPrActionRequiredPayload(payload)
@@ -2302,7 +2396,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           (action === "send" || action === "restore" || action === "reopen") &&
           isQuotaBlockedPayload(payload)
         ) {
-          setQuotaOverride({ action, body, payload });
+          setQuotaOverride({
+            action,
+            body,
+            payload,
+            consumer,
+            instanceId: consumer.instanceId,
+            ...(action === "send" ? { draft: submittedDraft } : {}),
+          });
           return false;
         }
         if (action === "restore" && isSessionNotRestorablePayload(payload)) {
@@ -2312,6 +2413,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         }
         throw new Error(responseErrorMessage(payload, `Failed to ${actionLabel} session`));
       }
+      if (!response.ok && sendOutcome)
+        showErrorToast(
+          "Message accepted; status refresh failed. Check the session for confirmation.",
+        );
       if (
         owner &&
         payload !== null &&
@@ -2328,14 +2433,17 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (submittedMessage) {
           messageHistory.saveEntry(submittedMessage);
         }
-        setMessage("");
-        setAttachments([]);
+        if (draftRef.current === submittedDraft) {
+          setMessage("");
+          setAttachments([]);
+        }
         // A 200 Send now the agent never acked: typed, not confirmed; the
         // banner holds further sends until the agent shows activity.
         if (
-          payload !== null &&
-          typeof payload === "object" &&
-          typeof (payload as { submitUnconfirmedAt?: unknown }).submitUnconfirmedAt === "string"
+          (sendOutcome?.kind === "sent" && sendOutcome.confirmed !== true) ||
+          (payload !== null &&
+            typeof payload === "object" &&
+            typeof (payload as { submitUnconfirmedAt?: unknown }).submitUnconfirmedAt === "string")
         ) {
           showErrorToast("Sent, agent hasn't confirmed yet");
         }
@@ -2345,6 +2453,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       else if (!daemonOperation) consumer.hold(owner);
       return true;
     } catch (actionError) {
+      if (action === "send" && !receivedResponse) {
+        await reportUncertainSend();
+        return false;
+      }
       if (!isCurrentAction()) return false;
       showErrorToast(errorMessage(actionError, `Failed to ${actionLabel} session`));
       // The server may have already moved (e.g. reopen's rollback flips the
@@ -2353,6 +2465,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       if (!owner) await loadSession();
       return false;
     } finally {
+      if (action === "send" && activeSendRef.current === sendToken) {
+        activeSendRef.current = null;
+        setBusyAction(null);
+      }
       if (isCurrentAction()) {
         if (owner) {
           lifecycleReconcileRef.current = owner;
@@ -2423,13 +2539,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const handleQuotaOverride = async () => {
-    if (!quotaOverride) return;
+    if (!quotaOverride || !isQuotaOverrideCurrent()) return;
     const done = await handleAction(
       quotaOverride.action,
       { ...(quotaOverride.body ?? {}), forceQuota: true },
-      { skipKillConfirm: true },
+      {
+        skipKillConfirm: true,
+        ...(quotaOverride.draft ? { submittedDraft: quotaOverride.draft } : {}),
+      },
     );
-    if (done) setQuotaOverride(null);
+    if (done) setQuotaOverride((current) => (current === quotaOverride ? null : current));
   };
 
   const handlePrCheckRetry = async () => {
@@ -2565,9 +2684,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   const doSend = async (options?: { queue?: boolean; interrupt?: boolean }) => {
     const trimmed = message.trim();
+    if (sendConfirmationPending) return;
     if (busyAction !== null || (!trimmed && attachments.length === 0)) return;
     if (sendingRef.current) return;
-    sendingRef.current = true;
+    const sendAttempt = Symbol("send-attempt");
+    sendingRef.current = sendAttempt;
     setAnswerConflict(false);
     try {
       // A pending question takes the text as its answer. On 409 (answered or
@@ -2618,7 +2739,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     } catch (sendError) {
       showErrorToast(errorMessage(sendError, "Failed to send session message"));
     } finally {
-      sendingRef.current = false;
+      if (sendingRef.current === sendAttempt) sendingRef.current = null;
     }
   };
 
@@ -2704,6 +2825,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   // The daemon refuses every immediate send (409) while the last prompt is
   // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
   const launchPending = Boolean(session?.submitUnconfirmedAt);
+  const inputConfirmationUnknown = session !== null && isInputConfirmationUnknown(session);
   const sendNowBlocked = sessionStarting || launchPending;
   const hasSession = Boolean(session);
   const faviconLinkRef = useRef<HTMLLinkElement | null>(null);
@@ -3503,14 +3625,35 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 {canSendMessage(session) && !tokenBudgetBlocked ? (
                   <div className="space-y-2">
                     {launchPending ? (
-                      <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
+                      <PendingLaunchBanner
+                        key={session.submitUnconfirmedAt}
+                        sessionId={sessionId}
+                        onSubmitted={loadSession}
+                        typed={
+                          !inputConfirmationUnknown &&
+                          session.queuedMessageTyped?.typedAt === session.submitUnconfirmedAt
+                        }
+                        uncertain={inputConfirmationUnknown}
+                      />
                     ) : null}
                     {session.submitFailedMessage ? (
                       <SubmitFailedBanner
                         sessionId={sessionId}
                         message={session.submitFailedMessage.message}
                         onResolved={loadSession}
+                        uncertain={
+                          launchPending &&
+                          (inputConfirmationUnknown ||
+                            session.queuedMessageTyped?.typedAt !== session.submitUnconfirmedAt ||
+                            session.queuedMessageTyped?.message ===
+                              session.submitFailedMessage.message)
+                        }
                       />
+                    ) : null}
+                    {sendConfirmationPending ? (
+                      <p role="status" className="text-[var(--color-status-attention)]">
+                        Delivery unconfirmed. Check the session before sending this message again.
+                      </p>
                     ) : null}
                     <FileAttachmentTextarea
                       attachments={attachments}
@@ -3582,7 +3725,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           aria-label={busyAction === "send" ? "Queueing message" : undefined}
                           type="button"
                           disabled={
-                            busyAction !== null || (!message.trim() && attachments.length === 0)
+                            sendConfirmationPending ||
+                            busyAction !== null ||
+                            (!message.trim() && attachments.length === 0)
                           }
                           onClick={() => void doSend({ queue: true })}
                           className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
@@ -3594,6 +3739,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           aria-label={busyAction === "send" ? "Sending message" : undefined}
                           type="button"
                           disabled={
+                            sendConfirmationPending ||
                             sendNowBlocked ||
                             busyAction !== null ||
                             (!message.trim() && attachments.length === 0)
@@ -4239,7 +4385,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               payload={openPrAction.payload}
             />
           ) : null}
-          {quotaOverride ? (
+          {quotaOverride && isQuotaOverrideCurrent() ? (
             <QuotaOverrideDialog
               busy={busyAction === quotaOverride.action}
               onCancel={() => setQuotaOverride(null)}

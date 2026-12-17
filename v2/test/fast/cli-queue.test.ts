@@ -132,17 +132,18 @@ describe("queue CLI", () => {
     expect(text).not.toContain("Submit prompt");
   });
 
-  it("list prints the launch hold line with an empty queue", async () => {
+  it("list prints generic uncertainty advice with an empty held queue", async () => {
     getJsonMock.mockResolvedValue({ ...sessionWithQueue([]), submitUnconfirmedAt: holdAt });
 
     await parseQueue(["queue", "api-1", "list"]);
 
     const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(text).toContain(`Held behind the unconfirmed launch prompt sent at ${holdAt}`);
+    expect(text).toContain("Delivery is unconfirmed");
+    expect(text).not.toContain("Submit prompt");
     expect(text).toContain("No queued messages for api-1.");
   });
 
-  it("list prints the launch hold age and needs_input past the ceiling", async () => {
+  it("list does not infer the cause of an overdue hold", async () => {
     const overdueAt = new Date(Date.now() - 11 * 60_000).toISOString();
     getJsonMock.mockResolvedValue({
       ...sessionWithQueue(["first"]),
@@ -153,9 +154,8 @@ describe("queue CLI", () => {
     await parseQueue(["queue", "api-1", "list"]);
 
     const text = writeStdoutMock.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(text).toContain(
-      `Held behind the unconfirmed launch prompt sent at ${overdueAt}, unconfirmed for 11 min; the session shows needs_input`,
-    );
+    expect(text).toContain("Delivery is unconfirmed");
+    expect(text).not.toContain("Submit prompt");
   });
 
   it("list prints no hold line without submitUnconfirmedAt", async () => {

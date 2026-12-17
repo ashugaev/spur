@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorizationCooldownError } from "../../src/auth-accounts.js";
 import { startServer, type StartedServer } from "../../src/server.js";
 import { SessionRateLimitedError, SessionService } from "../../src/session-service.js";
+import { withSendOutcome } from "../../src/send-outcome.js";
 import type { SessionView } from "../../src/types.js";
 import { findFreePort } from "../helpers/common.js";
 
@@ -41,7 +42,7 @@ describe("usage limit override HTTP boundary", () => {
 
   it("refuses forceQuota from agent callers on every route and accepts it from ui and cli", async () => {
     const spawn = vi.spyOn(SessionService.prototype, "spawnFromRequest").mockResolvedValue(view);
-    const send = vi.spyOn(SessionService.prototype, "send").mockResolvedValue(view);
+    const send = vi.spyOn(SessionService.prototype, "sendFromRequest").mockResolvedValue(view);
     const restore = vi.spyOn(SessionService.prototype, "restore").mockResolvedValue(view);
     const reopen = vi.spyOn(SessionService.prototype, "reopen").mockResolvedValue(view);
     const respawn = vi.spyOn(SessionService.prototype, "respawn").mockResolvedValue(view);
@@ -95,7 +96,7 @@ describe("usage limit override HTTP boundary", () => {
         "2026-12-01T19:41:00Z",
       ),
     );
-    vi.spyOn(SessionService.prototype, "send").mockRejectedValue(
+    vi.spyOn(SessionService.prototype, "sendFromRequest").mockRejectedValue(
       new SessionRateLimitedError("Session demo-1 is rate limited", "demo-1", null),
     );
     const base = await fixture();
@@ -116,6 +117,25 @@ describe("usage limit override HTTP boundary", () => {
       resetAt: null,
     });
   });
+
+  it.each(["queued", "unknown"] as const)(
+    "send outcome preserves %s evidence and the specialized HTTP status and fields",
+    async (kind) => {
+      vi.spyOn(SessionService.prototype, "sendFromRequest").mockRejectedValue(
+        withSendOutcome(new SessionRateLimitedError("late quota read", "demo-1", null), { kind }),
+      );
+      const base = await fixture();
+      const response = await post(`${base}/sessions/demo-1/send`, { message: "once" });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        code: "session_rate_limited",
+        error: "late quota read",
+        sessionId: "demo-1",
+        resetAt: null,
+        sendOutcome: { kind },
+      });
+    },
+  );
 
   it("rejects malformed quota overrides on every override route before dispatch", async () => {
     const spies = [

@@ -131,10 +131,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "fc3f0aa5b70d5353aaf59b5f7c18be4187bdce703fd4524057369618664336f7",
-  "types.ts": "1f642559909e2b7d31bb4b9d1a673313f26666c576695bb0233ec90c71a96e53",
+  "server.ts": "4d612bafcdf8ef703832eb8c2925cdf403ac8a254a363d853ff29dea1309df0e",
+  "types.ts": "afe047513002b3dc9c671e337ce6f916c69d7c049bdcc6918e62bb2c5700bee1",
   "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "b53d1e9f82af2ed7186da8aeea8164a6ec30ed96e1fac75e90410aaee0c5ddef",
+  "session-service.ts": "00f1de735c0dae261c9a15f4ee71e52e06d0e8837e44326f5791723d9214e453",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "ffb1a130e79786ed5a90883da20095d95b06a057ffc04660ec9f70b4d607e8cc",
   "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",
@@ -227,7 +227,7 @@ describe("daemon MCP operation contracts", () => {
     },
   );
 
-  it("exposes optional state provenance through session detail and list contracts", async () => {
+  it("exposes optional state provenance and input uncertainty in session views", async () => {
     const types = await source("types.ts");
     const parsed = ts.createSourceFile("types.ts", types, ts.ScriptTarget.Latest, true);
     for (const dto of ["SessionView", "DashboardSessionView"]) {
@@ -241,10 +241,18 @@ describe("daemon MCP operation contracts", () => {
       );
       expect(provenance?.questionToken, dto).toBeDefined();
       expect(provenance?.type?.getText(parsed), dto).toBe("StateSource");
+      const unknownInput = declaration?.members.find(
+        (member): member is ts.PropertySignature =>
+          ts.isPropertySignature(member) && member.name.getText(parsed) === "submitInputUnknown",
+      );
+      expect(unknownInput?.questionToken, dto).toBeDefined();
+      expect(unknownInput?.type?.getText(parsed), dto).toBe("true");
     }
-    expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe("SessionView");
+    expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe(
+      "SessionView with optional submitInputUnknown:true for uncertain current input",
+    );
     expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toBe(
-      "SessionListView[]; x-spur-lifecycle-instance-id header",
+      "SessionListView[] with optional submitInputUnknown:true for uncertain current input; x-spur-lifecycle-instance-id header",
     );
     expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
       expect.objectContaining({ name: "view", type: '"full"|"dashboard"', required: false }),

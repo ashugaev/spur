@@ -804,7 +804,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("link", "string[]", "Repeatable link label or label=URL; all must match."),
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
-      response: "SessionListView[]; x-spur-lifecycle-instance-id header",
+      response:
+        "SessionListView[] with optional submitInputUnknown:true for uncertain current input; x-spur-lifecycle-instance-id header",
     },
   ),
   operation(
@@ -1006,7 +1007,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "GET",
     "/sessions/{sessionId}",
     "Read complete session state, lifecycle, services and artifacts.",
-    { response: "SessionView" },
+    { response: "SessionView with optional submitInputUnknown:true for uncertain current input" },
   ),
   operation(
     "list_session_memory",
@@ -1255,7 +1256,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
+        "SessionView with request-local sendOutcome: queued with optional reason interrupt_guard (tail) / no_interrupt (head), sent with interrupted:boolean and optional confirmed:boolean, or unknown. Errors may retain sendOutcome. Only confirmed:true proves an exact native acknowledgement; queued and sent alone do not. UNKNOWN requires inspection before retry; no automatic replay. Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1908,7 +1909,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
         field("userGesture", "boolean", "Sent from a trusted user click; resets loop budgets."),
       ]),
       examples: [{ body: { message: "Suggest three films" } }],
-      response: "{sessionId:string}; 429 delivery budget, 503 page recovery budget.",
+      response:
+        "{sessionId:string,sendOutcome?:SendOutcome}. HTTP 200 can carry unknown delivery; inspect the session before resending. No automatic replay. 429 delivery budget, 503 page recovery budget.",
       source: "v2/src/store-agent.ts",
     },
   ),

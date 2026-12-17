@@ -252,6 +252,32 @@ describe("final question answer metadata", () => {
     return { session, binding };
   }
 
+  it.each(["legacy", "captured", "unproved restore"] as const)(
+    "round-trips a private input receipt beside identical failure history (%s)",
+    async (mode) => {
+      const dataDir = await newDataDir();
+      const { session } = fixture(dataDir);
+      const submitInputReceipt = {
+        message: "repeated prompt",
+        at: session.updatedAt,
+        ...(mode === "legacy" ? {} : { matchingFailedAt: session.createdAt }),
+        ...(mode === "unproved restore" ? { restoreGenerationUnknown: true as const } : {}),
+      };
+      const submitFailedMessage = { message: submitInputReceipt.message, at: session.createdAt };
+      writeSession(dataDir, {
+        ...session,
+        submitUnconfirmedAt: submitInputReceipt.at,
+        submitInputReceipt,
+        submitFailedMessage,
+      });
+      const restored = readSession(dataDir, session.id);
+      expect(restored?.submitInputReceipt).toEqual(submitInputReceipt);
+      expect(restored?.submitFailedMessage).toEqual(submitFailedMessage);
+      expect(restored?.submitUnconfirmedAt).toBe(submitInputReceipt.at);
+      expect(restored?.queuedMessageTyped).toBeUndefined();
+    },
+  );
+
   it("round-trips final-answer fences through queue, typed, failed and retry records", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);

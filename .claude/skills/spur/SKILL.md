@@ -16,12 +16,12 @@ WHAT SPUR IS
 INTERFACES
 
   CLI: `spur --help`, then `spur <command> --help`.
-  Default to plain `spur send`; use `--interrupt` only to correct course, start message with instruction to check working state before continuing; cost and guard: docs/commands.md#send-queue.
+  Default to plain `spur send`; use `--interrupt` only to correct course, start message with instruction to check working state before continuing; confirmation, unknown delivery and interrupt guard: docs/commands.md#send-queue.
   `$SPUR_SESSION_TOOL_DIR` holds the session-bound wrappers; `ls "$SPUR_SESSION_TOOL_DIR"` enumerates them. Call each as `"$SPUR_SESSION_TOOL_DIR/<tool>"`, never bare.
   Read `spur-self-destruct` usage only with `--help`; contract: docs/commands.md#session-tools-and-environment.
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
-  Manual-wake response fields: `docs/daemon-api.md`.
+  Manual-wake and session input hold responses: `docs/daemon-api.md`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>" [--multi] [--option <label[=value]> [--option-desc <text>]]... [--image <path>]...`; put every open question in one request (repeat --question; flags bind to the preceding --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Add `--request-interface-approval <manifest-file>` for interface consent; policy prerequisite: docs/configuration.md. Web UI, `spur answer` or Telegram answers through one route, no source required; all answers arrive as one user message after the last. Contract: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
@@ -72,7 +72,7 @@ DOCS
   Automatic updates and retry policy: docs/configuration.md#auto-update
   Full-access MCP: Pages source binding, backend controls/logs, cached attached PR status; setup: docs/mcp.md
   Interactive session snippets: docs/snippets.md; SDK and components: docs/spur-sdk.md
-  Pages, source sync, agent chat, home-screen identity: docs/pages.md; stores: docs/stores.md
+  Pages, source sync, home-screen identity: docs/pages.md; stores: docs/stores.md; agent chat: docs/daemon-api.md#store-routes-page-routes
 
 EDITING THIS FILE
 

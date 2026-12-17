@@ -44,13 +44,16 @@ describe("SessionService sensitive deliver", () => {
 
   it("writes the full message once through the sensitive transport and never the argv path", async () => {
     const { sessions, service } = await setup();
-
-    await expect(service.deliver("api-1", MESSAGE, { sensitive: true })).resolves.toBeDefined();
+    const observeDelivery = vi.fn();
+    await expect(
+      service.deliver("api-1", MESSAGE, { sensitive: true, observeDelivery }),
+    ).resolves.toBeDefined();
 
     expect(sendSensitiveMessageToTmuxMock).toHaveBeenCalledTimes(1);
     expect(sendSensitiveMessageToTmuxMock.mock.calls[0]?.[1]).toBe(MESSAGE);
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     expect(storedText(sessions)).not.toContain("ap1_");
+    expect(observeDelivery.mock.calls).toEqual([["input-started"], ["accepted"]]);
     service.dispose();
   });
 

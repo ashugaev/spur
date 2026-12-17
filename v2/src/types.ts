@@ -1485,6 +1485,13 @@ export interface SessionRecord {
    * `launchUnconfirmedAt` on older records.
    */
   submitUnconfirmedAt?: string;
+  /** Internal association between the active hold and its requested input. */
+  submitInputReceipt?: {
+    message: string;
+    at: string;
+    matchingFailedAt?: string;
+    restoreGenerationUnknown?: true;
+  };
   /**
    * A message already typed into the pane (and so off the queue) whose
    * submit ack is still pending, or never came (with `submitUnconfirmedAt`).
@@ -1653,6 +1660,7 @@ export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeStatusOwner"
@@ -1685,6 +1693,8 @@ export interface SessionView extends Omit<
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  /** The current input hold cannot safely be submitted. */
+  submitInputUnknown?: true;
   /** Pending question, Claude menu or interface consent the session waits on. */
   request?: SessionRequestView;
   /** Detected native dialog a human message cancels before delivery. */
@@ -1712,11 +1722,14 @@ export interface SessionView extends Omit<
    * not waiting.
    */
   queuedAheadReason?: "no_interrupt";
-  /** Explicit immediate-interrupt send response only; never persisted. */
-  sendOutcome?:
-    | { kind: "sent"; interrupted: boolean }
-    | { kind: "queued"; reason: "interrupt_guard" | "no_interrupt" };
+  /** Request-local delivery evidence; never persisted. */
+  sendOutcome?: SendOutcome;
 }
+
+export type SendOutcome =
+  | { kind: "sent"; interrupted: boolean; confirmed?: boolean }
+  | { kind: "queued"; reason?: "interrupt_guard" | "no_interrupt" }
+  | { kind: "unknown" };
 
 /**
  * Fields enrichDashboard strips: the runtime detail the dashboard listing never
@@ -1727,6 +1740,7 @@ export interface SessionView extends Omit<
 export type DashboardOmittedField =
   | "queuedMessages"
   | "finalQuestionAnswers"
+  | "submitInputReceipt"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"
@@ -1765,6 +1779,7 @@ export interface DashboardSessionView extends Omit<SessionRecord, DashboardOmitt
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
+  submitInputUnknown?: true;
   request?: SessionRequestView;
   nativePrompt?: "codex_mcp_permission";
   hasUnseenAttention?: boolean;
