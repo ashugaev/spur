@@ -16495,7 +16495,13 @@ export class SessionService {
     // reaches the ceiling. Read, fence, and release in one synchronous span.
     const releaseUnscannedAtCeiling = (): SessionRecord => {
       const latest = readSession(this.config.dataDir, session.id);
-      if (!latest || !ceilingReached || !matchesObservation(latest)) return latest ?? session;
+      if (
+        !latest ||
+        !ceilingReached ||
+        !matchesObservation(latest) ||
+        (finalAnswer && !finalQuestionAnswerMatches(latest, finalAnswer))
+      )
+        return latest ?? session;
       return this.releaseUnconfirmedSubmit(latest, originalTyped.message, "ceiling");
     };
     if (
