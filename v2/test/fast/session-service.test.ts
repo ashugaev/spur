@@ -87046,7 +87046,9 @@ describe("SessionService", () => {
           owner: {
             id: record.id,
             agent: record.agent,
-            agentSessionId: record.agentSessionId,
+            ...(record.agentSessionId === undefined
+              ? {}
+              : { agentSessionId: record.agentSessionId }),
             tmuxSession: record.tmuxSession,
             launchCommand: record.launchCommand,
             worktreePath: record.worktreePath,
