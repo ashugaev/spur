@@ -300,6 +300,7 @@ import {
   logSpurEvent,
   logSpurEventUncollapsed,
   logUserInputEvent,
+  SIDECAR_EXITED_EVENT,
   sessionEventLogPath,
   type SpurLogEntry,
   type UserInputKind,
@@ -426,6 +427,7 @@ import {
   sendMessageToTmux,
   sendSensitiveMessageToTmux,
   tmuxPaneDead,
+  tmuxPaneDeadStatus,
   tmuxSessionExists,
   waitForTmuxReady,
   inspectMissedPaste,
@@ -433,9 +435,11 @@ import {
   PromptReadyTimeoutError,
   TmuxProbeUnknownError,
   isHistoricalPsProbeDiagnostic,
+  buildCommandSessionEnv,
   type TmuxPanePidLookup,
   type TmuxSessionPanesLookup,
 } from "./runtime-tmux.js";
+import { runScriptProcess } from "./event-sources/script-process.js";
 import {
   isSystemdOomdPresent,
   readCgroupMemorySnapshot,
@@ -671,6 +675,7 @@ import {
   type TelegramSourceConfig,
   type TelegramSpawnOrigin,
   TELEGRAM_CHOICE_CALLBACK_PREFIX,
+  TELEGRAM_CHOICE_TTL_MS,
   TELEGRAM_MESSAGE_EVENT,
   type SharedMemoryEntryResponse,
   type SharedMemoryListResponse,
@@ -679,6 +684,7 @@ import {
   type SharedMemoryScope,
   type StartSidecarRequest,
   type SessionRecord,
+  type FinalQuestionAnswerBinding,
   type ClaudeStatusOwner,
   type RateLimitClearResult,
   type PrAlertTransfer,
@@ -698,6 +704,7 @@ import {
   type SessionDeskMember,
   type SessionView,
   type SessionListView,
+  type SidecarStartView,
   type SidecarStopReport,
   type SidecarStopView,
   type SessionListItemView,
@@ -963,7 +970,43 @@ const CODEX_HUNG_AFTER_TOOLS_MS = 300_000;
 const CODEX_HOOKLESS_HUNG_MS = 600_000;
 // A typed send unacked this long with the agent waiting at its prompt moves to
 // Retry/Dismiss instead of holding the queue: over 2x the 300s ack window.
+// A launch prompt hold past it is never released: the session shows
+// needs_input instead (overdueLaunchHoldMinutes).
 export const SUBMIT_HOLD_CEILING_MS = 10 * 60_000;
+
+// Whole minutes a launch hold (no typed marker for it) has stood, once it is
+// at or past SUBMIT_HOLD_CEILING_MS; undefined otherwise.
+export function overdueLaunchHoldMinutes(
+  session: Pick<SessionRecord, "submitUnconfirmedAt" | "queuedMessageTyped">,
+  nowMs: number,
+): number | undefined {
+  const holdAt = session.submitUnconfirmedAt;
+  if (!holdAt || session.queuedMessageTyped?.typedAt === holdAt) return undefined;
+  const ageMs = nowMs - Date.parse(holdAt);
+  return ageMs >= SUBMIT_HOLD_CEILING_MS ? Math.floor(ageMs / 60_000) : undefined;
+}
+
+// Whole minutes of the forced launch-hold needs_input: status-sourced, no request,
+// no native dialog. A real agent prompt on the same hold is not this alert.
+function launchHoldAttentionMinutes(
+  view: Pick<
+    SessionView,
+    | "state"
+    | "stateSource"
+    | "request"
+    | "nativePrompt"
+    | "submitUnconfirmedAt"
+    | "queuedMessageTyped"
+  >,
+  nowMs: number,
+): number | undefined {
+  return view.state === "needs_input" &&
+    view.stateSource === "status" &&
+    !view.request &&
+    !view.nativePrompt
+    ? overdueLaunchHoldMinutes(view, nowMs)
+    : undefined;
+}
 const RESTORE_WARMUP_MS = 30_000;
 const RESTORE_SETTLE_MS = 2_000;
 const USAGE_LIMIT_MENU_CONFIRM_COOLDOWN_MS = 10_000;
@@ -1817,6 +1860,8 @@ type PreparedHandoff = {
     closeoutOwnerTransfer: boolean;
     validatedLaunchSelection: AgentLaunchSelection;
     receiptToken: symbol;
+    handoffSourceId: string;
+    telegramOrigin?: TelegramSpawnOrigin;
     inheritedTodo?: HandoffTodoItem[];
   };
 };
@@ -1885,6 +1930,7 @@ interface SessionStateResult {
   source: StateSource;
   historySourcePath?: string | null;
   workspacePresent: boolean;
+  workspaceDiagnostic?: string;
   serverError: boolean;
   serverErrorEvidence?: "error" | "recovered";
   rateLimitResetAt?: string;
@@ -2040,7 +2086,20 @@ function claudeStatusOwnerMatches(
   );
 }
 
-function sameSessionRuntimeOwner(left: SessionRecord, right: SessionRecord): boolean {
+type SessionRuntimeOwner = Pick<
+  SessionRecord,
+  | "id"
+  | "agent"
+  | "agentSessionId"
+  | "tmuxSession"
+  | "launchCommand"
+  | "worktreePath"
+  | "project"
+  | "workspaceId"
+  | "deskId"
+>;
+
+function sameSessionRuntimeOwner(left: SessionRuntimeOwner, right: SessionRuntimeOwner): boolean {
   return (
     left.agent === right.agent &&
     left.agentSessionId === right.agentSessionId &&
@@ -2049,6 +2108,125 @@ function sameSessionRuntimeOwner(left: SessionRecord, right: SessionRecord): boo
     left.worktreePath === right.worktreePath &&
     left.project === right.project &&
     workspaceIdOf(left) === workspaceIdOf(right)
+  );
+}
+
+function finalQuestionAnswerOwnerMatches(
+  session: SessionRecord,
+  binding: FinalQuestionAnswerBinding,
+): boolean {
+  return (
+    session.id === binding.owner.id &&
+    session.agentLaunchId === binding.owner.agentLaunchId &&
+    sameSessionRuntimeOwner(session, binding.owner)
+  );
+}
+
+function finalQuestionAnswerMatches(
+  session: SessionRecord,
+  binding: FinalQuestionAnswerBinding,
+): boolean {
+  return (
+    session.status === "running" &&
+    finalQuestionAnswerOwnerMatches(session, binding) &&
+    session.finalQuestionAnswers?.some((current) => isDeepStrictEqual(current, binding)) === true
+  );
+}
+
+function assertFinalQuestionAnswerOwner(
+  session: SessionRecord,
+  message: string,
+): FinalQuestionAnswerBinding | undefined {
+  if (session.finalQuestionAnswers === null)
+    throw new Error("Final question answer metadata is unreadable; delivery held");
+  const binding = session.finalQuestionAnswers?.find((entry) => entry.message === message);
+  if (binding && !finalQuestionAnswerMatches(session, binding))
+    throw new Error("Final question answer owner changed; delivery held");
+  return binding;
+}
+
+function withoutFinalQuestionAnswer(session: SessionRecord, message: string): SessionRecord {
+  if (!session.finalQuestionAnswers?.some((entry) => entry.message === message)) return session;
+  const { finalQuestionAnswers, ...base } = session;
+  const remaining = finalQuestionAnswers.filter((entry) => entry.message !== message);
+  return remaining.length > 0 ? { ...base, finalQuestionAnswers: remaining } : base;
+}
+
+function retainFinalQuestionSubmit(target: SessionRecord, previous: SessionRecord): SessionRecord {
+  const { finalQuestionAnswers: targetAnswers, ...base } = target;
+  const pending = previous.finalQuestionAnswers;
+  if (pending === undefined && targetAnswers === undefined) return base;
+  const knownBinding = (message: string) =>
+    pending?.find((entry) => entry.message === message) ??
+    targetAnswers?.find((entry) => entry.message === message);
+  const bound = (message: string) => pending === null || knownBinding(message) !== undefined;
+  const canRetainMarker = (message: string) =>
+    pending !== null &&
+    (!knownBinding(message) ||
+      pending?.some(
+        (entry) => entry.message === message && finalQuestionAnswerOwnerMatches(target, entry),
+      ) === true);
+  const sameOwner =
+    target.id === previous.id &&
+    target.agentLaunchId === previous.agentLaunchId &&
+    sameSessionRuntimeOwner(target, previous);
+  const kept: SessionRecord = {
+    ...base,
+    ...(pending !== undefined ? { finalQuestionAnswers: pending } : {}),
+  };
+  if (sameOwner) {
+    // A stale recovery snapshot cannot retire the current owner's newer question.
+    delete kept.taskStatus;
+    delete kept.taskStatusRevision;
+    if (previous.taskStatus !== undefined) kept.taskStatus = previous.taskStatus;
+    if (previous.taskStatusRevision !== undefined)
+      kept.taskStatusRevision = previous.taskStatusRevision;
+  }
+  const targetTyped = target.queuedMessageTyped;
+  const typed = previous.queuedMessageTyped;
+  const targetFinalTyped = targetTyped !== undefined && bound(targetTyped.message);
+  // A copied final marker is not evidence of a write by the candidate owner.
+  if (targetTyped && targetFinalTyped) {
+    delete kept.queuedMessageTyped;
+    if (kept.submitUnconfirmedAt === targetTyped.typedAt) delete kept.submitUnconfirmedAt;
+  }
+  if (
+    sameOwner &&
+    typed &&
+    canRetainMarker(typed.message) &&
+    (targetFinalTyped || !targetTyped || bound(typed.message))
+  ) {
+    kept.queuedMessageTyped = typed;
+    if (previous.submitUnconfirmedAt !== undefined)
+      kept.submitUnconfirmedAt = previous.submitUnconfirmedAt;
+    else delete kept.submitUnconfirmedAt;
+  }
+  const targetFailed = target.submitFailedMessage;
+  const failed = previous.submitFailedMessage;
+  const targetFinalFailed = targetFailed !== undefined && bound(targetFailed.message);
+  if (targetFinalFailed) delete kept.submitFailedMessage;
+  if (
+    sameOwner &&
+    failed &&
+    canRetainMarker(failed.message) &&
+    (targetFinalFailed || !targetFailed || bound(failed.message))
+  )
+    kept.submitFailedMessage = failed;
+
+  const held =
+    pending === null
+      ? [targetTyped?.message, typed?.message, targetFailed?.message, failed?.message].filter(
+          (message): message is string => message !== undefined,
+        )
+      : (pending ?? [])
+          .filter((entry) => !finalQuestionAnswerOwnerMatches(target, entry))
+          .map((entry) => entry.message);
+  const queue = queuedMessages(previous);
+  const missing = [...new Set(held)].filter((message) => !queue.includes(message));
+  return withQueuedMessages(
+    kept,
+    [...missing, ...queue],
+    missing.length > 0 || previous.queuedMessages?.awaitingPrompt === true,
   );
 }
 
@@ -2073,6 +2251,28 @@ function statusFallbackState(
 // State of a record that is not live: nothing to probe, the record decides.
 function statusDerivedState(session: SessionRecord): SessionState {
   return hasRetainedSessionError(session) ? "error" : statusFallbackState(session);
+}
+
+function projectDeliberateStop(
+  session: SessionRecord,
+  state: SessionState,
+  runtime: SessionRuntimeSnapshot,
+  workspaceDiagnostic: string | undefined,
+): SessionState {
+  if (
+    state !== "error" ||
+    runtime.runtimeAlive ||
+    runtime.probeUnresponsive ||
+    workspaceDiagnostic ||
+    (session.status !== "paused" &&
+      (session.status !== "stopped" ||
+        (session.stopReason !== "manual_pause" &&
+          session.stopReason !== "stale_timeout" &&
+          session.stopReason !== "memory_shed" &&
+          session.stopReason !== "token_budget")))
+  )
+    return state;
+  return isStaleParked(session) ? "stale" : "stopped";
 }
 
 // True only while a reported rate limit is both flagged AND, when it carries
@@ -2326,11 +2526,21 @@ function tryRealpath(path: string): string {
   }
 }
 
+// A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
+// quoted value. A key path leads the message, followed by a space or ": ":
+// lowercase-initial identifier characters, dots, dashes and numeric brackets only.
+function rejectionReason(message: string): string {
+  if (message.startsWith("invalid YAML")) return message;
+  const field = /^([a-z][\w-]*(?:\.[\w-]+|\[\d+\])*)(?: |: )/.exec(message)?.[1];
+  return field ? `${field} is invalid` : "config is invalid";
+}
+
 // Cache stamp for a config file: mtime alone can repeat when two writes land
 // inside the filesystem's mtime resolution, so size rides along. Any stat
 // failure (unlinked mid-call, EACCES, a flaky network mount) yields no stamp
 // rather than throwing — callers on the 2s dashboard tick must not abort a
 // whole cycle over one unreadable file.
+
 function tryConfigStamp(path: string): string | undefined {
   try {
     const stats = statSync(path);
@@ -2704,8 +2914,6 @@ function isFresh(timestamp: Date, thresholdMs: number): boolean {
   return Date.now() - timestamp.getTime() <= thresholdMs;
 }
 
-/** Plain agent `--button` offers. */
-const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Request-bound offers: declared question, Claude menu, interface approval. */
 const TELEGRAM_REQUEST_CHOICE_TTL_MS = 24 * 60 * 60_000;
 const MAX_SOURCE_REPLY_IMAGES = 4;
@@ -3180,7 +3388,7 @@ export function isForeignAgentProcessMessage(message: string): boolean {
 // hasTrustDialogAccepted false for each launched dir (Claude Code 2.1.291).
 const CLAUDE_PAGE_TRUST_ENV = "CLAUDE_CODE_SANDBOXED";
 
-function buildSessionEnv(args: {
+interface SessionEnvBaseArgs {
   agent: SessionRecord["agent"];
   projectId: string;
   sessionId: string;
@@ -3189,32 +3397,29 @@ function buildSessionEnv(args: {
   // (which always stays the session's own id) so `SPUR_SESSION` never
   // silently becomes another session's id.
   artifactsSessionId: string;
-  sessionToolDir: string;
   dataDir: string;
   repoPath: string;
   symlinks: string[];
   closeoutOwner?: boolean;
   agentLaunchId?: string;
   extraEnv?: Record<string, string>;
-}): Record<string, string> {
+}
+
+// Pure: every session env key except the tool-dir ones (`buildSessionEnv` adds
+// those). The sidecar stop command runs with this, without creating files.
+function sessionEnvBase(args: SessionEnvBaseArgs): Record<string, string> {
+  const artifactsDir = sessionArtifactsDir(args.dataDir, args.artifactsSessionId);
   const env: Record<string, string> = {
     SPUR_SESSION: args.sessionId,
     SPUR_PROJECT: args.projectId,
     SPUR_AGENT: args.agent,
     SPUR_CLOSEOUT_OWNER: args.closeoutOwner === true ? "1" : "0",
-    SPUR_SESSION_TOOL_DIR: args.sessionToolDir,
-    SPUR_SESSION_ARTIFACTS_DIR: ensureSessionArtifactsDir(args.dataDir, args.artifactsSessionId),
-    SPUR_SESSION_WORK_DIR: ensureSessionWorkDir(args.dataDir, args.artifactsSessionId),
-    SPUR_SLOT_COMMAND: join(args.sessionToolDir, SLOT_TOOL_NAME),
-    SPUR_TODO_COMMAND: join(args.sessionToolDir, TODO_TOOL_NAME),
-    SPUR_SNAPSHOT_COMMAND: join(args.sessionToolDir, SNAPSHOT_TOOL_NAME),
-    SPUR_STATUS_COMMAND: join(args.sessionToolDir, TASK_STATUS_TOOL_NAME),
-    SPUR_AGENT_STATE_COMMAND: join(args.sessionToolDir, AGENT_STATE_TOOL_NAME),
+    SPUR_SESSION_ARTIFACTS_DIR: artifactsDir,
+    SPUR_SESSION_WORK_DIR: join(artifactsDir, SESSION_WORK_DIR),
     SPUR_AGENT_STATE_FILE: join(args.dataDir, "session-agent-state", `${args.sessionId}.json`),
     // Real HOME from /etc/passwd, unaffected by sandboxes that remap $HOME to a scratch dir.
     // Sidecars that need `~/.nvm`, `~/.bashrc`, etc. should source "$SPUR_REAL_HOME/..." instead of "$HOME/...".
     SPUR_REAL_HOME: userInfo().homedir,
-    PATH: `${args.sessionToolDir}:${process.env["PATH"] ?? ""}`,
     // Pins agent self-update (`npm install -g ...`) to `~/.local` even when
     // `~/.npmrc` has been clobbered down to just a registry `_authToken`
     // line. Points at the Spur-owned globalconfig file (`ensureNpmPinFile` in
@@ -3255,11 +3460,40 @@ function buildSessionEnv(args: {
   };
 }
 
+// The env keys naming the session tool dir and the tools in it.
+const SESSION_TOOL_DIR_ENV = "SPUR_SESSION_TOOL_DIR";
+const SESSION_TOOL_COMMAND_ENV = {
+  SPUR_SLOT_COMMAND: SLOT_TOOL_NAME,
+  SPUR_TODO_COMMAND: TODO_TOOL_NAME,
+  SPUR_SNAPSHOT_COMMAND: SNAPSHOT_TOOL_NAME,
+  SPUR_STATUS_COMMAND: TASK_STATUS_TOOL_NAME,
+  SPUR_AGENT_STATE_COMMAND: AGENT_STATE_TOOL_NAME,
+};
+
+function buildSessionEnv(
+  args: SessionEnvBaseArgs & { sessionToolDir: string },
+): Record<string, string> {
+  ensureSessionArtifactsDir(args.dataDir, args.artifactsSessionId);
+  ensureSessionWorkDir(args.dataDir, args.artifactsSessionId);
+  return {
+    [SESSION_TOOL_DIR_ENV]: args.sessionToolDir,
+    ...Object.fromEntries(
+      Object.entries(SESSION_TOOL_COMMAND_ENV).map(([key, name]) => [
+        key,
+        join(args.sessionToolDir, name),
+      ]),
+    ),
+    PATH: `${args.sessionToolDir}:${process.env["PATH"] ?? ""}`,
+    ...sessionEnvBase(args),
+  };
+}
+
 // Test-only: lets the real-npm regression test exercise the exact env
 // buildSessionEnv produces without standing up a full SessionService mock
 // harness (all other assertions on it go through the SessionService.spawn/
 // restore/send call sites instead, per the rest of this file's tests).
 export const _buildSessionEnvForTests = buildSessionEnv;
+export const _sessionEnvBaseForTests = sessionEnvBase;
 
 function newAgentLaunchId(): string {
   return randomBytes(16).toString("hex");
@@ -3314,18 +3548,20 @@ function buildSidecarRuntimeEnv(
   session: Pick<SessionRecord, "sidecarPorts">,
   sidecarName: string,
   sidecarEnv: Record<string, string> | undefined,
-  sidecarDepth: number,
+  sidecarDepth: number | undefined,
 ): Record<string, string> {
   return {
     ...sessionEnv,
     ...(sidecarEnv ?? {}),
     [SPUR_SIDECAR_NAME_ENV]: sidecarName,
-    [SPUR_SIDECAR_DEPTH_ENV]: String(sidecarDepth),
+    ...(sidecarDepth !== undefined ? { [SPUR_SIDECAR_DEPTH_ENV]: String(sidecarDepth) } : {}),
     ...sidecarPortEnv(session, sidecarName),
   };
 }
 
 const SIDECAR_STARTUP_TAIL_LINES = 40;
+// A stopCommand that outlives this is killed (process group) and the pane kill proceeds.
+const SIDECAR_STOP_TIMEOUT_MS = 30_000;
 
 type SidecarStartupVerdict = { result: "alive" | "listening" } | { result: "dead"; tail: string };
 
@@ -3336,6 +3572,12 @@ type SidecarStartOutcome =
       launch: { reservedSession: SessionRecord; launchId: string | undefined; tmuxName: string };
     }
   | { kind: "noop"; session: SessionRecord; pending?: Promise<SidecarStartupVerdict> };
+
+// The start body asks its caller to run the old instance's stopCommand outside the
+// daemon-wide port lock, then to run the body again.
+type SidecarStartBodyResult =
+  | SidecarStartOutcome
+  | { kind: "stop-command"; owner: SessionRecord; wasBlocked: boolean };
 
 function sidecarStartupError(sidecarName: string, tail: string): Error {
   const detail = tail ? `\nLast output:\n${tail}` : "";
@@ -3709,6 +3951,12 @@ function resolveSpawnDefaultBranch(args: {
   return args.overrides?.defaultBranch ?? args.project.defaultBranch;
 }
 
+function jiraBacklogUrlKey(value: string): string {
+  const url = URL.parse(value);
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "";
+  return `${url.host}${url.pathname.replace(/\/+$/, "")}`;
+}
+
 function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessionRequest {
   if (request.project !== SHEPHERD_PROJECT_ID) {
     return request;
@@ -3746,9 +3994,11 @@ interface SessionSpawnOptions {
   receiptToken?: symbol;
   /** Handoff only: source ToDo items written into the successor ledger before launch. */
   inheritedTodo?: HandoffTodoItem[];
+  /** Handoff only: the source session, recorded on the placeholder. */
+  handoffSourceId?: string;
   /** HTTP accepts a spawning identity when admission must wait. */
   acceptQueued?: boolean;
-  /** Set by source adapters, never from the HTTP body. */
+  /** Source-adapter provenance or a validated handoff target, never from the HTTP body. */
   telegramOrigin?: TelegramSpawnOrigin;
   triggerBirthKey?: string;
 }
@@ -3946,9 +4196,9 @@ function resolveHandoffSpawnRequest(
 }
 
 // An explicit, user-typed branch that already satisfies branchNaming is kept
-// verbatim (only trimmed) so strict, case-sensitive schemes like "^[A-Z]+-[0-9]+$"
-// survive. Otherwise fall back to slugifying; the later assertBranchNameMatches
-// still rejects input that does not match after normalization.
+// verbatim (only trimmed). Otherwise normalizeBranchName replaces only what git
+// rejects; the later assertBranchNameMatches still rejects input that does not
+// match after normalization.
 function resolveExplicitBranch(
   requestBranch: string,
   branchNaming: ProjectBranchNamingConfig | undefined,
@@ -3956,6 +4206,19 @@ function resolveExplicitBranch(
   const trimmed = requestBranch.trim();
   if (branchNaming && matchesBranchNaming(trimmed, branchNaming)) return trimmed;
   return normalizeBranchName(trimmed) || undefined;
+}
+
+// Resolve request.branch once at the spawn boundary so workspace reuse,
+// preflight gates and branch resolution all see the cleaned value; a branch
+// that cleans to empty is dropped and behaves like an omitted one.
+function withResolvedExplicitBranch(
+  request: SpawnSessionRequest,
+  branchNaming: ProjectBranchNamingConfig | undefined,
+): SpawnSessionRequest {
+  if (!request.branch) return request;
+  const { branch: requestBranch, ...rest } = request;
+  const branch = resolveExplicitBranch(requestBranch, branchNaming);
+  return branch ? { ...rest, branch } : rest;
 }
 
 async function resolveQuotaFallbackBranch(
@@ -4290,6 +4553,10 @@ export class SessionService {
     { rateLimitedAt: string; unavailableTicks: number }
   >();
   private readonly attentionStates = new Map<string, AttentionEdge>();
+  // submitUnconfirmedAt of the launch hold already alerted, per session. A
+  // working tick drops the attention edge, so the edge alone would alert the
+  // same hold again when the session returns to needs_input.
+  private readonly launchHoldAlerted = new Map<string, string>();
   private readonly lastObservedRunStates = new Map<string, SessionState>();
   // Last live (scanPane:true) pane-scan confirmation of an active codex MCP
   // permission dialog, keyed by session id, value = expiry epoch ms. Lets the
@@ -4477,7 +4744,7 @@ export class SessionService {
   // tryConfigStamp), pruned against the included id set in runDashboardCacheTick.
   private readonly sessionProjectCache = new Map<
     string,
-    { configPath: string; stamp: string; project: ProjectConfig | undefined }
+    { configPath: string; stamp: string; project: ProjectConfig | undefined; error?: string }
   >();
   private readonly restoreWarmupUntil = new Map<string, number>();
   // Throttles session.sidecar.age_warning to once per sidecar per
@@ -4494,6 +4761,13 @@ export class SessionService {
   private readonly spawnsInFlight = new Set<string>();
   // Parking intentionally removes the runtime before committing stale state.
   private readonly staleParksInFlight = new Set<string>();
+  // Sessions whose token-budget stop or stale park runs off the attention poll
+  // (its sidecar stopCommand can take 30 s); the poll skips them until it settles.
+  private readonly attentionStopsInFlight = new Set<string>();
+  // Workspaces whose stopCommand reap chain is running off the reaper pass.
+  private readonly reapChainsInFlight = new Set<string>();
+  // Workspace id -> stopCommands running now, whoever started them.
+  private readonly stopCommandsRunning = new Map<string, number>();
   private readonly spawnsPreparing = new Set<string>();
   private readonly prAlertReservations = new Set<string>();
   // Session ids this process is launching in place: dead-agent recovery
@@ -4686,6 +4960,10 @@ export class SessionService {
   // identity, unrelated to which OTHER session was holding a port it was
   // waiting on.
   private readonly sidecarStartNoopIdentity = new Map<string, { pid: number; starttime: number }>();
+  // Pane identity whose death session.sidecar.exited already logged, per viewing
+  // session. In memory only: a pane still dead after a daemon restart logs once more.
+  // Keyed sidecarConflictKey(viewerId, name).
+  private readonly sidecarExitLogged = new Map<string, { pid: number; starttime: number }>();
   // Test-only (spur#859 B4): a fixture asserting "no leaked sidecar
   // process trees" over the real HTTP /sidecars/sweep route would
   // otherwise scan the real host process table — on a host with even one
@@ -5146,13 +5424,17 @@ export class SessionService {
     try {
       await this.reapDeadSessionSidecars();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (this.isDeliveryStopped()) return;
-      this.logEvent("session.sidecar_reaper.failed", {
-        level: "warn",
-        message: `Sidecar reaper failed: ${message}`,
-      });
+      this.logSidecarReaperFailure(error);
     }
+  }
+
+  private logSidecarReaperFailure(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (this.isDeliveryStopped()) return;
+    this.logEvent("session.sidecar_reaper.failed", {
+      level: "warn",
+      message: `Sidecar reaper failed: ${message}`,
+    });
   }
 
   // Folds the auto-update check into the existing reaper tick — no new
@@ -5442,14 +5724,17 @@ export class SessionService {
           const result = await this.withWorkspaceLifecycleLocks(candidate.id, async () => {
             const tmuxName = await this.memoryShedSidecarTarget(candidate.id, name);
             if (!tmuxName || !liveTmux.has(tmuxName)) return null;
+            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
+            const latestProject = this.resolveProjectForSession(latest);
+            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
+            // Block the endpoint before the kill, like every other deliberate kill:
+            // the dead pane must not read as a late exit.
+            this.invalidateSidecarEndpoint(ownerId, name);
             const stopped = await killTmuxSessionTree(tmuxName);
             // Drop the owner's sidecarProcs entry the same way every other
             // sidecar kill site does — otherwise its dead pane's pgid stays
             // "live" to buildSidecarClaims/findLeakedSidecarTrees until the
             // sidecar restarts, masking the orphan from the sweep and doctor.
-            const latest = readSession(this.config.dataDir, candidate.id) ?? candidate;
-            const latestProject = this.resolveProjectForSession(latest);
-            const ownerId = this.sidecarOwnerIdForName(latest, latestProject, name);
             this.clearSidecarProcEntry(ownerId, name);
             return {
               attempted: true,
@@ -5819,7 +6104,15 @@ export class SessionService {
           worktreeExists: owner ? workspaceExists(owner.worktreePath) : false,
           workspaceRunning,
           workspaceRetainedError,
-          hasRecordedIdentity: identity !== undefined,
+          // Pid capture is best-effort: with a stopCommand, a dead pane whose
+          // reserved port is still bound also proves a started instance left
+          // something running, so its command runs on the reap.
+          hasRecordedIdentity:
+            identity !== undefined ||
+            (sidecar.stopCommand !== undefined &&
+              !paneAlive &&
+              owner !== null &&
+              (await this.ownedSidecarPortBound(owner, sidecarName))),
           lastActivityAtMs,
           idleTtlMinutes: resolveSidecarIdleTtlMinutes(
             sidecar.idleTtlMinutes,
@@ -5954,6 +6247,15 @@ export class SessionService {
       ) {
         continue;
       }
+      // A workspace whose stopCommand chain is still running, or whose hook another
+      // operation (stop, restart, teardown) is running, keeps its blocked endpoints;
+      // this pass leaves it alone until that ends.
+      if (
+        this.reapChainsInFlight.has(entry.ownerId) ||
+        (owner && this.stopCommandsRunning.has(workspaceIdOf(owner)))
+      ) {
+        continue;
+      }
       if (this.isDeliveryStopped()) return;
       selected.push(entry);
     }
@@ -5966,17 +6268,49 @@ export class SessionService {
       selected.length > 0
         ? await snapshotProcesses()
         : { ok: false, byPid: new Map(), byPgid: new Map() };
+    // A workspace with a stopCommand entry (up to 30 s) runs ALL its entries in
+    // its own chain, concurrently with the rest, so a slow command holds only
+    // that workspace. Every other workspace's entries run in one serial chain
+    // in plan order, as before.
+    const byWorkspace = new Map<string, SidecarReapPlan["reap"]>();
     for (const entry of selected) {
-      if (this.isDeliveryStopped()) return;
-      const entryContext = context.get(entry.tmuxName) ?? {
-        identity: undefined,
-        workspaceRuntime: undefined,
-        confirmedMembers: undefined,
-      };
-      await this.withWorkspaceLifecycleLocks(entry.ownerId, () =>
-        this.reapSidecarEntryLocked(entry, entryContext, preSignalSnapshot),
+      byWorkspace.set(entry.ownerId, [...(byWorkspace.get(entry.ownerId) ?? []), entry]);
+    }
+    const stopCommandOwners = new Set<string>();
+    for (const [ownerId, entries] of byWorkspace) {
+      const owner = readSession(this.config.dataDir, ownerId);
+      if (owner && entries.some((entry) => this.sessionHasStopCommand(owner, entry.sidecarName))) {
+        stopCommandOwners.add(ownerId);
+      }
+    }
+    const plainEntries = selected.filter((entry) => !stopCommandOwners.has(entry.ownerId));
+    // Resolves false when delivery stopped before every entry ran.
+    const runEntries = async (entries: SidecarReapPlan["reap"]): Promise<boolean> => {
+      for (const entry of entries) {
+        if (this.isDeliveryStopped()) return false;
+        const entryContext = context.get(entry.tmuxName) ?? {
+          identity: undefined,
+          workspaceRuntime: undefined,
+          confirmedMembers: undefined,
+        };
+        await this.withWorkspaceLifecycleLocks(entry.ownerId, () =>
+          this.reapSidecarEntryLocked(entry, entryContext, preSignalSnapshot),
+        );
+      }
+      return true;
+    };
+    // The stopCommand chains outlive the pass: a pass (and its reaper guard)
+    // never waits on a 30 s command, so other workspaces reap on the next tick.
+    for (const ownerId of stopCommandOwners) {
+      this.reapChainsInFlight.add(ownerId);
+      void this.trackBackgroundLoop(
+        runEntries(byWorkspace.get(ownerId) ?? [])
+          .then(() => undefined)
+          .catch((error: unknown) => this.logSidecarReaperFailure(error))
+          .finally(() => this.reapChainsInFlight.delete(ownerId)),
       );
     }
+    if (!(await runEntries(plainEntries))) return;
     const warnThrottleMs = this.config.sidecarGc.maxAgeWarnMinutes * 60_000;
     for (const entry of plan.warn) {
       const key = `${entry.ownerId}::${entry.sidecarName}`;
@@ -6016,9 +6350,16 @@ export class SessionService {
       skip();
       return;
     }
+    // A still-bound reserved port stands in for a missing identity only with a stopCommand.
     if (!(await sidecarTmuxAlive(entry.ownerId, entry.sidecarName)) && !identity) {
-      skip();
-      return;
+      const leftover =
+        owner !== null &&
+        this.sessionHasStopCommand(owner, entry.sidecarName) &&
+        (await this.ownedSidecarPortBound(owner, entry.sidecarName));
+      if (!leftover) {
+        skip();
+        return;
+      }
     }
     if (this.isDeliveryStopped()) return;
     if (owner) {
@@ -6055,6 +6396,15 @@ export class SessionService {
       }
     }
     if (this.isDeliveryStopped()) return;
+    if (owner) {
+      const project = this.resolveProjectForSession(owner);
+      await this.runSidecarStopCommand(
+        owner,
+        project,
+        entry.sidecarName,
+        project?.sidecars[entry.sidecarName],
+      );
+    }
     const treeRssKb =
       identity && preSignalSnapshot.ok
         ? collectTree(identity.pid, preSignalSnapshot).reduce(
@@ -9603,6 +9953,58 @@ export class SessionService {
     }
   }
 
+  // True when a port this owner reserves for the sidecar is still bound. A port a
+  // different live sibling also records is not ours (a stale reservation): it is
+  // left out, so the stopCommand never tears down another workspace's stack.
+  private async ownedSidecarPortBound(owner: SessionRecord, sidecarName: string): Promise<boolean> {
+    const { ports } = await this.excludeAmbiguousCrossWorkspacePorts(
+      owner,
+      owner.id,
+      Object.values(owner.sidecarPorts?.[sidecarName] ?? {}),
+    );
+    for (const port of ports) {
+      if (!(await isHostPortFree(port))) return true;
+    }
+    return false;
+  }
+
+  // True when the session's project (daemon or worktree config) gives the named
+  // sidecar, or any sidecar of the session when none is named, a stopCommand.
+  private sessionHasStopCommand(session: SessionRecord, sidecarName?: string): boolean {
+    const project = this.resolveProjectForSession(session);
+    const names = sidecarName === undefined ? sessionSidecarNames(session, project) : [sidecarName];
+    return names.some((name) => project?.sidecars[name]?.stopCommand !== undefined);
+  }
+
+  // Runs a token-budget stop or stale park off the attention poll. The id is
+  // added synchronously (before the first await), so the next poll skips it.
+  private async runAttentionStop(
+    session: Pick<SessionRecord, "id" | "project">,
+    stop: () => Promise<unknown>,
+  ): Promise<void> {
+    this.attentionStopsInFlight.add(session.id);
+    try {
+      await stop();
+    } catch (error) {
+      if (
+        error instanceof SessionResourceNotFoundError &&
+        !readSession(this.config.dataDir, session.id)
+      ) {
+        return;
+      }
+      if (this.isDeliveryStopped()) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.logEvent("session.attention_monitor.session_failed", {
+        level: "warn",
+        sessionId: session.id,
+        projectId: session.project,
+        message: `Attention monitor skipped session ${session.id}: ${message}`,
+      });
+    } finally {
+      this.attentionStopsInFlight.delete(session.id);
+    }
+  }
+
   private async pollAttentionStates(baseline: boolean): Promise<void> {
     if (this.isDeliveryStopped()) return;
     if (this.attentionMonitorRunning) {
@@ -9634,10 +10036,20 @@ export class SessionService {
       this.pruneFullViewCache(new Set(allSessions.map((session) => session.id)));
       const claudeAccounts = await this.computeClaudeAccountsView();
       this.prCheckGitSpentMs = 0;
+      const carryPrevious = (sessionId: string): void => {
+        const previousAttention = this.attentionStates.get(sessionId);
+        if (previousAttention !== undefined) nextStates.set(sessionId, previousAttention);
+        const previousRunState = this.lastObservedRunStates.get(sessionId);
+        if (previousRunState !== undefined) nextRunStates.set(sessionId, previousRunState);
+      };
       for (const session of liveSessions) {
         if (this.isDeliveryStopped()) return;
         this.refreshSessionToolsOnce(session);
         try {
+          if (this.attentionStopsInFlight.has(session.id)) {
+            carryPrevious(session.id);
+            continue;
+          }
           this.warnIfTokenBudgetUnenforced(session);
           const { view, classified, detectionOnlyError } = await this.enrichFullView(
             session,
@@ -9650,21 +10062,20 @@ export class SessionService {
             view.tokenBudgetView?.exhausted &&
             view.tokenBudgetView.warnOnly !== true
           ) {
-            if (!(await this.stopForTokenBudget(view))) {
-              const previousAttention = this.attentionStates.get(view.id);
-              if (previousAttention !== undefined) nextStates.set(view.id, previousAttention);
-              const previousRunState = this.lastObservedRunStates.get(view.id);
-              if (previousRunState !== undefined) nextRunStates.set(view.id, previousRunState);
+            if (this.sessionHasStopCommand(session)) {
+              void this.trackBackgroundLoop(
+                this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
+              );
+              carryPrevious(view.id);
+            } else if (!(await this.stopForTokenBudget(view))) {
+              carryPrevious(view.id);
             }
             continue;
           }
           await this.checkPrForSession(session, classified.state);
           if (this.isDeliveryStopped()) return;
           if (detectionOnlyError) {
-            const previousAttention = this.attentionStates.get(view.id);
-            if (previousAttention !== undefined) nextStates.set(view.id, previousAttention);
-            const previousRunState = this.lastObservedRunStates.get(view.id);
-            if (previousRunState !== undefined) nextRunStates.set(view.id, previousRunState);
+            carryPrevious(view.id);
             continue;
           }
           const prevRunState = this.lastObservedRunStates.get(view.id);
@@ -9696,7 +10107,14 @@ export class SessionService {
               this.resolveStaleAfterMs(session),
             )
           ) {
-            await this.parkStaleSession(view);
+            if (this.sessionHasStopCommand(session)) {
+              void this.trackBackgroundLoop(
+                this.runAttentionStop(session, () => this.parkStaleSession(view)),
+              );
+              carryPrevious(view.id);
+            } else {
+              await this.parkStaleSession(view);
+            }
             continue;
           }
           if (
@@ -9717,9 +10135,22 @@ export class SessionService {
           if (!attention) {
             continue;
           }
-          const edge: AttentionEdge = `${attention}:${view.request?.id ?? ""}`;
+          // The launch-hold alert has its own edge, so a real needs_input on the
+          // same session is never read as a continuation of it. The map covers
+          // the working tick that drops the edge mid-hold.
+          const launchHoldAt =
+            launchHoldAttentionMinutes(view, Date.now()) !== undefined
+              ? view.submitUnconfirmedAt
+              : undefined;
+          const edge: AttentionEdge =
+            launchHoldAt !== undefined
+              ? `${attention}:launch-hold:${launchHoldAt}`
+              : `${attention}:${view.request?.id ?? ""}`;
           nextStates.set(view.id, edge);
-          if (!baseline && this.attentionStates.get(view.id) !== edge) {
+          const holdAlreadyAlerted =
+            launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
+          if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
+          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
             await this.notifyAttention(view, attention);
           } else if (view.request?.kind === "question") {
             // Baseline too: a question not yet posted (restart, crash between
@@ -9739,14 +10170,7 @@ export class SessionService {
           // working->waiting edge landing on the very next tick would
           // otherwise never see its "working" predecessor). Only carry
           // forward what was actually observed before; never invent one.
-          const previousAttention = this.attentionStates.get(session.id);
-          if (previousAttention !== undefined) {
-            nextStates.set(session.id, previousAttention);
-          }
-          const previousRunState = this.lastObservedRunStates.get(session.id);
-          if (previousRunState !== undefined) {
-            nextRunStates.set(session.id, previousRunState);
-          }
+          carryPrevious(session.id);
           const message = error instanceof Error ? error.message : String(error);
           this.logEvent("session.attention_monitor.session_failed", {
             level: "warn",
@@ -9791,6 +10215,9 @@ export class SessionService {
     for (const sessionId of this.scheduledWakeClaims.keys()) {
       if (!liveIds.has(sessionId)) this.scheduledWakeClaims.delete(sessionId);
     }
+    for (const sessionId of this.launchHoldAlerted.keys()) {
+      if (!liveIds.has(sessionId)) this.launchHoldAlerted.delete(sessionId);
+    }
     for (const sessionId of this.scheduledWakeLastFailure.keys()) {
       if (!liveIds.has(sessionId)) this.scheduledWakeLastFailure.delete(sessionId);
     }
@@ -9833,6 +10260,10 @@ export class SessionService {
     for (const key of this.sidecarStartNoopIdentity.keys()) {
       const sessionId = key.split("\0")[0] ?? key;
       if (!liveIds.has(sessionId)) this.sidecarStartNoopIdentity.delete(key);
+    }
+    for (const key of this.sidecarExitLogged.keys()) {
+      const sessionId = key.split("\0")[0] ?? key;
+      if (!liveIds.has(sessionId)) this.sidecarExitLogged.delete(key);
     }
     for (const sessionId of this.codexMcpDialogOverrides.keys()) {
       if (!liveIds.has(sessionId)) {
@@ -10887,10 +11318,14 @@ export class SessionService {
       | "project"
       | "stateSource"
       | "request"
+      | "nativePrompt"
+      | "submitUnconfirmedAt"
+      | "queuedMessageTyped"
     >,
     attention: AttentionState,
   ): Promise<void> {
     const summary = session.slots?.title ? `${session.slots.title}\n` : "";
+    const launchHoldMinutes = launchHoldAttentionMinutes(session, Date.now());
     const title =
       attention === "error"
         ? `Spur error [${session.id}]`
@@ -10902,7 +11337,9 @@ export class SessionService {
         ? `${summary}${session.error ?? "Session errored."}\nRun \`spur list\` for details.`
         : attention === "rate_limited"
           ? `${summary}Agent hit a rate or usage limit.\nRun \`spur list\` for details.`
-          : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
+          : launchHoldMinutes !== undefined
+            ? `${summary}Launch prompt not confirmed after ${launchHoldMinutes} min.\nPress Submit prompt in the web view, or pause and restore the session.`
+            : `${summary}Agent is waiting for a reply or approval.\nRun \`spur list\` to respond.`;
     await sendDesktopNotification({
       title,
       message,
@@ -12097,15 +12534,24 @@ export class SessionService {
   private resolveProjectForSession(
     session: Pick<SessionRecord, "id" | "project" | "worktreePath">,
   ): ProjectConfig | undefined {
+    return this.resolveSessionProject(session).project;
+  }
+
+  // `rejected` is set when the session's own spur.yaml exists but yields no project,
+  // so the daemon project config is the one in effect.
+  private resolveSessionProject(session: Pick<SessionRecord, "id" | "project" | "worktreePath">): {
+    project: ProjectConfig | undefined;
+    rejected?: { path: string; error: string };
+  } {
     if (session.project === SHEPHERD_PROJECT_ID) {
-      return buildShepherdProject(this.config.dataDir);
+      return { project: buildShepherdProject(this.config.dataDir) };
     }
     const pageId = parsePageProjectId(session.project);
     if (pageId !== null) {
       try {
-        return buildPageProject(this.config.dataDir, pageId);
+        return { project: buildPageProject(this.config.dataDir, pageId) };
       } catch {
-        return undefined;
+        return { project: undefined };
       }
     }
     const daemonProject = this.config.projects[session.project];
@@ -12118,7 +12564,7 @@ export class SessionService {
       : undefined;
     if (!projectConfigPath) {
       this.sessionProjectCache.delete(session.id);
-      return daemonProject;
+      return { project: daemonProject };
     }
 
     // No stamp means the file went unreadable between the lookup and the stat.
@@ -12132,16 +12578,27 @@ export class SessionService {
       cached.configPath === projectConfigPath &&
       cached.stamp === stamp
     ) {
-      return cached.project ?? daemonProject;
+      return {
+        project: cached.project ?? daemonProject,
+        ...(cached.error !== undefined
+          ? { rejected: { path: projectConfigPath, error: cached.error } }
+          : {}),
+      };
     }
 
     let localProject: ProjectConfig | undefined;
+    let rejectedError: string | undefined;
     try {
-      localProject = loadProjectConfig(projectConfigPath, this.config).projects[session.project];
+      localProject = loadProjectConfig(projectConfigPath, this.config, { sessionScoped: true })
+        .projects[session.project];
+      if (!localProject) {
+        rejectedError = `does not define projects.${session.project}`;
+      }
     } catch (error) {
       // Logged only on a cache miss, so a permanently broken config warns once
       // per (session, config stamp) instead of once per tick.
       const message = error instanceof Error ? error.message : String(error);
+      rejectedError = rejectionReason(message);
       this.logEvent("session.project_config.local.failed", {
         level: "warn",
         sessionId: session.id,
@@ -12154,10 +12611,16 @@ export class SessionService {
         configPath: projectConfigPath,
         stamp,
         project: localProject,
+        ...(rejectedError !== undefined ? { error: rejectedError } : {}),
       });
     }
 
-    return localProject ?? daemonProject;
+    return {
+      project: localProject ?? daemonProject,
+      ...(rejectedError !== undefined
+        ? { rejected: { path: projectConfigPath, error: rejectedError } }
+        : {}),
+    };
   }
 
   private sidecarConflictKey(sessionId: string, sidecarName: string): string {
@@ -13007,6 +13470,8 @@ export class SessionService {
   }
   private async startSidecarInternal(args: {
     session: SessionRecord;
+    // The session that asked for the start, when it is not the owner record.
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13033,6 +13498,7 @@ export class SessionService {
 
   private async startSidecarInternalLocked(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13040,46 +13506,70 @@ export class SessionService {
     clearPort?: number;
     onStarted?: () => void;
     operation?: RestoreOperationContext;
+    afterStopCommand?: { wasBlocked: boolean };
   }): Promise<SessionRecord> {
     const operation = args.operation;
     const wait = <T>(promise: Promise<T>): Promise<T> =>
       operation ? operation.wait(promise) : promise;
-    const outcome = await this.withSidecarPortLock(async () => {
-      // Mutated only while the lock is held: the only racer is
-      // startMcpSidecars during spawn, and a lost increment there only
-      // delays the terminal event, never a false refusal.
-      if (args.clearPort !== undefined) {
-        this.clearSidecarStartConflict(args.session.id, args.sidecarName);
-      }
-      try {
-        const started = await this.startSidecarInternalBody(args);
-        if (started.kind === "noop") return started;
-        // Registered while the lock is held, so any later body sees it. The
-        // wait itself runs outside the lock: it would otherwise serialize
-        // every sidecar start and MCP pre-launch daemon-wide.
-        const { reservedSession, tmuxName } = started.launch;
-        const key = this.sidecarConflictKey(args.session.id, args.sidecarName);
-        const verdict = this.watchSidecarStartup(reservedSession, args.sidecarName, tmuxName);
-        this.sidecarStartupVerdicts.set(key, verdict);
-        const settle = (): void => {
-          if (this.sidecarStartupVerdicts.get(key) === verdict) {
-            this.sidecarStartupVerdicts.delete(key);
-          }
-        };
-        void verdict.then(settle, settle);
-        return { ...started, verdict };
-      } catch (error) {
-        args.operation?.assertActive();
-        if (error instanceof SidecarPortConflictError) {
-          this.recordSidecarStartConflict(
-            args.session.id,
-            args.sidecarName,
-            error.payload.candidates,
-          );
+    const runLocked = () =>
+      this.withSidecarPortLock(async () => {
+        // Mutated only while the lock is held: the only racer is
+        // startMcpSidecars during spawn, and a lost increment there only
+        // delays the terminal event, never a false refusal.
+        if (args.clearPort !== undefined) {
+          this.clearSidecarStartConflict(args.session.id, args.sidecarName);
         }
-        throw error;
-      }
-    }, operation);
+        try {
+          if (args.afterStopCommand) {
+            // The port lock was free during the hook and while this run queued: another
+            // workspace may have reclaimed a port this record still lists. Continue from the
+            // record as the lock now sees it; a vanished owner aborts the restart.
+            const current = readSession(this.config.dataDir, args.session.id);
+            if (!current) {
+              throw new SessionResourceNotFoundError(`Session not found: ${args.session.id}`);
+            }
+            args.session = current;
+          }
+          const started = await this.startSidecarInternalBody(args);
+          if (started.kind !== "launched") return started;
+          // Registered while the lock is held, so any later body sees it. The
+          // wait itself runs outside the lock: it would otherwise serialize
+          // every sidecar start and MCP pre-launch daemon-wide.
+          const { reservedSession, tmuxName } = started.launch;
+          const key = this.sidecarConflictKey(args.session.id, args.sidecarName);
+          const verdict = this.watchSidecarStartup(reservedSession, args.sidecarName, tmuxName);
+          this.sidecarStartupVerdicts.set(key, verdict);
+          const settle = (): void => {
+            if (this.sidecarStartupVerdicts.get(key) === verdict) {
+              this.sidecarStartupVerdicts.delete(key);
+            }
+          };
+          void verdict.then(settle, settle);
+          return { ...started, verdict };
+        } catch (error) {
+          args.operation?.assertActive();
+          if (error instanceof SidecarPortConflictError) {
+            this.recordSidecarStartConflict(
+              args.session.id,
+              args.sidecarName,
+              error.payload.candidates,
+            );
+          }
+          throw error;
+        }
+      }, operation);
+
+    let outcome = await runLocked();
+    if (outcome.kind === "stop-command") {
+      // The old instance's stopCommand (up to 30 s) runs outside the daemon-wide
+      // port lock, then the body re-reads the pane state and carries on.
+      await this.runSidecarStopCommand(outcome.owner, args.project, args.sidecarName, args.sidecar);
+      args.afterStopCommand = { wasBlocked: outcome.wasBlocked };
+      outcome = await runLocked();
+    }
+    if (outcome.kind === "stop-command") {
+      throw new Error(`Sidecar "${args.sidecarName}" start asked for its stopCommand twice`);
+    }
 
     if (outcome.kind === "noop") {
       if (!outcome.pending) return outcome.session;
@@ -13116,6 +13606,7 @@ export class SessionService {
 
   private async startSidecarInternalBody(args: {
     session: SessionRecord;
+    callerId?: string;
     project: ProjectConfig;
     sidecarName: string;
     sidecar: ProjectConfig["sidecars"][string];
@@ -13123,13 +13614,19 @@ export class SessionService {
     clearPort?: number;
     onStarted?: () => void;
     operation?: RestoreOperationContext;
-  }): Promise<SidecarStartOutcome> {
+    // Set on the run that follows the stopCommand: skip it, keep the first run's block state.
+    afterStopCommand?: { wasBlocked: boolean };
+  }): Promise<SidecarStartBodyResult> {
     const operation = args.operation;
     const wait = <T>(promise: Promise<T>): Promise<T> =>
       operation ? operation.wait(promise) : promise;
     operation?.assertActive();
     args.session = this.pruneLegacySidecarLinks(args.session, new Set([args.sidecarName]));
     const tmuxName = sidecarTmuxSession(args.session.id, args.sidecarName);
+    const wasBlocked =
+      args.afterStopCommand?.wasBlocked ??
+      this.sidecarEndpoints.get(this.sidecarEndpointKey(args.session.id, args.sidecarName))
+        ?.blocked === true;
     this.invalidateSidecarEndpoint(args.session.id, args.sidecarName);
     // Presence AND unresponsiveness off one read each: a timeout-killed probe
     // reports "absent"/"dead", and acting on that reaps a healthy sidecar.
@@ -13148,12 +13645,21 @@ export class SessionService {
     const ProbeError = incompleteLaunch
       ? SidecarLaunchIncompleteError
       : SidecarProbeUnresponsiveError;
+    // An unreadable probe proved nothing about the pane: give the endpoint back so a
+    // later death still logs. A start that found it blocked, or an incomplete launch,
+    // keeps it blocked.
+    const refuseUnreadable = (what: string): never => {
+      if (!wasBlocked && !incompleteLaunch) {
+        this.allowSidecarEndpoint(args.session.id, args.sidecarName);
+      }
+      throw new ProbeError(
+        `Sidecar ${args.sidecarName} ${what} is unreadable (tmux did not answer); retry shortly`,
+      );
+    };
     // Unconditional: reapSidecarByName kills by tmux name, destructive with
     // or without a recorded identity.
     if (panePresence?.unresponsive || panePresence?.diagnostic) {
-      throw new ProbeError(
-        `Sidecar ${args.sidecarName} pane state is unreadable (tmux did not answer); retry shortly`,
-      );
+      refuseUnreadable("pane state");
     }
     const paneDead = panePresence?.dead ?? false;
     if (alive && !paneDead) {
@@ -13165,6 +13671,32 @@ export class SessionService {
       return this.sidecarNoopOutcome(args.session, args.sidecarName);
     }
     if (paneDead) {
+      // A pane that died before any tick saw it: this start is the only observer.
+      const deadIdentity = owner?.sidecarProcs?.[args.sidecarName];
+      if (deadIdentity) {
+        // Every live desk member showing a shared sidecar would log this death on a tick.
+        const viewerIds = new Set([args.callerId ?? args.session.id]);
+        if (!args.sidecar.mcp) {
+          for (const member of this.listDeskSessions(args.session)) {
+            const names = sessionSidecarNames(member, this.resolveProjectForSession(member));
+            if (names.includes(args.sidecarName)) viewerIds.add(member.id);
+          }
+        }
+        for (const viewerId of viewerIds) {
+          await this.observeSidecarExit(
+            viewerId,
+            args.session.id,
+            args.sidecarName,
+            deadIdentity,
+            () => wasBlocked,
+          );
+        }
+      }
+      // The old instance started; its stopCommand frees what its pane tree cannot.
+      // Run by the caller outside the port lock, which then runs this body again.
+      if (owner && args.sidecar.stopCommand && !args.afterStopCommand) {
+        return { kind: "stop-command", owner, wasBlocked };
+      }
       await this.reapSidecarByName(args.session.id, args.sidecarName, operation);
       operation?.assertActive();
       this.clearSidecarProcEntry(args.session.id, args.sidecarName);
@@ -13179,9 +13711,7 @@ export class SessionService {
       // An unreadable probe cannot reclaim a recorded process or an
       // interrupted launch whose identity was never captured.
       if ((presence.unresponsive || presence.diagnostic) && (identity || incompleteLaunch)) {
-        throw new ProbeError(
-          `Sidecar ${args.sidecarName} tmux state is unreadable (tmux did not answer); retry shortly`,
-        );
+        refuseUnreadable("tmux state");
       }
       // Own-identity no-op: the tmux supervisor is gone, but the recorded
       // process is still the exact one genuinely serving the recorded
@@ -13240,6 +13770,14 @@ export class SessionService {
             return this.sidecarNoopOutcome(args.session, args.sidecarName);
           }
         }
+      }
+      if (
+        owner &&
+        args.sidecar.stopCommand &&
+        !args.afterStopCommand &&
+        (identity || (await this.ownedSidecarPortBound(owner, args.sidecarName)))
+      ) {
+        return { kind: "stop-command", owner, wasBlocked };
       }
       if (owner && identity) {
         const outcome = await reapRecordedIdentity(identity, owner.worktreePath, operation);
@@ -13777,6 +14315,61 @@ export class SessionService {
     );
   }
 
+  // Logs one session.sidecar.exited per viewing session and pane identity for a dead
+  // pane nobody ended on purpose. `isBlocked` is read after the status await, in the
+  // same synchronous block as every other check.
+  private async observeSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+    isBlocked: () => boolean,
+  ): Promise<void> {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    const exitStatus = await tmuxPaneDeadStatus(sidecarTmuxSession(ownerId, name));
+    this.logSidecarExit(viewerId, ownerId, name, identity, isBlocked(), exitStatus);
+  }
+
+  private sidecarExitAlreadyLogged(
+    viewerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+  ): boolean {
+    const logged = this.sidecarExitLogged.get(this.sidecarConflictKey(viewerId, name));
+    return logged?.pid === identity.pid && logged.starttime === identity.starttime;
+  }
+
+  private logSidecarExit(
+    viewerId: string,
+    ownerId: string,
+    name: string,
+    identity: SidecarProcessIdentity,
+    blocked: boolean,
+    exitStatus: number | null,
+  ): void {
+    if (this.sidecarExitAlreadyLogged(viewerId, name, identity)) return;
+    if (this.deliveryStopped || blocked) return;
+    const viewer = readSession(this.config.dataDir, viewerId);
+    if (!viewer || isTerminalSessionStatus(viewer.status)) return;
+    const owner = readSession(this.config.dataDir, ownerId);
+    const recorded = owner?.sidecarProcs?.[name];
+    if (recorded?.pid !== identity.pid || recorded.starttime !== identity.starttime) return;
+    this.sidecarExitLogged.set(this.sidecarConflictKey(viewerId, name), {
+      pid: identity.pid,
+      starttime: identity.starttime,
+    });
+    this.logEvent(SIDECAR_EXITED_EVENT, {
+      level: "info",
+      sessionId: viewerId,
+      projectId: viewer.project,
+      message:
+        exitStatus === null
+          ? `Sidecar ${name} exited`
+          : `Sidecar ${name} exited with status ${exitStatus}`,
+      details: { sidecarName: name, tmuxSession: sidecarTmuxSession(ownerId, name), exitStatus },
+    });
+  }
+
   private async sidecarViews(
     session: SessionRecord,
     project: ProjectConfig | undefined,
@@ -13847,6 +14440,16 @@ export class SessionService {
       };
       this.sidecarViewObservationRevisions.set(view, observation.revision);
       views.push(view);
+      if (paneDead && sidecar && identity) {
+        await this.observeSidecarExit(
+          session.id,
+          owner.id,
+          name,
+          identity,
+          () =>
+            this.sidecarEndpoints.get(this.sidecarEndpointKey(owner.id, name))?.blocked === true,
+        );
+      }
       if (
         this.deliveryStopped ||
         !sidecar ||
@@ -14058,6 +14661,7 @@ export class SessionService {
       }
       const updated = await this.startSidecarInternal({
         session: owner,
+        callerId: currentSession.id,
         project: args.project,
         sidecarName,
         sidecar,
@@ -14483,13 +15087,51 @@ export class SessionService {
   }
 
   listAvailableBacklog(): AvailableBacklogItem[] {
-    const items: AvailableBacklogItem[] = [];
-    for (const [projectId, project] of Object.entries(this.config.projects)) {
-      for (const backlogId of Object.keys(project.backlog)) {
-        items.push(...readAvailableBacklogItems(this.config.dataDir, projectId, backlogId));
+    const { dataDir, projects } = this.config;
+    const blocks = Object.entries(projects).flatMap(([projectId, project]) =>
+      Object.entries(project.backlog).map(([backlogId, binding]) => ({
+        projectId,
+        hideLinked: binding.hideLinkedTasksAfterClose,
+        items: readAvailableBacklogItems(dataDir, projectId, backlogId),
+      })),
+    );
+    const linkedUrls = new Map<string, Set<string>>();
+    for (const { projectId, hideLinked, items } of blocks) {
+      if (hideLinked && items.length && !linkedUrls.has(projectId)) {
+        linkedUrls.set(projectId, new Set());
       }
     }
-    return items;
+    if (!linkedUrls.size) return blocks.flatMap(({ items }) => items);
+
+    const collect = (session: SessionRecord, archived: boolean) => {
+      const urls = linkedUrls.get(session.project);
+      if (!urls || session.status === "spawning" || !session.launchCommand.trim()) return;
+      const slots = archived
+        ? this.archivedBacklogSlots(session)
+        : this.displaySlotsForSession(session);
+      for (const link of slots?.links ?? []) {
+        if (link.label !== "tracker" && link.label !== "jira") continue;
+        const key = jiraBacklogUrlKey(link.url);
+        if (key) urls.add(key);
+      }
+    };
+    for (const session of listSessions(dataDir)) collect(session, false);
+    for (const session of listArchivedSessions(dataDir, () => true, new Set(linkedUrls.keys()))) {
+      collect(session, true);
+    }
+
+    return blocks.flatMap(({ projectId, hideLinked, items }) => {
+      const urls = hideLinked ? linkedUrls.get(projectId) : undefined;
+      return urls?.size ? items.filter(({ url }) => !urls.has(jiraBacklogUrlKey(url))) : items;
+    });
+  }
+
+  private archivedBacklogSlots(session: SessionRecord): SessionSlots | undefined {
+    if (session.status === "stopped" && !session.terminalSlotsCaptured) {
+      const workspace = readWorkspaceState(this.config.dataDir, workspaceIdOf(session));
+      if (workspace) return workspace.slots;
+    }
+    return session.slots;
   }
 
   listStateSubscriptions(subscriberId: string): SessionStateSubscriptionListResponse {
@@ -15229,10 +15871,12 @@ export class SessionService {
           if (persisted.status === "missing") continue;
         }
         drifted += 1;
+        // A never-launched handoff successor is not restored: the source still owns the items.
         if (
-          reconciled.session.status === "stopped" ||
-          (reconciled.session.errorSource === "inferred_runtime_exit" &&
-            !reconciled.session.serverErrorAt)
+          (reconciled.session.status === "stopped" ||
+            (reconciled.session.errorSource === "inferred_runtime_exit" &&
+              !reconciled.session.serverErrorAt)) &&
+          !(this.isUnlaunchedSpawn(current) && current.handoffSourceId !== undefined)
         ) {
           driftedSessions.push({ id: session.id, project: session.project });
         }
@@ -15680,10 +16324,11 @@ export class SessionService {
   // between this read and that write.
   private carrySpawnQueue(record: SessionRecord): SessionRecord {
     const persisted = readSession(this.config.dataDir, record.id);
-    if (!persisted || !hasQueuedMessages(persisted)) {
-      return record;
-    }
-    return withQueuedMessages(record, queuedMessages(persisted), true);
+    if (!persisted) return record;
+    const retained = retainFinalQuestionSubmit(record, persisted);
+    return hasQueuedMessages(persisted)
+      ? withQueuedMessages(retained, queuedMessages(persisted), true)
+      : retained;
   }
 
   // A terminal transition during birth wins over every later spawn write.
@@ -15775,6 +16420,8 @@ export class SessionService {
   //   miss for the same text releases the hold (session.submit.released). A
   //   typed hold older than SUBMIT_HOLD_CEILING_MS with the agent waiting
   //   releases at once, without a re-queue.
+  //   A launch hold is never released here; the classifier raises needs_input
+  //   once it is past the ceiling.
   private async settleSubmitHold(
     session: SessionRecord,
     state: SessionState,
@@ -15784,6 +16431,14 @@ export class SessionService {
     const holdAt = session.submitUnconfirmedAt;
     const ackOnly = mode === "ack-only";
     const typed = session.queuedMessageTyped;
+    const finalAnswer = session.finalQuestionAnswers?.find(
+      (entry) => entry.message === typed?.message,
+    );
+    if (
+      session.finalQuestionAnswers === null ||
+      (finalAnswer && !finalQuestionAnswerMatches(session, finalAnswer))
+    )
+      return session;
     const strictCodex = session.agent === "codex" && typed?.ackBaseline?.agent === "codex";
     const qualifiedObservation = ackOnly || strictCodex;
     if (!holdAt) return session;
@@ -15799,11 +16454,12 @@ export class SessionService {
     }
     if (!typed?.ackBaseline) {
       if (ackOnly) return session;
+      if (finalAnswer && !ceilingReached) return session;
       const latest = readSession(this.config.dataDir, session.id);
       if (!latest || latest.submitUnconfirmedAt !== holdAt) {
         return latest ?? session;
       }
-      if (ceilingReached && !activityAfterHold) {
+      if (ceilingReached && (finalAnswer || !activityAfterHold)) {
         return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
       }
       return this.confirmSubmitHold(latest, "activity");
@@ -15893,7 +16549,8 @@ export class SessionService {
       !latest ||
       latest.submitUnconfirmedAt !== holdAt ||
       latest.queuedMessageTyped?.typedAt !== typed.typedAt ||
-      (qualifiedObservation && !matchesObservation(latest))
+      ((qualifiedObservation || finalAnswer) && !matchesObservation(latest)) ||
+      (finalAnswer && !finalQuestionAnswerMatches(latest, finalAnswer))
     ) {
       return latest ?? session;
     }
@@ -15902,6 +16559,7 @@ export class SessionService {
     }
     // Past the ceiling the text is never typed again, whatever else holds.
     if (ceilingReached) return this.releaseUnconfirmedSubmit(latest, typed.message, "ceiling");
+    if (finalAnswer) return latest;
     if (
       ackOnly ||
       (strictCodex && !qualifiedNoMatch) ||
@@ -15916,6 +16574,14 @@ export class SessionService {
   }
 
   private confirmSubmitHold(latest: SessionRecord, evidence: "activity" | "ack"): SessionRecord {
+    const finalAnswer = latest.finalQuestionAnswers?.find(
+      (entry) => entry.message === latest.queuedMessageTyped?.message,
+    );
+    if (
+      latest.finalQuestionAnswers === null ||
+      (finalAnswer && (evidence !== "ack" || !finalQuestionAnswerMatches(latest, finalAnswer)))
+    )
+      return latest;
     const {
       submitUnconfirmedAt: _confirmed,
       queuedMessageTyped: typed,
@@ -15932,7 +16598,10 @@ export class SessionService {
       },
       evidence === "ack" && typed ? typed.message : null,
     );
-    writeSession(this.config.dataDir, confirmed);
+    const accepted = finalAnswer
+      ? withoutFinalQuestionAnswer(confirmed, finalAnswer.message)
+      : confirmed;
+    writeSession(this.config.dataDir, accepted);
     this.logEvent("session.submit.confirmed", {
       level: "info",
       sessionId: latest.id,
@@ -15943,7 +16612,7 @@ export class SessionService {
           : `Unconfirmed prompt for ${latest.id} confirmed by agent activity`,
       details: { evidence },
     });
-    return confirmed;
+    return accepted;
   }
 
   // Never silent: the view shows the text with Retry and Dismiss. Never types
@@ -15981,6 +16650,11 @@ export class SessionService {
   }
 
   private requeueUnconfirmedSubmit(latest: SessionRecord, message: string): SessionRecord {
+    if (
+      latest.finalQuestionAnswers === null ||
+      latest.finalQuestionAnswers?.some((entry) => entry.message === message)
+    )
+      return latest;
     const {
       submitUnconfirmedAt: _held,
       queuedMessageTyped: _typed,
@@ -16179,6 +16853,7 @@ export class SessionService {
         throw new Error("branch must be a non-empty string when provided");
       }
 
+      request = withResolvedExplicitBranch(request, project.branchNaming);
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
       reuseCtx = this.resolveWorkspaceReuseContext(request, project, worktree);
@@ -16392,6 +17067,7 @@ export class SessionService {
         ...(restrictWrites ? { restrictWrites: true } : {}),
         closeoutOwner,
         ...(options?.prAlertOwnerTransfer ? { prAlertTransfer: options.prAlertOwnerTransfer } : {}),
+        ...(options?.handoffSourceId ? { handoffSourceId: options.handoffSourceId } : {}),
         ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
         ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
         prompt,
@@ -16681,7 +17357,11 @@ export class SessionService {
         );
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
-          runningRecord = withQueuedMessages(runningRecord, queuedMessages(current), true);
+          runningRecord = withQueuedMessages(
+            retainFinalQuestionSubmit(runningRecord, current),
+            queuedMessages(current),
+            true,
+          );
         }
         launchedRecord = runningRecord;
         // This write persists `agentLaunchId` before the launch prompt is sent: handoff recovery
@@ -16813,7 +17493,11 @@ export class SessionService {
       stage = "record.write";
       const latestForeground = readSession(this.config.dataDir, runningRecord.id);
       if (latestForeground && hasQueuedMessages(latestForeground)) {
-        runningRecord = withQueuedMessages(runningRecord, queuedMessages(latestForeground), true);
+        runningRecord = withQueuedMessages(
+          retainFinalQuestionSubmit(runningRecord, latestForeground),
+          queuedMessages(latestForeground),
+          true,
+        );
       }
       let updatedRecord = await this.captureAgentSessionId(
         runningRecord,
@@ -17776,7 +18460,6 @@ export class SessionService {
     let launchSelection: AgentLaunchSelection;
     let authRegistration: AuthRegistration | undefined;
     let resolvedBranch: ResolvedSpawnBranch | undefined;
-    let explicitBranch: string | undefined;
     let reuseCtx: {
       workspaceId: string;
       workspacePath: string;
@@ -17792,7 +18475,7 @@ export class SessionService {
       ) {
         throw new Error("branch must be a non-empty string when provided");
       }
-      explicitBranch = request.branch?.trim() || undefined;
+      request = withResolvedExplicitBranch(request, project.branchNaming);
 
       const overrides = parseSpawnOverrides(request.overrides, "overrides");
       worktree = resolveSpawnWorktree(project, overrides);
@@ -17850,9 +18533,9 @@ export class SessionService {
         });
       }
       createdAt = nowIso();
-      const placeholderBranch = resolvedBranch?.branch ?? explicitBranch ?? sessionId;
+      const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
       const placeholderBranchSource =
-        resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+        resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
       const placeholderWorktreePath = reuseCtx
         ? reuseCtx.workspacePath
         : worktree
@@ -18057,7 +18740,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
         });
         const erroredBranchSource =
-          resolvedBranch?.branchSource ?? (worktree && explicitBranch ? "explicit" : undefined);
+          resolvedBranch?.branchSource ?? (worktree && request.branch ? "explicit" : undefined);
         const failedRecord: SessionRecord = {
           id: sessionId,
           project: request.project,
@@ -18070,7 +18753,7 @@ export class SessionService {
           workspaceId: erroredWorkspaceId,
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
-          branch: resolvedBranch?.branch ?? explicitBranch ?? sessionId,
+          branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
           ...(erroredBranchSource ? { branchSource: erroredBranchSource } : {}),
           worktree,
           worktreePath: reuseCtx
@@ -18540,7 +19223,11 @@ export class SessionService {
         this.assertSpawnNotKilled(launchSessionId);
         const current = readSession(this.config.dataDir, runningRecord.id);
         if (current && hasQueuedMessages(current)) {
-          runningRecord = withQueuedMessages(runningRecord, queuedMessages(current), true);
+          runningRecord = withQueuedMessages(
+            retainFinalQuestionSubmit(runningRecord, current),
+            queuedMessages(current),
+            true,
+          );
         }
         launchedRecord = runningRecord;
         this.writeSpawnRecord(runningRecord);
@@ -18678,7 +19365,11 @@ export class SessionService {
       stage = attempt > 1 ? `retry.${attempt}.record.write` : "record.write";
       const latestBackground = readSession(this.config.dataDir, runningRecord.id);
       if (latestBackground && hasQueuedMessages(latestBackground)) {
-        runningRecord = withQueuedMessages(runningRecord, queuedMessages(latestBackground), true);
+        runningRecord = withQueuedMessages(
+          retainFinalQuestionSubmit(runningRecord, latestBackground),
+          queuedMessages(latestBackground),
+          true,
+        );
       }
       runningRecord = { ...runningRecord, status: "running" };
       let updatedRecord = await this.captureAgentSessionId(
@@ -18689,7 +19380,11 @@ export class SessionService {
 
       const latestAttempt = readSession(this.config.dataDir, updatedRecord.id);
       if (latestAttempt && hasQueuedMessages(latestAttempt)) {
-        updatedRecord = withQueuedMessages(updatedRecord, queuedMessages(latestAttempt), true);
+        updatedRecord = withQueuedMessages(
+          retainFinalQuestionSubmit(updatedRecord, latestAttempt),
+          queuedMessages(latestAttempt),
+          true,
+        );
       }
       updatedRecord = this.writeSpawnRecord(updatedRecord);
       updatedRecord = this.applyRequestedStateSubscriptions(updatedRecord, request.subscriptions);
@@ -19443,6 +20138,7 @@ export class SessionService {
         (session) =>
           session.project === SHEPHERD_PROJECT_ID &&
           ["running", "spawning"].includes(session.status) &&
+          session.spawnIntent?.telegramOrigin === undefined &&
           readTelegramReplyTarget(this.config.dataDir, session.id) === null,
       )
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
@@ -20063,6 +20759,37 @@ export class SessionService {
       : null;
   }
 
+  private handoffTelegramOrigin(
+    session: SessionRecord,
+    expected?: TelegramSpawnOrigin | null,
+  ): TelegramSpawnOrigin | undefined {
+    const stored = readTelegramReplyTarget(this.config.dataDir, session.id);
+    let origin: TelegramSpawnOrigin | undefined;
+    if (stored) {
+      const rejection = this.telegramReplyTargetRejection(session, stored);
+      if (rejection !== "none") {
+        throw new InvalidSourceReplyInputError(`Telegram handoff unavailable: ${rejection}`);
+      }
+      if (hasPendingTelegramSend(this.config.dataDir, session.id)) {
+        throw new InvalidSourceReplyInputError("Telegram handoff unavailable: pending delivery");
+      }
+      origin = {
+        projectId: stored.projectId,
+        sourceId: stored.sourceId,
+        chatId: stored.chatId,
+      };
+    }
+    if (
+      expected !== undefined &&
+      (origin?.projectId !== expected?.projectId ||
+        origin?.sourceId !== expected?.sourceId ||
+        origin?.chatId !== expected?.chatId)
+    ) {
+      throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source changed");
+    }
+    return origin;
+  }
+
   async ensureTelegramTopic(
     sessionId: string,
     origin?: TelegramSpawnOrigin,
@@ -20095,6 +20822,13 @@ export class SessionService {
     if (isTerminalSessionStatus(session.status))
       throw new InvalidSourceReplyInputError(`Session ${sessionId} is ${session.status}`);
     const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
+    if (origin && session.handoffSourceId) {
+      const predecessor = readSession(this.config.dataDir, session.handoffSourceId);
+      if (!predecessor) {
+        throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source missing");
+      }
+      this.handoffTelegramOrigin(predecessor, origin);
+    }
     if (
       origin &&
       stored &&
@@ -20618,11 +21352,28 @@ export class SessionService {
     parentOperation?.assertActive();
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const head = queuedMessages(hint)[0];
+    const finalAnswer = assertFinalQuestionAnswerOwner(hint, head ?? "");
     const preparationRevision = this.lifecycle.snapshot(sessionId).revision;
+    if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
+      throw new Error("Final question answer awaits the current lifecycle operation");
     this.assertTokenBudgetAllowsActivation(hint);
     const runtime = await this.readRuntimeSnapshot(hint);
     parentOperation?.assertActive();
+    if (finalAnswer) {
+      const current = readSession(this.config.dataDir, sessionId);
+      if (
+        !current ||
+        !finalQuestionAnswerMatches(current, finalAnswer) ||
+        this.lifecycle.snapshot(sessionId).revision !== preparationRevision
+      )
+        throw new Error("Final question answer changed during readiness; delivery held");
+      if (!runtime.processAlive || runtime.probeUnresponsive)
+        throw new Error("Final question answer awaits its original live owner");
+    }
     if (runtime.processAlive && !runtime.probeUnresponsive) {
+      // Readiness cannot discover a different native identity for an accepted answer.
+      if (finalAnswer) return;
       await this.capturePreparedAgentSessionId(hint, preparationRevision, options);
       return;
     }
@@ -20752,13 +21503,14 @@ export class SessionService {
   // checking the dedupe against a stale queue while appending onto a fresher
   // one lets two concurrent sends of the same text both pass the dedupe check
   // and both append, leaving a duplicate entry that breaks the queue ops'
-  // content key (exact text unique per queue). Only the queue field is taken
-  // from the fresh read; every other field comes from `base`.
+  // content key (exact text unique per queue). Queue and final-answer fences
+  // use the fresh record; completed questions also retire that fresh record.
   private appendQueuedMessage(
     base: SessionRecord,
     message: string,
     awaitingPrompt: boolean,
     wakeClaim?: ScheduledWakeClaim,
+    completedQuestion?: QuestionRequest,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
     if (wakeClaim && !this.scheduledWakeClaimCurrent(wakeClaim, latest)) {
@@ -20767,6 +21519,51 @@ export class SessionService {
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
     const latestQueued = queuedMessages(latest);
+    let completedBinding: FinalQuestionAnswerBinding | undefined;
+    if (completedQuestion) {
+      if (
+        taskStatusView(latest).request?.id !== completedQuestion.id ||
+        latest.taskStatusRevision !== base.taskStatusRevision ||
+        !latest.agentLaunchId ||
+        latest.taskStatus?.agentLaunchId !== latest.agentLaunchId
+      )
+        throw new RequestSupersededError("Question already answered or changed");
+      this.assertTokenBudgetAllowsActivation(latest);
+      if (
+        latest.finalQuestionAnswers === null ||
+        latestQueued.some((entry) => queuedEntryCarries(entry, message)) ||
+        latest.queuedMessageTyped?.message === message ||
+        latest.submitFailedMessage?.message === message ||
+        latest.finalQuestionAnswers?.some((entry) => entry.message === message)
+      )
+        throw new InvalidRequestAnswerError(
+          "Answer text already pending or its ownership is unreadable",
+        );
+      completedBinding = {
+        message,
+        requestId: completedQuestion.id,
+        revision: latest.taskStatusRevision ?? 0,
+        owner: {
+          id: latest.id,
+          agent: latest.agent,
+          agentLaunchId: latest.agentLaunchId,
+          ...(latest.agentSessionId !== undefined ? { agentSessionId: latest.agentSessionId } : {}),
+          tmuxSession: latest.tmuxSession,
+          launchCommand: latest.launchCommand,
+          worktreePath: latest.worktreePath,
+          project: latest.project,
+          workspaceId: workspaceIdOf(latest),
+        },
+      };
+    }
+    if (
+      !completedBinding &&
+      latest.finalQuestionAnswers?.some((entry) => entry.message === message) &&
+      !latestQueued.includes(message)
+    )
+      throw new LaunchPromptPendingError(
+        "Final question answer awaits acknowledgement or dismissal",
+      );
     if (latestQueued.some((entry) => queuedEntryCarries(entry, message))) {
       this.logEvent("session.message.duplicate_ignored", {
         level: "info",
@@ -20789,14 +21586,17 @@ export class SessionService {
       {
         ...clearTaskStatus(
           {
-            ...acceptedBase,
+            ...retainFinalQuestionSubmit(completedBinding ? latest : acceptedBase, latest),
             taskStatusRevision: latest.taskStatusRevision ?? 0,
           },
           true,
         ),
+        ...(completedBinding
+          ? { finalQuestionAnswers: [...(latest.finalQuestionAnswers ?? []), completedBinding] }
+          : {}),
         updatedAt: nowIso(),
       },
-      [...latestQueued, withRetiredAnswers(latest, message)],
+      [...latestQueued, completedBinding ? message : withRetiredAnswers(latest, message)],
       awaitingPrompt,
     );
     writeSession(this.config.dataDir, record);
@@ -20833,16 +21633,18 @@ export class SessionService {
           ? { ...base, submitRequeuedMessage: requeued }
           : base;
       if (action === "dismiss") {
-        writeSession(this.config.dataDir, kept);
+        const dismissed = withoutFinalQuestionAnswer(kept, failed.message);
+        writeSession(this.config.dataDir, dismissed);
         this.logEvent("session.submit.failure_dismissed", {
           level: "info",
           sessionId,
           projectId: session.project,
           message: `Dismissed the failed prompt notice for ${sessionId}`,
         });
-        return this.enrich(kept);
+        return this.enrich(dismissed);
       }
       assertSendableStatus(session);
+      assertFinalQuestionAnswerOwner(session, failed.message);
       const record = withQueuedMessages(
         { ...kept, updatedAt: nowIso() },
         [failed.message, ...removeFirstOccurrence(queuedMessages(session), failed.message)],
@@ -20964,7 +21766,7 @@ export class SessionService {
 
   /**
    * The one answer path for every source. A question or consent is retired
-   * under the session lock before delivery, so racing answers deliver once;
+   * under the session lock; final questions enter the durable queue in that write;
    * the agent receives formatRequestAnswer text naming no source.
    */
   async answerRequest(sessionId: string, answer: RequestAnswer): Promise<void> {
@@ -21045,13 +21847,30 @@ export class SessionService {
         );
         return { requestId: request.id, questionIndex: answer.questionIndex };
       }
-      writeSession(this.config.dataDir, clearTaskStatus(session, true));
+      const queued = this.appendQueuedMessage(
+        session,
+        formatRequestAnswer({ kind: "questions", request: answered }),
+        session.queuedMessages?.awaitingPrompt === true || submitPending(session),
+        undefined,
+        answered,
+      );
       this.patchDashboardRequest(sessionId, undefined);
       return {
         requestId: request.id,
-        message: formatRequestAnswer({ kind: "questions", request: answered }),
+        queued:
+          queued.queuedMessages?.awaitingPrompt === true ? ("held" as const) : ("ready" as const),
       };
     });
+    if ("queued" in settled) {
+      this.attentionEvents.emit({
+        kind: "request_answered",
+        sessionId,
+        requestId: settled.requestId,
+      });
+      if (settled.queued === "ready") void this.startQueuedDeliveryAttempt(sessionId);
+      else this.scheduleDeliveryRunner(sessionId);
+      return;
+    }
     if (!("message" in settled)) {
       this.attentionEvents.emit({ kind: "request_progress", sessionId, ...settled });
       return;
@@ -21181,7 +22000,7 @@ export class SessionService {
   // awaitingPrompt default stay in the one place that owns them.
   private writeQueueWithout(session: SessionRecord, message: string): SessionRecord {
     const updated = withQueuedMessages(
-      { ...session, updatedAt: nowIso() },
+      { ...withoutFinalQuestionAnswer(session, message), updatedAt: nowIso() },
       removeFirstOccurrence(queuedMessages(session), message),
       session.queuedMessages?.awaitingPrompt ?? false,
     );
@@ -21290,6 +22109,7 @@ export class SessionService {
     paneKey: string,
     intent: DeliveryIntent,
     wakeClaim?: ScheduledWakeClaim,
+    finalAnswerMessage?: string,
   ): Promise<PreparedDelivery | null> {
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) {
@@ -21305,14 +22125,27 @@ export class SessionService {
       return null;
     }
     this.assertTokenBudgetAllowsActivation(current);
+    const finalAnswer =
+      finalAnswerMessage !== undefined
+        ? assertFinalQuestionAnswerOwner(current, finalAnswerMessage)
+        : undefined;
+    if (finalAnswerMessage !== undefined && !finalAnswer)
+      throw new Error("Final question answer changed before preparation");
     if (intent.kind !== "queued-drain" && submitPending(current)) {
-      const held = (await this.classifySessionRecord(current)).session;
+      const classified = await this.classifySessionRecord(current);
+      const held = classified.session;
       if (submitPending(held)) {
         const typedHold = held.queuedMessageTyped?.typedAt === held.submitUnconfirmedAt;
+        const overdueMinutes =
+          classified.state === "needs_input"
+            ? overdueLaunchHoldMinutes(held, Date.now())
+            : undefined;
         throw new LaunchPromptPendingError(
           typedHold
             ? `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript ack; an unacked send moves to Retry/Dismiss in the web view after ${SUBMIT_HOLD_CEILING_MS / 60_000} min at the prompt. Pause and restore the session to clear it now.`
-            : `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity. Pause and restore the session to clear it now.`,
+            : overdueMinutes !== undefined
+              ? `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity; unconfirmed for ${overdueMinutes} min and the session shows needs_input. Pause and restore the session to clear it now.`
+              : `Agent has not confirmed the last prompt: ${sessionId}. Waiting for its transcript activity. Pause and restore the session to clear it now.`,
           held.submitUnconfirmedAt,
         );
       }
@@ -21335,6 +22168,7 @@ export class SessionService {
         ? { session: current, recoveryMessage: null }
         : await this.ensureSessionReadyForSend(current, {
             paneAlreadyOwned: true,
+            ...(finalAnswer ? { finalAnswerMessage: finalAnswer.message } : {}),
             ...(wakeClaim ? { wakeClaim } : {}),
             ...(intent.kind === "direct" && intent.forceQuota ? { forceQuota: true } : {}),
           });
@@ -21352,6 +22186,7 @@ export class SessionService {
     }
     const generation = await this.capturePaneGeneration(ready);
     const inputRecord = readSession(this.config.dataDir, sessionId) ?? ready;
+    if (finalAnswer && !finalQuestionAnswerMatches(inputRecord, finalAnswer)) return null;
     return {
       session: ready,
       lifecycleIds: this.lifecycleIdsFor(ready),
@@ -21373,6 +22208,7 @@ export class SessionService {
     typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null,
     recovered: SubmitAckTimeoutError | null,
     allowWrite?: () => boolean,
+    finalAnswerAcknowledged = false,
   ): Promise<SessionRecord | null> {
     return this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
       if (allowWrite?.() === false) return null;
@@ -21391,6 +22227,16 @@ export class SessionService {
         return null;
       const lifecycleMatches =
         latest.status === prepared.status && latest.stopReason === prepared.stopReason;
+      const finalAnswer = prepared.session.finalQuestionAnswers?.find(
+        (entry) => entry.message === message,
+      );
+      if (
+        finalAnswer &&
+        (!generationMatches ||
+          !lifecycleMatches ||
+          !finalQuestionAnswerMatches(latest, finalAnswer))
+      )
+        return null;
       if (prepared.intent.kind === "direct" && (!generationMatches || !lifecycleMatches)) {
         return latest;
       }
@@ -21404,25 +22250,31 @@ export class SessionService {
         typed !== null &&
         persistedTyped?.message === typedMessage &&
         persistedTyped.typedAt === typed.typedAt;
-      const fresh = ownsTyped ? withoutTyped : latest;
+      if (finalAnswer && typed && !ownsTyped) return null;
+      const finalAnswerUnconfirmed = finalAnswer && !finalAnswerAcknowledged;
+      const fresh = ownsTyped && !finalAnswerUnconfirmed ? withoutTyped : latest;
       const base =
         generationMatches && lifecycleMatches
           ? { ...fresh, status: "running" as const, updatedAt: nowIso() }
           : { ...fresh, updatedAt: nowIso() };
       const { submitRequeuedMessage: requeued, ...acked } = base;
-      const kept = withoutFailedSubmit(
+      const keptWithBinding = withoutFailedSubmit(
         requeued !== undefined && (recovered || requeued !== typedMessage)
           ? { ...acked, submitRequeuedMessage: requeued }
           : acked,
-        recovered ? null : typedMessage,
+        recovered || finalAnswerUnconfirmed ? null : typedMessage,
       );
+      const kept =
+        finalAnswer && finalAnswerAcknowledged
+          ? withoutFinalQuestionAnswer(keptWithBinding, message)
+          : keptWithBinding;
       const delivered = withQueuedMessages(
         kept,
         remaining,
         latest.queuedMessages?.awaitingPrompt ?? false,
       );
       const updated =
-        recovered &&
+        (recovered || finalAnswerUnconfirmed) &&
         typed &&
         generationMatches &&
         lifecycleMatches &&
@@ -21471,7 +22323,10 @@ export class SessionService {
     const forceQuota = intent.kind === "direct" && intent.forceQuota === true;
     const hint = readSession(this.config.dataDir, sessionId);
     if (!hint) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const finalAnswer = assertFinalQuestionAnswerOwner(hint, message);
     const deliveryRevision = this.lifecycle.snapshot(sessionId).revision;
+    if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
+      throw new Error("Final question answer awaits the current lifecycle operation");
     const result = await this.withPaneWriteLock(hint.tmuxSession, async () => {
       if (options?.allowDelivery?.() === false) return { record: null, recovered: null };
       const lifecycleIds = this.lifecycleIdsFor(hint);
@@ -21512,7 +22367,13 @@ export class SessionService {
         prepared = await this.withSessionLifecycleLocks(lifecycleIds, () =>
           options?.allowDelivery?.() === false
             ? Promise.resolve(null)
-            : this.prepareDeliveryLocked(sessionId, hint.tmuxSession, intent, options?.wakeClaim),
+            : this.prepareDeliveryLocked(
+                sessionId,
+                hint.tmuxSession,
+                intent,
+                options?.wakeClaim,
+                finalAnswer?.message,
+              ),
         );
       } catch (error) {
         if (!(error instanceof LaunchPromptPendingError) || !guardedRequest) throw error;
@@ -21738,15 +22599,28 @@ export class SessionService {
           return Boolean(
             options?.allowDelivery?.() !== false &&
             current &&
+            (!finalAnswer ||
+              (finalQuestionAnswerMatches(current, finalAnswer) &&
+                this.lifecycle.snapshot(sessionId).revision === deliveryRevision)) &&
             (await this.paneGenerationMatches(current, prepared.generation)),
           );
         });
       // The delivered text carries the answers of the request it retires: read
       // here, checked unchanged under the lock at retire.
-      const answersAtPrepare = retiredAnswersBlock(taskStatusView(prepared.session).request);
+      const answersAtPrepare = finalAnswer
+        ? undefined
+        : retiredAnswersBlock(taskStatusView(prepared.session).request);
       const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
       let taskRevisionRetired = false;
       const retireTaskRevision = (current: SessionRecord): boolean => {
+        if (finalAnswer) {
+          const latest = readSession(this.config.dataDir, sessionId);
+          return (
+            latest !== null &&
+            this.lifecycle.snapshot(sessionId).revision === deliveryRevision &&
+            finalQuestionAnswerMatches(latest, finalAnswer)
+          );
+        }
         if (taskRevisionRetired) return true;
         if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
         writeSession(this.config.dataDir, clearTaskStatus(current, true));
@@ -21756,6 +22630,8 @@ export class SessionService {
       };
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
+          // A submitted final answer needs an acknowledgement, never a blind replay.
+          if (finalAnswer) return false;
           const current = readSession(this.config.dataDir, sessionId);
           if (
             options?.allowDelivery?.() === false ||
@@ -21775,7 +22651,8 @@ export class SessionService {
       const pane: {
         typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
         written: boolean;
-      } = { typed: null, written: false };
+        acknowledged: boolean;
+      } = { typed: null, written: false, acknowledged: false };
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
@@ -21799,9 +22676,15 @@ export class SessionService {
               ...(ackBaseline ? { ackBaseline } : {}),
             };
             pane.typed = typed;
-            if (intent.kind !== "queued-drain") return;
+            if (intent.kind !== "queued-drain" && !finalAnswer) return;
             const latest = readSession(this.config.dataDir, sessionId);
             if (!latest) return;
+            if (
+              finalAnswer &&
+              (!finalQuestionAnswerMatches(latest, finalAnswer) ||
+                this.lifecycle.snapshot(sessionId).revision !== deliveryRevision)
+            )
+              return;
             writeSession(
               this.config.dataDir,
               withQueuedMessages(
@@ -21844,7 +22727,9 @@ export class SessionService {
         if (outcome === "stale") {
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
-        if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.set(sessionId, Date.now());
+        pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
+        if (intent.kind === "queued-drain" && (!finalAnswer || pane.acknowledged))
+          this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
         if (options?.sensitive && error instanceof TmuxProbeUnknownError && pane.written) {
@@ -21885,15 +22770,22 @@ export class SessionService {
               );
               this.stateCache.delete(sessionId);
             });
-          } else if (intent.kind === "queued-drain" && pane.typed) {
+          } else if ((intent.kind === "queued-drain" || finalAnswer) && pane.typed) {
+            const typed = pane.typed;
             await this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
               const latest = readSession(this.config.dataDir, sessionId);
               if (
                 latest?.queuedMessageTyped &&
-                latest.queuedMessageTyped.typedAt === pane.typed?.typedAt &&
+                latest.queuedMessageTyped.typedAt === typed.typedAt &&
                 latest.queuedMessageTyped.message === typedMessage
               ) {
-                this.requeueTypedMessageAtHead(sessionId, typedMessage);
+                if (finalAnswer) {
+                  if (
+                    finalQuestionAnswerMatches(latest, finalAnswer) &&
+                    this.lifecycle.snapshot(sessionId).revision === deliveryRevision
+                  )
+                    writeSession(this.config.dataDir, this.withSubmitUnconfirmed(latest, typed));
+                } else this.requeueTypedMessageAtHead(sessionId, typedMessage);
               }
             });
           }
@@ -21910,7 +22802,12 @@ export class SessionService {
         typedMessage,
         pane.typed,
         recovered,
-        options?.allowDelivery,
+        finalAnswer
+          ? () =>
+              options?.allowDelivery?.() !== false &&
+              this.lifecycle.snapshot(sessionId).revision === deliveryRevision
+          : options?.allowDelivery,
+        pane.acknowledged,
       );
       return {
         record,
@@ -21920,7 +22817,7 @@ export class SessionService {
           : {}),
       };
     });
-    if (result.record && options?.allowDelivery?.() !== false) {
+    if (result.record && !finalAnswer && options?.allowDelivery?.() !== false) {
       await this.captureAgentSessionId(
         result.record,
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
@@ -21959,10 +22856,15 @@ export class SessionService {
     observeDelivery?: (stage: "input-started" | "accepted") => void,
   ): Promise<SessionView> {
     const latest = readSession(this.config.dataDir, readySession.id) ?? readySession;
+    const finalAnswer = assertFinalQuestionAnswerOwner(latest, message);
     const record = withQueuedMessages(
-      { ...clearTaskStatus(latest, true), status: "running", updatedAt: nowIso() },
+      {
+        ...(finalAnswer ? latest : clearTaskStatus(latest, true)),
+        status: "running",
+        updatedAt: nowIso(),
+      },
       [
-        withRetiredAnswers(latest, message),
+        finalAnswer ? message : withRetiredAnswers(latest, message),
         ...removeFirstOccurrence(queuedMessages(latest), message),
       ],
       true,
@@ -23789,7 +24691,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest = {},
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     if (caller.name && sidecarDepth > MAX_SIDECAR_DEPTH) {
@@ -23817,7 +24719,7 @@ export class SessionService {
     sessionId: string,
     sidecarName: string,
     request: StartSidecarRequest,
-  ): Promise<SessionView> {
+  ): Promise<SidecarStartView> {
     const caller = sidecarCallerContextFromRequest(request);
     const sidecarDepth = nextSidecarDepth(caller);
     let session = readSession(this.config.dataDir, sessionId);
@@ -23859,13 +24761,19 @@ export class SessionService {
     if (!session.worktreePath || !workspaceExists(session.worktreePath)) {
       throw new Error(`Session workspace is not available: ${sessionId}`);
     }
-    const project = this.resolveProjectForSession(session);
+    const { project, rejected } = this.resolveSessionProject(session);
     if (!project) {
       throw new Error(`Unknown project: ${session.project}`);
     }
     const sidecar = project.sidecars[sidecarName];
     if (!sidecar) {
-      throw new Error(`Project ${session.project} has no sidecar "${sidecarName}" configured`);
+      throw new Error(
+        `Project ${session.project} has no sidecar "${sidecarName}" configured${
+          rejected
+            ? ` (${rejected.path}: ${rejected.error}; daemon project config is in effect)`
+            : ""
+        }`,
+      );
     }
     if (!resolveSessionSidecars(session, project)[sidecarName]) {
       throw new Error(
@@ -23896,7 +24804,7 @@ export class SessionService {
         });
       },
     });
-    return this.enrich(updated);
+    return { ...(await this.enrich(updated)), ...(rejected ? { configRejected: rejected } : {}) };
   }
 
   // Reaps a sidecar's whole tmux pane process tree (group-first where
@@ -23929,6 +24837,108 @@ export class SessionService {
     if (this.isDeliveryStopped()) return outcome;
     this.logSidecarReapSurvivors(ownerId, sidecarName, outcome);
     return outcome;
+  }
+
+  private sidecarStopEnv(
+    owner: SessionRecord,
+    project: ProjectConfig,
+    sidecarName: string,
+    sidecar: SidecarConfig,
+  ): Record<string, string> {
+    const agentEnv = this.sessionAgentConfig(owner).env;
+    const sessionEnv = {
+      ...sessionEnvBase({
+        agent: owner.agent,
+        projectId: owner.project,
+        sessionId: owner.id,
+        artifactsSessionId: workspaceIdOf(owner),
+        dataDir: this.config.dataDir,
+        repoPath: project.path,
+        symlinks: project.symlinks,
+        closeoutOwner: owner.closeoutOwner === true,
+        ...(agentEnv ? { extraEnv: agentEnv } : {}),
+      }),
+      SPUR_PROJECT_CONFIG_PATH: this.resolveConfiguredProjectConfigPath(owner.project) ?? "",
+    };
+    // The command inherits the daemon env: a daemon started from a Spur
+    // session or sidecar carries these, and they name another session's tools.
+    const inherited: ReadonlySet<string> = new Set([
+      SESSION_TOOL_DIR_ENV,
+      ...Object.keys(SESSION_TOOL_COMMAND_ENV),
+      SPUR_SIDECAR_DEPTH_ENV,
+    ]);
+    return Object.fromEntries(
+      Object.entries(
+        buildCommandSessionEnv(
+          buildSidecarRuntimeEnv(sessionEnv, owner, sidecarName, sidecar.env, undefined),
+        ),
+      ).filter(([key]) => !inherited.has(key)),
+    );
+  }
+
+  // Runs the sidecar's stopCommand before Spur signals its pane. Never throws:
+  // a failure, timeout or missing worktree is logged and the caller's kill
+  // proceeds. Holds no repeat state; the command may run again on the next
+  // stop, reap or teardown.
+  private async runSidecarStopCommand(
+    owner: SessionRecord,
+    project: ProjectConfig | undefined,
+    sidecarName: string,
+    sidecar: SidecarConfig | undefined,
+  ): Promise<void> {
+    if (!sidecar?.stopCommand || !project) return;
+    const log = (level: "info" | "warn", message: string, details: Record<string, unknown>): void =>
+      this.logEvent("session.sidecar.stop_command", {
+        level,
+        sessionId: owner.id,
+        projectId: owner.project,
+        message,
+        details: { sidecarName, ...details },
+      });
+    if (!workspaceExists(owner.worktreePath)) {
+      log("warn", `Sidecar ${sidecarName} stopCommand skipped: worktree missing`, {
+        status: "skipped",
+        reason: "worktree_missing",
+      });
+      return;
+    }
+    // The reap pass leaves a workspace alone while its hook runs: the pass would
+    // queue on the workspace lock the hook's caller holds.
+    const workspaceId = workspaceIdOf(owner);
+    this.stopCommandsRunning.set(workspaceId, (this.stopCommandsRunning.get(workspaceId) ?? 0) + 1);
+    try {
+      const result = await runScriptProcess({
+        command: ["sh", "-lc", sidecar.stopCommand],
+        cwd: owner.worktreePath,
+        env: this.sidecarStopEnv(owner, project, sidecarName, sidecar),
+        timeoutMs: SIDECAR_STOP_TIMEOUT_MS,
+        signal: new AbortController().signal,
+      });
+      if (result.status === "ok") {
+        log("info", `Sidecar ${sidecarName} stopCommand finished`, {
+          status: "ok",
+          durationMs: result.durationMs,
+        });
+      } else if (result.status === "failed") {
+        log("warn", `Sidecar ${sidecarName} stopCommand failed (${result.reason})`, {
+          status: "failed",
+          reason: result.reason,
+          exitCode: result.exitCode,
+          signal: result.signal,
+          durationMs: result.durationMs,
+        });
+      }
+    } catch (error) {
+      log("warn", `Sidecar ${sidecarName} stopCommand failed (spawn)`, {
+        status: "failed",
+        reason: "spawn",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      const remaining = (this.stopCommandsRunning.get(workspaceId) ?? 1) - 1;
+      if (remaining > 0) this.stopCommandsRunning.set(workspaceId, remaining);
+      else this.stopCommandsRunning.delete(workspaceId);
+    }
   }
 
   private logSidecarReapSurvivors(
@@ -24100,6 +25110,12 @@ export class SessionService {
         ? await this.excludeAmbiguousCrossWorkspacePorts(owner, ownerId, recordedPortsRaw)
         : { ports: recordedPortsRaw, ambiguousPorts: [] as number[] };
       const alive = await sidecarTmuxAlive(ownerId, sidecarName);
+      if (
+        owner &&
+        (alive || owner.sidecarProcs?.[sidecarName] || owner.sidecarPorts?.[sidecarName])
+      ) {
+        await this.runSidecarStopCommand(owner, project, sidecarName, sidecar);
+      }
       const paneOutcome =
         alive || owner?.sidecarProcs?.[sidecarName]
           ? await this.killSidecar(ownerId, sidecarName)
@@ -24239,6 +25255,32 @@ export class SessionService {
         new Set([scName]),
       );
       this.invalidateSidecarEndpoint(ownerId, scName);
+    }
+    // Every stopCommand runs before any pane is signalled, so a hook-less pane
+    // never waits behind a later sidecar's hook (up to 30 s each).
+    for (const { ownerId, scName } of selected) {
+      const sidecar = project?.sidecars[scName];
+      if (!sidecar?.stopCommand) continue;
+      if (
+        !sidecar.mcp &&
+        ((await this.workspaceRetainsResources(session, session.id)) ||
+          this.hasRunningWorkspaceMembers(session))
+      ) {
+        continue;
+      }
+      if (this.isDeliveryStopped()) break;
+      const record = readSession(this.config.dataDir, ownerId);
+      // `session` carries the ports a terminal write may already have released
+      // from the stored owner record (the handoff and every terminal path).
+      const stopOwner = ownerId === session.id ? session : record;
+      if (
+        stopOwner &&
+        (record?.sidecarProcs?.[scName] ||
+          stopOwner.sidecarPorts?.[scName] ||
+          (await sidecarTmuxAlive(ownerId, scName)))
+      ) {
+        await this.runSidecarStopCommand(stopOwner, project, scName, sidecar);
+      }
     }
     for (const { ownerId, scName } of selected) {
       const sidecar = project?.sidecars[scName];
@@ -25445,6 +26487,7 @@ export class SessionService {
     delete record.queuedMessageTyped;
     delete record.submitRequeuedMessage;
     delete record.submitFailedMessage;
+    delete record.finalQuestionAnswers;
     if (record.spawnIntent) this.retireDurableSpawn(record);
     else writeSession(this.config.dataDir, record);
     await this.cleanupTerminalTelegram(record);
@@ -25716,6 +26759,9 @@ export class SessionService {
         latest.queuedMessages?.awaitingPrompt === true,
       );
     }
+    const latestAnswers = readSession(this.config.dataDir, record.id);
+    // Every recovery write uses authoritative final-answer queue and marker state.
+    if (latestAnswers) recovered = retainFinalQuestionSubmit(recovered, latestAnswers);
     writeSession(this.config.dataDir, recovered);
     if (wakeClaim) wakeClaim.session = recovered;
     options?.observePreparedSession?.(recovered);
@@ -25753,6 +26799,7 @@ export class SessionService {
       paneAlreadyConfirmedGone?: boolean;
       paneAlreadyOwned?: boolean;
       wakeClaim?: ScheduledWakeClaim;
+      finalAnswerMessage?: string;
     },
   ): Promise<ReadySessionForSend> {
     const operation = options?.operation;
@@ -25769,6 +26816,20 @@ export class SessionService {
     // cannot be mistaken for a dead agent when list-windows still answers.
     const runtime = await this.readRuntimeSnapshot(session);
     assertActive();
+    if (options?.finalAnswerMessage !== undefined) {
+      const original = assertFinalQuestionAnswerOwner(session, options.finalAnswerMessage);
+      const current = readSession(this.config.dataDir, session.id);
+      if (
+        !original ||
+        !current ||
+        !finalQuestionAnswerMatches(current, original) ||
+        this.lifecycle.snapshot(session.id).revision !== probeRevision ||
+        !runtime.processAlive ||
+        runtime.probeUnresponsive
+      )
+        throw new Error("Final question answer awaits its original live owner");
+      return { session: current, recoveryMessage: null };
+    }
     if (runtime.processAlive && !runtime.probeUnresponsive) {
       return {
         session: await this.capturePreparedAgentSessionId(session, probeRevision, options),
@@ -26462,8 +27523,8 @@ export class SessionService {
       // id in readClaudeJsonlState's fallback lookup.
       this.claudeJsonlReaders.delete(session.id);
     }
-    // The hold and its typed marker dropped: the relaunch replaced the pane
-    // the old prompt was pending in.
+    // Ordinary submit holds expire with the pane; bound final answers remain held.
+    const replaced = freshOpenCodeRecord ?? sessionWithAgentId;
     const {
       error: _ignoredError,
       errorSource: _ignoredErrorSource,
@@ -26472,29 +27533,29 @@ export class SessionService {
       submitRequeuedMessage: _replacedRequeue,
       submitFailedMessage: _replacedFailure,
       ...recoveredBase
-    } = freshOpenCodeRecord ?? sessionWithAgentId;
+    } = replaced;
+    const candidate = this.applyReservedSidecars(
+      {
+        ...recoveredBase,
+        planMode,
+        restrictWrites,
+        ...(recoveredAgentSessionId ? { agentSessionId: recoveredAgentSessionId } : {}),
+        launchCommand: persistedLaunchCommand,
+        agentLaunchId,
+        status: "running",
+        updatedAt: nowIso(),
+      },
+      mcpSidecarUpdate,
+    );
+    const latest = readSession(this.config.dataDir, session.id);
+    if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
+    const retained = retainFinalQuestionSubmit(candidate, latest);
     // finishStaleWake runs after the agent process check above confirmed the
     // new pane is live, and before any caller (send/deliverPrepared/
     // tryDeliverQueuedMessage/switchAuth, all downstream of
     // ensureSessionReadyForSend) injects a message into it.
     return {
-      session: await this.finishStaleWake(
-        this.applyReservedSidecars(
-          {
-            ...recoveredBase,
-            planMode,
-            restrictWrites,
-            ...(recoveredAgentSessionId ? { agentSessionId: recoveredAgentSessionId } : {}),
-            launchCommand: persistedLaunchCommand,
-            agentLaunchId,
-            status: "running",
-            updatedAt: nowIso(),
-          },
-          mcpSidecarUpdate,
-        ),
-        project,
-        operation,
-      ),
+      session: await this.finishStaleWake(retained, project, operation),
       recoveryMessage,
     };
   }
@@ -27310,7 +28371,7 @@ export class SessionService {
           delete recovered.submitRequeuedMessage;
           delete recovered.submitFailedMessage;
           const persistedRecovered = await this.captureAgentSessionId(
-            recovered,
+            retainFinalQuestionSubmit(recovered, latest),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
           );
@@ -27438,7 +28499,7 @@ export class SessionService {
       delete restored.submitRequeuedMessage;
       delete restored.submitFailedMessage;
       const persistedRestored = await this.captureAgentSessionId(
-        restored,
+        retainFinalQuestionSubmit(restored, latestBeforeCommit),
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
         operation,
       );
@@ -28572,8 +29633,18 @@ export class SessionService {
                 workspaceIdOf(successor) === receipt.workspaceId &&
                 successor.tmuxSession === receipt.generation.tmuxSession &&
                 (await this.paneGenerationMatches(successor, receipt.generation));
-              if (claim?.token !== prepared.token || !sourceMatches || !successorMatches) {
+              if (
+                !source ||
+                !successor ||
+                claim?.token !== prepared.token ||
+                !sourceMatches ||
+                !successorMatches
+              ) {
                 throw new Error(`Handoff state changed before finalization for ${sessionId}`);
+              }
+              this.handoffTelegramOrigin(source, prepared.spawnOptions.telegramOrigin ?? null);
+              if (prepared.spawnOptions.telegramOrigin) {
+                this.handoffTelegramOrigin(successor, prepared.spawnOptions.telegramOrigin);
               }
 
               if (prepared.carryTags.length > 0) {
@@ -28782,6 +29853,14 @@ export class SessionService {
     }
   }
 
+  // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
+  // it may own live work, so it keeps its copies and stays restorable after boot.
+  private isUnlaunchedSpawn(record: SessionRecord): boolean {
+    return (
+      record.status === "spawning" && !record.agentLaunchId && !this.spawnsInFlight.has(record.id)
+    );
+  }
+
   // A successor still `spawning` without `agentLaunchId` never began its launch, so its inherited
   // copies belong to no agent: cancel them as the failure rollback does, leaving the source items
   // open for the next handoff.
@@ -28818,15 +29897,7 @@ export class SessionService {
   // nothing else writes a spawning record's ledger, so no lifecycle lock is needed.
   private rollbackUnlaunchedHandoffCopies(sessions: readonly SessionRecord[]): void {
     for (const successor of sessions) {
-      // `agentLaunchId` is persisted before the launch prompt can be delivered: a record carrying
-      // it may own live work, so it keeps its copies (a restorable stopped session after boot).
-      if (
-        successor.status !== "spawning" ||
-        successor.agentLaunchId ||
-        this.spawnsInFlight.has(successor.id)
-      ) {
-        continue;
-      }
+      if (!this.isUnlaunchedSpawn(successor)) continue;
       try {
         this.neutralizeUnlaunchedHandoffCopies(successor);
       } catch (error) {
@@ -28936,6 +30007,7 @@ export class SessionService {
 
     try {
       const agent = parseAgentName(request.agent);
+      const telegramOrigin = this.handoffTelegramOrigin(session);
       const launchSelection = waiting.launchSelection;
       const notes = request.notes?.trim();
       const originalTask = extractBareUserTask(session.originalTaskPrompt ?? session.prompt);
@@ -29028,7 +30100,8 @@ export class SessionService {
           fromState: observedState ?? (session.status === "errored" ? "error" : "working"),
           toState: "stopped",
         });
-        await this.cleanupSessionServices(stopped);
+        // The pre-release record: `stopped` already dropped the source's own sidecarPorts.
+        await this.cleanupSessionServices(session);
         sourceForSpawn = readSession(this.config.dataDir, sessionId) ?? stopped;
       }
 
@@ -29088,6 +30161,7 @@ export class SessionService {
       const carryTags = (session.slots?.tags ?? []).filter((tag) => knownTags.has(tag));
       const continuation = this.prAlertTransferFrom(sourceForSpawn, "handoff");
       const prAlertOwnerTransfer = continuation?.kind === "owner" ? continuation : undefined;
+      this.handoffTelegramOrigin(sourceForSpawn, telegramOrigin ?? null);
       return {
         inheritedTodo,
         handoffDetails,
@@ -29120,6 +30194,8 @@ export class SessionService {
           ...(prAlertOwnerTransfer ? { prAlertOwnerTransfer } : {}),
           validatedLaunchSelection: launchSelection,
           receiptToken,
+          handoffSourceId: session.id,
+          ...(telegramOrigin ? { telegramOrigin } : {}),
           ...(inheritedTodo.length > 0 ? { inheritedTodo } : {}),
         },
       };
@@ -29446,6 +30522,8 @@ export class SessionService {
       { interrupt: false, interactive: true, recoverOnLiveAckTimeout: true },
     );
     if (!persisted) return null;
+    if (persisted.finalQuestionAnswers?.some((entry) => entry.message === message))
+      return persisted;
     if (recovered) {
       this.logEvent("session.message.delivery_recovered", {
         level: "warn",
@@ -29486,6 +30564,11 @@ export class SessionService {
     if (!latest) {
       return;
     }
+    if (
+      latest.finalQuestionAnswers === null ||
+      latest.finalQuestionAnswers?.some((entry) => entry.message === message)
+    )
+      return;
     const { queuedMessageTyped: _typed, ...base } = latest;
     writeSession(
       this.config.dataDir,
@@ -29520,6 +30603,16 @@ export class SessionService {
       ) {
         return;
       }
+      const finalAnswer = session.finalQuestionAnswers?.find(
+        (entry) => entry.message === typed.message,
+      );
+      if (
+        session.finalQuestionAnswers === null ||
+        (finalAnswer && !finalQuestionAnswerMatches(session, finalAnswer))
+      )
+        return;
+      const answerRevision = this.lifecycle.snapshot(sessionId).revision;
+      if (finalAnswer && this.lifecycle.snapshot(sessionId).operation?.phase === "pending") return;
       if (isTerminalSessionStatus(session.status)) {
         const { queuedMessageTyped: _typed, ...cleared } = session;
         writeSession(this.config.dataDir, cleared);
@@ -29533,6 +30626,23 @@ export class SessionService {
           )
         : null;
       const acked = binding ? (await binding.scan(typed.message)).found : false;
+      if (finalAnswer) {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (
+          !latest ||
+          !finalQuestionAnswerMatches(latest, finalAnswer) ||
+          this.lifecycle.snapshot(sessionId).revision !== answerRevision ||
+          !isDeepStrictEqual(latest.queuedMessageTyped, typed)
+        )
+          return;
+        if (acked) {
+          const { queuedMessageTyped: _typed, ...cleared } = latest;
+          writeSession(this.config.dataDir, withoutFinalQuestionAnswer(cleared, typed.message));
+        } else {
+          writeSession(this.config.dataDir, this.withSubmitUnconfirmed(latest, typed));
+        }
+        return;
+      }
       if (acked) {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
         const { queuedMessageTyped: _typed, ...cleared } = latest;
@@ -31952,6 +33062,7 @@ export class SessionService {
         source: "status",
         historySourcePath: null,
         workspacePresent: workspace.exists,
+        ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
         serverError: false,
         agentActivityAt: null,
       };
@@ -32024,6 +33135,7 @@ export class SessionService {
         source: "status",
         historySourcePath: null,
         workspacePresent: workspace.exists,
+        ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
         serverError: false,
         agentActivityAt: null,
       };
@@ -32847,6 +33959,46 @@ export class SessionService {
       }
     }
 
+    if (
+      !runtime.probeUnresponsive ||
+      (matchesAckEntry(effectiveSession) &&
+        matchesAckEntry(readSession(this.config.dataDir, session.id)))
+    )
+      effectiveSession = await this.settleSubmitHold(
+        effectiveSession,
+        state,
+        agentActivityAt,
+        runtime.probeUnresponsive ? "ack-only" : "normal",
+      );
+
+    // A launch hold still standing past the ceiling: nothing else will surface it.
+    // Forced state is never parked as stale (shouldParkForStale parks only waiting).
+    if (
+      state === "waiting" &&
+      !runtime.probeUnresponsive &&
+      effectiveSession.status === "running" &&
+      taskStatusView(effectiveSession).state === undefined &&
+      overdueLaunchHoldMinutes(effectiveSession, Date.now()) !== undefined
+    ) {
+      state = "needs_input";
+      stateSource = "status";
+      historySourcePath = null;
+      pendingMenu = undefined;
+      classifiedDetail = "State: needs_input (launch prompt unconfirmed)";
+    }
+
+    const projectedState = projectDeliberateStop(
+      effectiveSession,
+      state,
+      runtime,
+      workspace.diagnostic,
+    );
+    if (projectedState !== state) {
+      state = projectedState;
+      stateSource = "status";
+      classifiedDetail = `State: ${state}`;
+    }
+
     if (!readSession(this.config.dataDir, session.id) || classifiedDetail === undefined) {
       this.lastClassifiedLogStates.delete(session.id);
     } else {
@@ -32860,17 +34012,6 @@ export class SessionService {
       }
       this.lastClassifiedLogStates.set(session.id, state);
     }
-    if (
-      !runtime.probeUnresponsive ||
-      (matchesAckEntry(effectiveSession) &&
-        matchesAckEntry(readSession(this.config.dataDir, session.id)))
-    )
-      effectiveSession = await this.settleSubmitHold(
-        effectiveSession,
-        state,
-        agentActivityAt,
-        runtime.probeUnresponsive ? "ack-only" : "normal",
-      );
 
     return {
       session: effectiveSession,
@@ -32882,6 +34023,7 @@ export class SessionService {
       serverError: state === "error" && hasServerErrorRecord,
       ...(serverErrorEvidence ? { serverErrorEvidence } : {}),
       workspacePresent: workspace.exists,
+      ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
       agentActivityAt,
       ...(rateLimitExpiredAtMs !== undefined ? { rateLimitExpiredAtMs } : {}),
       ...(state === "rate_limited" && activeRateLimitResetAt
@@ -32951,6 +34093,7 @@ export class SessionService {
     session = reported;
     const {
       queuedMessages: _queuedMessages,
+      finalQuestionAnswers: _finalQuestionAnswers,
       pipeline: _pipeline,
       sidecarNames: _sidecarNames,
       sidecarPorts: _sidecarPorts,
@@ -32970,6 +34113,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -32985,7 +34129,12 @@ export class SessionService {
       rateLimitResetAt: _oldReset,
       ...dashboardSession
     } = session;
-    const rawState = hasRetainedSessionError(session) ? "error" : classified.state;
+    const rawState = projectDeliberateStop(
+      session,
+      hasRetainedSessionError(session) ? "error" : classified.state,
+      classified.runtime,
+      classified.workspaceDiagnostic,
+    );
     const state = projectTaskStatus(
       session,
       rawState,
@@ -33416,7 +34565,14 @@ export class SessionService {
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
     classified.session = session;
-    if (hasRetainedSessionError(session)) classified.state = "error";
+    const projectedState = projectDeliberateStop(
+      session,
+      hasRetainedSessionError(session) ? "error" : classified.state,
+      classified.runtime,
+      classified.workspaceDiagnostic,
+    );
+    if (projectedState !== classified.state) classified.source = "status";
+    classified.state = projectedState;
     const state = projectTaskStatus(
       session,
       classified.state,
@@ -33468,6 +34624,7 @@ export class SessionService {
       triggerBirthKey: _triggerBirthKey,
       triggerBirthRequest: _triggerBirthRequest,
       handoffIdempotency: _handoffIdempotency,
+      handoffSourceId: _handoffSourceId,
       blockedTriggerNotices: _blockedTriggerNotices,
       spawnIntent: _spawnIntent,
       sidecarLaunches: _sidecarLaunches,
@@ -33478,6 +34635,7 @@ export class SessionService {
       restoredAt: _restoredAt,
       // The record's queue state is internal; the view carries queuedMessagesView.
       queuedMessages: _queuedMessages,
+      finalQuestionAnswers: _finalQuestionAnswers,
       errorSource: _errorSource,
       pr: _recordPr,
       prAlertTransfer: _prAlertTransfer,

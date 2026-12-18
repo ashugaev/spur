@@ -270,6 +270,8 @@ export const TELEGRAM_MESSAGE_EVENT = "telegram:message" as const;
 export const WEBHOOK_RECEIVED_EVENT = "webhook:received" as const;
 /** Callback-data prefix for an agent-offered inline button. */
 export const TELEGRAM_CHOICE_CALLBACK_PREFIX = "spur_choice:" as const;
+/** Lifetime of a plain (not request-bound) inline-button offer: agent `--button`, voice retry. */
+export const TELEGRAM_CHOICE_TTL_MS = 30 * 24 * 60 * 60_000;
 export const GITHUB_CI_RUN_COMPLETED_EVENT = "github-ci:run.completed" as const;
 export const JIRA_WORK_ITEM_NEW_EVENT = "jira:work_item.new" as const;
 export const SCRIPT_ITEM_NEW_EVENT = "script:item.new" as const;
@@ -444,6 +446,7 @@ export interface BacklogConfig {
   query: string;
   intervalMs: number;
   runOnStart: boolean;
+  hideLinkedTasksAfterClose?: boolean;
 }
 
 export interface GitHubCiSourceConfig extends BaseSourceConfig {
@@ -512,7 +515,7 @@ export interface TelegramChoice {
   text: string;
   value: string;
   expiresAt: string;
-  /** At most one of interfaceConsent, requestId, menu binds the choice to a request. */
+  /** At most one of interfaceConsent, requestId, menu, voiceRetry binds the choice. */
   interfaceConsent?: { challenge: string; decision: "approved" | "rejected" | "revoked" };
   /** Declared request id; a click answers question `questionIndex` with `value`. */
   requestId?: string;
@@ -520,6 +523,16 @@ export interface TelegramChoice {
   questionIndex?: number;
   /** Claude menu; a click selects `optionIndex`. */
   menu?: { id: string; optionIndex: number };
+  /**
+   * Telegram voice note whose delivery failed after retries; a click re-runs
+   * it. `stage` "transcription": the original audio already reached the session.
+   */
+  voiceRetry?: {
+    stage: "download" | "transcription";
+    fileId: string;
+    messageId: number;
+    fileSize?: number;
+  };
 }
 
 /** A bot message and the session that sent it, so a user reply routes back there. */
@@ -599,6 +612,8 @@ export interface SidecarConfig {
   mcp?: SidecarMcpConfig;
   /** Overrides sidecarGc.idleTtlMinutes for this sidecar only. */
   idleTtlMinutes?: number;
+  /** Shell command run before Spur signals this sidecar's pane on stop, reap and session teardown. */
+  stopCommand?: string;
 }
 
 export interface SidecarPortConfig {
@@ -1276,6 +1291,17 @@ export interface SessionQueuedMessagesState {
   awaitingPrompt: boolean;
 }
 
+/** Ownership of one accepted final-question bundle, through queue/submit/ack. */
+export interface FinalQuestionAnswerBinding {
+  message: string;
+  requestId: string;
+  revision: number;
+  owner: Pick<
+    SessionRecord,
+    "id" | "agent" | "agentSessionId" | "tmuxSession" | "launchCommand" | "worktreePath" | "project"
+  > & { workspaceId: string; agentLaunchId: string };
+}
+
 // View-only shape: `messages` carries only real queued entries (the ones a
 // remove/flush control can act on), `pipelineMessages` carries derived future
 // pipeline step text separately and is omitted when empty. Kept distinct
@@ -1366,6 +1392,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: source session of the handoff that created this one; set at placeholder write. */
+  handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
   // Equals the session's own id for a session that does not share a
   // workspace; otherwise the id of the session whose workspace it joined
@@ -1446,6 +1474,8 @@ export interface SessionRecord {
   sidecarLaunches?: Record<string, string>;
   pipeline?: SessionPipelineState;
   queuedMessages?: SessionQueuedMessagesState;
+  /** Internal final-answer fences; null retains malformed metadata fail-closed. */
+  finalQuestionAnswers?: FinalQuestionAnswerBinding[] | null;
   /**
    * ISO time of a launch or send whose submit never confirmed. Every typed
    * send holds while set. A launch hold clears on the first transcript
@@ -1622,6 +1652,7 @@ export interface SessionSidecarView {
 export interface SessionView extends Omit<
   SessionRecord,
   | "queuedMessages"
+  | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "agentLaunchId"
   | "claudeStatusOwner"
@@ -1630,6 +1661,7 @@ export interface SessionView extends Omit<
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1694,6 +1726,7 @@ export interface SessionView extends Omit<
  */
 export type DashboardOmittedField =
   | "queuedMessages"
+  | "finalQuestionAnswers"
   | "prAlertTransfer"
   | "cursorRestoreBoundary"
   | "codexRestoreStartedAt"
@@ -1712,6 +1745,7 @@ export type DashboardOmittedField =
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
   | "sidecarLaunches"
@@ -1751,6 +1785,10 @@ export type SidecarStopReport =
   | { outcome: "nothing-to-stop" };
 
 export type SidecarStopView = SessionView & { sidecarStop: SidecarStopReport };
+
+export type SidecarStartView = SessionView & {
+  configRejected?: { path: string; error: string };
+};
 
 // Dropped from the list projection because they are the byte-heavy or
 // filesystem-walk-backed fields: `artifacts`/`artifactsTruncated` require a

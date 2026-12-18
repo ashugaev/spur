@@ -503,6 +503,33 @@ describe("startConfiguredSources", () => {
     expect(webhookStartMock).toHaveBeenCalledTimes(1);
     expect(cronStop).toHaveBeenCalledTimes(1);
   });
+
+  it("aborts and stops every handle before awaiting a hung one", async () => {
+    const { startConfiguredSources } = await loadStartConfiguredSources();
+    const firstStop = vi.fn();
+    cronStartMock
+      .mockResolvedValueOnce({ stop: firstStop })
+      .mockResolvedValueOnce({ stop: () => new Promise<void>(() => {}) });
+    const controller = await startConfiguredSources({
+      config: buildConfig(tmpDir, {
+        api: {
+          path: tmpDir,
+          sources: { first: { type: "cron" }, second: { type: "cron" } },
+        },
+      }) as never,
+      bus: new EventBus(),
+      listSessions: vi.fn().mockResolvedValue([]),
+      getSession: vi.fn().mockResolvedValue(null),
+    });
+
+    void controller.stop();
+    await Promise.resolve();
+
+    for (const [deps] of cronStartMock.mock.calls as [{ signal: AbortSignal }][]) {
+      expect(deps.signal.aborted).toBe(true);
+    }
+    expect(firstStop).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("spawnableProjects", () => {

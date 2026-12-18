@@ -230,4 +230,13 @@ describe("published interface contracts", () => {
     expect(agentSkill).toContain("API: `docs/daemon-api.md`");
     expect(claudeSkill).toBe(agentSkill);
   });
+  it("documents sidecar stopCommand", async () => {
+    const configuration = await readRepoFile("docs/configuration.md");
+    expect(configuration).toContain("stopCommand");
+    expect(configuration).toContain("session.sidecar.stop_command");
+    expect(configuration).toContain("safe to repeat");
+    expect(configuration).toContain("--clear-port");
+    expect(await readRepoFile("docs/commands.md")).toContain("stopCommand");
+    expect(await readRepoFile(".agents/skills/spur/SKILL.md")).toContain("stopCommand");
+  });
 });

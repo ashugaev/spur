@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { useRequestAnswers } from "@/hooks/useRequestAnswers";
+import { requestAnswers } from "@/lib/request-answers";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
@@ -1778,7 +1780,12 @@ async function readSidecarPortConflict(
 
 export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
-  const [session, setSession] = useState<DashboardSession | null>(null);
+  const [rawSession, setSession] = useState<DashboardSession | null>(null);
+  const answerVersion = useRequestAnswers();
+  const session = useMemo(
+    () => (rawSession ? requestAnswers.project(rawSession) : null),
+    [answerVersion, rawSession],
+  );
   const [message, setMessage] = useState("");
   const [error, setError] = useState<SessionLoadFailure | null>(null);
   const [busyRequestAction, setBusyAction] = useState<string | null>(null);
@@ -1902,6 +1909,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   const publishLifecycleSession = useCallback(
     (row: SpurSessionView) => {
+      requestAnswers.observe(row);
       rawSessionRef.current = row;
       const projected = lifecycleRef.current.project([row])[0];
       if (projected) setSession(toDashboardSession(projected));
@@ -2565,17 +2573,25 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       // A pending question takes the text as its answer. On 409 (answered or
       // changed meanwhile) the text stays in the composer and nothing is sent.
       const request = session?.request;
-      if (request?.kind === "question" && attachments.length === 0) {
+      if (session && request?.kind === "question" && attachments.length === 0) {
+        if (requestAnswers.consumed(session))
+          throw new Error("Answer already submitted. Refresh to check its status.");
         setBusyAction("send");
-        let response: Response;
+        let response: Response | undefined;
         try {
-          response = await postRequestAnswer(sessionId, {
+          response = await postRequestAnswer(session, {
             requestId: request.id,
             questionIndex: request.current,
             text: trimmed,
           });
         } finally {
           setBusyAction(null);
+        }
+        if (!response) {
+          // A newer read confirmed the index, not necessarily this submitted text.
+          setAnswerConflict(true);
+          await loadSession();
+          return;
         }
         if (response.ok) {
           messageHistory.saveEntry(trimmed);

@@ -44,6 +44,7 @@ Capabilities loaded by description match. Source: .agents/skills/
   design              .agents/skills/design/SKILL.md              Prepare proposed UI screenshots and approval handoff
   code-simplifier     .agents/skills/code-simplifier/SKILL.md     Reduce diff overhead before review
   github              .agents/skills/github/SKILL.md              Use gh CLI for PRs, issues, checks, or releases
+  linear              .agents/skills/linear/SKILL.md              Connect Linear or read/write Linear issues and comments on request
   shallow-scoring     .agents/skills/shallow-scoring/SKILL.md     Route a task to a deliberation tier by ambiguity × blast radius
   self-verify         .agents/skills/self-verify/SKILL.md         Final close-out gate validation
   telegram            .agents/skills/telegram/SKILL.md            Send Telegram notification
@@ -91,6 +92,9 @@ ALWAYS-ON RULES
   Never modify code with scripts (`sed`, `awk`, codemods, `find -exec`, mass replace). Edit files one at a time, by hand, after reading the file's context.
   Do not write speculative hooks, placeholder branches, fallback flows, or future-only code. Delete code that is not part of current behavior.
   Keep one path per feature. Do not duplicate types, helpers, validation, constants, or cleanup logic.
+  HIGH PRIORITY: applicable UI mutations require optimistic feedback across shared views/cache, synchronous duplicate prevention, authoritative reconciliation, and definite-failure rollback with actionable error.
+  Fence optimistic state by request identity and generation; stale polls/events must not resurrect consumed actions or hide new requests. UNKNOWN delivery never triggers automatic replay or claims server acceptance.
+  Reviewers verify optimistic behavior and regressions. Document concrete exceptions when resulting UI state cannot be predicted safely; show immediate pending feedback and prevent duplicates in those cases.
   Sources (Telegram, Slack, web UI, CLI): optional adapters. Ask, answer and approve flows work with no source configured. Every source answers through one daemon path, same semantics. Never gate a decision on one source.
   Apply defaults at the boundary. Fail fast in core logic. Limit fallback handling to cleanup around external tools and teardown paths.
   Do not write `catch (error) { throw error }` or other no-op wrappers.

@@ -3360,6 +3360,7 @@ projects:
       query: "project = WEB AND statusCategory != Done",
       intervalMs: 60_000,
       runOnStart: false,
+      hideLinkedTasksAfterClose: false,
     });
   });
 
@@ -3866,7 +3867,36 @@ projects:
       query: "project = WEBDEV AND statusCategory != Done",
       intervalMs: 60_000,
       runOnStart: false,
+      hideLinkedTasksAfterClose: false,
     });
+  });
+
+  it.each([
+    ["true", true],
+    ["false", false],
+    ['"true"', undefined],
+  ])("validates hideLinkedTasksAfterClose: %s", async (value, expected) => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      jira: {type: jira, baseUrl: "https://jira.example.com", email: "bot@example.com", token: "fixture"}
+    backlog:
+      my-sprint:
+        source: jira
+        query: "ORDER BY Rank ASC"
+        hideLinkedTasksAfterClose: ${value}
+`);
+    if (expected === undefined) {
+      expect(() => loadConfig(configPath)).toThrow(
+        "projects.backend.backlog.my-sprint.hideLinkedTasksAfterClose must be a boolean",
+      );
+    } else {
+      expect(loadConfig(configPath).projects["backend"]?.backlog["my-sprint"]).toMatchObject({
+        hideLinkedTasksAfterClose: expected,
+      });
+    }
   });
 
   it("keeps a jira source's own poll query and its backlog binding's query independent", async () => {
@@ -4216,7 +4246,7 @@ projects:
     );
   });
 
-  it("sets medium provider reasoning for the sp project", async () => {
+  it("sets launch defaults for the sp project", async () => {
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-token");
     vi.stubEnv("TELEGRAM_CHAT_ID", "-1001");
     vi.stubEnv("TELEGRAM_ALLOWED_USERS", "123");
@@ -4224,6 +4254,7 @@ projects:
     const config = loadConfig(join(initialCwd, "..", "spur.yaml"));
 
     expect(config.projects["sp"]?.reasoningEffort).toEqual({ claude: "medium", codex: "medium" });
+    expect(config.projects["sp"]?.defaultModels?.codex).toBe("gpt-6.2-sol");
     expect(config.projects["sp"]?.defaultModels?.cursor).toBe("auto");
     expect(config.projects["sp"]?.codexArgs).toEqual(["-c", 'service_tier="default"']);
   });
@@ -6491,6 +6522,57 @@ projects:
       'projects.api.sidecars.playwright is a built-in sidecar; only "autoStart" may be set here (got: idleTtlMinutes)',
     );
   });
+
+  it("reads a per-sidecar stopCommand", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sidecars:
+      front-local:
+        command: "pnpm dev"
+        stopCommand: "docker compose down"
+`);
+
+    const config = loadConfig(configPath);
+
+    expect(config.projects["backend"]?.sidecars["front-local"]).toEqual({
+      command: "pnpm dev",
+      autoStart: false,
+      stopCommand: "docker compose down",
+    });
+  });
+
+  it("rejects an empty stopCommand", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sidecars:
+      front-local:
+        command: "pnpm dev"
+        stopCommand: "  "
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      "projects.backend.sidecars.front-local.stopCommand must be a non-empty string",
+    );
+  });
+
+  it("still rejects stopCommand on a built-in sidecar", async () => {
+    const configPath = await writeConfig(`
+projects:
+  api:
+    path: $REPO_PATH
+    sidecars:
+      playwright:
+        stopCommand: "true"
+`);
+
+    expect(() => loadConfig(configPath)).toThrow(
+      'projects.api.sidecars.playwright is a built-in sidecar; only "autoStart" may be set here (got: stopCommand)',
+    );
+  });
 });
 
 describe("autoUpdate", () => {
@@ -6707,5 +6789,85 @@ describe("spur.yaml.reference", () => {
       start: 4400,
       end: 4409,
     });
+  });
+});
+
+describe("session-scoped project load", () => {
+  const UNRESOLVED_SOURCE = `
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: "\${SESSION_SCOPED_ABSENT_TOKEN}"
+        chatId: 1
+        allowedUsers: [1]
+    sidecars:
+      ui:
+        command: run-ui
+        dependsOn: [daemon]
+      daemon:
+        command: run-daemon
+`;
+
+  it("strict project load rejects an unresolved source token", async () => {
+    const configPath = await writeConfig(UNRESOLVED_SOURCE);
+
+    expect(() => loadProjectConfig(configPath)).toThrow(
+      "could not be resolved from the environment",
+    );
+  });
+
+  it("session-scoped load ignores sources, triggers and backlog", async () => {
+    const configPath = await writeConfig(UNRESOLVED_SOURCE);
+
+    const project = loadProjectConfig(configPath, undefined, { sessionScoped: true }).projects[
+      "backend"
+    ];
+
+    expect(project?.sidecars["ui"]?.dependsOn).toEqual(["daemon"]);
+    expect(project?.sources).toEqual({});
+    expect(project?.triggers).toEqual({});
+    expect(project?.backlog).toEqual({});
+  });
+
+  it("session-scoped load rejects an invalid sidecar field", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sidecars:
+      ui:
+        command: run-ui
+        autoStart: nope
+`);
+
+    expect(() => loadProjectConfig(configPath, undefined, { sessionScoped: true })).toThrow(
+      /^projects\.backend\.sidecars\.ui\.autoStart/,
+    );
+  });
+
+  it("session-scoped YAML error omits file text", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    sources:
+      telegram:
+        type: telegram
+        token: sk-SECRET-ONE
+        token: sk-SECRET-TWO
+`);
+
+    let message = "";
+    try {
+      loadProjectConfig(configPath, undefined, { sessionScoped: true });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(message).toMatch(/^invalid YAML at line \d+, column \d+ \([A-Z_]+\)$/);
+    expect(message).not.toContain("SECRET");
   });
 });
