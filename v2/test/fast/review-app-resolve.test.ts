@@ -158,6 +158,8 @@ async function fixture() {
     return Response.json({ data: { resolveReviewThread: { thread } } });
   });
   const readPull = vi.fn(() => Response.json(pull));
+  const verifiedAncestor = "f".repeat(40);
+  const comparison = { status: "ahead", merge_base_commit: { sha: verifiedAncestor } };
   const reviews = [native];
   const transport: typeof fetch = async (input, options) => {
     const path = new URL(String(input)).pathname;
@@ -185,6 +187,10 @@ async function fixture() {
     if (path === `${pullPath}/reviews` && method === "GET") return Response.json(reviews);
     if (path === `${pullPath}/reviews/${native.id}` && method === "GET")
       return Response.json(native);
+    if (path === `/repos/${repo}/commits/${verifiedAncestor.slice(0, 7)}` && method === "GET")
+      return Response.json({ sha: verifiedAncestor });
+    if (path === `/repos/${repo}/compare/${verifiedAncestor}...${H}` && method === "GET")
+      return Response.json(comparison);
     if (path === "/graphql" && method === "POST") {
       const payload = JSON.parse(String(options?.body)) as { query: string; variables: unknown };
       if (payload.query.startsWith("query")) {
@@ -213,6 +219,8 @@ async function fixture() {
     reviews,
     thread,
     readPull,
+    verifiedAncestor,
+    comparison,
     intent,
     outcome,
     mutate,
@@ -321,7 +329,30 @@ test.for([
   expect(f.mutate).not.toHaveBeenCalled();
 });
 
-test("stale base at the last preflight read leaves a durable non-submission", async () => {
+test.for(["ordinary reply", "unreachable fix", "verified ancestor"] as const)(
+  "checks the verification claim in an exact App reply: %s",
+  async (replyKind) => {
+    const f = await fixture();
+    const message =
+      replyKind === "ordinary reply"
+        ? "Please provide more evidence."
+        : `Verified in ${f.verifiedAncestor.slice(0, 7)}.`;
+    f.reply.body = `${message}\n\nWritten by Spur · ${f.request.replySession}`;
+    const replyBodySha256 = createHash("sha256").update(f.reply.body).digest("hex");
+    if (replyKind === "unreachable fix") f.comparison.merge_base_commit.sha = f.request.B;
+    const result = f.resolve({ ...f.request, replyBodySha256 });
+    if (replyKind === "verified ancestor") {
+      await expect(result).resolves.toMatchObject({ status: "RESOLVED" });
+      expect(f.mutate).toHaveBeenCalledTimes(1);
+    } else {
+      await expect(result).rejects.toThrow("review-app: resolve-verification-");
+      expect(f.mutate).not.toHaveBeenCalled();
+      await expect(readFile(f.intent)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  },
+);
+
+test("proven non-submission admits one new claim without rewriting history", async () => {
   const f = await fixture();
   f.readPull.mockImplementation(() => {
     if (f.readPull.mock.calls.length === 4) f.pull.base.sha = "d".repeat(40);
@@ -332,7 +363,23 @@ test("stale base at the last preflight read leaves a durable non-submission", as
     reason: "revision-changed",
   });
   expect(f.mutate).not.toHaveBeenCalled();
-  expect(JSON.parse(await readFile(f.intent, "utf8"))).toMatchObject({ status: "UNKNOWN" });
+  const intentBytes = await readFile(f.intent, "utf8");
+  const outcomeBytes = await readFile(f.outcome, "utf8");
+  expect(JSON.parse(intentBytes)).toMatchObject({ status: "UNKNOWN", generation: 1 });
+  expect(JSON.parse(outcomeBytes)).toMatchObject({ status: "NOT_SUBMITTED", generation: 1 });
+
+  f.pull.base.sha = f.request.B;
+  await expect(f.resolve()).resolves.toMatchObject({ status: "UNKNOWN", generation: 1 });
+  const results = await Promise.all([
+    f.resolve({ ...f.request, correlation: "retry-first" }),
+    f.resolve({ ...f.request, correlation: "retry-second" }),
+  ]);
+  expect(results.filter((result) => result.status === "RESOLVED")).toEqual([
+    expect.objectContaining({ generation: 2 }),
+  ]);
+  expect(f.mutate).toHaveBeenCalledTimes(1);
+  expect(await readFile(f.intent, "utf8")).toBe(intentBytes);
+  expect(await readFile(f.outcome, "utf8")).toBe(outcomeBytes);
 });
 
 test("post-effect drift records observed revisions without resolution credit", async () => {

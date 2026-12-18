@@ -848,6 +848,36 @@ async function recordResolution(path: string, data: object): Promise<boolean> {
   }
 }
 
+async function canRetryResolution(
+  intentPath: string,
+  outcomePath: string,
+  request: Pick<
+    ReturnType<typeof parseResolution>,
+    "repositoryId" | "pr" | "comment" | "correlation"
+  >,
+) {
+  try {
+    const intent = object(await readJson(intentPath));
+    const outcome = object(await readJson(outcomePath));
+    return (
+      intent.version === 1 &&
+      intent.status === "UNKNOWN" &&
+      intent.repositoryId === request.repositoryId &&
+      intent.pr === request.pr &&
+      intent.comment === request.comment &&
+      typeof intent.correlation === "string" &&
+      intent.correlation !== request.correlation &&
+      outcome.status === "NOT_SUBMITTED" &&
+      outcome.submissionAttempted === false &&
+      outcome.acknowledged === false &&
+      Object.entries(intent).every(([key, value]) => key === "status" || outcome[key] === value)
+    );
+  } catch (error) {
+    if (error instanceof ReviewAppError) return false;
+    throw error;
+  }
+}
+
 export async function resolveAcceptedThread(
   config: Config,
   input: unknown,
@@ -872,7 +902,6 @@ export async function resolveAcceptedThread(
   const receiptDir = join(receiptRoot, request.repo.toLowerCase(), String(request.pr));
   // The verified root comment is the stable thread key across correlations, lanes and revisions.
   const key = `resolve-${request.repositoryId}-${request.pr}-${request.comment}`;
-  const intentPath = join(receiptRoot, `${key}.intent.json`);
 
   const fresh = async () => {
     const pr = object(await app.request(prPath));
@@ -934,12 +963,30 @@ export async function resolveAcceptedThread(
       throw new ReviewAppError("resolve-comment-mismatch");
     const actorId = integer(object(finding.user).id);
     const body = string(reply.body);
+    const provenance = `\n\n${footer(request.replySession)}`;
     if (
       object(reply.user).id !== actorId ||
-      !body.endsWith(`\n\n${footer(request.replySession)}`) ||
+      !body.endsWith(provenance) ||
       createHash("sha256").update(body).digest("hex") !== request.replyBodySha256
     )
       throw new ReviewAppError("resolve-reply-mismatch");
+    const verification = /^Verified in ([a-f0-9]{7,40})\.$/.exec(
+      body.slice(0, -provenance.length),
+    )?.[1];
+    if (!verification) throw new ReviewAppError("resolve-verification-missing");
+    const verifiedCommit =
+      verification.length === 40
+        ? verification
+        : hash(object(await app.request(`${repoPath}/commits/${verification}`)).sha, 40);
+    if (!verifiedCommit.startsWith(verification))
+      throw new ReviewAppError("resolve-verification-mismatch");
+    if (verifiedCommit !== request.H) {
+      const ancestry = object(
+        await app.request(`${repoPath}/compare/${verifiedCommit}...${request.H}`),
+      );
+      if (ancestry.status !== "ahead" || object(ancestry.merge_base_commit).sha !== verifiedCommit)
+        throw new ReviewAppError("resolve-verification-mismatch");
+    }
 
     const trailer = nativeReviewTrailer(
       { ...request, attempt: approvalAttempt, verdict: "APPROVED" },
@@ -999,8 +1046,17 @@ export async function resolveAcceptedThread(
   const readback = { ...request, version: 1 };
   if ((await verify()).isResolved)
     return { ...readback, status: "ALREADY_RESOLVED", observedResolved: true };
-  if (!(await recordResolution(intentPath, { ...readback, status: "UNKNOWN" })))
-    return { ...readback, status: "UNKNOWN", reason: "prior-submission-intent" };
+  let generation = 1;
+  let outcomePath: string;
+  for (;;) {
+    const stem = join(receiptRoot, generation === 1 ? key : `${key}.${generation}`);
+    const intentPath = `${stem}.intent.json`;
+    outcomePath = `${stem}.outcome.json`;
+    if (await recordResolution(intentPath, { ...readback, generation, status: "UNKNOWN" })) break;
+    if (!(await canRetryResolution(intentPath, outcomePath, request)))
+      return { ...readback, generation, status: "UNKNOWN", reason: "prior-submission-intent" };
+    generation++;
+  }
 
   let submissionAttempted = false;
   let acknowledged = false;
@@ -1038,6 +1094,7 @@ export async function resolveAcceptedThread(
   else status = observedResolved ? "RESOLVED" : "UNKNOWN";
   const result = {
     ...readback,
+    generation,
     status,
     submissionAttempted,
     acknowledged,
@@ -1053,7 +1110,7 @@ export async function resolveAcceptedThread(
       ? { observed: observationError.observed }
       : {}),
   };
-  if (!(await recordResolution(join(receiptRoot, `${key}.outcome.json`), result)))
+  if (!(await recordResolution(outcomePath, result)))
     throw new ReviewAppError("resolve-outcome-conflict");
   return result;
 }
