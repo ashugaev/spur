@@ -796,13 +796,14 @@ export async function replyThread(
 function parseResolution(value: unknown) {
   const data = object(value);
   if (data.lane !== "code" && data.lane !== "browser") throw new ReviewAppError("invalid-lane");
+  const lane: Lane = data.lane;
   const threadId = string(data.threadId);
   if (!/^[A-Za-z0-9_+=-]{1,256}$/.test(threadId)) throw new ReviewAppError("invalid-thread-id");
   const request = {
     repo: repository(data.repo),
     pr: integer(data.pr),
     repositoryId: integer(data.repositoryId),
-    lane: data.lane as Lane,
+    lane,
     session: identifier(data.session),
     correlation: identifier(data.correlation),
     H: hash(data.H, 40),
@@ -891,11 +892,11 @@ export async function resolveAcceptedThread(
   };
   const isApp = (row: Record<string, unknown>) => {
     const user = object(row.user);
+    const viaApp = row.performed_via_github_app;
     return (
       user.login === access.actor &&
       user.type === "Bot" &&
-      (row.performed_via_github_app == null ||
-        object(row.performed_via_github_app).id === access.appId)
+      (viaApp === undefined || viaApp === null || object(viaApp).id === access.appId)
     );
   };
   const verify = async () => {
@@ -925,7 +926,7 @@ export async function resolveAcceptedThread(
       !isApp(reply) ||
       finding.id !== request.comment ||
       reply.id !== request.replyId ||
-      finding.in_reply_to_id != null ||
+      (finding.in_reply_to_id !== undefined && finding.in_reply_to_id !== null) ||
       reply.in_reply_to_id !== request.comment ||
       string(finding.pull_request_url).toLowerCase() !== pullUrl ||
       string(reply.pull_request_url).toLowerCase() !== pullUrl

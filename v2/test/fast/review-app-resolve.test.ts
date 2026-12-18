@@ -365,16 +365,20 @@ test("already resolved returns verified readback and does not reserve a submissi
 
 test("concurrent and later correlations cannot replay a lost response or rewrite history", async () => {
   const f = await fixture();
-  const start = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  f.mutate.mockImplementation(async () => {
-    start.resolve();
-    await finish.promise;
-    throw new Error("fixture response lost");
+  let finish!: () => void;
+  const response = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    f.mutate.mockImplementation(async () => {
+      resolve();
+      await response;
+      throw new Error("fixture response lost");
+    });
   });
   const first = f.resolve();
   try {
-    await Promise.race([start.promise, first]);
+    await Promise.race([started, first]);
     expect(JSON.parse(await readFile(f.intent, "utf8"))).toMatchObject({
       correlation: f.request.correlation,
     });
@@ -383,7 +387,7 @@ test("concurrent and later correlations cannot replay a lost response or rewrite
       reason: "prior-submission-intent",
     });
   } finally {
-    finish.resolve();
+    finish();
   }
   await expect(first).resolves.toMatchObject({ status: "UNKNOWN", observedResolved: false });
   const outcomeBytes = await readFile(f.outcome, "utf8");
