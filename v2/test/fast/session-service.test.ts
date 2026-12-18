@@ -86786,6 +86786,322 @@ describe("SessionService", () => {
       });
     });
 
+    describe("strict Codex hold ceiling when no scan can settle it", () => {
+      const missingIds = ["agentSessionId", "agentLaunchId"] as const;
+
+      async function strictHold(
+        drop: (typeof missingIds)[number] | null,
+        offsetMs: number,
+        extra: Partial<SessionRecord> = {},
+      ) {
+        const sessions = createSessionStore();
+        seedSendHold(sessions, "codex", extra);
+        const seeded = sessions.get("api-1");
+        if (!seeded) throw new Error("Expected the seeded hold");
+        if (drop === "agentSessionId") {
+          const { agentSessionId: _dropped, ...rest } = seeded;
+          sessions.set("api-1", rest);
+        } else if (drop === "agentLaunchId") {
+          const { agentLaunchId: _dropped, ...rest } = seeded;
+          sessions.set("api-1", rest);
+        }
+        const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + offsetMs);
+        const service = await deferredService();
+        const internals = sessionServiceInternals(service);
+        const settle = internals.settleSubmitHold.bind(internals) as (
+          session: SessionRecord,
+          state: SessionState,
+          agentActivityAt: Date | null,
+          mode?: "normal" | "ack-only",
+        ) => Promise<SessionRecord>;
+        const tick = (
+          state: SessionState,
+          mode: "normal" | "ack-only" = "normal",
+          activity: Date | null = null,
+        ) => {
+          const current = sessions.get("api-1");
+          if (!current) throw new Error("Missing the hold record");
+          return settle(current, state, activity, mode);
+        };
+        return { sessions, service, internals, tick, settle };
+      }
+
+      function expectReleasedAtCeiling(sessions: ReturnType<typeof createSessionStore>) {
+        const record = sessions.get("api-1");
+        expect(record?.submitUnconfirmedAt).toBeUndefined();
+        expect(record).not.toHaveProperty("queuedMessageTyped");
+        expect(record?.submitFailedMessage).toEqual({ message: "typed", at: expect.any(String) });
+        expect(record?.queuedMessages?.messages).toEqual(["later"]);
+        expect(eventsNamed("session.submit.released")).toEqual([
+          expect.objectContaining({ details: { messageLength: 5, reason: "ceiling" } }),
+        ]);
+        expect(eventsNamed("session.message.requeued")).toHaveLength(0);
+        expect(tmuxTexts()).not.toContain("typed");
+      }
+
+      function expectHeld(sessions: ReturnType<typeof createSessionStore>) {
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        expect(sessions.get("api-1")).not.toHaveProperty("submitFailedMessage");
+        expect(eventsNamed("session.submit.released")).toHaveLength(0);
+      }
+
+      // The activity time the classification observed, and a hook stamped relative to it.
+      const observedAt = new Date(Date.parse(PENDING_LAUNCH_AT) - 1_000);
+      const hookAt = (state: "working" | "waiting" | "needs_input", offsetMs: number) => ({
+        state,
+        updatedAt: new Date(observedAt.getTime() + offsetMs).toISOString(),
+      });
+
+      it.each(missingIds)(
+        "releases a hold missing %s once past the ceiling with the agent waiting",
+        async (drop) => {
+          const { sessions, service, tick } = await strictHold(drop, 1_000);
+
+          await tick("waiting");
+          await tick("waiting");
+          expectReleasedAtCeiling(sessions);
+          expect(resumeAgentSubmitAckBindingMock).not.toHaveBeenCalled();
+          service.dispose();
+        },
+      );
+
+      it.each(missingIds)(
+        "releases a hold missing %s on a public read past the ceiling with Codex waiting",
+        async (drop) => {
+          const { sessions, service } = await strictHold(drop, 1_000);
+          mockAgentActivity("codex", Date.parse(PENDING_LAUNCH_AT) - 1_000, "waiting");
+
+          await service.get("api-1");
+          expectReleasedAtCeiling(sessions);
+          service.dispose();
+        },
+      );
+
+      it.each(
+        missingIds.flatMap((drop) =>
+          (["working", "ack-only", "below-ceiling"] as const).map((condition) => ({
+            drop,
+            condition,
+          })),
+        ),
+      )("keeps a hold missing $drop while $condition", async ({ drop, condition }) => {
+        const { sessions, service, tick } = await strictHold(
+          drop,
+          condition === "below-ceiling" ? -1_000 : 1_000,
+        );
+
+        if (condition === "working") await tick("working");
+        else if (condition === "ack-only") await tick("waiting", "ack-only");
+        else await tick("waiting");
+        expectHeld(sessions);
+        service.dispose();
+      });
+
+      it.each(
+        missingIds.flatMap((drop) =>
+          (["typed-at", "lifecycle-pending"] as const).map((fence) => ({ drop, fence })),
+        ),
+      )("keeps a hold missing $drop past the ceiling if $fence fails", async ({ drop, fence }) => {
+        const { sessions, service, internals, tick } = await strictHold(
+          drop,
+          1_000,
+          fence === "typed-at"
+            ? {
+                queuedMessageTyped: {
+                  message: "typed",
+                  typedAt: "2026-03-18T10:03:00.000Z",
+                  ackBaseline: holdBaselines.codex,
+                },
+              }
+            : {},
+        );
+        if (fence === "lifecycle-pending") internals.lifecycle.begin("restore", ["api-1"]);
+
+        await tick("waiting");
+        expectHeld(sessions);
+        service.dispose();
+      });
+
+      it.each(["agentSessionId", "agentLaunchId", "binding-throw"] as const)(
+        "adds no warn per tick below the ceiling: %s",
+        async (cause) => {
+          const { service, tick } = await strictHold(
+            cause === "binding-throw" ? null : cause,
+            -1_000,
+          );
+          if (cause === "binding-throw")
+            resumeAgentSubmitAckBindingMock.mockRejectedValue(new Error("malformed baseline"));
+          const warns = () =>
+            logSpurEventMock.mock.calls.filter(
+              ([, entry]) => (entry as { level?: string }).level === "warn",
+            ).length;
+          const before = warns();
+
+          await tick("waiting");
+          await tick("waiting");
+          await tick("waiting");
+          expect(warns()).toBe(before);
+          service.dispose();
+        },
+      );
+
+      it.each(["binding", "scan"] as const)(
+        "releases a hold past the ceiling when the ack %s throws with the agent waiting",
+        async (thrower) => {
+          const { sessions, service, tick } = await strictHold(null, 1_000);
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          if (thrower === "binding")
+            resumeAgentSubmitAckBindingMock.mockRejectedValue(new Error("malformed baseline"));
+          else
+            resumeAgentSubmitAckBindingMock.mockImplementation(
+              async (_agent: string, _ctx: unknown, baseline: unknown) => ({
+                baseline,
+                scan: vi.fn().mockRejectedValue(new Error("rollout read failed")),
+              }),
+            );
+
+          await tick("waiting", "normal", observedAt);
+          await tick("waiting", "normal", observedAt);
+          expectReleasedAtCeiling(sessions);
+          service.dispose();
+        },
+      );
+
+      it.each(["below-ceiling", "working", "launch", "lifecycle", "typed-at"] as const)(
+        "keeps a hold when the ack binding throws: %s",
+        async (fence) => {
+          const { sessions, service, internals, tick } = await strictHold(
+            null,
+            fence === "below-ceiling" ? -1_000 : 1_000,
+          );
+          // A waiting hook passes the catch fence, so only the named fence keeps the hold.
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          resumeAgentSubmitAckBindingMock.mockImplementation(async () => {
+            const current = sessions.get("api-1");
+            if (!current?.queuedMessageTyped) throw new Error("Missing the hold record");
+            if (fence === "launch")
+              sessions.set("api-1", { ...current, agentLaunchId: "replacement-launch" });
+            if (fence === "typed-at")
+              sessions.set("api-1", {
+                ...current,
+                queuedMessageTyped: {
+                  ...current.queuedMessageTyped,
+                  typedAt: "2026-03-18T10:03:00.000Z",
+                },
+              });
+            if (fence === "lifecycle") {
+              const owner = internals.lifecycle.begin("restore", ["api-1"]);
+              internals.lifecycle.settle(
+                owner,
+                true,
+                () => "succeeded",
+                () => true,
+              );
+            }
+            throw new Error("malformed baseline");
+          });
+
+          await tick(fence === "working" ? "working" : "waiting", "normal", observedAt);
+          expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+          expect(sessions.get("api-1")).not.toHaveProperty("submitFailedMessage");
+          expect(eventsNamed("session.submit.released")).toHaveLength(0);
+          service.dispose();
+        },
+      );
+
+      it.each([
+        { hook: "working at the observed time", fresh: hookAt("working", 0), released: false },
+        { hook: "working before the observed time", fresh: hookAt("working", -1), released: false },
+        { hook: "absent", fresh: null, released: false },
+        { hook: "needs_input", fresh: hookAt("needs_input", 0), released: false },
+        { hook: "waiting, rewritten newer", fresh: hookAt("waiting", 1), released: false },
+        { hook: "waiting at the observed time", fresh: hookAt("waiting", 0), released: true },
+        { hook: "waiting before the observed time", fresh: hookAt("waiting", -1), released: true },
+      ])(
+        "after an ack binding throw, a hook $hook gives released=$released",
+        async ({ fresh, released }) => {
+          const { sessions, service, tick } = await strictHold(null, 1_000);
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          resumeAgentSubmitAckBindingMock.mockImplementation(async () => {
+            // The hook the catch reads is written while the binding is awaited.
+            readAgentHookStateMock.mockReturnValue(fresh);
+            throw new Error("malformed baseline");
+          });
+
+          await tick("waiting", "normal", observedAt);
+          if (released) expectReleasedAtCeiling(sessions);
+          else expectHeld(sessions);
+          service.dispose();
+        },
+      );
+
+      // Binds the held text as an accepted final answer owned by the stored record.
+      function bindFinalAnswer(sessions: ReturnType<typeof createSessionStore>, revision: number) {
+        const record = sessions.get("api-1");
+        if (!record) throw new Error("Missing the hold record");
+        const binding: NonNullable<SessionRecord["finalQuestionAnswers"]>[number] = {
+          message: "typed",
+          requestId: "request-1",
+          revision,
+          owner: {
+            id: record.id,
+            agent: record.agent,
+            ...(record.agentSessionId === undefined
+              ? {}
+              : { agentSessionId: record.agentSessionId }),
+            tmuxSession: record.tmuxSession,
+            launchCommand: record.launchCommand,
+            worktreePath: record.worktreePath,
+            project: record.project,
+            workspaceId: record.workspaceId ?? record.deskId ?? record.id,
+            agentLaunchId: record.agentLaunchId ?? "",
+          },
+        };
+        sessions.set("api-1", { ...record, finalQuestionAnswers: [binding] });
+        return { ...record, finalQuestionAnswers: [binding] };
+      }
+
+      it.each([
+        { stored: "unchanged", released: true },
+        { stored: "replaced", released: false },
+      ])(
+        "a final-answer hold missing agentSessionId past the ceiling with its stored binding $stored gives released=$released",
+        async ({ stored, released }) => {
+          const { sessions, service, settle } = await strictHold("agentSessionId", 1_000);
+          const observed = bindFinalAnswer(sessions, 1);
+          if (stored === "replaced") bindFinalAnswer(sessions, 2);
+
+          await settle(observed, "waiting", null);
+          if (released) expectReleasedAtCeiling(sessions);
+          else expectHeld(sessions);
+          service.dispose();
+        },
+      );
+
+      it.each([
+        { stored: "unchanged", released: true },
+        { stored: "replaced", released: false },
+      ])(
+        "a final-answer hold whose ack binding throws with its stored binding $stored gives released=$released",
+        async ({ stored, released }) => {
+          const { sessions, service, tick } = await strictHold(null, 1_000);
+          bindFinalAnswer(sessions, 1);
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          resumeAgentSubmitAckBindingMock.mockImplementation(async () => {
+            // The answer is re-accepted while the binding is awaited.
+            if (stored === "replaced") bindFinalAnswer(sessions, 2);
+            throw new Error("malformed baseline");
+          });
+
+          await tick("waiting", "normal", observedAt);
+          if (released) expectReleasedAtCeiling(sessions);
+          else expectHeld(sessions);
+          service.dispose();
+        },
+      );
+    });
+
     describe("launch hold past the ceiling", () => {
       const LAUNCH_HOLD_DETAIL = "State: needs_input (launch prompt unconfirmed)";
       const beforeLaunchHold = Date.parse(PENDING_LAUNCH_AT) - 1_000;
