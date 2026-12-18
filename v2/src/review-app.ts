@@ -15,7 +15,13 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "commander";
 import { digest, parseAssessment, type InterfaceAssessment } from "./review-interface.js";
-import { parseFeedback, publishLaneState, type ReviewFeedback } from "./review-state.js";
+import {
+  isStateBody,
+  parseFeedback,
+  publishLaneState,
+  readStateBody,
+  type ReviewFeedback,
+} from "./review-state.js";
 import {
   GitHubApp,
   ReviewAppError,
@@ -162,8 +168,13 @@ function footer(session: string): string {
 }
 // Visible review text; the attempt trailer stays in a hidden HTML comment that admission still parses.
 export function nativeReviewBody(request: Request, session: string): string {
-  const marker = `Spur review attempt: ${request.attempt}`;
-  return `${request.body}\n\n<!--\n\n${marker}\nLane: ${request.lane}\nH: ${request.H}\nB: ${request.B}\nContractDigest: ${request.contractDigest}\nStatus: ${request.verdict}\n-->\n\n${footer(session)}`;
+  return request.body + nativeReviewTrailer(request, session);
+}
+function nativeReviewTrailer(
+  request: Pick<Request, "attempt" | "lane" | "H" | "B" | "contractDigest" | "verdict">,
+  session: string,
+): string {
+  return `\n\n<!--\n\nSpur review attempt: ${request.attempt}\nLane: ${request.lane}\nH: ${request.H}\nB: ${request.B}\nContractDigest: ${request.contractDigest}\nStatus: ${request.verdict}\n-->\n\n${footer(session)}`;
 }
 export function parseRequest(value: unknown): Request {
   const data = object(value);
@@ -608,7 +619,6 @@ export function parseReply(value: unknown): ReplyRequest {
     resolve: data.resolve,
   };
 }
-const REVIEW_THREADS = `query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}`;
 const RESOLVE_THREAD = `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}`;
 
 class ThreadGraphqlError extends ReviewAppError {
@@ -661,15 +671,21 @@ function threadDiagnostic(error: unknown) {
   }
 }
 
-async function findReplyThread(app: GitHubApp, request: ReplyRequest) {
+async function findReviewThread(
+  app: GitHubApp,
+  request: Pick<ReplyRequest, "repo" | "pr">,
+  root: number | string,
+) {
   const [owner, name] = request.repo.split("/");
+  const field = typeof root === "number" ? "databaseId" : "id";
+  const query = `query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{${field}}}}}}}}`;
   let cursor: string | null = null;
   let nextPage = true;
   const seen = new Set<string>();
   while (nextPage) {
     const page = threadGraphqlResult(
       await app.request("/graphql", "POST", {
-        query: REVIEW_THREADS,
+        query,
         variables: { owner, name, pr: request.pr, cursor },
       }),
     );
@@ -680,7 +696,7 @@ async function findReplyThread(app: GitHubApp, request: ReplyRequest) {
       const row = object(node);
       const first = object(row["comments"])["nodes"];
       if (!Array.isArray(first)) throw new ReviewAppError("invalid-response");
-      if (first[0] !== undefined && object(first[0])["databaseId"] === request.comment) {
+      if (first[0] !== undefined && object(first[0])[field] === root) {
         const isResolved = row["isResolved"];
         const id = string(row["id"]);
         if (typeof isResolved !== "boolean" || !/^[A-Za-z0-9_+=-]{1,256}$/.test(id))
@@ -750,9 +766,9 @@ export async function replyThread(
     threadId,
     resolution: { stage, outcome, ...diagnostic },
   });
-  let thread: Awaited<ReturnType<typeof findReplyThread>>;
+  let thread: Awaited<ReturnType<typeof findReviewThread>>;
   try {
-    thread = await findReplyThread(app, request);
+    thread = await findReviewThread(app, request, request.comment);
   } catch (error) {
     return partial("thread-lookup", "not-submitted", null, threadDiagnostic(error));
   }
@@ -776,6 +792,271 @@ export async function replyThread(
   }
   return { status: "RESOLVED" as const, replyId, threadId: thread.id };
 }
+
+function parseResolution(value: unknown) {
+  const data = object(value);
+  if (data.lane !== "code" && data.lane !== "browser") throw new ReviewAppError("invalid-lane");
+  const threadId = string(data.threadId);
+  if (!/^[A-Za-z0-9_+=-]{1,256}$/.test(threadId)) throw new ReviewAppError("invalid-thread-id");
+  const request = {
+    repo: repository(data.repo),
+    pr: integer(data.pr),
+    repositoryId: integer(data.repositoryId),
+    lane: data.lane as Lane,
+    session: identifier(data.session),
+    correlation: identifier(data.correlation),
+    H: hash(data.H, 40),
+    B: hash(data.B, 40),
+    contractDigest: hash(data.contractDigest, 64),
+    appId: integer(data.appId),
+    installationId: integer(data.installationId),
+    comment: integer(data.comment),
+    threadId,
+    replyId: integer(data.replyId),
+    replySession: identifier(data.replySession),
+    replyBodySha256: hash(data.replyBodySha256, 64),
+    reviewId: integer(data.reviewId),
+  };
+  if (Object.keys(data).some((key) => !Object.hasOwn(request, key)))
+    throw new ReviewAppError("invalid-resolve-request");
+  return request;
+}
+
+class ResolveRevisionChanged extends ReviewAppError {
+  constructor(readonly observed: { H: string; B: string }) {
+    super("revision-changed");
+  }
+}
+
+async function recordResolution(path: string, data: object): Promise<boolean> {
+  const stage = await mkdtemp(join(dirname(path), ".resolve-"));
+  try {
+    const temp = join(stage, "record.json");
+    await writeFile(temp, JSON.stringify(data), { mode: 0o600, flag: "wx", flush: true });
+    try {
+      await link(temp, path);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "EEXIST")
+        return false;
+      throw error;
+    }
+    await syncDirectory(dirname(path));
+    return true;
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
+export async function resolveAcceptedThread(
+  config: Config,
+  input: unknown,
+  session: string | undefined,
+  transport?: typeof fetch,
+) {
+  const request = parseResolution(input);
+  if (request.session !== session) throw new ReviewAppError("session-mismatch");
+  const app = client(config, request.repo, request.lane, transport);
+  const access = await app.authenticate();
+  if (
+    access.appId !== request.appId ||
+    access.installationId !== request.installationId ||
+    access.repositoryId !== request.repositoryId
+  )
+    throw new ReviewAppError("resolve-identity-mismatch");
+
+  const repoPath = `/repos/${request.repo}`;
+  const prPath = `${repoPath}/pulls/${request.pr}`;
+  const root = config.receiptRoot;
+  const receiptRoot = await realpath(root.startsWith("~/") ? join(homedir(), root.slice(2)) : root);
+  const receiptDir = join(receiptRoot, request.repo.toLowerCase(), String(request.pr));
+  // The verified root comment is the stable thread key across correlations, lanes and revisions.
+  const key = `resolve-${request.repositoryId}-${request.pr}-${request.comment}`;
+  const intentPath = join(receiptRoot, `${key}.intent.json`);
+
+  const fresh = async () => {
+    const pr = object(await app.request(prPath));
+    const base = object(pr.base);
+    const repo = object(base.repo);
+    if (
+      pr.number !== request.pr ||
+      repo.id !== request.repositoryId ||
+      string(repo.full_name).toLowerCase() !== request.repo.toLowerCase()
+    )
+      throw new ReviewAppError("resolve-pr-mismatch");
+    const observed = { H: hash(object(pr.head).sha, 40), B: hash(base.sha, 40) };
+    if (observed.H !== request.H || observed.B !== request.B)
+      throw new ResolveRevisionChanged(observed);
+    if (pr.state !== "open") throw new ReviewAppError("resolve-pr-closed");
+    if (object(pr.user).login === access.actor) throw new ReviewAppError("self-author");
+  };
+  const isApp = (row: Record<string, unknown>) => {
+    const user = object(row.user);
+    return (
+      user.login === access.actor &&
+      user.type === "Bot" &&
+      (row.performed_via_github_app == null ||
+        object(row.performed_via_github_app).id === access.appId)
+    );
+  };
+  const verify = async () => {
+    await fresh();
+    const receipt = object(await readJson(join(receiptDir, `${request.lane}.json`)));
+    const approvalAttempt = identifier(receipt.attempt);
+    const approvalSession = identifier(receipt.session);
+    if (
+      receipt.repository !== request.repo ||
+      receipt.PR !== request.pr ||
+      receipt.lane !== request.lane ||
+      receipt.H !== request.H ||
+      receipt.B !== request.B ||
+      receipt.contractDigest !== request.contractDigest ||
+      receipt.appId !== request.appId ||
+      receipt.status !== "APPROVED" ||
+      receipt.reviewId !== request.reviewId ||
+      object(receipt.feedbackPublication).status !== "confirmed"
+    )
+      throw new ReviewAppError("resolve-approval-receipt-mismatch");
+
+    const finding = object(await app.request(`${repoPath}/pulls/comments/${request.comment}`));
+    const reply = object(await app.request(`${repoPath}/pulls/comments/${request.replyId}`));
+    const pullUrl = `https://api.github.com${prPath}`.toLowerCase();
+    if (
+      !isApp(finding) ||
+      !isApp(reply) ||
+      finding.id !== request.comment ||
+      reply.id !== request.replyId ||
+      finding.in_reply_to_id != null ||
+      reply.in_reply_to_id !== request.comment ||
+      string(finding.pull_request_url).toLowerCase() !== pullUrl ||
+      string(reply.pull_request_url).toLowerCase() !== pullUrl
+    )
+      throw new ReviewAppError("resolve-comment-mismatch");
+    const actorId = integer(object(finding.user).id);
+    const body = string(reply.body);
+    if (
+      object(reply.user).id !== actorId ||
+      !body.endsWith(`\n\n${footer(request.replySession)}`) ||
+      createHash("sha256").update(body).digest("hex") !== request.replyBodySha256
+    )
+      throw new ReviewAppError("resolve-reply-mismatch");
+
+    const trailer = nativeReviewTrailer(
+      { ...request, attempt: approvalAttempt, verdict: "APPROVED" },
+      approvalSession,
+    );
+    const matchesApproval = (row: Record<string, unknown>) =>
+      row.id === request.reviewId &&
+      isApp(row) &&
+      object(row.user).id === actorId &&
+      row.state === "APPROVED" &&
+      row.commit_id === request.H &&
+      string(row.body).endsWith(trailer);
+    const states = (await app.history(`${repoPath}/issues/${request.pr}/comments`))
+      .map(object)
+      .filter(
+        (row) =>
+          object(row.user).login === access.actor &&
+          typeof row.body === "string" &&
+          isStateBody(row.body),
+      )
+      .sort((a, b) => integer(b.id) - integer(a.id));
+    const latest = states[0];
+    if (!latest || !isApp(latest) || object(latest.user).id !== actorId)
+      throw new ReviewAppError("resolve-lane-state-missing");
+    const state = readStateBody(string(latest.body));
+    if (
+      state.repo !== request.repo ||
+      state.pr !== request.pr ||
+      state.lane !== request.lane ||
+      state.H !== request.H ||
+      state.B !== request.B ||
+      state.status !== "APPROVED" ||
+      state.reviewId !== request.reviewId ||
+      state.session !== approvalSession ||
+      state.attempt !== approvalAttempt ||
+      state.evidenceDigest !== digest({ rows: receipt.evidence, coverage: receipt.coverage })
+    )
+      throw new ReviewAppError("resolve-lane-state-mismatch");
+    const effective = effectiveNativeReview(await app.history(`${prPath}/reviews`), {
+      login: access.actor,
+    });
+    if (
+      !effective ||
+      !matchesApproval(effective) ||
+      !matchesApproval(object(await app.request(`${prPath}/reviews/${request.reviewId}`)))
+    )
+      throw new ReviewAppError("resolve-native-approval-mismatch");
+
+    // GraphQL databaseId is a signed 32-bit Int. Bind the authenticated REST root by node ID.
+    const thread = await findReviewThread(app, request, string(finding.node_id));
+    if (!thread || thread.id !== request.threadId)
+      throw new ReviewAppError("resolve-thread-mismatch");
+    await fresh();
+    return thread;
+  };
+
+  const readback = { ...request, version: 1 };
+  if ((await verify()).isResolved)
+    return { ...readback, status: "ALREADY_RESOLVED", observedResolved: true };
+  if (!(await recordResolution(intentPath, { ...readback, status: "UNKNOWN" })))
+    return { ...readback, status: "UNKNOWN", reason: "prior-submission-intent" };
+
+  let submissionAttempted = false;
+  let acknowledged = false;
+  let observedResolved: boolean | undefined;
+  let observationError: unknown;
+  let mutationError: unknown;
+  try {
+    observedResolved = (await verify()).isResolved;
+    if (!observedResolved) {
+      submissionAttempted = true;
+      observedResolved = undefined;
+      try {
+        const result = threadGraphqlResult(
+          await app.submitOnce("/graphql", {
+            query: RESOLVE_THREAD,
+            variables: { id: request.threadId },
+          }),
+        );
+        const thread = object(object(result.resolveReviewThread).thread);
+        if (thread.id !== request.threadId || thread.isResolved !== true)
+          throw new ReviewAppError("invalid-response");
+        acknowledged = true;
+      } catch (error) {
+        mutationError = error;
+      }
+      observedResolved = (await verify()).isResolved;
+    }
+  } catch (error) {
+    observationError = error;
+  }
+  let status: "ALREADY_RESOLVED" | "NOT_SUBMITTED" | "RESOLVED" | "UNKNOWN" | "DRIFT";
+  if (!submissionAttempted) status = observedResolved ? "ALREADY_RESOLVED" : "NOT_SUBMITTED";
+  else if (!acknowledged) status = "UNKNOWN";
+  else if (observationError instanceof ResolveRevisionChanged) status = "DRIFT";
+  else status = observedResolved ? "RESOLVED" : "UNKNOWN";
+  const result = {
+    ...readback,
+    status,
+    submissionAttempted,
+    acknowledged,
+    observedResolved,
+    ...(mutationError ? { mutation: threadDiagnostic(mutationError) } : {}),
+    ...(observationError
+      ? {
+          reason:
+            observationError instanceof ReviewAppError ? observationError.category : "internal",
+        }
+      : {}),
+    ...(observationError instanceof ResolveRevisionChanged
+      ? { observed: observationError.observed }
+      : {}),
+  };
+  if (!(await recordResolution(join(receiptRoot, `${key}.outcome.json`), result)))
+    throw new ReviewAppError("resolve-outcome-conflict");
+  return result;
+}
+
 async function transitionReview(
   config: Config,
   request: Attempt | Request,
@@ -1370,6 +1651,22 @@ export function registerReviewApp(program: Command): void {
       );
       process.stdout.write(`${JSON.stringify(result)}\n`);
       if (result.status === "PARTIAL") process.exitCode = 1;
+    });
+  command
+    .command("resolve")
+    .description("Resolve a thread with an existing accepted verification reply.")
+    .requiredOption("--app-config <file>")
+    .requiredOption("--request <file>")
+    .option("--json")
+    .action(async (options: { appConfig: string; request: string }) => {
+      const result = await resolveAcceptedThread(
+        parseConfig(await readJson(options.appConfig)),
+        await readJson(options.request),
+        process.env["SPUR_SESSION"],
+      );
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      if (result.status !== "RESOLVED" && result.status !== "ALREADY_RESOLVED")
+        process.exitCode = 1;
     });
   command
     .command("publish")
