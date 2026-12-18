@@ -378,6 +378,10 @@ test("proven non-submission admits one new claim without rewriting history", asy
     expect.objectContaining({ generation: 2 }),
   ]);
   expect(f.mutate).toHaveBeenCalledTimes(1);
+  await expect(f.resolve({ ...f.request, correlation: "after-retry" })).resolves.toMatchObject({
+    status: "ALREADY_RESOLVED",
+    generation: 2,
+  });
   expect(await readFile(f.intent, "utf8")).toBe(intentBytes);
   expect(await readFile(f.outcome, "utf8")).toBe(outcomeBytes);
 });
@@ -404,11 +408,41 @@ test("already resolved returns verified readback and does not reserve a submissi
   f.thread.isResolved = true;
   await expect(f.resolve()).resolves.toMatchObject({
     status: "ALREADY_RESOLVED",
+    generation: null,
     observedResolved: true,
   });
   expect(f.mutate).not.toHaveBeenCalled();
   await expect(readFile(f.intent)).rejects.toMatchObject({ code: "ENOENT" });
 });
+
+test.for(["different revision", "invalid intent"] as const)(
+  "resolved readback returns no generation for %s",
+  async (intent) => {
+    const f = await fixture();
+    f.thread.isResolved = true;
+    const previous =
+      intent === "invalid intent"
+        ? "{"
+        : JSON.stringify({
+            ...f.request,
+            H: "d".repeat(40),
+            version: 1,
+            generation: 1,
+            status: "UNKNOWN",
+          });
+    await writeFile(f.intent, previous);
+    await expect(f.resolve()).resolves.toMatchObject({
+      status: "ALREADY_RESOLVED",
+      generation: null,
+      observedResolved: true,
+    });
+    expect(f.mutate).not.toHaveBeenCalled();
+    expect(await readFile(f.intent, "utf8")).toBe(previous);
+    f.thread.isResolved = false;
+    await expect(f.resolve()).resolves.toMatchObject({ status: "UNKNOWN" });
+    expect(f.mutate).not.toHaveBeenCalled();
+  },
+);
 
 test("concurrent and later correlations cannot replay a lost response or rewrite history", async () => {
   const f = await fixture();
@@ -444,6 +478,7 @@ test("concurrent and later correlations cannot replay a lost response or rewrite
   f.thread.isResolved = true;
   await expect(f.resolve({ ...f.request, correlation: "readback" })).resolves.toMatchObject({
     status: "ALREADY_RESOLVED",
+    generation: 1,
   });
   expect(f.mutate).toHaveBeenCalledTimes(1);
   expect(await readFile(f.outcome, "utf8")).toBe(outcomeBytes);
@@ -472,7 +507,7 @@ test("a lost response remains unknown when postflight observes resolution", asyn
     acknowledged: false,
     observedResolved: true,
   });
-  await expect(f.resolve()).resolves.toMatchObject({ status: "ALREADY_RESOLVED" });
+  await expect(f.resolve()).resolves.toMatchObject({ status: "ALREADY_RESOLVED", generation: 1 });
   expect(f.mutate).toHaveBeenCalledTimes(1);
   expect(JSON.parse(await readFile(f.outcome, "utf8"))).toMatchObject({ status: "UNKNOWN" });
 });

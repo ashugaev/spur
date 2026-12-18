@@ -848,6 +848,16 @@ async function recordResolution(path: string, data: object): Promise<boolean> {
   }
 }
 
+async function readResolutionIntent(path: string): Promise<Record<string, unknown> | null> {
+  try {
+    return object(JSON.parse(await readFile(path, "utf8")) as unknown);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+      return null;
+    throw new ReviewAppError("resolve-intent-invalid");
+  }
+}
+
 async function canRetryResolution(
   intentPath: string,
   outcomePath: string,
@@ -857,7 +867,8 @@ async function canRetryResolution(
   >,
 ) {
   try {
-    const intent = object(await readJson(intentPath));
+    const intent = await readResolutionIntent(intentPath);
+    if (!intent) return false;
     const outcome = object(await readJson(outcomePath));
     return (
       intent.version === 1 &&
@@ -1044,12 +1055,41 @@ export async function resolveAcceptedThread(
   };
 
   const readback = { ...request, version: 1 };
-  if ((await verify()).isResolved)
-    return { ...readback, status: "ALREADY_RESOLVED", observedResolved: true };
+  const stemFor = (generation: number) =>
+    join(receiptRoot, generation === 1 ? key : `${key}.${generation}`);
+  if ((await verify()).isResolved) {
+    let recordedGeneration: number | null = null;
+    try {
+      for (let generation = 1; ; generation++) {
+        const intent = await readResolutionIntent(`${stemFor(generation)}.intent.json`);
+        if (!intent) break;
+        const matches = Object.entries(request).every(
+          ([field, value]) =>
+            field === "session" || field === "correlation" || intent[field] === value,
+        );
+        recordedGeneration =
+          matches &&
+          intent.version === 1 &&
+          intent.status === "UNKNOWN" &&
+          intent.generation === generation
+            ? generation
+            : null;
+      }
+    } catch (error) {
+      if (!(error instanceof ReviewAppError)) throw error;
+      recordedGeneration = null;
+    }
+    return {
+      ...readback,
+      status: "ALREADY_RESOLVED",
+      generation: recordedGeneration,
+      observedResolved: true,
+    };
+  }
   let generation = 1;
   let outcomePath: string;
   for (;;) {
-    const stem = join(receiptRoot, generation === 1 ? key : `${key}.${generation}`);
+    const stem = stemFor(generation);
     const intentPath = `${stem}.intent.json`;
     outcomePath = `${stem}.outcome.json`;
     if (await recordResolution(intentPath, { ...readback, generation, status: "UNKNOWN" })) break;
