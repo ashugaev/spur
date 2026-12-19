@@ -55,10 +55,9 @@ jobs:
         with:
           node-version: 22
       - uses: actions/setup-go@v6
-        id: go
         with:
           go-version-file: companion/auth-proxy/go.mod
-          cache-dependency-path: companion/auth-proxy/go.sum
+          cache: false
       - name: Check tmux
         run: tmux -V
       - run: pnpm install --frozen-lockfile
@@ -66,8 +65,6 @@ jobs:
       - name: Verify Runtime file selection
         id: selection
         working-directory: v2
-        env:
-          GO_CACHE_HIT: ${{ steps.go.outputs.cache-hit }}
         run: |
           python3 - <<'PY'
           import json
@@ -111,7 +108,7 @@ jobs:
           (evidence / "selected-files.txt").write_text("".join(f"{file}\n" for file in selected))
           metadata = {key: os.environ.get(key) for key in (
               "CANDIDATE_SHA", "SHADOW_MODE", "SHADOW_LANE", "GITHUB_RUN_ID",
-              "GITHUB_RUN_ATTEMPT", "ImageOS", "ImageVersion", "GO_CACHE_HIT",
+              "GITHUB_RUN_ATTEMPT", "ImageOS", "ImageVersion",
           )}
           (evidence / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
           print(f"{lane}: {len(selected)}/{len(all_files)} Runtime files")
