@@ -25964,7 +25964,9 @@ export class SessionService {
   ): Promise<void> {
     await this.withSessionLifecycleLocks([sessionId], async () => {
       const signal = this.detachedOrphanSweepAbort.signal;
-      if (signal.aborted) return;
+      // A function, not `signal.aborted`: dispose() flips it across awaits.
+      const isAborted = (): boolean => signal.aborted;
+      if (isAborted()) return;
       const record = this.readOwnerRecord(sessionId);
       if (
         !record ||
@@ -25981,7 +25983,7 @@ export class SessionService {
       if (!isTerminalSessionStatus(record.status)) {
         if (!record.agentLaunchId) return;
         const presence = await getTmuxSessionPresence(record.tmuxSession, { fresh: true });
-        if (signal.aborted) return;
+        if (isAborted()) return;
         if (presence.diagnostic !== undefined) {
           const key = `${sessionId}:tmux_presence`;
           if (!this.detachedOrphanLogged.has(key)) {
