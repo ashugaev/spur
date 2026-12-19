@@ -1599,6 +1599,7 @@ type SessionServiceInternals = {
   admissionReservations: Map<symbol, string>;
   foregroundSpawnReceipts: Map<symbol, unknown>;
   reopensInFlight: Map<string, unknown>;
+  launchesInFlight: Set<string>;
   deliveryRuns: Map<string, Promise<void>>;
   runDeliveryLoop(sessionId: string): Promise<void>;
   tokenBudgetActivationError(session: SessionRecord): string | undefined;

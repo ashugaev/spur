@@ -90340,7 +90340,7 @@ describe("SessionService", () => {
         }
       });
 
-      it.each(["running", "stopped", "errored", "paused", "absent"] as const)(
+      it.each(["running", "errored", "paused", "absent"] as const)(
         "periodic sweep spares non-terminal and unknown owners (%s)",
         async (status) => {
           const sessions = createSessionStore();
@@ -90360,6 +90360,144 @@ describe("SessionService", () => {
           }
         },
       );
+
+      describe("pane-dead stopped owners", () => {
+        const LAUNCH = "launch-1";
+        const stopped = (
+          status: SessionRecord["status"] = "stopped",
+          stopReason: SessionRecord["stopReason"] = "manual_pause",
+        ) => ({ ...record("api-1", status), stopReason, agentLaunchId: LAUNCH });
+        const gone = { present: false, unresponsive: false };
+        let sessions: ReturnType<typeof createSessionStore>;
+        const setup = async (rec: SessionRecord) => {
+          sessions = createSessionStore();
+          sessions.set("api-1", rec);
+          owners("api-1");
+          terminateDetachedSessionProcessesMock.mockResolvedValue({ status: "clear", matched: 2 });
+          return createDisposedSessionService();
+        };
+        const presenceCalls = () => getTmuxSessionPresenceMock.mock.calls;
+
+        it.each<[SessionRecord["status"], SessionRecord["stopReason"]]>([
+          ["stopped", "manual_pause"],
+          ["stopped", "stale_timeout"],
+          ["stopped", "memory_shed"],
+          ["stopped", "runtime_lost"],
+          ["budget_limited", "token_budget"],
+        ])("reaps %s/%s owner with exact launch id when tmux is absent", async (status, reason) => {
+          const service = await setup(stopped(status, reason));
+          getTmuxSessionPresenceMock.mockResolvedValue(gone);
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(terminateDetachedSessionProcessesMock).toHaveBeenCalledExactlyOnceWith(
+              {
+                sessionId: "api-1",
+                sessionToolDir: toolDir("api-1"),
+                tmuxServerPid: 4844,
+                agentLaunchId: LAUNCH,
+              },
+              { signal: expect.any(AbortSignal) },
+            );
+            expect(presenceCalls()).toEqual([["api-1", { fresh: true }]]);
+            expect(sweepEvents("session.agent_process.detached_reaped")).toHaveLength(1);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner whose tmux session is still present", async () => {
+          const service = await setup(stopped());
+          getTmuxSessionPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            expect(sweepEvents("session.agent_process.capture_unavailable")).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner on tmux diagnostic and logs once across sweeps", async () => {
+          const service = await setup(stopped());
+          getTmuxSessionPresenceMock.mockResolvedValue({ ...gone, diagnostic: "x" });
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            const unknown = sweepEvents("session.agent_process.capture_unavailable").filter(
+              ([, entry]) => entry.details?.["cause"] === "tmux_presence_unknown",
+            );
+            expect(unknown).toHaveLength(1);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner without a launch id and skips the tmux probe", async () => {
+          const { agentLaunchId: _omit, ...noLaunch } = stopped();
+          const service = await setup(noLaunch);
+          getTmuxSessionPresenceMock.mockResolvedValue(gone);
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            expect(presenceCalls()).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner with a launch in flight before the sweep", async () => {
+          const service = await setup(stopped());
+          getTmuxSessionPresenceMock.mockResolvedValue(gone);
+          sessionServiceInternals(service).launchesInFlight.add("api-1");
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            expect(presenceCalls()).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it.each(["launch", "updatedAt", "agentLaunchId"] as const)(
+          "spares stopped owner when %s changes during the tmux probe",
+          async (change) => {
+            const service = await setup(stopped());
+            getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+              if (change === "launch") {
+                sessionServiceInternals(service).launchesInFlight.add("api-1");
+              } else {
+                sessions.set("api-1", {
+                  ...stopped(),
+                  ...(change === "updatedAt"
+                    ? { updatedAt: "2026-03-18T10:09:00.000Z" }
+                    : { agentLaunchId: "launch-2" }),
+                });
+              }
+              return gone;
+            });
+            try {
+              await sweeper(service).sweepDetachedOrphans("tick");
+              expect(swept()).toEqual([]);
+            } finally {
+              service.dispose();
+            }
+          },
+        );
+
+        it("keeps any-nonempty matching for completed owners", async () => {
+          const service = await setup({ ...record("api-1", "completed"), agentLaunchId: LAUNCH });
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(terminateDetachedSessionProcessesMock.mock.calls[0]?.[0]).not.toHaveProperty(
+              "agentLaunchId",
+            );
+            expect(presenceCalls()).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+      });
 
       it.each(["live", "archived"] as const)(
         "periodic sweep skips unreadable %s record and continues",
