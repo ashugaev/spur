@@ -1,9 +1,16 @@
-import { act, render } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { tagCatalogQueryKey } from "@/hooks/useTagCatalog";
 import type * as BackendConnectionModule from "@/lib/backend-connection-context";
+import type {
+  ProjectInfo,
+  SpurSessionView,
+  SpurSessionsResponse,
+  SpurTagDefinition,
+} from "@/lib/types";
 
 vi.mock("next/font/google", () => ({
   JetBrains_Mono: () => ({ variable: "--font-jetbrains-mono" }),
@@ -22,6 +29,24 @@ vi.mock("@/lib/backend-connection-context", async (importOriginal) => ({
 
 const BASE_MS = 5_000;
 const TAGS = [{ name: "bug", description: "A defect", color: "hsl(0 62% 64%)" }];
+const ROW: SpurSessionView = {
+  id: "hidden-one",
+  project: "api",
+  agent: "claude",
+  prompt: "Hidden task",
+  branch: "feature/test",
+  worktree: true,
+  tmuxSession: "hidden-one",
+  status: "running",
+  state: "working",
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+  lastActivityAt: "2026-01-01",
+  runtimeAlive: true,
+  workspaceExists: true,
+  worktreePath: "/tmp/hidden-one",
+  lifecycle: { instanceId: "epoch-one", revision: 0, operation: null },
+};
 
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
@@ -39,8 +64,13 @@ describe("Dashboard sessions poll", () => {
   let sessionsOk: boolean;
   let sessionsReadMs: number;
   let sessionsCalls: number[];
+  let statusCalls: number[];
+  let rows: SpurSessionView[];
+  let projects: ProjectInfo[];
+  let lifecycleInstanceId: string;
   let tagsOk: boolean;
   let tagsCalls: number;
+  let tags: SpurTagDefinition[];
   let t0: number;
 
   beforeEach(() => {
@@ -53,29 +83,33 @@ describe("Dashboard sessions poll", () => {
     sessionsOk = true;
     sessionsReadMs = 0;
     sessionsCalls = [];
+    statusCalls = [];
+    rows = [];
+    projects = [];
+    lifecycleInstanceId = "epoch-one";
     tagsOk = true;
     tagsCalls = 0;
+    tags = TAGS;
     t0 = Date.now();
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : (input as Request).url;
-      if (url === "/api/sessions") {
-        sessionsCalls.push(Date.now() - t0);
+      if (url === "/api/sessions" || url === "/api/sessions?view=status") {
+        (url === "/api/sessions" ? sessionsCalls : statusCalls).push(Date.now() - t0);
         if (sessionsReadMs > 0) await new Promise((resolve) => setTimeout(resolve, sessionsReadMs));
         if (!sessionsOk) return new Response("{}", { status: 500 });
         return new Response(
           JSON.stringify({
-            sessions: [],
-            projects: [],
-            backlog: [],
+            sessions: rows,
+            ...(url === "/api/sessions" ? { projects, backlog: [] } : {}),
             daemonAlive: true,
-            lifecycleInstanceId: "epoch-one",
+            lifecycleInstanceId,
           }),
         );
       }
       if (url === "/api/tags") {
         tagsCalls += 1;
         if (!tagsOk) return new Response("{}", { status: 503 });
-        return new Response(JSON.stringify({ tags: TAGS }));
+        return new Response(JSON.stringify({ tags }));
       }
       if (url.startsWith("/api/runtime/")) return new Response('{"available":false}');
       return new Response("{}");
@@ -107,7 +141,20 @@ describe("Dashboard sessions poll", () => {
     );
   }
 
-  it("sends no sessions request while hidden and one immediately on visible", async () => {
+  it("renders the Dashboard on the server without a document", () => {
+    const client = new QueryClient();
+    vi.stubGlobal("window", undefined);
+    vi.stubGlobal("document", undefined);
+    try {
+      expect(renderToString(tree(client))).toContain('aria-label="Loading dashboard"');
+      expect(sessionsCalls).toHaveLength(0);
+      expect(statusCalls).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads only lightweight status while hidden and catches up once on visible", async () => {
     const view = mount();
     await advance(0);
     expect(sessionsCalls).toHaveLength(1);
@@ -115,9 +162,15 @@ describe("Dashboard sessions poll", () => {
     act(() => setVisibility("hidden"));
     await advance(60_000);
     expect(sessionsCalls).toHaveLength(1);
+    expect(statusCalls.length).toBeGreaterThan(0);
+    const hiddenCount = statusCalls.length;
+    await advance(29_999);
+    expect(statusCalls.length).toBeLessThanOrEqual(hiddenCount + 1);
 
     await act(async () => {
       setVisibility("visible");
+      window.dispatchEvent(new Event("pageshow"));
+      window.dispatchEvent(new Event("online"));
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(sessionsCalls).toHaveLength(2);
@@ -150,6 +203,58 @@ describe("Dashboard sessions poll", () => {
     view.unmount();
   });
 
+  it("updates hidden board rows and retains catalogs only within the same daemon instance", async () => {
+    rows = [ROW];
+    projects = [{ id: "api", name: "API", configured: true, prefix: "api", path: "/tmp/api" }];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(tree(client));
+    await advance(0);
+    expect(screen.getByText("Hidden task")).toBeInTheDocument();
+    const before = client.getQueryData<SpurSessionsResponse>(["sessions"]);
+    act(() => setVisibility("hidden"));
+    rows = [
+      {
+        ...ROW,
+        state: "needs_input",
+        hasUnseenAttention: true,
+        slots: { title: "Hidden attention", links: [] },
+      },
+    ];
+    await advance(30_000);
+    expect(screen.getByText("Hidden attention")).toBeInTheDocument();
+    const after = client.getQueryData<SpurSessionsResponse>(["sessions"]);
+    expect(after?.sessions[0]).toMatchObject({ state: "needs_input", hasUnseenAttention: true });
+    expect(after?.projects).toBe(before?.projects);
+    expect(after?.backlog).toBe(before?.backlog);
+
+    lifecycleInstanceId = "epoch-two";
+    rows = [
+      {
+        ...ROW,
+        lifecycle: { instanceId: lifecycleInstanceId, revision: 0, operation: null },
+        slots: { title: "Replacement session", links: [] },
+      },
+    ];
+    await advance(30_000);
+    expect(screen.getByText("Replacement session")).toBeInTheDocument();
+    const replacement = client.getQueryData<SpurSessionsResponse>(["sessions"]);
+    expect(replacement?.lifecycleInstanceId).toBe("epoch-two");
+    expect(replacement?.projects).toBeUndefined();
+    expect(replacement?.backlog).toBeUndefined();
+    expect(sessionsCalls).toHaveLength(1);
+
+    projects = [];
+    act(() => setVisibility("visible"));
+    await advance(0);
+    expect(client.getQueryData<SpurSessionsResponse>(["sessions"])).toMatchObject({
+      lifecycleInstanceId: "epoch-two",
+      projects: [],
+      backlog: [],
+    });
+    expect(sessionsCalls).toHaveLength(2);
+    view.unmount();
+  });
+
   it("spaces the next poll by a slow read's duration", async () => {
     sessionsReadMs = 20_000;
     const view = mount();
@@ -163,7 +268,7 @@ describe("Dashboard sessions poll", () => {
     view.unmount();
   });
 
-  it("does not refetch on focus while polls are failing", async () => {
+  it("catches up on visible even while polls are failing", async () => {
     sessionsOk = false;
     const view = mount();
     await advance(100);
@@ -176,7 +281,7 @@ describe("Dashboard sessions poll", () => {
       setVisibility("visible");
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(sessionsCalls).toHaveLength(afterFailure);
+    expect(sessionsCalls).toHaveLength(afterFailure + 1);
     view.unmount();
   });
 
@@ -246,6 +351,34 @@ describe("Dashboard sessions poll", () => {
     expect(tagsCalls).toBe(5);
     await advance(120_000);
     expect(tagsCalls).toBe(5);
+    view.unmount();
+  });
+
+  it("defers a hidden backend recovery tag refresh until the board becomes visible", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
+    });
+    const view = render(tree(client));
+    await advance(0);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(TAGS);
+    expect(tagsCalls).toBe(1);
+
+    act(() => setVisibility("hidden"));
+    backend.phase = "disconnected";
+    view.rerender(tree(client));
+    tags = [{ name: "fresh", description: "Updated catalog", color: "hsl(100 62% 64%)" }];
+    backend.phase = "connected";
+    view.rerender(tree(client));
+    await advance(0);
+    expect(tagsCalls).toBe(1);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(TAGS);
+
+    await act(async () => {
+      setVisibility("visible");
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(tagsCalls).toBe(2);
+    expect(client.getQueryData(tagCatalogQueryKey)).toEqual(tags);
     view.unmount();
   });
 });
