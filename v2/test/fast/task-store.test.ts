@@ -53,6 +53,21 @@ it("scopes reads, updates and duplicate creates to the project", async () => {
   expect(store.get("A", "shared")).toEqual(seed);
 });
 
+it("preserves embedded NULs in project IDs, task IDs and titles", async () => {
+  const store = openStore(await createTempDir("spur-task-store-"));
+  const projectId = "A\0suffix";
+  const id = "shared\0suffix";
+  const task = { projectId, id, revision: 1, title: "Seed\0🐱" };
+  expect(store.create(projectId, id, task.title)).toEqual({ status: "ok", task });
+  expect(store.get(projectId, id)).toEqual(task);
+  expect(store.get("A", id)).toBeNull();
+  expect(store.get(projectId, "shared")).toBeNull();
+
+  const edited = { ...task, revision: 2, title: "Edited\0🐱" };
+  expect(store.update(projectId, id, 1, edited.title)).toEqual({ status: "ok", task: edited });
+  expect(store.get(projectId, id)).toEqual(edited);
+});
+
 it("rejects a stale revision from a second TaskStore connection", async () => {
   const directory = await createTempDir("spur-task-store-");
   const first = openStore(directory);
