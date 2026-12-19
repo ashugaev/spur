@@ -24,6 +24,9 @@ interface UseAnchoredMenuOptions {
   // button's left edge (default), "end" lines the menu's right edge up with
   // the button's right edge. Both clamp within the viewport.
   align?: "start" | "end";
+  // Position against another rect while the trigger keeps focus/close ownership.
+  getAnchorRect?: (button: HTMLButtonElement) => DOMRect;
+  closeOnEscape?: boolean;
 }
 
 // A fixed-position dropdown anchored to a trigger button: closes on outside
@@ -36,6 +39,8 @@ export function useAnchoredMenu({
   contentDeps,
   preferredSide = "above",
   align = "start",
+  getAnchorRect,
+  closeOnEscape = true,
 }: UseAnchoredMenuOptions): AnchoredMenu {
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -51,7 +56,9 @@ export function useAnchoredMenu({
       onCloseRef.current();
     };
     const onEscape = (event: KeyboardEvent) => {
-      if (open && event.key === "Escape") onCloseRef.current();
+      if (open && closeOnEscape && !event.defaultPrevented && event.key === "Escape") {
+        onCloseRef.current();
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onEscape);
@@ -59,7 +66,7 @@ export function useAnchoredMenu({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onEscape);
     };
-  }, [open]);
+  }, [closeOnEscape, open]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -71,19 +78,19 @@ export function useAnchoredMenu({
       const menu = menuRef.current;
       if (!button || !menu) return;
       const margin = 8;
-      const buttonRect = button.getBoundingClientRect();
+      const anchorRect = getAnchorRect ? getAnchorRect(button) : button.getBoundingClientRect();
       const menuRect = menu.getBoundingClientRect();
       const width = Math.min(
         Math.max(menuRect.width, Math.min(menu.scrollWidth, window.innerWidth - margin * 2)),
         window.innerWidth - margin * 2,
       );
-      const preferredLeft = align === "end" ? buttonRect.right - width : buttonRect.left;
+      const preferredLeft = align === "end" ? anchorRect.right - width : anchorRect.left;
       const left = Math.min(
         Math.max(margin, preferredLeft),
         Math.max(margin, window.innerWidth - width - margin),
       );
-      const aboveTop = buttonRect.top - menuRect.height - margin;
-      const belowTop = buttonRect.bottom + margin;
+      const aboveTop = anchorRect.top - menuRect.height - margin;
+      const belowTop = anchorRect.bottom + margin;
       const fitsAbove = aboveTop >= margin;
       const fitsBelow = belowTop + menuRect.height <= window.innerHeight - margin;
       const clampedFallback = Math.max(
@@ -105,7 +112,7 @@ export function useAnchoredMenu({
       window.removeEventListener("resize", updateMenuPosition);
       window.removeEventListener("scroll", updateMenuPosition, true);
     };
-  }, [open, preferredSide, align, ...contentDeps]);
+  }, [open, preferredSide, align, getAnchorRect, ...contentDeps]);
 
   return { containerRef, buttonRef, menuRef, menuStyle };
 }

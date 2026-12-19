@@ -117,6 +117,7 @@ interface SpawnModalProps {
   error?: {
     message: string;
     onDismiss: () => void;
+    dismissInk?: "primary";
     /** Retry past the error, e.g. "Create anyway" on a usage-limit refusal. */
     action?: { label: string; onClick: () => void; busy: boolean };
   };
@@ -489,6 +490,9 @@ export function SpawnModal({
             ) : null}
             <IconCloseButton
               disabled={submitting}
+              idleTextClass={
+                error.dismissInk === "primary" ? "text-[var(--color-text-primary)]" : undefined
+              }
               label="Dismiss spawn error"
               onClick={error.onDismiss}
             />

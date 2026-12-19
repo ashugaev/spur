@@ -461,7 +461,7 @@ test.describe("Session switch account", () => {
     });
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("button", { name: "Agent actions" }).click();
     await page.getByRole("menuitem", { name: "Switch account" }).click();
     const dialog = page.getByRole("dialog", { name: "Switch Claude account" });
     const group = dialog.getByRole("radiogroup", { name: "Switch Claude account" });

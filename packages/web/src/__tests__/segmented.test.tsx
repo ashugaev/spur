@@ -135,4 +135,35 @@ describe("Segmented", () => {
     expect(screen.getByRole("radio", { name: "Auto" }).className).toContain("py-2.5");
     expect(screen.getByRole("radio", { name: "Auto" }).className).toContain("text-meta");
   });
+
+  it("associates persistent session panels independently and preserves roving activation", () => {
+    const onChange = vi.fn();
+    render(
+      <Segmented
+        idPrefix="agent-view"
+        separatePanels
+        label="Session view"
+        role="tab"
+        size="session"
+        value="chat"
+        onChange={onChange}
+        options={[
+          { value: "terminal", label: "Terminal" },
+          { value: "chat", label: "Chat" },
+          { value: "widgets", label: "Widgets", count: 0 },
+          { value: "artifacts", label: "Artifacts", count: 0 },
+        ]}
+      />,
+    );
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.map((tab) => tab.getAttribute("aria-controls"))).toEqual(
+      ["terminal", "chat", "widgets", "artifacts"].map((value) =>
+        segmentedPanelId("agent-view", value),
+      ),
+    );
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([-1, 0, -1, -1]);
+    fireEvent.keyDown(tabs[1], { key: "ArrowRight" });
+    expect(onChange).toHaveBeenCalledWith("widgets");
+    expect(tabs[2]).toHaveFocus();
+  });
 });

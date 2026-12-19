@@ -4674,9 +4674,12 @@ test.describe("D7d: Sessions list cache on revisit", () => {
       page.waitForURL((url) => url.pathname === `/sessions/${session.id}`),
       page.getByRole("link", { name: session.prompt }).first().click(),
     ]);
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    const dashboardLink = page
+      .getByRole("navigation", { name: "Breadcrumb" })
+      .getByRole("link", { name: session.project, exact: true });
+    await expect(dashboardLink).toBeVisible();
 
-    await Promise.all([page.waitForURL("/"), page.getByRole("link", { name: /back/i }).click()]);
+    await Promise.all([page.waitForURL("/"), dashboardLink.click()]);
 
     await expect(page.getByRole("status", { name: "Loading dashboard" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: session.prompt })).toBeVisible();

@@ -12,6 +12,7 @@ import type { ConversationMessage, TranscriptEntry } from "@/lib/types";
 const SCROLL_EDGE_THRESHOLD_PX = 64;
 
 export interface ConversationViewProps {
+  visible?: boolean;
   entries: TranscriptEntry[];
   messages: ConversationMessage[];
   durationMs: number;
@@ -263,6 +264,7 @@ function ConversationEntryRow({
 }
 
 export function ConversationView({
+  visible = true,
   entries,
   messages,
   durationMs,
@@ -303,6 +305,7 @@ export function ConversationView({
   };
 
   const handleScroll = () => {
+    if (!visible) return;
     const el = scrollRef.current;
     if (!el) return;
     if (el.scrollTop < SCROLL_EDGE_THRESHOLD_PX && hasMore === true && !isLoadingOlder) {
@@ -322,13 +325,13 @@ export function ConversationView({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const anchor = pendingScrollAnchorRef.current;
-    if (!el || anchor === null) return;
+    if (!visible || !el || anchor === null) return;
     pendingScrollAnchorRef.current = null;
     el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
-  }, [startIndex]);
+  }, [startIndex, visible]);
 
   useEffect(() => {
-    if (hasOlderLoaded) return;
+    if (!visible || hasOlderLoaded) return;
     const last = items[items.length - 1];
     const tailKey = isWorking
       ? `pending:${last ? entryTailKey(last) : "none"}`
@@ -346,7 +349,7 @@ export function ConversationView({
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [items, isWorking, hasOlderLoaded]);
+  }, [items, isWorking, hasOlderLoaded, visible]);
 
   if (items.length === 0 && !isWorking) {
     return null;

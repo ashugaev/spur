@@ -5,6 +5,10 @@ import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { errorMessage, readApiErrorMessage } from "@/lib/json-payload";
 import { toDashboardSession, type DashboardSession, type SpurSessionView } from "@/lib/types";
 import { Spinner } from "@/components/icons/Spinner";
+import { FOCUS_RING_CLASS } from "@/design/classes";
+import { cn } from "@/lib/cn";
+import { formatClockTime } from "@/lib/format";
+import styles from "./SessionHeader.module.css";
 import {
   formatIntervalDuration,
   formatWakeCountdown,
@@ -38,14 +42,6 @@ function canWakeNow(session: DashboardSession): boolean {
   );
 }
 
-function wakeTriggerLabel(summaries: WakeSummary[]): string {
-  if (summaries.length === 1) {
-    const summary = summaries[0];
-    return summary.label.toLowerCase();
-  }
-  return `${summaries.length} wakes`;
-}
-
 function wakeAriaLabel(summaries: WakeSummary[]): string {
   if (summaries.length === 1) {
     const summary = summaries[0];
@@ -62,6 +58,7 @@ interface WakeControlsProps {
   onRefresh: () => Promise<void>;
   showSuccessToast: (message: string) => number;
   showErrorToast: (message: string) => number;
+  inputFieldEdges?: boolean;
 }
 
 export function WakeControls({
@@ -70,6 +67,7 @@ export function WakeControls({
   onRefresh,
   showSuccessToast,
   showErrorToast,
+  inputFieldEdges = false,
 }: WakeControlsProps) {
   const summaries = useMemo(() => getWakeSummaries(session), [session]);
   const [open, setOpen] = useState(false);
@@ -115,6 +113,8 @@ export function WakeControls({
 
   const primarySummary = summaries[0];
   const countdown = formatWakeCountdown(primarySummary.dueAt, nowMs);
+  const wakeTime = formatClockTime(primarySummary.dueAt);
+  const headerWakeDescription = `${primarySummary.label} · ${wakeTime} · ${countdown}${summaries.length > 1 ? ` · +${summaries.length - 1}` : ""}`;
   const wakeNowAllowed = canWakeNow(session);
 
   async function saveMessage(target: WakeTarget) {
@@ -241,7 +241,12 @@ export function WakeControls({
                 Message
                 <textarea
                   aria-label={`${summary.label} message`}
-                  className="mt-1 block w-full min-h-[4.5rem] resize-y border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]"
+                  className={cn(
+                    "mt-1 block w-full min-h-[4.5rem] resize-y border bg-[var(--color-bg-base)] px-2 py-1.5 text-[var(--color-text-primary)]",
+                    inputFieldEdges
+                      ? "border-[var(--color-input-border)]"
+                      : "border-[var(--color-border-default)]",
+                  )}
                   disabled={rowBusy}
                   onChange={(event) => {
                     const value = event.target.value;
@@ -297,24 +302,27 @@ export function WakeControls({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={wakeAriaLabel(summaries)}
-        className="inline-flex items-center gap-1.5 border border-[var(--color-border-default)] px-2 py-0.5 text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)]"
+        aria-description={headerWakeDescription}
+        className={cn(
+          "inline-flex items-center gap-1 whitespace-nowrap text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] max-sm:size-11 max-sm:justify-center",
+          styles.wakeTarget,
+          FOCUS_RING_CLASS,
+        )}
         onClick={() => setOpen((value) => !value)}
         ref={buttonRef}
+        title={headerWakeDescription}
         type="button"
       >
         <WakeIcon recurring={summaries.some((summary) => summary.kind !== "one-shot")} />
-        <span>{wakeTriggerLabel(summaries)}</span>
-        <span className="font-mono text-[var(--color-text-primary)]">{countdown}</span>
-        {primarySummary.intervalMs ? (
-          <span className="font-mono text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
-            every {formatIntervalDuration(primarySummary.intervalMs)}
-          </span>
-        ) : null}
-        {primarySummary.dailyAt ? (
-          <span className="font-mono text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
-            daily {primarySummary.dailyAt.join(", ")}
-          </span>
-        ) : null}
+        <span className={styles.wakeTime}>
+          {countdown === "due now" ? countdown : wakeTime}
+          {countdown !== "due now" ? (
+            <span className={styles.wakeCountdown}> · {countdown}</span>
+          ) : null}
+          {summaries.length > 1 ? (
+            <span className={styles.wakeCountdown}> +{summaries.length - 1}</span>
+          ) : null}
+        </span>
       </button>
       {popover}
     </div>

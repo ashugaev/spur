@@ -152,8 +152,8 @@ describe("spawn usage-limit override", () => {
         <SessionDetail sessionId="api-a1" />
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "More session actions" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Desk agent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Desk actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Spawn agent" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Desk agent prompt" }), {
       target: { value: "Help" },
     });
@@ -178,8 +178,8 @@ describe("spawn usage-limit override", () => {
         <SessionDetail sessionId="api-a1" />
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "More session actions" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Desk agent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Desk actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Spawn agent" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Desk agent prompt" }), {
       target: { value: "Help" },
     });
