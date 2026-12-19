@@ -25698,7 +25698,7 @@ export class SessionService {
   // "absent". Never throws; survivors and unreadable inputs are logged only.
   private async terminateDetachedSessionProcesses(
     session: Pick<SessionRecord, "id">,
-    options?: { onlyOnTransition: true; signal: AbortSignal },
+    options?: { onlyOnTransition: true; signal: AbortSignal; agentLaunchId?: string },
   ): Promise<DetachedSweepOutcome | null> {
     // The periodic sweep retries every tick: a failure repeats its event only
     // after the owner has been clear in between.
@@ -25726,6 +25726,7 @@ export class SessionService {
       sessionId: session.id,
       sessionToolDir: slotToolDir(this.config.dataDir, session.id),
       tmuxServerPid: tmuxServer.status === "running" ? tmuxServer.pid : null,
+      ...(options?.agentLaunchId === undefined ? {} : { agentLaunchId: options.agentLaunchId }),
     };
     const outcome = options
       ? await terminateDetachedSessionProcesses(input, { signal: options.signal })
@@ -25896,10 +25897,17 @@ export class SessionService {
     }
   }
 
+  // Stopped and budget_limited records come from stop paths that kill or lose
+  // the pane; they are reaped only once tmux proves the session absent.
+  private isDetachedSweepCandidate(status: SessionRecord["status"]): boolean {
+    return isTerminalSessionStatus(status) || status === "stopped" || status === "budget_limited";
+  }
+
   // Boot + periodic reap of detached launch processes whose owner session is
   // completed or killed (teardown sweep missed them: pre-upgrade leak, or the
-  // one-shot sweep saw an unreadable process table). Absent, unreadable and
-  // non-terminal owners are never touched.
+  // one-shot sweep saw an unreadable process table), or stopped/budget_limited
+  // with its tmux session gone (setsid children outlive the pane kill). Absent,
+  // unreadable, live and other owners are never touched.
   private async sweepDetachedOrphans(context: "boot" | "tick"): Promise<void> {
     if (this.detachedOrphanSweepRunning || this.isDeliveryStopped()) return;
     this.detachedOrphanSweepRunning = true;
@@ -25923,7 +25931,7 @@ export class SessionService {
         if (
           !prefilter ||
           prefilter === "unreadable" ||
-          !isTerminalSessionStatus(prefilter.status)
+          !this.isDetachedSweepCandidate(prefilter.status)
         ) {
           continue;
         }
@@ -25956,21 +25964,55 @@ export class SessionService {
   ): Promise<void> {
     await this.withSessionLifecycleLocks([sessionId], async () => {
       const signal = this.detachedOrphanSweepAbort.signal;
-      if (signal.aborted) return;
+      // A function, not `signal.aborted`: dispose() flips it across awaits.
+      const isAborted = (): boolean => signal.aborted;
+      if (isAborted()) return;
       const record = this.readOwnerRecord(sessionId);
       if (
         !record ||
         record === "unreadable" ||
-        !isTerminalSessionStatus(record.status) ||
+        !this.isDetachedSweepCandidate(record.status) ||
         this.reopensInFlight.has(sessionId) ||
         this.isInRestoreWarmup(sessionId) ||
+        this.launchesInFlight.has(sessionId) ||
         process.env.SPUR_SESSION === sessionId
       ) {
         return;
       }
+      let agentLaunchId: string | undefined;
+      if (!isTerminalSessionStatus(record.status)) {
+        if (!record.agentLaunchId) return;
+        const presence = await getTmuxSessionPresence(record.tmuxSession, { fresh: true });
+        if (isAborted()) return;
+        if (presence.diagnostic !== undefined) {
+          const key = `${sessionId}:tmux_presence`;
+          if (!this.detachedOrphanLogged.has(key)) {
+            this.detachedOrphanLogged.add(key);
+            this.logEvent("session.agent_process.capture_unavailable", {
+              level: "warn",
+              sessionId,
+              message: `Session ${sessionId}: tmux presence unknown; skipped detached orphan sweep`,
+              details: { reason: "detached_orphan_sweep", cause: "tmux_presence_unknown" },
+            });
+          }
+          return;
+        }
+        if (presence.present) return;
+        const fresh = this.readOwnerRecord(sessionId);
+        if (
+          !fresh ||
+          fresh === "unreadable" ||
+          !this.lifecycleStampMatches(fresh, this.lifecycleStamp(record)) ||
+          fresh.agentLaunchId !== record.agentLaunchId ||
+          this.launchesInFlight.has(sessionId)
+        ) {
+          return;
+        }
+        agentLaunchId = record.agentLaunchId;
+      }
       const outcome = await this.terminateDetachedSessionProcesses(
         { id: sessionId },
-        { onlyOnTransition: true, signal },
+        { onlyOnTransition: true, signal, ...(agentLaunchId ? { agentLaunchId } : {}) },
       );
       if (this.isDeliveryStopped()) return;
       if (outcome?.status === "clear" && outcome.matched > 0) {
