@@ -1155,6 +1155,7 @@ export async function startServer(
           service.prepareSourceMessage(sessionId, request),
         answerRequest: (sessionId, answer) => service.answerRequest(sessionId, answer),
         workbench: createSourceWorkbench(service),
+        queueStoppedTelegramText: nextTriggers.queueStoppedTelegramText,
         telegramConversations: {
           ensureTopic: (sessionId, origin) => service.ensureTelegramTopic(sessionId, origin),
           unwatch: (sessionId, origin) => service.unwatchTelegramTopic(sessionId, origin),

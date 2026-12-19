@@ -24,6 +24,8 @@ import type {
   SourceSessionListItem,
   SourceWorkbench,
   SourceStartDeps,
+  StoppedTelegramText,
+  StoppedTelegramTextAdmission,
 } from "./types.js";
 
 interface StartConfiguredSourcesDeps {
@@ -38,6 +40,11 @@ interface StartConfiguredSourcesDeps {
   listProjects?(): Promise<SourceProjectListItem[]>;
   workbench?: SourceWorkbench;
   telegramConversations?: SourceStartDeps["telegramConversations"];
+  queueStoppedTelegramText?(
+    projectId: string,
+    sourceId: string,
+    message: StoppedTelegramText,
+  ): Promise<StoppedTelegramTextAdmission>;
 }
 
 /**
@@ -134,6 +141,7 @@ export async function startConfiguredSources(
         if (source.type === "cron" && source.enabled === false) continue;
         const module = SOURCE_MODULES[source.type] as SourceModule;
         const abortController = new AbortController();
+        const queueStoppedTelegramText = deps.queueStoppedTelegramText;
         const handle = await module.start({
           sourceId,
           projectId,
@@ -145,6 +153,12 @@ export async function startConfiguredSources(
           ...(deps.workbench ? { workbench: deps.workbench } : {}),
           ...(deps.telegramConversations
             ? { telegramConversations: deps.telegramConversations }
+            : {}),
+          ...(source.type === "telegram" && queueStoppedTelegramText
+            ? {
+                queueStoppedTelegramText: (message: StoppedTelegramText) =>
+                  queueStoppedTelegramText(projectId, sourceId, message),
+              }
             : {}),
           ...(deps.spawnSession ? { spawnSession: deps.spawnSession } : {}),
           ...(deps.prepareSessionMessage

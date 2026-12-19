@@ -899,6 +899,11 @@ export interface PersistedPendingBatch {
   admissionCapDenials?: number | undefined;
   /** Session hold (`submitUnconfirmedAt`) this batch already logged a suppression for. */
   suppressedHoldAt?: string;
+  stoppedTelegramText?: {
+    updateId: number;
+    agentSessionId: string | null;
+    attempt?: { launchId: string; digest: string; length: number };
+  };
 }
 
 export interface SendBatchRetryEntry {
