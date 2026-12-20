@@ -23561,7 +23561,14 @@ describe("SessionService", () => {
                   { message: "retire the consent", wakeIfStopped: true },
                   { human: true },
                 ),
-              ).rejects.toThrow("cannot accept a cold prompt");
+              ).rejects.toThrow("Answer the pending interface consent before queueing a message");
+              await expect(
+                service.sendFromRequest(
+                  record.id,
+                  { message: "ordinary live Queue", queue: true },
+                  { human: true },
+                ),
+              ).rejects.toMatchObject({ statusCode: 409 });
               expect(sessions.get(record.id)?.taskStatus?.consentChallenge).toBe(challenge);
               expect(
                 await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id),
@@ -23651,6 +23658,129 @@ describe("SessionService", () => {
           releaseAck();
           await restoration.catch(() => {});
           service.dispose();
+        }
+      },
+    );
+
+    it.each(["memory", "consent", "ordinary queue"])(
+      "rechecks a late hold before retrying an ordinary queued head (%s)",
+      async (hold) => {
+        const ordinary = "ordinary queued head";
+        const cold = "retained cold follower";
+        const mixed = hold !== "ordinary queue";
+        const record = runningSession({
+          agentSessionId: "session-uuid",
+          agentLaunchId: "launch-current",
+          queuedMessages: {
+            messages: mixed ? [ordinary, cold] : [ordinary],
+            awaitingPrompt: false,
+            ...(mixed ? { coldInput: { agentSessionId: "session-uuid", messages: [cold] } } : {}),
+          },
+        });
+        const sessions = createSessionStore();
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        createAgentSubmitAckBindingMock.mockResolvedValue({
+          baseline: restartBaseline,
+          scan: vi.fn(),
+        });
+        agentSubmitAckPacingMock.mockReturnValue({ windowMs: 1, maxResends: 1 });
+        const service = await createDisposedSessionService();
+        sessions.set(record.id, record);
+        const internals = sessionServiceInternals(service);
+        vi.spyOn(
+          service as unknown as { earlySubmitResendAllowed(): Promise<boolean> },
+          "earlySubmitResendAllowed",
+        ).mockResolvedValue(true);
+        let releaseScan!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseScan = resolve;
+        });
+        const waitForAck = vi
+          .spyOn(internals, "waitForSubmitAck")
+          .mockImplementationOnce(async () => {
+            await gate;
+            return { found: false, lastScannedFile: restartBaseline.file };
+          })
+          .mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file });
+        const delivery = internals.tryDeliverQueuedMessage(record.id);
+        try {
+          await waitForRealTime(() => expect(waitForAck).toHaveBeenCalledOnce());
+          expect(typedMessages()).toEqual([ordinary]);
+          const typed = sessions.get(record.id)?.queuedMessageTyped;
+          expect(typed).toMatchObject({ message: ordinary, ackBaseline: restartBaseline });
+          expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
+          if (hold === "consent") {
+            const latest = sessions.get(record.id)!;
+            const { proposeConsent } = await import("../../src/review-interface-consent.js");
+            const consent = proposeConsent(
+              {
+                session: record.id,
+                projectId: record.project,
+                branch: record.branch,
+                baseBranch: "main",
+                repository: "owner/repo",
+                manifest: {
+                  version: 1,
+                  repository: "owner/repo",
+                  baseBranch: "main",
+                  surfaces: [],
+                },
+              },
+              null,
+            );
+            readInterfaceConsentMock.mockReturnValue(consent);
+            sessions.set(record.id, {
+              ...latest,
+              taskStatus: {
+                state: "needs_input",
+                revision: latest.taskStatusRevision ?? 0,
+                agentLaunchId: record.agentLaunchId!,
+                consentChallenge: consent.challenge,
+                updatedAt: latest.updatedAt,
+              },
+            });
+          } else {
+            (service as unknown as { memoryHold: { engaged: boolean } }).memoryHold.engaged = true;
+          }
+          releaseScan();
+          if (!mixed) {
+            await expect(delivery).resolves.toBe(true);
+            expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledOnce();
+            return;
+          }
+          await delivery;
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          expect(sessions.get(record.id)).not.toHaveProperty("queuedMessageTyped");
+          expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+            messages: [ordinary, cold],
+            coldInput: { attempt: typed },
+          });
+        } finally {
+          releaseScan();
+          await delivery.catch(() => {});
+          service.dispose();
+        }
+
+        let confirmed = false;
+        const scan = vi.fn(async () => ({
+          found: confirmed,
+          lastScannedFile: restartBaseline.file,
+        }));
+        resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+        const restarted = await liveService();
+        try {
+          await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(ordinary));
+          expect(typedMessages()).toEqual([ordinary]);
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([ordinary, cold]);
+          (restarted as unknown as { memoryHold: { engaged: boolean } }).memoryHold.engaged = true;
+          confirmed = true;
+          await waitForRealTime(() =>
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([cold]),
+          );
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          expect(typedMessages()).toEqual([ordinary]);
+        } finally {
+          restarted.dispose();
         }
       },
     );

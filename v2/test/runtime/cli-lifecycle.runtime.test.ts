@@ -4849,6 +4849,22 @@ source "$(dirname "$0")/claude-base"
       const beforeAnswer = await captureTmuxPane(spawned.id);
       expect(beforeAnswer).not.toContain("This session was restored");
       expect(beforeAnswer).not.toContain("ack: keep this prompt");
+      if (consent) {
+        const message = "ordinary live queue during consent";
+        const response = await fetch(`http://127.0.0.1:${port}/sessions/${spawned.id}/send`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+          body: JSON.stringify({ message, queue: true }),
+        });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          error: "Answer the pending interface consent before queueing a message.",
+        });
+        const view = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
+        expect(view.request).toEqual(restored.request);
+        expect(view.queuedMessages?.messages).toEqual(messages);
+        expect(await captureTmuxPane(spawned.id)).not.toContain(message);
+      }
       await context.execCli([
         "--config",
         configPath,

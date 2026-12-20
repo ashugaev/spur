@@ -1546,6 +1546,8 @@ test.describe("S2: Actions bar", () => {
   });
 
   test("reviews restored interface consent without flushing the cold queue", async ({ page }) => {
+    const message = "ordinary live queue during consent";
+    const error = "Answer the pending interface consent before queueing a message.";
     const session = makeStoppedSession({
       id: "detail-cold-restore-consent",
       state: "stale",
@@ -1556,6 +1558,7 @@ test.describe("S2: Actions bar", () => {
       },
     });
     const decisions: unknown[] = [];
+    const queued: unknown[] = [];
     await mockSessionDetail(page, session);
     await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
       const { operationId } = route.request().postDataJSON() as { operationId: string };
@@ -1575,6 +1578,10 @@ test.describe("S2: Actions bar", () => {
       session.lifecycle = lifecycleReceipt(operationId, session.id, "restore", "succeeded", 2);
       return route.fulfill({ json: session });
     });
+    await page.route(`**/api/sessions/${session.id}/send`, (route) => {
+      queued.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { error } });
+    });
     await page.route(`**/api/sessions/${session.id}/answer`, (route) => {
       decisions.push(route.request().postDataJSON());
       delete session.request;
@@ -1583,6 +1590,13 @@ test.describe("S2: Actions bar", () => {
     await page.goto(`/sessions/${session.id}`);
     await page.getByRole("button", { name: "Restore", exact: true }).click();
     await expect(page.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
+    const composer = page.getByPlaceholder("Message...");
+    await composer.fill(message);
+    await page.getByRole("button", { name: /^queue$/i }).click();
+    await expect(page.getByRole("alert").filter({ hasText: error })).toBeVisible();
+    expect(queued).toEqual([{ message, queue: true }]);
+    await expect(composer).toHaveValue(message);
+    await expect(page.getByText("Retained prompt")).toBeVisible();
     await page
       .getByRole("region", { name: "Interface consent" })
       .getByRole("button", { name: "Review" })

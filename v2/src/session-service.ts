@@ -21312,8 +21312,7 @@ export class SessionService {
       !workspaceExists(current.worktreePath) ||
       (this.lifecycle.snapshot(sessionId).operation?.phase === "pending" &&
         !this.coldRestoreOwners.has(sessionId)) ||
-      this.isLiveStateRateLimited(current) ||
-      this.isPendingInterfaceConsent(this.currentInterfaceConsent(current))
+      this.isLiveStateRateLimited(current)
     ) {
       throw new SessionEndedError("Session cannot accept a cold prompt. Check its status.");
     }
@@ -21705,6 +21704,11 @@ export class SessionService {
     coldInput = false,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
+    if (this.isPendingInterfaceConsent(this.currentInterfaceConsent(latest))) {
+      throw new QueueDeliveryInFlightError(
+        "Answer the pending interface consent before queueing a message.",
+      );
+    }
     if (wakeClaim && !this.scheduledWakeClaimCurrent(wakeClaim, latest)) {
       throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${base.id}`);
     }
@@ -22866,6 +22870,12 @@ export class SessionService {
         taskRevisionRetired = true;
         return true;
       };
+      const pane: {
+        typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
+        written: boolean;
+        acknowledged: boolean;
+        retryWithheld: boolean;
+      } = { typed: null, written: false, acknowledged: false, retryWithheld: false };
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
           // A submitted final answer needs an acknowledgement, never a blind replay.
@@ -22879,18 +22889,32 @@ export class SessionService {
             return false;
           }
           if (options?.allowDelivery?.() === false) return false;
-          if (!retireTaskRevision(current)) return false;
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (!latest) return false;
+          if (intent.kind === "queued-drain" && latest.queuedMessages?.coldInput) {
+            if (
+              !sameSessionRuntimeOwner(latest, prepared.session) ||
+              latest.agentLaunchId !== prepared.session.agentLaunchId ||
+              latest.queuedMessages.coldInput.agentSessionId !== latest.agentSessionId
+            )
+              return false;
+            let held = true;
+            try {
+              held = this.memoryHold.engaged || this.hasColdInputRequest(latest);
+            } finally {
+              if (held && pane.typed) {
+                pane.retryWithheld = this.retainColdQueueRetry(latest, pane.typed);
+              }
+            }
+            if (held) return false;
+          }
+          if (!retireTaskRevision(latest)) return false;
           options?.observeDelivery?.("input-started");
           await send();
           return true;
         });
       let recovered: SubmitAckTimeoutError | null = null;
       let interrupted = false;
-      const pane: {
-        typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
-        written: boolean;
-        acknowledged: boolean;
-      } = { typed: null, written: false, acknowledged: false };
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
@@ -23013,6 +23037,7 @@ export class SessionService {
           ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
         });
         if (outcome === "stale") {
+          if (pane.retryWithheld) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
         pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
@@ -23134,6 +23159,33 @@ export class SessionService {
       details: { agent: record.agent },
     });
     return { ...record, submitUnconfirmedAt: typed.typedAt, queuedMessageTyped: typed };
+  }
+
+  // This write already reached the pane. A withheld retry must keep the exact
+  // text and baseline under the same acknowledgement fence as cold input.
+  private retainColdQueueRetry(
+    session: SessionRecord,
+    typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
+  ): boolean {
+    const queue = session.queuedMessages;
+    const cold = queue?.coldInput;
+    if (!queue || !cold || cold.attempt || !isDeepStrictEqual(session.queuedMessageTyped, typed))
+      return false;
+    const { queuedMessageTyped: _typed, ...base } = session;
+    writeSession(this.config.dataDir, {
+      ...base,
+      updatedAt: nowIso(),
+      queuedMessages: {
+        messages: [typed.message, ...removeFirstOccurrence(queue.messages, typed.message)],
+        awaitingPrompt: true,
+        coldInput: {
+          ...cold,
+          messages: [typed.message, ...removeFirstOccurrence(cold.messages, typed.message)],
+          attempt: typed,
+        },
+      },
+    });
+    return true;
   }
 
   // Queue head, held for the prompt, on a fresh queue read: the next runner
