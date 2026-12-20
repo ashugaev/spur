@@ -21931,16 +21931,16 @@ export class SessionService {
     previous: SessionRecord,
     updated: SessionRecord,
   ): SessionRecord | null {
-    let priorIntact = false;
+    const readback = { priorIntact: false };
     try {
       const persisted = this.writeQueueWithReadback(updated, (record) => {
-        priorIntact = isDeepStrictEqual(record, previous);
+        readback.priorIntact = isDeepStrictEqual(record, previous);
       });
       this.queuedDeliveryAckedAt.set(persisted.id, Date.now());
       return persisted;
     } catch (error) {
       // Retry only while the original attempt is still on disk.
-      if (priorIntact) return null;
+      if (readback.priorIntact) return null;
       throw new ColdAckSettlementUnknownError("Cold queue acknowledgement could not be confirmed", {
         cause: error,
       });
