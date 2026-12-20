@@ -1012,7 +1012,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_session",
     "GET",
     "/sessions/{sessionId}",
-    "Read complete session state, lifecycle, services and artifacts.",
+    "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
     { response: "SessionView" },
   ),
   operation(
@@ -1262,7 +1262,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. Queued sends return 409 while interface consent awaits a decision.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {

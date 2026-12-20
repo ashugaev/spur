@@ -976,7 +976,16 @@ function normalizeQueuedMessagesState(
             ...(cold.attempt &&
             typeof cold.attempt.message === "string" &&
             typeof cold.attempt.typedAt === "string"
-              ? { attempt: normalizeQueuedMessageTyped(cold.attempt) }
+              ? {
+                  attempt: {
+                    ...normalizeQueuedMessageTyped(cold.attempt),
+                    ...(cold.attempt.openCodeAckMode === "expanded-command" &&
+                    cold.attempt.ackBaseline?.agent === "opencode" &&
+                    cold.attempt.message.trimStart().startsWith("/")
+                      ? { openCodeAckMode: "expanded-command" as const }
+                      : {}),
+                  },
+                }
               : {}),
           },
         }
@@ -1033,8 +1042,7 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
   }));
 }
 
-// A malformed ackBaseline drops alone: the marker then re-queues on restart,
-// the same as an unconfirmed ack.
+// Drop a malformed baseline while retaining the typed marker and its queue scope.
 function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {

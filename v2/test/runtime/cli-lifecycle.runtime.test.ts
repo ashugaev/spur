@@ -4837,6 +4837,11 @@ source "$(dirname "$0")/claude-base"
         agentSessionId: stopped.agentSessionId,
       });
     }
+    const attachment = {
+      name: "queued-fixture.txt",
+      data: Buffer.from("fixture").toString("base64"),
+    };
+    const artifactDir = join(context.dataDir, "session-artifacts", spawned.id);
     if (ask) {
       const restored = await restore;
       expect(restored.request).toMatchObject(
@@ -4851,10 +4856,11 @@ source "$(dirname "$0")/claude-base"
       expect(beforeAnswer).not.toContain("ack: keep this prompt");
       if (consent) {
         const message = "ordinary live queue during consent";
+        const originalArtifacts = await readdir(artifactDir);
         const response = await fetch(`http://127.0.0.1:${port}/sessions/${spawned.id}/send`, {
           method: "POST",
           headers: { "content-type": "application/json", "x-spur-origin": "ui" },
-          body: JSON.stringify({ message, queue: true }),
+          body: JSON.stringify({ message, queue: true, attachments: [attachment] }),
         });
         expect(response.status).toBe(409);
         expect(await response.json()).toEqual({
@@ -4863,6 +4869,7 @@ source "$(dirname "$0")/claude-base"
         const view = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
         expect(view.request).toEqual(restored.request);
         expect(view.queuedMessages?.messages).toEqual(messages);
+        expect((await readdir(artifactDir)).toSorted()).toEqual(originalArtifacts.toSorted());
         expect(await captureTmuxPane(spawned.id)).not.toContain(message);
       }
       await context.execCli([
@@ -4899,6 +4906,20 @@ source "$(dirname "$0")/claude-base"
         !record.queuedMessages?.coldInput &&
         !record.finalQuestionAnswers?.length,
     });
+    if (consent) {
+      await context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify({
+          message: "queue after decision",
+          queue: true,
+          attachments: [attachment],
+        }),
+      });
+      expect(
+        (await readdir(artifactDir)).filter((name) => name.endsWith(attachment.name)),
+      ).toHaveLength(1);
+    }
   });
 
   it("restores a manually stopped session in place without sending a restore prompt", async () => {
@@ -4963,6 +4984,129 @@ source "$(dirname "$0")/claude-base"
   it("restores a codex session through the native resume command", async () => {
     const result = await runRestoreScenario({ agent: "codex", configName: "restore-codex.yaml" });
     expect(result.spawned.agent).toBe("codex");
+  });
+
+  it("blocks attached Queue before the Codex native dialog override during bound consent", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-codex-consent-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    const policy = join(context.rootDir, "consent-policy.json");
+    await writeFile(policy, JSON.stringify({ repositories: ["fixture/consent"] }));
+    context.env["SPUR_REVIEW_APP_CONFIG"] = policy;
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const config = await context.writeConfig(
+      "codex-consent.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(config);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          config,
+          "spawn",
+          "api",
+          "initial task",
+          "--agent",
+          "codex",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    const send = (body: object) =>
+      fetch(`http://127.0.0.1:${port}/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify(body),
+      });
+    const showDialog = await send({ message: "show-fixture-mcp-dialog", queue: false });
+    expect(showDialog.ok).toBe(true);
+    await waitForCleanTodoLedger(context, spawned.id);
+    await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 10_000,
+      accept: (pane) => pane.includes('to run tool "fixture_tool"?'),
+    });
+    const record = readSession(context.dataDir, spawned.id);
+    if (!record?.agentLaunchId) throw new Error("Missing Codex launch ID");
+    await execFileAsync("git", [
+      "-C",
+      record.worktreePath,
+      "remote",
+      "set-url",
+      "origin",
+      "https://github.com/fixture/consent",
+    ]);
+    await context.fetchJson(`/sessions/${spawned.id}/task-status`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-spur-caller-session": spawned.id },
+      body: JSON.stringify({
+        state: "needs_input",
+        revision: record.taskStatusRevision ?? 0,
+        agentLaunchId: record.agentLaunchId,
+        questions: [{ question: "Allow the fixture flag?", options: [], images: [] }],
+        interfaceManifest: {
+          version: 1,
+          repository: "fixture/consent",
+          baseBranch: "main",
+          surfaces: [
+            {
+              kind: "CLI",
+              id: "run",
+              before: ["No flags"],
+              after: ["Accept flag"],
+              constraints: [],
+            },
+          ],
+        },
+      }),
+    });
+    const before = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
+    expect(before.nativePrompt).toBe("codex_mcp_permission");
+    const log = await context.readAgentLog(spawned.id);
+    const path = join(context.dataDir, "session-artifacts", spawned.id);
+    const files = (await readdir(path)).toSorted();
+    const request = {
+      message: "queue fixture reply",
+      queue: true,
+      attachments: [{ name: "fixture.txt", data: "Zml4dHVyZQ==" }],
+    };
+
+    const rejected = await send(request);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toEqual({
+      error: "Answer the pending interface consent before queueing a message.",
+    });
+    expect(await context.readAgentLog(spawned.id)).toBe(log);
+    expect((await readdir(path)).toSorted()).toEqual(files);
+    expect(before.request).toMatchObject({ kind: "consent", summary: "Allow the fixture flag?" });
+    const retained = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
+    expect(retained.nativePrompt).toBe(before.nativePrompt);
+    expect(retained.request).toEqual(before.request);
+    expect(retained.queuedMessages).toEqual(before.queuedMessages);
+
+    await context.execCli([
+      "--config",
+      config,
+      "answer",
+      "--session",
+      spawned.id,
+      "--option",
+      "rejected",
+      "--json",
+    ]);
+    const accepted = await send(request);
+    expect(accepted.ok).toBe(true);
+    await pollUntil(() => context.readAgentLog(spawned.id), {
+      timeoutMs: 10_000,
+      accept: (log) => log.includes("fixture dialog key: 4") && log.includes(request.message),
+    });
+    expect((await readdir(path)).filter((name) => name.endsWith("fixture.txt"))).toHaveLength(1);
   });
 
   it("trims a completed codex session's tools to its rollouts and reopens the same thread", async () => {

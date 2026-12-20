@@ -21288,6 +21288,7 @@ export class SessionService {
       if (!options?.human) throw new SessionEndedError("Cold prompts require operator input");
       return this.queueColdPrompt(sessionId, request);
     }
+    if (target && request.queue !== false) this.assertQueueConsent(target);
     const forceQuota = request.forceQuota === true;
     if (target?.status === "running" && (forceQuota || this.isLiveStateRateLimited(target)))
       await this.releaseLatchForSend(sessionId, forceQuota);
@@ -21363,13 +21364,19 @@ export class SessionService {
   ): Promise<SessionView> {
     if (options?.human && request.queue !== false) {
       const session = readSession(this.config.dataDir, sessionId);
+      if (session) this.assertQueueConsent(session);
       if (
         session?.status === "running" &&
         !session.queuedMessages?.coldInput &&
-        (await this.dismissCodexMcpPrompt(session))
+        (await this.dismissCodexMcpPrompt(session, true))
       ) {
         return (
-          await this.sendWithAttempt(sessionId, { ...request, queue: false, interrupt: false })
+          await this.sendWithAttempt(
+            sessionId,
+            { ...request, queue: false, interrupt: false },
+            undefined,
+            true,
+          )
         ).view;
       }
     }
@@ -21414,7 +21421,7 @@ export class SessionService {
     ) {
       return null;
     }
-    return this.appendQueuedMessage(session, this.prepareSendMessage(session, request), true);
+    return this.appendQueuedMessage(session, this.stageQueuedMessage(session, request), true);
   }
 
   // `attempt` is the queued message's own detached delivery attempt, null
@@ -21423,6 +21430,7 @@ export class SessionService {
     sessionId: string,
     request: SendMessageRequest,
     wakeClaim?: ScheduledWakeClaim,
+    queuedNativeOverride = false,
   ): Promise<{ view: SessionView; attempt: Promise<boolean> | null }> {
     const interruptRequestedAt =
       request.queue === false && request.interrupt === true ? Date.now() : undefined;
@@ -21430,48 +21438,37 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (queuedNativeOverride || request.queue !== false) this.assertQueueConsent(session);
     this.assertTokenBudgetAllowsActivation(session);
     if (!hasMessageContent(request)) {
       throw new Error("message or attachments required");
     }
-    if (session.status === "spawning" && request.queue !== false) {
-      // Held on the placeholder; the spawn carries it into the running record
-      // behind the initial prompt (carrySpawnQueue) and arms delivery.
-      const queued = wakeClaim
-        ? await this.withWorkspaceLifecycleLocks(sessionId, async () => {
-            const current = readSession(this.config.dataDir, sessionId);
-            if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-            return this.appendQueuedMessage(
-              current,
-              this.prepareSendMessage(session, request),
-              true,
-              wakeClaim,
-            );
-          })
-        : this.appendQueuedMessage(session, this.prepareSendMessage(session, request), true);
-      return { view: await this.enrich(queued), attempt: null };
-    }
-    if (session.queuedMessages?.coldInput && request.queue !== false) {
-      if (session.status !== "running")
-        throw new SessionStartingError("Cold prompts are queued. Inspect or restore the session.");
-      const queued = this.appendQueuedMessage(
-        session,
-        this.prepareSendMessage(session, request),
-        session.queuedMessages.awaitingPrompt,
-        wakeClaim,
-      );
-      this.ensureDeliveryRunner(sessionId);
-      return { view: await this.enrich(queued), attempt: null };
-    }
-    assertSendableStatus(session);
-    const finalMessage = this.prepareSendMessage(session, request);
     if (request.queue === false) {
-      const view = await this.deliverPrepared(sessionId, finalMessage, {
+      assertSendableStatus(session);
+      const staged = queuedNativeOverride ? this.stageQueuedMessage(session, request) : undefined;
+      let inputAuthorized = false;
+      const message = staged?.message ?? this.prepareSendMessage(session, request);
+      const view = await this.deliverPrepared(sessionId, message, {
         interrupt: request.interrupt === true,
         ...(interruptRequestedAt !== undefined ? { interruptRequestedAt } : {}),
         ...(request.forceQuota === true ? { forceQuota: true } : {}),
         entryPoint: "send",
         hasAttachments: (request.attachments?.length ?? 0) > 0,
+        ...(queuedNativeOverride
+          ? {
+              allowDelivery: () => {
+                if (inputAuthorized) return true;
+                const current = readSession(this.config.dataDir, sessionId);
+                if (!current) return false;
+                this.assertQueueConsent(current);
+                return true;
+              },
+              beforeInput: () => {
+                staged?.persistAttachments?.();
+                inputAuthorized = true;
+              },
+            }
+          : {}),
         ...(wakeClaim
           ? {
               allowDelivery: () => this.scheduledWakeClaimCurrent(wakeClaim),
@@ -21484,6 +21481,33 @@ export class SessionService {
       });
       return { view, attempt: null };
     }
+    if (session.status === "spawning") {
+      // Held on the placeholder; the spawn carries it into the running record
+      // behind the initial prompt (carrySpawnQueue) and arms delivery.
+      const staged = this.stageQueuedMessage(session, request);
+      const queued = wakeClaim
+        ? await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+            const current = readSession(this.config.dataDir, sessionId);
+            if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+            return this.appendQueuedMessage(current, staged, true, wakeClaim);
+          })
+        : this.appendQueuedMessage(session, staged, true);
+      return { view: await this.enrich(queued), attempt: null };
+    }
+    if (session.queuedMessages?.coldInput) {
+      if (session.status !== "running")
+        throw new SessionStartingError("Cold prompts are queued. Inspect or restore the session.");
+      const queued = this.appendQueuedMessage(
+        session,
+        this.stageQueuedMessage(session, request),
+        session.queuedMessages.awaitingPrompt,
+        wakeClaim,
+      );
+      this.ensureDeliveryRunner(sessionId);
+      return { view: await this.enrich(queued), attempt: null };
+    }
+    assertSendableStatus(session);
+    const staged = this.stageQueuedMessage(session, request);
     const activationStamp = this.lifecycleStamp(session);
     const operation = wakeClaim
       ? createRestoreOperation(undefined, () => this.scheduledWakeClaimCurrent(wakeClaim))
@@ -21511,7 +21535,7 @@ export class SessionService {
         this.lifecycleStampMatches(latest, activationStamp)
           ? { ...latest, status: "running" }
           : latest,
-        finalMessage,
+        staged,
         latest.queuedMessages?.awaitingPrompt === true ||
           sendState !== "waiting" ||
           submitPending(latest),
@@ -21697,21 +21721,18 @@ export class SessionService {
   // use the fresh record; completed questions also retire that fresh record.
   private appendQueuedMessage(
     base: SessionRecord,
-    message: string,
+    input: string | { message: string; persistAttachments?: () => void },
     awaitingPrompt: boolean,
     wakeClaim?: ScheduledWakeClaim,
     completedQuestion?: QuestionRequest,
     coldInput = false,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
-    if (this.isPendingInterfaceConsent(this.currentInterfaceConsent(latest))) {
-      throw new QueueDeliveryInFlightError(
-        "Answer the pending interface consent before queueing a message.",
-      );
-    }
+    this.assertQueueConsent(latest);
     if (wakeClaim && !this.scheduledWakeClaimCurrent(wakeClaim, latest)) {
       throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${base.id}`);
     }
+    const message = typeof input === "string" ? input : input.message;
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
     const latestQueued = queuedMessages(latest);
@@ -21799,6 +21820,7 @@ export class SessionService {
       [...latestQueued, completedBinding ? message : withRetiredAnswers(latest, message)],
       awaitingPrompt,
     );
+    if (typeof input !== "string") input.persistAttachments?.();
     writeSession(this.config.dataDir, record);
     if (wakeClaim) wakeClaim.stage = "accepted";
     this.logEvent("session.message.queued", {
@@ -21943,17 +21965,40 @@ export class SessionService {
    * still up after the window: throws NativePromptActiveError, nothing typed.
    * Resolves true when a dialog was cancelled.
    */
-  private async dismissCodexMcpPrompt(session: SessionRecord): Promise<boolean> {
+  private async dismissCodexMcpPrompt(
+    session: SessionRecord,
+    queuedSend = false,
+  ): Promise<boolean> {
     if (session.agent !== "codex") return false;
     const dialogShown = async () =>
       detectCodexMcpPermissionDialog(
         await captureTmuxPaneOrEmpty(session.tmuxSession, 200, { fresh: true }),
       );
-    if (!(await dialogShown())) return false;
-    if (readSession(this.config.dataDir, session.id)?.queuedMessages?.coldInput) return false;
-    const writeStartedAt = Date.now();
-    await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
-    this.recordPaneWrite(session, writeStartedAt);
+    const cancel = async () => {
+      const current = readSession(this.config.dataDir, session.id);
+      if (queuedSend) {
+        if (!current) return false;
+        this.assertQueueConsent(current);
+        if (
+          current.status !== "running" ||
+          !sameSessionRuntimeOwner(current, session) ||
+          current.agentLaunchId !== session.agentLaunchId
+        )
+          return false;
+      }
+      if (current?.queuedMessages?.coldInput) return false;
+      const writeStartedAt = Date.now();
+      await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
+      this.recordPaneWrite(session, writeStartedAt);
+      return true;
+    };
+    const cancelled = queuedSend
+      ? await this.withPaneWriteLock(session.tmuxSession, async () => {
+          if (!(await dialogShown())) return false;
+          return this.withWorkspaceLifecycleLocks(session.id, cancel);
+        })
+      : (await dialogShown()) && (await cancel());
+    if (!cancelled) return false;
     const deadline = Date.now() + NATIVE_PROMPT_DISMISS_TIMEOUT_MS;
     while (Date.now() < deadline) {
       await sleep(NATIVE_PROMPT_DISMISS_POLL_MS);
@@ -22547,6 +22592,7 @@ export class SessionService {
       /** Message text never persists: no queue entry, typed marker, or requeue. */
       sensitive?: true;
       allowDelivery?: () => boolean;
+      beforeInput?: () => void;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
     },
@@ -22903,7 +22949,7 @@ export class SessionService {
               held = this.memoryHold.engaged || this.hasColdInputRequest(latest);
             } finally {
               if (held && pane.typed) {
-                pane.retryWithheld = this.retainColdQueueRetry(latest, pane.typed);
+                pane.retryWithheld = this.retainColdQueueAttempt(latest, pane.typed);
               }
             }
             if (held) return false;
@@ -23026,6 +23072,7 @@ export class SessionService {
               if (latest.queuedMessages?.coldInput && intent.kind !== "queued-drain") return false;
               if (scoped !== coldPrompt) return false;
               if (!coldPrompt && !retireTaskRevision(latest)) return false;
+              options?.beforeInput?.();
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -23161,15 +23208,21 @@ export class SessionService {
     return { ...record, submitUnconfirmedAt: typed.typedAt, queuedMessageTyped: typed };
   }
 
-  // This write already reached the pane. A withheld retry must keep the exact
-  // text and baseline under the same acknowledgement fence as cold input.
-  private retainColdQueueRetry(
+  // Move an already-written ordinary head to the cold queue's acknowledgement
+  // fence when a retry is withheld or the daemon lost the original ACK wait.
+  private retainColdQueueAttempt(
     session: SessionRecord,
     typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
   ): boolean {
     const queue = session.queuedMessages;
     const cold = queue?.coldInput;
-    if (!queue || !cold || cold.attempt || !isDeepStrictEqual(session.queuedMessageTyped, typed))
+    if (
+      !queue ||
+      !cold ||
+      cold.agentSessionId !== session.agentSessionId ||
+      cold.attempt ||
+      !isDeepStrictEqual(session.queuedMessageTyped, typed)
+    )
       return false;
     const { queuedMessageTyped: _typed, ...base } = session;
     writeSession(this.config.dataDir, {
@@ -23181,7 +23234,12 @@ export class SessionService {
         coldInput: {
           ...cold,
           messages: [typed.message, ...removeFirstOccurrence(cold.messages, typed.message)],
-          attempt: typed,
+          attempt: {
+            ...typed,
+            ...(session.agent === "opencode" && typed.message.trimStart().startsWith("/")
+              ? { openCodeAckMode: "expanded-command" }
+              : {}),
+          },
         },
       },
     });
@@ -23238,6 +23296,7 @@ export class SessionService {
       entryPoint: "send" | "deliver" | "flush";
       hasAttachments?: boolean;
       allowDelivery?: () => boolean;
+      beforeInput?: () => void;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
       forceQuota?: boolean;
@@ -23284,6 +23343,7 @@ export class SessionService {
           interactive,
           ...(options.sensitive ? { sensitive: true as const } : {}),
           ...(options.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
+          ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
           ...(options.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
           ...(options.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
         },
@@ -23390,6 +23450,7 @@ export class SessionService {
   private storeAttachments(
     sessionId: string,
     attachments: SendMessageAttachment[] | undefined,
+    defer?: (persist: () => void) => void,
   ): StoredImageAttachment[] {
     if (!attachments || attachments.length === 0) {
       return [];
@@ -23414,21 +23475,30 @@ export class SessionService {
       }
       return { name: att.name, buf };
     });
-    const attachDir = ensureSessionArtifactsDir(this.config.dataDir, sessionId);
-    const stored: StoredImageAttachment[] = [];
-    for (const [index, att] of decoded.entries()) {
-      let filename = `${Date.now()}-${att.name}`;
-      const initialPath = join(attachDir, filename);
-      if (existsSync(initialPath)) {
-        filename = `${Date.now()}-${index}-${att.name}`;
+    const attachDir = sessionArtifactsDir(this.config.dataDir, sessionId);
+    const planned = new Set<string>();
+    const files = decoded.map(({ name, buf }, index) => {
+      const issuedAt = Date.now();
+      const id = `${issuedAt}-${name}`;
+      const filename = defer
+        ? `${issuedAt}-${randomBytes(6).readUIntBE(0, 6)}-${name}`
+        : planned.has(id) || existsSync(join(attachDir, id))
+          ? `${issuedAt}-${index}-${name}`
+          : id;
+      planned.add(filename);
+      return { buf, attachment: { id: filename, path: join(attachDir, filename), name } };
+    });
+    const persist = () => {
+      ensureSessionArtifactsDir(this.config.dataDir, sessionId);
+      for (const { buf, attachment } of files) {
+        writeFileSync(attachment.path, buf, { mode: 0o644, ...(defer ? { flag: "wx" } : {}) });
+        setSessionArtifactOrigin(this.config.dataDir, sessionId, attachment.id, "intentional");
+        setSessionArtifactUserAdded(this.config.dataDir, sessionId, attachment.id, true);
       }
-      const filePath = join(attachDir, filename);
-      writeFileSync(filePath, att.buf, { mode: 0o644 });
-      setSessionArtifactOrigin(this.config.dataDir, sessionId, filename, "intentional");
-      setSessionArtifactUserAdded(this.config.dataDir, sessionId, filename, true);
-      stored.push({ id: filename, path: filePath, name: att.name });
-    }
-    return stored;
+    };
+    if (defer) defer(persist);
+    else persist();
+    return files.map(({ attachment }) => attachment);
   }
 
   private cloneStartupAttachments(
@@ -23568,6 +23638,7 @@ export class SessionService {
   private prepareSendMessage(
     session: Pick<SessionRecord, "id" | "project" | "workspaceId" | "deskId">,
     request: SendMessageRequest,
+    defer?: (persist: () => void) => void,
   ): string {
     const hasAttachments = Array.isArray(request.attachments) && request.attachments.length > 0;
     const message = typeof request.message === "string" ? request.message.trim() : "";
@@ -23580,15 +23651,35 @@ export class SessionService {
       return message;
     }
 
-    const stored = this.storeAttachments(workspaceIdOf(session), request.attachments);
-    this.logUserInput(session.id, session.project, {
-      kind: "send_message",
-      source: request.queue === false ? "send_direct" : "send",
-      text: message,
-      attachments: stored,
-    });
+    const log = (attachments: StoredImageAttachment[]) =>
+      this.logUserInput(session.id, session.project, {
+        kind: "send_message",
+        source: request.queue === false ? "send_direct" : "send",
+        text: message,
+        attachments,
+      });
+    const stored = this.storeAttachments(
+      workspaceIdOf(session),
+      request.attachments,
+      defer
+        ? (persist) =>
+            defer(() => {
+              persist();
+              log(stored);
+            })
+        : undefined,
+    );
+    if (!defer) log(stored);
     const prefixLines = buildAttachmentReferenceLines(stored.map((attachment) => attachment.id));
     return prefixLines.join("\n") + (message ? `\n${message}` : "");
+  }
+
+  private stageQueuedMessage(session: SessionRecord, request: SendMessageRequest) {
+    let persistAttachments: (() => void) | undefined;
+    const message = this.prepareSendMessage(session, request, (persist) => {
+      persistAttachments = persist;
+    });
+    return { message, ...(persistAttachments ? { persistAttachments } : {}) };
   }
 
   async pause(sessionId: string): Promise<SessionView> {
@@ -31180,10 +31271,9 @@ export class SessionService {
   // ack wait is gone, and a swallowed Enter would leave the text in the
   // composer for the next message's line clear to erase. The live send's own
   // ack scan, rebound to its persisted pre-send baseline, decides: only turns
-  // recorded after that send count, with the agent's own matching (opencode:
-  // any new user message id, since it stores a /cmd prompt expanded). No ack,
-  // or no baseline to scan from -> back at the head. Skipped while this
-  // daemon's own delivery owns the session.
+  // recorded after the send count. Mixed cold queues preserve the pending
+  // attempt. Ordinary queues requeue if no positive ack is available.
+  // Skipped while this daemon's own delivery owns the session.
   private async recoverTypedQueuedMessage(sessionId: string): Promise<void> {
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
@@ -31212,6 +31302,10 @@ export class SessionService {
       if (isTerminalSessionStatus(session.status)) {
         const { queuedMessageTyped: _typed, ...cleared } = session;
         writeSession(this.config.dataDir, cleared);
+        return;
+      }
+      if (!finalAnswer && session.queuedMessages?.coldInput) {
+        this.retainColdQueueAttempt(session, typed);
         return;
       }
       const binding = typed.ackBaseline
@@ -31261,13 +31355,19 @@ export class SessionService {
     const cold = session.queuedMessages?.coldInput;
     const attempt = cold?.attempt;
     if (!cold || !attempt?.ackBaseline || cold.agentSessionId !== session.agentSessionId) return;
+    // Older promoted slash commands did not carry the mode. Plain cold
+    // admission rejects slash commands.
+    const expandedOpenCodeCommand =
+      attempt.openCodeAckMode === "expanded-command" || attempt.message.trimStart().startsWith("/");
     const binding = await resumeAgentSubmitAckBinding(
       session.agent,
       {
         ...this.submitAckContext(session),
         ackNotBeforeMs: Date.parse(attempt.typedAt),
         ...(session.agent === "codex" ? { codexAckScope: "current-native-baseline" as const } : {}),
-        ...(session.agent === "opencode" ? { strictOpenCodeText: true as const } : {}),
+        ...(session.agent === "opencode" && !expandedOpenCodeCommand
+          ? { strictOpenCodeText: true as const }
+          : {}),
       },
       attempt.ackBaseline,
     );
@@ -32642,6 +32742,14 @@ export class SessionService {
     return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
   }
 
+  private assertQueueConsent(session: SessionRecord): void {
+    if (this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))) {
+      throw new QueueDeliveryInFlightError(
+        "Answer the pending interface consent before queueing a message.",
+      );
+    }
+  }
+
   private hasColdInputRequest(session: SessionRecord): boolean {
     return (
       Boolean(taskStatusView(session).request) ||
@@ -32657,7 +32765,7 @@ export class SessionService {
     pendingMenu: ClaudePendingMenu | undefined,
   ): SessionRequestView | undefined {
     if (state !== "needs_input") return undefined;
-    if (stateSource !== "task_status")
+    if (stateSource !== "task_status" && !this.nativePromptOf(session, state, stateSource))
       return session.agent === "claude" && pendingMenu
         ? { kind: "menu", ...pendingMenu }
         : undefined;
@@ -32677,6 +32785,7 @@ export class SessionService {
         images: consent.images ?? [],
         imageBytes: requestImageBytes(this.config.dataDir, session, consent.images ?? []),
       };
+    if (stateSource !== "task_status") return undefined;
     const request = taskStatusView(session).request;
     return request && questionRequestView(this.config.dataDir, session, request);
   }

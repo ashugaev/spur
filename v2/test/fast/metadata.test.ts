@@ -3278,42 +3278,46 @@ describe("session metadata PR migration", () => {
     expect(readSession(dataDir, "api-1")?.queuedMessageTyped).toBeUndefined();
   });
 
-  it("round trips the cold restore claim and pre-input acknowledgement fence on disk", async () => {
-    const dataDir = await newDataDir();
-    const messages = ["first", "second"];
-    const queuedMessages = {
-      messages,
-      awaitingPrompt: true,
-      coldInput: {
-        agentSessionId: "native-id",
+  it.each([undefined, "expanded-command"] as const)(
+    "round trips the cold acknowledgement fence (mode %s)",
+    async (mode) => {
+      const dataDir = await newDataDir();
+      const messages = [mode ? "/first" : "first", "second"];
+      const queuedMessages = {
         messages,
-        restoreAttempted: true as const,
-        attempt: {
-          message: "first",
-          typedAt: "2026-03-18T10:00:30.000Z",
-          ackBaseline: { agent: "codex" as const, offsets: { "/s/rollout.jsonl": 120 } },
+        awaitingPrompt: true,
+        coldInput: {
+          agentSessionId: "native-id",
+          messages,
+          restoreAttempted: true as const,
+          attempt: {
+            message: mode ? "/first" : "first",
+            typedAt: "2026-03-18T10:00:30.000Z",
+            ackBaseline: { agent: "opencode" as const, sessionId: "native-id", after: null },
+            ...(mode ? { openCodeAckMode: mode } : {}),
+          },
         },
-      },
-    };
-    writeSession(dataDir, {
-      id: "api-1",
-      project: "api",
-      agent: "codex",
-      agentSessionId: "native-id",
-      prompt: "ship it",
-      branch: "api-1",
-      worktree: true,
-      worktreePath: "/tmp/spur-worktrees/api/api-1",
-      tmuxSession: "api-1",
-      launchCommand: "codex",
-      status: "running",
-      createdAt: "2026-03-18T10:00:00.000Z",
-      updatedAt: "2026-03-18T10:01:00.000Z",
-      queuedMessages,
-    });
-    expect(readSession(dataDir, "api-1")?.queuedMessages).toEqual(queuedMessages);
-    expect(listSessions(dataDir)[0]?.queuedMessages).toEqual(queuedMessages);
-  });
+      };
+      writeSession(dataDir, {
+        id: "api-1",
+        project: "api",
+        agent: "opencode",
+        agentSessionId: "native-id",
+        prompt: "ship it",
+        branch: "api-1",
+        worktree: true,
+        worktreePath: "/tmp/spur-worktrees/api/api-1",
+        tmuxSession: "api-1",
+        launchCommand: "opencode",
+        status: "running",
+        createdAt: "2026-03-18T10:00:00.000Z",
+        updatedAt: "2026-03-18T10:01:00.000Z",
+        queuedMessages,
+      });
+      expect(readSession(dataDir, "api-1")?.queuedMessages).toEqual(queuedMessages);
+      expect(listSessions(dataDir)[0]?.queuedMessages).toEqual(queuedMessages);
+    },
+  );
 
   it("keeps every agent's ack baseline shape on the typed marker and drops a malformed one alone", async () => {
     const dataDir = await newDataDir();

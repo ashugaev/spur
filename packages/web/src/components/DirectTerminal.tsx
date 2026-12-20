@@ -33,7 +33,7 @@ import { ToastViewport } from "@/components/Toast";
 import { useToasts } from "@/hooks/useToasts";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
 import { useTheme } from "@/lib/theme-context";
-import type { SpurSessionState } from "@/lib/types";
+import { isQuotaBlockedPayload, type SpurSessionState } from "@/lib/types";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import {
   areTerminalLinksEqual,
@@ -368,6 +368,7 @@ export function DirectTerminal({
 
   useScreenWakeLock(true);
   const voice = useVoiceInput({ contextKey: `terminal:${sessionId}` });
+  const terminalError = (voice.voiceModalOpen ? null : voice.voiceError) ?? submitError;
   const draftHistory = useInputHistory(TERMINAL_DRAFT_HISTORY_STORAGE_KEY);
 
   const addVoiceImageFiles = useCallback(
@@ -416,7 +417,7 @@ export function DirectTerminal({
       });
       if (!response.ok) {
         const payload = await readResponsePayload(response);
-        if (response.status === 409) {
+        if (response.status === 409 && isQuotaBlockedPayload(payload)) {
           showErrorToast("Message not sent — this session is currently rate limited");
         }
         throw new Error(responseErrorMessage(payload, "Failed to send session message"));
@@ -1029,9 +1030,9 @@ export function DirectTerminal({
           ))}
         </div>
       ) : null}
-      {(voice.voiceError ?? submitError) ? (
+      {terminalError ? (
         <div className="border-t border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-3 py-2 text-[var(--color-status-error)]">
-          {voice.voiceError ?? submitError}
+          {terminalError}
         </div>
       ) : null}
 

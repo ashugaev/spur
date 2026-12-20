@@ -269,6 +269,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { resolveBootstrapConfigReferencePath } from "../../src/bootstrap-prompt.js";
@@ -22989,6 +22990,245 @@ describe("SessionService", () => {
 
     const restartBaseline = { agent: "claude", file: "/t/claude.jsonl", size: 42 } as const;
 
+    async function withPendingConsent(record: SessionRecord): Promise<SessionRecord> {
+      const { proposeConsent } = await import("../../src/review-interface-consent.js");
+      const consent = proposeConsent(
+        {
+          session: record.id,
+          projectId: record.project,
+          branch: record.branch,
+          baseBranch: "main",
+          repository: "owner/repo",
+          manifest: { version: 1, repository: "owner/repo", baseBranch: "main", surfaces: [] },
+        },
+        null,
+      );
+      if (!record.agentLaunchId) throw new Error("Missing fixture launch");
+      readInterfaceConsentMock.mockReturnValue(consent);
+      return {
+        ...record,
+        taskStatus: {
+          state: "needs_input",
+          revision: record.taskStatusRevision ?? 0,
+          agentLaunchId: record.agentLaunchId,
+          consentChallenge: consent.challenge,
+          updatedAt: record.updatedAt,
+        },
+      };
+    }
+
+    it.each(["dialog capture", "direct preparation"])(
+      "blocks attached Queue when consent arrives during Codex %s",
+      async (phase) => {
+        const record = runningSession({
+          agent: "codex",
+          agentLaunchId: "launch",
+          launchCommand: "codex",
+        });
+        const sessions = createSessionStore(record);
+        const held = await withPendingConsent(record);
+        const dialog = [
+          "Field 1/1",
+          'Allow the fixture MCP server to run tool "fixture_tool"?',
+          "› 1. Allow                   Run the tool and continue.",
+          "  2. Allow for this session  Run the tool and remember this choice for this session.",
+          "  3. Always allow            Run the tool and remember this choice for future tool calls.",
+          "  4. Cancel                  Cancel this tool call",
+          "enter to submit | esc to cancel",
+        ].join("\n");
+        captureTmuxPaneOrEmptyMock
+          .mockImplementationOnce(async () => {
+            if (phase === "dialog capture") sessions.set(record.id, held);
+            return dialog;
+          })
+          .mockResolvedValue("");
+        agentWaitsForSubmitAckMock.mockReturnValue(false);
+        const service = await createDisposedSessionService();
+        if (phase === "direct preparation") {
+          const internals = service as unknown as {
+            capturePaneGeneration(
+              session: SessionRecord,
+            ): Promise<{ tmuxSession: string; panePid: number; processStarttime: number }>;
+          };
+          const capture = internals.capturePaneGeneration.bind(internals);
+          vi.spyOn(internals, "capturePaneGeneration").mockImplementationOnce(async (session) => {
+            sessions.set(record.id, held);
+            return capture(session);
+          });
+        }
+        const request = {
+          message: "follow up",
+          queue: true,
+          attachments: [{ name: "fixture.txt", data: "Zml4dHVyZQ==" }],
+        };
+        try {
+          await expect(
+            service.sendFromRequest(record.id, request, { human: true }),
+          ).rejects.toMatchObject({ statusCode: 409 });
+          expect(sendMenuSelectionKeysMock).toHaveBeenCalledTimes(
+            phase === "dialog capture" ? 0 : 1,
+          );
+          expect(typedMessages()).toEqual([]);
+          expect(setSessionArtifactUserAddedMock).not.toHaveBeenCalled();
+          expect(existsSync(artifactDirForSession(record.id))).toBe(false);
+          expect(sessions.get(record.id)?.taskStatus).toEqual(held.taskStatus);
+          readInterfaceConsentMock.mockReturnValue({
+            ...readInterfaceConsentMock(),
+            decision: "rejected",
+          });
+          sendMenuSelectionKeysMock.mockClear();
+          captureTmuxPaneOrEmptyMock.mockResolvedValueOnce(dialog);
+          await service.sendFromRequest(record.id, request, { human: true });
+          expect(sendMenuSelectionKeysMock).toHaveBeenCalledExactlyOnceWith(record.tmuxSession, 3);
+          expect(typedMessages()).toEqual([expect.stringContaining("fixture.txt]\nfollow up")]);
+          expect(setSessionArtifactUserAddedMock).toHaveBeenCalledOnce();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("validates queued attachments before readiness and stores after the consent check", async () => {
+      const record = runningSession({ agentLaunchId: "launch" });
+      const sessions = createSessionStore(record);
+      const held = await withPendingConsent(record);
+      const service = await createDisposedSessionService();
+      const internals = service as unknown as { ensureReadyForQueuedSend(): Promise<void> };
+      const readiness = vi
+        .spyOn(internals, "ensureReadyForQueuedSend")
+        .mockImplementation(async () => {
+          sessions.set(record.id, held);
+        });
+      const send = (data: string) =>
+        service.send(record.id, {
+          message: "queue with file",
+          attachments: [{ name: "fixture.txt", data }],
+        });
+      try {
+        await expect(send("!invalid!")).rejects.toThrow("valid base64");
+        expect(readiness).not.toHaveBeenCalled();
+        await expect(send("Zml4dHVyZQ==")).rejects.toMatchObject({ statusCode: 409 });
+        expect(readiness).toHaveBeenCalledOnce();
+        expect(setSessionArtifactUserAddedMock).not.toHaveBeenCalled();
+        expect(existsSync(artifactDirForSession(record.id))).toBe(false);
+        expect(sessions.get(record.id)?.taskStatus).toEqual(held.taskStatus);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each(["ordinary slash command", "legacy promoted slash command", "plain cold prompt"])(
+      "settles only the expected OpenCode database ACK after a mixed FIFO restart (%s)",
+      async (kind) => {
+        const beforeRetry = kind === "ordinary slash command";
+        const slash = kind !== "plain cold prompt";
+        const message = slash ? "/review 986" : "plain cold prompt";
+        const follower = "retained cold follower";
+        const native = "ses_fixture";
+        const baseline = {
+          agent: "opencode",
+          sessionId: native,
+          after: { id: "before", createdMs: 100 },
+        } as const;
+        const typed = { message, typedAt: new Date().toISOString(), ackBaseline: baseline };
+        const record = await withPendingConsent(
+          runningSession({
+            agent: "opencode",
+            launchCommand: "opencode",
+            agentSessionId: native,
+            agentLaunchId: "launch",
+            ...(beforeRetry ? { queuedMessageTyped: typed } : {}),
+            queuedMessages: {
+              messages: beforeRetry ? [follower] : [message, follower],
+              awaitingPrompt: true,
+              coldInput: {
+                agentSessionId: native,
+                messages: beforeRetry ? [follower] : [message, follower],
+                ...(beforeRetry ? {} : { attempt: typed }),
+              },
+            },
+          }),
+        );
+        const sessions = createSessionStore(record);
+        const dataHome = mkdtempSync(join(tmpdir(), "spur-mixed-ack-"));
+        mkdirSync(join(dataHome, "opencode"));
+        const database = new DatabaseSync(join(dataHome, "opencode", "opencode.db"));
+        database.exec(`
+          CREATE TABLE message (id text, session_id text, time_created integer, time_updated integer, data text);
+          CREATE TABLE part (id text, message_id text, session_id text, time_created integer, time_updated integer, data text);
+        `);
+        const insert = (id: string, session: string, role: string, time: number, text: string) => {
+          database
+            .prepare("INSERT INTO message VALUES (?, ?, ?, 0, ?)")
+            .run(id, session, time, JSON.stringify({ role }));
+          database
+            .prepare("INSERT INTO part VALUES (?, ?, ?, 0, 0, ?)")
+            .run(id, id, session, JSON.stringify({ type: "text", text }));
+        };
+        insert("before", native, "user", 100, message);
+        insert("assistant", native, "assistant", 200, message);
+        insert("foreign", "ses_other", "user", 300, message);
+        if (!slash) insert("substring", native, "user", 400, `Quote: ${message}`);
+        vi.stubEnv("XDG_DATA_HOME", dataHome);
+        const agents = await vi.importActual<typeof import("../../src/agents/index.js")>(
+          "../../src/agents/index.js",
+        );
+        const scan = vi.fn();
+        resumeAgentSubmitAckBindingMock.mockImplementation(
+          async (...args: Parameters<typeof agents.resumeAgentSubmitAckBinding>) => {
+            const binding = await agents.resumeAgentSubmitAckBinding(...args);
+            if (!binding) return null;
+            return {
+              ...binding,
+              scan: async (text: string) => {
+                const result = await binding.scan(text);
+                scan(result.found);
+                return result;
+              },
+            };
+          },
+        );
+        const service = await createDisposedSessionService();
+        try {
+          await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(false));
+          expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+            messages: [message, follower],
+            coldInput: {
+              attempt: {
+                ...typed,
+                ...(beforeRetry ? { openCodeAckMode: "expanded-command" } : {}),
+              },
+            },
+          });
+          expect(sessions.get(record.id)).not.toHaveProperty("queuedMessageTyped");
+          service.dispose();
+          const restarted = await createDisposedSessionService();
+          try {
+            insert(
+              "accepted",
+              native,
+              "user",
+              500,
+              slash ? "Expanded review instructions" : message,
+            );
+            await waitForRealTime(() =>
+              expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]),
+            );
+            expect(sessions.get(record.id)?.taskStatus).toEqual(record.taskStatus);
+            expect(typedMessages()).toEqual([]);
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          } finally {
+            restarted.dispose();
+          }
+        } finally {
+          service.dispose();
+          database.close();
+          vi.unstubAllEnvs();
+          rmSync(dataHome, { recursive: true, force: true });
+        }
+      },
+    );
+
     it("accepts concurrent cold prompts before resume and sends once in FIFO order after readiness", async () => {
       loadConfigMock.mockReturnValue({
         ...baseConfig(),
@@ -23711,34 +23951,7 @@ describe("SessionService", () => {
           expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
           if (hold === "consent") {
             const latest = sessions.get(record.id)!;
-            const { proposeConsent } = await import("../../src/review-interface-consent.js");
-            const consent = proposeConsent(
-              {
-                session: record.id,
-                projectId: record.project,
-                branch: record.branch,
-                baseBranch: "main",
-                repository: "owner/repo",
-                manifest: {
-                  version: 1,
-                  repository: "owner/repo",
-                  baseBranch: "main",
-                  surfaces: [],
-                },
-              },
-              null,
-            );
-            readInterfaceConsentMock.mockReturnValue(consent);
-            sessions.set(record.id, {
-              ...latest,
-              taskStatus: {
-                state: "needs_input",
-                revision: latest.taskStatusRevision ?? 0,
-                agentLaunchId: record.agentLaunchId!,
-                consentChallenge: consent.challenge,
-                updatedAt: latest.updatedAt,
-              },
-            });
+            sessions.set(record.id, await withPendingConsent(latest));
           } else {
             (service as unknown as { memoryHold: { engaged: boolean } }).memoryHold.engaged = true;
           }
