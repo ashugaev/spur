@@ -207,6 +207,7 @@ import {
   codexHookHomePath,
   codexUsesCustomProvider,
   findLatestCodexSessionFile,
+  hasOwnedCodexSubmitAckBaseline,
   isCodexSubmitAckOffset,
   readCodexConversationTail,
   readCodexResumeProvider,
@@ -21328,9 +21329,19 @@ export class SessionService {
     return this.send(sessionId, request, options);
   }
 
-  private queueColdPrompt(sessionId: string, request: SendMessageRequest): ColdPromptReceipt {
+  private async queueColdPrompt(
+    sessionId: string,
+    request: SendMessageRequest,
+    checked?: { owner: SessionRecord; attempt: ColdInputAttempt; qualifies: boolean },
+  ): Promise<ColdPromptReceipt> {
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    if (
+      checked &&
+      (!sameSessionRuntimeOwner(current, checked.owner) ||
+        current.agentLaunchId !== checked.owner.agentLaunchId)
+    )
+      throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
     this.assertTokenBudgetAllowsActivation(current);
     const message = typeof request.message === "string" ? request.message.trim() : "";
     if (!message || message.startsWith("/") || request.attachments?.length || request.forceQuota)
@@ -21381,10 +21392,28 @@ export class SessionService {
         current.agentLaunchId !== writing.owner.agentLaunchId
       )
         throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
-      if (!isColdAckBaselineForSession(writing.attempt.ackBaseline, current)) {
+      const baseline = writing.attempt.ackBaseline;
+      if (
+        !isColdAckBaselineForSession(baseline, current) ||
+        (checked && (checked.attempt !== writing.attempt || !checked.qualifies))
+      ) {
         throw new QueueDeliveryInFlightError(
           "The current message is being delivered without a usable native acknowledgement baseline. Retry after it finishes.",
         );
+      }
+      if (baseline.agent === "codex" && !checked) {
+        // The active writer holds the pane lock. Check disk outside that lock,
+        // then repeat the synchronous admission against this exact writing attempt.
+        const qualifies = await hasOwnedCodexSubmitAckBaseline(
+          this.codexSessionsDir(sessionId),
+          baseline.offsets,
+          { nativeSessionId: current.agentSessionId, worktreePath: current.worktreePath },
+        );
+        return this.queueColdPrompt(sessionId, request, {
+          owner: current,
+          attempt: writing.attempt,
+          qualifies,
+        });
       }
       scoped = this.withColdQueueAttempt(scoped, writing.attempt);
     }
@@ -22406,8 +22435,15 @@ export class SessionService {
     ) {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
-    const updated = this.queueRecordWithout(session, message);
-    writeSession(this.config.dataDir, updated);
+    const cold = session.queuedMessages?.coldInput;
+    const resumeCold =
+      isHead &&
+      cold?.attempt &&
+      cold.agentSessionId === session.agentSessionId &&
+      (cold.attempt.queueMessage ?? cold.attempt.message) === message;
+    let updated = this.queueRecordWithout(session, message);
+    if (resumeCold) updated = this.writeQueueWithReadback(updated);
+    else writeSession(this.config.dataDir, updated);
     // A removed head ends its trigger-batch hold clock: the same text queued
     // again before the next poll is a new head.
     if (isHead) this.triggerBatchHeadYield.delete(sessionId);
@@ -22421,6 +22457,7 @@ export class SessionService {
         messageLength: message.length,
       },
     });
+    if (resumeCold && updated.queuedMessages?.coldInput) this.ensureDeliveryRunner(sessionId);
     return this.enrich(updated);
   }
 
@@ -24082,14 +24119,30 @@ export class SessionService {
             : {}),
         })
       : null;
-    const binding =
-      options?.strictSubmitAck && session.agent === "codex" && initialBinding?.baseline
-        ? await resumeAgentSubmitAckBinding(
-            "codex",
-            { ...this.submitAckContext(session), codexAckScope: "current-native-baseline" },
-            initialBinding.baseline,
-          )
-        : initialBinding;
+    let binding = initialBinding;
+    if (
+      options?.strictSubmitAck &&
+      session.agent === "codex" &&
+      initialBinding?.baseline.agent === "codex"
+    ) {
+      if (
+        !session.agentSessionId ||
+        !(await hasOwnedCodexSubmitAckBaseline(
+          this.codexSessionsDir(session.id),
+          initialBinding.baseline.offsets,
+          {
+            nativeSessionId: session.agentSessionId,
+            worktreePath: session.worktreePath,
+          },
+        ))
+      )
+        throw new Error("Cold prompt awaits its original ready conversation");
+      binding = await resumeAgentSubmitAckBinding(
+        "codex",
+        { ...this.submitAckContext(session), codexAckScope: "current-native-baseline" },
+        initialBinding.baseline,
+      );
+    }
     options?.operation?.assertActive();
     const startedAt = Date.now();
     const interruptState = { interrupted: false };

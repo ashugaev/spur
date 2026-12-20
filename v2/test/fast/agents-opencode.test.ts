@@ -64,6 +64,31 @@ it.each(["empty", "draft", "picker over composer", "compact picker", "outside co
   },
 );
 
+it.each(["wrapped", "misaligned", "quoted picker", "focused picker"])(
+  "recognizes the aligned wrapped OpenCode footer without mistaking transcript for a picker (%s)",
+  (state) => {
+    const lines = [
+      "",
+      "   Earlier transcript quotation",
+      state === "quoted picker" || state === "focused picker"
+        ? "   Select model                     esc"
+        : "",
+      "  ┃",
+      "  ┃",
+      "  ┃",
+      "  ┃  Build · Big Pickle OpenCode",
+      `  ╹${"▀".repeat(60)}`,
+      `${"   /worktree/long-path-tab".padEnd(51)}ctrl+p`,
+      `${"   long-path-continuation agents".padEnd(state === "misaligned" ? 50 : 51)}commands`,
+      "   more-of-the-long-path",
+    ];
+    if (state === "focused picker") lines.push("   View all providers ctrl+a");
+    expect(openCodeComposerFocused({ lines, x: 5, y: 4 })).toBe(
+      state === "wrapped" || state === "quoted picker",
+    );
+  },
+);
+
 // Any existing directory: the session's working directory the reads run in.
 const SESSION_CWD = tmpdir();
 const readOpenCodeState = (sessionId: string, activityAtMs?: number | null) =>

@@ -201,13 +201,28 @@ export function opencodeCommand(): string {
 
 export function openCodeComposerFocused(pane: { lines: string[]; x: number; y: number }): boolean {
   const { lines, x, y } = pane;
-  if (lines.slice(0, y + 1).some((line) => /(?:^| {2,})Select model {2,}esc(?: {2,}|$)/.test(line)))
-    return false;
+  const picker = / {2,}Select model {2,}esc(?: {2,}|$)/.exec(lines[y - 2] ?? "");
+  if (picker) {
+    const start = picker.index + picker[0].indexOf("Select model");
+    const end = picker.index + picker[0].indexOf("esc");
+    if (
+      x >= start &&
+      x < end &&
+      lines.slice(y + 1).some((line) => /^View all providers\s+ctrl\+a\b/.test(line.slice(start)))
+    )
+      return false;
+  }
   const edge = lines[y]?.match(/^( *)┃/)?.[1]?.length;
   if (edge === undefined || x < edge + 3) return false;
   let bottom = y + 1;
   while (lines[bottom]?.[edge] === "┃") bottom += 1;
   const border = lines[bottom]?.trimEnd();
+  const footer = lines[bottom + 1] ?? "";
+  const commandsColumn = /\bctrl\+p\s*$/.exec(footer)?.index;
+  const commandsVisible =
+    /\bcommands\b/.test(footer) ||
+    (commandsColumn !== undefined &&
+      /^commands(?:\s|$)/.test(lines[bottom + 2]?.slice(commandsColumn) ?? ""));
   // A picker can leave the original border and footer visible. Its search
   // cursor must not match the input rows above the composer model row.
   return (
@@ -215,7 +230,7 @@ export function openCodeComposerFocused(pane: { lines: string[]; x: number; y: n
     border?.slice(0, edge) === " ".repeat(edge) &&
     /^╹▀+$/.test(border.slice(edge)) &&
     x < border.length &&
-    /\bcommands\b/.test(lines[bottom + 1] ?? "")
+    commandsVisible
   );
 }
 

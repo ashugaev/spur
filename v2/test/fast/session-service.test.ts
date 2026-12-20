@@ -23334,7 +23334,6 @@ describe("SessionService", () => {
       });
       const sessions = createSessionStore();
       const service = await createDisposedSessionService();
-      const internals = sessionServiceInternals(service);
       mockOwnershipAgent("opencode");
       agentWaitsForSubmitAckMock.mockReturnValue(true);
       readOpenCodeStructuredStateMock.mockResolvedValue({
@@ -23352,15 +23351,17 @@ describe("SessionService", () => {
       sessions.set(record.id, record);
       try {
         await service.removeQueuedMessage(record.id, message);
-        await internals.tryDeliverQueuedMessage(record.id);
+        await waitForRealTime(() => expect(captureTmuxPaneWithCursorMock).toHaveBeenCalled());
         expect(typedMessages()).toEqual([]);
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
         expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
         expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
         captureTmuxPaneWithCursorMock.mockResolvedValue(openCodeComposer);
-        await expect(internals.tryDeliverQueuedMessage(record.id)).resolves.toBe(true);
-        expect(typedMessages()).toEqual([follower]);
-        expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        await waitForRealTime(() => expect(typedMessages()).toEqual([follower]));
+        await waitForRealTime(() =>
+          expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]),
+        );
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
       } finally {
         service.dispose();
@@ -24078,6 +24079,17 @@ describe("SessionService", () => {
             );
             await run;
             expect(internals.deliveryRuns.has(record.id)).toBe(false);
+            if (fault === "retained unreadable") {
+              const memory = service as unknown as { memoryHold: { engaged: boolean } };
+              memory.memoryHold.engaged = true;
+              await service.removeQueuedMessage(record.id, head);
+              expect(internals.deliveryRuns.has(record.id)).toBe(true);
+              expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
+              expect(typedMessages()).toEqual([]);
+              memory.memoryHold.engaged = false;
+              await vi.advanceTimersByTimeAsync(5_000);
+              await waitForRealTime(() => expect(typedMessages()).toEqual([follower]));
+            }
           } else {
             await vi.advanceTimersByTimeAsync(3_000);
             await waitForRealTime(() =>
@@ -24097,6 +24109,43 @@ describe("SessionService", () => {
           service.dispose();
           await vi.advanceTimersByTimeAsync(5_000);
           await run;
+        }
+      },
+    );
+
+    it.each(["paused", "completed"] as const)(
+      "removes a held head without restarting a %s cold session",
+      async (status) => {
+        const record = runningSession({
+          status,
+          agentSessionId: "session-uuid",
+          agentLaunchId: "launch",
+          queuedMessages: {
+            messages: ["held", "follower"],
+            awaitingPrompt: false,
+            coldInput: {
+              agentSessionId: "session-uuid",
+              messages: ["held", "follower"],
+              attempt: {
+                message: "held",
+                typedAt: new Date().toISOString(),
+                ackBaseline: restartBaseline,
+              },
+            },
+          },
+        });
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        sessions.set(record.id, record);
+        try {
+          await service.removeQueuedMessage(record.id, "held");
+          expect(sessions.get(record.id)?.status).toBe(status);
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["follower"]);
+          expect(sessionServiceInternals(service).deliveryRuns.has(record.id)).toBe(false);
+          expect(typedMessages()).toEqual([]);
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
         }
       },
     );
@@ -24512,44 +24561,68 @@ describe("SessionService", () => {
       "foreign provider",
       "empty Codex",
       "invalid Codex offsets",
+      "foreign Codex thread",
+      "foreign Codex worktree",
+      "Codex subagent",
       "usable Codex offset",
+      "Codex owner changes during proof",
+      "initial cold with foreign Codex rollout",
+      "initial cold with owned Codex rollout",
     ])(
-      "admits an in-flight cold follower only with a usable native baseline (%s)",
+      "requires rollout ownership for cold input without delaying a new cold receipt (%s)",
       async (scenario) => {
         const head = "ordinary head";
         const follower = "late cold follower";
         const codex = scenario !== "missing" && scenario !== "foreign provider";
-        const offsets =
-          scenario === "usable Codex offset"
-            ? { "rollout.jsonl": 42, "empty.jsonl": 0 }
-            : scenario === "invalid Codex offsets"
-              ? { "empty.jsonl": 0, "fractional.jsonl": 1.5, "negative.jsonl": -1 }
-              : {};
+        const initialCold = scenario.startsWith("initial cold");
+        const foreignThread =
+          scenario === "foreign Codex thread" ||
+          scenario === "initial cold with foreign Codex rollout";
         const record = runningSession({
           ...(codex ? { agent: "codex", launchCommand: "codex" } : {}),
           agentSessionId: "session-uuid",
           agentLaunchId: "launch",
-          queuedMessages: { messages: [head], awaitingPrompt: false },
+          ...(initialCold ? {} : { queuedMessages: { messages: [head], awaitingPrompt: false } }),
         });
         const sessions = createSessionStore();
         const service = await createDisposedSessionService();
         sessions.set(record.id, record);
-        if (codex) mockOwnershipAgent("codex");
-        else mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
-        createAgentSubmitAckBindingMock.mockResolvedValue(
-          scenario === "missing"
-            ? null
-            : {
-                baseline: { agent: "codex", offsets },
-                scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
+        const root = mkdtempSync(join(tmpdir(), "spur-cold-rollouts-"));
+        const offsets: Record<string, number> = {};
+        if (codex) {
+          mockOwnershipAgent("codex");
+          codexHookHomePathMock.mockReturnValue(root);
+          const directory = join(root, "sessions");
+          mkdirSync(directory);
+          if (scenario === "invalid Codex offsets") {
+            offsets[join(directory, "empty.jsonl")] = 0;
+            offsets[join(directory, "fractional.jsonl")] = 1.5;
+            offsets[join(directory, "negative.jsonl")] = -1;
+          } else if (scenario !== "empty Codex") {
+            const file = join(directory, "rollout.jsonl");
+            const metadata = {
+              type: "session_meta",
+              payload: {
+                id: foreignThread ? "another-thread" : record.agentSessionId,
+                cwd: scenario === "foreign Codex worktree" ? root : record.worktreePath,
+                source: scenario === "Codex subagent" ? "subagent" : "cli",
               },
-        );
-        let releaseWrite!: () => void;
-        const write = new Promise<void>((resolve) => {
-          releaseWrite = resolve;
-        });
-        sendMessageToTmuxMock.mockImplementationOnce(() => write);
-        const deliver = sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
+            };
+            const line = `${JSON.stringify(metadata)}\n`;
+            writeFileSync(file, line);
+            offsets[file] = Buffer.byteLength(line);
+          }
+        } else {
+          mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        }
+        const binding = {
+          baseline: { agent: "codex", offsets },
+          scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
+        };
+        createAgentSubmitAckBindingMock.mockResolvedValue(scenario === "missing" ? null : binding);
+        resumeAgentSubmitAckBindingMock.mockResolvedValue(binding);
+        const writeGate: { release?: () => void } = {};
+        let deliver: Promise<boolean> | undefined;
         const admit = () =>
           service.sendFromRequest(
             record.id,
@@ -24557,7 +24630,41 @@ describe("SessionService", () => {
             { human: true },
           );
         try {
+          if (initialCold) {
+            await expect(admit()).resolves.toEqual({ sessionId: record.id, queued: true });
+            if (foreignThread) {
+              await waitForRealTime(() =>
+                expect(logSpurEventMock).toHaveBeenCalledWith(
+                  TEST_DATA_DIR,
+                  expect.objectContaining({ event: "session.message.delivery_failed" }),
+                ),
+              );
+              expect(typedMessages()).toEqual([]);
+              expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
+              expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
+            } else {
+              await waitForRealTime(() => expect(typedMessages()).toEqual([follower]));
+              await waitForRealTime(() =>
+                expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]),
+              );
+            }
+            return;
+          }
+          const write = new Promise<void>((resolve) => {
+            writeGate.release = resolve;
+          });
+          sendMessageToTmuxMock.mockImplementationOnce(() => write);
+          deliver = sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
           await waitForRealTime(() => expect(typedMessages()).toEqual([head]));
+          if (scenario === "Codex owner changes during proof") {
+            const admission = admit();
+            const active = sessions.get(record.id);
+            if (!active) throw new Error("Missing active record");
+            sessions.set(record.id, { ...active, agentSessionId: "new-thread" });
+            await expect(admission).rejects.toMatchObject({ statusCode: 409 });
+            expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
+            return;
+          }
           if (scenario === "usable Codex offset") {
             await expect(admit()).resolves.toEqual({ sessionId: record.id, queued: true });
             expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
@@ -24571,7 +24678,7 @@ describe("SessionService", () => {
           expect(writeSessionMock).toHaveBeenCalledTimes(writesBeforeAdmission);
           expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
 
-          releaseWrite();
+          writeGate.release?.();
           await expect(deliver).resolves.toBe(true);
           expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]);
           expect(sessions.get(record.id)?.queuedMessageTyped).toBeUndefined();
@@ -24583,9 +24690,11 @@ describe("SessionService", () => {
           expect(typedMessages()).toEqual([head]);
           expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
         } finally {
-          releaseWrite();
+          writeGate.release?.();
           await deliver;
           service.dispose();
+          codexHookHomePathMock.mockImplementation((dir: string) => join(dir, "codex-home"));
+          rmSync(root, { recursive: true, force: true });
         }
       },
     );
