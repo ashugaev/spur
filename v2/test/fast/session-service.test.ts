@@ -23312,9 +23312,9 @@ describe("SessionService", () => {
       ],
     };
 
-    it("waits for the OpenCode composer after removing a held picker command", async () => {
+    it.each(["cold", "ordinary"])("removing a held picker waits (%s)", async (kind) => {
       const message = "/models";
-      const follower = "cold follower";
+      const follower = `${kind} follower`;
       const native = "ses_fixture";
       const baseline = { agent: "opencode", sessionId: native, after: null } as const;
       const record = runningSession({
@@ -23327,7 +23327,7 @@ describe("SessionService", () => {
           awaitingPrompt: false,
           coldInput: {
             agentSessionId: native,
-            messages: [message, follower],
+            messages: kind === "cold" ? [message, follower] : [message],
             attempt: { message, ackBaseline: baseline, typedAt: new Date().toISOString() },
           },
         },
@@ -23355,7 +23355,11 @@ describe("SessionService", () => {
         expect(typedMessages()).toEqual([]);
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
         expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
-        expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
+        expect(sessions.get(record.id)?.queuedMessages?.coldInput).toEqual({
+          agentSessionId: native,
+          messages: [follower],
+          ...(kind === "ordinary" ? { restoreAttempted: true } : {}),
+        });
         captureTmuxPaneWithCursorMock.mockResolvedValue(openCodeComposer);
         await vi.advanceTimersByTimeAsync(3_000);
         await waitForRealTime(() => expect(typedMessages()).toEqual([follower]));
@@ -23997,13 +24001,16 @@ describe("SessionService", () => {
       "retained commit",
       "retained precommit",
       "retained unreadable",
+      "retained unreadable ordinary",
     ] as const)(
       "keeps the cold queue runner safe after a native acknowledgement settlement write fault (%s)",
       async (fault) => {
         const head = "first cold prompt";
         const follower = "next cold prompt";
         const live = fault.startsWith("live ");
-        const uncertain = fault === "live mismatch" || fault === "retained unreadable";
+        const unreadable = fault.startsWith("retained unreadable");
+        const ordinaryFollower = fault === "retained unreadable ordinary";
+        const uncertain = fault === "live mismatch" || unreadable;
         const record = runningSession({
           agentSessionId: "session-uuid",
           agentLaunchId: "launch",
@@ -24012,7 +24019,7 @@ describe("SessionService", () => {
             awaitingPrompt: false,
             coldInput: {
               agentSessionId: "session-uuid",
-              messages: [head, follower],
+              messages: ordinaryFollower ? [head] : [head, follower],
               ...(live
                 ? {}
                 : {
@@ -24051,7 +24058,7 @@ describe("SessionService", () => {
             trips();
             if (!uncertain) mockClaudeJsonlState("working", { lastMtimeMs: Date.now() });
             if (fault === "live commit" || fault === "retained commit") write?.(dataDir, session);
-            if (fault === "retained unreadable") readSessionMock.mockReturnValueOnce(null);
+            if (unreadable) readSessionMock.mockReturnValueOnce(null);
             if (fault === "live mismatch") {
               write?.(dataDir, {
                 ...session,
@@ -24079,14 +24086,32 @@ describe("SessionService", () => {
             );
             await run;
             expect(internals.deliveryRuns.has(record.id)).toBe(false);
-            if (fault === "retained unreadable") {
+            if (unreadable) {
               const memory = service as unknown as { memoryHold: { engaged: boolean } };
               memory.memoryHold.engaged = true;
+              if (ordinaryFollower) {
+                const held = sessions.get(record.id);
+                if (!held) throw new Error("Missing held record");
+                sessions.set(record.id, await withPendingConsent(held));
+              }
               await service.removeQueuedMessage(record.id, head);
               expect(internals.deliveryRuns.has(record.id)).toBe(true);
               expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
+              expect(sessions.get(record.id)?.queuedMessages?.coldInput).toEqual({
+                agentSessionId: "session-uuid",
+                messages: [follower],
+                ...(ordinaryFollower ? { restoreAttempted: true } : {}),
+              });
               expect(typedMessages()).toEqual([]);
               memory.memoryHold.engaged = false;
+              if (ordinaryFollower) {
+                await vi.advanceTimersByTimeAsync(2_000);
+                expect(typedMessages()).toEqual([]);
+                const held = sessions.get(record.id);
+                if (!held) throw new Error("Missing pending consent record");
+                const { taskStatus: _taskStatus, ...cleared } = held;
+                sessions.set(record.id, cleared);
+              }
               await vi.advanceTimersByTimeAsync(5_000);
               await waitForRealTime(() => expect(typedMessages()).toEqual([follower]));
             }
@@ -24113,19 +24138,21 @@ describe("SessionService", () => {
       },
     );
 
-    it.each(["paused", "completed"] as const)(
+    it.each(["stopped", "paused", "errored", "budget_limited", "completed", "killed"] as const)(
       "removes a held head without restarting a %s cold session",
       async (status) => {
         const record = runningSession({
           status,
+          ...(status === "stopped" ? { stopReason: "runtime_lost" } : {}),
+          ...(status === "budget_limited" ? { stopReason: "token_budget" } : {}),
           agentSessionId: "session-uuid",
           agentLaunchId: "launch",
           queuedMessages: {
-            messages: ["held", "follower"],
+            messages: ["held", "follower", "second follower"],
             awaitingPrompt: false,
             coldInput: {
               agentSessionId: "session-uuid",
-              messages: ["held", "follower"],
+              messages: ["held"],
               attempt: {
                 message: "held",
                 typedAt: new Date().toISOString(),
@@ -24136,12 +24163,31 @@ describe("SessionService", () => {
         });
         const sessions = createSessionStore();
         const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockResolvedValue({
+          runtimeAlive: false,
+          paneUsable: false,
+          processAlive: false,
+          probeUnresponsive: false,
+        });
         sessions.set(record.id, record);
         try {
           await service.removeQueuedMessage(record.id, "held");
           expect(sessions.get(record.id)?.status).toBe(status);
-          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["follower"]);
-          expect(sessionServiceInternals(service).deliveryRuns.has(record.id)).toBe(false);
+          expect(sessions.get(record.id)?.queuedMessages).toEqual({
+            messages: ["follower", "second follower"],
+            awaitingPrompt: false,
+            ...(status !== "completed" && status !== "killed"
+              ? {
+                  coldInput: {
+                    agentSessionId: "session-uuid",
+                    messages: ["follower", "second follower"],
+                    restoreAttempted: true,
+                  },
+                }
+              : {}),
+          });
+          expect(internals.deliveryRuns.has(record.id)).toBe(false);
           expect(typedMessages()).toEqual([]);
           expect(createTmuxSessionMock).not.toHaveBeenCalled();
         } finally {
@@ -24149,6 +24195,26 @@ describe("SessionService", () => {
         }
       },
     );
+
+    it("keeps ordinary Remove outside the cold queue", async () => {
+      const record = runningSession({
+        agentSessionId: "session-uuid",
+        queuedMessages: { messages: ["first", "second"], awaitingPrompt: false },
+      });
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      sessions.set(record.id, record);
+      try {
+        await service.removeQueuedMessage(record.id, "first");
+        expect(sessions.get(record.id)?.queuedMessages).toEqual({
+          messages: ["second"],
+          awaitingPrompt: false,
+        });
+        expect(sessionServiceInternals(service).deliveryRuns.has(record.id)).toBe(false);
+      } finally {
+        service.dispose();
+      }
+    });
 
     it.each([
       "follower removed",

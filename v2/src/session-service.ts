@@ -22442,8 +22442,33 @@ export class SessionService {
       cold.agentSessionId === session.agentSessionId &&
       (cold.attempt.queueMessage ?? cold.attempt.message) === message;
     let updated = this.queueRecordWithout(session, message);
-    if (resumeCold) updated = this.writeQueueWithReadback(updated);
-    else writeSession(this.config.dataDir, updated);
+    if (resumeCold) {
+      const queue = updated.queuedMessages;
+      if (
+        queue &&
+        !queue.coldInput &&
+        queue.messages.length > 0 &&
+        session.status !== "spawning" &&
+        !isTerminalSessionStatus(session.status)
+      ) {
+        // Keep the surviving FIFO behind the same native input checks.
+        // Removing a held prompt does not authorize automatic restoration.
+        updated = {
+          ...updated,
+          queuedMessages: {
+            ...queue,
+            coldInput: {
+              agentSessionId: cold.agentSessionId,
+              messages: queue.messages,
+              restoreAttempted: true,
+            },
+          },
+        };
+      }
+      updated = this.writeQueueWithReadback(updated);
+    } else {
+      writeSession(this.config.dataDir, updated);
+    }
     // A removed head ends its trigger-batch hold clock: the same text queued
     // again before the next poll is a new head.
     if (isHead) this.triggerBatchHeadYield.delete(sessionId);
@@ -22457,7 +22482,8 @@ export class SessionService {
         messageLength: message.length,
       },
     });
-    if (resumeCold && updated.queuedMessages?.coldInput) this.ensureDeliveryRunner(sessionId);
+    if (resumeCold && !isTerminalSessionStatus(updated.status) && updated.queuedMessages?.coldInput)
+      this.ensureDeliveryRunner(sessionId);
     return this.enrich(updated);
   }
 

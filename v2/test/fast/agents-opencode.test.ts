@@ -64,7 +64,16 @@ it.each(["empty", "draft", "picker over composer", "compact picker", "outside co
   },
 );
 
-it.each(["wrapped", "misaligned", "quoted picker", "focused picker"])(
+it.each([
+  "wrapped",
+  "joined controls",
+  "sidebar path",
+  "sidebar commands only",
+  "cursor in sidebar",
+  "misaligned",
+  "quoted picker",
+  "focused picker",
+])(
   "recognizes the aligned wrapped OpenCode footer without mistaking transcript for a picker (%s)",
   (state) => {
     const lines = [
@@ -77,14 +86,25 @@ it.each(["wrapped", "misaligned", "quoted picker", "focused picker"])(
       "  ┃",
       "  ┃",
       "  ┃  Build · Big Pickle OpenCode",
-      `  ╹${"▀".repeat(60)}`,
-      `${"   /worktree/long-path-tab".padEnd(51)}ctrl+p`,
+      `  ╹${"▀".repeat(60)}${state.includes("sidebar") ? "    worktree/sidebar-path" : ""}`,
+      state === "joined controls"
+        ? `${"   /worktree/long-path-tab".padEnd(45)}agentsctrl+p`
+        : `${"   /worktree/long-path-tab".padEnd(51)}ctrl+p`,
       `${"   long-path-continuation agents".padEnd(state === "misaligned" ? 50 : 51)}commands`,
       "   more-of-the-long-path",
     ];
+    if (state === "sidebar commands only") {
+      lines[8] = `${"   /worktree/long-path-tab".padEnd(67)}ctrl+p commands`;
+      lines[9] = "   more-of-the-long-path";
+    }
     if (state === "focused picker") lines.push("   View all providers ctrl+a");
-    expect(openCodeComposerFocused({ lines, x: 5, y: 4 })).toBe(
-      state === "wrapped" || state === "quoted picker",
+    expect(
+      openCodeComposerFocused({ lines, x: state === "cursor in sidebar" ? 70 : 5, y: 4 }),
+    ).toBe(
+      state === "wrapped" ||
+        state === "joined controls" ||
+        state === "sidebar path" ||
+        state === "quoted picker",
     );
   },
 );

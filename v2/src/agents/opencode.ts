@@ -216,22 +216,18 @@ export function openCodeComposerFocused(pane: { lines: string[]; x: number; y: n
   if (edge === undefined || x < edge + 3) return false;
   let bottom = y + 1;
   while (lines[bottom]?.[edge] === "┃") bottom += 1;
-  const border = lines[bottom]?.trimEnd();
-  const footer = lines[bottom + 1] ?? "";
-  const commandsColumn = /\bctrl\+p\s*$/.exec(footer)?.index;
+  const border = /^( *)╹▀+(?= |$)/.exec(lines[bottom] ?? "");
+  if (!border || border[1]?.length !== edge || x >= border[0].length) return false;
+  const width = border[0].length;
+  const footer = lines[bottom + 1]?.slice(0, width) ?? "";
+  const commandsColumn = /(?:(?<=agents)|\b)ctrl\+p\s*$/.exec(footer)?.index;
   const commandsVisible =
     /\bcommands\b/.test(footer) ||
     (commandsColumn !== undefined &&
-      /^commands(?:\s|$)/.test(lines[bottom + 2]?.slice(commandsColumn) ?? ""));
+      /^commands(?:\s|$)/.test(lines[bottom + 2]?.slice(commandsColumn, width) ?? ""));
   // A picker can leave the original border and footer visible. Its search
   // cursor must not match the input rows above the composer model row.
-  return (
-    bottom >= y + 2 &&
-    border?.slice(0, edge) === " ".repeat(edge) &&
-    /^╹▀+$/.test(border.slice(edge)) &&
-    x < border.length &&
-    commandsVisible
-  );
+  return bottom >= y + 2 && commandsVisible;
 }
 
 function modelArg(model?: string): string {

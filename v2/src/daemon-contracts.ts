@@ -1280,7 +1280,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
-    "Remove queued message by trimmed text.",
+    "Remove queued message by trimmed text. Messages behind a removed unconfirmed cold head retain native readiness and acknowledgement checks.",
     {
       body: body("QueueMessageRequest", [
         field("message", "string", "Nonblank queued message text, trimmed before lookup.", true),
