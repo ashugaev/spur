@@ -276,6 +276,7 @@ export function DirectTerminal({
   const [terminalLinksOpen, setTerminalLinksOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [queueConflictError, setQueueConflictError] = useState<string | null>(null);
   const [voiceAttachments, setVoiceAttachments] = useState<FileAttachment[]>([]);
   const { toasts, showErrorToast, dismissToast } = useToasts();
   const sessionApiId = apiSessionId ?? sessionId;
@@ -368,7 +369,10 @@ export function DirectTerminal({
 
   useScreenWakeLock(true);
   const voice = useVoiceInput({ contextKey: `terminal:${sessionId}` });
-  const terminalError = (voice.voiceModalOpen ? null : voice.voiceError) ?? submitError;
+  const terminalError =
+    voice.voiceModalOpen && voice.voiceError === queueConflictError
+      ? submitError
+      : (voice.voiceError ?? submitError);
   const draftHistory = useInputHistory(TERMINAL_DRAFT_HISTORY_STORAGE_KEY);
 
   const addVoiceImageFiles = useCallback(
@@ -395,6 +399,7 @@ export function DirectTerminal({
       attachments: FileAttachment[],
       options: { queue: boolean; interrupt?: boolean },
     ) => {
+      setQueueConflictError(null);
       const encodedAttachments = encodeFileAttachments(attachments);
       assertAttachmentsWithinLimit(encodedAttachments);
       const message = text.trim();
@@ -417,10 +422,15 @@ export function DirectTerminal({
       });
       if (!response.ok) {
         const payload = await readResponsePayload(response);
-        if (response.status === 409 && isQuotaBlockedPayload(payload)) {
-          showErrorToast("Message not sent — this session is currently rate limited");
+        const error = responseErrorMessage(payload, "Failed to send session message");
+        if (response.status === 409) {
+          if (isQuotaBlockedPayload(payload)) {
+            showErrorToast("Message not sent — this session is currently rate limited");
+          } else if (options.queue) {
+            setQueueConflictError(error);
+          }
         }
-        throw new Error(responseErrorMessage(payload, "Failed to send session message"));
+        throw new Error(error);
       }
       setSubmitError(null);
     },
@@ -491,6 +501,7 @@ export function DirectTerminal({
         }
         return;
       }
+      setQueueConflictError(null);
       const socket = websocketRef.current;
       if (
         !socket ||
