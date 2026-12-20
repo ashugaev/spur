@@ -1787,6 +1787,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [answerVersion, rawSession],
   );
   const [message, setMessage] = useState("");
+  const draftGeneration = useRef(0);
+  const editMessage = (value: Parameters<typeof setMessage>[0]) => {
+    draftGeneration.current += 1;
+    setMessage(value);
+  };
   const [error, setError] = useState<SessionLoadFailure | null>(null);
   const [busyRequestAction, setBusyAction] = useState<string | null>(null);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
@@ -1830,7 +1835,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const voice = useVoiceInput({
     contextKey: `session:${sessionId}`,
     onTranscribed: (text) =>
-      setMessage((current) => (current.trim() ? `${current}\n${text}` : text)),
+      editMessage((current) => (current.trim() ? `${current}\n${text}` : text)),
   });
   const [locationSearch, setLocationSearch] = useState("");
   const [logsOpen, setLogsOpen] = useState(false);
@@ -2218,6 +2223,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     options: { skipKillConfirm?: boolean } = {},
   ) => {
     const actionLabel = action === "complete" ? "close" : action;
+    const submittedDraftGeneration = draftGeneration.current;
     const daemonOperation = action === "complete" || action === "restore" || action === "reopen";
     const consumer = lifecycleRef.current;
     let owner: LifecycleIntent | null = null;
@@ -2329,7 +2335,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           messageHistory.saveEntry(submittedMessage);
         }
         if (body?.["wakeIfStopped"] === true) {
-          setMessage((current) => (current === message ? "" : current));
+          if (draftGeneration.current === submittedDraftGeneration) setMessage("");
         } else {
           setMessage("");
           setAttachments([]);
@@ -2553,6 +2559,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const addFiles = (files: FileList | File[] | null) => {
+    if (!files?.length) return;
+    draftGeneration.current += 1;
     void fileAttachmentsFromFiles(files)
       .then((entries) => {
         if (entries.length === 0) return;
@@ -3289,7 +3297,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   ) : null}
                   {canPause(session) ? (
                     <button
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || session.queuedMessages.coldInputPending}
                       onClick={() => {
                         closeSessionMenu();
                         void handleAction("restore", { restart: true });
@@ -3534,7 +3542,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       clearLabel="Clear message"
                       minHeightClass="min-h-24"
                       onAddFiles={addFiles}
-                      onChange={setMessage}
+                      onChange={editMessage}
                       onKeyDown={(event) => {
                         if (isVoiceToggleHotkey(event)) {
                           event.preventDefault();
@@ -3548,11 +3556,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           );
                         }
                       }}
-                      onRemoveAttachment={(index) =>
+                      onRemoveAttachment={(index) => {
+                        draftGeneration.current += 1;
                         setAttachments((current) =>
                           current.filter((_, currentIndex) => currentIndex !== index),
-                        )
-                      }
+                        );
+                      }}
                       placeholder={voicePlaceholder("Message...", voice)}
                       textareaRef={messageRef}
                       value={message}
@@ -3587,12 +3596,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                               : null
                           }
                           onSelect={(entry) =>
-                            insertTextAtCursor(messageRef.current, entry.insertText, setMessage)
+                            insertTextAtCursor(messageRef.current, entry.insertText, editMessage)
                           }
                         />
                         <InputHistoryButton
                           entries={messageHistory.entries}
-                          onSelect={setMessage}
+                          onSelect={editMessage}
                         />
                         <button
                           aria-busy={busyAction === "send" || undefined}

@@ -835,6 +835,26 @@ test.describe("S1: Session detail header", () => {
     expect(calls).toBe(1);
   });
 
+  test("disables Restart from overflow while cold input is pending", async ({ page }) => {
+    const session = makeWorkingSession({
+      id: "detail-restart-with-cold-input",
+      queuedMessages: { messages: ["held"], awaitingPrompt: true, coldInputPending: true },
+    });
+    await mockSessionDetail(page, session);
+    let calls = 0;
+    await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
+      calls += 1;
+      return route.fulfill({ json: session });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    await page.getByRole("button", { name: "More session actions" }).click();
+    const restart = page.getByRole("menuitem", { name: "Restart session" });
+    await expect(restart).toBeDisabled();
+    await restart.click({ force: true });
+    await expect(restart).toBeVisible();
+    expect(calls).toBe(0);
+  });
+
   test("kebab menu opens Change title on a touch device with no prior hover", async ({
     browser,
   }) => {
@@ -2723,7 +2743,9 @@ test.describe("S2b: Conversation dialog", () => {
 
 // S3: Message section
 test.describe("S3: Message section", () => {
-  test("adopts a durable queue receipt from the cold composer", async ({ page }, testInfo) => {
+  test("adopts a durable queue receipt without clearing an identical recomposed draft", async ({
+    page,
+  }, testInfo) => {
     const session = makeStoppedSession({
       id: "detail-cold-prompt",
       state: "stale",
@@ -2760,13 +2782,14 @@ test.describe("S3: Message section", () => {
     await queue.click();
 
     await expect(page.getByRole("button", { name: "Queueing message" })).toBeDisabled();
-    await composer.fill("Write the next prompt");
+    await composer.clear();
+    await composer.fill("Continue the task");
     admit();
     await expect(
       page.getByRole("list", { name: "Queued messages list" }).getByText("Continue the task"),
     ).toBeVisible();
     expect(requests).toEqual([{ message: "Continue the task", queue: true, wakeIfStopped: true }]);
-    await expect(composer).toHaveValue("Write the next prompt");
+    await expect(composer).toHaveValue("Continue the task");
     if (process.env.SPUR_SESSION_ARTIFACTS_DIR)
       await page.screenshot({ path: testInfo.outputPath("cold-queued.png") });
   });

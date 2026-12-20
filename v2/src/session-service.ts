@@ -3885,6 +3885,7 @@ async function waitForRestorePlan(
   worktreePath: string,
   restoreMessage: string,
   options?: {
+    agentSessionId?: string;
     claudeSettingsPath?: string;
     codexHomePath?: string;
     cursorConfigDir?: string;
@@ -28181,17 +28182,34 @@ export class SessionService {
       request.force === true,
     );
     operation?.assertActive();
-    // Past both gates above (restorability, foreign-process): this restore is
-    // actually going to proceed, so clear the GitHub poll-disable registry for this
-    // session now, not earlier — a rejected restore (not restorable, or refused over
-    // a live foreign process) must stay a no-op for the caller AND leave the durable
-    // disable untouched, or a poll-eligible (running/stale-parked) session would pick
-    // up a spurious source.poll.disabled on its very next cycle. Re-probes the PR
-    // immediately instead of waiting on the bounded recheck window. Covers spur
-    // restore, spur reopen (funnels here via reopenLocked), and the automatic reboot
-    // restore (restoreRebootedSessions -> this.restore). Swallowed: a failed clear
-    // must never fail a restore, and the recheck window still recovers the session
-    // on its own.
+    const authorization =
+      preparedAuthorization ??
+      (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
+    operation?.assertActive();
+    const checkedCodexResumeId = authorization.checkedCodexResumeId;
+    const expectedColdConversation = readSession(this.config.dataDir, sessionId)?.queuedMessages
+      ?.coldInput?.agentSessionId;
+    // Claude only resumes a pinned conversation if its transcript exists.
+    // Keep the probe's plan and rebuild the resume command with the final hook options.
+    const coldClaudePlan =
+      expectedColdConversation && current.agent === "claude"
+        ? await wait(
+            waitForRestorePlan(current.agent, current.worktreePath, "", {
+              agentSessionId: expectedColdConversation,
+            }),
+          )
+        : undefined;
+    operation?.assertActive();
+    if (
+      expectedColdConversation &&
+      (current.agentSessionId !== expectedColdConversation ||
+        checkedCodexResumeId === null ||
+        coldClaudePlan === null)
+    ) {
+      throw new Error("Original conversation is unavailable for cold prompt delivery");
+    }
+    // Clear polling only after restorability, ownership, and native-resume checks.
+    // A failed clear still recovers through the bounded recheck window.
     try {
       await this.enableSourcePoll(sessionId);
     } catch (error) {
@@ -28209,14 +28227,6 @@ export class SessionService {
       : null;
     operation?.assertActive();
     if (current.agent === "cursor") this.cursorJsonlReaders.delete(sessionId);
-    const authorization =
-      preparedAuthorization ??
-      (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
-    operation?.assertActive();
-    const checkedCodexResumeId = authorization.checkedCodexResumeId;
-    const expectedColdConversation = session.queuedMessages?.coldInput?.agentSessionId;
-    if (expectedColdConversation && checkedCodexResumeId === null)
-      throw new Error("Original conversation is unavailable for cold prompt delivery");
     let authRegistration: AuthRegistration | undefined;
     try {
       authRegistration = authorization.selection
@@ -28246,7 +28256,6 @@ export class SessionService {
     let restoreGeneration: PaneGeneration | null = null;
     let restoreAgentLaunchId: string | null = null;
     let launched = false;
-    let coldResumeRefused = false;
 
     try {
       const sessionToolDir = this.prepareSessionTools(current.id, current.agent, current.project);
@@ -28347,8 +28356,9 @@ export class SessionService {
       });
       const pinnedCodexId =
         current.agent === "codex" ? (checkedCodexResumeId ?? current.agentSessionId) : undefined;
-      const launchPlan =
-        pinnedCodexId || checkedCodexResumeId === null
+      const launchPlan = coldClaudePlan
+        ? { ...coldClaudePlan, initialMessage: restorePrompt }
+        : pinnedCodexId || checkedCodexResumeId === null
           ? null
           : await wait(
               waitForRestorePlan(
@@ -28397,13 +28407,6 @@ export class SessionService {
       // because its transcript is missing (both skip the resume plan below).
       const freshLaunchFallback =
         !launchPlan && (!restoredAgentSessionId || Boolean(pinnedClaudeId));
-      if (
-        expectedColdConversation &&
-        (freshLaunchFallback || restoredAgentSessionId !== expectedColdConversation)
-      ) {
-        coldResumeRefused = true;
-        throw new Error("Original conversation is unavailable for cold prompt delivery");
-      }
       await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
         if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
@@ -28491,7 +28494,10 @@ export class SessionService {
           mcpSidecarUpdate,
         );
         operation?.assertActive();
-        writeSession(this.config.dataDir, provisional);
+        writeSession(
+          this.config.dataDir,
+          retainColdQueue(provisional, readSession(this.config.dataDir, sessionId)),
+        );
         return this.lifecycleStamp(provisional);
       });
       try {
@@ -28665,7 +28671,6 @@ export class SessionService {
         this.restoreWarmupUntil.delete(sessionId);
       }
       if (operation?.signal.aborted) throw operation.signal.reason;
-      if (coldResumeRefused) throw error;
       if (error instanceof SubmitAckTimeoutError && error.processAlive) {
         return withLocks(async () => {
           const latest = readSession(this.config.dataDir, sessionId);
@@ -28702,12 +28707,16 @@ export class SessionService {
           delete recovered.queuedMessageTyped;
           delete recovered.submitRequeuedMessage;
           delete recovered.submitFailedMessage;
-          const persistedRecovered = await this.captureAgentSessionId(
+          let persistedRecovered = await this.captureAgentSessionId(
             retainFinalQuestionSubmit(recovered, latest),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
           );
           operation?.assertActive();
+          persistedRecovered = retainColdQueue(
+            persistedRecovered,
+            readSession(this.config.dataDir, sessionId),
+          );
           persistedRecovered.restoredAt = nowIso();
           writeSession(this.config.dataDir, persistedRecovered);
           await this.refreshDashboardCacheEntry(persistedRecovered);
@@ -28830,12 +28839,16 @@ export class SessionService {
       delete restored.queuedMessageTyped;
       delete restored.submitRequeuedMessage;
       delete restored.submitFailedMessage;
-      const persistedRestored = await this.captureAgentSessionId(
+      let persistedRestored = await this.captureAgentSessionId(
         retainFinalQuestionSubmit(restored, latestBeforeCommit),
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
         operation,
       );
       operation?.assertActive();
+      persistedRestored = retainColdQueue(
+        persistedRestored,
+        readSession(this.config.dataDir, sessionId),
+      );
       writeSession(this.config.dataDir, persistedRestored);
       await this.startAutoStartSidecars(
         persistedRestored,
@@ -31040,17 +31053,20 @@ export class SessionService {
       attempt.ackBaseline,
     );
     if (!(await binding?.scan(attempt.message))?.found) return;
-    await this.withWorkspaceLifecycleLocks(session.id, async () => {
-      const latest = readSession(this.config.dataDir, session.id);
-      if (
-        !latest ||
-        latest.agentSessionId !== cold.agentSessionId ||
-        !isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, attempt)
-      )
-        return;
-      this.queuedDeliveryAckedAt.set(session.id, Date.now());
-      this.writeQueueWithout(latest, attempt.message);
-    });
+    await this.withPaneWriteLock(session.tmuxSession, () =>
+      this.withWorkspaceLifecycleLocks(session.id, async () => {
+        const latest = readSession(this.config.dataDir, session.id);
+        if (
+          !latest ||
+          latest.tmuxSession !== session.tmuxSession ||
+          latest.agentSessionId !== cold.agentSessionId ||
+          !isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, attempt)
+        )
+          return;
+        this.queuedDeliveryAckedAt.set(session.id, Date.now());
+        this.writeQueueWithout(latest, attempt.message);
+      }),
+    );
   }
 
   private async runDeliveryLoop(sessionId: string): Promise<void> {

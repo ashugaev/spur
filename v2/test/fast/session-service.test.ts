@@ -23237,6 +23237,98 @@ describe("SessionService", () => {
       }
     });
 
+    it("commits a stopped cold acknowledgement after an active restore and delivers the follower once", async () => {
+      const record = runningSession({
+        status: "stopped",
+        stopReason: "stale_timeout",
+        agentSessionId: "session-uuid",
+        queuedMessages: {
+          messages: ["acknowledged", "next"],
+          awaitingPrompt: true,
+          coldInput: {
+            agentSessionId: "session-uuid",
+            messages: ["acknowledged", "next"],
+            restoreAttempted: true,
+            attempt: {
+              message: "acknowledged",
+              typedAt: "2026-03-18T10:04:00.000Z",
+              ackBaseline: restartBaseline,
+            },
+          },
+        },
+      });
+      const sessions = createSessionStore(record);
+      let launched = false;
+      tmuxSessionExistsMock.mockImplementation(async () => launched);
+      createTmuxSessionMock.mockImplementation(async () => {
+        launched = true;
+      });
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      let finishScan!: () => void;
+      const pendingScan = new Promise<void>((resolve) => {
+        finishScan = resolve;
+      });
+      const match = { found: true, lastScannedFile: restartBaseline.file };
+      const scan = vi.fn(async () => {
+        await pendingScan;
+        return match;
+      });
+      resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline: restartBaseline,
+        scan: vi.fn().mockResolvedValue(match),
+      });
+      let openPlan!: () => void;
+      const pendingPlan = new Promise<void>((resolve) => {
+        openPlan = resolve;
+      });
+      const plan = {
+        launchCommand: "claude --resume session-uuid",
+        initialMessage: "",
+        readyMarkers: [],
+      };
+      buildAgentRestorePlanMock.mockImplementation(async () => {
+        await pendingPlan;
+        return plan;
+      });
+      const service = await liveService();
+      try {
+        await waitForRealTime(() => expect(scan).toHaveBeenCalledWith("acknowledged"));
+        const restoration = service.restore(record.id);
+        try {
+          await waitForRealTime(() => expect(buildAgentRestorePlanMock).toHaveBeenCalled());
+          finishScan();
+          // Let the positive scan and the commit's uncontested microtasks run.
+          const realTimers =
+            await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
+          await realTimers.setImmediate();
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+            "acknowledged",
+            "next",
+          ]);
+        } finally {
+          openPlan();
+          await expect(restoration).resolves.toMatchObject({
+            status: "running",
+            agentSessionId: "session-uuid",
+          });
+        }
+        await waitForRealTime(() =>
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["next"]),
+        );
+        await vi.advanceTimersByTimeAsync(40_000);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+        await waitForRealTime(() => expect(typedMessages()).toEqual(["next"]));
+        await waitForRealTime(() =>
+          expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]),
+        );
+        expect(createTmuxSessionMock).toHaveBeenCalledOnce();
+      } finally {
+        finishScan();
+        service.dispose();
+      }
+    });
+
     it("promotes the stored decorated duplicate to the cold acknowledgement fence", async () => {
       const sessions = createSessionStore();
       const decorated = "Answers to your questions:\n\nUse UTC.\n\nContinue";
@@ -54561,7 +54653,24 @@ describe("SessionService", () => {
     ).toBe(true);
   });
 
-  it("holds cold prompts when explicit restore cannot resume the original Claude conversation", async () => {
+  it("holds cold prompts, polling disables, and MCP startup when the native conversation is missing", async () => {
+    loadConfigMock.mockReturnValue({
+      ...baseConfig(),
+      projects: {
+        api: {
+          ...baseConfig().projects.api,
+          sidecars: {
+            mcpsvc: {
+              command: "pnpm mcp",
+              autoStart: true,
+              mcp: { server: "mcpsvc", portId: "http", path: "/mcp" },
+            },
+          },
+          sources: { gh: { type: "github" } },
+        },
+      },
+    });
+    clearGitHubPollDisabledSessionMock.mockReturnValue(42);
     buildAgentRestorePlanMock.mockResolvedValue(null);
     const sessions = createSessionStore();
     sessions.set(
@@ -54583,14 +54692,77 @@ describe("SessionService", () => {
     );
     tmuxSessionExistsMock.mockResolvedValue(false);
     const service = await createDisposedSessionService();
+    const clearPollOverride = vi.fn(() => 42);
+    service.setPollDisabledOverrideClearer(clearPollOverride);
     mockTimerPromisesSleepWithFakeTimers();
     await expect(service.restore("api-1")).rejects.toThrow(
       "Original conversation is unavailable for cold prompt delivery",
     );
     expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    expect.soft(createTmuxSidecarSessionMock).not.toHaveBeenCalled();
+    expect.soft(clearGitHubPollDisabledSessionMock).not.toHaveBeenCalled();
+    expect.soft(clearPollOverride).not.toHaveBeenCalled();
     expect(killTmuxSessionMock).not.toHaveBeenCalled();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["keep this"]);
+  });
+
+  it("keeps a removed cold follower out of the final restore write", async () => {
+    const record = runningSession({
+      status: "stopped",
+      stopReason: "stale_timeout",
+      agentSessionId: "session-uuid",
+      queuedMessages: {
+        messages: ["keep this", "remove this"],
+        awaitingPrompt: false,
+        coldInput: {
+          agentSessionId: "session-uuid",
+          messages: ["keep this", "remove this"],
+          restoreAttempted: true,
+        },
+      },
+    });
+    const sessions = createSessionStore(record);
+    let launched = false;
+    tmuxSessionExistsMock.mockImplementation(async () => launched);
+    createTmuxSessionMock.mockImplementation(async () => {
+      launched = true;
+    });
+    const service = await createDisposedSessionService();
+    service.dispose();
+    let releaseCheck!: () => void;
+    const pendingCheck = new Promise<void>((resolve) => {
+      releaseCheck = resolve;
+    });
+    let reachCheck!: () => void;
+    const reachedCheck = new Promise<void>((resolve) => {
+      reachCheck = resolve;
+    });
+    const generationCheck = vi.spyOn(
+      service as unknown as { paneGenerationMatches(): Promise<boolean> },
+      "paneGenerationMatches",
+    );
+    generationCheck
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockImplementationOnce(async () => {
+        reachCheck();
+        await pendingCheck;
+        return true;
+      });
+    const restored = service.restore(record.id);
+    try {
+      await Promise.race([reachedCheck, restored]);
+      expect(generationCheck).toHaveBeenCalledTimes(3);
+      await service.removeQueuedMessage(record.id, "remove this");
+    } finally {
+      releaseCheck();
+      await restored;
+    }
+    expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+      messages: ["keep this"],
+      coldInput: { messages: ["keep this"] },
+    });
   });
 
   it("refuses to tear down a live runtime for restart while cold prompts are held", async () => {

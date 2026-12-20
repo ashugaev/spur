@@ -3834,9 +3834,9 @@ describe("SessionDetail voice input", () => {
     });
   });
 
-  it.each([false, true])(
+  it.each(["unchanged", "different", "recomposed", "attachment"])(
     "queues a cold prompt once and preserves a newer draft (%s)",
-    async (edit) => {
+    async (draft) => {
       let respond!: (response: Response) => void;
       const reply = new Promise<Response>((resolve) => {
         respond = resolve;
@@ -3872,10 +3872,20 @@ describe("SessionDetail voice input", () => {
       fireEvent.click(queue);
       expect(requests).toEqual([{ message: "continue work", queue: true, wakeIfStopped: true }]);
       expect(textarea).toHaveValue(" continue work ");
-      if (edit) fireEvent.change(textarea, { target: { value: "new draft" } });
+      const nextDraft = draft === "different" ? "new draft" : " continue work ";
+      if (draft === "attachment") {
+        fireEvent.drop(textarea, {
+          dataTransfer: { files: [new File(["note"], "note.txt", { type: "text/plain" })] },
+        });
+      } else if (draft !== "unchanged") {
+        fireEvent.change(textarea, { target: { value: "" } });
+        fireEvent.change(textarea, { target: { value: nextDraft } });
+      }
       respond(Response.json({ sessionId: "api-a1", queued: true }));
       await waitFor(() => expect(queue).not.toHaveAttribute("aria-busy"));
-      expect(textarea).toHaveValue(edit ? "new draft" : "");
+      expect(textarea).toHaveValue(draft === "unchanged" ? "" : nextDraft);
+      if (draft === "attachment")
+        expect(await screen.findByRole("button", { name: "Remove note.txt" })).toBeVisible();
     },
   );
 
@@ -9898,6 +9908,24 @@ describe("SessionDetail lifecycle operation", () => {
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
     expect(screen.queryByRole("menuitem", { name: "Restart session" })).not.toBeInTheDocument();
+  });
+
+  it("disables Restart while a live session has queued cold input", async () => {
+    const restore = vi.fn(async () => new Response("{}"));
+    mockLifecycleFetch(
+      () =>
+        sessionFixture({
+          queuedMessages: { messages: ["held"], awaitingPrompt: true, coldInputPending: true },
+        }),
+      restore,
+    );
+    render(<SessionDetail sessionId="api-a1" />);
+    await advance();
+    fireEvent.click(screen.getByRole("button", { name: "More session actions" }));
+    const restart = screen.getByRole("menuitem", { name: "Restart session" });
+    expect(restart).toBeDisabled();
+    fireEvent.click(restart);
+    expect(restore).not.toHaveBeenCalled();
   });
 
   it("hands a settled receipt to current Waiting before the restore POST resolves", async () => {
