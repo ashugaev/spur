@@ -1844,6 +1844,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [logsRetrying, setLogsRetrying] = useState(false);
   const logsRequestId = useRef(0);
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
+  const attachmentsRef = useRef(attachments);
+  const pendingAttachmentAdds = useRef(Promise.resolve());
+  const editAttachments = (next: FileAttachment[]) => {
+    if (next === attachmentsRef.current) return;
+    attachmentsRef.current = next;
+    draftGeneration.current += 1;
+    setAttachments(next);
+  };
   const [conversation, setConversation] = useState<ConversationResponse | null>(null);
   // Absolute transcript index of the oldest page currently requested. null
   // means "follow the live tail" (the default, no `from` query param).
@@ -2328,6 +2336,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         const accepted = consumer.acceptMutation(payload as SpurSessionView, owner);
         if (accepted) publishLifecycleSession(accepted);
       }
+      let coldDraftCleared: Promise<void> | undefined;
       if (action === "send") {
         const submittedMessage =
           body && typeof body["message"] === "string" ? body["message"].trim() : "";
@@ -2335,10 +2344,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           messageHistory.saveEntry(submittedMessage);
         }
         if (body?.["wakeIfStopped"] === true) {
-          if (draftGeneration.current === submittedDraftGeneration) setMessage("");
+          const clearColdDraft = async () => {
+            let pending: Promise<void>;
+            do {
+              pending = pendingAttachmentAdds.current;
+              await pending;
+              if (!isCurrentAction() || draftGeneration.current !== submittedDraftGeneration)
+                return;
+            } while (pending !== pendingAttachmentAdds.current);
+            setMessage("");
+          };
+          coldDraftCleared = clearColdDraft();
         } else {
           setMessage("");
-          setAttachments([]);
+          if (attachmentsRef.current.length) editAttachments([]);
         }
         // A 200 Send now the agent never acked: typed, not confirmed; the
         // banner holds further sends until the agent shows activity.
@@ -2351,7 +2370,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         }
         showQueuedAheadToast(payload);
       }
-      if (!owner) await loadSession();
+      if (!owner) await Promise.all([loadSession(), coldDraftCleared]);
       else if (!daemonOperation) consumer.hold(owner);
       return true;
     } catch (actionError) {
@@ -2560,17 +2579,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   const addFiles = (files: FileList | File[] | null) => {
     if (!files?.length) return;
-    draftGeneration.current += 1;
-    void fileAttachmentsFromFiles(files)
-      .then((entries) => {
-        if (entries.length === 0) return;
-        let rejectedMessage: string | null = null;
-        setAttachments((prev) => {
-          const result = mergeAttachmentsWithinLimit(prev, entries);
-          rejectedMessage = result.rejectedMessage;
-          return result.attachments;
-        });
-        if (rejectedMessage) showErrorToast(rejectedMessage);
+    const selected = Array.from(files);
+    pendingAttachmentAdds.current = pendingAttachmentAdds.current
+      .then(async () => {
+        const entries = await fileAttachmentsFromFiles(selected);
+        if (currentSessionIdRef.current !== sessionId) return;
+        const result = mergeAttachmentsWithinLimit(attachmentsRef.current, entries);
+        if (result.rejectedMessage) showErrorToast(result.rejectedMessage);
+        else editAttachments(result.attachments);
       })
       .catch(() => {});
   };
@@ -3557,10 +3573,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         }
                       }}
                       onRemoveAttachment={(index) => {
-                        draftGeneration.current += 1;
-                        setAttachments((current) =>
-                          current.filter((_, currentIndex) => currentIndex !== index),
-                        );
+                        const current = attachmentsRef.current;
+                        const removed = attachments[index];
+                        if (removed && current.includes(removed))
+                          editAttachments(current.filter((attachment) => attachment !== removed));
                       }}
                       placeholder={voicePlaceholder("Message...", voice)}
                       textareaRef={messageRef}

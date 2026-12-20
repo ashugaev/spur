@@ -3297,6 +3297,27 @@ function withQueuedMessages(
   };
 }
 
+function matchesColdRestoreInput(provisional: SessionRecord, latest: SessionRecord): boolean {
+  // Opening the session records a view timestamp independently of runtime ownership.
+  const { lastOpenedAt: _previousView, ...original } = provisional;
+  const { lastOpenedAt: _currentView, ...current } = latest;
+  if (isDeepStrictEqual(original, current)) return true;
+  const before = queuedMessages(original);
+  const after = queuedMessages(current);
+  // Queue removal advances updatedAt while the pane owner waits for readiness.
+  return (
+    before[0] === after[0] &&
+    after.length < before.length &&
+    isDeepStrictEqual(
+      current,
+      withQueuedMessages(
+        { ...original, updatedAt: current.updatedAt },
+        before.filter((message) => after.includes(message)),
+      ),
+    )
+  );
+}
+
 // session.spawn.failed details: messages queued while spawning stay on the
 // errored record; a kill mid-spawn keeps the killed record, whose queue the
 // kill already dropped.
@@ -28471,7 +28492,7 @@ export class SessionService {
       launched = true;
       restoreGeneration = await wait(this.capturePaneGeneration(current));
       operation?.assertActive();
-      claim = await withLocks(async () => {
+      const provisional = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !latest ||
@@ -28494,12 +28515,13 @@ export class SessionService {
           mcpSidecarUpdate,
         );
         operation?.assertActive();
-        writeSession(
-          this.config.dataDir,
-          retainColdQueue(provisional, readSession(this.config.dataDir, sessionId)),
-        );
-        return this.lifecycleStamp(provisional);
+        const persisted = retainColdQueue(provisional, readSession(this.config.dataDir, sessionId));
+        writeSession(this.config.dataDir, persisted);
+        const normalized = readSession(this.config.dataDir, sessionId);
+        if (!normalized) throw new Error(`Session ${sessionId} disappeared during restore launch`);
+        return normalized;
       });
+      claim = this.lifecycleStamp(provisional);
       try {
         await wait(
           waitForTmuxReady(current.tmuxSession, restoreReadyMarkers, undefined, {
@@ -28587,17 +28609,22 @@ export class SessionService {
               authorizeInput: (send) =>
                 withLocks(async () => {
                   operation?.assertActive();
-                  const latest = readSession(this.config.dataDir, sessionId);
+                  const paneTarget = readSession(this.config.dataDir, sessionId);
                   if (
-                    !latest ||
+                    !paneTarget ||
                     reopenInvalidated() ||
                     !restoreGeneration ||
-                    !this.lifecycleStampMatches(latest, claim) ||
-                    !(await this.paneGenerationMatches(latest, restoreGeneration))
+                    !(await this.paneGenerationMatches(paneTarget, restoreGeneration))
                   ) {
                     return false;
                   }
                   operation?.assertActive();
+                  const latest = readSession(this.config.dataDir, sessionId);
+                  if (!latest || reopenInvalidated()) return false;
+                  const maySend = provisional.queuedMessages?.coldInput
+                    ? matchesColdRestoreInput(provisional, latest)
+                    : this.lifecycleStampMatches(latest, claim);
+                  if (!maySend) return false;
                   await send();
                   return true;
                 }),

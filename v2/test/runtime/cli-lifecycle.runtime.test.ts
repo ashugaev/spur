@@ -4689,6 +4689,105 @@ projects:
     expect(recoveries).toHaveLength(1);
   });
 
+  it("resumes a runtime-lost Claude session when a cold follower is removed before readiness", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-cold-restore-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const claude = join(context.fakeBinDir, "claude");
+    await writeFile(join(context.fakeBinDir, "claude-base"), await readFile(claude));
+    await writeFile(
+      claude,
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--resume" ]]; then
+  touch "$SPUR_FAKE_AGENT_LOG_DIR/restore-entered"
+  until [[ -f "$SPUR_FAKE_AGENT_LOG_DIR/restore-ready" ]]; do sleep 0.05; done
+fi
+source "$(dirname "$0")/claude-base"
+`,
+    );
+    const configPath = await context.writeConfig(
+      "cold-restore.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (await context.execCli(["--config", configPath, "spawn", "api", "base task", "--json"]))
+        .stdout,
+    ) as SessionView;
+    const readRecord = () => readSession(context.dataDir, spawned.id);
+    await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: base task"),
+    });
+    await killTmuxSession(spawned.tmuxSession);
+    await pollUntil(() => context.fetchJson<SessionView>(`/sessions/${spawned.id}`), {
+      timeoutMs: 15_000,
+      accept: (view) => view.coldPromptAvailable === true && view.stopReason === "runtime_lost",
+    });
+    const stopped = readRecord();
+    if (!stopped?.agentSessionId || !stopped.agentLaunchId)
+      throw new Error("Missing stopped native session and launch IDs");
+    const messages = ["keep this prompt", "remove this prompt"];
+    writeSession(context.dataDir, {
+      ...stopped,
+      taskStatus: {
+        state: "completed",
+        revision: stopped.taskStatusRevision ?? 0,
+        agentLaunchId: stopped.agentLaunchId,
+        updatedAt: stopped.updatedAt,
+      },
+      queuedMessages: {
+        messages,
+        awaitingPrompt: false,
+        coldInput: { agentSessionId: stopped.agentSessionId, messages, restoreAttempted: true },
+      },
+    });
+
+    const restore = context.fetchJson<SessionView>(`/sessions/${spawned.id}/restore`, {
+      method: "POST",
+    });
+    try {
+      await pollUntil(async () => readRecord(), {
+        timeoutMs: 15_000,
+        accept: (record) =>
+          record?.status === "running" && existsSync(join(context.agentLogDir, "restore-entered")),
+      });
+      expect(readRecord()).not.toHaveProperty("taskStatus");
+      const afterRemoval = await context.fetchJson<SessionView>(
+        `/sessions/${spawned.id}/queue/remove`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ message: messages[1] }),
+        },
+      );
+      expect(afterRemoval.queuedMessages?.messages).toEqual([messages[0]]);
+    } finally {
+      await writeFile(join(context.agentLogDir, "restore-ready"), "");
+      await expect(restore).resolves.toMatchObject({
+        status: "running",
+        agentSessionId: stopped.agentSessionId,
+      });
+    }
+    const pane = await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 45_000,
+      accept: (pane) => pane.includes("ack: keep this prompt"),
+    });
+    expect(pane.match(/ack: keep this prompt\b/g)).toHaveLength(1);
+    expect(pane).not.toContain("remove this prompt");
+    await pollUntil(async () => readRecord(), {
+      timeoutMs: 10_000,
+      accept: (record) => record !== null && !record.queuedMessages?.coldInput,
+    });
+  });
+
   it("restores a manually stopped session in place without sending a restore prompt", async () => {
     const result = await runRestoreScenario({
       configName: "restore-paused.yaml",

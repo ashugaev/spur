@@ -2794,6 +2794,69 @@ test.describe("S3: Message section", () => {
       await page.screenshot({ path: testInfo.outputPath("cold-queued.png") });
   });
 
+  for (const acceptedAfterReceipt of [false, true]) {
+    test(`reconciles a cold receipt during oversized attachment validation (later accepted file: ${acceptedAfterReceipt})`, async ({
+      page,
+    }) => {
+      const session = makeStoppedSession({
+        id: "detail-cold-attachment-validation",
+        state: "stale",
+        coldPromptAvailable: true,
+      });
+      let admit!: () => void;
+      const admission = new Promise<void>((resolve) => {
+        admit = resolve;
+      });
+      await mockSessionDetail(page, session);
+      await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
+        await admission;
+        session.queuedMessages = {
+          messages: ["Continue the task"],
+          awaitingPrompt: true,
+          coldInputPending: true,
+        };
+        await route.fulfill({ json: { sessionId: session.id, queued: true } });
+      });
+      await page.addInitScript(() => {
+        const read = FileReader.prototype.readAsDataURL;
+        FileReader.prototype.readAsDataURL = function (blob) {
+          if (blob instanceof File && blob.name === "large.txt") {
+            document.addEventListener("release-large-file", () => read.call(this, blob), {
+              once: true,
+            });
+          } else read.call(this, blob);
+        };
+      });
+      await page.goto(`/sessions/${session.id}`);
+      const composer = page.getByPlaceholder("Message...");
+      const dropFile = (oversized: boolean) =>
+        composer.evaluate((element, oversized) => {
+          const file = oversized
+            ? new File([new Uint8Array(6 * 1024 * 1024)], "large.txt", { type: "text/plain" })
+            : new File(["note"], "note.txt", { type: "text/plain" });
+          const dataTransfer = new DataTransfer();
+          dataTransfer.items.add(file);
+          element.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
+        }, oversized);
+
+      await composer.fill("Continue the task");
+      await page.getByRole("button", { name: /^queue$/i }).click();
+      await expect(page.getByRole("button", { name: "Queueing message" })).toBeDisabled();
+      await dropFile(true);
+      admit();
+      await expect(
+        page.getByRole("list", { name: "Queued messages list" }).getByText("Continue the task"),
+      ).toBeVisible();
+      if (acceptedAfterReceipt) await dropFile(false);
+      await page.evaluate(() => document.dispatchEvent(new Event("release-large-file")));
+      if (acceptedAfterReceipt) {
+        await expect(page.getByRole("button", { name: "Remove note.txt" })).toBeVisible();
+      }
+      await expect(composer).toHaveValue(acceptedAfterReceipt ? "Continue the task" : "");
+      await expect(page.getByText(/Attachment "large.txt" is too large/)).toBeVisible();
+    });
+  }
+
   test("textarea visible when session accepts input", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s3-1", runtimeAlive: true });
     await mockSessionDetail(page, session);

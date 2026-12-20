@@ -23329,6 +23329,104 @@ describe("SessionService", () => {
       }
     });
 
+    it.each(["follower removed", "question declared"])(
+      "checks cold Restore input ownership after a readiness change (%s)",
+      async (change) => {
+        const record = runningSession({
+          status: "stopped",
+          stopReason: "runtime_lost",
+          agentSessionId: "session-uuid",
+          agentLaunchId: "previous-launch",
+          taskStatus: {
+            state: "completed",
+            revision: 0,
+            agentLaunchId: "previous-launch",
+            updatedAt: "2026-03-18T10:04:00.000Z",
+          },
+          queuedMessages: {
+            messages: ["keep this", "remove this"],
+            awaitingPrompt: false,
+            coldInput: {
+              agentSessionId: "session-uuid",
+              messages: ["keep this", "remove this"],
+              restoreAttempted: true,
+            },
+          },
+        });
+        const sessions = createSessionStore(record);
+        const store = writeSessionMock.getMockImplementation()!;
+        writeSessionMock.mockImplementation((dataDir: string, session: SessionRecord) => {
+          const { taskStatus, ...base } = session;
+          store(dataDir, taskStatus?.agentLaunchId === session.agentLaunchId ? session : base);
+        });
+        let launched = false;
+        tmuxSessionExistsMock.mockImplementation(async () => launched);
+        createTmuxSessionMock.mockImplementation(async () => {
+          launched = true;
+        });
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        createAgentSubmitAckBindingMock.mockResolvedValue({
+          baseline: restartBaseline,
+          scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file }),
+        });
+        let releaseReady!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseReady = resolve;
+        });
+        waitForTmuxReadyMock.mockImplementation(() => gate);
+        const service = await liveService();
+        const restoration = service.restore(record.id);
+        try {
+          await waitForRealTime(() => expect(waitForTmuxReadyMock).toHaveBeenCalled());
+          const provisional = sessions.get(record.id)!;
+          expect(provisional).toMatchObject({ status: "running", stopReason: "runtime_lost" });
+          expect(provisional).not.toHaveProperty("taskStatus");
+          if (change === "question declared") {
+            const question = await service.writeTaskStatus(record.id, {
+              state: "needs_input",
+              revision: 0,
+              agentLaunchId: provisional.agentLaunchId!,
+              questions: [{ question: "Which target?", options: [], images: [] }],
+            });
+            expect(sessions.get(record.id)?.updatedAt).toBe(provisional.updatedAt);
+            releaseReady();
+            await expect(restoration).rejects.toThrow("changed before message delivery");
+            expect(typedMessages()).toEqual([]);
+            expect(sessions.get(record.id)?.taskStatus?.request).toEqual(question.request);
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+              "keep this",
+              "remove this",
+            ]);
+            return;
+          }
+          await vi.advanceTimersByTimeAsync(1);
+          await service.removeQueuedMessage(record.id, "remove this");
+          await service.markOpened(record.id);
+          expect(sessions.get(record.id)?.updatedAt).not.toBe(provisional.updatedAt);
+          releaseReady();
+          await expect(restoration).resolves.toMatchObject({
+            status: "running",
+            agentSessionId: "session-uuid",
+          });
+          expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["keep this"]);
+          await vi.advanceTimersByTimeAsync(40_000);
+          mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+          await waitForRealTime(() =>
+            expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]),
+          );
+          expect(typedMessages()).toEqual([
+            expect.stringContaining("This session was restored after the agent exited."),
+            "keep this",
+          ]);
+          expect(createTmuxSessionMock).toHaveBeenCalledOnce();
+        } finally {
+          releaseReady();
+          await restoration.catch(() => {});
+          service.dispose();
+        }
+      },
+    );
+
     it("promotes the stored decorated duplicate to the cold acknowledgement fence", async () => {
       const sessions = createSessionStore();
       const decorated = "Answers to your questions:\n\nUse UTC.\n\nContinue";

@@ -3834,7 +3834,7 @@ describe("SessionDetail voice input", () => {
     });
   });
 
-  it.each(["unchanged", "different", "recomposed", "attachment"])(
+  it.each(["unchanged", "different", "recomposed", "attachment", "oversized attachment"])(
     "queues a cold prompt once and preserves a newer draft (%s)",
     async (draft) => {
       let respond!: (response: Response) => void;
@@ -3873,9 +3873,13 @@ describe("SessionDetail voice input", () => {
       expect(requests).toEqual([{ message: "continue work", queue: true, wakeIfStopped: true }]);
       expect(textarea).toHaveValue(" continue work ");
       const nextDraft = draft === "different" ? "new draft" : " continue work ";
-      if (draft === "attachment") {
+      if (draft === "attachment" || draft === "oversized attachment") {
+        const file =
+          draft === "attachment"
+            ? new File(["note"], "note.txt", { type: "text/plain" })
+            : new File([new Uint8Array(6 * 1024 * 1024)], "large.txt", { type: "text/plain" });
         fireEvent.drop(textarea, {
-          dataTransfer: { files: [new File(["note"], "note.txt", { type: "text/plain" })] },
+          dataTransfer: { files: [file] },
         });
       } else if (draft !== "unchanged") {
         fireEvent.change(textarea, { target: { value: "" } });
@@ -3883,7 +3887,9 @@ describe("SessionDetail voice input", () => {
       }
       respond(Response.json({ sessionId: "api-a1", queued: true }));
       await waitFor(() => expect(queue).not.toHaveAttribute("aria-busy"));
-      expect(textarea).toHaveValue(draft === "unchanged" ? "" : nextDraft);
+      expect(textarea).toHaveValue(
+        draft === "unchanged" || draft === "oversized attachment" ? "" : nextDraft,
+      );
       if (draft === "attachment")
         expect(await screen.findByRole("button", { name: "Remove note.txt" })).toBeVisible();
     },
