@@ -94,7 +94,7 @@
 - `POST /sessions/:id/auto-ping-suppressions/resume` — exactly one of `{handle}` or `{suppressionId}`; `400|403|404`. See [auto-ping](commands.md#auto-ping)
 - `GET /sessions/:id/task-status` — task revision and declaration; `v2/src/server.ts`.
 - `POST /sessions/:id/task-status` — agent declaration, optional `questions[]` (`question`, `options`, `images`, `multiSelect`), `interfaceManifest` (response `request`), `403` caller / `409 stale_task_status` or ToDo conflict; `v2/src/server.ts`, `v2/src/task-status.ts`.
-- `POST /sessions/:id/queue/remove` — `{"message": "<exact queued text>"}`. See [send, queue](commands.md#send-queue)
+- `POST /sessions/:id/queue/remove` — `{"message": "<exact queued text>"}`. Clear an unconfirmed head's hold on later cold prompts, including a slash command without native acknowledgement. See [send, queue](commands.md#send-queue).
 - `POST /sessions/:id/queue/flush`
 - `POST /sessions/:id/wake`
 - `POST /sessions/:id/wake/cancel`

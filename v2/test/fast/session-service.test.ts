@@ -23128,6 +23128,7 @@ describe("SessionService", () => {
       "session index",
       "queue write",
       "queue index",
+      "queue readback unavailable",
       "possible pane write",
     ])(
       "preserves attachment and question authority when attached Codex Queue fails at %s",
@@ -23154,7 +23155,11 @@ describe("SessionService", () => {
         });
         const sessions = createSessionStore(record);
         const service = await createDisposedSessionService();
-        const queueOnly = failure === "queue write" || failure === "queue index";
+        const queueOnly = failure.startsWith("queue ");
+        const delivery = service as unknown as {
+          startQueuedDeliveryAttempt(id: string): Promise<boolean> | null;
+        };
+        const armDelivery = vi.spyOn(delivery, "startQueuedDeliveryAttempt").mockReturnValue(null);
         if (!queueOnly) {
           captureTmuxPaneOrEmptyMock
             .mockResolvedValueOnce(codexDialog)
@@ -23200,8 +23205,13 @@ describe("SessionService", () => {
           const write = writeSessionMock.getMockImplementation();
           writeSessionMock.mockImplementation((dataDir, session: SessionRecord) => {
             if (session.taskStatusRevision === 2) {
-              if (failure === "session index" || failure === "queue index")
+              if (failure !== "session metadata" && failure !== "queue write")
                 write?.(dataDir, session);
+              if (failure === "queue readback unavailable") {
+                readSessionMock.mockImplementationOnce(() => {
+                  throw new Error("fixture readback unavailable");
+                });
+              }
               throw error;
             }
             return write?.(dataDir, session);
@@ -23210,26 +23220,32 @@ describe("SessionService", () => {
           sendMessageToTmuxMock.mockRejectedValueOnce(error);
         }
         try {
-          await expect(
-            service.sendFromRequest(
-              record.id,
-              {
-                message: "follow up",
-                queue: true,
-                attachments: [{ name: "fixture.txt", data: "Zml4dHVyZQ==" }],
-              },
-              { human: true },
-            ),
-          ).rejects.toThrow(failure === "storage" ? "EEXIST" : error.message);
+          const send = service.sendFromRequest(
+            record.id,
+            {
+              message: "follow up",
+              queue: true,
+              attachments: [{ name: "fixture.txt", data: "Zml4dHVyZQ==" }],
+            },
+            { human: true },
+          );
+          if (failure === "queue index") {
+            await expect(send).resolves.toMatchObject({ id: record.id });
+            expect(armDelivery).toHaveBeenCalledExactlyOnceWith(record.id);
+          } else {
+            await expect(send).rejects.toThrow(failure === "storage" ? "EEXIST" : error.message);
+            expect(armDelivery).not.toHaveBeenCalled();
+          }
           if (failure === "possible pane write") {
             expect(typedMessages()).toEqual([expect.stringContaining("fixture.txt]")]);
             expect(readdirSync(dir).some((name) => name.endsWith("fixture.txt"))).toBe(true);
             expect(deleteSessionArtifactByIdMock).not.toHaveBeenCalled();
-          } else if (failure === "queue index") {
+          } else if (failure === "queue index" || failure === "queue readback unavailable") {
+            const ids = readdirSync(dir).filter((name) => name.endsWith("fixture.txt"));
+            expect(ids).toHaveLength(1);
             expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
-              expect.stringContaining("fixture.txt]"),
+              expect.stringContaining(`${ids[0]}]`),
             ]);
-            expect(readdirSync(dir).some((name) => name.endsWith("fixture.txt"))).toBe(true);
             expect(typedMessages()).toEqual([]);
             expect(deleteSessionArtifactByIdMock).not.toHaveBeenCalled();
           } else {
@@ -23282,8 +23298,12 @@ describe("SessionService", () => {
     });
 
     const openCodeAckCases = [
-      "live ordinary slash command",
+      "live exact slash command",
+      "live uncorrelated expansion",
+      "live unrelated user row",
+      "live transcript-free slash command",
       "live slash under hold",
+      "unscoped live slash command",
       "ordinary slash command",
       "legacy promoted slash command",
       "plain cold prompt",
@@ -23293,7 +23313,8 @@ describe("SessionService", () => {
       async (kind) => {
         const beforeRetry = kind === "ordinary slash command";
         const slash = kind !== "plain cold prompt";
-        const message = slash ? "/review 986" : "plain cold prompt";
+        const transcriptFree = kind === "live transcript-free slash command";
+        const message = transcriptFree ? "/models" : slash ? "/review 986" : "plain cold prompt";
         const follower = "retained cold follower";
         const native = "ses_fixture";
         const baseline = {
@@ -23303,7 +23324,9 @@ describe("SessionService", () => {
         } as const;
         const typed = { message, typedAt: new Date().toISOString(), ackBaseline: baseline };
         const liveHeld = kind === "live slash under hold";
-        const live = kind === "live ordinary slash command" || liveHeld;
+        const unscoped = kind === "unscoped live slash command";
+        const live = kind.startsWith("live ") || unscoped;
+        const confirmsLive = kind === "live exact slash command" || unscoped;
         const base = runningSession({
           agent: "opencode",
           launchCommand: "opencode",
@@ -23313,11 +23336,15 @@ describe("SessionService", () => {
           queuedMessages: {
             messages: beforeRetry ? [follower] : [message, follower],
             awaitingPrompt: true,
-            coldInput: {
-              agentSessionId: native,
-              messages: beforeRetry || live ? [follower] : [message, follower],
-              ...(beforeRetry || live ? {} : { attempt: typed }),
-            },
+            ...(unscoped
+              ? {}
+              : {
+                  coldInput: {
+                    agentSessionId: native,
+                    messages: beforeRetry || live ? [follower] : [message, follower],
+                    ...(beforeRetry || live ? {} : { attempt: typed }),
+                  },
+                }),
           },
         });
         const record = live ? base : await withPendingConsent(base);
@@ -23376,7 +23403,15 @@ describe("SessionService", () => {
                 const ack = await binding.scan(text);
                 if (scans.mock.calls.length === 1) {
                   expect(ack.found).toBe(false);
-                  insert("expanded", native, "user", 450, "Expanded review instructions");
+                  if (!transcriptFree) {
+                    const raw =
+                      kind === "live exact slash command"
+                        ? message
+                        : kind === "live unrelated user row"
+                          ? "Unrelated terminal input"
+                          : "Expanded review instructions";
+                    insert("after", native, "user", 450, raw);
+                  }
                   if (liveHeld)
                     (
                       service as unknown as { memoryHold: { engaged: boolean } }
@@ -23385,13 +23420,13 @@ describe("SessionService", () => {
                 return ack;
               });
             sessions.set(record.id, record);
-            await expect(internals.tryDeliverQueuedMessage(record.id)).resolves.toBe(!liveHeld);
-            expect(scans).toHaveBeenCalledTimes(liveHeld ? 1 : 2);
+            await expect(internals.tryDeliverQueuedMessage(record.id)).resolves.toBe(confirmsLive);
+            expect(scans).toHaveBeenCalledTimes(2);
             expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(
-              liveHeld ? [message, follower] : [follower],
+              confirmsLive ? [follower] : [message, follower],
             );
             expect(typedMessages()).toEqual([message]);
-            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+            expect(sendSubmitKeyToTmuxMock).toHaveBeenCalledTimes(unscoped ? 1 : 0);
             return;
           }
           await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(false));
@@ -23651,6 +23686,57 @@ describe("SessionService", () => {
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
       } finally {
         restarted.dispose();
+      }
+    });
+
+    it.each([false, true])("reconciles mixed fence writes (committed=%s)", async (committed) => {
+      const first = "ordinary head";
+      const follower = "cold follower";
+      const record = runningSession({
+        agentSessionId: "session-uuid",
+        agentLaunchId: "launch-current",
+        queuedMessages: {
+          messages: [first, follower],
+          awaitingPrompt: true,
+          coldInput: { agentSessionId: "session-uuid", messages: [follower] },
+        },
+      });
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      sessions.set(record.id, record);
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      const scan = vi.fn(async () => ({ found: true, lastScannedFile: restartBaseline.file }));
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      const write = writeSessionMock.getMockImplementation();
+      let failed = false;
+      writeSessionMock.mockImplementation((dataDir, session: SessionRecord) => {
+        if (!failed && session.queuedMessages?.coldInput?.attempt) {
+          failed = true;
+          if (committed) write?.(dataDir, session);
+          throw new Error("fixture prewrite fence failed");
+        }
+        return write?.(dataDir, session);
+      });
+      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+        expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toMatchObject({
+          message: first,
+          ackBaseline: restartBaseline,
+        });
+      });
+      const internals = sessionServiceInternals(service);
+      try {
+        await internals.tryDeliverQueuedMessage(record.id);
+        expect(failed).toBe(true);
+        if (!committed) {
+          expect(typedMessages()).toEqual([]);
+          expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
+          await internals.tryDeliverQueuedMessage(record.id);
+        }
+        expect(typedMessages()).toEqual([first]);
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
       }
     });
 
@@ -24162,11 +24248,12 @@ describe("SessionService", () => {
       },
     );
 
-    it("fences an ordinary ACK when a cold follower enters during the native write", async () => {
+    it.each([false, true])("fences the head at cold receipt (fails=%s)", async (fails) => {
       const sessions = createSessionStore();
       const service = await createDisposedSessionService();
       const record = runningSession({
         agentSessionId: "session-uuid",
+        agentLaunchId: "launch-current",
         queuedMessages: { messages: ["first"], awaitingPrompt: false },
       });
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
@@ -24177,8 +24264,11 @@ describe("SessionService", () => {
       const internals = sessionServiceInternals(service);
       const ack = vi.spyOn(internals, "waitForSubmitAck");
       let releaseWrite!: () => void;
-      const write = new Promise<void>((resolve) => {
-        releaseWrite = resolve;
+      const write = new Promise<void>((resolve, reject) => {
+        releaseWrite = () => {
+          if (fails) reject(new Error("native writer failed after input"));
+          else resolve();
+        };
       });
       sendMessageToTmuxMock.mockImplementationOnce(() => write);
       sessions.set(record.id, record);
@@ -24192,16 +24282,82 @@ describe("SessionService", () => {
             { human: true },
           ),
         ).resolves.toEqual({ sessionId: record.id, queued: true });
-        releaseWrite();
-        await delivering;
-        expect(ack).not.toHaveBeenCalled();
-        expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+        const diskAtReceipt = structuredClone(sessions.get(record.id));
+        if (!diskAtReceipt) throw new Error("Missing snapshot at follower receipt");
+        expect(diskAtReceipt.queuedMessages).toMatchObject({
           messages: ["first", "late cold follower"],
           coldInput: { attempt: { message: "first", ackBaseline: restartBaseline } },
         });
+        releaseWrite();
+        await delivering;
+        expect(ack).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.queuedMessages).toEqual(diskAtReceipt.queuedMessages);
+        if (fails) {
+          service.dispose();
+          sessions.set(record.id, await withPendingConsent(diskAtReceipt));
+          let found = false;
+          const scan = vi.fn(async () => ({ found, lastScannedFile: restartBaseline.file }));
+          resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+          const restarted = await createDisposedSessionService();
+          try {
+            await waitForRealTime(() => expect(scan).toHaveBeenCalledWith("first"));
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+              "first",
+              "late cold follower",
+            ]);
+            found = true;
+            await waitForRealTime(() =>
+              expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+                "late cold follower",
+              ]),
+            );
+            expect(typedMessages()).toEqual(["first"]);
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          } finally {
+            restarted.dispose();
+          }
+        }
       } finally {
         releaseWrite();
         await delivering;
+        service.dispose();
+      }
+    });
+
+    it("admits a cold follower during the ordinary ACK commit without resurrecting the head", async () => {
+      const first = "ordinary head";
+      const next = "late cold follower";
+      const record = runningSession({
+        agentSessionId: "session-uuid",
+        queuedMessages: { messages: [first], awaitingPrompt: false },
+      });
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      sessions.set(record.id, record);
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      const scan = vi.fn(async () => ({ found: true, lastScannedFile: restartBaseline.file }));
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      const write = writeSessionMock.getMockImplementation();
+      let sawTyped = false;
+      let receipt: ReturnType<typeof service.sendFromRequest> | undefined;
+      writeSessionMock.mockImplementation((dataDir, session: SessionRecord) => {
+        write?.(dataDir, session);
+        if (session.queuedMessageTyped) sawTyped = true;
+        else if (sawTyped && !receipt && !session.queuedMessages?.coldInput) {
+          receipt = service.sendFromRequest(
+            record.id,
+            { message: next, wakeIfStopped: true },
+            { human: true },
+          );
+        }
+      });
+      try {
+        await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
+        await expect(receipt).resolves.toEqual({ sessionId: record.id, queued: true });
+        expect(sessions.get(record.id)?.queuedMessages).toMatchObject({ messages: [next] });
+        expect(sessions.get(record.id)?.queuedMessages?.coldInput).not.toHaveProperty("attempt");
+        expect(typedMessages()).toEqual([first]);
+      } finally {
         service.dispose();
       }
     });
