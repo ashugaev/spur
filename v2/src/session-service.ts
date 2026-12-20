@@ -3297,24 +3297,41 @@ function withQueuedMessages(
   };
 }
 
-function matchesColdRestoreInput(provisional: SessionRecord, latest: SessionRecord): boolean {
-  // Opening the session records a view timestamp independently of runtime ownership.
-  const { lastOpenedAt: _previousView, ...original } = provisional;
-  const { lastOpenedAt: _currentView, ...current } = latest;
-  if (isDeepStrictEqual(original, current)) return true;
-  const before = queuedMessages(original);
-  const after = queuedMessages(current);
-  // Queue removal advances updatedAt while the pane owner waits for readiness.
+function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
+  const before = queuedMessages(provisional);
+  const after = queuedMessages(latest);
+  if (isDeepStrictEqual(provisional.queuedMessages, latest.queuedMessages)) return true;
   return (
     before[0] === after[0] &&
     after.length < before.length &&
     isDeepStrictEqual(
-      current,
+      latest.queuedMessages,
       withQueuedMessages(
-        { ...original, updatedAt: current.updatedAt },
+        provisional,
         before.filter((message) => after.includes(message)),
-      ),
+      ).queuedMessages,
     )
+  );
+}
+
+function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRecord): boolean {
+  const bindings = latest.finalQuestionAnswers;
+  if (!bindings) return false;
+  const answer = bindings.at(-1);
+  const revision = provisional.taskStatusRevision ?? 0;
+  return Boolean(
+    answer &&
+    provisional.finalQuestionAnswers !== null &&
+    !latest.taskStatus &&
+    latest.taskStatusRevision === revision + 1 &&
+    answer.revision === revision &&
+    finalQuestionAnswerOwnerMatches(latest, answer) &&
+    isDeepStrictEqual(bindings.slice(0, -1), provisional.finalQuestionAnswers ?? []) &&
+    queuedMessages(latest).at(-1) === answer.message &&
+    matchesColdRestoreQueue(
+      provisional,
+      withQueuedMessages(latest, queuedMessages(latest).slice(0, -1)),
+    ),
   );
 }
 
@@ -28007,6 +28024,41 @@ export class SessionService {
     );
   }
 
+  private coldRestoreContextAuthority(
+    provisional: SessionRecord,
+    latest: SessionRecord,
+    nativeId: string,
+    forceQuota: boolean,
+  ): "allowed" | "question" | "stale" {
+    if (
+      !this.lifecycleStateMatches(latest, this.lifecycleStamp(provisional)) ||
+      !sameSessionRuntimeOwner(latest, provisional) ||
+      !latest.agentLaunchId ||
+      latest.agentLaunchId !== provisional.agentLaunchId ||
+      latest.agentSessionId !== nativeId ||
+      !isDeepStrictEqual(latest.queuedMessageTyped, provisional.queuedMessageTyped) ||
+      latest.submitUnconfirmedAt !== provisional.submitUnconfirmedAt ||
+      latest.serverErrorAt !== provisional.serverErrorAt ||
+      latest.error !== provisional.error ||
+      latest.errorSource !== provisional.errorSource ||
+      this.tokenBudgetActivationError(latest) !== undefined ||
+      (!forceQuota &&
+        (latest.rateLimitedAt !== undefined || this.isLiveStateRateLimited(latest))) ||
+      this.memoryHold.engaged
+    )
+      return "stale";
+    if (hasBoundColdRestoreAnswer(provisional, latest)) return "question";
+    if (
+      !matchesColdRestoreQueue(provisional, latest) ||
+      latest.taskStatusRevision !== provisional.taskStatusRevision ||
+      !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers)
+    )
+      return "stale";
+    const question = taskStatusView(latest).request;
+    if (question && currentQuestion(question)) return "question";
+    return isDeepStrictEqual(latest.taskStatus, provisional.taskStatus) ? "allowed" : "stale";
+  }
+
   private async restoreLocked(
     sessionId: string,
     request: RestoreSessionRequest,
@@ -28582,6 +28634,38 @@ export class SessionService {
       operation?.assertActive();
       const sendsLaunchMessage = isPageSession ? freshLaunchFallback : shouldSendRestoreMessage;
       if (sendsLaunchMessage && effectivePlan.initialMessage.trim()) {
+        const cold = provisional.queuedMessages?.coldInput;
+        const contextInput = { questionOwnsInput: false };
+        const authorizeRestoreContextInput = (send: () => Promise<void>, initial: boolean) =>
+          withLocks(async () => {
+            const paneTarget = readSession(this.config.dataDir, sessionId);
+            if (
+              !paneTarget ||
+              reopenInvalidated() ||
+              !restoreGeneration ||
+              !(await this.paneGenerationMatches(paneTarget, restoreGeneration))
+            )
+              return false;
+            operation?.assertActive();
+            const latest = readSession(this.config.dataDir, sessionId);
+            if (!latest || reopenInvalidated()) return false;
+            if (cold) {
+              const authority = this.coldRestoreContextAuthority(
+                provisional,
+                latest,
+                cold.agentSessionId,
+                request.forceQuota === true,
+              );
+              if (authority === "stale") return false;
+              if (authority === "question") {
+                // Skip the initial context callback, or stop the ACK retry loop.
+                contextInput.questionOwnsInput = true;
+                return initial;
+              }
+            } else if (initial && !this.lifecycleStampMatches(latest, claim)) return false;
+            await send();
+            return true;
+          });
         const restoreInitialMessage = buildInitialMessage(
           effectivePlan.initialMessage,
           restoreSidecarNames,
@@ -28606,65 +28690,31 @@ export class SessionService {
               freshLaunch: freshLaunchFallback,
               ...(operation ? { operation } : {}),
               ...(current.agent === "codex" ? { skipSubmitAck: true } : {}),
-              authorizeInput: (send) =>
-                withLocks(async () => {
-                  operation?.assertActive();
-                  const paneTarget = readSession(this.config.dataDir, sessionId);
-                  if (
-                    !paneTarget ||
-                    reopenInvalidated() ||
-                    !restoreGeneration ||
-                    !(await this.paneGenerationMatches(paneTarget, restoreGeneration))
-                  ) {
-                    return false;
-                  }
-                  operation?.assertActive();
-                  const latest = readSession(this.config.dataDir, sessionId);
-                  if (!latest || reopenInvalidated()) return false;
-                  const maySend = provisional.queuedMessages?.coldInput
-                    ? matchesColdRestoreInput(provisional, latest)
-                    : this.lifecycleStampMatches(latest, claim);
-                  if (!maySend) return false;
-                  await send();
-                  return true;
-                }),
+              authorizeInput: (send) => authorizeRestoreContextInput(send, true),
             },
           ),
         );
-        const restoreSendOutcome = await wait(
-          this.completeAgentMessage(restoreSubmission, {
-            ...(operation ? { operation } : {}),
-            authorizeResend: (send) =>
-              withLocks(async () => {
-                operation?.assertActive();
-                const latest = readSession(this.config.dataDir, sessionId);
-                if (
-                  !latest ||
-                  reopenInvalidated() ||
-                  !restoreGeneration ||
-                  !(await this.paneGenerationMatches(latest, restoreGeneration))
-                ) {
-                  return false;
-                }
-                operation?.assertActive();
-                await send();
-                return true;
+        const restoreSendOutcome = contextInput.questionOwnsInput
+          ? undefined
+          : await wait(
+              this.completeAgentMessage(restoreSubmission, {
+                ...(operation ? { operation } : {}),
+                authorizeResend: (send) => authorizeRestoreContextInput(send, false),
+                recoveryGenerationMatches: () =>
+                  withLocks(async () => {
+                    operation?.assertActive();
+                    const latest = readSession(this.config.dataDir, sessionId);
+                    return Boolean(
+                      latest &&
+                      !reopenInvalidated() &&
+                      restoreGeneration &&
+                      (await this.paneGenerationMatches(latest, restoreGeneration)),
+                    );
+                  }),
               }),
-            recoveryGenerationMatches: () =>
-              withLocks(async () => {
-                operation?.assertActive();
-                const latest = readSession(this.config.dataDir, sessionId);
-                return Boolean(
-                  latest &&
-                  !reopenInvalidated() &&
-                  restoreGeneration &&
-                  (await this.paneGenerationMatches(latest, restoreGeneration)),
-                );
-              }),
-          }),
-        );
+            );
         operation?.assertActive();
-        if (restoreSendOutcome === "stale") {
+        if (restoreSendOutcome === "stale" && !contextInput.questionOwnsInput) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
         if (restoreSendOutcome === "submit_unconfirmed") {
@@ -28890,6 +28940,13 @@ export class SessionService {
       if (!latestAfterSidecars) throw new Error(`Session ${sessionId} disappeared during restore`);
       const restoredWithSidecars = { ...latestAfterSidecars, restoredAt: nowIso() };
       writeSession(this.config.dataDir, restoredWithSidecars);
+      const questionPending =
+        restoredWithSidecars.queuedMessages?.coldInput &&
+        taskStatusView(restoredWithSidecars).request;
+      if (questionPending) {
+        this.restoreWarmupUntil.delete(sessionId);
+        this.stateCache.delete(sessionId);
+      }
       await this.refreshDashboardCacheEntry(restoredWithSidecars);
       operation?.assertActive();
       requestGitHubMergeConflictRestoreReplays(
@@ -28908,7 +28965,7 @@ export class SessionService {
         },
       });
       this.stateCache.delete(sessionId);
-      this.restoreWarmupUntil.set(sessionId, Date.now() + RESTORE_WARMUP_MS);
+      if (!questionPending) this.restoreWarmupUntil.set(sessionId, Date.now() + RESTORE_WARMUP_MS);
       if (this.shouldRunDelivery(restoredWithSidecars)) {
         this.scheduleDeliveryRunner(restoredWithSidecars.id);
       }

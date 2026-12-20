@@ -4689,7 +4689,7 @@ projects:
     expect(recoveries).toHaveLength(1);
   });
 
-  it("resumes a runtime-lost Claude session when a cold follower is removed before readiness", async () => {
+  it.each([false, true])("restores cold input with ToDo migration (%s)", async (ask) => {
     const port = await findFreePort();
     const context = await createRuntimeTestContext(port);
     const sessionPrefix = `rt-cold-restore-${port}`;
@@ -4734,9 +4734,10 @@ source "$(dirname "$0")/claude-base"
     const stopped = readRecord();
     if (!stopped?.agentSessionId || !stopped.agentLaunchId)
       throw new Error("Missing stopped native session and launch IDs");
-    const messages = ["keep this prompt", "remove this prompt"];
+    const messages = ["keep this prompt", "second cold prompt"];
+    const { todoLedgerVersion: _ledger, ...legacy } = stopped;
     writeSession(context.dataDir, {
-      ...stopped,
+      ...legacy,
       taskStatus: {
         state: "completed",
         revision: stopped.taskStatusRevision ?? 0,
@@ -4760,15 +4761,33 @@ source "$(dirname "$0")/claude-base"
           record?.status === "running" && existsSync(join(context.agentLogDir, "restore-entered")),
       });
       expect(readRecord()).not.toHaveProperty("taskStatus");
-      const afterRemoval = await context.fetchJson<SessionView>(
-        `/sessions/${spawned.id}/queue/remove`,
-        {
+      expect(readRecord()).not.toHaveProperty("todoLedgerVersion");
+      await context.fetchJson(`/sessions/${spawned.id}/todo`);
+      expect(readRecord()?.todoLedgerVersion).toBe(1);
+      if (ask) {
+        const ready = readRecord();
+        if (!ready?.agentLaunchId) throw new Error("Missing resumed pane launch ID");
+        await context.fetchJson(`/sessions/${spawned.id}/task-status`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ message: messages[1] }),
-        },
-      );
-      expect(afterRemoval.queuedMessages?.messages).toEqual([messages[0]]);
+          headers: { "content-type": "application/json", "x-spur-caller-session": spawned.id },
+          body: JSON.stringify({
+            state: "needs_input",
+            revision: ready.taskStatusRevision ?? 0,
+            agentLaunchId: ready.agentLaunchId,
+            questions: [{ question: "Which target?", options: [], images: [] }],
+          }),
+        });
+      } else {
+        const afterRemoval = await context.fetchJson<SessionView>(
+          `/sessions/${spawned.id}/queue/remove`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ message: messages[1] }),
+          },
+        );
+        expect(afterRemoval.queuedMessages?.messages).toEqual([messages[0]]);
+      }
     } finally {
       await writeFile(join(context.agentLogDir, "restore-ready"), "");
       await expect(restore).resolves.toMatchObject({
@@ -4776,15 +4795,48 @@ source "$(dirname "$0")/claude-base"
         agentSessionId: stopped.agentSessionId,
       });
     }
+    if (ask) {
+      const restored = await restore;
+      expect(restored.request).toMatchObject({
+        kind: "question",
+        questions: [{ question: "Which target?" }],
+      });
+      expect(restored.error).toBeUndefined();
+      expect(restored.queuedMessages?.messages).toEqual(messages);
+      const beforeAnswer = await captureTmuxPane(spawned.id);
+      expect(beforeAnswer).not.toContain("This session was restored");
+      expect(beforeAnswer).not.toContain("ack: keep this prompt");
+      await context.execCli([
+        "--config",
+        configPath,
+        "answer",
+        "--session",
+        spawned.id,
+        "fixture target",
+        "--json",
+      ]);
+    }
+    const answerAck = "ack: Answers to your questions:";
     const pane = await pollUntil(() => captureTmuxPane(spawned.id), {
-      timeoutMs: 45_000,
-      accept: (pane) => pane.includes("ack: keep this prompt"),
+      timeoutMs: 55_000,
+      accept: (pane) => pane.includes(ask ? answerAck : "ack: keep this prompt"),
     });
     expect(pane.match(/ack: keep this prompt\b/g)).toHaveLength(1);
-    expect(pane).not.toContain("remove this prompt");
+    if (ask) {
+      expect(pane).toContain("fixture target");
+      expect(pane.match(/ack: second cold prompt\b/g)).toHaveLength(1);
+      expect(pane.match(/ack: Answers to your questions:/g)).toHaveLength(1);
+      expect(pane.indexOf("ack: keep this prompt")).toBeLessThan(
+        pane.indexOf("ack: second cold prompt"),
+      );
+      expect(pane.indexOf("ack: second cold prompt")).toBeLessThan(pane.indexOf(answerAck));
+    } else expect(pane).not.toContain("second cold prompt");
     await pollUntil(async () => readRecord(), {
       timeoutMs: 10_000,
-      accept: (record) => record !== null && !record.queuedMessages?.coldInput,
+      accept: (record) =>
+        record !== null &&
+        !record.queuedMessages?.coldInput &&
+        !record.finalQuestionAnswers?.length,
     });
   });
 

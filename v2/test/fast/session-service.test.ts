@@ -23329,8 +23329,14 @@ describe("SessionService", () => {
       }
     });
 
-    it.each(["follower removed", "question declared"])(
-      "checks cold Restore input ownership after a readiness change (%s)",
+    it.each([
+      "follower removed",
+      "question declared",
+      "question before retry",
+      "question answered before retry",
+      "native replaced",
+    ])(
+      "checks cold Restore input ownership before context input and acknowledgement retry (%s)",
       async (change) => {
         const record = runningSession({
           status: "stopped",
@@ -23375,13 +23381,37 @@ describe("SessionService", () => {
         });
         waitForTmuxReadyMock.mockImplementation(() => gate);
         const service = await liveService();
+        let releaseAck!: () => void;
+        const ackGate = new Promise<void>((resolve) => {
+          releaseAck = resolve;
+        });
+        const ack = vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck");
+        const afterPaste = change.endsWith("before retry");
+        if (afterPaste) {
+          agentSubmitAckPacingMock.mockReturnValue({ windowMs: 1, maxResends: 1 });
+          ack.mockImplementationOnce(async () => {
+            await ackGate;
+            return { found: false, lastScannedFile: restartBaseline.file };
+          });
+        }
         const restoration = service.restore(record.id);
         try {
           await waitForRealTime(() => expect(waitForTmuxReadyMock).toHaveBeenCalled());
           const provisional = sessions.get(record.id)!;
           expect(provisional).toMatchObject({ status: "running", stopReason: "runtime_lost" });
           expect(provisional).not.toHaveProperty("taskStatus");
-          if (change === "question declared") {
+          if (change === "native replaced") {
+            sessions.set(record.id, { ...provisional, agentSessionId: "wrong-conversation" });
+            releaseReady();
+            await expect(restoration).rejects.toThrow("changed before message delivery");
+            expect(typedMessages()).toEqual([]);
+            return;
+          }
+          if (change.startsWith("question")) {
+            if (afterPaste) {
+              releaseReady();
+              await waitForRealTime(() => expect(ack).toHaveBeenCalledOnce());
+            }
             const question = await service.writeTaskStatus(record.id, {
               state: "needs_input",
               revision: 0,
@@ -23389,18 +23419,42 @@ describe("SessionService", () => {
               questions: [{ question: "Which target?", options: [], images: [] }],
             });
             expect(sessions.get(record.id)?.updatedAt).toBe(provisional.updatedAt);
+            const answered = change === "question answered before retry";
+            if (answered) {
+              await service.answerRequest(record.id, {
+                kind: "text",
+                requestId: question.request!.id,
+                questionIndex: 0,
+                text: "Use the fixture target",
+              });
+            }
             releaseReady();
-            await expect(restoration).rejects.toThrow("changed before message delivery");
-            expect(typedMessages()).toEqual([]);
-            expect(sessions.get(record.id)?.taskStatus?.request).toEqual(question.request);
-            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+            releaseAck();
+            await expect(restoration).resolves.toMatchObject({
+              status: "running",
+              ...(answered ? {} : { request: { kind: "question", id: question.request?.id } }),
+            });
+            expect(sessions.get(record.id)?.error).toBeUndefined();
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+            expect(typedMessages()).toHaveLength(afterPaste ? 1 : 0);
+            expect(sessions.get(record.id)?.queuedMessages?.coldInput?.messages).toEqual([
               "keep this",
               "remove this",
             ]);
+            if (answered)
+              expect(sessions.get(record.id)?.finalQuestionAnswers?.[0]?.message).toContain(
+                "Use the fixture target",
+              );
             return;
           }
           await vi.advanceTimersByTimeAsync(1);
           await service.removeQueuedMessage(record.id, "remove this");
+          const todo = await import("../../src/todo.js");
+          vi.mocked(todo.ensureTodoLedger).mockImplementationOnce((dataDir, session) => {
+            writeSessionMock(dataDir, { ...session, todoLedgerVersion: 1 });
+            return heldProjection("legacy", "example");
+          });
+          await service.readTodo(record.id);
           await service.markOpened(record.id);
           expect(sessions.get(record.id)?.updatedAt).not.toBe(provisional.updatedAt);
           releaseReady();
@@ -23421,6 +23475,7 @@ describe("SessionService", () => {
           expect(createTmuxSessionMock).toHaveBeenCalledOnce();
         } finally {
           releaseReady();
+          releaseAck();
           await restoration.catch(() => {});
           service.dispose();
         }

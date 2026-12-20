@@ -1788,6 +1788,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   );
   const [message, setMessage] = useState("");
   const draftGeneration = useRef(0);
+  const [admittedDraft, setAdmittedDraft] = useState<{ sessionId: string; generation: number }>();
   const editMessage = (value: Parameters<typeof setMessage>[0]) => {
     draftGeneration.current += 1;
     setMessage(value);
@@ -2336,7 +2337,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         const accepted = consumer.acceptMutation(payload as SpurSessionView, owner);
         if (accepted) publishLifecycleSession(accepted);
       }
-      let coldDraftCleared: Promise<void> | undefined;
       if (action === "send") {
         const submittedMessage =
           body && typeof body["message"] === "string" ? body["message"].trim() : "";
@@ -2344,6 +2344,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           messageHistory.saveEntry(submittedMessage);
         }
         if (body?.["wakeIfStopped"] === true) {
+          setAdmittedDraft({ sessionId, generation: submittedDraftGeneration });
           const clearColdDraft = async () => {
             let pending: Promise<void>;
             do {
@@ -2354,7 +2355,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             } while (pending !== pendingAttachmentAdds.current);
             setMessage("");
           };
-          coldDraftCleared = clearColdDraft();
+          void clearColdDraft();
         } else {
           setMessage("");
           if (attachmentsRef.current.length) editAttachments([]);
@@ -2370,7 +2371,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         }
         showQueuedAheadToast(payload);
       }
-      if (!owner) await Promise.all([loadSession(), coldDraftCleared]);
+      if (!owner) await loadSession();
       else if (!daemonOperation) consumer.hold(owner);
       return true;
     } catch (actionError) {
@@ -2592,11 +2593,19 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const coldComposer = session?.coldPromptAvailable === true && !isTerminalSession(session);
+  const alreadyAdmittedDraft =
+    admittedDraft?.sessionId === sessionId && admittedDraft.generation === draftGeneration.current;
   const invalidColdDraft =
     coldComposer && (attachments.length > 0 || message.trimStart().startsWith("/"));
   const doSend = async (options?: { queue?: boolean; interrupt?: boolean }) => {
     const trimmed = message.trim();
-    if (busyAction !== null || invalidColdDraft || (!trimmed && attachments.length === 0)) return;
+    if (
+      busyAction !== null ||
+      alreadyAdmittedDraft ||
+      invalidColdDraft ||
+      (!trimmed && attachments.length === 0)
+    )
+      return;
     if (sendingRef.current) return;
     sendingRef.current = true;
     setAnswerConflict(false);
@@ -3625,6 +3634,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           type="button"
                           disabled={
                             invalidColdDraft ||
+                            alreadyAdmittedDraft ||
                             busyAction !== null ||
                             (!message.trim() && attachments.length === 0)
                           }
@@ -3639,6 +3649,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           type="button"
                           disabled={
                             sendNowBlocked ||
+                            alreadyAdmittedDraft ||
                             busyAction !== null ||
                             (!message.trim() && attachments.length === 0)
                           }

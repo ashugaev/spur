@@ -3887,8 +3887,10 @@ describe("SessionDetail voice input", () => {
       }
       respond(Response.json({ sessionId: "api-a1", queued: true }));
       await waitFor(() => expect(queue).not.toHaveAttribute("aria-busy"));
-      expect(textarea).toHaveValue(
-        draft === "unchanged" || draft === "oversized attachment" ? "" : nextDraft,
+      await waitFor(() =>
+        expect(textarea).toHaveValue(
+          draft === "unchanged" || draft === "oversized attachment" ? "" : nextDraft,
+        ),
       );
       if (draft === "attachment")
         expect(await screen.findByRole("button", { name: "Remove note.txt" })).toBeVisible();
