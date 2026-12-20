@@ -198,7 +198,10 @@ import {
   TEST_HOME,
   writeTelegramOfferMock,
   retireTelegramSessionChoicesMock,
+  readInterfaceConsentMock,
   writeInterfaceConsentMock,
+  consentPolicyMock,
+  consentRepositoryMock,
   readTelegramBindingsMock,
   readTelegramReplyTargetMock,
   readArchivedSessionMock,
@@ -23335,6 +23338,13 @@ describe("SessionService", () => {
       "question before retry",
       "question answered before retry",
       "native replaced",
+      "memory before input",
+      "memory during writer setup",
+      "memory before retry",
+      "consent before input",
+      "consent before retry",
+      "consent answered before retry",
+      "consent with foreign binding",
     ])(
       "checks cold Restore input ownership before context input and acknowledgement retry (%s)",
       async (change) => {
@@ -23371,19 +23381,23 @@ describe("SessionService", () => {
           launched = true;
         });
         mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
-        createAgentSubmitAckBindingMock.mockResolvedValue({
-          baseline: restartBaseline,
-          scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file }),
-        });
         let releaseReady!: () => void;
         const gate = new Promise<void>((resolve) => {
           releaseReady = resolve;
         });
         waitForTmuxReadyMock.mockImplementation(() => gate);
-        const service = await liveService();
+        const service = await createDisposedSessionService();
         let releaseAck!: () => void;
         const ackGate = new Promise<void>((resolve) => {
           releaseAck = resolve;
+        });
+        const markWriteStart = vi.fn(async () => {
+          if (change === "memory during writer setup") await ackGate;
+        });
+        createAgentSubmitAckBindingMock.mockResolvedValue({
+          baseline: restartBaseline,
+          scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file }),
+          markWriteStart,
         });
         const ack = vi.spyOn(sessionServiceInternals(service), "waitForSubmitAck");
         const afterPaste = change.endsWith("before retry");
@@ -23405,6 +23419,165 @@ describe("SessionService", () => {
             releaseReady();
             await expect(restoration).rejects.toThrow("changed before message delivery");
             expect(typedMessages()).toEqual([]);
+            return;
+          }
+          if (change.startsWith("memory")) {
+            if (afterPaste) {
+              releaseReady();
+              await waitForRealTime(() => expect(ack).toHaveBeenCalledOnce());
+            } else if (change === "memory during writer setup") {
+              releaseReady();
+              await waitForRealTime(() => expect(markWriteStart).toHaveBeenCalledOnce());
+            }
+            const owner = service as unknown as { memoryHold: { engaged: boolean } };
+            owner.memoryHold.engaged = true;
+            releaseReady();
+            releaseAck();
+            await expect(restoration).resolves.toMatchObject({
+              status: "running",
+              agentSessionId: "session-uuid",
+              runtimeAlive: true,
+            });
+            expect(sessions.get(record.id)?.error).toBeUndefined();
+            await vi.advanceTimersByTimeAsync(40_000);
+            mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+            expect(await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id)).toBe(
+              false,
+            );
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+            expect(typedMessages()).toHaveLength(afterPaste ? 1 : 0);
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+              "keep this",
+              "remove this",
+            ]);
+            if (change === "memory before input") {
+              await expect(
+                service.sendFromRequest(
+                  record.id,
+                  { message: "admitted during hold", wakeIfStopped: true },
+                  { human: true },
+                ),
+              ).resolves.toEqual({ sessionId: record.id, queued: true });
+              expect(sessions.get(record.id)?.queuedMessages?.messages.at(-1)).toBe(
+                "admitted during hold",
+              );
+              await service.removeQueuedMessage(record.id, "admitted during hold");
+              expect(typedMessages()).toEqual([]);
+            }
+            owner.memoryHold.engaged = false;
+            await waitForRealTime(() => expect(typedMessages().at(-1)).toBe("keep this"));
+            await vi.advanceTimersByTimeAsync(20_000);
+            mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+            await waitForRealTime(() =>
+              expect(typedMessages().slice(afterPaste ? 1 : 0)).toEqual([
+                "keep this",
+                "remove this",
+              ]),
+            );
+            expect(createTmuxSessionMock).toHaveBeenCalledOnce();
+            return;
+          }
+          if (change.startsWith("consent")) {
+            if (afterPaste) {
+              releaseReady();
+              await waitForRealTime(() => expect(ack).toHaveBeenCalledOnce());
+            }
+            vi.stubEnv("SPUR_REVIEW_APP_CONFIG", undefined);
+            consentPolicyMock.mockResolvedValue({ repositories: ["owner/repo"] });
+            consentRepositoryMock.mockResolvedValue("owner/repo");
+            readCurrentBranchMock.mockResolvedValue(record.branch);
+            writeInterfaceConsentMock.mockImplementation((_dataDir: string, value: unknown) => {
+              readInterfaceConsentMock.mockReturnValue(value);
+            });
+            await service.writeTaskStatus(record.id, {
+              state: "needs_input",
+              revision: 0,
+              agentLaunchId: provisional.agentLaunchId!,
+              questions: [{ question: "Allow the fixture flag?", options: [], images: [] }],
+              interfaceManifest: {
+                version: 1,
+                repository: "owner/repo",
+                baseBranch: "main",
+                surfaces: [
+                  {
+                    kind: "CLI",
+                    id: "run",
+                    before: ["No flags"],
+                    after: ["Accept flag"],
+                    constraints: [],
+                  },
+                ],
+              },
+            });
+            const challenge = sessions.get(record.id)?.taskStatus?.consentChallenge;
+            if (!challenge) throw new Error("Missing fixture challenge");
+            const foreign = change === "consent with foreign binding";
+            if (foreign)
+              readInterfaceConsentMock.mockReturnValue({
+                ...readInterfaceConsentMock(),
+                session: "other",
+              });
+            await expect(
+              service.answerRequest(record.id, {
+                kind: "consent_decision",
+                challenge: "old-challenge",
+                decision: "approved",
+              }),
+            ).rejects.toThrow("retired");
+            if (foreign) {
+              await expect(
+                service.answerRequest(record.id, {
+                  kind: "consent_decision",
+                  challenge,
+                  decision: "approved",
+                }),
+              ).rejects.toMatchObject({ reason: "binding-mismatch" });
+              expect(readInterfaceConsentMock()).toMatchObject({ decision: "pending" });
+            }
+            const answered = change === "consent answered before retry";
+            if (answered)
+              await service.answerRequest(record.id, {
+                kind: "consent_decision",
+                challenge,
+                decision: "rejected",
+              });
+            releaseReady();
+            releaseAck();
+            if (foreign) {
+              await expect(restoration).rejects.toThrow("changed before message delivery");
+              expect(typedMessages()).toEqual([]);
+              return;
+            }
+            const view = await restoration;
+            expect(view).toMatchObject({ status: "running", runtimeAlive: true });
+            expect(view.error).toBeUndefined();
+            expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+            expect(typedMessages()).toHaveLength(afterPaste ? 1 : 0);
+            if (!answered) {
+              expect(view.request).toMatchObject({ kind: "consent", id: challenge });
+              await expect(
+                service.sendFromRequest(
+                  record.id,
+                  { message: "retire the consent", wakeIfStopped: true },
+                  { human: true },
+                ),
+              ).rejects.toThrow("cannot accept a cold prompt");
+              expect(sessions.get(record.id)?.taskStatus?.consentChallenge).toBe(challenge);
+              expect(
+                await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id),
+              ).toBe(false);
+              await service.answerRequest(record.id, {
+                kind: "consent_decision",
+                challenge,
+                decision: "rejected",
+              });
+            }
+            expect(readInterfaceConsentMock()).toMatchObject({ challenge, decision: "rejected" });
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+              "keep this",
+              "remove this",
+              "Answer to your interface approval request: rejected",
+            ]);
             return;
           }
           if (change.startsWith("question")) {

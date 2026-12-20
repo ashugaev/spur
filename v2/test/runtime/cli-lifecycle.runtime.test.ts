@@ -4689,11 +4689,19 @@ projects:
     expect(recoveries).toHaveLength(1);
   });
 
-  it.each([false, true])("restores cold input with ToDo migration (%s)", async (ask) => {
+  const coldCases = ["ledger", "question", "consent"];
+  it.each(coldCases)("restores cold input with ToDo migration (%s)", async (change) => {
+    const ask = change !== "ledger";
+    const consent = change === "consent";
     const port = await findFreePort();
     const context = await createRuntimeTestContext(port);
     const sessionPrefix = `rt-cold-restore-${port}`;
     activeContexts.push({ context, sessionPrefix });
+    if (consent) {
+      const policy = join(context.rootDir, "consent-policy.json");
+      await writeFile(policy, JSON.stringify({ repositories: ["fixture/consent"] }));
+      context.env["SPUR_REVIEW_APP_CONFIG"] = policy;
+    }
     await syncTmuxEnvironment({
       HOME: context.env.HOME,
       PATH: context.env.PATH,
@@ -4734,6 +4742,16 @@ source "$(dirname "$0")/claude-base"
     const stopped = readRecord();
     if (!stopped?.agentSessionId || !stopped.agentLaunchId)
       throw new Error("Missing stopped native session and launch IDs");
+    if (consent) {
+      await execFileAsync("git", [
+        "-C",
+        stopped.worktreePath,
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/fixture/consent",
+      ]);
+    }
     const messages = ["keep this prompt", "second cold prompt"];
     const { todoLedgerVersion: _ledger, ...legacy } = stopped;
     writeSession(context.dataDir, {
@@ -4774,7 +4792,31 @@ source "$(dirname "$0")/claude-base"
             state: "needs_input",
             revision: ready.taskStatusRevision ?? 0,
             agentLaunchId: ready.agentLaunchId,
-            questions: [{ question: "Which target?", options: [], images: [] }],
+            questions: [
+              {
+                question: consent ? "Allow the fixture flag?" : "Which target?",
+                options: [],
+                images: [],
+              },
+            ],
+            ...(consent
+              ? {
+                  interfaceManifest: {
+                    version: 1,
+                    repository: "fixture/consent",
+                    baseBranch: "main",
+                    surfaces: [
+                      {
+                        kind: "CLI",
+                        id: "run",
+                        before: ["No flags"],
+                        after: ["Accept flag"],
+                        constraints: [],
+                      },
+                    ],
+                  },
+                }
+              : {}),
           }),
         });
       } else {
@@ -4797,10 +4839,11 @@ source "$(dirname "$0")/claude-base"
     }
     if (ask) {
       const restored = await restore;
-      expect(restored.request).toMatchObject({
-        kind: "question",
-        questions: [{ question: "Which target?" }],
-      });
+      expect(restored.request).toMatchObject(
+        consent
+          ? { kind: "consent", summary: "Allow the fixture flag?" }
+          : { kind: "question", questions: [{ question: "Which target?" }] },
+      );
       expect(restored.error).toBeUndefined();
       expect(restored.queuedMessages?.messages).toEqual(messages);
       const beforeAnswer = await captureTmuxPane(spawned.id);
@@ -4812,20 +4855,22 @@ source "$(dirname "$0")/claude-base"
         "answer",
         "--session",
         spawned.id,
-        "fixture target",
+        ...(consent ? ["--option", "rejected"] : ["fixture target"]),
         "--json",
       ]);
     }
-    const answerAck = "ack: Answers to your questions:";
+    const answerAck = consent
+      ? "ack: Answer to your interface approval request: rejected"
+      : "ack: Answers to your questions:";
     const pane = await pollUntil(() => captureTmuxPane(spawned.id), {
       timeoutMs: 55_000,
       accept: (pane) => pane.includes(ask ? answerAck : "ack: keep this prompt"),
     });
     expect(pane.match(/ack: keep this prompt\b/g)).toHaveLength(1);
     if (ask) {
-      expect(pane).toContain("fixture target");
+      if (!consent) expect(pane).toContain("fixture target");
       expect(pane.match(/ack: second cold prompt\b/g)).toHaveLength(1);
-      expect(pane.match(/ack: Answers to your questions:/g)).toHaveLength(1);
+      expect(pane.split(answerAck)).toHaveLength(2);
       expect(pane.indexOf("ack: keep this prompt")).toBeLessThan(
         pane.indexOf("ack: second cold prompt"),
       );

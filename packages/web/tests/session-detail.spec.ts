@@ -1545,6 +1545,58 @@ test.describe("S2: Actions bar", () => {
     ).toBeVisible();
   });
 
+  test("reviews restored interface consent without flushing the cold queue", async ({ page }) => {
+    const session = makeStoppedSession({
+      id: "detail-cold-restore-consent",
+      state: "stale",
+      queuedMessages: {
+        messages: ["Retained prompt"],
+        awaitingPrompt: false,
+        coldInputPending: true,
+      },
+    });
+    const decisions: unknown[] = [];
+    await mockSessionDetail(page, session);
+    await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
+      const { operationId } = route.request().postDataJSON() as { operationId: string };
+      session.status = "running";
+      session.state = "needs_input";
+      session.runtimeAlive = true;
+      session.request = {
+        kind: "consent",
+        id: "restored-consent",
+        askedAt: new Date().toISOString(),
+        summary: "Allow the fixture flag?",
+        surfaces: ["CLI run"],
+        manifestArtifact: "interface-manifest.md",
+        images: [],
+        imageBytes: [],
+      };
+      session.lifecycle = lifecycleReceipt(operationId, session.id, "restore", "succeeded", 2);
+      return route.fulfill({ json: session });
+    });
+    await page.route(`**/api/sessions/${session.id}/answer`, (route) => {
+      decisions.push(route.request().postDataJSON());
+      delete session.request;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
+    await page
+      .getByRole("region", { name: "Interface consent" })
+      .getByRole("button", { name: "Review" })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Interface consent from claude" });
+    await expect(dialog.getByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(decisions).toEqual([]);
+    await dialog.getByRole("button", { name: "Reject" }).click();
+    await expect
+      .poll(() => decisions)
+      .toEqual([{ challenge: "restored-consent", decision: "rejected" }]);
+    await expect(page.getByText("Retained prompt")).toBeVisible();
+  });
+
   test("restore failure shows a persistent dismissible toast", async ({ page }) => {
     const session = makeStoppedSession({ id: "detail-s2-restore-fail" });
     await mockSessionDetail(page, session);

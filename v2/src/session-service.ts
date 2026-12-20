@@ -1766,6 +1766,7 @@ type AgentMessageOptions = AgentMessageWriteOptions & {
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
   authorizeInput?: (send: () => Promise<void>) => Promise<boolean>;
+  withholdPaneWrite?: () => boolean;
   beforePaneWrite?: (baseline: SubmitAckBaseline | null, pastedAt: number) => void;
   onInterrupt?: () => void;
 };
@@ -4738,6 +4739,16 @@ export class SessionService {
   private hostDiskProbeInflight?: Promise<void>;
   private readonly lifecycle = new SessionLifecycleRegister();
   private readonly coldRestoreOwners = new Map<string, SessionLifecycleSnapshot>();
+  // Enqueuing the decision retires the declaration before Restore can recheck it.
+  private readonly coldRestoreConsentReplies = new Map<
+    string,
+    {
+      operationId: string;
+      agentLaunchId: string;
+      consent: Pick<InterfaceConsent, "challenge" | "generation" | "decision" | "decidedAt">;
+      message: string;
+    }
+  >();
   private dashboardCache: Map<string, Omit<DashboardSessionView, "lifecycle">> = new Map();
   private dashboardRefreshSequence = 0;
   private readonly dashboardRefreshVersions = new Map<string, number>();
@@ -21301,7 +21312,8 @@ export class SessionService {
       !workspaceExists(current.worktreePath) ||
       (this.lifecycle.snapshot(sessionId).operation?.phase === "pending" &&
         !this.coldRestoreOwners.has(sessionId)) ||
-      this.isLiveStateRateLimited(current)
+      this.isLiveStateRateLimited(current) ||
+      this.isPendingInterfaceConsent(this.currentInterfaceConsent(current))
     ) {
       throw new SessionEndedError("Session cannot accept a cold prompt. Check its status.");
     }
@@ -22001,9 +22013,27 @@ export class SessionService {
         });
         writeInterfaceConsent(this.config.dataDir, decided);
         this.patchDashboardRequest(sessionId, undefined);
+        const message = formatRequestAnswer({ kind: "consent", decision: answer.decision });
+        const operation = this.lifecycle.snapshot(sessionId).operation;
+        if (
+          session.queuedMessages?.coldInput &&
+          session.agentLaunchId &&
+          operation?.action === "restore" &&
+          operation.phase === "pending" &&
+          this.launchesInFlight.has(sessionId) &&
+          !this.coldRestoreOwners.has(sessionId)
+        ) {
+          const { challenge, generation, decision, decidedAt } = decided;
+          this.coldRestoreConsentReplies.set(sessionId, {
+            operationId: operation.operationId,
+            agentLaunchId: session.agentLaunchId,
+            consent: { challenge, generation, decision, ...(decidedAt ? { decidedAt } : {}) },
+            message,
+          });
+        }
         return {
           requestId: answer.challenge,
-          message: formatRequestAnswer({ kind: "consent", decision: answer.decision }),
+          message,
         };
       }
       const declaration = session.taskStatus;
@@ -22889,7 +22919,8 @@ export class SessionService {
                     !cold.messages.includes(message) ||
                     queue.messages[0] !== message ||
                     cold.agentSessionId !== current.agentSessionId ||
-                    taskStatusView(current).request
+                    this.memoryHold.engaged ||
+                    this.hasColdInputRequest(current)
                   ) {
                     throw new Error("Cold prompt awaits its original ready conversation");
                   }
@@ -22960,13 +22991,17 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (
+                latest.queuedMessages?.coldInput &&
+                (this.memoryHold.engaged || this.hasColdInputRequest(latest))
+              )
+                return false;
               const scoped =
                 intent.kind === "queued-drain" &&
                 latest.queuedMessages?.coldInput?.messages.includes(message) === true;
               if (latest.queuedMessages?.coldInput && intent.kind !== "queued-drain") return false;
               if (scoped !== coldPrompt) return false;
-              if (coldPrompt ? taskStatusView(latest).request : !retireTaskRevision(latest))
-                return false;
+              if (!coldPrompt && !retireTaskRevision(latest)) return false;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
@@ -23678,6 +23713,7 @@ export class SessionService {
       options?.operation?.assertActive();
       await binding?.markWriteStart?.();
       options?.operation?.assertActive();
+      if (options?.withholdPaneWrite?.()) return;
       options?.beforePaneWrite?.(binding?.baseline ?? null, pastedAt);
       if (options?.sensitive) {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
@@ -28018,6 +28054,7 @@ export class SessionService {
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
+          this.coldRestoreConsentReplies.delete(sessionId);
         }
       },
       operation,
@@ -28029,7 +28066,7 @@ export class SessionService {
     latest: SessionRecord,
     nativeId: string,
     forceQuota: boolean,
-  ): "allowed" | "question" | "stale" {
+  ): "allowed" | "withheld" | "stale" {
     if (
       !this.lifecycleStateMatches(latest, this.lifecycleStamp(provisional)) ||
       !sameSessionRuntimeOwner(latest, provisional) ||
@@ -28042,21 +28079,54 @@ export class SessionService {
       latest.error !== provisional.error ||
       latest.errorSource !== provisional.errorSource ||
       this.tokenBudgetActivationError(latest) !== undefined ||
-      (!forceQuota &&
-        (latest.rateLimitedAt !== undefined || this.isLiveStateRateLimited(latest))) ||
-      this.memoryHold.engaged
+      (!forceQuota && (latest.rateLimitedAt !== undefined || this.isLiveStateRateLimited(latest)))
     )
       return "stale";
-    if (hasBoundColdRestoreAnswer(provisional, latest)) return "question";
+    if (
+      hasBoundColdRestoreAnswer(provisional, latest) ||
+      this.hasColdRestoreConsentReply(provisional, latest)
+    )
+      return "withheld";
     if (
       !matchesColdRestoreQueue(provisional, latest) ||
       latest.taskStatusRevision !== provisional.taskStatusRevision ||
       !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers)
     )
       return "stale";
+    if (currentConsentChallenge(latest)) {
+      const consent = this.currentInterfaceConsent(latest);
+      return this.isPendingInterfaceConsent(consent) ||
+        consent?.decision === "approved" ||
+        consent?.decision === "rejected"
+        ? "withheld"
+        : "stale";
+    }
     const question = taskStatusView(latest).request;
-    if (question && currentQuestion(question)) return "question";
-    return isDeepStrictEqual(latest.taskStatus, provisional.taskStatus) ? "allowed" : "stale";
+    if (question && currentQuestion(question)) return "withheld";
+    if (!isDeepStrictEqual(latest.taskStatus, provisional.taskStatus)) return "stale";
+    return this.memoryHold.engaged ? "withheld" : "allowed";
+  }
+
+  private hasColdRestoreConsentReply(provisional: SessionRecord, latest: SessionRecord): boolean {
+    const reply = this.coldRestoreConsentReplies.get(latest.id);
+    const queue = queuedMessages(latest);
+    if (
+      !reply ||
+      this.lifecycle.snapshot(latest.id).operation?.operationId !== reply.operationId ||
+      reply.agentLaunchId !== latest.agentLaunchId ||
+      latest.taskStatus ||
+      latest.taskStatusRevision !== (provisional.taskStatusRevision ?? 0) + 1 ||
+      !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers) ||
+      queue.at(-1) !== reply.message ||
+      !matchesColdRestoreQueue(provisional, withQueuedMessages(latest, queue.slice(0, -1)))
+    )
+      return false;
+    const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
+    return (
+      consent?.decision === reply.consent.decision &&
+      consent.generation === reply.consent.generation &&
+      consent.decidedAt === reply.consent.decidedAt
+    );
   }
 
   private async restoreLocked(
@@ -28635,7 +28705,7 @@ export class SessionService {
       const sendsLaunchMessage = isPageSession ? freshLaunchFallback : shouldSendRestoreMessage;
       if (sendsLaunchMessage && effectivePlan.initialMessage.trim()) {
         const cold = provisional.queuedMessages?.coldInput;
-        const contextInput = { questionOwnsInput: false };
+        const contextInput = { withheld: false };
         const authorizeRestoreContextInput = (send: () => Promise<void>, initial: boolean) =>
           withLocks(async () => {
             const paneTarget = readSession(this.config.dataDir, sessionId);
@@ -28657,9 +28727,9 @@ export class SessionService {
                 request.forceQuota === true,
               );
               if (authority === "stale") return false;
-              if (authority === "question") {
+              if (authority === "withheld") {
                 // Skip the initial context callback, or stop the ACK retry loop.
-                contextInput.questionOwnsInput = true;
+                contextInput.withheld = true;
                 return initial;
               }
             } else if (initial && !this.lifecycleStampMatches(latest, claim)) return false;
@@ -28691,10 +28761,19 @@ export class SessionService {
               ...(operation ? { operation } : {}),
               ...(current.agent === "codex" ? { skipSubmitAck: true } : {}),
               authorizeInput: (send) => authorizeRestoreContextInput(send, true),
+              ...(cold
+                ? {
+                    withholdPaneWrite: () => {
+                      if (!this.memoryHold.engaged) return false;
+                      contextInput.withheld = true;
+                      return true;
+                    },
+                  }
+                : {}),
             },
           ),
         );
-        const restoreSendOutcome = contextInput.questionOwnsInput
+        const restoreSendOutcome = contextInput.withheld
           ? undefined
           : await wait(
               this.completeAgentMessage(restoreSubmission, {
@@ -28714,7 +28793,7 @@ export class SessionService {
               }),
             );
         operation?.assertActive();
-        if (restoreSendOutcome === "stale" && !contextInput.questionOwnsInput) {
+        if (restoreSendOutcome === "stale" && !contextInput.withheld) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
         if (restoreSendOutcome === "submit_unconfirmed") {
@@ -28940,10 +29019,10 @@ export class SessionService {
       if (!latestAfterSidecars) throw new Error(`Session ${sessionId} disappeared during restore`);
       const restoredWithSidecars = { ...latestAfterSidecars, restoredAt: nowIso() };
       writeSession(this.config.dataDir, restoredWithSidecars);
-      const questionPending =
+      const requestPending =
         restoredWithSidecars.queuedMessages?.coldInput &&
-        taskStatusView(restoredWithSidecars).request;
-      if (questionPending) {
+        this.hasColdInputRequest(restoredWithSidecars);
+      if (requestPending) {
         this.restoreWarmupUntil.delete(sessionId);
         this.stateCache.delete(sessionId);
       }
@@ -28965,7 +29044,7 @@ export class SessionService {
         },
       });
       this.stateCache.delete(sessionId);
-      if (!questionPending) this.restoreWarmupUntil.set(sessionId, Date.now() + RESTORE_WARMUP_MS);
+      if (!requestPending) this.restoreWarmupUntil.set(sessionId, Date.now() + RESTORE_WARMUP_MS);
       if (this.shouldRunDelivery(restoredWithSidecars)) {
         this.scheduleDeliveryRunner(restoredWithSidecars.id);
       }
@@ -30795,11 +30874,13 @@ export class SessionService {
     const cold = session.queuedMessages?.coldInput;
     if (
       cold?.attempt ||
-      (cold && this.lifecycle.snapshot(sessionId).operation?.phase === "pending")
+      (cold &&
+        (this.lifecycle.snapshot(sessionId).operation?.phase === "pending" ||
+          this.memoryHold.engaged))
     )
       return false;
-    // While the memory hold is engaged, defer this attempt for cold or
-    // stale-parked sessions: it would otherwise call ensureSessionReadyForSend,
+    // While the memory hold is engaged, defer attempts for other unavailable
+    // or stale-parked sessions: delivery would call ensureSessionReadyForSend,
     // which can relaunch the session in place and write to its pane — real
     // work this loop should not do under host memory pressure. Live running
     // sessions proceed with delivery. Returning false is safe:
@@ -30823,6 +30904,7 @@ export class SessionService {
     try {
       let nextMessage: string | undefined;
       try {
+        if (cold && this.hasColdInputRequest(session)) return false;
         await this.ensureReadyForQueuedSend(sessionId, this.lifecycleStamp(session), {
           preparedObservation,
           observePreparedSession,
@@ -30860,7 +30942,8 @@ export class SessionService {
             (classified.session.status !== "running" ||
               classified.session.agentSessionId !== cold.agentSessionId ||
               classified.source === "status" ||
-              taskStatusView(classified.session).request)
+              this.memoryHold.engaged ||
+              this.hasColdInputRequest(classified.session))
           )
             return null;
           settle.holdable = state === "waiting" && !classified.serverError;
@@ -32480,6 +32563,40 @@ export class SessionService {
     this.dashboardCache.set(sessionId, request ? { ...rest, request } : rest);
   }
 
+  private currentInterfaceConsent(session: SessionRecord): InterfaceConsent | undefined {
+    const challenge = currentConsentChallenge(session);
+    return challenge ? this.interfaceConsentForChallenge(session, challenge) : undefined;
+  }
+
+  private interfaceConsentForChallenge(
+    session: SessionRecord,
+    challenge: string,
+  ): InterfaceConsent | undefined {
+    const consent = readInterfaceConsent(this.config.dataDir, session.id);
+    if (
+      consent?.challenge === challenge &&
+      consent.session === session.id &&
+      consent.projectId === session.project &&
+      consent.authority === workspaceIdOf(session) &&
+      consent.branch === session.branch
+    )
+      return consent;
+    return undefined;
+  }
+
+  private isPendingInterfaceConsent(
+    consent: InterfaceConsent | undefined,
+  ): consent is InterfaceConsent & { decision: "pending" } {
+    return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
+  }
+
+  private hasColdInputRequest(session: SessionRecord): boolean {
+    return (
+      Boolean(taskStatusView(session).request) ||
+      this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))
+    );
+  }
+
   /** The request a needs_input view shows: consent > declared question > Claude menu. */
   private sessionRequestView(
     session: SessionRecord,
@@ -32492,14 +32609,9 @@ export class SessionService {
       return session.agent === "claude" && pendingMenu
         ? { kind: "menu", ...pendingMenu }
         : undefined;
-    const challenge = currentConsentChallenge(session);
-    // Only the declaration that requested the consent shows it.
-    const consent = challenge ? readInterfaceConsent(this.config.dataDir, session.id) : null;
+    const consent = this.currentInterfaceConsent(session);
     if (
-      consent &&
-      consent.challenge === challenge &&
-      consent.decision === "pending" &&
-      Date.parse(consent.expiresAt) > Date.now() &&
+      this.isPendingInterfaceConsent(consent) &&
       consent.summary !== undefined &&
       consent.manifestArtifact !== undefined
     )
