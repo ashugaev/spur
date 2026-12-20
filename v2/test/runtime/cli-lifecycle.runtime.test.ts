@@ -4636,6 +4636,13 @@ projects:
     await expect(
       context.fetchJson(`/sessions/${spawned.id}/send`, {
         method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: "null",
+      }),
+    ).rejects.toThrow("Expected a send request object");
+    await expect(
+      context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
         headers: {
           "content-type": "application/json",
           "x-spur-origin": "ui",
