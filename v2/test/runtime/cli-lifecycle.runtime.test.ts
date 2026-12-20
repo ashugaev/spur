@@ -4633,13 +4633,15 @@ projects:
       timeoutMs: 15_000,
       accept: (view) => view.coldPromptAvailable === true,
     });
-    await expect(
-      context.fetchJson(`/sessions/${spawned.id}/send`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
-        body: "null",
-      }),
-    ).rejects.toThrow("Expected a send request object");
+    for (const body of ["null", "[]"]) {
+      await expect(
+        context.fetchJson(`/sessions/${spawned.id}/send`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+          body,
+        }),
+      ).rejects.toThrow("Expected a send request object");
+    }
     await expect(
       context.fetchJson(`/sessions/${spawned.id}/send`, {
         method: "POST",

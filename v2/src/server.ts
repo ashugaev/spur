@@ -2619,8 +2619,8 @@ export async function startServer(
 
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
-        const body = await readJsonBody<SendMessageRequest | null>(request, 15_000_000);
-        if (!isRecord(body)) {
+        const body = await readJsonBody<SendMessageRequest | unknown[] | null>(request, 15_000_000);
+        if (!isRecord(body) || Array.isArray(body)) {
           failRequest(response, 400, "Expected a send request object", { method, path });
           return;
         }
