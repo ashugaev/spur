@@ -1105,10 +1105,22 @@ describe("OpenCode adapter", () => {
         await expect(
           scanOpenCodeForTypedMessage(baseline, "/review 986", SESSION_CWD),
         ).resolves.toBe(true);
+        insert(database, "msg_u25", "ses_1", "user", 250);
+        addPart("prt_25", "msg_u25", "Earlier I said Marker QA1: reply ok");
+        await expect(
+          scanOpenCodeForTypedMessage(baseline, "Marker QA1: reply ok", SESSION_CWD, {
+            exact: true,
+          }),
+        ).resolves.toBe(false);
         insert(database, "msg_u3", "ses_1", "user", 300);
         addPart("prt_3", "msg_u3", "Marker   QA1:\r\nreply ok");
         await expect(
           scanOpenCodeForTypedMessage(baseline, "Marker QA1: reply ok", SESSION_CWD),
+        ).resolves.toBe(true);
+        await expect(
+          scanOpenCodeForTypedMessage(baseline, "Marker   QA1:\nreply ok", SESSION_CWD, {
+            exact: true,
+          }),
         ).resolves.toBe(true);
       } finally {
         database.close();

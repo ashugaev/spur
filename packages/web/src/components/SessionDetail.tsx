@@ -2328,8 +2328,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (submittedMessage) {
           messageHistory.saveEntry(submittedMessage);
         }
-        setMessage("");
-        setAttachments([]);
+        if (body?.["wakeIfStopped"] === true) {
+          setMessage((current) => (current === message ? "" : current));
+        } else {
+          setMessage("");
+          setAttachments([]);
+        }
         // A 200 Send now the agent never acked: typed, not confirmed; the
         // banner holds further sends until the agent shows activity.
         if (

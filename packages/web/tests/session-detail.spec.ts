@@ -2730,9 +2730,14 @@ test.describe("S3: Message section", () => {
       coldPromptAvailable: true,
     });
     const requests: unknown[] = [];
+    let admit!: () => void;
+    const admission = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
     await mockSessionDetail(page, session);
     await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
       requests.push(route.request().postDataJSON());
+      await admission;
       session.queuedMessages = {
         messages: ["Continue the task"],
         awaitingPrompt: true,
@@ -2754,11 +2759,14 @@ test.describe("S3: Message section", () => {
       await page.screenshot({ path: testInfo.outputPath("cold-composer.png") });
     await queue.click();
 
-    await expect(composer).toHaveValue("");
+    await expect(page.getByRole("button", { name: "Queueing message" })).toBeDisabled();
+    await composer.fill("Write the next prompt");
+    admit();
     await expect(
       page.getByRole("list", { name: "Queued messages list" }).getByText("Continue the task"),
     ).toBeVisible();
     expect(requests).toEqual([{ message: "Continue the task", queue: true, wakeIfStopped: true }]);
+    await expect(composer).toHaveValue("Write the next prompt");
     if (process.env.SPUR_SESSION_ARTIFACTS_DIR)
       await page.screenshot({ path: testInfo.outputPath("cold-queued.png") });
   });

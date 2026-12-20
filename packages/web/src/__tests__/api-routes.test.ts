@@ -822,6 +822,18 @@ describe("Spur web API routes", () => {
     });
   });
 
+  it("POST /api/sessions/:id/send rejects an invalid cold prompt flag before forwarding", async () => {
+    const response = await sendMessage(
+      new NextRequest("http://localhost:3000/api/sessions/api-a1/send", {
+        method: "POST",
+        body: JSON.stringify({ message: "go", wakeIfStopped: "true" }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    expect(response.status).toBe(400);
+    expect(mockedSpurRequest).not.toHaveBeenCalled();
+  });
+
   it("POST /api/sessions/:id/restore forwards forceQuota", async () => {
     mockedSpurRequest.mockResolvedValue(
       new Response(JSON.stringify(sessionFixture({})), {

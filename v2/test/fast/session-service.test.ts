@@ -22987,6 +22987,12 @@ describe("SessionService", () => {
     const restartBaseline = { agent: "claude", file: "/t/claude.jsonl", size: 42 } as const;
 
     it("accepts concurrent cold prompts before resume and sends once in FIFO order after readiness", async () => {
+      loadConfigMock.mockReturnValue({
+        ...baseConfig(),
+        projects: {
+          api: { ...baseConfig().projects.api, sidecars: { proxy: { command: "pnpm proxy" } } },
+        },
+      });
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
       const sessions = createSessionStore();
       sessions.set(
@@ -22995,6 +23001,7 @@ describe("SessionService", () => {
           status: "stopped",
           stopReason: "stale_timeout",
           agentSessionId: "session-uuid",
+          staleSidecars: ["proxy"],
         }),
       );
       let launched = false;
@@ -23007,6 +23014,11 @@ describe("SessionService", () => {
         releaseReady = resolve;
       });
       waitForTmuxReadyMock.mockImplementation(() => ready);
+      let releaseSidecar!: () => void;
+      const sidecar = new Promise<void>((resolve) => {
+        releaseSidecar = resolve;
+      });
+      createTmuxSidecarSessionMock.mockImplementation(() => sidecar);
       const scan = vi
         .fn()
         .mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file });
@@ -23041,14 +23053,36 @@ describe("SessionService", () => {
         });
         expect(typedMessages()).toEqual([]);
         releaseReady();
+        await waitForRealTime(() => expect(createTmuxSidecarSessionMock).toHaveBeenCalled());
+        await service.sendFromRequest(
+          "api-1",
+          { message: "third cold prompt", wakeIfStopped: true },
+          { human: true },
+        );
+        releaseSidecar();
         await waitForRealTime(() => expect(typedMessages()).toEqual(["first cold prompt"]));
         await waitForRealTime(() =>
-          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["second cold prompt"]),
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([
+            "second cold prompt",
+            "third cold prompt",
+          ]),
         );
         await vi.advanceTimersByTimeAsync(20_000);
         mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
         await waitForRealTime(() =>
           expect(typedMessages()).toEqual(["first cold prompt", "second cold prompt"]),
+        );
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["third cold prompt"]),
+        );
+        await vi.advanceTimersByTimeAsync(20_000);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+        await waitForRealTime(() =>
+          expect(typedMessages()).toEqual([
+            "first cold prompt",
+            "second cold prompt",
+            "third cold prompt",
+          ]),
         );
         expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
         expect(createTmuxSessionMock).toHaveBeenCalledWith(
@@ -23067,6 +23101,7 @@ describe("SessionService", () => {
         );
       } finally {
         releaseReady();
+        releaseSidecar();
         service.dispose();
       }
     });
@@ -23158,6 +23193,70 @@ describe("SessionService", () => {
       } finally {
         restarted.dispose();
       }
+    });
+
+    it("settles an already acknowledged cold prompt after runtime loss without restoring", async () => {
+      const sessions = createSessionStore();
+      sessions.set(
+        "api-1",
+        runningSession({
+          status: "stopped",
+          stopReason: "runtime_lost",
+          agentSessionId: "session-uuid",
+          queuedMessages: {
+            messages: ["acknowledged", "next"],
+            awaitingPrompt: true,
+            coldInput: {
+              agentSessionId: "session-uuid",
+              messages: ["acknowledged", "next"],
+              restoreAttempted: true,
+              attempt: {
+                message: "acknowledged",
+                typedAt: "2026-03-18T10:04:00.000Z",
+                ackBaseline: restartBaseline,
+              },
+            },
+          },
+        }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const scan = vi
+        .fn()
+        .mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file });
+      resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      const service = await liveService();
+      try {
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["next"]),
+        );
+        expect(scan).toHaveBeenCalledWith("acknowledged");
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        expect(typedMessages()).toEqual([]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("promotes the stored decorated duplicate to the cold acknowledgement fence", async () => {
+      const sessions = createSessionStore();
+      const decorated = "Answers to your questions:\n\nUse UTC.\n\nContinue";
+      sessions.set(
+        "api-1",
+        runningSession({
+          agentSessionId: "session-uuid",
+          queuedMessages: { messages: [decorated], awaitingPrompt: true },
+        }),
+      );
+      const service = await createDisposedSessionService();
+      await service.sendFromRequest(
+        "api-1",
+        { message: "Continue", wakeIfStopped: true },
+        { human: true },
+      );
+      expect(sessions.get("api-1")?.queuedMessages).toMatchObject({
+        messages: [decorated],
+        coldInput: { messages: [decorated] },
+      });
     });
 
     it("keeps cold admission made during an already-owned legacy recovery", async () => {
@@ -54460,6 +54559,62 @@ describe("SessionService", () => {
           entry.message === "No native resume state for api-1, falling back to fresh launch",
       ),
     ).toBe(true);
+  });
+
+  it("holds cold prompts when explicit restore cannot resume the original Claude conversation", async () => {
+    buildAgentRestorePlanMock.mockResolvedValue(null);
+    const sessions = createSessionStore();
+    sessions.set(
+      "api-1",
+      runningSession({
+        agentSessionId: "session-uuid",
+        status: "stopped",
+        stopReason: "runtime_lost",
+        queuedMessages: {
+          messages: ["keep this"],
+          awaitingPrompt: false,
+          coldInput: {
+            agentSessionId: "session-uuid",
+            messages: ["keep this"],
+            restoreAttempted: true,
+          },
+        },
+      }),
+    );
+    tmuxSessionExistsMock.mockResolvedValue(false);
+    const service = await createDisposedSessionService();
+    mockTimerPromisesSleepWithFakeTimers();
+    await expect(service.restore("api-1")).rejects.toThrow(
+      "Original conversation is unavailable for cold prompt delivery",
+    );
+    expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    expect(killTmuxSessionMock).not.toHaveBeenCalled();
+    expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["keep this"]);
+  });
+
+  it("refuses to tear down a live runtime for restart while cold prompts are held", async () => {
+    const sessions = createSessionStore();
+    const running = runningSession({
+      agentSessionId: "session-uuid",
+      queuedMessages: {
+        messages: ["keep this"],
+        awaitingPrompt: true,
+        coldInput: {
+          agentSessionId: "session-uuid",
+          messages: ["keep this"],
+          restoreAttempted: true,
+        },
+      },
+    });
+    sessions.set("api-1", running);
+    const service = await createDisposedSessionService();
+    await expect(service.restore("api-1", { restart: true })).rejects.toThrow(
+      "Cold prompts are queued.",
+    );
+    expect(killTmuxSessionMock).not.toHaveBeenCalled();
+    expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    expect(sessions.get("api-1")).toEqual(running);
   });
 
   it("uses lifecycle state reconciled while restore classification was in flight", async () => {

@@ -814,8 +814,9 @@ export async function scanOpenCodeForTypedMessage(
   baseline: OpenCodeSubmitBaseline,
   typed: string,
   cwd: string,
+  options?: { exact: true },
 ): Promise<boolean> {
-  if (typed.trimStart().startsWith("/")) {
+  if (!options?.exact && typed.trimStart().startsWith("/")) {
     return scanOpenCodeForNewUserMessage(baseline, cwd);
   }
   const target = normalizeTypedText(typed);
@@ -828,6 +829,10 @@ export async function scanOpenCodeForTypedMessage(
         await exportOpenCodeSession(baseline.sessionId, cwd),
         baseline.after,
       );
+    }
+    if (options?.exact) {
+      const normalizeLineEndings = (value: string) => value.replace(/\r\n?/g, "\n").trim();
+      return texts.some((text) => normalizeLineEndings(text) === normalizeLineEndings(typed));
     }
     return texts.some((text) => normalizeTypedText(text).includes(target));
   } catch {

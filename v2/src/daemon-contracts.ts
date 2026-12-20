@@ -199,7 +199,7 @@ const restore = body("RestoreSessionRequest", [
   field(
     "restart",
     "boolean",
-    "Restart a running terminal session; restore endpoint only.",
+    "Restart a running terminal session with no queued cold prompts; restore endpoint only.",
     false,
     false,
   ),

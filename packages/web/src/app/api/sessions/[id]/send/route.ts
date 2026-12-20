@@ -19,6 +19,9 @@ export async function POST(request: NextRequest, context: RouteContext) {
   const { id } = await context.params;
   try {
     const body = (await request.json()) as SendBody;
+    if (body.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+      return NextResponse.json({ error: "wakeIfStopped must be a boolean" }, { status: 400 });
+    }
     const message = body.message?.trim() ?? "";
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
     if (!message && !hasAttachments) {

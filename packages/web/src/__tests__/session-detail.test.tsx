@@ -3834,44 +3834,50 @@ describe("SessionDetail voice input", () => {
     });
   });
 
-  it("queues a plain cold prompt once through the existing composer", async () => {
-    let respond!: (response: Response) => void;
-    const reply = new Promise<Response>((resolve) => {
-      respond = resolve;
-    });
-    const requests: unknown[] = [];
-    const cold = sessionFixture({
-      status: "stopped",
-      state: "stale",
-      runtimeAlive: false,
-      coldPromptAvailable: true,
-    });
-    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url === "/api/sessions/api-a1") return Response.json(cold);
-      if (url === "/api/sessions/api-a1/conversation") return Response.json(conversationFixture());
-      if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
-      if (url === "/api/sessions/api-a1/send" && init?.method === "POST") {
-        requests.push(JSON.parse(String(init.body)));
-        return reply;
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
-    render(<SessionDetail sessionId="api-a1" />);
+  it.each([false, true])(
+    "queues a cold prompt once and preserves a newer draft (%s)",
+    async (edit) => {
+      let respond!: (response: Response) => void;
+      const reply = new Promise<Response>((resolve) => {
+        respond = resolve;
+      });
+      const requests: unknown[] = [];
+      const cold = sessionFixture({
+        status: "stopped",
+        state: "stale",
+        runtimeAlive: false,
+        coldPromptAvailable: true,
+      });
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") return Response.json(cold);
+        if (url === "/api/sessions/api-a1/conversation")
+          return Response.json(conversationFixture());
+        if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
+        if (url === "/api/sessions/api-a1/send" && init?.method === "POST") {
+          requests.push(JSON.parse(String(init.body)));
+          return reply;
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      render(<SessionDetail sessionId="api-a1" />);
 
-    const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
-    const queue = screen.getByRole("button", { name: "Queue" });
-    fireEvent.change(textarea, { target: { value: "/status" } });
-    expect(queue).toBeDisabled();
-    fireEvent.change(textarea, { target: { value: " continue work " } });
-    expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
-    fireEvent.click(queue);
-    fireEvent.click(queue);
-    expect(requests).toEqual([{ message: "continue work", queue: true, wakeIfStopped: true }]);
-    expect(textarea).toHaveValue(" continue work ");
-    respond(Response.json({ sessionId: "api-a1", queued: true }));
-    await waitFor(() => expect(textarea).toHaveValue(""));
-  });
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      const queue = screen.getByRole("button", { name: "Queue" });
+      fireEvent.change(textarea, { target: { value: "/status" } });
+      expect(queue).toBeDisabled();
+      fireEvent.change(textarea, { target: { value: " continue work " } });
+      expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
+      fireEvent.click(queue);
+      fireEvent.click(queue);
+      expect(requests).toEqual([{ message: "continue work", queue: true, wakeIfStopped: true }]);
+      expect(textarea).toHaveValue(" continue work ");
+      if (edit) fireEvent.change(textarea, { target: { value: "new draft" } });
+      respond(Response.json({ sessionId: "api-a1", queued: true }));
+      await waitFor(() => expect(queue).not.toHaveAttribute("aria-busy"));
+      expect(textarea).toHaveValue(edit ? "new draft" : "");
+    },
+  );
 
   it("clears the message composer from the corner button", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
