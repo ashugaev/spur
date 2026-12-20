@@ -23017,6 +23017,50 @@ describe("SessionService", () => {
       };
     }
 
+    const codexDialog = [
+      "Field 1/1",
+      'Allow the fixture MCP server to run tool "fixture_tool"?',
+      "› 1. Allow                   Run the tool and continue.",
+      "  2. Allow for this session  Run the tool and remember this choice for this session.",
+      "  3. Always allow            Run the tool and remember this choice for future tool calls.",
+      "  4. Cancel                  Cancel this tool call",
+      "enter to submit | esc to cancel",
+    ].join("\n");
+
+    it("appends Codex Queue behind a pending acknowledgement without waiting for the pane lock", async () => {
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const record = runningSession({
+        agent: "codex",
+        agentSessionId: "native",
+        launchCommand: "codex",
+        queuedMessages: { messages: ["first"], awaitingPrompt: false },
+      });
+      const baseline = { agent: "codex", offsets: {} } as const;
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan: vi.fn() });
+      mockAgentWaitingState("codex");
+      sessions.set(record.id, record);
+      const releaseAck = gateSubmitAck(service, { found: true });
+      const delivery = sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
+      let queued: Promise<unknown> | undefined;
+      try {
+        await waitForRealTime(() => expect(typedMessages()).toEqual(["first"]));
+        const next = trackSettled(
+          service.sendFromRequest(record.id, { message: "second", queue: true }, { human: true }),
+        );
+        queued = next.promise;
+        await waitForRealTime(() => expect(next.settled()).toBe(true));
+        await queued;
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["second"]);
+        expect(typedMessages()).toEqual(["first"]);
+        expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
+      } finally {
+        releaseAck();
+        await Promise.allSettled([delivery, queued]);
+        service.dispose();
+      }
+    });
+
     it.each(["dialog capture", "direct preparation"])(
       "blocks attached Queue when consent arrives during Codex %s",
       async (phase) => {
@@ -23027,33 +23071,19 @@ describe("SessionService", () => {
         });
         const sessions = createSessionStore(record);
         const held = await withPendingConsent(record);
-        const dialog = [
-          "Field 1/1",
-          'Allow the fixture MCP server to run tool "fixture_tool"?',
-          "› 1. Allow                   Run the tool and continue.",
-          "  2. Allow for this session  Run the tool and remember this choice for this session.",
-          "  3. Always allow            Run the tool and remember this choice for future tool calls.",
-          "  4. Cancel                  Cancel this tool call",
-          "enter to submit | esc to cancel",
-        ].join("\n");
         captureTmuxPaneOrEmptyMock
           .mockImplementationOnce(async () => {
             if (phase === "dialog capture") sessions.set(record.id, held);
-            return dialog;
+            return codexDialog;
           })
+          .mockResolvedValueOnce(codexDialog)
           .mockResolvedValue("");
         agentWaitsForSubmitAckMock.mockReturnValue(false);
         const service = await createDisposedSessionService();
         if (phase === "direct preparation") {
-          const internals = service as unknown as {
-            capturePaneGeneration(
-              session: SessionRecord,
-            ): Promise<{ tmuxSession: string; panePid: number; processStarttime: number }>;
-          };
-          const capture = internals.capturePaneGeneration.bind(internals);
-          vi.spyOn(internals, "capturePaneGeneration").mockImplementationOnce(async (session) => {
+          captureTmuxPaneOrEmptyMock.mockImplementationOnce(async () => {
             sessions.set(record.id, held);
-            return capture(session);
+            return "";
           });
         }
         const request = {
@@ -23077,11 +23107,79 @@ describe("SessionService", () => {
             decision: "rejected",
           });
           sendMenuSelectionKeysMock.mockClear();
-          captureTmuxPaneOrEmptyMock.mockResolvedValueOnce(dialog);
+          captureTmuxPaneOrEmptyMock
+            .mockResolvedValueOnce(codexDialog)
+            .mockResolvedValueOnce(codexDialog);
           await service.sendFromRequest(record.id, request, { human: true });
           expect(sendMenuSelectionKeysMock).toHaveBeenCalledExactlyOnceWith(record.tmuxSession, 3);
           expect(typedMessages()).toEqual([expect.stringContaining("fixture.txt]\nfollow up")]);
           expect(setSessionArtifactUserAddedMock).toHaveBeenCalledOnce();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it.each(["storage", "artifact metadata", "session metadata"])(
+      "keeps the question actionable when attached Codex Queue fails at %s",
+      async (failure) => {
+        const taskStatus = {
+          state: "needs_input" as const,
+          revision: 1,
+          agentLaunchId: "launch",
+          updatedAt: "2026-03-18T10:00:00.000Z",
+          request: {
+            id: "question",
+            askedAt: "2026-03-18T10:00:00.000Z",
+            questions: [{ question: "Which target?", options: [], images: [] }],
+            answers: [],
+          },
+        };
+        const record = runningSession({
+          agent: "codex",
+          agentSessionId: "native",
+          launchCommand: "codex",
+          agentLaunchId: "launch",
+          taskStatusRevision: 1,
+          taskStatus,
+        });
+        const sessions = createSessionStore(record);
+        const service = await createDisposedSessionService();
+        captureTmuxPaneOrEmptyMock
+          .mockResolvedValueOnce(codexDialog)
+          .mockResolvedValueOnce(codexDialog)
+          .mockResolvedValue("");
+        agentWaitsForSubmitAckMock.mockReturnValue(false);
+        const error = new Error("fixture persistence failed");
+        if (failure === "storage") {
+          // A file where the per-session artifact directory must be makes mkdir fail.
+          mkdirSync(TEST_ARTIFACTS_ROOT, { recursive: true });
+          writeFileSync(artifactDirForSession(record.id), "fixture");
+        } else if (failure === "artifact metadata") {
+          setSessionArtifactUserAddedMock.mockImplementationOnce(() => {
+            throw error;
+          });
+        } else {
+          const write = writeSessionMock.getMockImplementation();
+          writeSessionMock.mockImplementation((dataDir, session: SessionRecord) => {
+            if (session.taskStatusRevision === 2) throw error;
+            return write?.(dataDir, session);
+          });
+        }
+        try {
+          await expect(
+            service.sendFromRequest(
+              record.id,
+              {
+                message: "follow up",
+                queue: true,
+                attachments: [{ name: "fixture.txt", data: "Zml4dHVyZQ==" }],
+              },
+              { human: true },
+            ),
+          ).rejects.toThrow(failure === "storage" ? "EEXIST" : error.message);
+          expect(sessions.get(record.id)?.taskStatus).toEqual(taskStatus);
+          expect(typedMessages()).toEqual([]);
         } finally {
           service.dispose();
         }
@@ -23168,7 +23266,8 @@ describe("SessionService", () => {
         insert("before", native, "user", 100, message);
         insert("assistant", native, "assistant", 200, message);
         insert("foreign", "ses_other", "user", 300, message);
-        if (!slash) insert("substring", native, "user", 400, `Quote: ${message}`);
+        insert("unrelated", native, "user", 400, `Quote: ${message}`);
+        if (slash) insert("expanded", native, "user", 450, "Expanded review instructions");
         vi.stubEnv("XDG_DATA_HOME", dataHome);
         const agents = await vi.importActual<typeof agentIndexModule>("../../src/agents/index.js");
         const scan = vi.fn();
@@ -23191,24 +23290,23 @@ describe("SessionService", () => {
           await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(false));
           expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
             messages: [message, follower],
-            coldInput: {
-              attempt: {
-                ...typed,
-                ...(beforeRetry ? { openCodeAckMode: "expanded-command" } : {}),
-              },
-            },
+            coldInput: { attempt: typed },
           });
           expect(sessions.get(record.id)).not.toHaveProperty("queuedMessageTyped");
           service.dispose();
+          scan.mockClear();
           const restarted = await createDisposedSessionService();
           try {
-            insert(
-              "accepted",
-              native,
-              "user",
-              500,
-              slash ? "Expanded review instructions" : message,
-            );
+            if (kind === "legacy promoted slash command") {
+              await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(false));
+              expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([
+                message,
+                follower,
+              ]);
+              await restarted.removeQueuedMessage(record.id, message);
+            } else {
+              insert("accepted", native, "user", 500, message);
+            }
             await waitForRealTime(() =>
               expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]),
             );
@@ -23896,6 +23994,131 @@ describe("SessionService", () => {
           releaseAck();
           await restoration.catch(() => {});
           service.dispose();
+        }
+      },
+    );
+
+    it("fences an ordinary ACK when a cold follower enters during the native write", async () => {
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const record = runningSession({
+        agentSessionId: "session-uuid",
+        queuedMessages: { messages: ["first"], awaitingPrompt: false },
+      });
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline: restartBaseline,
+        scan: vi.fn(),
+      });
+      const internals = sessionServiceInternals(service);
+      const ack = vi.spyOn(internals, "waitForSubmitAck");
+      let releaseWrite!: () => void;
+      const write = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      sendMessageToTmuxMock.mockImplementationOnce(() => write);
+      sessions.set(record.id, record);
+      const delivering = internals.tryDeliverQueuedMessage(record.id);
+      try {
+        await waitForRealTime(() => expect(typedMessages()).toEqual(["first"]));
+        await expect(
+          service.sendFromRequest(
+            record.id,
+            { message: "late cold follower", wakeIfStopped: true },
+            { human: true },
+          ),
+        ).resolves.toEqual({ sessionId: record.id, queued: true });
+        releaseWrite();
+        await delivering;
+        expect(ack).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+          messages: ["first", "late cold follower"],
+          coldInput: { attempt: { message: "first", ackBaseline: restartBaseline } },
+        });
+      } finally {
+        releaseWrite();
+        await delivering;
+        service.dispose();
+      }
+    });
+
+    it.each(["final timeout", "legacy submit hold", "paused during ACK", "ordinary queue"])(
+      "preserves the mixed FIFO head through the final ACK timeout and restart (%s)",
+      async (scenario) => {
+        const message = "ordinary head";
+        const follower = "later prompt";
+        const native = "session-uuid";
+        const typed = { message, typedAt: new Date().toISOString(), ackBaseline: restartBaseline };
+        const legacy = scenario === "legacy submit hold";
+        const mixed = scenario !== "ordinary queue";
+        const record = runningSession({
+          agentSessionId: native,
+          agentLaunchId: "launch",
+          ...(legacy ? { queuedMessageTyped: typed, submitUnconfirmedAt: typed.typedAt } : {}),
+          queuedMessages: {
+            messages: legacy ? [follower] : [message, follower],
+            awaitingPrompt: legacy,
+            ...(mixed ? { coldInput: { agentSessionId: native, messages: [follower] } } : {}),
+          },
+        });
+        const sessions = createSessionStore();
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        const deliveryService = await createDisposedSessionService();
+        sessions.set(record.id, record);
+        try {
+          if (!legacy) {
+            createAgentSubmitAckBindingMock.mockResolvedValue({
+              baseline: restartBaseline,
+              scan: vi.fn(),
+            });
+            agentSubmitAckPacingMock.mockReturnValue({ windowMs: 1, maxResends: 0 });
+            const internals = sessionServiceInternals(deliveryService);
+            vi.spyOn(internals, "waitForSubmitAck").mockImplementation(async () => {
+              if (scenario === "paused during ACK") await deliveryService.pause(record.id);
+              return { found: false, lastScannedFile: restartBaseline.file };
+            });
+            await internals.tryDeliverQueuedMessage(record.id);
+            expect(typedMessages()).toEqual([message]);
+            if (!mixed) {
+              expect(sessions.get(record.id)).toMatchObject({
+                submitUnconfirmedAt: typed.typedAt,
+                queuedMessageTyped: typed,
+                queuedMessages: { messages: [follower] },
+              });
+              return;
+            }
+            expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toEqual(typed);
+            expect(sessions.get(record.id)).not.toHaveProperty("submitUnconfirmedAt");
+          }
+        } finally {
+          deliveryService.dispose();
+        }
+
+        const pending = sessions.get(record.id)!;
+        if (scenario !== "paused during ACK") {
+          sessions.set(record.id, await withPendingConsent(pending));
+        }
+        const priorWrites = typedMessages();
+        let found = false;
+        const scan = vi.fn(async () => ({ found, lastScannedFile: restartBaseline.file }));
+        resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+        const restarted = await createDisposedSessionService();
+        try {
+          await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(message));
+          expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+            messages: [message, follower],
+            coldInput: { attempt: typed },
+          });
+          expect(sessions.get(record.id)).not.toHaveProperty("submitUnconfirmedAt");
+          expect(sessions.get(record.id)).not.toHaveProperty("queuedMessageTyped");
+          found = true;
+          await waitForRealTime(() =>
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]),
+          );
+          expect(typedMessages()).toEqual(priorWrites);
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          restarted.dispose();
         }
       },
     );

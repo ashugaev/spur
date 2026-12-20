@@ -132,9 +132,9 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
   "server.ts": "99e552610dd9d8e2e127fe5c816c5ee8fbbdc669c9f64d314469df544b22b2ef",
-  "types.ts": "0bc29313c39d82d9b0a12f004cac29fbdb14de4dc88231c9a98775889a5143db",
+  "types.ts": "7938f78bcbbb3adc7e5104026f278bfcbebb51ffc73942f21717464c0095201b",
   "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "8a4cc0b4bbcefdac764b580d358caa00092b7e2cb28677bb2b6f7dc7e26274b7",
+  "session-service.ts": "a04fb4ee6dbd73e80676b71e34c89205a862b8e58b1ba97fc3e07c387d28c170",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "ffb1a130e79786ed5a90883da20095d95b06a057ffc04660ec9f70b4d607e8cc",
   "task-status.ts": "dfb57d1f2815d093e27988133f140b1d398bd39cc70fd4dbbadb3a6ddb0371ab",

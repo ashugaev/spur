@@ -976,16 +976,7 @@ function normalizeQueuedMessagesState(
             ...(cold.attempt &&
             typeof cold.attempt.message === "string" &&
             typeof cold.attempt.typedAt === "string"
-              ? {
-                  attempt: {
-                    ...normalizeQueuedMessageTyped(cold.attempt),
-                    ...(cold.attempt.openCodeAckMode === "expanded-command" &&
-                    cold.attempt.ackBaseline?.agent === "opencode" &&
-                    cold.attempt.message.trimStart().startsWith("/")
-                      ? { openCodeAckMode: "expanded-command" as const }
-                      : {}),
-                  },
-                }
+              ? { attempt: normalizeQueuedMessageTyped(cold.attempt) }
               : {}),
           },
         }

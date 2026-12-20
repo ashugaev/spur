@@ -3279,7 +3279,7 @@ describe("session metadata PR migration", () => {
   });
 
   it.each([undefined, "expanded-command"] as const)(
-    "round trips the cold acknowledgement fence (mode %s)",
+    "round trips the cold acknowledgement fence and ignores the obsolete ACK mode (%s)",
     async (mode) => {
       const dataDir = await newDataDir();
       const messages = [mode ? "/first" : "first", "second"];
@@ -3314,8 +3314,10 @@ describe("session metadata PR migration", () => {
         updatedAt: "2026-03-18T10:01:00.000Z",
         queuedMessages,
       });
-      expect(readSession(dataDir, "api-1")?.queuedMessages).toEqual(queuedMessages);
-      expect(listSessions(dataDir)[0]?.queuedMessages).toEqual(queuedMessages);
+      const { openCodeAckMode: _obsolete, ...attempt } = queuedMessages.coldInput.attempt;
+      const expected = { ...queuedMessages, coldInput: { ...queuedMessages.coldInput, attempt } };
+      expect(readSession(dataDir, "api-1")?.queuedMessages).toEqual(expected);
+      expect(listSessions(dataDir)[0]?.queuedMessages).toEqual(expected);
     },
   );
 

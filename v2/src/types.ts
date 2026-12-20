@@ -1296,9 +1296,7 @@ export interface ColdQueuedInput {
   agentSessionId: string;
   messages: string[];
   restoreAttempted?: true;
-  attempt?: NonNullable<SessionRecord["queuedMessageTyped"]> & {
-    openCodeAckMode?: "expanded-command";
-  };
+  attempt?: NonNullable<SessionRecord["queuedMessageTyped"]>;
 }
 
 /** Ownership of one accepted final-question bundle, through queue/submit/ack. */
