@@ -976,7 +976,14 @@ function normalizeQueuedMessagesState(
             ...(cold.attempt &&
             typeof cold.attempt.message === "string" &&
             typeof cold.attempt.typedAt === "string"
-              ? { attempt: normalizeQueuedMessageTyped(cold.attempt) }
+              ? {
+                  attempt: {
+                    ...normalizeQueuedMessageTyped(cold.attempt),
+                    ...(typeof cold.attempt.queueMessage === "string"
+                      ? { queueMessage: cold.attempt.queueMessage }
+                      : {}),
+                  },
+                }
               : {}),
           },
         }

@@ -3291,10 +3291,11 @@ describe("session metadata PR migration", () => {
           messages,
           restoreAttempted: true as const,
           attempt: {
-            message: mode ? "/first" : "first",
+            message: mode ? "/first" : "decorated first",
             typedAt: "2026-03-18T10:00:30.000Z",
             ackBaseline: { agent: "opencode" as const, sessionId: "native-id", after: null },
             ...(mode ? { openCodeAckMode: mode } : {}),
+            ...(!mode ? { queueMessage: "first" } : {}),
           },
         },
       };

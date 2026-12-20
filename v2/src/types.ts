@@ -1296,7 +1296,7 @@ export interface ColdQueuedInput {
   agentSessionId: string;
   messages: string[];
   restoreAttempted?: true;
-  attempt?: NonNullable<SessionRecord["queuedMessageTyped"]>;
+  attempt?: NonNullable<SessionRecord["queuedMessageTyped"]> & { queueMessage?: string };
 }
 
 /** Ownership of one accepted final-question bundle, through queue/submit/ack. */
