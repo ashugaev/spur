@@ -22940,8 +22940,15 @@ export class SessionService {
         typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
         written: boolean;
         acknowledged: boolean;
-        retained: boolean;
-      } = { typed: null, written: false, acknowledged: false, retained: false };
+        retainedAfterWrite: boolean;
+        retainedOnRetry: boolean;
+      } = {
+        typed: null,
+        written: false,
+        acknowledged: false,
+        retainedAfterWrite: false,
+        retainedOnRetry: false,
+      };
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
           // A submitted final answer needs an acknowledgement, never a blind replay.
@@ -22972,7 +22979,7 @@ export class SessionService {
                 (latest.agent === "opencode" && typedMessage.trimStart().startsWith("/"));
             } finally {
               if (held && pane.typed) {
-                pane.retained = this.retainColdQueueAttempt(latest, pane.typed);
+                pane.retainedOnRetry = this.retainColdQueueAttempt(latest, pane.typed);
               }
             }
             if (held) return false;
@@ -23073,9 +23080,9 @@ export class SessionService {
             );
             // A cold follower arrived during the native write. Confirm under
             // the cold fence instead of using the ordinary live ACK matcher.
-            pane.retained =
+            pane.retainedAfterWrite =
               !coldQueue && !finalAnswer && this.retainColdQueueAttempt(written, typed);
-            if (!pane.retained) writeSession(this.config.dataDir, written);
+            if (!pane.retainedAfterWrite) writeSession(this.config.dataDir, written);
             this.queuedDeliveryTyped.add(sessionId);
             this.notifyQueuedPaneWrite(sessionId);
           },
@@ -23110,14 +23117,14 @@ export class SessionService {
               return true;
             }),
         });
-        if (pane.retained) return { record: null, recovered: null };
+        if (pane.retainedAfterWrite) return { record: null, recovered: null };
         const outcome = await this.completeAgentMessage(submission, {
           authorizeResend: authorizeGenerationResend,
           recoveryGenerationMatches: generationStillMatches,
           ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
         });
         if (outcome === "stale") {
-          if (pane.retained) return { record: null, recovered: null };
+          if (pane.retainedOnRetry) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
         pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
