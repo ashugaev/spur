@@ -24507,6 +24507,66 @@ describe("SessionService", () => {
       }
     });
 
+    it.each(["missing", "foreign provider"])(
+      "rejects cold admission behind an in-flight head with an unusable baseline (%s)",
+      async (scenario) => {
+        const head = "ordinary head";
+        const follower = "late cold follower";
+        const record = runningSession({
+          agentSessionId: "session-uuid",
+          agentLaunchId: "launch",
+          queuedMessages: { messages: [head], awaitingPrompt: false },
+        });
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        sessions.set(record.id, record);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        createAgentSubmitAckBindingMock.mockResolvedValue(
+          scenario === "missing"
+            ? null
+            : {
+                baseline: { agent: "codex", offsets: {} },
+                scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
+              },
+        );
+        let releaseWrite!: () => void;
+        const write = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        sendMessageToTmuxMock.mockImplementationOnce(() => write);
+        const deliver = sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
+        const admit = () =>
+          service.sendFromRequest(
+            record.id,
+            { message: follower, wakeIfStopped: true },
+            { human: true },
+          );
+        try {
+          await waitForRealTime(() => expect(typedMessages()).toEqual([head]));
+          const writesBeforeAdmission = writeSessionMock.mock.calls.length;
+          await expect(admit()).rejects.toMatchObject({ statusCode: 409 });
+          expect(writeSessionMock).toHaveBeenCalledTimes(writesBeforeAdmission);
+          expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
+
+          releaseWrite();
+          await expect(deliver).resolves.toBe(true);
+          expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]);
+          expect(sessions.get(record.id)?.queuedMessageTyped).toBeUndefined();
+          await expect(admit()).resolves.toEqual({ sessionId: record.id, queued: true });
+          expect(sessions.get(record.id)?.queuedMessages?.coldInput).toEqual({
+            agentSessionId: "session-uuid",
+            messages: [follower],
+          });
+          expect(typedMessages()).toEqual([head]);
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          releaseWrite();
+          await deliver;
+          service.dispose();
+        }
+      },
+    );
+
     it("admits a cold follower during the ordinary ACK commit without resurrecting the head", async () => {
       const first = "ordinary head";
       const next = "late cold follower";

@@ -2051,6 +2051,17 @@ function acceptsColdPrompt(session: SessionRecord): boolean {
   );
 }
 
+function isColdAckBaselineForSession(
+  baseline: SubmitAckBaseline | null | undefined,
+  session: Pick<SessionRecord, "agent" | "agentSessionId">,
+): baseline is SubmitAckBaseline {
+  return (
+    baseline?.agent === session.agent &&
+    (baseline.agent !== "codex" || Boolean(session.agentSessionId?.trim())) &&
+    (baseline.agent !== "opencode" || baseline.sessionId === session.agentSessionId)
+  );
+}
+
 // Status gate for the user send paths (send, flush, answer). A restorable
 // status passes: ensureSessionReadyForSend relaunches a stopped or paused one.
 function assertSendableStatus(session: Pick<SessionRecord, "id" | "status">): void {
@@ -21367,6 +21378,11 @@ export class SessionService {
         current.agentLaunchId !== writing.owner.agentLaunchId
       )
         throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
+      if (!isColdAckBaselineForSession(writing.attempt.ackBaseline, current)) {
+        throw new QueueDeliveryInFlightError(
+          "The current message is being delivered without a usable native acknowledgement baseline. Retry after it finishes.",
+        );
+      }
       scoped = this.withColdQueueAttempt(scoped, writing.attempt);
     }
     this.appendQueuedMessage(
@@ -23151,12 +23167,9 @@ export class SessionService {
                     return;
                   }
                   if (
-                    !ackBaseline ||
-                    ackBaseline.agent !== current.agent ||
+                    !isColdAckBaselineForSession(ackBaseline, current) ||
                     cold.attempt ||
                     cold.agentSessionId !== current.agentSessionId ||
-                    (ackBaseline.agent === "opencode" &&
-                      ackBaseline.sessionId !== cold.agentSessionId) ||
                     this.memoryHold.engaged ||
                     this.hasColdInputRequest(current)
                   ) {
@@ -31625,11 +31638,11 @@ export class SessionService {
   private async confirmColdPrompt(session: SessionRecord): Promise<void> {
     const cold = session.queuedMessages?.coldInput;
     const attempt = cold?.attempt;
-    if (!cold || !attempt?.ackBaseline || cold.agentSessionId !== session.agentSessionId) return;
     if (
-      attempt.ackBaseline.agent !== session.agent ||
-      (attempt.ackBaseline.agent === "opencode" &&
-        attempt.ackBaseline.sessionId !== cold.agentSessionId)
+      !cold ||
+      !attempt ||
+      cold.agentSessionId !== session.agentSessionId ||
+      !isColdAckBaselineForSession(attempt.ackBaseline, session)
     )
       return;
     const binding = await resumeAgentSubmitAckBinding(
