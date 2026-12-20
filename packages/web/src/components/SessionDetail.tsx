@@ -2563,9 +2563,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       .catch(() => {});
   };
 
+  const coldComposer = session?.coldPromptAvailable === true && !isTerminalSession(session);
+  const invalidColdDraft =
+    coldComposer && (attachments.length > 0 || message.trimStart().startsWith("/"));
   const doSend = async (options?: { queue?: boolean; interrupt?: boolean }) => {
     const trimmed = message.trim();
-    if (busyAction !== null || (!trimmed && attachments.length === 0)) return;
+    if (busyAction !== null || invalidColdDraft || (!trimmed && attachments.length === 0)) return;
     if (sendingRef.current) return;
     sendingRef.current = true;
     setAnswerConflict(false);
@@ -2612,8 +2615,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       assertAttachmentsWithinLimit(encoded);
       const body: Record<string, unknown> = { message: trimmed };
       if (encoded.length > 0) body.attachments = encoded;
-      if (options?.queue !== undefined) body.queue = options.queue;
-      if (options?.interrupt !== undefined) body.interrupt = options.interrupt;
+      if (coldComposer) {
+        body.queue = true;
+        body.wakeIfStopped = true;
+      } else {
+        if (options?.queue !== undefined) body.queue = options.queue;
+        if (options?.interrupt !== undefined) body.interrupt = options.interrupt;
+      }
       await handleAction("send", body);
     } catch (sendError) {
       showErrorToast(errorMessage(sendError, "Failed to send session message"));
@@ -2704,7 +2712,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   // The daemon refuses every immediate send (409) while the last prompt is
   // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
   const launchPending = Boolean(session?.submitUnconfirmedAt);
-  const sendNowBlocked = sessionStarting || launchPending;
+  const sendNowBlocked =
+    sessionStarting || launchPending || coldComposer || session?.queuedMessages.coldInputPending;
   const hasSession = Boolean(session);
   const faviconLinkRef = useRef<HTMLLinkElement | null>(null);
 
@@ -3449,7 +3458,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       })}
                     </ol>
                   ) : null}
-                  {session.queuedMessages.awaitingPrompt ? (
+                  {session.queuedMessages.coldInputUnconfirmed ? (
+                    <p className="mt-2 text-[var(--color-text-secondary)]">
+                      Agent has not confirmed the last prompt. Messages are held until it does.
+                    </p>
+                  ) : session.queuedMessages.awaitingPrompt ? (
                     <p className="mt-2 text-[var(--color-text-secondary)]">
                       Awaiting agent prompt — queued messages will send automatically.
                     </p>
@@ -3500,7 +3513,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   Message
                   <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
                 </h2>
-                {canSendMessage(session) && !tokenBudgetBlocked ? (
+                {(canSendMessage(session) || coldComposer) && !tokenBudgetBlocked ? (
                   <div className="space-y-2">
                     {launchPending ? (
                       <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
@@ -3582,7 +3595,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           aria-label={busyAction === "send" ? "Queueing message" : undefined}
                           type="button"
                           disabled={
-                            busyAction !== null || (!message.trim() && attachments.length === 0)
+                            invalidColdDraft ||
+                            busyAction !== null ||
+                            (!message.trim() && attachments.length === 0)
                           }
                           onClick={() => void doSend({ queue: true })}
                           className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"

@@ -2723,6 +2723,46 @@ test.describe("S2b: Conversation dialog", () => {
 
 // S3: Message section
 test.describe("S3: Message section", () => {
+  test("adopts a durable queue receipt from the cold composer", async ({ page }, testInfo) => {
+    const session = makeStoppedSession({
+      id: "detail-cold-prompt",
+      state: "stale",
+      coldPromptAvailable: true,
+    });
+    const requests: unknown[] = [];
+    await mockSessionDetail(page, session);
+    await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
+      requests.push(route.request().postDataJSON());
+      session.queuedMessages = {
+        messages: ["Continue the task"],
+        awaitingPrompt: true,
+        coldInputPending: true,
+      };
+      await route.fulfill({ json: { sessionId: session.id, queued: true } });
+    });
+    await page.goto(`/sessions/${session.id}`);
+
+    const composer = page.getByPlaceholder("Message...");
+    const queue = page.getByRole("button", { name: /^queue$/i });
+    await expect(composer).toBeVisible();
+    await composer.fill("/status");
+    await expect(queue).toBeDisabled();
+    await composer.fill("Continue the task");
+    await expect(page.getByRole("button", { name: /^send now$/i })).toBeDisabled();
+    await expect(queue).toBeEnabled();
+    if (process.env.SPUR_SESSION_ARTIFACTS_DIR)
+      await page.screenshot({ path: testInfo.outputPath("cold-composer.png") });
+    await queue.click();
+
+    await expect(composer).toHaveValue("");
+    await expect(
+      page.getByRole("list", { name: "Queued messages list" }).getByText("Continue the task"),
+    ).toBeVisible();
+    expect(requests).toEqual([{ message: "Continue the task", queue: true, wakeIfStopped: true }]);
+    if (process.env.SPUR_SESSION_ARTIFACTS_DIR)
+      await page.screenshot({ path: testInfo.outputPath("cold-queued.png") });
+  });
+
   test("textarea visible when session accepts input", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s3-1", runtimeAlive: true });
     await mockSessionDetail(page, session);

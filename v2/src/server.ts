@@ -2620,6 +2620,10 @@ export async function startServer(
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
         const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
+        if (body?.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+          failRequest(response, 400, "wakeIfStopped must be a boolean", { method, path });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2631,6 +2635,10 @@ export async function startServer(
         const human =
           (origin === "cli" || origin === "ui") &&
           request.headers["x-spur-caller-session"] === undefined;
+        if (body.wakeIfStopped === true && !human) {
+          failRequest(response, 403, "Cold prompts require operator input", { method, path });
+          return;
+        }
         sendJson(
           response,
           200,

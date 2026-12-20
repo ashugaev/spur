@@ -22986,6 +22986,251 @@ describe("SessionService", () => {
 
     const restartBaseline = { agent: "claude", file: "/t/claude.jsonl", size: 42 } as const;
 
+    it("accepts concurrent cold prompts before resume and sends once in FIFO order after readiness", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      const sessions = createSessionStore();
+      sessions.set(
+        "api-1",
+        runningSession({
+          status: "stopped",
+          stopReason: "stale_timeout",
+          agentSessionId: "session-uuid",
+        }),
+      );
+      let launched = false;
+      tmuxSessionExistsMock.mockImplementation(async () => launched);
+      createTmuxSessionMock.mockImplementation(async () => {
+        launched = true;
+      });
+      let releaseReady!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        releaseReady = resolve;
+      });
+      waitForTmuxReadyMock.mockImplementation(() => ready);
+      const scan = vi
+        .fn()
+        .mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file });
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      sendMessageToTmuxMock.mockImplementation(async (_sessionId, message) => {
+        expect(sessions.get("api-1")?.queuedMessages?.coldInput?.attempt).toMatchObject({
+          message,
+          ackBaseline: restartBaseline,
+        });
+      });
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
+        deferBackgroundLoops: true,
+      });
+      try {
+        const results = await Promise.all(
+          ["first cold prompt", "second cold prompt"].map((message) =>
+            service.sendFromRequest("api-1", { message, wakeIfStopped: true }, { human: true }),
+          ),
+        );
+        expect(results).toEqual([
+          { sessionId: "api-1", queued: true },
+          { sessionId: "api-1", queued: true },
+        ]);
+        expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([
+          "first cold prompt",
+          "second cold prompt",
+        ]);
+        await waitForRealTime(() => expect(waitForTmuxReadyMock).toHaveBeenCalled());
+        await expect(service.restore("api-1")).rejects.toMatchObject({
+          payload: { code: "session_lifecycle_conflict" },
+        });
+        expect(typedMessages()).toEqual([]);
+        releaseReady();
+        await waitForRealTime(() => expect(typedMessages()).toEqual(["first cold prompt"]));
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["second cold prompt"]),
+        );
+        await vi.advanceTimersByTimeAsync(20_000);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+        await waitForRealTime(() =>
+          expect(typedMessages()).toEqual(["first cold prompt", "second cold prompt"]),
+        );
+        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+        expect(createTmuxSessionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            launchCommand: expect.stringContaining("--resume session-uuid"),
+          }),
+        );
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")).toMatchObject({
+            agentSessionId: "session-uuid",
+            status: "running",
+          }),
+        );
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]),
+        );
+      } finally {
+        releaseReady();
+        service.dispose();
+      }
+    });
+
+    it("does not replay a cold prompt interrupted inside the native writer, including after restart", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      const sessions = createSessionStore();
+      sessions.set("api-1", runningSession({ agentSessionId: "native-id" }));
+      const message = "first cold prompt";
+      const next = "second cold prompt";
+      const scan = vi
+        .fn()
+        .mockResolvedValue({ found: false, lastScannedFile: restartBaseline.file });
+      resumeAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline: restartBaseline, scan });
+      sendMessageToTmuxMock.mockRejectedValueOnce(new Error("input writer lost after submission"));
+      const service = await liveService();
+      await Promise.all(
+        [message, next].map((text) =>
+          service.sendFromRequest("api-1", { message: text, wakeIfStopped: true }, { human: true }),
+        ),
+      );
+      await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(message));
+      expect(typedMessages()).toEqual([message]);
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([message, next]);
+      service.dispose();
+      scan.mockClear();
+      const restarted = await liveService();
+      try {
+        await waitForRealTime(() => expect(scan).toHaveBeenCalledWith(message));
+        expect(typedMessages()).toEqual([message]);
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        scan.mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file });
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual([next]),
+        );
+        await vi.advanceTimersByTimeAsync(20_000);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+        await waitForRealTime(() => expect(typedMessages()).toEqual([message, next]));
+        await waitForRealTime(() =>
+          expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]),
+        );
+        expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      } finally {
+        restarted.dispose();
+      }
+    });
+
+    it("retains a failed cold restore and does not relaunch that claim on restart", async () => {
+      const sessions = createSessionStore();
+      sessions.set(
+        "api-1",
+        runningSession({
+          status: "stopped",
+          stopReason: "runtime_lost",
+          agentSessionId: "native-id",
+        }),
+      );
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      createTmuxSessionMock.mockRejectedValue(new Error("native resume launch failed"));
+      const service = await liveService();
+      await service.sendFromRequest(
+        "api-1",
+        { message: "keep this", wakeIfStopped: true },
+        { human: true },
+      );
+      await waitForRealTime(() => expect(createTmuxSessionMock).toHaveBeenCalledTimes(1));
+      await waitForRealTime(() =>
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          TEST_DATA_DIR,
+          expect.objectContaining({
+            event: "session.message.delivery_failed",
+          }),
+        ),
+      );
+      service.dispose();
+      const restarted = await liveService();
+      try {
+        expect(await sessionServiceInternals(restarted).tryDeliverQueuedMessage("api-1")).toBe(
+          false,
+        );
+        expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+        expect(typedMessages()).toEqual([]);
+        expect(sessions.get("api-1")?.queuedMessages).toMatchObject({
+          messages: ["keep this"],
+          coldInput: { restoreAttempted: true },
+        });
+      } finally {
+        restarted.dispose();
+      }
+    });
+
+    it("keeps cold admission made during an already-owned legacy recovery", async () => {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+      const sessions = createSessionStore();
+      sessions.set("api-1", runningSession({ status: "stopped", agentSessionId: "session-uuid" }));
+      let launched = false;
+      tmuxSessionExistsMock.mockImplementation(async () => launched);
+      let releaseLaunch!: () => void;
+      const launch = new Promise<void>((resolve) => {
+        releaseLaunch = resolve;
+      });
+      createTmuxSessionMock.mockImplementation(async () => {
+        await launch;
+        launched = true;
+      });
+      const service = await createDisposedSessionService();
+      const legacy = service.send("api-1", { message: "legacy immediate", queue: false });
+      const legacyOutcome = legacy.catch((error: unknown) => error);
+      try {
+        await waitForRealTime(() => expect(createTmuxSessionMock).toHaveBeenCalledTimes(1));
+        await expect(
+          service.sendFromRequest(
+            "api-1",
+            { message: "retain while recovering", wakeIfStopped: true },
+            { human: true },
+          ),
+        ).resolves.toEqual({ sessionId: "api-1", queued: true });
+        releaseLaunch();
+        expect(await legacyOutcome).toMatchObject({
+          message: expect.stringContaining("changed before message delivery"),
+        });
+        expect(sessions.get("api-1")?.queuedMessages).toMatchObject({
+          messages: ["retain while recovering"],
+          coldInput: { agentSessionId: "session-uuid", messages: ["retain while recovering"] },
+        });
+        expect(typedMessages()).toEqual([]);
+      } finally {
+        releaseLaunch();
+      }
+    });
+
+    it.each(["completed", "killed", "paused", "manual_pause", "memory_shed"] as const)(
+      "refuses cold admission for %s before writing the queue",
+      async (hold) => {
+        const sessions = createSessionStore();
+        const stopReason = hold === "manual_pause" || hold === "memory_shed" ? hold : undefined;
+        const status = hold === "manual_pause" || hold === "memory_shed" ? "stopped" : hold;
+        sessions.set(
+          "api-1",
+          runningSession({
+            status,
+            ...(stopReason ? { stopReason } : {}),
+            agentSessionId: "native-id",
+          }),
+        );
+        const service = await liveService();
+        try {
+          await expect(
+            service.sendFromRequest(
+              "api-1",
+              { message: "keep this", wakeIfStopped: true },
+              { human: true },
+            ),
+          ).rejects.toThrow("Session cannot accept a cold prompt");
+          expect(sessions.get("api-1")?.queuedMessages).toBeUndefined();
+          expect(createTmuxSessionMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
     function seedTypedBeforeRestart(
       sessions: ReturnType<typeof createSessionStore>,
       withBaseline = true,

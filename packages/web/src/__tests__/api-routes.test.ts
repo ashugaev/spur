@@ -804,6 +804,24 @@ describe("Spur web API routes", () => {
     ).toMatchObject({ forceQuota: true });
   });
 
+  it("POST /api/sessions/:id/send forwards cold prompt admission and its receipt", async () => {
+    const receipt = { sessionId: "api-a1", queued: true };
+    mockedSpurRequest.mockResolvedValue(Response.json(receipt));
+    const response = await sendMessage(
+      new NextRequest("http://localhost:3000/api/sessions/api-a1/send", {
+        method: "POST",
+        body: JSON.stringify({ message: " go ", queue: true, wakeIfStopped: true }),
+      }),
+      { params: Promise.resolve({ id: "api-a1" }) },
+    );
+    await expect(response.json()).resolves.toEqual(receipt);
+    expect(JSON.parse((mockedSpurRequest.mock.calls[0]?.[1] as { body: string }).body)).toEqual({
+      message: "go",
+      queue: true,
+      wakeIfStopped: true,
+    });
+  });
+
   it("POST /api/sessions/:id/restore forwards forceQuota", async () => {
     mockedSpurRequest.mockResolvedValue(
       new Response(JSON.stringify(sessionFixture({})), {

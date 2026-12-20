@@ -4594,6 +4594,92 @@ projects:
     expect(result.spawned.agent).toBe("claude");
   });
 
+  it("accepts two cold prompts and acknowledges them on the same native conversation", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-cold-send-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const configPath = await context.writeConfig(
+      "cold-send.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          configPath,
+          "spawn",
+          "api",
+          "initial cold task",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    await pollUntil(async () => captureTmuxPane(spawned.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: initial cold task"),
+    });
+    const nativeId = readSession(context.dataDir, spawned.id)?.agentSessionId;
+    expect(nativeId).toBeTruthy();
+    await killTmuxSession(spawned.tmuxSession);
+    await pollUntil(() => context.fetchJson<SessionView>(`/sessions/${spawned.id}`), {
+      timeoutMs: 15_000,
+      accept: (view) => view.coldPromptAvailable === true,
+    });
+    await expect(
+      context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-spur-origin": "ui",
+          "x-spur-caller-session": spawned.id,
+        },
+        body: JSON.stringify({ message: "agent prompt", wakeIfStopped: true }),
+      }),
+    ).rejects.toThrow("Cold prompts require operator input");
+    expect(readSession(context.dataDir, spawned.id)?.queuedMessages?.messages ?? []).toEqual([]);
+    const send = (message: string) =>
+      context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify({ message, queue: true, wakeIfStopped: true }),
+      });
+    const first = await send("first cold prompt");
+    const second = await send("second cold prompt");
+    expect([first, second]).toEqual([
+      { sessionId: spawned.id, queued: true },
+      { sessionId: spawned.id, queued: true },
+    ]);
+    const pane = await pollUntil(async () => captureTmuxPane(spawned.id), {
+      timeoutMs: 45_000,
+      accept: (output) => output.includes("ack: second cold prompt"),
+    });
+    expect(pane.match(/ack: first cold prompt\b/g)).toHaveLength(1);
+    expect(pane.match(/ack: second cold prompt\b/g)).toHaveLength(1);
+    expect(pane.indexOf("ack: first cold prompt")).toBeLessThan(
+      pane.indexOf("ack: second cold prompt"),
+    );
+    const settled = await pollUntil(
+      () => context.fetchJson<SessionView>(`/sessions/${spawned.id}`),
+      {
+        timeoutMs: 10_000,
+        accept: (view) => !view.queuedMessages?.coldInputPending,
+      },
+    );
+    expect(settled.agentSessionId).toBe(nativeId);
+    const recoveries = readEventLog(context.dataDir).filter(
+      (entry) => entry.sessionId === spawned.id && entry.event === "session.recover.started",
+    );
+    expect(recoveries).toHaveLength(1);
+  });
+
   it("restores a manually stopped session in place without sending a restore prompt", async () => {
     const result = await runRestoreScenario({
       configName: "restore-paused.yaml",

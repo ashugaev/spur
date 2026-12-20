@@ -12,6 +12,7 @@ interface SendBody {
   queue?: boolean;
   interrupt?: boolean;
   forceQuota?: boolean;
+  wakeIfStopped?: boolean;
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
@@ -31,6 +32,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
         ...(body.queue !== undefined ? { queue: body.queue } : {}),
         ...(body.interrupt !== undefined ? { interrupt: body.interrupt } : {}),
         ...(body.forceQuota === true ? { forceQuota: true } : {}),
+        ...(body.wakeIfStopped === true ? { wakeIfStopped: true } : {}),
       }),
     );
     return NextResponse.json(await readResponsePayload(response), { status: response.status });
