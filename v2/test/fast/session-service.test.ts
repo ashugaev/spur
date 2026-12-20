@@ -23312,9 +23312,11 @@ describe("SessionService", () => {
       ],
     };
 
-    it.each(["cold", "ordinary"])("removing a held picker waits (%s)", async (kind) => {
+    it.each(["cold", "ordinary", "mixed"])("removing a held picker waits (%s)", async (kind) => {
       const message = "/models";
       const follower = `${kind} follower`;
+      const successor = "ordinary successor";
+      const followers = kind === "mixed" ? [follower, successor] : [follower];
       const native = "ses_fixture";
       const baseline = { agent: "opencode", sessionId: native, after: null } as const;
       const record = runningSession({
@@ -23323,11 +23325,11 @@ describe("SessionService", () => {
         agentSessionId: native,
         agentLaunchId: "launch",
         queuedMessages: {
-          messages: [message, follower],
+          messages: [message, ...followers],
           awaitingPrompt: false,
           coldInput: {
             agentSessionId: native,
-            messages: kind === "cold" ? [message, follower] : [message],
+            messages: kind === "ordinary" ? [message] : [message, follower],
             attempt: { message, ackBaseline: baseline, typedAt: new Date().toISOString() },
           },
         },
@@ -23339,30 +23341,57 @@ describe("SessionService", () => {
       readOpenCodeStructuredStateMock.mockResolvedValue({
         state: { state: "waiting", activityMs: Date.now() - 60_000, reason: "assistant completed" },
       });
-      createAgentSubmitAckBindingMock.mockResolvedValue({
-        baseline,
-        scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
-      });
-      captureTmuxPaneWithCursorMock.mockResolvedValue({
+      const picker = {
         x: 49,
         y: 1,
         lines: ["Select model       esc", "Search", ...openCodeComposer.lines],
+      };
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn(async (text: string) => {
+          if (kind === "mixed" && text === follower) {
+            captureTmuxPaneWithCursorMock.mockResolvedValue(picker);
+          }
+          return { found: true, lastScannedFile: null };
+        }),
       });
+      captureTmuxPaneWithCursorMock.mockResolvedValue(picker);
       sessions.set(record.id, record);
       try {
         await service.removeQueuedMessage(record.id, message);
         await waitForRealTime(() => expect(captureTmuxPaneWithCursorMock).toHaveBeenCalled());
         expect(typedMessages()).toEqual([]);
         expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
-        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(followers);
         expect(sessions.get(record.id)?.queuedMessages?.coldInput).toEqual({
           agentSessionId: native,
-          messages: [follower],
-          ...(kind === "ordinary" ? { restoreAttempted: true } : {}),
+          messages: followers,
+          restoreAttempted: true,
         });
         captureTmuxPaneWithCursorMock.mockResolvedValue(openCodeComposer);
         await vi.advanceTimersByTimeAsync(3_000);
         await waitForRealTime(() => expect(typedMessages()).toEqual([follower]));
+        if (kind === "mixed") {
+          await waitForRealTime(() =>
+            expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+              messages: [successor],
+              coldInput: { agentSessionId: native, messages: [successor], restoreAttempted: true },
+            }),
+          );
+          const captures = captureTmuxPaneWithCursorMock.mock.calls.length;
+          readOpenCodeStructuredStateMock.mockResolvedValue({
+            state: { state: "waiting", activityMs: Date.now() + 1, reason: "assistant completed" },
+          });
+          await vi.advanceTimersByTimeAsync(35_000);
+          await waitForRealTime(() =>
+            expect(captureTmuxPaneWithCursorMock.mock.calls.length).toBeGreaterThan(captures),
+          );
+          expect(typedMessages()).toEqual([follower]);
+          expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
+          captureTmuxPaneWithCursorMock.mockResolvedValue(openCodeComposer);
+          await vi.advanceTimersByTimeAsync(3_000);
+          await waitForRealTime(() => expect(typedMessages()).toEqual(followers));
+        }
         await waitForRealTime(() =>
           expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]),
         );
@@ -24100,7 +24129,7 @@ describe("SessionService", () => {
               expect(sessions.get(record.id)?.queuedMessages?.coldInput).toEqual({
                 agentSessionId: "session-uuid",
                 messages: [follower],
-                ...(ordinaryFollower ? { restoreAttempted: true } : {}),
+                restoreAttempted: true,
               });
               expect(typedMessages()).toEqual([]);
               memory.memoryHold.engaged = false;
@@ -24152,7 +24181,7 @@ describe("SessionService", () => {
             awaitingPrompt: false,
             coldInput: {
               agentSessionId: "session-uuid",
-              messages: ["held"],
+              messages: status === "stopped" ? ["held", "follower"] : ["held"],
               attempt: {
                 message: "held",
                 typedAt: new Date().toISOString(),

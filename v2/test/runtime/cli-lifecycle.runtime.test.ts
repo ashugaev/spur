@@ -4689,6 +4689,127 @@ projects:
     expect(recoveries).toHaveLength(1);
   });
 
+  it("keeps a live-admitted cold queue stopped after held-head removal and daemon restart", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-cold-remove-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const configPath = await context.writeConfig(
+      "cold-remove.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (await context.execCli(["--config", configPath, "spawn", "api", "base task", "--json"]))
+        .stdout,
+    ) as SessionView;
+    await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: base task"),
+    });
+    await waitForCleanTodoLedger(context, spawned.id);
+    const readRecord = () => readSession(context.dataDir, spawned.id);
+    const running = readRecord();
+    const native = running?.agentSessionId;
+    if (!running || !native || !context.env.HOME) throw new Error("Missing fixture native session");
+    expect(running.status).toBe("running");
+    const projects = join(context.env.HOME, ".claude", "projects");
+    const file = (await readdir(projects))
+      .map((directory) => join(projects, directory, `${native}.jsonl`))
+      .find(existsSync);
+    if (!file) throw new Error("Missing fixture native transcript");
+    const head = "unconfirmed head";
+    const tagged = "live-admitted follower";
+    const ordinary = "ordinary follower";
+    // Seed the unresolved submission without giving the fixture a matching transcript row.
+    writeSession(context.dataDir, {
+      ...running,
+      queuedMessages: {
+        messages: [head],
+        awaitingPrompt: true,
+        coldInput: {
+          agentSessionId: native,
+          messages: [head],
+          attempt: {
+            message: head,
+            typedAt: new Date().toISOString(),
+            ackBaseline: { agent: "claude", file, size: (await readFile(file)).length },
+          },
+        },
+      },
+    });
+    const url = `/sessions/${spawned.id}`;
+    const post = (route: string, body: object) =>
+      context.fetchJson(`${url}/${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify(body),
+      });
+    await expect(post("send", { message: tagged, wakeIfStopped: true })).resolves.toEqual({
+      sessionId: spawned.id,
+      queued: true,
+    });
+    await post("send", { message: ordinary, queue: true });
+    expect(readRecord()?.queuedMessages?.coldInput).toMatchObject({ messages: [head, tagged] });
+    expect(readRecord()?.queuedMessages?.coldInput?.restoreAttempted).toBeUndefined();
+
+    await killTmuxSession(spawned.tmuxSession);
+    await pollUntil(() => context.fetchJson<SessionView>(url), {
+      timeoutMs: 15_000,
+      accept: (view) => view.stopReason === "runtime_lost",
+    });
+    await post("queue/remove", { message: head });
+    const recoveries = () =>
+      readEventLog(context.dataDir).filter(
+        (entry) => entry.sessionId === spawned.id && entry.event === "session.recover.started",
+      );
+    const verifyRetained = () => {
+      expect(readRecord()?.status).toBe("stopped");
+      expect(readRecord()?.queuedMessages?.coldInput).toEqual({
+        agentSessionId: native,
+        messages: [tagged, ordinary],
+        restoreAttempted: true,
+      });
+      expect(recoveries()).toEqual([]);
+    };
+    verifyRetained();
+    await stopDaemonByPid(daemon.info.pid);
+    delete currentActiveContext().daemonPid;
+    const restarted = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = restarted.info.pid;
+    await context.fetchJson<SessionView>(url);
+    verifyRetained();
+    expect(await tmuxSessionExists(spawned.id)).toBe(false);
+
+    await expect(post("restore", {})).resolves.toMatchObject({
+      status: "running",
+      agentSessionId: native,
+    });
+    const pane = await pollUntil(() => captureTmuxPane(spawned.id), {
+      // Explicit Restore warmup and the Claude prompt grace both apply.
+      timeoutMs: 60_000,
+      accept: (output) => output.includes(`ack: ${ordinary}`),
+    });
+    expect(pane).toContain(`ack: ${tagged}`);
+    expect(pane.indexOf(`ack: ${tagged}`)).toBeLessThan(pane.indexOf(`ack: ${ordinary}`));
+    await pollUntil(async () => readRecord(), {
+      timeoutMs: 10_000,
+      accept: (record) => record !== null && !record.queuedMessages?.coldInput,
+    });
+    const log = (await context.readAgentLog(spawned.id)).split("\n");
+    expect(log.filter((line) => line.startsWith(`startup:resume:${native}:`))).toHaveLength(1);
+    expect(log.filter((line) => line === tagged)).toHaveLength(1);
+    expect(log.filter((line) => line === ordinary)).toHaveLength(1);
+    expect(log).not.toContain(head);
+    expect(recoveries()).toEqual([]);
+  });
+
   const coldCases = ["ledger", "question", "consent"];
   it.each(coldCases)("restores cold input with ToDo migration (%s)", async (change) => {
     const ask = change !== "ledger";

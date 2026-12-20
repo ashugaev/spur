@@ -22446,7 +22446,6 @@ export class SessionService {
       const queue = updated.queuedMessages;
       if (
         queue &&
-        !queue.coldInput &&
         queue.messages.length > 0 &&
         session.status !== "spawning" &&
         !isTerminalSessionStatus(session.status)
