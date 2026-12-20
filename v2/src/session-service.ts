@@ -207,6 +207,7 @@ import {
   codexHookHomePath,
   codexUsesCustomProvider,
   findLatestCodexSessionFile,
+  isCodexSubmitAckOffset,
   readCodexConversationTail,
   readCodexResumeProvider,
   readCodexRolloutState,
@@ -2057,7 +2058,9 @@ function isColdAckBaselineForSession(
 ): baseline is SubmitAckBaseline {
   return (
     baseline?.agent === session.agent &&
-    (baseline.agent !== "codex" || Boolean(session.agentSessionId?.trim())) &&
+    (baseline.agent !== "codex" ||
+      (Boolean(session.agentSessionId?.trim()) &&
+        Object.values(baseline.offsets).some(isCodexSubmitAckOffset))) &&
     (baseline.agent !== "opencode" || baseline.sessionId === session.agentSessionId)
   );
 }

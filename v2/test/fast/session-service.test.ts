@@ -24507,12 +24507,26 @@ describe("SessionService", () => {
       }
     });
 
-    it.each(["missing", "foreign provider"])(
-      "rejects cold admission behind an in-flight head with an unusable baseline (%s)",
+    it.each([
+      "missing",
+      "foreign provider",
+      "empty Codex",
+      "invalid Codex offsets",
+      "usable Codex offset",
+    ])(
+      "admits an in-flight cold follower only with a usable native baseline (%s)",
       async (scenario) => {
         const head = "ordinary head";
         const follower = "late cold follower";
+        const codex = scenario !== "missing" && scenario !== "foreign provider";
+        const offsets =
+          scenario === "usable Codex offset"
+            ? { "rollout.jsonl": 42, "empty.jsonl": 0 }
+            : scenario === "invalid Codex offsets"
+              ? { "empty.jsonl": 0, "fractional.jsonl": 1.5, "negative.jsonl": -1 }
+              : {};
         const record = runningSession({
+          ...(codex ? { agent: "codex", launchCommand: "codex" } : {}),
           agentSessionId: "session-uuid",
           agentLaunchId: "launch",
           queuedMessages: { messages: [head], awaitingPrompt: false },
@@ -24520,12 +24534,13 @@ describe("SessionService", () => {
         const sessions = createSessionStore();
         const service = await createDisposedSessionService();
         sessions.set(record.id, record);
-        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        if (codex) mockOwnershipAgent("codex");
+        else mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
         createAgentSubmitAckBindingMock.mockResolvedValue(
           scenario === "missing"
             ? null
             : {
-                baseline: { agent: "codex", offsets: {} },
+                baseline: { agent: "codex", offsets },
                 scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
               },
         );
@@ -24543,6 +24558,14 @@ describe("SessionService", () => {
           );
         try {
           await waitForRealTime(() => expect(typedMessages()).toEqual([head]));
+          if (scenario === "usable Codex offset") {
+            await expect(admit()).resolves.toEqual({ sessionId: record.id, queued: true });
+            expect(sessions.get(record.id)?.queuedMessages).toMatchObject({
+              messages: [head, follower],
+              coldInput: { attempt: { ackBaseline: { agent: "codex", offsets } } },
+            });
+            return;
+          }
           const writesBeforeAdmission = writeSessionMock.mock.calls.length;
           await expect(admit()).rejects.toMatchObject({ statusCode: 409 });
           expect(writeSessionMock).toHaveBeenCalledTimes(writesBeforeAdmission);

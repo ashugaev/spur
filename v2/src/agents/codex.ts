@@ -958,6 +958,10 @@ export async function ensureCodexHooksConfig(
 
 export type RolloutBaseline = Map<string, number>;
 
+export function isCodexSubmitAckOffset(offset: number): boolean {
+  return Number.isSafeInteger(offset) && offset > 0;
+}
+
 export async function captureCodexRolloutBaseline(sessionsDir: string): Promise<RolloutBaseline> {
   const baseline: RolloutBaseline = new Map();
   let files: string[];
@@ -1107,9 +1111,7 @@ export async function scanCodexRolloutForMessage(
       if (
         strict &&
         (!strict.nativeSessionId ||
-          !baseline.has(filePath) ||
-          !Number.isSafeInteger(offset) ||
-          offset <= 0 ||
+          !isCodexSubmitAckOffset(offset) ||
           (await realpath(sessionsDir)) !== resolve(sessionsDir) ||
           (await realpath(filePath)) !== resolve(filePath))
       )
