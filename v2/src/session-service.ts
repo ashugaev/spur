@@ -132,6 +132,7 @@ import {
 } from "./agents/index.js";
 import {
   captureOpenCodeSessionBaseline,
+  openCodeComposerFocused,
   openCodeHeartbeatExpired,
   readOpenCodeStructuredState,
   resolveNewOpenCodeSessionId,
@@ -403,6 +404,7 @@ import {
 } from "./session-mode.js";
 import {
   captureTmuxPane,
+  captureTmuxPaneWithCursor,
   captureTmuxPaneOrEmpty,
   createTmuxCommandSession,
   createTmuxSidecarSession,
@@ -1779,6 +1781,7 @@ type AgentMessageOptions = AgentMessageWriteOptions & {
 
 type PersistStagedAttachments = () => () => void;
 type ColdInputAttempt = NonNullable<ColdQueuedInput["attempt"]>;
+class ColdAckSettlementUnknownError extends Error {}
 
 type PlannedAgentMessage = {
   session: AgentMessageTarget;
@@ -9650,11 +9653,6 @@ export class SessionService {
   }
 
   private scheduleDeliveryRunner(sessionId: string): void {
-    const active = this.deliveryRuns.get(sessionId);
-    if (active) {
-      void active.finally(() => this.ensureDeliveryRunner(sessionId));
-      return;
-    }
     this.ensureDeliveryRunner(sessionId);
   }
 
@@ -21910,6 +21908,26 @@ export class SessionService {
     }
   }
 
+  private settleColdQueueAck(
+    previous: SessionRecord,
+    updated: SessionRecord,
+  ): SessionRecord | null {
+    let priorIntact = false;
+    try {
+      const persisted = this.writeQueueWithReadback(updated, (record) => {
+        priorIntact = isDeepStrictEqual(record, previous);
+      });
+      this.queuedDeliveryAckedAt.set(persisted.id, Date.now());
+      return persisted;
+    } catch (error) {
+      // Retry only while the original attempt is still on disk.
+      if (priorIntact) return null;
+      throw new ColdAckSettlementUnknownError("Cold queue acknowledgement could not be confirmed", {
+        cause: error,
+      });
+    }
+  }
+
   // A submit that failed twice (settleSubmitHold): Retry puts the text back at
   // the queue head with a fresh re-queue budget; Dismiss drops the notice.
   async resolveSubmitFailure(sessionId: string, action: "retry" | "dismiss"): Promise<SessionView> {
@@ -22340,14 +22358,12 @@ export class SessionService {
 
   // Rewritten through withQueuedMessages so the empty-queue delete and the
   // awaitingPrompt default stay in the one place that owns them.
-  private writeQueueWithout(session: SessionRecord, message: string): SessionRecord {
-    const updated = withQueuedMessages(
+  private queueRecordWithout(session: SessionRecord, message: string): SessionRecord {
+    return withQueuedMessages(
       { ...withoutFinalQuestionAnswer(session, message), updatedAt: nowIso() },
       removeFirstOccurrence(queuedMessages(session), message),
       session.queuedMessages?.awaitingPrompt ?? false,
     );
-    writeSession(this.config.dataDir, updated);
-    return updated;
   }
 
   async removeQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
@@ -22371,7 +22387,8 @@ export class SessionService {
     ) {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
-    const updated = this.writeQueueWithout(session, message);
+    const updated = this.queueRecordWithout(session, message);
+    writeSession(this.config.dataDir, updated);
     // A removed head ends its trigger-batch hold clock: the same text queued
     // again before the next poll is a new head.
     if (isHead) this.triggerBatchHeadYield.delete(sessionId);
@@ -22660,10 +22677,17 @@ export class SessionService {
         unconfirmedSubmitHolds(typedMessage)
           ? this.withSubmitUnconfirmed(delivered, typed)
           : delivered;
-      writeSession(this.config.dataDir, updated);
+      let persisted = updated;
+      if (coldAttempt) {
+        const settled = this.settleColdQueueAck(latest, updated);
+        if (!settled) return null;
+        persisted = settled;
+      } else {
+        writeSession(this.config.dataDir, updated);
+      }
       if (prepared.intent.kind === "queued-drain") this.ordinaryQueueWrites.delete(latest.id);
       this.stateCache.delete(prepared.session.id);
-      return updated;
+      return persisted;
     });
   }
 
@@ -23226,6 +23250,11 @@ export class SessionService {
               ) {
                 return false;
               }
+              if (coldQueue && current.agent === "opencode") {
+                const pane = await captureTmuxPaneWithCursor(current.tmuxSession);
+                if (!pane || !openCodeComposerFocused(pane)) return false;
+                if (!(await this.paneGenerationMatches(current, prepared.generation))) return false;
+              }
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
@@ -23258,7 +23287,7 @@ export class SessionService {
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
         pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
-        if (intent.kind === "queued-drain" && (!(finalAnswer || coldQueue) || pane.acknowledged))
+        if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
@@ -31188,17 +31217,18 @@ export class SessionService {
   // this one, past the prompt hold. Never rejects: nothing awaits it to the end.
   private startQueuedDeliveryAttempt(sessionId: string): Promise<boolean> {
     const run = this.tryDeliverQueuedMessage(sessionId)
+      .then((delivered) => ({ delivered, schedule: true }))
       .catch((error: unknown) => {
         this.logEvent("session.message.delivery_failed", {
           level: "error",
           sessionId,
           message: `Failed to deliver queued message to ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
         });
-        return false;
+        return { delivered: false, schedule: !(error instanceof ColdAckSettlementUnknownError) };
       })
-      .then((delivered) => {
+      .then(({ delivered, schedule }) => {
         this.queuedDeliveryAttempts.delete(run);
-        this.scheduleDeliveryRunner(sessionId);
+        if (schedule) this.scheduleDeliveryRunner(sessionId);
         return delivered;
       });
     this.queuedDeliveryAttempts.add(run);
@@ -31385,6 +31415,7 @@ export class SessionService {
         this.triggerBatchHeadYield.delete(sessionId);
         return true;
       } catch (error) {
+        if (error instanceof ColdAckSettlementUnknownError) throw error;
         // Wraps the whole attempt, not just the pane write: ensureSessionReadyForSend
         // throws on real live conditions (missing workspace, killed/completed,
         // a failed relaunch), and that throw must never reach runDeliveryLoop's
@@ -31623,8 +31654,10 @@ export class SessionService {
           !isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, attempt)
         )
           return;
-        this.queuedDeliveryAckedAt.set(session.id, Date.now());
-        this.writeQueueWithout(latest, attempt.queueMessage ?? attempt.message);
+        this.settleColdQueueAck(
+          latest,
+          this.queueRecordWithout(latest, attempt.queueMessage ?? attempt.message),
+        );
       }),
     );
   }
@@ -32021,6 +32054,15 @@ export class SessionService {
         await sleep(PIPELINE_POLL_INTERVAL_MS);
       }
     } catch (error) {
+      if (error instanceof ColdAckSettlementUnknownError) {
+        this.deliveryRerunRequested.delete(sessionId);
+        this.logEvent("session.message.delivery_failed", {
+          level: "error",
+          sessionId,
+          message: error.message,
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       this.markPipelineErrored(sessionId, message);
     }

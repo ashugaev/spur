@@ -20,6 +20,7 @@ import {
   diffOpenCodeSessionIds,
   hasOpenCodeUserMessageAfter,
   isSupportedOpenCodeVersion,
+  openCodeComposerFocused,
   openCodeDatabasePath,
   OPENCODE_EXPORT_MAX_CONCURRENCY,
   OPENCODE_RESTRICT_WRITES_CONFIG,
@@ -36,6 +37,32 @@ import {
   withOpenCodeLaunchIdentityLock,
   assertOpenCodeCompatibility,
 } from "../../src/agents/opencode.js";
+
+it.each(["empty", "draft", "picker over composer", "compact picker", "outside composer"])(
+  "requires OpenCode cursor focus on an input row (%s)",
+  (state) => {
+    const composer = [
+      "  ┃",
+      state === "draft" ? "  ┃  fixture draft" : "  ┃",
+      "  ┃",
+      "  ┃  Build · Big Pickle OpenCode",
+      `  ╹${"▀".repeat(52)}`,
+      "   /tmp                    tab agents  ctrl+p commands",
+    ];
+    const picker = ["     Select model                               esc", "", "     Search"];
+    const pane =
+      state === "picker over composer"
+        ? { x: 49, y: 2, lines: [...picker, ...composer] }
+        : state === "compact picker"
+          ? { x: 5, y: 2, lines: [...picker, ...composer.slice(3)] }
+          : {
+              x: state === "draft" ? 18 : state === "outside composer" ? 55 : 5,
+              y: 1,
+              lines: composer,
+            };
+    expect(openCodeComposerFocused(pane)).toBe(state === "draft" || state === "empty");
+  },
+);
 
 // Any existing directory: the session's working directory the reads run in.
 const SESSION_CWD = tmpdir();

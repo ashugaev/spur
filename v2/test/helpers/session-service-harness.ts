@@ -150,6 +150,7 @@ const readServiceInstanceMock: Mock = vi.fn();
 const writeServiceInstanceMock: Mock = vi.fn();
 const serviceRecords = new Map<string, ServiceInstanceRecord>();
 const captureTmuxPaneMock = vi.fn((): Promise<string | null> => Promise.resolve(""));
+const captureTmuxPaneWithCursorMock = vi.fn<typeof runtimeTmuxModule.captureTmuxPaneWithCursor>();
 const captureTmuxPaneOrEmptyMock = vi.fn(() => Promise.resolve(""));
 const createTmuxSessionMock: Mock = vi.fn();
 const createTmuxCommandSessionMock: Mock = vi.fn();
@@ -1094,6 +1095,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
+    captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,
     captureTmuxPaneOrEmpty: captureTmuxPaneOrEmptyMock,
     createTmuxSession: createTmuxSessionMock,
     buildCommandSessionEnv: actual.buildCommandSessionEnv,
@@ -2049,6 +2051,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockImplementation((id: string, name: string) => `${id}--${name}`);
   listTmuxSessionNamesMock.mockReset().mockResolvedValue(new Set());
   captureTmuxPaneMock.mockReset().mockResolvedValue("");
+  captureTmuxPaneWithCursorMock.mockReset().mockResolvedValue(null);
   captureTmuxPaneOrEmptyMock.mockReset().mockResolvedValue("");
   getTmuxSessionActivityMock.mockReset().mockResolvedValue(new Date("2026-03-18T10:04:30.000Z"));
   getTmuxPanePidMock.mockReset().mockResolvedValue(null);
@@ -2414,6 +2417,7 @@ export {
   writeServiceInstanceMock,
   serviceRecords,
   captureTmuxPaneMock,
+  captureTmuxPaneWithCursorMock,
   captureTmuxPaneOrEmptyMock,
   createTmuxSessionMock,
   createTmuxCommandSessionMock,

@@ -68,6 +68,7 @@ import {
   writeServiceInstanceMock,
   serviceRecords,
   captureTmuxPaneMock,
+  captureTmuxPaneWithCursorMock,
   captureTmuxPaneOrEmptyMock,
   createTmuxSessionMock,
   createTmuxCommandSessionMock,
@@ -23297,6 +23298,75 @@ describe("SessionService", () => {
       }
     });
 
+    const openCodeComposer = {
+      x: 5,
+      y: 2,
+      lines: [
+        "",
+        "  ┃",
+        "  ┃",
+        "  ┃",
+        "  ┃  Build · Big Pickle OpenCode",
+        `  ╹${"▀".repeat(52)}`,
+        "   /tmp                    tab agents  ctrl+p commands",
+      ],
+    };
+
+    it("waits for the OpenCode composer after removing a held picker command", async () => {
+      const message = "/models";
+      const follower = "cold follower";
+      const native = "ses_fixture";
+      const baseline = { agent: "opencode", sessionId: native, after: null } as const;
+      const record = runningSession({
+        agent: "opencode",
+        launchCommand: "opencode",
+        agentSessionId: native,
+        agentLaunchId: "launch",
+        queuedMessages: {
+          messages: [message, follower],
+          awaitingPrompt: false,
+          coldInput: {
+            agentSessionId: native,
+            messages: [message, follower],
+            attempt: { message, ackBaseline: baseline, typedAt: new Date().toISOString() },
+          },
+        },
+      });
+      const sessions = createSessionStore();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      mockOwnershipAgent("opencode");
+      agentWaitsForSubmitAckMock.mockReturnValue(true);
+      readOpenCodeStructuredStateMock.mockResolvedValue({
+        state: { state: "waiting", activityMs: Date.now() - 60_000, reason: "assistant completed" },
+      });
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: null }),
+      });
+      captureTmuxPaneWithCursorMock.mockResolvedValue({
+        x: 49,
+        y: 1,
+        lines: ["Select model       esc", "Search", ...openCodeComposer.lines],
+      });
+      sessions.set(record.id, record);
+      try {
+        await service.removeQueuedMessage(record.id, message);
+        await internals.tryDeliverQueuedMessage(record.id);
+        expect(typedMessages()).toEqual([]);
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]);
+        expect(sessions.get(record.id)?.queuedMessages?.coldInput?.attempt).toBeUndefined();
+        captureTmuxPaneWithCursorMock.mockResolvedValue(openCodeComposer);
+        await expect(internals.tryDeliverQueuedMessage(record.id)).resolves.toBe(true);
+        expect(typedMessages()).toEqual([follower]);
+        expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]);
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    });
+
     const openCodeAckCases = [
       "live exact slash command",
       "live uncorrelated expansion",
@@ -23390,6 +23460,7 @@ describe("SessionService", () => {
         try {
           if (live) {
             mockOwnershipAgent("opencode");
+            captureTmuxPaneWithCursorMock.mockResolvedValue(openCodeComposer);
             readOpenCodeStructuredStateMock.mockResolvedValue({
               state: { state: "waiting", activityMs: Date.now() - 60_000, reason: "fixture" },
             });
@@ -23917,6 +23988,118 @@ describe("SessionService", () => {
         service.dispose();
       }
     });
+
+    it.each([
+      "live commit",
+      "live precommit",
+      "live mismatch",
+      "retained commit",
+      "retained precommit",
+      "retained unreadable",
+    ] as const)(
+      "keeps the cold queue runner safe after a native acknowledgement settlement write fault (%s)",
+      async (fault) => {
+        const head = "first cold prompt";
+        const follower = "next cold prompt";
+        const live = fault.startsWith("live ");
+        const uncertain = fault === "live mismatch" || fault === "retained unreadable";
+        const record = runningSession({
+          agentSessionId: "session-uuid",
+          agentLaunchId: "launch",
+          queuedMessages: {
+            messages: [head, follower],
+            awaitingPrompt: false,
+            coldInput: {
+              agentSessionId: "session-uuid",
+              messages: [head, follower],
+              ...(live
+                ? {}
+                : {
+                    attempt: {
+                      message: head,
+                      typedAt: new Date().toISOString(),
+                      ackBaseline: restartBaseline,
+                    },
+                  }),
+            },
+          },
+        });
+        const sessions = createSessionStore();
+        const service = await createDisposedSessionService();
+        const internals = sessionServiceInternals(service);
+        const runner = service as unknown as {
+          ensureDeliveryRunner(id: string): void;
+          scheduleDeliveryRunner(id: string): void;
+        };
+        sessions.set(record.id, record);
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 60_000 });
+        const scan = vi
+          .fn()
+          .mockResolvedValue({ found: true, lastScannedFile: restartBaseline.file });
+        const binding = { baseline: restartBaseline, scan };
+        createAgentSubmitAckBindingMock.mockResolvedValue(binding);
+        resumeAgentSubmitAckBindingMock.mockResolvedValue(binding);
+        const write = writeSessionMock.getMockImplementation();
+        const trips = vi.fn();
+        writeSessionMock.mockImplementation((dataDir, session: SessionRecord) => {
+          if (
+            trips.mock.calls.length === 0 &&
+            session.queuedMessages?.messages[0] === follower &&
+            !session.queuedMessages.coldInput?.attempt
+          ) {
+            trips();
+            if (!uncertain) mockClaudeJsonlState("working", { lastMtimeMs: Date.now() });
+            if (fault === "live commit" || fault === "retained commit") write?.(dataDir, session);
+            if (fault === "retained unreadable") readSessionMock.mockReturnValueOnce(null);
+            if (fault === "live mismatch") {
+              write?.(dataDir, {
+                ...session,
+                queuedMessages: {
+                  ...session.queuedMessages,
+                  messages: [follower, "other entry"],
+                },
+              });
+              runner.scheduleDeliveryRunner(record.id);
+            }
+            throw new Error("fixture settlement write failed");
+          }
+          write?.(dataDir, session);
+        });
+        runner.ensureDeliveryRunner(record.id);
+        const run = internals.deliveryRuns.get(record.id);
+        if (!run) throw new Error("Missing delivery runner");
+        try {
+          await waitForRealTime(() => expect(trips).toHaveBeenCalledOnce());
+          if (uncertain) {
+            await vi.advanceTimersByTimeAsync(3_000);
+            expect(typedMessages()).toEqual(live ? [head] : []);
+            expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(
+              live ? [follower, "other entry"] : [head, follower],
+            );
+            await run;
+            expect(internals.deliveryRuns.has(record.id)).toBe(false);
+          } else {
+            await vi.advanceTimersByTimeAsync(3_000);
+            await waitForRealTime(() =>
+              expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual([follower]),
+            );
+            mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() + 1 });
+            await vi.advanceTimersByTimeAsync(35_000);
+            await waitForRealTime(() =>
+              expect(typedMessages()).toEqual(live ? [head, follower] : [follower]),
+            );
+            await waitForRealTime(() =>
+              expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]),
+            );
+          }
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+        } finally {
+          service.dispose();
+          await vi.advanceTimersByTimeAsync(5_000);
+          await run;
+        }
+      },
+    );
 
     it.each([
       "follower removed",
