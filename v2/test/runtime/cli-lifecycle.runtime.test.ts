@@ -5066,8 +5066,16 @@ source "$(dirname "$0")/claude-base"
         },
       }),
     });
-    const before = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
-    expect(before.nativePrompt).toBe("codex_mcp_permission");
+    // The fixture's direct tmux capture can see the dialog before the daemon's cached capture.
+    const before = await pollUntil(
+      () => context.fetchJson<SessionView>(`/sessions/${spawned.id}`),
+      {
+        timeoutMs: 10_000,
+        label: "session view with the Codex permission dialog and bound consent",
+        accept: (view) =>
+          view.nativePrompt === "codex_mcp_permission" && view.request?.kind === "consent",
+      },
+    );
     const log = await context.readAgentLog(spawned.id);
     const path = join(context.dataDir, "session-artifacts", spawned.id);
     const files = (await readdir(path)).sort();
