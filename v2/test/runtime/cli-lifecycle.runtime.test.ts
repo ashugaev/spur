@@ -4856,7 +4856,7 @@ source "$(dirname "$0")/claude-base"
       expect(beforeAnswer).not.toContain("ack: keep this prompt");
       if (consent) {
         const message = "ordinary live queue during consent";
-        const originalArtifacts = await readdir(artifactDir);
+        const originalArtifacts = (await readdir(artifactDir)).sort();
         const response = await fetch(`http://127.0.0.1:${port}/sessions/${spawned.id}/send`, {
           method: "POST",
           headers: { "content-type": "application/json", "x-spur-origin": "ui" },
@@ -4869,7 +4869,7 @@ source "$(dirname "$0")/claude-base"
         const view = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
         expect(view.request).toEqual(restored.request);
         expect(view.queuedMessages?.messages).toEqual(messages);
-        expect((await readdir(artifactDir)).toSorted()).toEqual(originalArtifacts.toSorted());
+        expect((await readdir(artifactDir)).sort()).toEqual(originalArtifacts);
         expect(await captureTmuxPane(spawned.id)).not.toContain(message);
       }
       await context.execCli([
@@ -5070,7 +5070,7 @@ source "$(dirname "$0")/claude-base"
     expect(before.nativePrompt).toBe("codex_mcp_permission");
     const log = await context.readAgentLog(spawned.id);
     const path = join(context.dataDir, "session-artifacts", spawned.id);
-    const files = (await readdir(path)).toSorted();
+    const files = (await readdir(path)).sort();
     const request = {
       message: "queue fixture reply",
       queue: true,
@@ -5083,7 +5083,7 @@ source "$(dirname "$0")/claude-base"
       error: "Answer the pending interface consent before queueing a message.",
     });
     expect(await context.readAgentLog(spawned.id)).toBe(log);
-    expect((await readdir(path)).toSorted()).toEqual(files);
+    expect((await readdir(path)).sort()).toEqual(files);
     expect(before.request).toMatchObject({ kind: "consent", summary: "Allow the fixture flag?" });
     const retained = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
     expect(retained.nativePrompt).toBe(before.nativePrompt);
