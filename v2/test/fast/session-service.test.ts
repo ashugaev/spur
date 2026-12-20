@@ -23170,9 +23170,7 @@ describe("SessionService", () => {
         insert("foreign", "ses_other", "user", 300, message);
         if (!slash) insert("substring", native, "user", 400, `Quote: ${message}`);
         vi.stubEnv("XDG_DATA_HOME", dataHome);
-        const agents = await vi.importActual<typeof import("../../src/agents/index.js")>(
-          "../../src/agents/index.js",
-        );
+        const agents = await vi.importActual<typeof agentIndexModule>("../../src/agents/index.js");
         const scan = vi.fn();
         resumeAgentSubmitAckBindingMock.mockImplementation(
           async (...args: Parameters<typeof agents.resumeAgentSubmitAckBinding>) => {
