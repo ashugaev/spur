@@ -43,12 +43,7 @@ import { buildSpawnOverrides, buildSpawnSessionPayload } from "@/lib/spawn-paylo
 import { initialReasoningIntent, type ReasoningIntent } from "@/lib/reasoning-effort";
 import { useToasts } from "@/hooks/useToasts";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
-import {
-  errorMessage,
-  readApiErrorMessage,
-  readResponsePayload,
-  responseErrorMessage,
-} from "@/lib/json-payload";
+import { errorMessage, readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
 import {
   fileAttachmentsFromFiles,
   mergeAttachmentsWithinLimit,

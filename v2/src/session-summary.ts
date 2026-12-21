@@ -203,7 +203,7 @@ export function projectSessionSummary(view: DashboardSessionView, search: string
       taskMatches:
         (!bootstrapTask && task.toLowerCase().includes(search)) ||
         view.slots?.title?.toLowerCase().includes(search) === true ||
-        view.branch?.toLowerCase().includes(search) === true,
+        view.branch.toLowerCase().includes(search),
     }),
   };
 }
