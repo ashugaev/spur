@@ -19,7 +19,7 @@ import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
-import { SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
+import { readSpawnDraft, SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
 import { spurRequestJson } from "@/lib/spur-daemon";
 import type * as versionSwitchContextModule from "@/lib/version-switch-context";
 import type { VersionSwitchPhase } from "@/lib/version-switch-context";
@@ -512,6 +512,158 @@ describe("Dashboard", () => {
     expect(submissions).toBe(
       result === "retry" ? 4 : result === "available" || result === "unsubmitted" ? 1 : 2,
     );
+  });
+
+  it.each([
+    ["requires a project before submitting an unscoped v3 Take draft", "legacy"],
+    ["leaves an unscoped v4 Take draft only after explicit Clear", "clear"],
+    ["retains the saved Take batch until its project returns", "return"],
+    ["checks availability in the confirmed project with a fresh batch", "alternate"],
+    ["waits for the project catalog before restoring a scoped Take batch", "cold"],
+  ] as const)("%s", async (_name, scenario) => {
+    const url = "https://jira.example.com/browse/WEB-17";
+    const prompt = "Edited task with no tracker URL in its text";
+    const scoped = scenario === "return" || scenario === "alternate" || scenario === "cold";
+    const api = sessionsPayload().projects[0];
+    const web = { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" };
+    let projects = scoped ? [web] : [api, web];
+    const submissions: unknown[] = [];
+    let resolveCatalog: ((response: Response) => void) | undefined;
+    const coldCatalog = new Promise<Response>((resolve) => {
+      resolveCatalog = resolve;
+    });
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const path = typeof input === "string" ? input : input.url;
+      if (path === "/api/projects")
+        return scenario === "cold" ? coldCatalog : Response.json(projects);
+      if (path === "/api/runtime/resources" || path === "/api/runtime/voice")
+        return Response.json({ available: false });
+      if (path.startsWith("/api/models"))
+        return Response.json({ models: [{ id: "opus", label: "Opus" }] });
+      if (path.includes("/spawn-defaults")) return Response.json({ model: null, worktree: false });
+      if (path.endsWith("/preflight-batches"))
+        return Response.json({ preflightBatchId: "new-batch" });
+      if (path === "/api/spawn") {
+        submissions.push(JSON.parse(String(init?.body)) as unknown);
+        if (scenario === "clear")
+          return Response.json(sessionsPayload().sessions[0], { status: 201 });
+        return Response.json({ error: "Tracker item unavailable" }, { status: 409 });
+      }
+      if (scenario === "cold") {
+        const { lifecycleInstanceId, sessions } = sessionsPayload();
+        return Response.json({ lifecycleInstanceId, sessions, backlog: [] });
+      }
+      return Response.json({ ...sessionsPayload(), projects, backlog: [] });
+    });
+    window.localStorage.setItem(
+      SPAWN_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        version: scoped ? 5 : scenario === "legacy" ? 3 : 4,
+        savedAt: Date.now(),
+        prompt,
+        agent: "claude",
+        model: null,
+        reasoningIntent: { kind: "default-new" },
+        branch: "",
+        branchIsExplicit: false,
+        workspaceMode: "shared",
+        workspaceModeConfirmedFor: scenario === "cold" ? "api" : null,
+        defaultBranch: "",
+        planMode: false,
+        selfDestruct: false,
+        selfDestructConditions: "",
+        steps: [],
+        trackerUrl: url,
+        sessionMode: null,
+        ...(scoped
+          ? {
+              trackerProjectId: "api",
+              preflightBatchId: "saved-batch",
+              preflightBatchProjectId: "api",
+            }
+          : scenario === "clear"
+            ? { preflightBatchId: null, preflightBatchProjectId: null }
+            : {}),
+      }),
+    );
+    window.history.replaceState(null, "", "/?project=web");
+    const client = createTestQueryClient();
+    rtlRender(
+      <QueryClientProvider client={client}>
+        <Dashboard />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Spawn Session" }));
+    const select = screen.getByRole("combobox", { name: "Spawn project" });
+    if (scenario !== "cold") await screen.findByRole("option", { name: "Web" });
+    expect(select).toHaveValue("");
+    expect(screen.getByRole("option", { name: "Select a project" })).toBeDisabled();
+    expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(prompt);
+    expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+      key: "Enter",
+      metaKey: true,
+    });
+    expect(submissions).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/preflight", expect.anything());
+    expect(
+      fetchMock.mock.calls.map(([input]) => (typeof input === "string" ? input : input.url)),
+    ).not.toEqual(expect.arrayContaining([expect.stringContaining("/spawn-defaults")]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(readSpawnDraft()).toMatchObject({
+      trackerUrl: url,
+      trackerProjectId: scoped ? "api" : null,
+      preflightBatchId: scoped ? "saved-batch" : null,
+    });
+    if (scenario === "legacy") {
+      selectProjectFilter("API");
+      // A closed draft must not acquire the filtered project through debounced preflight.
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 550)));
+      expect(readSpawnDraft()).toMatchObject({ trackerProjectId: null, preflightBatchId: null });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("");
+
+    if (scenario === "clear") {
+      fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: "Independent work" },
+      });
+    } else if (scenario === "return") {
+      projects = [api, web];
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["dashboard-projects"] });
+      });
+    } else if (scenario === "cold") {
+      resolveCatalog?.(Response.json([api, web]));
+    } else {
+      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
+        target: { value: scenario === "legacy" ? "api" : "web" },
+      });
+    }
+    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+    await waitFor(() => expect(submissions).toHaveLength(1));
+    expect(submissions[0]).toMatchObject({
+      projectId:
+        scenario === "legacy" || scenario === "return" || scenario === "cold" ? "api" : "web",
+      prompt: scenario === "clear" ? "Independent work" : prompt,
+      preflightBatchId: scenario === "return" || scenario === "cold" ? "saved-batch" : "new-batch",
+    });
+    if (scenario === "clear") {
+      expect(submissions[0]).not.toHaveProperty("backlogUrl");
+      expect(submissions[0]).not.toHaveProperty("slots");
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+      );
+    } else {
+      expect(submissions[0]).toMatchObject({
+        backlogUrl: url,
+        slots: { links: [{ label: "tracker", url }] },
+      });
+      expect(await screen.findByText("Tracker item unavailable")).toBeVisible();
+    }
   });
 
   it("restores edits for the same backlog item and seeds a different item", async () => {

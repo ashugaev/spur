@@ -65,6 +65,7 @@ interface ProjectControl {
   value: string;
   onChange: (next: string) => void;
   options: { id: string; label: string }[];
+  requiresSelection?: boolean;
 }
 
 export type SpawnModalMode =
@@ -199,6 +200,11 @@ function ModeFields({
             onChange={(event) => mode.project.onChange(event.target.value)}
             value={mode.project.value}
           >
+            {mode.project.requiresSelection ? (
+              <option disabled value="">
+                Select a project
+              </option>
+            ) : null}
             {mode.project.options.map((project) => (
               <option key={project.id} value={project.id}>
                 {project.label}

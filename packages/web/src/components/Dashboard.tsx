@@ -1993,6 +1993,10 @@ export function Dashboard() {
   const isValidSpawnProject = (candidateProjectId: string) =>
     configuredProjectOptions.some((project) => project.id === candidateProjectId);
 
+  const spawnTakeNeedsProject =
+    spawnTrackerUrl !== null && (!projectsKnown || !isValidSpawnProject(spawnProjectId));
+  const spawnTargetProjectId = spawnTakeNeedsProject ? "" : spawnProjectId.trim();
+
   const resolvePreferredSpawnProjectId = () => {
     const selectedFilterProjectId =
       configuredProjectOptions.find((project) => project.id === projectId)?.id ?? "";
@@ -2013,9 +2017,7 @@ export function Dashboard() {
   };
 
   const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null, ordinary = false) => {
-    const takeProject = draft?.trackerProjectId ?? draft?.preflightBatchProjectId;
-    const trackerUrl =
-      !ordinary || takeProject === nextProjectId ? (draft?.trackerUrl ?? null) : null;
+    const trackerUrl = draft?.trackerUrl ?? null;
     setSpawnRestoredTake(ordinary && trackerUrl !== null);
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
@@ -2040,9 +2042,7 @@ export function Dashboard() {
     setSpawnWorkspaceMode(draft?.workspaceMode ?? "worktree");
     setSpawnDefaultBranch(draft?.defaultBranch ?? "");
     setSpawnTrackerUrl(trackerUrl);
-    const restoresPreflight =
-      (!draft?.trackerUrl || trackerUrl !== null) &&
-      draft?.preflightBatchProjectId === nextProjectId;
+    const restoresPreflight = draft?.preflightBatchProjectId === nextProjectId;
     const restoredBatchId = restoresPreflight ? (draft.preflightBatchId ?? null) : null;
     if (
       spawnPreflightOwnerRef.current.project !== nextProjectId ||
@@ -2065,17 +2065,34 @@ export function Dashboard() {
       return;
     }
 
-    if (!projectsKnown || (spawnProjectId && isValidSpawnProject(spawnProjectId))) {
+    if (
+      spawnTrackerUrl ||
+      !projectsKnown ||
+      (spawnProjectId && isValidSpawnProject(spawnProjectId))
+    ) {
       return;
     }
 
     const nextProjectId = resolvePreferredSpawnProjectId();
     if (nextProjectId !== spawnProjectId) {
       setSpawnProjectId(nextProjectId);
-      setSpawnTrackerUrl(null);
       resetSpawnPreflightBatch(nextProjectId);
     }
-  }, [projectsKnown, projectId, spawnProjectId, spawnPinnedProjectId, configuredProjectOptions]);
+  }, [
+    projectsKnown,
+    projectId,
+    spawnProjectId,
+    spawnPinnedProjectId,
+    configuredProjectOptions,
+    spawnTrackerUrl,
+  ]);
+
+  useLayoutEffect(() => {
+    if (spawnTakeNeedsProject || (!spawnOpen && spawnTrackerUrl)) {
+      // A late preview cannot change a guarded draft while its scope is unresolved or closed.
+      spawnPreflightOwnerRef.current = { project: spawnProjectId, queue: Promise.resolve() };
+    }
+  }, [spawnTakeNeedsProject, spawnProjectId, spawnOpen, spawnTrackerUrl]);
 
   const resetSpawnPreflightBatch = (projectId: string) => {
     spawnPreflightOwnerRef.current = { project: projectId, queue: Promise.resolve() };
@@ -2122,7 +2139,7 @@ export function Dashboard() {
     setSpawnPinnedProjectId(null);
     setSpawnProjectId(normalizedProjectId);
     if (normalizedProjectId !== spawnProjectId) {
-      setSpawnTrackerUrl(null);
+      if (!spawnTakeNeedsProject) setSpawnTrackerUrl(null);
       resetSpawnPreflightBatch(normalizedProjectId);
       setSpawnError(null);
     }
@@ -2145,7 +2162,7 @@ export function Dashboard() {
   // and the workspace-mode default below and the model rung 3 default both
   // read the same settle. projectId is empty while the owning modal is
   // closed, so no request fires until it is actually open.
-  const spawnDefaults = useResolvedSpawnDefaults(spawnOpen ? spawnProjectId : "", spawnAgent);
+  const spawnDefaults = useResolvedSpawnDefaults(spawnOpen ? spawnTargetProjectId : "", spawnAgent);
   useEffect(() => {
     if (!spawnWorkspaceModeAuto || spawnDefaults.worktree === null) return;
     setSpawnWorkspaceMode(spawnDefaults.worktree ? "worktree" : "shared");
@@ -2174,7 +2191,7 @@ export function Dashboard() {
       selfDestructConditions: spawnSelfDestructConditions,
       steps: spawnSteps.map((step) => step.value),
       trackerUrl: spawnTrackerUrl,
-      trackerProjectId: spawnTrackerUrl ? spawnProjectId : null,
+      trackerProjectId: spawnTrackerUrl && spawnProjectId ? spawnProjectId : null,
       sessionMode: spawnSessionMode,
       preflightBatchId: spawnPreflightBatchId,
       preflightBatchProjectId: spawnPreflightBatchId ? spawnProjectId : null,
@@ -2227,7 +2244,7 @@ export function Dashboard() {
 
   const syncProjectFilter = (nextProjectId: string) => {
     setProjectId(nextProjectId);
-    if (!spawnOpen && nextProjectId) {
+    if (!spawnOpen && !spawnTrackerUrl && nextProjectId) {
       setSpawnProjectId(nextProjectId);
     }
     if (typeof window === "undefined") return;
@@ -2291,9 +2308,9 @@ export function Dashboard() {
   };
 
   useEffect(() => {
-    const project = spawnProjectId.trim();
+    const project = spawnTargetProjectId;
     const prompt = spawnPrompt.trim();
-    if (!project || !prompt) {
+    if (!project || !prompt || (!spawnOpen && spawnTrackerUrl)) {
       setSpawnPreflightStatus("idle");
       return;
     }
@@ -2394,13 +2411,14 @@ export function Dashboard() {
       clearTimeout(timer);
     };
   }, [
-    spawnProjectId,
+    spawnTargetProjectId,
     spawnPrompt,
     spawnAgent,
     spawnWorkspaceMode,
     spawnDefaultBranch,
     spawnWorkspaceModeUnresolved,
     spawnTrackerUrl,
+    spawnOpen,
   ]);
 
   const normalizedBranchPreview = useMemo(() => normalizeBranchName(spawnBranch), [spawnBranch]);
@@ -2409,7 +2427,7 @@ export function Dashboard() {
     // Clear any prior result immediately so a stale hint never lingers against
     // a different name while the debounce + request for the new name is pending.
     setBranchExists(null);
-    const project = spawnProjectId.trim();
+    const project = spawnTargetProjectId;
     if (!project || !normalizedBranchPreview) {
       return;
     }
@@ -2431,10 +2449,10 @@ export function Dashboard() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [spawnProjectId, normalizedBranchPreview]);
+  }, [spawnTargetProjectId, normalizedBranchPreview]);
 
   const handleSpawn = async (forceQuota = false) => {
-    const nextProjectId = spawnProjectId.trim();
+    const nextProjectId = spawnTargetProjectId;
     const nextPrompt = spawnPrompt.trim();
     if (!nextProjectId || spawningRef.current || spawnAttachmentReadsRef.current.pending > 0)
       return;
@@ -2446,9 +2464,13 @@ export function Dashboard() {
     if (!forceQuota) setSpawnError(null);
     const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
     try {
-      await spawnPreflightOwnerRef.current.queue;
+      const owner = spawnPreflightOwnerRef.current;
+      await owner.queue;
+      if (owner !== spawnPreflightOwnerRef.current) return;
       if (!spawnPreflightBatchIdRef.current) {
-        persistSpawnPreflightBatch(nextProjectId, await allocatePreflightBatch(nextProjectId));
+        const batchId = await allocatePreflightBatch(nextProjectId);
+        if (owner !== spawnPreflightOwnerRef.current) return;
+        persistSpawnPreflightBatch(nextProjectId, batchId);
       }
       const payload = buildSpawnSessionPayload({
         projectId: nextProjectId,
@@ -3140,11 +3162,9 @@ export function Dashboard() {
     const batchProject = draft?.preflightBatchProjectId ?? "";
     const preferredProject = projectsKnown ? resolvePreferredSpawnProjectId() : batchProject;
     // A Take belongs to its selected project even before the first batch exists.
-    const takeProject = draft?.trackerUrl ? (draft.trackerProjectId ?? batchProject) : "";
-    const nextProject =
-      takeProject && (!projectsKnown || isValidSpawnProject(takeProject))
-        ? takeProject
-        : preferredProject;
+    const nextProject = draft?.trackerUrl
+      ? (draft.trackerProjectId ?? batchProject)
+      : preferredProject;
     applySpawnDraft(nextProject, draft, true);
     setSpawnOpen(true);
   };
@@ -3576,7 +3596,8 @@ export function Dashboard() {
               mode={{
                 kind: "spawn",
                 project: {
-                  value: spawnProjectId,
+                  value: spawnTakeNeedsProject ? "" : spawnProjectId,
+                  requiresSelection: spawnTakeNeedsProject,
                   onChange: (next) => {
                     if (!spawningRef.current) syncSpawnProject(next);
                   },
@@ -3797,15 +3818,15 @@ export function Dashboard() {
               promptRef={spawnPromptRef}
               showCancel={false}
               slashEndpoint={
-                spawnProjectId.trim()
-                  ? `/api/projects/${encodeURIComponent(spawnProjectId.trim())}/slash-commands?agent=${encodeURIComponent(spawnAgent)}`
+                spawnTargetProjectId
+                  ? `/api/projects/${encodeURIComponent(spawnTargetProjectId)}/slash-commands?agent=${encodeURIComponent(spawnAgent)}`
                   : null
               }
               submitBusyAriaLabel="Spawning session"
               submitDisabled={
                 spawning ||
                 spawnAttachmentsPending ||
-                !spawnProjectId.trim() ||
+                !spawnTargetProjectId ||
                 !spawnModelResolved ||
                 spawnWorkspaceModeUnresolved
               }
