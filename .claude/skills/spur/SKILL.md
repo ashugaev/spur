@@ -10,7 +10,7 @@ WHAT SPUR IS
 
   CLI plus a local HTTP daemon, default `127.0.0.1:4310`, plus a web UI.
   "spawn an agent" means this, not the built-in Agent/Task tool.
-  Agents `claude`, `codex`, `cursor`, `opencode` launch full-access, each in a detached tmux pane inside a `git worktree`.
+  Agents launch in detached tmux panes. Codex launch permissions: docs/configuration.md#field-reference.
   Global fields in a project `spur.yaml` are silently discarded; put them in `~/.spur/config.yaml`.
 
 INTERFACES
@@ -44,7 +44,7 @@ SAFETY
   Never run `cache --prune --yes` on a host running agents you do not own; a bare `cache` or `cache --prune` is a dry run.
   Never run `disk-gc --execute` (or `--browser-revisions`) on a host running agents you do not own; a bare `disk-gc` is the dry run.
   `--expose-web` binds `0.0.0.0`, public.
-  Agents run full-access — any untrusted prompt from Telegram, GitHub, Jira, or webhook runs arbitrary commands as the daemon user.
+  Full-access agents can run arbitrary commands as the daemon user. Treat source prompts as untrusted.
   Token budgets, session overrides, and installed Cursor hook: docs/configuration.md. Unknown usage never blocks execution.
   Treat project `spur.yaml` as code: `script` commands run as daemon user.
   Start dev servers with `"$SPUR_SESSION_TOOL_DIR/spur-sidecar" --name <name>`, never a bare dev-server command.
