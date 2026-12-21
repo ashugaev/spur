@@ -1,10 +1,12 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubApp, type AppAccess } from "../../src/github-app.js";
+import { assessReview } from "../../src/review-app.js";
 import { appendLaneAssessment, readLaneAssessment } from "../../src/review-assessment.js";
-import { digest } from "../../src/review-interface.js";
+import { digest, type InterfaceAssessment } from "../../src/review-interface.js";
 import { publishLaneState, readStateBody, stateBody } from "../../src/review-state.js";
 
 const roots: string[] = [];
@@ -58,13 +60,13 @@ function note(id: number, body: string) {
   };
 }
 
-async function fixture() {
+async function fixture(oldAssessment: InterfaceAssessment = assessment("Original scope.")) {
   const root = await mkdtemp(join(tmpdir(), "spur-assessment-"));
   roots.push(root);
   const directory = join(root, "owner", "repo", "7");
   await mkdir(directory, { recursive: true });
   const receipt = join(directory, "code.json");
-  const raw = JSON.stringify({
+  const receiptData = {
     repository: scope.repo,
     PR: scope.pr,
     ...scope,
@@ -80,7 +82,8 @@ async function fixture() {
     appId: identity.appId,
     mutationStarted: true,
     feedbackPublication: { status: "confirmed" },
-  });
+  };
+  const raw = JSON.stringify(receiptData);
   await writeFile(receipt, raw);
   const original = stateBody({
     version: 1,
@@ -90,7 +93,7 @@ async function fixture() {
     status: "APPROVED",
     reviewId: 42,
     evidenceDigest: digest({ rows: evidence, coverage: null }),
-    assessment: assessment("Original scope."),
+    assessment: oldAssessment,
   });
   const comments = [note(11, original)];
   const native = [
@@ -104,7 +107,14 @@ async function fixture() {
     },
   ];
   const files = [{ filename: "send.ts" }];
-  const controls = { post: "ok", moved: false, failReadback: false, duplicateHistory: false };
+  const controls = {
+    post: "ok",
+    moved: false,
+    failPreDispatch: false,
+    failReadback: false,
+    duplicateHistory: false,
+  };
+  const journal = join(directory, `code-assessment-${attempt}.json`);
   const noNetwork = vi.fn<typeof fetch>().mockRejectedValue(new Error("unexpected transport"));
   const app = new GitHubApp({ appId: 1, keyPath: "unused" }, scope.repo, noNetwork);
   vi.spyOn(app, "authenticate").mockResolvedValue(identity);
@@ -119,7 +129,13 @@ async function fixture() {
     if (path.endsWith("/pulls/7"))
       return {
         state: "open",
-        head: { sha: controls.moved ? "f".repeat(40) : scope.H, ref: "feature/test" },
+        head: {
+          sha:
+            controls.moved || (controls.failPreDispatch && existsSync(journal))
+              ? "f".repeat(40)
+              : scope.H,
+          ref: "feature/test",
+        },
         base: { sha: scope.B, ref: "main", repo: { full_name: scope.repo } },
         comments: comments.length,
         changed_files: 1,
@@ -127,11 +143,12 @@ async function fixture() {
     if (path.endsWith("/issues/7/comments") && method === "POST") {
       if (controls.post === "not-visible") throw new Error("delivery unknown");
       const body = (value as { body: string }).body;
-      comments.push(note(12, body));
+      comments.push(note((comments.at(-1)?.id ?? 11) + 1, body));
       if (controls.post === "lost-response") throw new Error("response lost");
       return comments.at(-1);
     }
-    if (path.endsWith("/issues/comments/12") && !controls.failReadback) return comments[1];
+    if (path.includes("/issues/comments/") && !controls.failReadback)
+      return comments.find(({ id }) => path.endsWith(`/${id}`));
     throw new Error("unreadable");
   });
   const input = {
@@ -143,7 +160,7 @@ async function fixture() {
     assessment: assessment("Corrected scope."),
     original: {
       nativeBody: native[0]!.body,
-      assessmentDigest: digest(assessment("Original scope.")),
+      assessmentDigest: digest(oldAssessment),
       inputDigest: () => "original-input",
     },
   };
@@ -156,13 +173,14 @@ async function fixture() {
     files,
     comments,
     receipt,
+    receiptData,
     raw,
     send,
     app,
     read: () => readLaneAssessment(app, identity, root, scope),
     append: () => appendLaneAssessment(app, identity, root, input),
     posts: () => send.mock.calls.filter(([, method]) => method === "POST"),
-    journal: join(directory, `code-assessment-${attempt}.json`),
+    journal,
   };
 }
 
@@ -190,11 +208,142 @@ describe("authenticated assessment-only transport", () => {
     test.controls.post = "not-visible";
     const result = await test.append();
     expect(result).toMatchObject({ status: "UNKNOWN" });
+    expect(existsSync(test.journal)).toBe(true);
+    expect(existsSync(`${test.journal}.aborted`)).toBe(false);
     expect(await test.append()).toEqual(result);
     await expect(test.read()).rejects.toThrow("history-unverified");
     test.controls.moved = true;
     expect(await test.append()).toEqual(result);
     expect(test.posts()).toHaveLength(1);
+  });
+
+  it("records a definite abort after intent but before App dispatch", async () => {
+    const test = await fixture();
+    test.controls.failPreDispatch = true;
+    const result = await test.append();
+    expect(result).toMatchObject({ status: "ABORTED" });
+    expect(await readFile(`${test.journal}.aborted`, "utf8")).toEqual(result.correctionDigest);
+    expect(await readFile(test.receipt, "utf8")).toEqual(test.raw);
+
+    test.controls.failPreDispatch = false;
+    expect(await test.append()).toEqual(result);
+    expect(await test.read()).toEqual(assessment("Original scope."));
+    expect(test.posts()).toHaveLength(0);
+
+    test.comments.push(note(12, await readFile(test.journal, "utf8")));
+    await expect(test.read()).rejects.toThrow("history-unverified");
+    await expect(test.append()).rejects.toThrow("history-unverified");
+
+    test.comments.pop();
+    await rm(`${test.journal}.aborted`);
+    expect(await test.append()).toMatchObject({ status: "UNKNOWN" });
+    await expect(test.read()).rejects.toThrow("history-unverified");
+    expect(test.posts()).toHaveLength(0);
+  });
+
+  it.each(["tampered", "also-confirmed"])("refuses a %s abort marker", async (change) => {
+    const test = await fixture();
+    test.controls.failPreDispatch = true;
+    expect(await test.append()).toMatchObject({ status: "ABORTED" });
+    test.controls.failPreDispatch = false;
+    if (change === "tampered") await writeFile(`${test.journal}.aborted`, "wrong digest");
+    else await writeFile(`${test.journal}.confirmed`, "12");
+    await expect(test.read()).rejects.toThrow("invalid-assessment-journal");
+    await expect(test.append()).rejects.toThrow("invalid-assessment-journal");
+    expect(test.posts()).toHaveLength(0);
+  });
+
+  it.each(["N/A", "unknown"] as const)(
+    "refuses a %s original before intent or App POST",
+    async (status) => {
+      const oldAssessment = { ...assessment("Before."), status };
+      const test = await fixture(oldAssessment);
+      const noNetwork = vi.fn<typeof fetch>().mockRejectedValue(new Error("unexpected transport"));
+      await expect(
+        assessReview(
+          {
+            repositories: [scope.repo],
+            receiptRoot: test.root,
+            code: { appId: identity.appId, keyPath: "unused" },
+            browser: { appId: 2, keyPath: "unused" },
+          },
+          {
+            ...test.input,
+            original: {
+              ...test.input,
+              status: "APPROVED",
+              verdict: "APPROVED",
+              assessment: oldAssessment,
+              body: "App review.",
+              rows: evidence,
+              coverage: null,
+            },
+          },
+          session,
+          noNetwork,
+        ),
+      ).rejects.toThrow("assessment-original-not-required");
+      expect(noNetwork).not.toHaveBeenCalled();
+      await expect(test.append()).rejects.toThrow("assessment-original-not-required");
+      expect(existsSync(test.journal)).toBe(false);
+      expect(test.posts()).toHaveLength(0);
+    },
+  );
+
+  it("keeps an authenticated dismissed approval as history under a fresh approval", async () => {
+    const test = await fixture();
+    expect(await test.append()).toMatchObject({ status: "CONFIRMED", commentId: 12 });
+    const historical = test.native[0]!;
+    historical.state = "DISMISSED";
+    await expect(test.read()).rejects.toThrow("stale-lane-assessment");
+
+    const freshAttempt = "fresh-approval";
+    const freshAssessment = assessment("Fresh scope.");
+    const freshNative = {
+      ...historical,
+      id: 43,
+      state: "APPROVED",
+      submitted_at: "2026-12-21T13:00:00Z",
+      body: historical.body.replace(attempt, freshAttempt),
+    };
+    test.native.push(freshNative);
+    test.comments.push(
+      note(
+        13,
+        stateBody({
+          ...readStateBody(test.original),
+          attempt: freshAttempt,
+          reviewId: freshNative.id,
+          assessment: freshAssessment,
+        }),
+      ),
+    );
+    expect(await test.read()).toEqual(freshAssessment);
+    await writeFile(
+      test.receipt,
+      JSON.stringify({ ...test.receiptData, attempt: freshAttempt, reviewId: freshNative.id }),
+    );
+    const freshInput = {
+      ...test.input,
+      attempt: freshAttempt,
+      assessment: assessment("Fresh corrected scope."),
+      original: {
+        ...test.input.original,
+        nativeBody: freshNative.body,
+        assessmentDigest: digest(freshAssessment),
+      },
+    };
+    await expect(
+      appendLaneAssessment(test.app, identity, test.root, freshInput),
+    ).resolves.toMatchObject({
+      status: "CONFIRMED",
+      commentId: 14,
+    });
+    expect(await test.read()).toEqual(freshInput.assessment);
+    expect(test.posts()).toHaveLength(2);
+
+    historical.body = historical.body.replace("Status: APPROVED", "Status: CHANGES_REQUESTED");
+    await expect(test.read()).rejects.toThrow("stale-lane-assessment");
   });
 
   it("recovers a visible correction after direct readback becomes available", async () => {

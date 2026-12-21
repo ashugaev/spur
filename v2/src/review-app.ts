@@ -546,6 +546,8 @@ export async function assessReview(
   if (session !== request.session) throw new ReviewAppError("session-mismatch");
   const original = parseRequest(data.original);
   if (original.verdict !== "APPROVED") throw new ReviewAppError("assessment-receipt-mismatch");
+  if (original.assessment.status !== "required")
+    throw new ReviewAppError("assessment-original-not-required");
   const app = client(config, request.repo, request.lane, transport);
   const identity = await app.authenticate();
   return appendLaneAssessment(app, identity, config.receiptRoot, {
@@ -1422,6 +1424,6 @@ export function registerReviewApp(program: Command): void {
         process.env["SPUR_SESSION"],
       );
       process.stdout.write(`${JSON.stringify(result)}\n`);
-      if (result.status === "UNKNOWN") process.exitCode = 1;
+      if (result.status !== "CONFIRMED") process.exitCode = 1;
     });
 }

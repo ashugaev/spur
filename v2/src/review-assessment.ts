@@ -142,6 +142,7 @@ interface Journal {
   body: string;
   correction: LaneAssessmentCorrection;
   confirmedId: number | undefined;
+  aborted: boolean;
 }
 
 async function readJournals(directory: string, scope: Scope): Promise<Journal[]> {
@@ -164,10 +165,20 @@ async function readJournals(directory: string, scope: Scope): Promise<Journal[]>
         let confirmedId: number | undefined;
         if (names.includes(`${name}.confirmed`))
           confirmedId = integer(JSON.parse(await readRecord(`${file}.confirmed`)) as unknown);
-        return { file, body, correction, confirmedId };
+        const aborted = names.includes(`${name}.aborted`);
+        if (
+          aborted &&
+          (confirmedId !== undefined ||
+            (await readRecord(`${file}.aborted`)) !== correction.correctionDigest)
+        )
+          throw new ReviewAppError("invalid-assessment-journal");
+        return { file, body, correction, confirmedId, aborted };
       }),
   );
-  if (names.length !== journals.length + journals.filter((row) => row.confirmedId).length)
+  if (
+    names.length !==
+    journals.length + journals.filter((row) => row.confirmedId !== undefined || row.aborted).length
+  )
     throw new ReviewAppError("invalid-assessment-journal");
   return journals;
 }
@@ -222,6 +233,7 @@ function approveBinding(
   review: Record<string, unknown>,
   state: LaneState,
   identity: AppAccess,
+  purpose: "effective" | "historical",
 ): CurrentLaneAssessmentBinding {
   assertApp(review, identity);
   const body = string(review.body);
@@ -238,7 +250,7 @@ function approveBinding(
     trailer[6] !== state.session ||
     state.status !== "APPROVED" ||
     state.reviewId !== review.id ||
-    review.state !== "APPROVED" ||
+    !(review.state === "APPROVED" || (purpose === "historical" && review.state === "DISMISSED")) ||
     review.commit_id !== state.H ||
     !state.assessment
   )
@@ -374,13 +386,17 @@ function resolveSnapshot(snapshot: Snapshot, scope: Scope, identity: AppAccess, 
   )
     throw new ReviewAppError("stale-lane-assessment");
   const binding = {
-    ...approveBinding(review, state, identity),
+    ...approveBinding(review, state, identity, "effective"),
     changedPaths: snapshot.changedPaths,
   };
   if (!snapshot.complete) return { assessment: state.assessment, confirmations: [] };
   const correctionRows = snapshot.comments.filter(({ body }) => !isLaneStateV1Body(body));
   const confirmations = snapshot.journals.flatMap((journal) => {
     const matched = correctionRows.filter(({ body }) => body === journal.body);
+    if (journal.aborted) {
+      if (matched.length) throw new ReviewAppError("lane-assessment-history-unverified");
+      return [];
+    }
     if (!matched.length && journal.confirmedId === undefined && pending === journal.file) return [];
     const exact = matched[0];
     if (!exact || matched.length !== 1 || (journal.confirmedId && journal.confirmedId !== exact.id))
@@ -399,7 +415,7 @@ function resolveSnapshot(snapshot: Snapshot, scope: Scope, identity: AppAccess, 
       changedPaths: _paths,
       baseBranch: _base,
       ...approval
-    } = approveBinding(historical, readStateBody(original.body), identity);
+    } = approveBinding(historical, readStateBody(original.body), identity, "historical");
     return [{ ...approval, verdict: "APPROVED" as const }];
   });
   const resolved = resolveLaneAssessment(binding, {
@@ -493,12 +509,13 @@ export async function appendLaneAssessment(
       throw new ReviewAppError("assessment-attempt-conflict");
   }
   const unknown = (correctionDigest: string) => ({ status: "UNKNOWN" as const, correctionDigest });
+  const aborted = (correctionDigest: string) => ({ status: "ABORTED" as const, correctionDigest });
   const assess = async () => {
     const snapshot = await stableSnapshot(app, identity, directory, request, true);
     return { snapshot, result: resolveSnapshot(snapshot, request, identity, file) };
   };
   const checked = await assess().catch((error: unknown) => {
-    if (!preexisting) throw error;
+    if (!preexisting || preexisting.aborted) throw error;
     return null;
   });
   if (!checked && preexisting) return unknown(preexisting.correction.correctionDigest);
@@ -517,6 +534,8 @@ export async function appendLaneAssessment(
     digest(result.original.state.assessment) !== request.original.assessmentDigest
   )
     throw new ReviewAppError("assessment-receipt-mismatch");
+  if (result.original.state.assessment?.status !== "required")
+    throw new ReviewAppError("assessment-original-not-required");
   assertCoverage(request.assessment, binding);
   const { changedPaths: _paths, baseBranch: _base, ...approval } = binding;
   const body = assessmentCorrectionBody({
@@ -547,11 +566,19 @@ export async function appendLaneAssessment(
     }
   };
 
-  if (existing) return finish();
+  if (existing) return existing.aborted ? aborted(correction.correctionDigest) : finish();
   return withLaneLocks(directory, [request.lane], async () => {
     const locked = await stableSnapshot(app, identity, directory, request, true);
-    if (locked.journals.some((journal) => journal.file === file && journal.body === body))
-      return finish();
+    const current = locked.journals.find(
+      (journal) => journal.file === file && journal.body === body,
+    );
+    if (current) {
+      if (!current.aborted) return finish();
+      if ((await readRecord(canonical)) !== original)
+        throw new ReviewAppError("assessment-receipt-mismatch");
+      resolveSnapshot(locked, request, identity, file);
+      return aborted(correction.correctionDigest);
+    }
     if (digest(locked) !== digest(snapshot) || (await readRecord(canonical)) !== original)
       throw new ReviewAppError("lane-assessment-history-unverified");
     if (!(await exclusiveRecord(file, body))) {
@@ -564,9 +591,20 @@ export async function appendLaneAssessment(
       const before = { ...fresh, journals: fresh.journals.filter((row) => row.file !== file) };
       if (digest(before) !== digest(locked) || (await readRecord(canonical)) !== original)
         throw new ReviewAppError("lane-assessment-history-unverified");
+    } catch {
+      // Only the pre-dispatch path can prove the App write was never invoked.
+      const abortFile = `${file}.aborted`;
+      if (
+        !(await exclusiveRecord(abortFile, correction.correctionDigest)) &&
+        (await readRecord(abortFile)) !== correction.correctionDigest
+      )
+        throw new ReviewAppError("invalid-assessment-journal");
+      return aborted(correction.correctionDigest);
+    }
+    try {
       await app.request(`/repos/${request.repo}/issues/${request.pr}/comments`, "POST", { body });
     } catch {
-      // The journal was durably committed. Future invocations only read back.
+      // Once dispatch starts, absence cannot distinguish a lost write from a lost response.
     }
     return finish();
   });
