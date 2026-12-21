@@ -120,7 +120,7 @@ describe("codexHookHomePath", () => {
 });
 
 const HIDE_NUDGE = "-c 'notice.hide_rate_limit_model_nudge=true'";
-const DEFAULT_FLAGS = `--enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${HIDE_NUDGE}`;
+const DEFAULT_FLAGS = `--enable hooks --sandbox workspace-write --ask-for-approval never -c 'sandbox_workspace_write.network_access=false' -c 'sandbox_workspace_write.writable_roots=[]' ${HIDE_NUDGE}`;
 
 describe("codex rate-limit model nudge override", () => {
   it.each([false, true])(
@@ -276,6 +276,39 @@ describe("buildCodexPlan", () => {
     expect(plan.launchCommand).toContain("--ask-for-approval never");
     expect(plan.launchCommand).not.toContain("--dangerously-bypass-approvals-and-sandbox");
   });
+
+  it("requires the project opt-in for full access on launch and resume", () => {
+    for (const command of [
+      buildCodexPlan("prompt", { codexAllowFullAccess: true }).launchCommand,
+      buildAgentResumePlan("codex", "thread-1", "codex", { codexAllowFullAccess: true })
+        .launchCommand,
+    ]) {
+      expect(command).toContain("--dangerously-bypass-approvals-and-sandbox");
+    }
+    const restricted = buildCodexPlan("prompt", {
+      codexAllowFullAccess: true,
+      restrictWrites: true,
+    });
+    expect(restricted.launchCommand).toContain("--sandbox read-only");
+    expect(restricted.launchCommand).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+  });
+
+  it.each([
+    ["--dangerously-bypass-approvals-and-sandbox"],
+    ["--sandbox", "danger-full-access"],
+    ["-c", 'sandbox_mode="danger-full-access"'],
+    ["--profile", "other"],
+    ["--add-dir", "/outside"],
+  ])("refuses raw permission overrides on launch and resume (%j)", (...codexArgs) => {
+    expect(() => buildCodexPlan("prompt", { codexArgs })).toThrow("unsupported override");
+    expect(() =>
+      buildAgentResumePlan("codex", "thread-1", "codex", {
+        codexArgs,
+        codexAllowFullAccess: true,
+        restrictWrites: true,
+      }),
+    ).toThrow("unsupported override");
+  });
 });
 
 describe("buildCodexResumePlan model", () => {
@@ -310,8 +343,9 @@ describe("buildCodexResumePlan", () => {
   it("returns default resume plan with threadId", () => {
     const plan = buildCodexResumePlan("thread-abc-123");
     expect(plan.launchCommand).toContain("resume --enable hooks");
-    expect(plan.launchCommand).toContain("--dangerously-bypass-approvals-and-sandbox");
-    expect(plan.launchCommand).toContain("--dangerously-bypass-hook-trust");
+    expect(plan.launchCommand).toContain("--sandbox workspace-write");
+    expect(plan.launchCommand).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(plan.launchCommand).not.toContain("--dangerously-bypass-hook-trust");
     expect(plan.launchCommand).toContain("'thread-abc-123'");
     expect(plan.readyMarkers).toEqual(["›"]);
   });

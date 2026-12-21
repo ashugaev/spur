@@ -2330,6 +2330,26 @@ projects:
     expect(config.projects["backend"]?.codexArgs).toEqual(["-c", 'service_tier="fast"']);
   });
 
+  it("requires a boolean opt-in for full-access Codex sessions", async () => {
+    const configPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    codexAllowFullAccess: true
+`);
+    expect(loadConfig(configPath).projects["backend"]?.codexAllowFullAccess).toBe(true);
+
+    const badPath = await writeConfig(`
+projects:
+  backend:
+    path: $REPO_PATH
+    codexAllowFullAccess: "true"
+`);
+    expect(() => loadConfig(badPath)).toThrow(
+      "projects.backend.codexAllowFullAccess must be a boolean",
+    );
+  });
+
   it("allows legacy reasoning effort in raw Codex args", async () => {
     const configPath = await writeConfig(`
 projects:
