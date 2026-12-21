@@ -341,6 +341,11 @@ const attemptKeys = ["repo", "pr", "lane", "session", "attempt", "H", "B"];
 function sameLaneAttempt(first, second) {
   return attemptKeys.every((key) => first[key] === second[key]);
 }
+function sameAssessmentScope(first, second) {
+  return (
+    first.manifestDigest === second.manifestDigest && first.baselineDigest === second.baselineDigest
+  );
+}
 function correctionNativeMatches(review, original, correction, effective) {
   if (
     review.commit_id !== original.H ||
@@ -458,7 +463,7 @@ export function reviewReadiness(policy, actors, snapshot) {
     logins = [];
   let correctionHistory = false;
   let newestLaneStateId = 0;
-  let newestCorrectionId = 0;
+  let newestScopeCorrectionId = 0;
   for (const lane of ["code", "browser"]) {
     const actor = actors[lane],
       vote = effective.get(actor);
@@ -520,8 +525,10 @@ export function reviewReadiness(policy, actors, snapshot) {
         contractDigest: policy.contractDigest,
       });
       if (selected) {
-        assessment = selected.correction.assessment;
-        newestCorrectionId = Math.max(newestCorrectionId, selected.commentId);
+        const corrected = selected.correction.assessment;
+        if (!sameAssessmentScope(assessment, corrected))
+          newestScopeCorrectionId = Math.max(newestScopeCorrectionId, selected.commentId);
+        assessment = corrected;
       }
     }
     if (
@@ -541,11 +548,7 @@ export function reviewReadiness(policy, actors, snapshot) {
   }
   if (logins[0] === logins[1]) return no("duplicate-lane-login");
   const [first, second] = assessments;
-  if (
-    first.status !== second.status ||
-    first.manifestDigest !== second.manifestDigest ||
-    first.baselineDigest !== second.baselineDigest
-  )
+  if (first.status !== second.status || !sameAssessmentScope(first, second))
     return no("interface-disagreement");
   if (first.status === "required") {
     const sameBranch = (value) =>
@@ -553,9 +556,7 @@ export function reviewReadiness(policy, actors, snapshot) {
       value.pr === pr.number &&
       value.branch === head.ref &&
       value.baseBranch === base.ref;
-    const sameScope = (value) =>
-      value.manifestDigest === first.manifestDigest &&
-      value.baselineDigest === first.baselineDigest;
+    const sameScope = (value) => sameAssessmentScope(value, first);
     const branchHistory = snapshot.comments
       .filter(
         (row) =>
@@ -577,11 +578,13 @@ export function reviewReadiness(policy, actors, snapshot) {
       return no("consent-author-mismatch");
     const task = history[0].state.task;
     if (history.some((entry) => entry.state.task !== task)) return no("consent-task-conflict");
-    // A newer scope consent still blocks fallback if its correction comments disappear.
+    // Only approval of another scope is qualified against both lanes.
+    // Keep that evidence if its correction disappears.
     if (
       branchHistory.some(
         ({ row, state }) =>
           state.task === task &&
+          state.decision === "approved" &&
           !sameScope(state) &&
           positive(row.id) > Math.max(latestRow.row.id, newestLaneStateId) &&
           laneAuthorMatches(row, actors.code, logins[0], policy.codeAppId),
@@ -600,7 +603,7 @@ export function reviewReadiness(policy, actors, snapshot) {
       current[0].state.decision !== "approved"
     )
       return no("consent-not-approved");
-    if (Math.max(...current.map(({ row }) => positive(row.id))) <= newestCorrectionId)
+    if (Math.max(...current.map(({ row }) => positive(row.id))) <= newestScopeCorrectionId)
       return no("assessment-consent-scope-unconfirmed");
   }
   return {

@@ -10,6 +10,8 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statfsSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -21,16 +23,60 @@ function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
 }
 
-function recoveryScope(): string | null {
+const procFs = 0x9fa0;
+const bootIdPath = "/proc/sys/kernel/random/boot_id";
+// Initial namespace inode numbers from Linux uapi/linux/nsfs.h.
+const initialNamespaces = "pid:[4026531836]:net:[4026531833]";
+const localFileSystems = new Set([0xef53, 0x58465342, 0x9123683e]); // ext, XFS, Btrfs
+const bootIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+interface RecoveryScope {
+  scope: string;
+  boot: string;
+  host: string | null;
+}
+
+function hostProof(directory: string, namespaces: string): string | null {
+  if (namespaces !== initialNamespaces) return null;
+  try {
+    const fd = openSync(
+      "/etc/machine-id",
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = fstatSync(fd, { bigint: true });
+      // Establish a local OS-volume receipt. Shared or unrecognized mounts
+      // cannot prove that a matching machine ID has exclusive ownership.
+      if (
+        !stat.isFile() ||
+        stat.uid !== 0n ||
+        (stat.mode & 0o022n) !== 0n ||
+        stat.size > 128n ||
+        stat.dev !== statSync(directory, { bigint: true }).dev ||
+        !localFileSystems.has(statfsSync(directory).type)
+      )
+        return null;
+      const id = readFileSync(fd, "utf8").trim();
+      if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id)) return null;
+      return createHash("sha256").update(`Spur receipt host\0${id}:${stat.ino}`).digest("hex");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function recoveryScope(directory: string): RecoveryScope | null {
   if (process.platform !== "linux") return null;
   try {
-    // Death probes and the abstract socket must see the same process and
-    // network namespaces. Another boot or namespace cannot prove death.
-    return [
-      readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
-      readlinkSync("/proc/self/ns/pid"),
-      readlinkSync("/proc/self/ns/net"),
-    ].join(":");
+    if (statfsSync(bootIdPath).type !== procFs) return null;
+    const boot = readFileSync(bootIdPath, "utf8").trim();
+    if (!bootIdPattern.test(boot)) return null;
+    const namespaces = [readlinkSync("/proc/self/ns/pid"), readlinkSync("/proc/self/ns/net")].join(
+      ":",
+    );
+    return { scope: `${boot}:${namespaces}`, boot, host: hostProof(directory, namespaces) };
   } catch {
     return null;
   }
@@ -62,7 +108,7 @@ async function recoveryMutex(device: bigint, inode: bigint): Promise<() => Promi
     });
 }
 
-async function reconcileInterruptedLock(file: string, scope: string | null): Promise<void> {
+async function reconcileInterruptedLock(file: string, scope: RecoveryScope | null): Promise<void> {
   if (!scope) throw new ReviewAppError("attempt-locked");
   let fd: number;
   try {
@@ -76,15 +122,29 @@ async function reconcileInterruptedLock(file: string, scope: string | null): Pro
     const owner = object(JSON.parse(readFileSync(fd, "utf8")) as unknown);
     const pid = owner.pid;
     if (
-      owner.version !== 1 ||
-      owner.scope !== scope ||
+      (owner.version !== 1 && owner.version !== 2) ||
+      (owner.version === 2 &&
+        owner.host !== null &&
+        (typeof owner.host !== "string" || !/^[0-9a-f]{64}$/.test(owner.host))) ||
       typeof pid !== "number" ||
       !Number.isSafeInteger(pid) ||
       pid <= 0 ||
-      pid > 0x7fffffff ||
-      !exited(pid)
+      pid > 0x7fffffff
     )
       throw new ReviewAppError("attempt-locked");
+    const ownerBoot = typeof owner.scope === "string" ? owner.scope.slice(0, 36) : "";
+    const pastBoot =
+      owner.version === 2 &&
+      scope.host !== null &&
+      owner.host === scope.host &&
+      bootIdPattern.test(ownerBoot) &&
+      owner.scope === `${ownerBoot}:${initialNamespaces}` &&
+      ownerBoot !== scope.boot;
+    const sameScope =
+      owner.scope === scope.scope &&
+      (owner.version === 1 || owner.host === null || owner.host === scope.host);
+    const abandoned = () => pastBoot || (sameScope && exited(pid));
+    if (!abandoned()) throw new ReviewAppError("attempt-locked");
 
     // The held descriptor prevents inode reuse. Serialize reaping the inode
     // across aliases, even if contenders opened it through different paths.
@@ -92,7 +152,7 @@ async function reconcileInterruptedLock(file: string, scope: string | null): Pro
     const unlock = await recoveryMutex(held.dev, held.ino);
     try {
       const current = lstatSync(file, { bigint: true });
-      if (current.dev !== held.dev || current.ino !== held.ino || !exited(pid))
+      if (current.dev !== held.dev || current.ino !== held.ino || !abandoned())
         throw new ReviewAppError("attempt-locked");
       unlinkSync(file);
     } finally {
@@ -106,15 +166,21 @@ async function reconcileInterruptedLock(file: string, scope: string | null): Pro
 }
 
 export async function acquireReviewReceiptLock(file: string): Promise<() => void> {
-  const scope = recoveryScope();
-  const stage = mkdtempSync(join(dirname(file), ".review-lock-"));
+  const directory = dirname(file);
+  const scope = recoveryScope(directory);
+  const stage = mkdtempSync(join(directory, ".review-lock-"));
   const record = join(stage, "owner");
   try {
-    writeFileSync(record, JSON.stringify({ version: 1, pid: process.pid, scope }), {
-      mode: 0o600,
-      flag: "wx",
-      flush: true,
-    });
+    writeFileSync(
+      record,
+      JSON.stringify({
+        version: 2,
+        pid: process.pid,
+        scope: scope?.scope ?? null,
+        host: scope?.host ?? null,
+      }),
+      { mode: 0o600, flag: "wx", flush: true },
+    );
     const owned = lstatSync(record, { bigint: true });
     try {
       linkSync(record, file);

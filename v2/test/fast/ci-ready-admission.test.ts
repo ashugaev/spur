@@ -226,10 +226,11 @@ function currentNativeBody(state: LaneState) {
   );
 }
 
-function addCorrections(f: ReturnType<typeof fixture>) {
+function addCorrections(f: ReturnType<typeof fixture>, change: "scope" | "dispositions" = "scope") {
   const code = present(f.comments[0]);
   const assessment = structuredClone(present(readStateBody(code.body).assessment));
-  present(assessment.manifest.surfaces[0]).after = ["corrected"];
+  if (change === "scope") present(assessment.manifest.surfaces[0]).after = ["corrected"];
+  else present(assessment.dispositions[0]).evidence = ["corrected caller proof"];
   const originals = f.comments.slice(0, 2);
   originals.forEach((row, index) => {
     const original = readStateBody(row.body);
@@ -282,6 +283,72 @@ test("current App corrections replace assessments while native approval and corr
   f.comments.pop();
   f.pr.comments = f.comments.length;
   expect(ready(f)).toBe(false);
+});
+
+test("disposition corrections retain prior scope consent and require the bound approvals", () => {
+  const f = fixture();
+  addCorrections(f, "dispositions");
+  f.comments.pop();
+  f.pr.comments = f.comments.length;
+  expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+    ready: true,
+    reviewIds: [101, 102],
+    correctionHistory: true,
+  });
+
+  const prior = present(f.comments[2]);
+  f.comments.push({
+    ...prior,
+    id: 303,
+    body: consentBody({ ...readConsentBody(prior.body), generation: 2, decision: "revoked" }),
+  });
+  f.pr.comments = f.comments.length;
+  expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+    ready: false,
+    reason: "consent-not-approved",
+  });
+
+  f.comments.pop();
+  f.pr.comments = f.comments.length;
+  present(f.reviews[0]).state = "DISMISSED";
+  expect(ready(f)).toBe(false);
+});
+
+test.each(["rejected", "revoked"] as const)(
+  "an unrelated %s scope proposal proves no correction history",
+  (decision) => {
+    const f = fixture();
+    addCorrections(f);
+    f.comments.splice(3, 2);
+    const proposal = present(f.comments[3]);
+    proposal.body = consentBody({ ...readConsentBody(proposal.body), decision });
+    f.pr.comments = f.comments.length;
+    expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+      ready: true,
+      correctionHistory: false,
+    });
+  },
+);
+
+test("withdrawing an approved alternate scope retains evidence after its corrections disappear", () => {
+  const f = fixture();
+  addCorrections(f);
+  f.comments.splice(3, 2);
+  const approval = present(f.comments[3]);
+  f.comments.push({
+    ...approval,
+    id: 304,
+    body: consentBody({
+      ...readConsentBody(approval.body),
+      generation: 3,
+      decision: "revoked",
+    }),
+  });
+  f.pr.comments = f.comments.length;
+  expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+    ready: false,
+    reason: "assessment-consent-scope-unconfirmed",
+  });
 });
 
 test.each([

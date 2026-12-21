@@ -11,6 +11,7 @@ Each test stage retains its own admission job.
 
 Ready class requires both designated review Apps' effective native approvals at the observed PR head and base, the pinned contract, complete matching file assessments, and required scope consent.
 An authenticated v2 correction can replace a lane assessment while the original native approval remains effective. Admission checks both lane assessments and consent against complete, stable PR history.
+Disposition changes retain matching consent when the manifest and baseline digests stay the same.
 The designated actors come from repository variables `SPUR_CODE_REVIEW_ACTOR` and `SPUR_BROWSER_REVIEW_ACTOR`.
 Native and state author identities must match the public App policy in [ci-ready-admission-policy.json](../.github/ci-ready-admission-policy.json).
 Observed PR base and live default-branch head remain separate; admission grants no merge qualification.
