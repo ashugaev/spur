@@ -23,6 +23,7 @@ import { SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
 import { spurRequestJson } from "@/lib/spur-daemon";
 import type * as versionSwitchContextModule from "@/lib/version-switch-context";
 import type { VersionSwitchPhase } from "@/lib/version-switch-context";
+import { dashboardReadResponse } from "./fixtures/dashboard-responses";
 
 vi.mock("@/lib/spur-daemon", () => ({
   spurRequestJson: vi.fn(),
@@ -777,9 +778,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsPayload());
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -790,7 +790,11 @@ describe("Dashboard", () => {
     });
 
     expect(screen.getByTestId("project-filter-chevron")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/api/sessions", expect.any(Object));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/sessions?limit=100&project=api",
+      expect.objectContaining({ headers: { "x-spur-session-summary": "1" } }),
+    );
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/sessions", expect.any(Object));
   });
 
   it("preserves the explicit project filter in session links", async () => {
@@ -802,9 +806,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsPayload());
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -814,36 +817,34 @@ describe("Dashboard", () => {
     expect(sessionLink).toHaveAttribute("href", "/sessions/api-a1?project=api");
   });
 
-  it("switches project filters without refetching sessions", async () => {
+  it("requests the selected project's sessions when switching filters", async () => {
+    const firstSession = sessionsPayload().sessions[0];
+    const sessionsData = {
+      projects: [
+        { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+        { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+      ],
+      lifecycleInstanceId: "test-instance",
+      sessions: [
+        firstSession,
+        {
+          ...firstSession,
+          id: "web-a1",
+          project: "web",
+          prompt: "Ship web",
+          tmuxSession: "web-a1",
+          worktreePath: "/tmp/web-a1",
+        },
+      ],
+    };
     const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-              { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [
-              sessionsPayload().sessions[0],
-              {
-                ...sessionsPayload().sessions[0],
-                id: "web-a1",
-                project: "web",
-                prompt: "Ship web",
-                tmuxSession: "web-a1",
-                worktreePath: "/tmp/web-a1",
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -859,10 +860,11 @@ describe("Dashboard", () => {
       expect(screen.getByRole("link", { name: "Ship web" })).toBeInTheDocument();
     });
 
-    const sessionFetchCalls = fetchMock.mock.calls.filter(
-      ([input]) => (typeof input === "string" ? input : input.url) === "/api/sessions",
-    );
-    expect(sessionFetchCalls).toHaveLength(1);
+    expect(screen.queryByRole("link", { name: "Fix auth" })).not.toBeInTheDocument();
+    const sessionFetchUrls = fetchMock.mock.calls
+      .map(([input]) => (input instanceof Request ? input.url : input.toString()))
+      .filter((url) => url === "/api/sessions" || url.startsWith("/api/sessions?"));
+    expect(sessionFetchUrls).toEqual(["/api/sessions", "/api/sessions?limit=100&project=web"]);
   });
 
   it("collapses the Stopped category by default on mobile until expanded", async () => {
@@ -1362,7 +1364,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2302,7 +2306,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2337,7 +2343,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -3077,7 +3085,7 @@ describe("Dashboard", () => {
     expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
   });
 
-  it("keeps a matching project filter and URL unchanged while showing the new placeholder", async () => {
+  it.each([false, true])("keeps project on spawn (list held: %s)", async (holdSessionRead) => {
     window.history.replaceState(null, "", "/?project=api");
     const sessionsData = {
       projects: [
@@ -3098,6 +3106,7 @@ describe("Dashboard", () => {
       tmuxSession: "api-spawn-1",
       worktreePath: "/tmp/worktrees/api-spawn-1",
     };
+    const heldReads: AbortSignal[] = [];
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -3116,16 +3125,19 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsData), { status: 200 });
+      if (holdSessionRead && url.startsWith("/api/sessions?")) {
+        if (init?.signal) heldReads.push(init.signal);
+        return new Promise<Response>(() => {});
       }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url} ${JSON.stringify(init)}`);
     });
 
     render(<Dashboard />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Spawn Session" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Project filter: API" })).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
@@ -3144,6 +3156,10 @@ describe("Dashboard", () => {
 
     expect(projectFilterButton()).toHaveTextContent("API");
     expect(window.location.search).toBe("?project=api");
+    if (holdSessionRead) {
+      expect(heldReads[0]?.aborted).toBe(true);
+      expect(heldReads).toHaveLength(2);
+    }
   });
 
   it("keeps a mismatched project filter and URL unchanged without showing the new placeholder", async () => {
@@ -3187,9 +3203,8 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsData), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url} ${JSON.stringify(init)}`);
     });
 

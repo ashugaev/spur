@@ -1395,7 +1395,7 @@ export function Dashboard() {
       let read = lifecycleRef.current.beginRead();
       let superseded = false;
       const previous = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
-      let progressive = !showHistory && (!previous || !!previous.nextCursor);
+      let progressive = !showHistory && previous?.nextCursor !== null;
       let observed: SpurSessionView[] = [];
       const acceptPage = (result: SpurSessionsResponse) => {
         signal.throwIfAborted();
@@ -2392,10 +2392,19 @@ export function Dashboard() {
       }
       spawnHistory.saveEntry(nextPrompt);
       const session = (await response.json()) as SpurSessionView;
-      const accepted = lifecycleRef.current.acceptUpdate(session, read);
+      const lifecycle = lifecycleRef.current;
+      const bootstrap = lifecycle.instanceId === null;
+      const cacheKey = bootstrap ? activeSessionsKey.current : sessionsQueryKey;
+      // The first list may predate the acknowledged spawn. Replace that read
+      // before establishing the daemon instance from the mutation receipt.
+      if (bootstrap) await queryClient.cancelQueries({ queryKey: cacheKey, exact: true });
+      const accepted =
+        lifecycle.instanceId === null
+          ? lifecycle.accept(session.lifecycle?.instanceId ?? "", [session], read)?.[0]
+          : lifecycle.acceptUpdate(session, read);
       clearSpawnDraft();
       if (accepted)
-        queryClient.setQueryData<SpurSessionsResponse>(sessionsQueryKey, (current) => {
+        queryClient.setQueryData<SpurSessionsResponse>(cacheKey, (current) => {
           const currentSessions = (current?.sessions ?? []).filter(
             (existingSession) => existingSession.id !== accepted.id,
           );
@@ -2406,6 +2415,8 @@ export function Dashboard() {
             projects: current?.projects ?? [],
           };
         });
+      if (bootstrap || !accepted)
+        void queryClient.invalidateQueries({ queryKey: cacheKey, exact: true });
       if (spawnTrackerUrl) {
         const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
         await queryClient.cancelQueries({ queryKey: backlogKey, exact: true });
