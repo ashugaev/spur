@@ -1904,7 +1904,12 @@ export async function startServer(
       }
 
       if (method === "GET" && path === "/backlog/available") {
-        sendJson(response, 200, service.listAvailableBacklog());
+        const project = url.searchParams.get("project");
+        sendJson(
+          response,
+          200,
+          project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
+        );
         return;
       }
 

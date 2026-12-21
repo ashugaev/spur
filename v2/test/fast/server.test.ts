@@ -103,6 +103,7 @@ describe("startServer", () => {
       status: SessionRecord["status"],
       retainInList?: true,
       title = "A".repeat(50_000) + " title-tail",
+      links: NonNullable<SessionRecord["slots"]>["links"] = [],
     ) =>
       writeSession(dataDir, {
         id,
@@ -120,9 +121,15 @@ describe("startServer", () => {
         status,
         ...(status === "stopped" ? { stopReason: "manual_pause" } : {}),
         ...(retainInList ? { retainInList } : {}),
-        slots: { title, links: [] },
+        slots: { title, links },
       });
-    seed("api-01", "api", "stopped");
+    seed("api-01", "api", "stopped", undefined, undefined, [
+      ...Array.from({ length: 24 }, (_, index) => ({
+        label: `custom-${index}`,
+        url: `https://example.com/${index}`,
+      })),
+      { label: "pr", url: "https://github.com/example/project/pull/7" },
+    ]);
     seed("api-02", "api", "stopped");
     seed("api-03", "api", "completed");
     seed("api-04", "api", "killed");
@@ -135,7 +142,7 @@ describe("startServer", () => {
       const response = await fetch(query);
       expect(response.status).toBe(200);
       const text = await response.clone().text();
-      expect(Buffer.byteLength(text)).toBeLessThan(4096);
+      expect(Buffer.byteLength(text)).toBeLessThan(8192);
       const first = await response.json();
       expect(first.sessions).toMatchObject([
         {
@@ -148,6 +155,11 @@ describe("startServer", () => {
       ]);
       expect(first.sessions[0]).not.toHaveProperty("originalTaskPrompt");
       expect(first.sessions[0].slots.title).toHaveLength(257);
+      expect(first.sessions[0].slots.links).toContainEqual({
+        label: "pr",
+        url: "https://github.com/example/project/pull/7",
+      });
+      expect(first.sessions[0].slots.links).toHaveLength(24);
       expect(first.nextCursor).toEqual(expect.any(String));
       const byTitle = await (
         await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`)
@@ -3200,7 +3212,10 @@ projects:
           launchCommand: "",
           slots: tracker(url("WEB-FAILED")),
         }),
-        makeSession("demo-prompt", { prompt: `Fix ${url("WEB-PROMPT")}` }),
+        makeSession("demo-prompt", {
+          stopReason: "stale_timeout",
+          prompt: `${"Task context ".repeat(90)}Fix ${url("WEB-PROMPT")}`,
+        }),
         makeSession("demo-label", { slots: { links: [{ label: "docs", url: url("WEB-LABEL") }] } }),
         makeSession("demo-different-urls", {
           slots: {
@@ -3222,6 +3237,11 @@ projects:
         ...ranked.filter(({ key }) => remainingKeys.includes(key) && key !== "WEB-UNLINK"),
         siblingItem,
       ]);
+      const scoped = await fetch(`http://127.0.0.1:${fixture.port}/backlog/available?project=demo`);
+      expect(scoped.status).toBe(200);
+      const scopedItems = (await scoped.json()) as AvailableBacklogItem[];
+      expect(scopedItems.some(({ key }) => key === "WEB-PROMPT")).toBe(false);
+      expect(scopedItems.some(({ key }) => key === "WEB-LABEL")).toBe(true);
       writeWorkspaceState(dataDir, unlink.id, {});
       archiveSessions(dataDir, [legacy]);
       const remaining = [...ranked.filter(({ key }) => remainingKeys.includes(key)), siblingItem];

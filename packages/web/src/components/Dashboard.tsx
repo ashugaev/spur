@@ -1415,7 +1415,27 @@ export function Dashboard() {
         for (const row of rows) requestAnswers.observe(row);
         return rows.map((row) => requestAnswers.project(row));
       };
+      const historyScope = [...CLOSED_SESSIONS_QUERY_KEY, projectId, searchForRead] as const;
+      const readClosedBoard = async (boardSignal: AbortSignal, instanceId?: string) => {
+        const all = await readDashboardSessions(projectId, searchForRead, "all", boardSignal, {
+          checkHistory: true,
+        });
+        if (instanceId && all.lifecycleInstanceId !== instanceId)
+          throw new Error("Spur restarted during the session read");
+        return { ...all, sessions: acceptPage(all) };
+      };
       try {
+        if (
+          showHistory &&
+          (!previous || !queryClient.getQueryData([...historyScope, previous.lifecycleInstanceId]))
+        ) {
+          const board = await readClosedBoard(signal);
+          queryClient.setQueryData([...historyScope, board.lifecycleInstanceId], {
+            revision: board.historyRevision,
+            sessions: board.sessions.filter(isTerminalSession),
+          });
+          return board;
+        }
         const result = await readDashboardSessions(projectId, searchForRead, "active", signal, {
           checkHistory: showHistory,
           onPage: (page) => {
@@ -1436,7 +1456,6 @@ export function Dashboard() {
         });
         const active = progressive ? observed : acceptPage(result);
         if (!showHistory) return { ...result, sessions: active };
-        const historyScope = [...CLOSED_SESSIONS_QUERY_KEY, projectId, searchForRead] as const;
         if (previous && previous.lifecycleInstanceId !== result.lifecycleInstanceId) {
           queryClient.removeQueries({
             queryKey: [...historyScope, previous.lifecycleInstanceId],
@@ -1448,45 +1467,39 @@ export function Dashboard() {
           revision: string | undefined;
           sessions: SpurSessionView[];
         }>(historyKey);
-        if (cachedHistory && cachedHistory.revision !== result.historyRevision) {
+        const activeIds = new Set(active.map((row) => row.id));
+        const lostActiveRow =
+          previous?.lifecycleInstanceId === result.lifecycleInstanceId &&
+          previous.sessions.some((row) => !isTerminalSession(row) && !activeIds.has(row.id));
+        if (cachedHistory && (lostActiveRow || cachedHistory.revision !== result.historyRevision)) {
           await queryClient.invalidateQueries({
             queryKey: historyKey,
             exact: true,
             refetchType: "none",
           });
         }
+        let refreshedBoard: SpurSessionsResponse | undefined;
         const history = await queryClient.fetchQuery({
           queryKey: historyKey,
           staleTime: Infinity,
           gcTime: Infinity,
           retry: false,
           queryFn: async ({ signal: historySignal }) => {
-            let closed: SpurSessionView[] = [];
-            await readDashboardSessions(
-              projectId,
-              searchForRead,
-              "history",
+            const all = await readClosedBoard(
               AbortSignal.any([signal, historySignal]),
-              {
-                onPage: (page) => {
-                  if (page.lifecycleInstanceId !== result.lifecycleInstanceId)
-                    throw new Error("Spur restarted during the session read");
-                  closed = mergeDashboardRows(closed, acceptPage(page));
-                  if (page.nextCursor && !previous?.sessions.some(isTerminalSession)) {
-                    queryClient.setQueryData(
-                      sessionsQueryKey,
-                      { ...page, sessions: mergeDashboardRows(closed, active) },
-                      { updatedAt: 0 },
-                    );
-                  }
-                },
-              },
+              result.lifecycleInstanceId,
             );
-            return { revision: result.historyRevision, sessions: closed };
+            refreshedBoard = all;
+            return {
+              revision: all.historyRevision,
+              sessions: all.sessions.filter(isTerminalSession),
+            };
           },
         });
         signal.throwIfAborted();
-        return { ...result, sessions: mergeDashboardRows(history.sessions, active) };
+        return (
+          refreshedBoard ?? { ...result, sessions: mergeDashboardRows(history.sessions, active) }
+        );
       } catch (error) {
         if (superseded && !signal.aborted) {
           const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
@@ -1589,7 +1602,7 @@ export function Dashboard() {
   }, [tagCatalog]);
   const loading = isPending;
   const projectsKnown = projectsQuery.data !== undefined || data?.projects !== undefined;
-  const sessionsErrorToastRef = useRef<{ id: number; message: string } | null>(null);
+  const readErrorToasts = useRef(new Map<string, { id: number; message: string }>());
   const { phase: versionSwitchPhase } = useVersionSwitch();
   const { phase: backendPhase } = useBackendConnection();
 
@@ -1609,40 +1622,42 @@ export function Dashboard() {
   }, [backendPhase, queryClient]);
 
   useEffect(() => {
-    if (!sessionsError) {
-      const current = sessionsErrorToastRef.current;
-      if (current) {
-        dismissToast(current.id);
-        sessionsErrorToastRef.current = null;
-      }
-      return;
-    }
     // The daemon is expected to be unreachable while a version switch is in
     // flight, or while the backend-connection gate is showing its own
-    // blocking overlay — don't surface that as a new session-load error
-    // toast, and clear any pre-existing one so it doesn't linger behind the
-    // overlay.
-    if (
+    // blocking overlay.
+    const suppressed =
       versionSwitchPhase === "switching" ||
       versionSwitchPhase === "done" ||
-      backendPhase === "disconnected"
-    ) {
-      const current = sessionsErrorToastRef.current;
-      if (current) {
-        dismissToast(current.id);
-        sessionsErrorToastRef.current = null;
-      }
-      return;
+      backendPhase === "disconnected";
+    for (const [label, error] of [
+      ["sessions", sessionsError],
+      ["projects", data?.projects === undefined ? projectsQuery.error : null],
+      ["backlog", data?.backlog === undefined ? backlogQuery.error : null],
+    ] as const) {
+      const current = readErrorToasts.current.get(label);
+      const fallback = `Failed to load Spur ${label}`;
+      const message =
+        suppressed || !error
+          ? null
+          : label === "sessions"
+            ? errorMessage(error, fallback)
+            : `${fallback}. Retrying automatically.`;
+      if (message === (current?.message ?? null)) continue;
+      if (current) dismissToast(current.id);
+      if (message) readErrorToasts.current.set(label, { id: showErrorToast(message), message });
+      else readErrorToasts.current.delete(label);
     }
-    const message = errorMessage(sessionsError, "Failed to load Spur sessions");
-    const current = sessionsErrorToastRef.current;
-    if (current?.message === message) return;
-    if (current) {
-      dismissToast(current.id);
-    }
-    const id = showErrorToast(message);
-    sessionsErrorToastRef.current = { id, message };
-  }, [backendPhase, dismissToast, sessionsError, showErrorToast, versionSwitchPhase]);
+  }, [
+    backendPhase,
+    backlogQuery.error,
+    data?.backlog,
+    data?.projects,
+    dismissToast,
+    projectsQuery.error,
+    sessionsError,
+    showErrorToast,
+    versionSwitchPhase,
+  ]);
 
   const filterProjectOptions = useMemo(() => [...projects].sort(sortProjects), [projects]);
 
@@ -1728,7 +1743,8 @@ export function Dashboard() {
   const visibleBacklog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return availableBacklog.filter((item) => {
-      if (isBacklogItemActivelyWorked(item, allSessions)) return false;
+      if (backlogQuery.data === undefined && isBacklogItemActivelyWorked(item, allSessions))
+        return false;
       if (projectId && item.projectId !== projectId) return false;
       if (!q) return true;
       return (
@@ -1737,7 +1753,7 @@ export function Dashboard() {
         item.projectId.toLowerCase().includes(q)
       );
     });
-  }, [availableBacklog, allSessions, projectId, searchQuery]);
+  }, [availableBacklog, allSessions, backlogQuery.data, projectId, searchQuery]);
 
   const deskCollapsedRows = useMemo(() => collapseDeskRows(sessions), [sessions]);
 
@@ -2395,6 +2411,14 @@ export function Dashboard() {
             projects: current?.projects ?? [],
           };
         });
+      if (spawnTrackerUrl) {
+        const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
+        await queryClient.cancelQueries({ queryKey: backlogKey, exact: true });
+        queryClient.setQueryData<AvailableBacklogItem[]>(backlogKey, (current) =>
+          current?.filter((item) => item.url !== spawnTrackerUrl),
+        );
+        void queryClient.invalidateQueries({ queryKey: backlogKey, exact: true });
+      }
       setSpawnPrompt("");
       setSpawnModel(null);
       setSpawnReasoningIntent(initialReasoningIntent(false));
@@ -3347,7 +3371,10 @@ export function Dashboard() {
               label: ATTENTION_LANE_META[level].label,
               color: toneColor(ATTENTION_LANE_META[level].tone),
               icon: STATUS_LANE_ICONS[level],
-              count: stats[level],
+              count:
+                level === "done" && (!showHistory || loading || data?.nextCursor)
+                  ? null
+                  : stats[level],
             }))}
             tagOptions={filterTagCatalog.map((tag) => ({
               name: tag.name,

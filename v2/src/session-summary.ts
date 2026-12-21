@@ -66,7 +66,7 @@ export function parseSessionSummaryQuery(params: URLSearchParams): SessionSummar
       throw new Error("Invalid session summary cursor");
     }
   }
-  const checkHistory = scope === "active" && after === null && params.get("checkHistory") === "1";
+  const checkHistory = scope !== "history" && after === null && params.get("checkHistory") === "1";
   return { projects, states, scope, limit, after, search, checkHistory };
 }
 
@@ -92,6 +92,24 @@ export function matchesSummaryScope(
 function preview(text: string | undefined, limit: number): string | undefined {
   if (text === undefined || text.length <= limit) return text;
   return text.slice(0, limit) + "…";
+}
+
+function isActionLink(label: string): boolean {
+  return (
+    label === "pr" ||
+    label === "github-pr" ||
+    label === "github_pr" ||
+    label === "gitlab-pr" ||
+    label === "tracker" ||
+    label === "jira"
+  );
+}
+
+function summaryLinks(links: NonNullable<DashboardSessionView["slots"]>["links"]) {
+  const eligible = links.filter(({ label, url }) => label.length <= 128 && url.length <= 2048);
+  const actions = eligible.filter(({ label }) => isActionLink(label));
+  const other = eligible.filter(({ label }) => !isActionLink(label));
+  return [...actions, ...other.slice(0, Math.max(0, 24 - actions.length))].slice(0, 24);
 }
 
 export function projectSessionSummary(view: DashboardSessionView, search: string) {
@@ -163,9 +181,7 @@ export function projectSessionSummary(view: DashboardSessionView, search: string
     },
     slots: view.slots && {
       title: preview(view.slots.title, 256),
-      links: view.slots.links
-        .filter(({ label, url }) => label.length <= 128 && url.length <= 2048)
-        .slice(0, 24),
+      links: summaryLinks(view.slots.links),
       tags: view.slots.tags?.filter((tag) => tag.length <= 128).slice(0, 32),
     },
     runningSidecarNames: view.runningSidecarNames

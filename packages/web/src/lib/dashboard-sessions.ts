@@ -4,7 +4,7 @@ import type { SpurSessionsResponse, SpurSessionView } from "./types";
 export async function readDashboardSessions(
   project: string,
   search: string,
-  scope: "active" | "history",
+  scope: "active" | "history" | "all",
   signal: AbortSignal,
   options?: {
     failureMessage?: string;
@@ -13,10 +13,10 @@ export async function readDashboardSessions(
   },
 ): Promise<SpurSessionsResponse> {
   const params = new URLSearchParams();
-  if (project || scope === "history") params.set("limit", "100");
+  if (project || scope !== "active") params.set("limit", "100");
   if (project) params.set("project", project);
   if (search) params.set("search", search);
-  if (scope === "history") params.set("scope", scope);
+  if (scope !== "active") params.set("scope", scope);
   if (options?.checkHistory) params.set("checkHistory", "1");
   const sessions = new Map<string, SpurSessionView>();
   const cursors = new Set<string>();

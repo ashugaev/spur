@@ -166,6 +166,24 @@ describe("Dashboard sessions poll", () => {
     const historyRequests: string[] = [];
     let historyRevision = "before";
     fetch.mockImplementation((input, init) => {
+      if (typeof input === "string" && input.includes("scope=all")) {
+        historyRequests.push(input);
+        return Promise.resolve(
+          input.includes("cursor=")
+            ? sessionsPage([
+                session(
+                  historyRevision === "before" ? "older-closed" : "external-closed",
+                  "completed",
+                ),
+              ])
+            : Response.json({
+                sessions: [session("recent-closed", "completed")],
+                nextCursor: "older",
+                lifecycleInstanceId: "epoch-one",
+                historyRevision,
+              }),
+        );
+      }
       if (typeof input === "string" && input.includes("checkHistory=1")) {
         sessionsCalls.push(Date.now() - t0);
         return Promise.resolve(
@@ -177,28 +195,19 @@ describe("Dashboard sessions poll", () => {
           }),
         );
       }
-      if (typeof input === "string" && input.includes("scope=history")) {
-        historyRequests.push(input);
-        return Promise.resolve(
-          input.includes("cursor=")
-            ? sessionsPage([
-                session(
-                  historyRevision === "before" ? "older-closed" : "external-closed",
-                  "completed",
-                ),
-              ])
-            : sessionsPage([session("recent-closed", "completed")], "older"),
-        );
-      }
       return fallback(input, init);
     });
 
     const view = mount();
     await advance(40);
     fireEvent.click(screen.getByRole("button", { name: "Filters", exact: true }));
-    fireEvent.click(screen.getByRole("button", { name: /^Closed:/ }));
+    expect(screen.getByRole("button", { name: "Closed" })).toBeVisible();
+    const beforeClosed = sessionsCalls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Closed" }));
     await advance(40);
     expect(historyRequests).toHaveLength(2);
+    expect(sessionsCalls).toHaveLength(beforeClosed);
+    expect(screen.getByRole("button", { name: /^Closed: 2$/ })).toBeVisible();
     expect(screen.getByRole("link", { name: "older-closed" })).toBeVisible();
     const activeCalls = sessionsCalls.length;
     await advance(3 * BASE_MS + 100);
@@ -215,9 +224,69 @@ describe("Dashboard sessions poll", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^Closed:/ }));
     await advance(40);
-    fireEvent.click(screen.getByRole("button", { name: /^Closed:/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Closed" }));
     await advance(40);
     expect(historyRequests).toHaveLength(6);
+    view.unmount();
+  });
+
+  it("surfaces project and backlog failures while scoped sessions stay visible", async () => {
+    window.history.replaceState(null, "", "/?project=api");
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    fetch.mockImplementation((input, init) => {
+      if (input === "/api/projects" || input === "/api/backlog?project=api")
+        return Promise.resolve(Response.json({ error: "catalog unavailable" }, { status: 503 }));
+      if (input === "/api/sessions?limit=100&project=api")
+        return Promise.resolve(sessionsPage([session("still-visible")]));
+      return fallback(input, init);
+    });
+    const view = mount();
+    await advance(200);
+    expect(screen.getByRole("link", { name: "still-visible" })).toBeVisible();
+    expect(screen.getByText("Failed to load Spur projects. Retrying automatically.")).toBeVisible();
+    expect(screen.getByText("Failed to load Spur backlog. Retrying automatically.")).toBeVisible();
+    view.unmount();
+  });
+
+  it("uses the scoped backlog result instead of matching against a clipped prompt", async () => {
+    window.history.replaceState(null, "", "/?project=api");
+    localStorage.setItem("spur:backlog-expanded", "1");
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const url = "https://jira.example.com/browse/WEB-1";
+    fetch.mockImplementation((input, init) => {
+      if (input === "/api/backlog?project=api")
+        return Promise.resolve(
+          Response.json([
+            {
+              provider: "jira",
+              projectId: "api",
+              backlogId: "test",
+              externalId: "1",
+              key: "WEB-1",
+              title: "Available task",
+              url,
+              position: 0,
+            },
+          ]),
+        );
+      if (input === "/api/sessions?limit=100&project=api")
+        return Promise.resolve(
+          sessionsPage([
+            {
+              ...session("working-on-web-10", "running"),
+              state: "working",
+              runtimeAlive: true,
+              prompt: `Full prompt names ${url}…`,
+            },
+          ]),
+        );
+      return fallback(input, init);
+    });
+    const view = mount();
+    await advance(50);
+    expect(screen.getByText("Available task")).toBeInTheDocument();
     view.unmount();
   });
 

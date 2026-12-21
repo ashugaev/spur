@@ -6,10 +6,13 @@ import type { AvailableBacklogItem } from "@/lib/types";
 export async function GET(request: Request) {
   try {
     const project = new URL(request.url).searchParams.get("project");
-    const items = await spurRequestJson<AvailableBacklogItem[]>("/backlog/available", {
+    const path = project
+      ? `/backlog/available?${new URLSearchParams({ project })}`
+      : "/backlog/available";
+    const items = await spurRequestJson<AvailableBacklogItem[]>(path, {
       signal: request.signal,
     });
-    return NextResponse.json(project ? items.filter((item) => item.projectId === project) : items);
+    return NextResponse.json(items);
   } catch (error) {
     return spurErrorResponse(error, "Failed to load Spur backlog");
   }

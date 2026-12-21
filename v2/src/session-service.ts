@@ -3960,11 +3960,19 @@ function resolveSpawnDefaultBranch(args: {
   return args.overrides?.defaultBranch ?? args.project.defaultBranch;
 }
 
-function jiraBacklogUrlKey(value: string): string {
+function jiraBacklogUrlKey(value: string, includePort = true): string {
   const url = URL.parse(value);
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "";
-  return `${url.host}${url.pathname.replace(/\/+$/, "")}`;
+  return `${includePort ? url.host : url.hostname}${url.pathname.replace(/\/+$/, "")}`;
 }
+
+const ACTIVE_BACKLOG_STATES = new Set<SessionState>([
+  "working",
+  "waiting",
+  "needs_input",
+  "rate_limited",
+  "stale",
+]);
 
 function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessionRequest {
   if (request.project !== SHEPHERD_PROJECT_ID) {
@@ -14884,7 +14892,6 @@ export class SessionService {
             ...row,
             request: undefined,
             requestNeedsDetail: row.request !== undefined,
-            slots: undefined,
             sidecars: undefined,
           };
           size = Buffer.byteLength(JSON.stringify(row)) + 1;
@@ -15224,15 +15231,17 @@ export class SessionService {
     return this.enrich(session);
   }
 
-  listAvailableBacklog(): AvailableBacklogItem[] {
+  listAvailableBacklog(project?: string): AvailableBacklogItem[] {
     const { dataDir, projects } = this.config;
-    const blocks = Object.entries(projects).flatMap(([projectId, project]) =>
-      Object.entries(project.backlog).map(([backlogId, binding]) => ({
-        projectId,
-        hideLinked: binding.hideLinkedTasksAfterClose,
-        items: readAvailableBacklogItems(dataDir, projectId, backlogId),
-      })),
-    );
+    const blocks = Object.entries(projects)
+      .filter(([id]) => project === undefined || project === id)
+      .flatMap(([projectId, config]) =>
+        Object.entries(config.backlog).map(([backlogId, binding]) => ({
+          projectId,
+          hideLinked: binding.hideLinkedTasksAfterClose,
+          items: readAvailableBacklogItems(dataDir, projectId, backlogId),
+        })),
+      );
     const linkedUrls = new Map<string, Set<string>>();
     for (const { projectId, hideLinked, items } of blocks) {
       if (hideLinked && items.length && !linkedUrls.has(projectId)) {
@@ -15253,7 +15262,8 @@ export class SessionService {
         if (key) urls.add(key);
       }
     };
-    for (const session of listSessions(dataDir)) collect(session, false);
+    for (const session of listSessions(dataDir, project === undefined ? [] : [project]))
+      collect(session, false);
     for (const session of listArchivedSessions(dataDir, () => true, new Set(linkedUrls.keys()))) {
       collect(session, true);
     }
@@ -15262,6 +15272,40 @@ export class SessionService {
       const urls = hideLinked ? linkedUrls.get(projectId) : undefined;
       return urls?.size ? items.filter(({ url }) => !urls.has(jiraBacklogUrlKey(url))) : items;
     });
+  }
+
+  listUnworkedBacklog(project: string): AvailableBacklogItem[] {
+    const items = this.listAvailableBacklog(project);
+    if (!items.length) return items;
+    const matches = items.map(({ url }) => ({
+      key: jiraBacklogUrlKey(url, false),
+      token: new RegExp(
+        `(?:^|[^A-Za-z0-9-])${url.replace(/[.*+?^$${}()|[\]\\]/g, "\\$&")}(?:$|[^A-Za-z0-9-])`,
+      ),
+    }));
+    const pending = new Set(items.keys());
+    for (const record of listSessions(this.config.dataDir, [project])) {
+      if (record.project !== project || isTerminalSessionStatus(record.status)) continue;
+      const cached =
+        this.dashboardEnrichedRecords.get(record.id) === record
+          ? this.dashboardCache.get(record.id)
+          : undefined;
+      // The backlog read uses the same state as the board when cached.
+      // Cold records use stored status without running lifecycle recovery.
+      if (!ACTIVE_BACKLOG_STATES.has(cached?.state ?? statusDerivedState(record))) continue;
+      const keys = new Set(
+        ((cached ? cached.slots : this.displaySlotsForSession(record))?.links ?? [])
+          .filter(({ label }) => label === "tracker" || label === "jira")
+          .map(({ url }) => jiraBacklogUrlKey(url, false)),
+      );
+      for (const index of pending) {
+        const item = matches[index];
+        if (item && ((item.key && keys.has(item.key)) || item.token.test(record.prompt)))
+          pending.delete(index);
+      }
+      if (!pending.size) break;
+    }
+    return items.filter((_item, index) => pending.has(index));
   }
 
   private archivedBacklogSlots(session: SessionRecord): SessionSlots | undefined {
