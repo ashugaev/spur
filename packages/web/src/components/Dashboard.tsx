@@ -131,6 +131,8 @@ const SPAWN_PROMPT_HISTORY_STORAGE_KEY = "spur:input-history:spawn-prompt";
 const SPAWN_DRAFT_SAVE_DELAY_MS = 500;
 const SHEPHERD_PROJECT_ID = "spur-shepherd";
 
+type DashboardSessionsSnapshot = SpurSessionsResponse & { completeHistory?: true };
+
 function readCollapsedCategories(): Set<AttentionLevel> {
   if (typeof window === "undefined") return new Set();
   const raw = window.localStorage.getItem(COLLAPSED_CATEGORIES_STORAGE_KEY);
@@ -1386,7 +1388,7 @@ export function Dashboard() {
     isPending,
     isPlaceholderData,
     error: sessionsError,
-  } = useQuery<SpurSessionsResponse>({
+  } = useQuery<DashboardSessionsSnapshot>({
     queryKey: sessionsQueryKey,
     enabled: locationReady,
     // Preserve request projection identity so definite failures can restore the raw snapshot.
@@ -1395,7 +1397,7 @@ export function Dashboard() {
       const startedAt = Date.now();
       let read = lifecycleRef.current.beginRead();
       let superseded = false;
-      const previous = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
+      const previous = queryClient.getQueryData<DashboardSessionsSnapshot>(sessionsQueryKey);
       let progressive = !showHistory && previous?.nextCursor !== null;
       let observed: SpurSessionView[] = [];
       const acceptPage = (result: SpurSessionsResponse) => {
@@ -1412,13 +1414,16 @@ export function Dashboard() {
         return rows.map((row) => requestAnswers.project(row));
       };
       const historyScope = [...CLOSED_SESSIONS_QUERY_KEY, projectId, searchForRead] as const;
-      const readClosedBoard = async (boardSignal: AbortSignal, instanceId?: string) => {
+      const readClosedBoard = async (
+        boardSignal: AbortSignal,
+        instanceId?: string,
+      ): Promise<DashboardSessionsSnapshot> => {
         const all = await readDashboardSessions(projectId, searchForRead, "all", boardSignal, {
           checkHistory: true,
         });
         if (instanceId && all.lifecycleInstanceId !== instanceId)
           throw new Error("Spur restarted during the session read");
-        return { ...all, sessions: acceptPage(all) };
+        return { ...all, sessions: acceptPage(all), completeHistory: true };
       };
       try {
         if (
@@ -1474,7 +1479,7 @@ export function Dashboard() {
             refetchType: "none",
           });
         }
-        let refreshedBoard: SpurSessionsResponse | undefined;
+        let refreshedBoard: DashboardSessionsSnapshot | undefined;
         const history = await queryClient.fetchQuery({
           queryKey: historyKey,
           staleTime: Infinity,
@@ -1494,11 +1499,15 @@ export function Dashboard() {
         });
         signal.throwIfAborted();
         return (
-          refreshedBoard ?? { ...result, sessions: mergeDashboardRows(history.sessions, active) }
+          refreshedBoard ?? {
+            ...result,
+            sessions: mergeDashboardRows(history.sessions, active),
+            completeHistory: true,
+          }
         );
       } catch (error) {
         if (superseded && !signal.aborted) {
-          const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
+          const current = queryClient.getQueryData<DashboardSessionsSnapshot>(sessionsQueryKey);
           if (current) return current;
         }
         throw error;
@@ -1560,7 +1569,7 @@ export function Dashboard() {
   useEffect(
     () =>
       requestAnswers.subscribe(() => {
-        queryClient.setQueryData<SpurSessionsResponse>(
+        queryClient.setQueryData<DashboardSessionsSnapshot>(
           sessionsQueryKey,
           (current) =>
             current && {
@@ -1904,7 +1913,8 @@ export function Dashboard() {
   const sessionReadComplete =
     !isPlaceholderData &&
     data?.nextCursor === null &&
-    data.lifecycleInstanceId === lifecycleRef.current.instanceId;
+    data.lifecycleInstanceId === lifecycleRef.current.instanceId &&
+    (!showHistory || data.completeHistory === true);
   const incompleteSessionRead = !!sessionsError && !sessionReadComplete;
   const waitingForRows =
     loading || (!sessionReadComplete && !incompleteSessionRead && !hasVisibleRows);
@@ -2181,7 +2191,7 @@ export function Dashboard() {
       const openedSession = (await response.json()) as SpurSessionView;
       const accepted = lifecycleRef.current.acceptUpdate(openedSession, read);
       if (!accepted) return;
-      queryClient.setQueryData<SpurSessionsResponse>(sessionsQueryKey, (current) => {
+      queryClient.setQueryData<DashboardSessionsSnapshot>(sessionsQueryKey, (current) => {
         if (!current) return current;
         return {
           ...current,
@@ -2410,7 +2420,7 @@ export function Dashboard() {
           : lifecycle.acceptUpdate(session, read);
       clearSpawnDraft();
       if (accepted)
-        queryClient.setQueryData<SpurSessionsResponse>(cacheKey, (current) => {
+        queryClient.setQueryData<DashboardSessionsSnapshot>(cacheKey, (current) => {
           const currentSessions = (current?.sessions ?? []).filter(
             (existingSession) => existingSession.id !== accepted.id,
           );
@@ -2710,17 +2720,22 @@ export function Dashboard() {
       }
       lifecycleRef.current.releaseUnmatched(owner);
       if (accepted) {
-        queryClient.setQueryData<SpurSessionsResponse>(key, (current) => ({
-          ...result,
-          sessions: mergeDashboardRows(
+        queryClient.setQueryData<DashboardSessionsSnapshot>(key, (current) => {
+          const previousHistory =
             history && current?.lifecycleInstanceId === result.lifecycleInstanceId
-              ? current.sessions.filter(isTerminalSession)
-              : [],
-            accepted.filter(
-              (row) => visibleIds.has(row.id) || (history && row.status === "completed"),
+              ? current
+              : undefined;
+          return {
+            ...result,
+            completeHistory: previousHistory?.completeHistory,
+            sessions: mergeDashboardRows(
+              previousHistory?.sessions.filter(isTerminalSession) ?? [],
+              accepted.filter(
+                (row) => visibleIds.has(row.id) || (history && row.status === "completed"),
+              ),
             ),
-          ),
-        }));
+          };
+        });
       }
     } catch (error) {
       if (!lifecycleRef.current.isCurrent(owner)) return;
@@ -2804,7 +2819,7 @@ export function Dashboard() {
       await queryClient.cancelQueries({ queryKey: sessionsQueryKey });
       const accepted = lifecycleRef.current.acceptMutation(payload as SpurSessionView, owner);
       if (accepted) {
-        queryClient.setQueryData<SpurSessionsResponse>(
+        queryClient.setQueryData<DashboardSessionsSnapshot>(
           sessionsQueryKey,
           (current) =>
             current && {
@@ -2841,7 +2856,7 @@ export function Dashboard() {
     onUpdated: (row) => {
       const accepted = lifecycleRef.current.acceptUpdate(row);
       if (!accepted) return;
-      queryClient.setQueryData<SpurSessionsResponse>(
+      queryClient.setQueryData<DashboardSessionsSnapshot>(
         sessionsQueryKey,
         (current) =>
           current && {
