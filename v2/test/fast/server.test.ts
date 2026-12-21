@@ -20,6 +20,7 @@ import {
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
 import { createGcDeps } from "../../src/session-gc.js";
 import { startServer, type StartedServer } from "../../src/server.js";
+import type { SessionSummaryPage } from "../../src/session-summary.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 import { PrAlertOwnerRequestError } from "../../src/pr-alert-owner.js";
@@ -137,13 +138,14 @@ describe("startServer", () => {
     seed("web-01", "web", "stopped");
     const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
     const url = `http://127.0.0.1:${port}/sessions`;
+    const readSummary = async (response: Response) => (await response.json()) as SessionSummaryPage;
     try {
       const query = `${url}?view=summary&project=api&limit=1&search=unique-tail`;
       const response = await fetch(query);
       expect(response.status).toBe(200);
       const text = await response.clone().text();
       expect(Buffer.byteLength(text)).toBeLessThan(8192);
-      const first = await response.json();
+      const first = await readSummary(response);
       expect(first.sessions).toMatchObject([
         {
           id: "api-01",
@@ -153,46 +155,47 @@ describe("startServer", () => {
           lifecycle: { instanceId: response.headers.get("x-spur-lifecycle-instance-id") },
         },
       ]);
-      expect(first.sessions[0]).not.toHaveProperty("originalTaskPrompt");
-      expect(first.sessions[0].slots.title).toHaveLength(257);
-      expect(first.sessions[0].slots.links).toContainEqual({
+      const [firstRow] = first.sessions;
+      expect(firstRow).not.toHaveProperty("originalTaskPrompt");
+      expect(firstRow?.slots?.title).toHaveLength(257);
+      expect(firstRow?.slots?.links).toContainEqual({
         label: "pr",
         url: "https://github.com/example/project/pull/7",
       });
-      expect(first.sessions[0].slots.links).toHaveLength(24);
+      expect(firstRow?.slots?.links).toHaveLength(24);
       expect(first.nextCursor).toEqual(expect.any(String));
-      const byTitle = await (
-        await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`)
-      ).json();
-      expect(byTitle.sessions[0].taskMatches).toBe(true);
-      const next = await (await fetch(`${query}&cursor=${first.nextCursor}`)).json();
-      expect(next.sessions.map((row: { id: string }) => row.id)).toEqual(["api-02"]);
+      const byTitle = await readSummary(
+        await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`),
+      );
+      expect(byTitle.sessions[0]?.taskMatches).toBe(true);
+      const next = await readSummary(await fetch(`${query}&cursor=${first.nextCursor}`));
+      expect(next.sessions.map((row) => row.id)).toEqual(["api-02"]);
       expect(next.nextCursor).toBeNull();
 
-      const states = await (
-        await fetch(`${url}?view=summary&project=api&project=web&state=stopped`)
-      ).json();
-      expect(states.sessions.map((row: { id: string }) => row.id)).toEqual([
-        "api-01",
-        "api-02",
-        "web-01",
-      ]);
-      const history = await (await fetch(`${url}?view=summary&scope=history&project=api`)).json();
-      expect(history.sessions.map((row: { id: string }) => row.id)).toEqual(["api-03", "api-05"]);
+      const states = await readSummary(
+        await fetch(`${url}?view=summary&project=api&project=web&state=stopped`),
+      );
+      expect(states.sessions.map((row) => row.id)).toEqual(["api-01", "api-02", "web-01"]);
+      const history = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(history.sessions.map((row) => row.id)).toEqual(["api-03", "api-05"]);
 
       const historyCheck = `${url}?view=summary&project=api&checkHistory=1`;
-      const version = (await (await fetch(historyCheck)).json()).historyRevision;
+      const version = (await readSummary(await fetch(historyCheck))).historyRevision;
       expect(version).toEqual(expect.any(String));
       seed("web-02", "web", "completed");
-      expect((await (await fetch(historyCheck)).json()).historyRevision).toBe(version);
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).toBe(version);
       seed("api-06", "api", "completed");
-      const completedVersion = (await (await fetch(historyCheck)).json()).historyRevision;
+      const completedVersion = (await readSummary(await fetch(historyCheck))).historyRevision;
       expect(completedVersion).not.toBe(version);
       seed("api-06", "api", "completed", undefined, "Updated title");
-      expect((await (await fetch(historyCheck)).json()).historyRevision).not.toBe(completedVersion);
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).not.toBe(
+        completedVersion,
+      );
 
       const detail = await (await fetch(`${url}/api-03`)).json();
-      expect(detail.prompt).toBe(task);
+      expect(detail).toMatchObject({ prompt: task });
       const legacy = await (await fetch(`${url}?view=dashboard&includeCompleted=1`)).json();
       expect(legacy).toEqual(
         expect.arrayContaining([
