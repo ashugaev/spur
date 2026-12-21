@@ -30822,6 +30822,52 @@ describe("SessionService", () => {
       });
     }
 
+    it("spawnShepherd skips a pending Telegram launch before its reply target is saved", async () => {
+      const config = durableConfig();
+      config.projects.api.sources = {
+        reporting: { type: "telegram", token: "test-reporting", chatId: -1001 },
+      };
+      setRecoveryMemory(7_000_000_000);
+      reserveNextSessionIdMock
+        .mockResolvedValueOnce("shp-telegram")
+        .mockResolvedValueOnce("shp-web");
+      const sessions = createSessionStore();
+      const first = await createDisposedSessionService();
+      const origin = { projectId: "api", sourceId: "reporting", chatId: -1001 };
+      try {
+        const accepted = await first.spawn(
+          { project: "spur-shepherd", prompt: "Telegram request" },
+          { telegramOrigin: origin, acceptQueued: true },
+        );
+        expect(accepted.id).toBe("shp-telegram");
+        expect(sessions.get(accepted.id)).toMatchObject({
+          status: "spawning",
+          spawnIntent: { phase: "queued", telegramOrigin: origin },
+        });
+        expect(readTelegramReplyTargetMock()).toMatchObject(origin);
+      } finally {
+        first.dispose();
+        await first.settleBackgroundSpawns();
+      }
+
+      const reserved = structuredClone(sessions.get("shp-telegram"));
+      // Model an interruption between persisting the launch and its reply target.
+      readTelegramReplyTargetMock.mockReturnValue(null);
+      const restored = await createDisposedSessionService();
+      try {
+        const result = await restored.spawnShepherd({ prompt: "Web request" });
+        expect(result.disposition).toBe("spawned");
+        expect(result.session.id).toBe("shp-web");
+        expect(sessions.get("shp-telegram")).toEqual(reserved);
+        expect(sessions.get("shp-web")?.spawnIntent?.telegramOrigin).toBeUndefined();
+        expect(createTelegramTopicMock).not.toHaveBeenCalled();
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      } finally {
+        restored.dispose();
+        await restored.settleBackgroundSpawns();
+      }
+    });
+
     it.each(["fresh launch", "pending runtime recovery"] as const)(
       "persists the real correlated Cursor baseline through %s",
       async (path) => {
@@ -86739,6 +86785,322 @@ describe("SessionService", () => {
       });
     });
 
+    describe("strict Codex hold ceiling when no scan can settle it", () => {
+      const missingIds = ["agentSessionId", "agentLaunchId"] as const;
+
+      async function strictHold(
+        drop: (typeof missingIds)[number] | null,
+        offsetMs: number,
+        extra: Partial<SessionRecord> = {},
+      ) {
+        const sessions = createSessionStore();
+        seedSendHold(sessions, "codex", extra);
+        const seeded = sessions.get("api-1");
+        if (!seeded) throw new Error("Expected the seeded hold");
+        if (drop === "agentSessionId") {
+          const { agentSessionId: _dropped, ...rest } = seeded;
+          sessions.set("api-1", rest);
+        } else if (drop === "agentLaunchId") {
+          const { agentLaunchId: _dropped, ...rest } = seeded;
+          sessions.set("api-1", rest);
+        }
+        const { SUBMIT_HOLD_CEILING_MS } = await loadSessionServiceModule();
+        vi.setSystemTime(Date.parse(PENDING_LAUNCH_AT) + SUBMIT_HOLD_CEILING_MS + offsetMs);
+        const service = await deferredService();
+        const internals = sessionServiceInternals(service);
+        const settle = internals.settleSubmitHold.bind(internals) as (
+          session: SessionRecord,
+          state: SessionState,
+          agentActivityAt: Date | null,
+          mode?: "normal" | "ack-only",
+        ) => Promise<SessionRecord>;
+        const tick = (
+          state: SessionState,
+          mode: "normal" | "ack-only" = "normal",
+          activity: Date | null = null,
+        ) => {
+          const current = sessions.get("api-1");
+          if (!current) throw new Error("Missing the hold record");
+          return settle(current, state, activity, mode);
+        };
+        return { sessions, service, internals, tick, settle };
+      }
+
+      function expectReleasedAtCeiling(sessions: ReturnType<typeof createSessionStore>) {
+        const record = sessions.get("api-1");
+        expect(record?.submitUnconfirmedAt).toBeUndefined();
+        expect(record).not.toHaveProperty("queuedMessageTyped");
+        expect(record?.submitFailedMessage).toEqual({ message: "typed", at: expect.any(String) });
+        expect(record?.queuedMessages?.messages).toEqual(["later"]);
+        expect(eventsNamed("session.submit.released")).toEqual([
+          expect.objectContaining({ details: { messageLength: 5, reason: "ceiling" } }),
+        ]);
+        expect(eventsNamed("session.message.requeued")).toHaveLength(0);
+        expect(tmuxTexts()).not.toContain("typed");
+      }
+
+      function expectHeld(sessions: ReturnType<typeof createSessionStore>) {
+        expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+        expect(sessions.get("api-1")).not.toHaveProperty("submitFailedMessage");
+        expect(eventsNamed("session.submit.released")).toHaveLength(0);
+      }
+
+      // The activity time the classification observed, and a hook stamped relative to it.
+      const observedAt = new Date(Date.parse(PENDING_LAUNCH_AT) - 1_000);
+      const hookAt = (state: "working" | "waiting" | "needs_input", offsetMs: number) => ({
+        state,
+        updatedAt: new Date(observedAt.getTime() + offsetMs).toISOString(),
+      });
+
+      it.each(missingIds)(
+        "releases a hold missing %s once past the ceiling with the agent waiting",
+        async (drop) => {
+          const { sessions, service, tick } = await strictHold(drop, 1_000);
+
+          await tick("waiting");
+          await tick("waiting");
+          expectReleasedAtCeiling(sessions);
+          expect(resumeAgentSubmitAckBindingMock).not.toHaveBeenCalled();
+          service.dispose();
+        },
+      );
+
+      it.each(missingIds)(
+        "releases a hold missing %s on a public read past the ceiling with Codex waiting",
+        async (drop) => {
+          const { sessions, service } = await strictHold(drop, 1_000);
+          mockAgentActivity("codex", Date.parse(PENDING_LAUNCH_AT) - 1_000, "waiting");
+
+          await service.get("api-1");
+          expectReleasedAtCeiling(sessions);
+          service.dispose();
+        },
+      );
+
+      it.each(
+        missingIds.flatMap((drop) =>
+          (["working", "ack-only", "below-ceiling"] as const).map((condition) => ({
+            drop,
+            condition,
+          })),
+        ),
+      )("keeps a hold missing $drop while $condition", async ({ drop, condition }) => {
+        const { sessions, service, tick } = await strictHold(
+          drop,
+          condition === "below-ceiling" ? -1_000 : 1_000,
+        );
+
+        if (condition === "working") await tick("working");
+        else if (condition === "ack-only") await tick("waiting", "ack-only");
+        else await tick("waiting");
+        expectHeld(sessions);
+        service.dispose();
+      });
+
+      it.each(
+        missingIds.flatMap((drop) =>
+          (["typed-at", "lifecycle-pending"] as const).map((fence) => ({ drop, fence })),
+        ),
+      )("keeps a hold missing $drop past the ceiling if $fence fails", async ({ drop, fence }) => {
+        const { sessions, service, internals, tick } = await strictHold(
+          drop,
+          1_000,
+          fence === "typed-at"
+            ? {
+                queuedMessageTyped: {
+                  message: "typed",
+                  typedAt: "2026-03-18T10:03:00.000Z",
+                  ackBaseline: holdBaselines.codex,
+                },
+              }
+            : {},
+        );
+        if (fence === "lifecycle-pending") internals.lifecycle.begin("restore", ["api-1"]);
+
+        await tick("waiting");
+        expectHeld(sessions);
+        service.dispose();
+      });
+
+      it.each(["agentSessionId", "agentLaunchId", "binding-throw"] as const)(
+        "adds no warn per tick below the ceiling: %s",
+        async (cause) => {
+          const { service, tick } = await strictHold(
+            cause === "binding-throw" ? null : cause,
+            -1_000,
+          );
+          if (cause === "binding-throw")
+            resumeAgentSubmitAckBindingMock.mockRejectedValue(new Error("malformed baseline"));
+          const warns = () =>
+            logSpurEventMock.mock.calls.filter(
+              ([, entry]) => (entry as { level?: string }).level === "warn",
+            ).length;
+          const before = warns();
+
+          await tick("waiting");
+          await tick("waiting");
+          await tick("waiting");
+          expect(warns()).toBe(before);
+          service.dispose();
+        },
+      );
+
+      it.each(["binding", "scan"] as const)(
+        "releases a hold past the ceiling when the ack %s throws with the agent waiting",
+        async (thrower) => {
+          const { sessions, service, tick } = await strictHold(null, 1_000);
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          if (thrower === "binding")
+            resumeAgentSubmitAckBindingMock.mockRejectedValue(new Error("malformed baseline"));
+          else
+            resumeAgentSubmitAckBindingMock.mockImplementation(
+              async (_agent: string, _ctx: unknown, baseline: unknown) => ({
+                baseline,
+                scan: vi.fn().mockRejectedValue(new Error("rollout read failed")),
+              }),
+            );
+
+          await tick("waiting", "normal", observedAt);
+          await tick("waiting", "normal", observedAt);
+          expectReleasedAtCeiling(sessions);
+          service.dispose();
+        },
+      );
+
+      it.each(["below-ceiling", "working", "launch", "lifecycle", "typed-at"] as const)(
+        "keeps a hold when the ack binding throws: %s",
+        async (fence) => {
+          const { sessions, service, internals, tick } = await strictHold(
+            null,
+            fence === "below-ceiling" ? -1_000 : 1_000,
+          );
+          // A waiting hook passes the catch fence, so only the named fence keeps the hold.
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          resumeAgentSubmitAckBindingMock.mockImplementation(async () => {
+            const current = sessions.get("api-1");
+            if (!current?.queuedMessageTyped) throw new Error("Missing the hold record");
+            if (fence === "launch")
+              sessions.set("api-1", { ...current, agentLaunchId: "replacement-launch" });
+            if (fence === "typed-at")
+              sessions.set("api-1", {
+                ...current,
+                queuedMessageTyped: {
+                  ...current.queuedMessageTyped,
+                  typedAt: "2026-03-18T10:03:00.000Z",
+                },
+              });
+            if (fence === "lifecycle") {
+              const owner = internals.lifecycle.begin("restore", ["api-1"]);
+              internals.lifecycle.settle(
+                owner,
+                true,
+                () => "succeeded",
+                () => true,
+              );
+            }
+            throw new Error("malformed baseline");
+          });
+
+          await tick(fence === "working" ? "working" : "waiting", "normal", observedAt);
+          expect(sessions.get("api-1")?.submitUnconfirmedAt).toBe(PENDING_LAUNCH_AT);
+          expect(sessions.get("api-1")).not.toHaveProperty("submitFailedMessage");
+          expect(eventsNamed("session.submit.released")).toHaveLength(0);
+          service.dispose();
+        },
+      );
+
+      it.each([
+        { hook: "working at the observed time", fresh: hookAt("working", 0), released: false },
+        { hook: "working before the observed time", fresh: hookAt("working", -1), released: false },
+        { hook: "absent", fresh: null, released: false },
+        { hook: "needs_input", fresh: hookAt("needs_input", 0), released: false },
+        { hook: "waiting, rewritten newer", fresh: hookAt("waiting", 1), released: false },
+        { hook: "waiting at the observed time", fresh: hookAt("waiting", 0), released: true },
+        { hook: "waiting before the observed time", fresh: hookAt("waiting", -1), released: true },
+      ])(
+        "after an ack binding throw, a hook $hook gives released=$released",
+        async ({ fresh, released }) => {
+          const { sessions, service, tick } = await strictHold(null, 1_000);
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          resumeAgentSubmitAckBindingMock.mockImplementation(async () => {
+            // The hook the catch reads is written while the binding is awaited.
+            readAgentHookStateMock.mockReturnValue(fresh);
+            throw new Error("malformed baseline");
+          });
+
+          await tick("waiting", "normal", observedAt);
+          if (released) expectReleasedAtCeiling(sessions);
+          else expectHeld(sessions);
+          service.dispose();
+        },
+      );
+
+      // Binds the held text as an accepted final answer owned by the stored record.
+      function bindFinalAnswer(sessions: ReturnType<typeof createSessionStore>, revision: number) {
+        const record = sessions.get("api-1");
+        if (!record) throw new Error("Missing the hold record");
+        const binding: NonNullable<SessionRecord["finalQuestionAnswers"]>[number] = {
+          message: "typed",
+          requestId: "request-1",
+          revision,
+          owner: {
+            id: record.id,
+            agent: record.agent,
+            ...(record.agentSessionId === undefined
+              ? {}
+              : { agentSessionId: record.agentSessionId }),
+            tmuxSession: record.tmuxSession,
+            launchCommand: record.launchCommand,
+            worktreePath: record.worktreePath,
+            project: record.project,
+            workspaceId: record.workspaceId ?? record.deskId ?? record.id,
+            agentLaunchId: record.agentLaunchId ?? "",
+          },
+        };
+        sessions.set("api-1", { ...record, finalQuestionAnswers: [binding] });
+        return { ...record, finalQuestionAnswers: [binding] };
+      }
+
+      it.each([
+        { stored: "unchanged", released: true },
+        { stored: "replaced", released: false },
+      ])(
+        "a final-answer hold missing agentSessionId past the ceiling with its stored binding $stored gives released=$released",
+        async ({ stored, released }) => {
+          const { sessions, service, settle } = await strictHold("agentSessionId", 1_000);
+          const observed = bindFinalAnswer(sessions, 1);
+          if (stored === "replaced") bindFinalAnswer(sessions, 2);
+
+          await settle(observed, "waiting", null);
+          if (released) expectReleasedAtCeiling(sessions);
+          else expectHeld(sessions);
+          service.dispose();
+        },
+      );
+
+      it.each([
+        { stored: "unchanged", released: true },
+        { stored: "replaced", released: false },
+      ])(
+        "a final-answer hold whose ack binding throws with its stored binding $stored gives released=$released",
+        async ({ stored, released }) => {
+          const { sessions, service, tick } = await strictHold(null, 1_000);
+          bindFinalAnswer(sessions, 1);
+          readAgentHookStateMock.mockReturnValue(hookAt("waiting", 0));
+          resumeAgentSubmitAckBindingMock.mockImplementation(async () => {
+            // The answer is re-accepted while the binding is awaited.
+            if (stored === "replaced") bindFinalAnswer(sessions, 2);
+            throw new Error("malformed baseline");
+          });
+
+          await tick("waiting", "normal", observedAt);
+          if (released) expectReleasedAtCeiling(sessions);
+          else expectHeld(sessions);
+          service.dispose();
+        },
+      );
+    });
+
     describe("launch hold past the ceiling", () => {
       const LAUNCH_HOLD_DETAIL = "State: needs_input (launch prompt unconfirmed)";
       const beforeLaunchHold = Date.parse(PENDING_LAUNCH_AT) - 1_000;
@@ -89801,7 +90163,7 @@ describe("SessionService", () => {
         }
       });
 
-      it.each(["running", "stopped", "errored", "paused", "absent"] as const)(
+      it.each(["running", "errored", "paused", "absent"] as const)(
         "periodic sweep spares non-terminal and unknown owners (%s)",
         async (status) => {
           const sessions = createSessionStore();
@@ -89821,6 +90183,144 @@ describe("SessionService", () => {
           }
         },
       );
+
+      describe("pane-dead stopped owners", () => {
+        const LAUNCH = "launch-1";
+        const stopped = (
+          status: SessionRecord["status"] = "stopped",
+          stopReason: SessionRecord["stopReason"] = "manual_pause",
+        ) => ({ ...record("api-1", status), stopReason, agentLaunchId: LAUNCH });
+        const gone = { present: false, unresponsive: false };
+        let sessions: ReturnType<typeof createSessionStore>;
+        const setup = async (rec: SessionRecord) => {
+          sessions = createSessionStore();
+          sessions.set("api-1", rec);
+          owners("api-1");
+          terminateDetachedSessionProcessesMock.mockResolvedValue({ status: "clear", matched: 2 });
+          return createDisposedSessionService();
+        };
+        const presenceCalls = () => getTmuxSessionPresenceMock.mock.calls;
+
+        it.each<[SessionRecord["status"], SessionRecord["stopReason"]]>([
+          ["stopped", "manual_pause"],
+          ["stopped", "stale_timeout"],
+          ["stopped", "memory_shed"],
+          ["stopped", "runtime_lost"],
+          ["budget_limited", "token_budget"],
+        ])("reaps %s/%s owner with exact launch id when tmux is absent", async (status, reason) => {
+          const service = await setup(stopped(status, reason));
+          getTmuxSessionPresenceMock.mockResolvedValue(gone);
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(terminateDetachedSessionProcessesMock).toHaveBeenCalledExactlyOnceWith(
+              {
+                sessionId: "api-1",
+                sessionToolDir: toolDir("api-1"),
+                tmuxServerPid: 4844,
+                agentLaunchId: LAUNCH,
+              },
+              { signal: expect.any(AbortSignal) },
+            );
+            expect(presenceCalls()).toEqual([["api-1", { fresh: true }]]);
+            expect(sweepEvents("session.agent_process.detached_reaped")).toHaveLength(1);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner whose tmux session is still present", async () => {
+          const service = await setup(stopped());
+          getTmuxSessionPresenceMock.mockResolvedValue({ present: true, unresponsive: false });
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            expect(sweepEvents("session.agent_process.capture_unavailable")).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner on tmux diagnostic and logs once across sweeps", async () => {
+          const service = await setup(stopped());
+          getTmuxSessionPresenceMock.mockResolvedValue({ ...gone, diagnostic: "x" });
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            const unknown = sweepEvents("session.agent_process.capture_unavailable").filter(
+              ([, entry]) => entry.details?.["cause"] === "tmux_presence_unknown",
+            );
+            expect(unknown).toHaveLength(1);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner without a launch id and skips the tmux probe", async () => {
+          const { agentLaunchId: _omit, ...noLaunch } = stopped();
+          const service = await setup(noLaunch);
+          getTmuxSessionPresenceMock.mockResolvedValue(gone);
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            expect(presenceCalls()).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it("spares stopped owner with a launch in flight before the sweep", async () => {
+          const service = await setup(stopped());
+          getTmuxSessionPresenceMock.mockResolvedValue(gone);
+          sessionServiceInternals(service).launchesInFlight.add("api-1");
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(swept()).toEqual([]);
+            expect(presenceCalls()).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+
+        it.each(["launch", "updatedAt", "agentLaunchId"] as const)(
+          "spares stopped owner when %s changes during the tmux probe",
+          async (change) => {
+            const service = await setup(stopped());
+            getTmuxSessionPresenceMock.mockImplementationOnce(async () => {
+              if (change === "launch") {
+                sessionServiceInternals(service).launchesInFlight.add("api-1");
+              } else {
+                sessions.set("api-1", {
+                  ...stopped(),
+                  ...(change === "updatedAt"
+                    ? { updatedAt: "2026-03-18T10:09:00.000Z" }
+                    : { agentLaunchId: "launch-2" }),
+                });
+              }
+              return gone;
+            });
+            try {
+              await sweeper(service).sweepDetachedOrphans("tick");
+              expect(swept()).toEqual([]);
+            } finally {
+              service.dispose();
+            }
+          },
+        );
+
+        it("keeps any-nonempty matching for completed owners", async () => {
+          const service = await setup({ ...record("api-1", "completed"), agentLaunchId: LAUNCH });
+          try {
+            await sweeper(service).sweepDetachedOrphans("tick");
+            expect(terminateDetachedSessionProcessesMock.mock.calls[0]?.[0]).not.toHaveProperty(
+              "agentLaunchId",
+            );
+            expect(presenceCalls()).toEqual([]);
+          } finally {
+            service.dispose();
+          }
+        });
+      });
 
       it.each(["live", "archived"] as const)(
         "periodic sweep skips unreadable %s record and continues",
