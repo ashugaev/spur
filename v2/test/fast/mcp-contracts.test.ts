@@ -131,10 +131,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review contract metadata when these parser/DTO implementations change; never regenerate blindly.
 const reviewedFingerprints = {
-  "server.ts": "cc9eb9a18c4dc9146c614ebb3b77b4da40eb9c7d827fc260ce2b6dc6eab03ad1",
-  "types.ts": "1f642559909e2b7d31bb4b9d1a673313f26666c576695bb0233ec90c71a96e53",
+  "server.ts": "878ff0a7ec96e30a1455b40b0bd7386c77987f3d33b8794f7c85252ca6b3c1c2",
+  "types.ts": "82ca0512cc6fa7b65f45904f0dbd9d50f2b684cc7356f321a31d8edd3366468c",
   "cron-job-editor.ts": "5c4c9719a205b9529c3f79826ac5aee7b868012a0080a4c1135421b7b6aac14e",
-  "session-service.ts": "2e71b11f48093f00bdbaf3a9deef0678a004f2159549ad88b643d14a9c912000",
+  "session-service.ts": "63aad77412caa4a333ddbb20ffbf9a1cc24bbe6ce85a64f3207c7eea5aa8881f",
   "session-summary.ts": "fd892ec203500f6b8f9bea4f925c801f721fcff6ce18550c512605d2e1a5c712",
   "session-transitions.ts": "6ccce3dc70632e5fc8069e584a799e8b1e85f2b282318919fa77cb9f88de81e3",
   "session-slots.ts": "ffb1a130e79786ed5a90883da20095d95b06a057ffc04660ec9f70b4d607e8cc",
@@ -209,6 +209,15 @@ describe("daemon MCP operation contracts", () => {
     );
     expect(getDaemonOperation("list_session_transitions")?.path).toBe("/sessions/transitions");
     expect(getDaemonOperation("spawn_background_session")?.path).toBe("/sessions/background");
+    const backlogField = expect.objectContaining({
+      name: "backlogUrl",
+      type: "string",
+      required: false,
+    });
+    expect(getDaemonOperation("spawn_background_session")?.body?.fields).toContainEqual(
+      backlogField,
+    );
+    expect(getDaemonOperation("spawn_session")?.body?.fields).not.toContainEqual(backlogField);
     expect(getDaemonOperation("missing")).toBeUndefined();
     expect(getDaemonOperation("get_source_info")?.query).toContainEqual(
       expect.objectContaining({ name: "diagnostics", type: '"1"', required: false }),
@@ -474,6 +483,7 @@ describe("daemon MCP operation contracts", () => {
       ["set_task_status", "TaskStatusRequest"],
     ] as const;
     for (const [id, dto] of mappings) {
+      const expected = interfaceFields(types, dto);
       const actual = getDaemonOperation(id)?.body?.fields.map(({ name, required }) => ({
         name,
         required,
@@ -481,7 +491,11 @@ describe("daemon MCP operation contracts", () => {
       expect(
         actual?.sort((a, b) => a.name.localeCompare(b.name)),
         id,
-      ).toEqual(interfaceFields(types, dto).sort((a, b) => a.name.localeCompare(b.name)));
+      ).toEqual(
+        expected
+          .filter(({ name }) => id !== "spawn_session" || name !== "backlogUrl")
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      );
     }
     for (const id of [
       "spawn_session",

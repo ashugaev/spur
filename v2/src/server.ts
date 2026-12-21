@@ -96,6 +96,7 @@ import { getReleases } from "./releases-cache.js";
 import { buildUsageReport } from "./usage-report.js";
 import {
   AgentExitedBeforeSendError,
+  BacklogTakeConflictError,
   GithubPrCheckUnavailableError,
   InvalidClearPortError,
   InvalidConfigPathError,
@@ -2598,6 +2599,20 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (
+          body.backlogUrl !== undefined &&
+          (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
+        ) {
+          failRequest(response, 400, "backlogUrl must be a non-empty string", { method, path });
+          return;
+        }
+        if (body.backlogUrl !== undefined && body.reuseWorkspaceSessionId?.trim()) {
+          failRequest(response, 400, "backlogUrl cannot be combined with reuseWorkspaceSessionId", {
+            method,
+            path,
+          });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -3562,6 +3577,7 @@ export async function startServer(
         error instanceof WakeTargetMissingError ||
         error instanceof WakeDispatchConflictError ||
         error instanceof SessionAdmissionDeniedError ||
+        error instanceof BacklogTakeConflictError ||
         error instanceof SessionNotReopenableError ||
         error instanceof QueueDeliveryInFlightError ||
         error instanceof AgentExitedBeforeSendError ||

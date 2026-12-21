@@ -2414,6 +2414,7 @@ export function Dashboard() {
     setSpawnForcing(forceQuota);
     // A forced retry keeps the refusal row visible while it runs.
     if (!forceQuota) setSpawnError(null);
+    const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
     try {
       await spawnPreflightOwnerRef.current.queue;
       if (!spawnPreflightBatchIdRef.current) {
@@ -2443,11 +2444,17 @@ export function Dashboard() {
       const response = await fetch("/api/spawn", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
+        body: JSON.stringify({
+          ...payload,
+          ...(spawnTrackerUrl ? { backlogUrl: spawnTrackerUrl } : {}),
+          ...(forceQuota ? { forceQuota: true } : {}),
+        }),
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
         handleSpawnBatchConflict(nextProjectId, response.status, failure);
+        if (spawnTrackerUrl && response.status === 409)
+          void queryClient.invalidateQueries({ queryKey: backlogKey });
         const message = responseErrorMessage(failure, "Failed to spawn Spur session");
         setSpawnQuotaError(
           isQuotaBlockedPayload(failure) && failure.code === "account_cooldown" ? message : null,
@@ -2481,7 +2488,6 @@ export function Dashboard() {
         });
       if (bootstrap || !accepted)
         void queryClient.invalidateQueries({ queryKey: cacheKey, exact: true });
-      const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
       if (spawnTrackerUrl) {
         await queryClient.cancelQueries({ queryKey: backlogKey });
         queryClient.setQueriesData<AvailableBacklogItem[]>({ queryKey: backlogKey }, (current) =>

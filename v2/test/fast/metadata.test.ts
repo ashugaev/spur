@@ -1623,6 +1623,16 @@ describe("durable spawn metadata", () => {
     },
   );
 
+  it("round-trips the guarded backlog URL on a queued spawn", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    const url = "https://jira.example.com/browse/WEB-17";
+    session.spawnIntent.request.backlogUrl = url;
+    session.spawnIntent.request.slots = { links: [{ label: "tracker", url }] };
+    writeSession(dataDir, session);
+    expect(listSessions(dataDir)[0]?.spawnIntent?.request.backlogUrl).toBe(url);
+  });
+
   it.each(["selected", null, undefined])(
     "preserves managed account selection %j across durable checkpoints",
     async (authAccountId) => {

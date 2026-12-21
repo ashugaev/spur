@@ -1397,6 +1397,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "bareSpawnMessage",
       "preflightBatchId",
       "slots",
+      "backlogUrl",
       "selfDestruct",
       "bootstrap",
       "authAccountId",
@@ -1419,6 +1420,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "reuseWorkspaceSessionId",
     "preflightBatchId",
     "claudeAccountId",
+    "backlogUrl",
   ]) {
     durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
   }

@@ -1625,7 +1625,7 @@ describe("Spur web API routes", () => {
     );
   });
 
-  it("POST /api/spawn forwards slots.links to /sessions/background", async () => {
+  it("POST /api/spawn forwards the Take guard and tracker link to /sessions/background", async () => {
     mockedSpurRequestJson.mockResolvedValue(sessionFixture());
 
     await spawnSession(
@@ -1634,6 +1634,7 @@ describe("Spur web API routes", () => {
         body: JSON.stringify({
           projectId: "api",
           prompt: "Work on WEB-17",
+          backlogUrl: "https://jira.example.com/browse/WEB-17",
           slots: { links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }] },
         }),
       }),
@@ -1645,6 +1646,7 @@ describe("Spur web API routes", () => {
     expect(body.slots).toEqual({
       links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }],
     });
+    expect(body.backlogUrl).toBe("https://jira.example.com/browse/WEB-17");
   });
 
   it("POST /api/spawn omits slots when not provided", async () => {

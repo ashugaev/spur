@@ -286,7 +286,11 @@ describe("Dashboard", () => {
     expect(screen.getByRole("link", { name: /WEB-17/ })).toBeInTheDocument();
   });
 
-  it("spawns from the prefilled backlog modal with the tracker link in slots.links", async () => {
+  it.each([
+    ["submits an available Take draft with its tracker link", "available"],
+    ["keeps an open Take draft when the daemon refuses stale ownership", "removed"],
+    ["retries an unacknowledged Take with the same batch after the item disappears", "retry"],
+  ] as const)("%s", async (_name, result) => {
     const backlogItem = {
       provider: "jira",
       projectId: "api",
@@ -298,12 +302,15 @@ describe("Dashboard", () => {
       fetchedAt: "2026-06-16T12:00:00.000Z",
       position: 0,
     };
-    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+    let available = true;
+    let submissions = 0;
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
+      if (url === "/api/backlog?project=api") return Response.json(available ? [backlogItem] : []);
       if (url.startsWith("/api/models"))
         return new Response(JSON.stringify({ models: [{ id: "opus", label: "Opus" }] }));
       if (url.startsWith("/api/projects/") && url.includes("/spawn-defaults"))
@@ -313,6 +320,7 @@ describe("Dashboard", () => {
       if (url === "/api/preflight")
         return new Response(JSON.stringify({ branch: null }), { status: 200 });
       if (url === "/api/spawn") {
+        submissions++;
         expect(init?.method).toBe("POST");
         expect(JSON.parse(String(init?.body))).toEqual({
           projectId: "api",
@@ -322,7 +330,28 @@ describe("Dashboard", () => {
           overrides: { worktree: true },
           preflightBatchId: "test-batch",
           slots: { links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }] },
+          backlogUrl: backlogItem.url,
         });
+        if (result === "removed") {
+          return Response.json(
+            {
+              error:
+                "Backlog item is no longer available. Close this form and choose another item.",
+            },
+            { status: 409 },
+          );
+        }
+        if (result === "retry") {
+          if (submissions === 1) throw new Error("Response lost");
+          return Response.json(
+            {
+              error: "Session api-backlog-1 was already created",
+              code: "spawn_committed",
+              sessionId: "api-backlog-1",
+            },
+            { status: 409 },
+          );
+        }
         return new Response(
           JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-backlog-1" }),
           { status: 201 },
@@ -332,7 +361,12 @@ describe("Dashboard", () => {
     });
 
     window.history.replaceState(null, "", "/?project=api");
-    render(<Dashboard />);
+    const client = createTestQueryClient();
+    rtlRender(
+      <QueryClientProvider client={client}>
+        <Dashboard />
+      </QueryClientProvider>,
+    );
 
     await expandBacklog();
 
@@ -347,19 +381,38 @@ describe("Dashboard", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
     });
+    if (result === "retry") {
+      fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+      expect(await screen.findByText("Response lost")).toBeVisible();
+    }
+    if (result !== "available") {
+      available = false;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["dashboard-backlog", "api"] });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Take task" })).not.toBeInTheDocument(),
+      );
+    }
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
 
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/api/spawn",
-        expect.objectContaining({
-          method: "POST",
-          body: expect.stringContaining(
-            '"slots":{"links":[{"label":"tracker","url":"https://jira.example.com/browse/WEB-17"}]}}',
-          ),
-        }),
+    if (result !== "available") {
+      const message =
+        result === "removed"
+          ? "Backlog item is no longer available. Close this form and choose another item."
+          : "Session api-backlog-1 was already created";
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(submissions).toBe(result === "retry" ? 2 : 1);
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
+        "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
       );
-    });
+      return;
+    }
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+    );
+    expect(submissions).toBe(1);
   });
 
   it("restores edits for the same backlog item and seeds a different item", async () => {
