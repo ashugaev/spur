@@ -9,6 +9,12 @@ export class ReviewAppError extends Error {
   }
 }
 
+export class GitHubHttpError extends ReviewAppError {
+  constructor(public readonly status: number) {
+    super(`http-${status}`);
+  }
+}
+
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new ReviewAppError("invalid-response");
@@ -130,7 +136,7 @@ export class GitHubApp {
     } catch {
       throw new ReviewAppError(method === "POST" ? "ambiguous-write" : "network");
     }
-    if (!response.ok) throw new ReviewAppError(`http-${response.status}`);
+    if (!response.ok) throw new GitHubHttpError(response.status);
     try {
       return await response.json();
     } catch {

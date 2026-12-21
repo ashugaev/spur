@@ -539,6 +539,7 @@ const utilityFiles = [
   "review-app.js",
   "review-assessment.js",
   "review-interface.js",
+  "review-receipt-lock.js",
   "review-state.js",
   "github-app.js",
 ];

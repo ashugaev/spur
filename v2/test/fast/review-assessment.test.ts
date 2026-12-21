@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GitHubApp, type AppAccess } from "../../src/github-app.js";
+import { GitHubApp, ReviewAppError, type AppAccess } from "../../src/github-app.js";
 import { assessReview } from "../../src/review-app.js";
 import { appendLaneAssessment, readLaneAssessment } from "../../src/review-assessment.js";
 import { digest, type InterfaceAssessment } from "../../src/review-interface.js";
@@ -96,27 +96,39 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
     assessment: oldAssessment,
   });
   const comments = [note(11, original)];
-  const native = [
-    {
-      id: 42,
-      commit_id: scope.H,
-      state: "APPROVED",
-      submitted_at: "2026-12-21T12:00:00Z",
-      body: `Approved.\n\n<!--\n\nSpur review attempt: ${attempt}\nLane: code\nH: ${scope.H}\nB: ${scope.B}\nContractDigest: ${contractDigest}\nStatus: APPROVED\n-->\n\nWritten by Spur · ${session}`,
-      user: { login: identity.actor },
-    },
-  ];
+  const originalNative = {
+    id: 42,
+    commit_id: scope.H,
+    state: "APPROVED",
+    submitted_at: "2026-12-21T12:00:00Z",
+    body: `Approved.\n\n<!--\n\nSpur review attempt: ${attempt}\nLane: code\nH: ${scope.H}\nB: ${scope.B}\nContractDigest: ${contractDigest}\nStatus: APPROVED\n-->\n\nWritten by Spur · ${session}`,
+    user: { login: identity.actor },
+  };
+  const native = [originalNative];
   const files = [{ filename: "send.ts" }];
   const controls = {
     post: "ok",
+    responses: [] as (number | "malformed" | "timeout")[],
     moved: false,
     failPreDispatch: false,
     failReadback: false,
     duplicateHistory: false,
   };
   const journal = join(directory, `code-assessment-${attempt}.json`);
-  const noNetwork = vi.fn<typeof fetch>().mockRejectedValue(new Error("unexpected transport"));
-  const app = new GitHubApp({ appId: 1, keyPath: "unused" }, scope.repo, noNetwork);
+  const transport = vi.fn<typeof fetch>().mockImplementation(async (url, options) => {
+    if (
+      options?.method !== "POST" ||
+      url !== "https://api.github.com/repos/owner/repo/issues/7/comments"
+    )
+      throw new Error("unexpected transport");
+    const response = controls.responses.shift();
+    if (response === "timeout") throw new Error("timed out writing comment");
+    if (response === "malformed") return new Response("invalid JSON", { status: 201 });
+    if (response === undefined) throw new Error("unexpected repeated write");
+    return new Response(null, { status: response });
+  });
+  const app = new GitHubApp({ appId: 1, keyPath: "unused" }, scope.repo, transport);
+  const request = app.request.bind(app);
   vi.spyOn(app, "authenticate").mockResolvedValue(identity);
   vi.spyOn(app, "history").mockImplementation(async (path) => {
     if (path.endsWith("/reviews")) return native.map((row) => ({ ...row }));
@@ -141,6 +153,8 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
         changed_files: 1,
       };
     if (path.endsWith("/issues/7/comments") && method === "POST") {
+      if (controls.post === "http") return request(path, method, value);
+      if (controls.post === "unverified-status") throw new ReviewAppError("http-422");
       if (controls.post === "not-visible") throw new Error("delivery unknown");
       const body = (value as { body: string }).body;
       comments.push(note((comments.at(-1)?.id ?? 11) + 1, body));
@@ -159,7 +173,7 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
     receipt,
     assessment: assessment("Corrected scope."),
     original: {
-      nativeBody: native[0]!.body,
+      nativeBody: originalNative.body,
       assessmentDigest: digest(oldAssessment),
       inputDigest: () => "original-input",
     },
@@ -169,6 +183,7 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
     input,
     controls,
     original,
+    originalNative,
     native,
     files,
     comments,
@@ -176,6 +191,7 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
     receiptData,
     raw,
     send,
+    transport,
     app,
     read: () => readLaneAssessment(app, identity, root, scope),
     append: () => appendLaneAssessment(app, identity, root, input),
@@ -213,6 +229,66 @@ describe("authenticated assessment-only transport", () => {
     expect(await test.append()).toEqual(result);
     await expect(test.read()).rejects.toThrow("history-unverified");
     test.controls.moved = true;
+    expect(await test.append()).toEqual(result);
+    expect(test.posts()).toHaveLength(1);
+  });
+
+  it.each([400, 403, 404, 410, 422])(
+    "records a definitive GitHub %s rejection without holding the original",
+    async (httpStatus) => {
+      const test = await fixture();
+      test.controls.post = "http";
+      test.controls.responses.push(httpStatus);
+      const result = await test.append();
+      expect(result).toMatchObject({ status: "REJECTED", httpStatus });
+      expect(await readFile(`${test.journal}.rejected`, "utf8")).toEqual(
+        `${result.correctionDigest}:${httpStatus}`,
+      );
+      expect(existsSync(`${test.journal}.aborted`)).toBe(false);
+      expect(await test.read()).toEqual(assessment("Original scope."));
+      expect(await test.append()).toEqual(result);
+      expect(test.transport).toHaveBeenCalledTimes(1);
+      expect(await readFile(test.receipt, "utf8")).toEqual(test.raw);
+
+      test.comments.push(note(12, await readFile(test.journal, "utf8")));
+      await expect(test.read()).rejects.toThrow("history-unverified");
+      await expect(test.append()).rejects.toThrow("history-unverified");
+      expect(test.transport).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("refreshes a rejected authorization once and retains the resulting delivery state", async () => {
+    const test = await fixture();
+    test.controls.post = "http";
+    test.controls.responses.push(401, 401);
+    const result = await test.append();
+    expect(result).toMatchObject({ status: "REJECTED", httpStatus: 401 });
+    expect(await test.append()).toEqual(result);
+    expect(test.transport).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(
+    ([[408], [409], [429], [500], [504], ["timeout"], ["malformed"], [401, 502]] as const).map(
+      (responses) => ({ responses }),
+    ),
+  )("does not treat $responses delivery as a definitive rejection", async ({ responses }) => {
+    const test = await fixture();
+    test.controls.post = "http";
+    test.controls.responses.push(...responses);
+    const result = await test.append();
+    expect(result).toMatchObject({ status: "UNKNOWN" });
+    expect(existsSync(`${test.journal}.rejected`)).toBe(false);
+    await expect(test.read()).rejects.toThrow("history-unverified");
+    expect(await test.append()).toEqual(result);
+    expect(test.transport).toHaveBeenCalledTimes(responses.length);
+  });
+
+  it("does not trust a rejection category without an HTTP response", async () => {
+    const test = await fixture();
+    test.controls.post = "unverified-status";
+    const result = await test.append();
+    expect(result).toMatchObject({ status: "UNKNOWN" });
+    expect(existsSync(`${test.journal}.rejected`)).toBe(false);
     expect(await test.append()).toEqual(result);
     expect(test.posts()).toHaveLength(1);
   });
@@ -293,7 +369,7 @@ describe("authenticated assessment-only transport", () => {
   it("keeps an authenticated dismissed approval as history under a fresh approval", async () => {
     const test = await fixture();
     expect(await test.append()).toMatchObject({ status: "CONFIRMED", commentId: 12 });
-    const historical = test.native[0]!;
+    const historical = test.originalNative;
     historical.state = "DISMISSED";
     await expect(test.read()).rejects.toThrow("stale-lane-assessment");
 
@@ -376,7 +452,7 @@ describe("authenticated assessment-only transport", () => {
     "refuses unqualified approval or history: %s",
     async (bad) => {
       const test = await fixture();
-      const native = test.native[0]!;
+      const native = test.originalNative;
       if (bad === "base") native.body = native.body.replace(scope.B, "a".repeat(40));
       if (bad === "review") native.state = "DISMISSED";
       if (bad === "files") test.files.pop();

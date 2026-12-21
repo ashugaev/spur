@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   effectiveNativeReview,
+  GitHubHttpError,
   integer,
   object,
   ReviewAppError,
@@ -13,6 +14,7 @@ import {
   type GitHubApp,
 } from "./github-app.js";
 import { digest, type InterfaceAssessment } from "./review-interface.js";
+import { acquireReviewReceiptLock } from "./review-receipt-lock.js";
 import {
   assessmentCorrectionBody,
   isLaneStateV1Body,
@@ -69,24 +71,14 @@ async function withLaneLocks<T>(
   lanes: readonly Lane[],
   action: () => Promise<T>,
 ) {
-  const acquired: { file: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
+  const acquired: (() => void)[] = [];
   try {
     for (const lane of lanes) {
-      const file = join(directory, `${lane}.json.lock`);
-      try {
-        acquired.push({ file, handle: await open(file, "wx", 0o600) });
-      } catch {
-        throw new ReviewAppError("attempt-locked");
-      }
+      acquired.push(await acquireReviewReceiptLock(join(directory, `${lane}.json.lock`)));
     }
     return await action();
   } finally {
-    await Promise.all(
-      acquired.map(async ({ file, handle }) => {
-        await handle.close();
-        await rm(file);
-      }),
-    );
+    await Promise.all(acquired.reverse().map((release) => Promise.resolve().then(release)));
   }
 }
 
@@ -137,12 +129,50 @@ function journalFile(directory: string, lane: Lane, attempt: string): string {
   return join(directory, `${lane}-assessment-${attempt}.json`);
 }
 
+const assessmentRejections = [400, 401, 403, 404, 410, 422] as const;
+type AssessmentRejection = (typeof assessmentRejections)[number];
+type NoWrite = { status: "ABORTED" } | { status: "REJECTED"; httpStatus: AssessmentRejection };
+
+function isAssessmentRejection(status: number): status is AssessmentRejection {
+  return assessmentRejections.some((rejection) => rejection === status);
+}
+
+function noWriteRecord(file: string, correctionDigest: string, outcome: NoWrite) {
+  return outcome.status === "ABORTED"
+    ? { path: `${file}.aborted`, value: correctionDigest }
+    : { path: `${file}.rejected`, value: `${correctionDigest}:${outcome.httpStatus}` };
+}
+
+async function readNoWrite(
+  names: readonly string[],
+  name: string,
+  file: string,
+  correctionDigest: string,
+  confirmedId: number | undefined,
+): Promise<NoWrite | null> {
+  const aborted = names.includes(`${name}.aborted`);
+  const rejected = names.includes(`${name}.rejected`);
+  if (!aborted && !rejected) return null;
+  if ((aborted && rejected) || confirmedId !== undefined)
+    throw new ReviewAppError("invalid-assessment-journal");
+  if (aborted) {
+    if ((await readRecord(`${file}.aborted`)) !== correctionDigest)
+      throw new ReviewAppError("invalid-assessment-journal");
+    return { status: "ABORTED" };
+  }
+  const value = await readRecord(`${file}.rejected`);
+  const httpStatus = Number(value.split(":")[1]);
+  if (!isAssessmentRejection(httpStatus) || value !== `${correctionDigest}:${httpStatus}`)
+    throw new ReviewAppError("invalid-assessment-journal");
+  return { status: "REJECTED", httpStatus };
+}
+
 interface Journal {
   file: string;
   body: string;
   correction: LaneAssessmentCorrection;
   confirmedId: number | undefined;
-  aborted: boolean;
+  noWrite: NoWrite | null;
 }
 
 async function readJournals(directory: string, scope: Scope): Promise<Journal[]> {
@@ -165,19 +195,19 @@ async function readJournals(directory: string, scope: Scope): Promise<Journal[]>
         let confirmedId: number | undefined;
         if (names.includes(`${name}.confirmed`))
           confirmedId = integer(JSON.parse(await readRecord(`${file}.confirmed`)) as unknown);
-        const aborted = names.includes(`${name}.aborted`);
-        if (
-          aborted &&
-          (confirmedId !== undefined ||
-            (await readRecord(`${file}.aborted`)) !== correction.correctionDigest)
-        )
-          throw new ReviewAppError("invalid-assessment-journal");
-        return { file, body, correction, confirmedId, aborted };
+        const noWrite = await readNoWrite(
+          names,
+          name,
+          file,
+          correction.correctionDigest,
+          confirmedId,
+        );
+        return { file, body, correction, confirmedId, noWrite };
       }),
   );
   if (
     names.length !==
-    journals.length + journals.filter((row) => row.confirmedId !== undefined || row.aborted).length
+    journals.length + journals.filter((row) => row.confirmedId !== undefined || row.noWrite).length
   )
     throw new ReviewAppError("invalid-assessment-journal");
   return journals;
@@ -188,10 +218,10 @@ function hasMarker(body: string): boolean {
 }
 
 function assertApp(row: Record<string, unknown>, identity: AppAccess): void {
+  const app = row.performed_via_github_app;
   if (
     object(row.user).login !== identity.actor ||
-    (row.performed_via_github_app != null &&
-      object(row.performed_via_github_app).id !== identity.appId)
+    (app !== null && app !== undefined && object(app).id !== identity.appId)
   )
     throw new ReviewAppError("lane-assessment-author-mismatch");
 }
@@ -393,7 +423,7 @@ function resolveSnapshot(snapshot: Snapshot, scope: Scope, identity: AppAccess, 
   const correctionRows = snapshot.comments.filter(({ body }) => !isLaneStateV1Body(body));
   const confirmations = snapshot.journals.flatMap((journal) => {
     const matched = correctionRows.filter(({ body }) => body === journal.body);
-    if (journal.aborted) {
+    if (journal.noWrite) {
       if (matched.length) throw new ReviewAppError("lane-assessment-history-unverified");
       return [];
     }
@@ -509,20 +539,18 @@ export async function appendLaneAssessment(
       throw new ReviewAppError("assessment-attempt-conflict");
   }
   const unknown = (correctionDigest: string) => ({ status: "UNKNOWN" as const, correctionDigest });
-  const aborted = (correctionDigest: string) => ({ status: "ABORTED" as const, correctionDigest });
   const assess = async () => {
     const snapshot = await stableSnapshot(app, identity, directory, request, true);
     return { snapshot, result: resolveSnapshot(snapshot, request, identity, file) };
   };
   const checked = await assess().catch((error: unknown) => {
-    if (!preexisting || preexisting.aborted) throw error;
+    if (!preexisting || preexisting.noWrite) throw error;
     return null;
   });
   if (!checked && preexisting) return unknown(preexisting.correction.correctionDigest);
   if (!checked) throw new ReviewAppError("lane-assessment-history-unverified");
   const { snapshot, result } = checked;
-  if (!("binding" in result) || !result.binding || !result.original)
-    throw new ReviewAppError("stale-lane-assessment");
+  if (!("binding" in result)) throw new ReviewAppError("stale-lane-assessment");
   const binding = result.binding;
   if (
     binding.session !== request.session ||
@@ -547,6 +575,19 @@ export async function appendLaneAssessment(
     assessment: request.assessment,
   });
   const correction = readAssessmentCorrectionBody(body);
+  const noWriteResult = (outcome: NoWrite) => ({
+    ...outcome,
+    correctionDigest: correction.correctionDigest,
+  });
+  const persistNoWrite = async (outcome: NoWrite) => {
+    const record = noWriteRecord(file, correction.correctionDigest, outcome);
+    if (
+      !(await exclusiveRecord(record.path, record.value)) &&
+      (await readRecord(record.path)) !== record.value
+    )
+      throw new ReviewAppError("invalid-assessment-journal");
+    return noWriteResult(outcome);
+  };
   const existing = snapshot.journals.find((row) => row.file === file);
   if (existing && existing.body !== body) throw new ReviewAppError("assessment-attempt-conflict");
   const finish = async () => {
@@ -566,18 +607,18 @@ export async function appendLaneAssessment(
     }
   };
 
-  if (existing) return existing.aborted ? aborted(correction.correctionDigest) : finish();
+  if (existing) return existing.noWrite ? noWriteResult(existing.noWrite) : finish();
   return withLaneLocks(directory, [request.lane], async () => {
     const locked = await stableSnapshot(app, identity, directory, request, true);
     const current = locked.journals.find(
       (journal) => journal.file === file && journal.body === body,
     );
     if (current) {
-      if (!current.aborted) return finish();
+      if (!current.noWrite) return finish();
       if ((await readRecord(canonical)) !== original)
         throw new ReviewAppError("assessment-receipt-mismatch");
       resolveSnapshot(locked, request, identity, file);
-      return aborted(correction.correctionDigest);
+      return noWriteResult(current.noWrite);
     }
     if (digest(locked) !== digest(snapshot) || (await readRecord(canonical)) !== original)
       throw new ReviewAppError("lane-assessment-history-unverified");
@@ -593,17 +634,13 @@ export async function appendLaneAssessment(
         throw new ReviewAppError("lane-assessment-history-unverified");
     } catch {
       // Only the pre-dispatch path can prove the App write was never invoked.
-      const abortFile = `${file}.aborted`;
-      if (
-        !(await exclusiveRecord(abortFile, correction.correctionDigest)) &&
-        (await readRecord(abortFile)) !== correction.correctionDigest
-      )
-        throw new ReviewAppError("invalid-assessment-journal");
-      return aborted(correction.correctionDigest);
+      return persistNoWrite({ status: "ABORTED" });
     }
     try {
       await app.request(`/repos/${request.repo}/issues/${request.pr}/comments`, "POST", { body });
-    } catch {
+    } catch (error) {
+      if (error instanceof GitHubHttpError && isAssessmentRejection(error.status))
+        return persistNoWrite({ status: "REJECTED", httpStatus: error.status });
       // Once dispatch starts, absence cannot distinguish a lost write from a lost response.
     }
     return finish();

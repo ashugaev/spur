@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Command } from "commander";
 import { digest, parseAssessment, type InterfaceAssessment } from "./review-interface.js";
 import { appendLaneAssessment } from "./review-assessment.js";
+import { acquireReviewReceiptLock } from "./review-receipt-lock.js";
 import { parseFeedback, publishLaneState, type ReviewFeedback } from "./review-state.js";
 import {
   GitHubApp,
@@ -846,21 +847,7 @@ async function transitionReview(
   } catch {
     throw new ReviewAppError("receipt-path-mismatch");
   }
-  const lock = `${canonical}.lock`;
-  let handle;
-  try {
-    handle = await open(lock, "wx", 0o600);
-  } catch {
-    throw new ReviewAppError("attempt-locked");
-  }
-  const release = async () => {
-    try {
-      await handle.close();
-      await rm(lock);
-    } catch {
-      throw new ReviewAppError("receipt-lock-cleanup");
-    }
-  };
+  const release = await acquireReviewReceiptLock(`${canonical}.lock`);
   const receipt = {
     repository: request.repo,
     PR: request.pr,
@@ -1327,7 +1314,7 @@ async function transitionReview(
     }
     return receipt;
   } finally {
-    await release();
+    release();
   }
 }
 
