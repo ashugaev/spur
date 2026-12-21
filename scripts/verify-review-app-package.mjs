@@ -537,6 +537,7 @@ export function assertRequiredEntries(index, entries) {
 const utilityFiles = [
   "review-app-cli.js",
   "review-app.js",
+  "review-assessment.js",
   "review-interface.js",
   "review-state.js",
   "github-app.js",
@@ -827,6 +828,8 @@ const [entry, root] = process.argv.slice(2);
 const assert = (condition, reason) => { if (!condition) throw new Error(reason); };
 const calls = [];
 const comments = [];
+const commentTime = "2026-01-01T00:00:00Z";
+let approval;
 let nativePosts = 0, badReadback = false;
 globalThis.fetch = async (input, options) => {
   const url = new URL(String(input));
@@ -852,17 +855,19 @@ globalThis.fetch = async (input, options) => {
     return Response.json({ token: "fixture-" + appId, expires_at: new Date(Date.now() + 3600000).toISOString(), permissions: { pull_requests: "write", metadata: "read" } });
   if (method === "GET" && path === "/repos/fixture/repo") return Response.json({ id: 4, full_name: "fixture/repo" });
   if (method === "GET" && path === "/repos/fixture/repo/pulls/7")
-    return Response.json({ state: "open", head: { sha: "a".repeat(40) }, base: { sha: "b".repeat(40) }, user: { login: "fixture-author" } });
+    return Response.json({ number: 7, state: "open", head: { ref: "feature/fixture", sha: "a".repeat(40), repo: { full_name: "fixture/repo" } }, base: { ref: "main", sha: "b".repeat(40), repo: { full_name: "fixture/repo" } }, user: { login: "fixture-author" }, changed_files: 1, comments: comments.length });
   if (method === "GET" && path === "/repos/fixture/repo/pulls/7/reviews") {
-    assert(nativePosts === 0, "native review POST preceded legacy recovery");
-    return Response.json([]);
+    assert(nativePosts === 0, "native review POST attempted");
+    return Response.json(approval ? [approval] : []);
   }
+  if (method === "GET" && path === "/repos/fixture/repo/pulls/7/files")
+    return Response.json([{ filename: "docs/commands.md" }]);
   if (path === "/repos/fixture/repo/issues/7/comments") {
     if (method === "GET") return Response.json(comments);
     if (method === "POST") {
       let payload;
       try { payload = JSON.parse(String(options.body)); } catch { throw new Error("invalid fixture comment"); }
-      const row = { id: comments.length + 1, body: payload.body, user: { login } };
+      const row = { id: comments.length + 1, body: payload.body, user: { id: appId, login, type: "Bot" }, performed_via_github_app: { id: appId }, created_at: commentTime, updated_at: commentTime };
       comments.push(row);
       return Response.json(row);
     }
@@ -874,7 +879,7 @@ globalThis.fetch = async (input, options) => {
 const { createReviewAppProgram, run } = await import(pathToFileURL(entry).href);
 const program = createReviewAppProgram();
 assert(program.commands.length === 1 && program.commands[0].name() === "review-app", "unexpected root command");
-assert(JSON.stringify(program.commands[0].commands.map(command => command.name())) === JSON.stringify(["prepare", "block", "recover", "status", "reply", "publish"]), "unexpected grammar");
+assert(JSON.stringify(program.commands[0].commands.map(command => command.name())) === JSON.stringify(["prepare", "block", "recover", "status", "reply", "publish", "assess"]), "unexpected grammar");
 const inspect = command => { assert(!command._executableHandler, "executable command registration"); command.commands.forEach(inspect); };
 inspect(program);
 const key = join(root, "key.pem");
@@ -920,9 +925,36 @@ process.exitCode = undefined;
 const beforeConfigFailure = calls.length;
 await run(argv("status", "--app-config", join(root, "missing.json"), "--repo", "fixture/repo"));
 assert(process.exitCode === 1 && calls.length === beforeConfigFailure, "error exit not enforced");
-assert(nativePosts === 0, "native review POST attempted");
 process.exitCode = undefined;
-process.stdout.write("SPUR_PACKAGE_PROOF=" + JSON.stringify({ status: true, recover: true, pending: true, replay: true, session: true, readback: true, error: true, nativePosts, calls: calls.length }) + "\n");
+badReadback = false;
+const { nativeReviewBody, parseRequest } = await import(new URL("./review-app.js", pathToFileURL(entry)));
+const { stateBody } = await import(new URL("./review-state.js", pathToFileURL(entry)));
+const { digest: canonicalDigest } = await import(new URL("./review-interface.js", pathToFileURL(entry)));
+const attempt = { repo: "fixture/repo", pr: 7, lane: "code", session: "package-fixture", attempt: "fresh-attempt", H: "a".repeat(40), B: "b".repeat(40), contractDigest: "c".repeat(64), receipt };
+const user = { id: 1, login: "code[bot]", type: "Bot" };
+const app = { id: 1 };
+const assessment = (after) => ({
+  status: "required",
+  manifest: { version: 1, repository: attempt.repo, baseBranch: "main", surfaces: [{ kind: "API", id: "fixture", before: ["Base behavior."], after: [after], constraints: [] }] },
+  dispositions: [{ path: "docs/commands.md", callers: [], surfaceIds: ["fixture"], evidence: ["Fixture proof"] }]
+});
+const evidence = [{ status: "passed", evidence: "Fixture proof" }];
+const evidenceDigest = canonicalDigest({ rows: evidence, coverage: null });
+const originalRequest = parseRequest({ ...attempt, body: "Fixture approved", verdict: "APPROVED", assessment: assessment("Original behavior."), coverage: null, rows: evidence });
+approval = { id: 70, state: "APPROVED", commit_id: attempt.H, submitted_at: commentTime, user, performed_via_github_app: app, body: nativeReviewBody(originalRequest, attempt.session) };
+const { receipt: _receipt, contractDigest: _contract, ...laneState } = attempt;
+const originalComment = { id: 1, user, performed_via_github_app: app, created_at: commentTime, updated_at: commentTime, body: stateBody({ ...laneState, version: 1, status: "APPROVED", reviewId: approval.id, evidenceDigest, assessment: originalRequest.assessment }) };
+comments.splice(0, comments.length, originalComment);
+const verdictReceipt = Buffer.from(JSON.stringify({ ...state, status: "APPROVED", localVerdict: "APPROVED", feedbackPublication: { status: "confirmed" }, reviewId: approval.id, inputDigest: canonicalDigest({ ...originalRequest, receipt, appId: 1 }), mutationStarted: true, evidence }));
+await writeFile(receipt, verdictReceipt);
+const assessRequest = join(root, "assessment.json");
+await writeFile(assessRequest, JSON.stringify({ ...attempt, original: originalRequest, assessment: assessment("Corrected behavior.") }), { mode: 0o600, flag: "wx" });
+const assess = argv("assess", "--app-config", config, "--request", assessRequest, "--json");
+await run(assess);
+assert(!process.exitCode && comments.length === 2 && comments[1].body.includes("Spur review state v2"), "assessment append failed");
+await run(assess);
+assert(!process.exitCode && comments.length === 2 && comments[0] === originalComment && verdictReceipt.equals(await readFile(receipt)) && nativePosts === 0, "assessment replay changed verdict or duplicated append");
+process.stdout.write("SPUR_PACKAGE_PROOF=" + JSON.stringify({ status: true, recover: true, pending: true, replay: true, session: true, readback: true, error: true, assess: true, nativePosts, calls: calls.length }) + "\n");
 `;
 
 /** Phase API: fake execution mechanics; callers must first prove archive and closure admission. */
@@ -1020,7 +1052,7 @@ export async function executeFrozenClosure(root, files, edges) {
     "invalid isolated fake proof",
   );
   if (
-    ["status", "recover", "pending", "replay", "session", "readback", "error"].some(
+    ["status", "recover", "pending", "replay", "session", "readback", "error", "assess"].some(
       (key) => proof[key] !== true,
     ) ||
     proof.nativePosts !== 0

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readJson, object, integer, GitHubApp, effectiveNativeReview } from "./github-app.js";
+import { readJson, object, integer, string, GitHubApp } from "./github-app.js";
 import {
   parseManifest,
   manifestDigest,
@@ -10,7 +10,8 @@ import {
 } from "./review-interface.js";
 import { parseConfig } from "./review-app.js";
 import { readInterfaceConsent, writeInterfaceConsent, readSession } from "./metadata.js";
-import { readStateBody, isStateBody, publishConsentState } from "./review-state.js";
+import { readLaneAssessment, withConsentAssessmentLocks } from "./review-assessment.js";
+import { publishConsentState } from "./review-state.js";
 import { resolveWorkspaceState } from "./workspace-store.js";
 import { workspaceIdOf } from "./session-desk.js";
 
@@ -291,6 +292,7 @@ export async function reconcileInterfaceConsent(dataDir: string, sessionId: stri
     !session?.pr
   )
     return;
+  const decision = record.decision;
   if (
     record.authority !== workspaceIdOf(session) ||
     record.projectId !== session.project ||
@@ -305,12 +307,7 @@ export async function reconcileInterfaceConsent(dataDir: string, sessionId: stri
     throw new Error("Interface repository is not allowed");
   const code = new GitHubApp(config.code, record.repository);
   const browser = new GitHubApp(config.browser, record.repository);
-  const identities = [await code.authenticate()];
-  if (record.decision === "approved") {
-    identities.push(await browser.authenticate());
-    if (identities[0]?.actor === identities[1]?.actor)
-      throw new Error("Interface review Apps must be distinct");
-  }
+  const codeIdentity = await code.authenticate();
   const pullPath = `/repos/${record.repository}/pulls/${session.pr.number}`;
   const pull = object(await code.request(pullPath));
   const head = object(pull.head);
@@ -345,83 +342,76 @@ export async function reconcileInterfaceConsent(dataDir: string, sessionId: stri
       boundPr: { number: session.pr.number, headRepository },
     });
   }
-  const comments =
-    record.decision === "approved"
-      ? (
-          await code.history(`/repos/${record.repository}/issues/${session.pr.number}/comments`)
-        ).map(object)
-      : [];
-  const reviews =
-    record.decision === "approved" ? (await code.history(`${pullPath}/reviews`)).map(object) : [];
-  for (const [index, lane] of (record.decision === "approved"
-    ? ["code", "browser"]
-    : []
-  ).entries()) {
-    const actor = identities[index]?.actor;
-    const comment = comments
-      .filter(
-        (row) =>
-          object(row.user).login === actor && typeof row.body === "string" && isStateBody(row.body),
-      )
-      .sort((a, b) => integer(b.id) - integer(a.id))[0];
-    if (!comment || typeof comment.body !== "string")
-      throw new Error("Interface lane attestation missing");
-    const state = readStateBody(comment.body);
-    if (!actor) throw new Error("Interface lane identity missing");
-    const review = effectiveNativeReview(reviews, { login: actor });
+  const pr = session.pr.number;
+  const currentDecision = () => {
+    const current = readInterfaceConsent(dataDir, sessionId);
     if (
-      state.lane !== lane ||
-      state.repo !== record.repository ||
-      state.pr !== session.pr.number ||
-      state.H !== head.sha ||
-      state.B !== base.sha ||
-      state.status !== "APPROVED" ||
-      !state.assessment ||
-      manifestDigest(state.assessment.manifest) !== record.manifestDigest ||
-      baselineDigest(state.assessment.manifest) !== record.baselineDigest ||
-      state.assessment.status !== "required" ||
-      !review ||
-      review.id !== state.reviewId ||
-      review.state !== "APPROVED" ||
-      review.commit_id !== head.sha
+      !current ||
+      current.challenge !== record.challenge ||
+      current.generation !== record.generation ||
+      current.decision !== record.decision
     )
-      throw new Error("Interface current native/semantic attestation mismatch");
-  }
-  const current = readInterfaceConsent(dataDir, sessionId);
-  if (
-    !current ||
-    current.challenge !== record.challenge ||
-    current.generation !== record.generation ||
-    current.decision !== record.decision
-  )
-    throw new Error("Interface consent superseded");
-  const fresh = object(await code.request(pullPath));
-  if (object(fresh.head).sha !== head.sha || object(fresh.base).sha !== base.sha)
-    throw new Error("Interface PR moved");
-  await publishConsentState(
-    code,
-    {
-      version: 1,
-      repo: record.repository,
-      pr: session.pr.number,
-      task: record.authority,
-      branch: record.branch,
-      baseBranch: record.baseBranch,
-      manifestDigest: record.manifestDigest,
-      baselineDigest: record.baselineDigest,
-      challenge: record.challenge,
-      decision: record.decision,
-      generation: record.generation,
-    },
-    record.session,
-  );
-  const settled = readInterfaceConsent(dataDir, sessionId);
-  if (
-    !settled ||
-    settled.challenge !== record.challenge ||
-    settled.generation !== record.generation ||
-    settled.decision !== record.decision
-  )
-    throw new Error("Interface consent superseded during publication");
-  writeInterfaceConsent(dataDir, { ...settled, outbox: "published" });
+      throw new Error("Interface consent superseded");
+    return current;
+  };
+  const qualify =
+    record.decision === "approved"
+      ? async () => {
+          const browserIdentity = await browser.authenticate();
+          if (codeIdentity.actor === browserIdentity.actor)
+            throw new Error("Interface review Apps must be distinct");
+          const scope = {
+            repo: record.repository,
+            pr,
+            H: string(head.sha),
+            B: string(base.sha),
+          };
+          const assessments = await Promise.all([
+            readLaneAssessment(code, codeIdentity, config.receiptRoot, { ...scope, lane: "code" }),
+            readLaneAssessment(browser, browserIdentity, config.receiptRoot, {
+              ...scope,
+              lane: "browser",
+            }),
+          ]);
+          if (
+            assessments.some(
+              (assessment) =>
+                assessment.status !== "required" ||
+                manifestDigest(assessment.manifest) !== record.manifestDigest ||
+                baselineDigest(assessment.manifest) !== record.baselineDigest,
+            )
+          )
+            throw new Error("Interface current native/semantic attestation mismatch");
+          currentDecision();
+        }
+      : undefined;
+  const publish = async () => {
+    currentDecision();
+    const fresh = object(await code.request(pullPath));
+    if (object(fresh.head).sha !== head.sha || object(fresh.base).sha !== base.sha)
+      throw new Error("Interface PR moved");
+    await publishConsentState(
+      code,
+      {
+        version: 1,
+        repo: record.repository,
+        pr,
+        task: record.authority,
+        branch: record.branch,
+        baseBranch: record.baseBranch,
+        manifestDigest: record.manifestDigest,
+        baselineDigest: record.baselineDigest,
+        challenge: record.challenge,
+        decision,
+        generation: record.generation,
+      },
+      record.session,
+      ...(qualify ? ([qualify] as const) : []),
+    );
+    await qualify?.();
+    writeInterfaceConsent(dataDir, { ...currentDecision(), outbox: "published" });
+  };
+  if (qualify)
+    await withConsentAssessmentLocks(config.receiptRoot, { repo: record.repository, pr }, publish);
+  else await publish();
 }

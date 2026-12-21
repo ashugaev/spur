@@ -14,13 +14,16 @@ function recognizesBody(body: string, marker: string): boolean {
 export function isStateBody(body: string): boolean {
   return recognizesBody(body, stateMarker);
 }
+export function isLaneStateV1Body(body: string): boolean {
+  return body.startsWith(stateMarker) || body.includes(`\n\n<!-- ${stateMarker}`);
+}
 export function isConsentBody(body: string): boolean {
   return recognizesBody(body, consentMarker);
 }
 function envelopeBody(
   summary: string,
   marker: string,
-  payload: LaneState | ConsentState,
+  payload: LaneState | LaneAssessmentCorrection | ConsentState,
   session: string,
 ): string {
   const json = JSON.stringify(payload).replace(
@@ -252,7 +255,9 @@ export interface LaneAssessmentCorrection extends HistoricalLaneApproval {
   correctionDigest: string;
 }
 
-function parseAssessmentCorrection(value: unknown): LaneAssessmentCorrection {
+function assessmentCorrectionPayload(
+  value: unknown,
+): Omit<LaneAssessmentCorrection, "correctionDigest"> {
   const data = object(value);
   if (
     data.version !== 2 ||
@@ -267,7 +272,7 @@ function parseAssessmentCorrection(value: unknown): LaneAssessmentCorrection {
       throw new ReviewAppError("invalid-assessment-correction");
     return parsed;
   };
-  const payload: Omit<LaneAssessmentCorrection, "correctionDigest"> = {
+  return {
     version: 2,
     kind: "assessment-correction",
     repo: string(data.repo),
@@ -288,17 +293,48 @@ function parseAssessmentCorrection(value: unknown): LaneAssessmentCorrection {
     oldAssessmentDigest: hash(data.oldAssessmentDigest, 64),
     assessment: parseAssessment(data.assessment),
   };
-  const correctionDigest = hash(data.correctionDigest, 64);
+}
+
+function assessmentCorrectionDigest(
+  payload: Omit<LaneAssessmentCorrection, "correctionDigest">,
+): string {
+  return digest(["Spur review assessment correction v2", payload]);
+}
+
+function parseAssessmentCorrection(value: unknown): LaneAssessmentCorrection {
+  const data = object(value);
+  const payload = assessmentCorrectionPayload(data);
+  const correctionDigest = string(data.correctionDigest);
   const parsed = { ...payload, correctionDigest };
   if (
     Object.keys(data).length !== Object.keys(parsed).length ||
     Object.keys(data).some((key) => !Object.hasOwn(parsed, key)) ||
     payload.assessment.status !== "required" ||
     payload.assessment.manifest.repository !== payload.repo ||
-    correctionDigest !== digest(["Spur review assessment correction v2", payload])
+    correctionDigest !== assessmentCorrectionDigest(payload)
   )
     throw new ReviewAppError("invalid-assessment-correction");
   return parsed;
+}
+
+export function assessmentCorrectionBody(
+  correction: Omit<LaneAssessmentCorrection, "version" | "kind" | "correctionDigest">,
+): string {
+  const payload = assessmentCorrectionPayload({
+    ...correction,
+    version: 2,
+    kind: "assessment-correction",
+  });
+  const value = parseAssessmentCorrection({
+    ...payload,
+    correctionDigest: assessmentCorrectionDigest(payload),
+  });
+  return envelopeBody(
+    `${value.lane === "code" ? "Code" : "Browser"} interface assessment corrected.`,
+    assessmentCorrectionMarker,
+    value,
+    value.session,
+  );
 }
 
 export function readAssessmentCorrectionBody(body: string): LaneAssessmentCorrection {
@@ -425,7 +461,7 @@ export function resolveLaneAssessment(
     if (row.appId !== binding.appId && row.actor !== binding.actor) continue;
     if (row.appId !== binding.appId || row.actor !== binding.actor)
       throw new ReviewAppError("lane-assessment-author-mismatch");
-    const legacy = row.body.startsWith(stateMarker) || row.body.includes(`\n\n<!-- ${stateMarker}`);
+    const legacy = isLaneStateV1Body(row.body);
     const state = legacy ? readStateBody(row.body) : readAssessmentCorrectionBody(row.body);
     if (!inScope(state)) throw new ReviewAppError("lane-assessment-scope-mismatch");
     if (state.version === 1) {
@@ -557,6 +593,12 @@ export async function publishLaneState(app: GitHubApp, state: LaneState): Promis
         typeof row.body === "string" &&
         isStateBody(row.body),
     )
+    .filter(({ body }) => {
+      const text = string(body);
+      if (isLaneStateV1Body(text)) return true;
+      readAssessmentCorrectionBody(text);
+      return false;
+    })
     .sort((a, b) => integer(b.id) - integer(a.id))[0];
   if (latest && exact(latest)) return;
   const result = object(await app.request(path, "POST", { body }));
@@ -646,6 +688,7 @@ export async function publishConsentState(
   app: GitHubApp,
   value: ConsentState,
   session = value.task,
+  qualify?: () => Promise<void>,
 ): Promise<void> {
   const state = parseConsentState(value);
   const body = consentBody(state, session);
@@ -686,6 +729,7 @@ export async function publishConsentState(
   if (current && current.generation > state.generation)
     throw new ReviewAppError("consent-superseded");
   const previous = history.sort((a, b) => integer(b.row.id) - integer(a.row.id))[0]?.row;
+  await qualify?.();
   if (previous && exact(previous)) return;
   const result = object(await app.request(path, "POST", { body }));
   const readback = await app.request(`/repos/${state.repo}/issues/comments/${integer(result.id)}`);

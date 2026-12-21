@@ -13,6 +13,7 @@ dist/build-identity.js
 dist/daemon-contracts.js
 dist/review-app-cli.js
 dist/review-app.js
+dist/review-assessment.js
 dist/review-interface.js
 dist/review-state.js
 dist/github-app.js

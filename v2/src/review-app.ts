@@ -15,6 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Command } from "commander";
 import { digest, parseAssessment, type InterfaceAssessment } from "./review-interface.js";
+import { appendLaneAssessment } from "./review-assessment.js";
 import { parseFeedback, publishLaneState, type ReviewFeedback } from "./review-state.js";
 import {
   GitHubApp,
@@ -201,6 +202,10 @@ export function parseRequest(value: unknown): Request {
     coverage,
     rows,
   };
+}
+
+function reviewInputDigest(request: Request, receipt: string, appId: number): string {
+  return digest({ ...request, receipt, appId });
 }
 
 function recognizeLegacy(raw: Buffer, request: Attempt): { session: string; attempts: string[] } {
@@ -530,6 +535,29 @@ function client(config: Config, repo: string, lane: Lane, transport?: typeof fet
   return new GitHubApp(config[lane], repo, transport);
 }
 
+export async function assessReview(
+  config: Config,
+  input: unknown,
+  session: string | undefined,
+  transport?: typeof fetch,
+) {
+  const data = object(input);
+  const request = { ...parseAttempt(input), assessment: parseAssessment(data.assessment) };
+  if (session !== request.session) throw new ReviewAppError("session-mismatch");
+  const original = parseRequest(data.original);
+  if (original.verdict !== "APPROVED") throw new ReviewAppError("assessment-receipt-mismatch");
+  const app = client(config, request.repo, request.lane, transport);
+  const identity = await app.authenticate();
+  return appendLaneAssessment(app, identity, config.receiptRoot, {
+    ...request,
+    original: {
+      nativeBody: nativeReviewBody(original, original.session),
+      assessmentDigest: digest(original.assessment),
+      inputDigest: (canonical) => reviewInputDigest(original, canonical, identity.appId),
+    },
+  });
+}
+
 export async function appStatus(config: Config, repo: string, transport?: typeof fetch) {
   repository(repo);
   const results = [];
@@ -848,11 +876,7 @@ async function transitionReview(
     reason: "",
     inputDigest:
       action === "publish" && "body" in request
-        ? createHash("sha256")
-            .update(
-              JSON.stringify({ ...request, receipt: canonical, appId: config[request.lane].appId }),
-            )
-            .digest("hex")
+        ? reviewInputDigest(request, canonical, config[request.lane].appId)
         : null,
     appId: config[request.lane].appId,
     reviewBlocked: false,
@@ -1384,5 +1408,20 @@ export function registerReviewApp(program: Command): void {
       );
       process.stdout.write(`${JSON.stringify(result)}\n`);
       if (result.status === "BLOCKED") process.exitCode = 1;
+    });
+  command
+    .command("assess")
+    .description("Append a corrected interface assessment to a pinned native approval.")
+    .requiredOption("--app-config <file>")
+    .requiredOption("--request <file>")
+    .option("--json")
+    .action(async (options: { appConfig: string; request: string }) => {
+      const result = await assessReview(
+        parseConfig(await readJson(options.appConfig)),
+        await readJson(options.request),
+        process.env["SPUR_SESSION"],
+      );
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      if (result.status === "UNKNOWN") process.exitCode = 1;
     });
 }

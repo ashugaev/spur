@@ -25,6 +25,7 @@ INTERFACES
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>" [--multi] [--option <label[=value]> [--option-desc <text>]]... [--image <path>]...`; put every open question in one request (repeat --question; flags bind to the preceding --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Add `--request-interface-approval <manifest-file>` for interface consent; policy prerequisite: docs/configuration.md. Web UI, `spur answer` or Telegram answers through one route, no source required; all answers arrive as one user message after the last. Contract: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
+  Correct a review assessment with `spur review-app assess`. Contract in docs/commands.md.
   Automatic reminder limits: `docs/configuration.md#automatic-reminders`.
   Trigger auto-close policy and deprecated config alias: `docs/configuration.md#field-reference`.
   Edit, pause or resume scheduled jobs through footer Cron or MCP; docs/configuration.md, docs/daemon-api.md.
