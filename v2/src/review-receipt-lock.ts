@@ -9,11 +9,12 @@ import {
   openSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   statfsSync,
-  statSync,
   unlinkSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -24,7 +25,9 @@ function hasCode(error: unknown, code: string): boolean {
 }
 
 const procFs = 0x9fa0;
+const sysFs = 0x62656572;
 const bootIdPath = "/proc/sys/kernel/random/boot_id";
+const mountInfoPath = "/proc/self/mountinfo";
 // Initial namespace inode numbers from Linux uapi/linux/nsfs.h.
 const initialNamespaces = "pid:[4026531836]:net:[4026531833]";
 const localFileSystems = new Set([0xef53, 0x58465342, 0x9123683e]); // ext, XFS, Btrfs
@@ -34,9 +37,49 @@ interface RecoveryScope {
   scope: string;
   boot: string;
   host: string | null;
+  device: bigint | null;
 }
 
-function hostProof(directory: string, namespaces: string): string | null {
+function mountedBlockDevice(fd: number, device: bigint): string | null {
+  const fdInfo = `/proc/self/fdinfo/${fd}`;
+  if (statfsSync(fdInfo).type !== procFs || statfsSync(mountInfoPath).type !== procFs) return null;
+  const mountId = readFileSync(fdInfo, "utf8").match(/^mnt_id:[ \t]+(\d+)$/m)?.[1];
+  if (!mountId) return null;
+  const mounts = readFileSync(mountInfoPath, "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith(`${mountId} `));
+  if (mounts.length !== 1) return null;
+  const [mount, filesystem] = mounts[0]?.split(" - ") ?? [];
+  const [type, , options] = filesystem?.split(" ") ?? [];
+  // Btrfs and stacked devices cannot establish single-disk custody here.
+  if (!type || !["ext2", "ext3", "ext4", "xfs"].includes(type) || !options) return null;
+  if (/(?:^|,)(?:journal_dev|journal_path|logdev|rtdev)=/.test(options)) return null;
+  // Linux dev_t encoding (gnu_dev_major and gnu_dev_minor).
+  const major = ((device >> 8n) & 0xfffn) | ((device >> 32n) & ~0xfffn);
+  const minor = (device & 0xffn) | ((device >> 12n) & 0xffffff00n);
+  const number = `${major}:${minor}`;
+  return mount?.split(" ")[2] === number ? number : null;
+}
+
+function attachedDisk(device: string | null): { path: string; transport: "ata" | "nvme" } | null {
+  if (!device) return null;
+  const blockPath = `/sys/dev/block/${device}`;
+  if (statfsSync(blockPath).type !== sysFs) return null;
+  const path = realpathSync(blockPath);
+  if (readFileSync(join(path, "dev"), "utf8").trim() !== device) return null;
+  const ata = path.match(
+    /^(\/sys\/devices\/pci[\da-f]{4}:[\da-f]{2}(?:\/[\da-f]{4}:[\da-f]{2}:[\da-f]{2}\.[0-7])+\/ata\d+\/host\d+\/target\d+:\d+:\d+\/\d+:\d+:\d+:\d+\/block\/(sd[a-z]+))(?:\/\2[1-9]\d*)?$/,
+  );
+  if (ata?.[1]) return { path: ata[1], transport: "ata" };
+  const nvme = path.match(
+    /^(\/sys\/devices\/pci[\da-f]{4}:[\da-f]{2}(?:\/[\da-f]{4}:[\da-f]{2}:[\da-f]{2}\.[0-7])+\/nvme\/nvme\d+\/(nvme\d+n\d+))(?:\/\2p[1-9]\d*)?$/,
+  );
+  if (nvme?.[1] && readFileSync(join(dirname(nvme[1]), "transport"), "utf8").trim() === "pcie")
+    return { path: nvme[1], transport: "nvme" };
+  return null;
+}
+
+function hostProof(directory: string, namespaces: string): { host: string; device: bigint } | null {
   if (namespaces !== initialNamespaces) return null;
   try {
     const fd = openSync(
@@ -45,20 +88,35 @@ function hostProof(directory: string, namespaces: string): string | null {
     );
     try {
       const stat = fstatSync(fd, { bigint: true });
-      // Establish a local OS-volume receipt. Shared or unrecognized mounts
-      // cannot prove that a matching machine ID has exclusive ownership.
-      if (
-        !stat.isFile() ||
-        stat.uid !== 0n ||
-        (stat.mode & 0o022n) !== 0n ||
-        stat.size > 128n ||
-        stat.dev !== statSync(directory, { bigint: true }).dev ||
-        !localFileSystems.has(statfsSync(directory).type)
-      )
+      if (!stat.isFile() || stat.uid !== 0n || (stat.mode & 0o022n) !== 0n || stat.size > 128n)
         return null;
       const id = readFileSync(fd, "utf8").trim();
       if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id)) return null;
-      return createHash("sha256").update(`Spur receipt host\0${id}:${stat.ino}`).digest("hex");
+      const receiptFd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+      try {
+        const { dev: device } = fstatSync(receiptFd, { bigint: true });
+        if (!localFileSystems.has(statfsSync(`/proc/self/fd/${receiptFd}`).type)) return null;
+        // Qualify both devices on separate volumes. Neither the filesystem
+        // name nor a /dev mount source establishes local custody.
+        if (stat.dev !== device) {
+          const osDisk = attachedDisk(mountedBlockDevice(fd, stat.dev));
+          const receiptDisk = attachedDisk(mountedBlockDevice(receiptFd, device));
+          // PCIe NVMe may be a shared cloud volume. Extend its OS-volume
+          // custody to partitions on that same disk only.
+          if (
+            !osDisk ||
+            !receiptDisk ||
+            (receiptDisk.transport === "nvme" && receiptDisk.path !== osDisk.path)
+          )
+            return null;
+        }
+        return {
+          host: createHash("sha256").update(`Spur receipt host\0${id}:${stat.ino}`).digest("hex"),
+          device,
+        };
+      } finally {
+        closeSync(receiptFd);
+      }
     } finally {
       closeSync(fd);
     }
@@ -76,7 +134,13 @@ function recoveryScope(directory: string): RecoveryScope | null {
     const namespaces = [readlinkSync("/proc/self/ns/pid"), readlinkSync("/proc/self/ns/net")].join(
       ":",
     );
-    return { scope: `${boot}:${namespaces}`, boot, host: hostProof(directory, namespaces) };
+    const proof = hostProof(directory, namespaces);
+    return {
+      scope: `${boot}:${namespaces}`,
+      boot,
+      host: proof?.host ?? null,
+      device: proof?.device ?? null,
+    };
   } catch {
     return null;
   }
@@ -136,6 +200,7 @@ async function reconcileInterruptedLock(file: string, scope: RecoveryScope | nul
     const pastBoot =
       owner.version === 2 &&
       scope.host !== null &&
+      scope.device === held.dev &&
       owner.host === scope.host &&
       bootIdPattern.test(ownerBoot) &&
       owner.scope === `${ownerBoot}:${initialNamespaces}` &&
@@ -171,17 +236,23 @@ export async function acquireReviewReceiptLock(file: string): Promise<() => void
   const stage = mkdtempSync(join(directory, ".review-lock-"));
   const record = join(stage, "owner");
   try {
-    writeFileSync(
-      record,
-      JSON.stringify({
-        version: 2,
-        pid: process.pid,
-        scope: scope?.scope ?? null,
-        host: scope?.host ?? null,
-      }),
-      { mode: 0o600, flag: "wx", flush: true },
-    );
-    const owned = lstatSync(record, { bigint: true });
+    const fd = openSync(record, "wx", 0o600);
+    let owned: BigIntStats;
+    try {
+      owned = fstatSync(fd, { bigint: true });
+      writeFileSync(
+        fd,
+        JSON.stringify({
+          version: 2,
+          pid: process.pid,
+          scope: scope?.scope ?? null,
+          host: scope?.device === owned.dev ? scope.host : null,
+        }),
+        { flush: true },
+      );
+    } finally {
+      closeSync(fd);
+    }
     try {
       linkSync(record, file);
     } catch (error) {
