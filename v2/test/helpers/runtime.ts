@@ -362,7 +362,11 @@ jsonl_append() {
   fi
 }`
       : agentName === "codex"
-        ? `if [[ "\${1:-}" == "exec" ]]; then
+        ? `# Codex takes the preflight approval policy before the exec subcommand.
+if [[ "\${1:-}" == "--ask-for-approval" && "\${2:-}" == "never" && "\${3:-}" == "exec" ]]; then
+  shift 2
+fi
+if [[ "\${1:-}" == "exec" ]]; then
   output_file=""
   args=("$@")
   for ((index = 0; index < \${#args[@]}; index++)); do

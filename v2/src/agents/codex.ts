@@ -666,21 +666,72 @@ function appendCodexModel(command: string, model: string | undefined): string {
 // Placed before user codexArgs so a user `-c notice.hide_rate_limit_model_nudge=...` wins.
 const CODEX_HIDE_RATE_LIMIT_MODEL_NUDGE = `-c ${shellEscape("notice.hide_rate_limit_model_nudge=true")}`;
 
-function codexLaunchFlags(restrictWrites?: boolean): string {
-  if (restrictWrites) {
-    return `--enable hooks --sandbox read-only --ask-for-approval never --dangerously-bypass-hook-trust ${CODEX_HIDE_RATE_LIMIT_MODEL_NUDGE}`;
+// Keep raw model/provider overrides separate from command and permission selection.
+const CODEX_SANDBOXED_CONFIG_KEY =
+  /^(?:model|model_provider|model_reasoning_effort|service_tier|notice\.hide_rate_limit_model_nudge|model_providers\.[\w-]+\.(?:name|base_url|env_key|wire_api|requires_openai_auth|supports_websockets))$/u;
+const CODEX_INTERACTIVE_ONLY_ARGS = new Set(["--search", "--no-alt-screen"]);
+
+function validateSandboxedCodexArgs(args: readonly string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg === "--oss" || CODEX_INTERACTIVE_ONLY_ARGS.has(arg)) continue;
+
+    const [flag, inline] =
+      arg.startsWith("-c") && arg !== "-c"
+        ? ["-c", arg.slice(2).replace(/^=/u, "")]
+        : arg.split(/=(.*)/su, 2);
+    if (flag === "-c" || flag === "--config") {
+      const value = inline ?? args[++i];
+      const separator = value?.indexOf("=") ?? -1;
+      if (
+        value !== undefined &&
+        separator > 0 &&
+        CODEX_SANDBOXED_CONFIG_KEY.test(value.slice(0, separator).trim())
+      ) {
+        continue;
+      }
+    } else if (flag === "--enable" || flag === "--disable") {
+      if ((inline ?? args[++i]) === "fast_mode") continue;
+    } else if (flag === "--local-provider") {
+      const provider = inline ?? args[++i];
+      if (provider === "lmstudio" || provider === "ollama") continue;
+    }
+    throw new Error("codexArgs contains an unsupported override for sandboxed Codex");
   }
-  return `--enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${CODEX_HIDE_RATE_LIMIT_MODEL_NUDGE}`;
+}
+
+export function codexPreflightArgs(args: readonly string[]): string[] {
+  validateSandboxedCodexArgs(args);
+  return args.filter((arg) => !CODEX_INTERACTIVE_ONLY_ARGS.has(arg));
+}
+
+interface CodexPermissionOptions {
+  codexAllowFullAccess?: boolean;
+  codexArgs?: string[];
+  restrictWrites?: boolean;
+}
+
+export const CODEX_SANDBOX_CONFIG = [
+  "sandbox_workspace_write.network_access=false",
+  "sandbox_workspace_write.writable_roots=[]",
+] as const;
+
+function codexLaunchFlags(options?: CodexPermissionOptions): string {
+  if (options?.codexAllowFullAccess === true && !options.restrictWrites) {
+    return `--enable hooks --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${CODEX_HIDE_RATE_LIMIT_MODEL_NUDGE}`;
+  }
+  validateSandboxedCodexArgs(options?.codexArgs ?? []);
+  const mode = options?.restrictWrites ? "read-only" : "workspace-write";
+  const overrides = CODEX_SANDBOX_CONFIG.map((entry) => `-c ${shellEscape(entry)}`).join(" ");
+  return `--enable hooks --sandbox ${mode} --ask-for-approval never ${overrides} ${CODEX_HIDE_RATE_LIMIT_MODEL_NUDGE}`;
 }
 
 export function buildCodexPlan(
   prompt: string,
-  options?: {
+  options?: CodexPermissionOptions & {
     codexHomePath?: string;
-    codexArgs?: string[];
     reasoningEffort?: ProviderReasoningEffort;
     startupImagePaths?: string[];
-    restrictWrites?: boolean;
     model?: string;
   },
 ): AgentLaunchPlan {
@@ -688,10 +739,7 @@ export function buildCodexPlan(
     appendCodexImages(
       appendCodexModel(
         appendCodexReasoningEffort(
-          appendCodexArgs(
-            `${codexCommand()} ${codexLaunchFlags(options?.restrictWrites)}`,
-            options?.codexArgs,
-          ),
+          appendCodexArgs(`${codexCommand()} ${codexLaunchFlags(options)}`, options?.codexArgs),
           options?.reasoningEffort,
         ),
         options?.model,
@@ -717,12 +765,10 @@ export function buildCodexPlan(
 export function buildCodexResumePlan(
   threadId: string,
   binary = codexCommand(),
-  options?: {
+  options?: CodexPermissionOptions & {
     codexHomePath?: string;
-    codexArgs?: string[];
     reasoningEffort?: ProviderReasoningEffort;
     model?: string;
-    restrictWrites?: boolean;
   },
 ): AgentResumePlan {
   return {
@@ -730,7 +776,7 @@ export function buildCodexResumePlan(
       appendCodexModel(
         appendCodexReasoningEffort(
           appendCodexArgs(
-            `${shellEscape(binary)} resume ${codexLaunchFlags(options?.restrictWrites)} ${shellEscape(threadId)}`,
+            `${shellEscape(binary)} resume ${codexLaunchFlags(options)} ${shellEscape(threadId)}`,
             options?.codexArgs,
           ),
           options?.reasoningEffort,
@@ -746,11 +792,9 @@ export function buildCodexResumePlan(
 export async function buildCodexRestorePlan(
   worktreePath: string,
   prompt: string,
-  options?: {
+  options?: CodexPermissionOptions & {
     codexHomePath?: string;
-    codexArgs?: string[];
     reasoningEffort?: ProviderReasoningEffort;
-    restrictWrites?: boolean;
   },
 ): Promise<AgentLaunchPlan | null> {
   const sessionRootDir = options?.codexHomePath

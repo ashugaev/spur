@@ -1968,6 +1968,10 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
     asOptionalBoolean(raw["restoreAfterReboot"], `${label}.restoreAfterReboot`) ?? false;
   const symlinks = asOptionalStringArray(raw["symlinks"], `${label}.symlinks`) ?? [];
   const codexArgs = asOptionalStringArray(raw["codexArgs"], `${label}.codexArgs`);
+  const codexAllowFullAccess = asOptionalBoolean(
+    raw["codexAllowFullAccess"],
+    `${label}.codexAllowFullAccess`,
+  );
   const reasoningEffort = parseProjectReasoningEffort(projectId, raw["reasoningEffort"]);
   const spawn = parseProjectSpawn(projectId, raw["spawn"]);
   const preflight = parseProjectPreflight(projectId, raw["preflight"]);
@@ -2101,6 +2105,7 @@ function parseProject(configDir: string, projectId: string, value: unknown): Pro
     restoreAfterReboot,
     symlinks,
     ...(codexArgs !== undefined ? { codexArgs } : {}),
+    ...(codexAllowFullAccess !== undefined ? { codexAllowFullAccess } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(spawn !== undefined ? { spawn } : {}),
     ...(preflight !== undefined ? { preflight } : {}),

@@ -7,8 +7,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { claudeCommand } from "./agents/claude.js";
 import {
+  CODEX_SANDBOX_CONFIG,
   buildEphemeralCodexConfig,
   codexCommand,
+  codexPreflightArgs,
   copyCodexAgentDefinitions,
   linkCodexAuth,
 } from "./agents/codex.js";
@@ -511,6 +513,7 @@ async function runCodexPreflight(
   cwd: string,
   codexArgs: string[] | undefined,
 ): Promise<SpawnPreflightResult> {
+  const modelArgs = codexPreflightArgs(codexArgs ?? []);
   const tempDir = await mkdtemp(join(resolveTempDir(), "spur-preflight-"));
   const outputPath = join(tempDir, "output.txt");
   const codexHomePath = join(tempDir, "codex-home");
@@ -528,6 +531,8 @@ async function runCodexPreflight(
         "codex",
         codexCommand(),
         [
+          "--ask-for-approval",
+          "never",
           "exec",
           "--ephemeral",
           "--json",
@@ -537,8 +542,10 @@ async function runCodexPreflight(
           "apps",
           "--disable",
           "plugins",
-          "--dangerously-bypass-approvals-and-sandbox",
-          ...(codexArgs ?? []),
+          "--sandbox",
+          "read-only",
+          ...CODEX_SANDBOX_CONFIG.flatMap((entry) => ["-c", entry]),
+          ...modelArgs,
           "--output-last-message",
           outputPath,
           prompt,

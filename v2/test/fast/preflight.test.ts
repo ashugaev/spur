@@ -420,11 +420,15 @@ describe("runSpawnPreflight", () => {
         "apps",
         "--disable",
         "plugins",
-        "--dangerously-bypass-approvals-and-sandbox",
+        "--ask-for-approval",
+        "never",
+        "--sandbox",
+        "read-only",
         "--output-last-message",
       ]),
     );
     expect(args).not.toContain("--permission-mode");
+    expect(args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
     expect(args).not.toContain("plan");
     expect(args).not.toContain("--dangerously-bypass-hook-trust");
     expect((args as string[]).at(-1)).toContain("Fix runtime regression from INT-42");
@@ -463,7 +467,7 @@ describe("runSpawnPreflight", () => {
     });
   });
 
-  it("appends configured codex args to codex preflight", async () => {
+  it("uses configured model arguments and omits interactive arguments in Codex preflight", async () => {
     mockExecFileAsync.mockImplementationOnce(
       async (
         _command: string,
@@ -480,7 +484,14 @@ describe("runSpawnPreflight", () => {
       projectId: "api",
       project: {
         ...PROJECT,
-        codexArgs: ["-c", 'model_reasoning_effort="high"', "--enable", "fast_mode"],
+        codexArgs: [
+          "-c",
+          'model_reasoning_effort="high"',
+          "--enable",
+          "fast_mode",
+          "--search",
+          "--no-alt-screen",
+        ],
       },
       baseBranch: "main",
       worktree: true,
@@ -491,6 +502,8 @@ describe("runSpawnPreflight", () => {
     expect(args).toEqual(
       expect.arrayContaining(["-c", 'model_reasoning_effort="high"', "--enable", "fast_mode"]),
     );
+    expect(args).not.toContain("--search");
+    expect(args).not.toContain("--no-alt-screen");
   });
 
   it("writes ephemeral codex config with trusted project for cwd", async () => {

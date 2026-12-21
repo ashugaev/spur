@@ -934,6 +934,7 @@ export interface ProjectConfig {
   restoreAfterReboot: boolean;
   symlinks: string[];
   codexArgs?: string[];
+  codexAllowFullAccess?: boolean;
   reasoningEffort?: AgentReasoningEffortConfig;
   spawn?: ProjectSpawnConfig;
   preflight?: ProjectPreflightConfig;

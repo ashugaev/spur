@@ -2717,6 +2717,7 @@ function withAgentModeOptions(
     cursorConfigDir?: string;
     opencodeConfigContent?: string;
     codexArgs?: string[];
+    codexAllowFullAccess?: boolean;
     reasoningEffort?: ProviderReasoningEffort;
     reasoningVariantNames?: string[];
     model?: string;
@@ -2728,6 +2729,7 @@ function withAgentModeOptions(
   cursorConfigDir?: string;
   opencodeConfigContent?: string;
   codexArgs?: string[];
+  codexAllowFullAccess?: boolean;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];
   model?: string;
@@ -2810,7 +2812,7 @@ async function probeAgentProcess(
 }
 
 function withProjectAgentOptions(
-  project: Pick<ProjectConfig, "codexArgs">,
+  project: Pick<ProjectConfig, "codexArgs" | "codexAllowFullAccess">,
   options: {
     claudeSettingsPath?: string;
     claudeMcpConfigPath?: string;
@@ -2828,6 +2830,7 @@ function withProjectAgentOptions(
   cursorConfigDir?: string;
   opencodeConfigContent?: string;
   codexArgs?: string[];
+  codexAllowFullAccess?: boolean;
   reasoningEffort?: ProviderReasoningEffort;
   reasoningVariantNames?: string[];
   model?: string;
@@ -2835,6 +2838,7 @@ function withProjectAgentOptions(
   return {
     ...options,
     ...(project.codexArgs ? { codexArgs: project.codexArgs } : {}),
+    ...(project.codexAllowFullAccess === true ? { codexAllowFullAccess: true } : {}),
   };
 }
 
@@ -3839,6 +3843,7 @@ async function waitForRestorePlan(
     codexHomePath?: string;
     cursorConfigDir?: string;
     codexArgs?: string[];
+    codexAllowFullAccess?: boolean;
     planMode?: boolean;
     restrictWrites?: boolean;
   },
