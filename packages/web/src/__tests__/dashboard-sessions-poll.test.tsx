@@ -352,10 +352,12 @@ describe("Dashboard sessions poll", () => {
     const fallback = fetch.getMockImplementation()!;
     const url = "https://jira.example.com/browse/WEB-1";
     let assigned = false;
+    let backlogUnavailable = false;
     let backlogReads = 0;
     fetch.mockImplementation((input, init) => {
       if (input === "/api/backlog?project=api") {
-        if (++backlogReads > 1) return Promise.resolve(new Response("{}", { status: 503 }));
+        backlogReads++;
+        if (backlogUnavailable) return Promise.resolve(new Response("{}", { status: 503 }));
         return Promise.resolve(
           Response.json([
             {
@@ -388,13 +390,158 @@ describe("Dashboard sessions poll", () => {
     const view = mount();
     await advance(50);
     expect(screen.getByText("Available task")).toBeInTheDocument();
+    const initialBacklogReads = backlogReads;
     assigned = true;
+    backlogUnavailable = true;
     await advance(BASE_MS + 100);
-    expect(backlogReads).toBe(1);
+    expect(backlogReads).toBe(initialBacklogReads);
     expect(screen.queryByText("Available task")).not.toBeInTheDocument();
     await advance(2 * BASE_MS + 100);
-    expect(backlogReads).toBeGreaterThan(1);
+    expect(backlogReads).toBeGreaterThan(initialBacklogReads);
     expect(screen.queryByText("Available task")).not.toBeInTheDocument();
+    view.unmount();
+  });
+
+  it.each([false, true])("holds Take for a new prompt-only owner (search: %s)", async (search) => {
+    window.history.replaceState(null, "", "/?project=api");
+    localStorage.setItem("spur:backlog-expanded", "1");
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const task = {
+      provider: "jira",
+      projectId: "api",
+      backlogId: "test",
+      externalId: "1",
+      key: "WEB-1",
+      title: "Prompt-only task",
+      url: "https://jira.example.com/browse/WEB-1",
+      position: 0,
+    };
+    const other = {
+      ...task,
+      externalId: "2",
+      key: "WEB-2",
+      title: "Unassigned task",
+      url: "https://jira.example.com/browse/WEB-2",
+    };
+    const owner = {
+      ...session("external-owner", "running"),
+      state: "working" as const,
+      prompt: "A clipped summary with no tracker URL…",
+      runtimeAlive: true,
+    };
+    let assigned = false;
+    let holdingPages = true;
+    let recovered = false;
+    let backlogReads = 0;
+    let finishPages!: (response: Response) => void;
+    const continuation = new Promise<Response>((resolve) => {
+      finishPages = resolve;
+    });
+    let failRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>((resolve) => {
+      failRefresh = resolve;
+    });
+    fetch.mockImplementation((input, init) => {
+      if (input === "/api/sessions?limit=100&project=api")
+        return Promise.resolve(
+          sessionsPage(assigned ? [owner] : [], assigned && holdingPages ? "tail" : null),
+        );
+      if (input === "/api/sessions?limit=100&project=api&cursor=tail") return continuation;
+      if (input === "/api/sessions?limit=100&project=api&search=api")
+        return holdingPages ? continuation : Promise.resolve(sessionsPage([owner]));
+      if (input === "/api/backlog?project=api") {
+        backlogReads++;
+        if (!assigned) return Promise.resolve(Response.json([task]));
+        if (recovered) return Promise.resolve(Response.json([other]));
+        return refresh.then((response) => response.clone());
+      }
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(50);
+    expect(screen.getByRole("button", { name: "Take task" })).toBeEnabled();
+    const initialBacklogReads = backlogReads;
+
+    assigned = true;
+    await advance(BASE_MS + 100);
+    expect(screen.queryByRole("link", { name: "external-owner" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Take task" })).toBeDisabled();
+    expect(backlogReads).toBe(initialBacklogReads);
+
+    if (search) {
+      fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "api" } });
+      await advance(220);
+      await advance(40);
+      expect(screen.getByRole("button", { name: "Take task" })).toBeDisabled();
+      expect(backlogReads).toBe(initialBacklogReads);
+    }
+    holdingPages = false;
+    finishPages(sessionsPage(search ? [owner] : []));
+    await advance(40);
+    expect(screen.getByRole("link", { name: "external-owner" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Take task" })).toBeDisabled();
+    expect(backlogReads).toBe(initialBacklogReads + 1);
+    await advance(BASE_MS);
+    expect(backlogReads).toBe(initialBacklogReads + 1);
+
+    failRefresh(new Response("{}", { status: 503 }));
+    await advance(40);
+    expect(screen.getByText("Failed to load Spur backlog. Retrying automatically.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Take task" })).not.toBeInTheDocument();
+    recovered = true;
+    await advance(15_100);
+    expect(screen.queryByText("Prompt-only task")).not.toBeInTheDocument();
+    expect(screen.getByText("Unassigned task")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Take task" })).toBeEnabled();
+    view.unmount();
+  });
+
+  it("revalidates the backlog after the daemon changes with no observed owners", async () => {
+    window.history.replaceState(null, "", "/?project=api");
+    localStorage.setItem("spur:backlog-expanded", "1");
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    let instanceId = "epoch-one";
+    let finishRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>((resolve) => {
+      finishRefresh = resolve;
+    });
+    fetch.mockImplementation((input, init) => {
+      if (input === "/api/sessions?limit=100&project=api")
+        return Promise.resolve(
+          Response.json({ sessions: [], nextCursor: null, lifecycleInstanceId: instanceId }),
+        );
+      if (input === "/api/backlog?project=api")
+        return instanceId === "epoch-two"
+          ? refresh
+          : Promise.resolve(
+              Response.json([
+                {
+                  provider: "jira",
+                  projectId: "api",
+                  backlogId: "test",
+                  externalId: "1",
+                  key: "WEB-1",
+                  title: "Old daemon task",
+                  url: "https://jira.example.com/browse/WEB-1",
+                  position: 0,
+                },
+              ]),
+            );
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(50);
+    expect(screen.getByRole("button", { name: "Take task" })).toBeEnabled();
+    instanceId = "epoch-two";
+    await advance(BASE_MS + 100);
+    expect(screen.getByRole("button", { name: "Take task" })).toBeDisabled();
+    finishRefresh(Response.json([]));
+    await advance(40);
+    expect(screen.queryByText("Old daemon task")).not.toBeInTheDocument();
     view.unmount();
   });
 

@@ -69,7 +69,7 @@ import {
 } from "@/lib/spawn-draft";
 import { readSpawnBatchConflict } from "@/lib/spawn-batch-conflict";
 import { useResolvedSpawnDefaults } from "@/lib/spawn-defaults";
-import { isBacklogItemActivelyWorked } from "@/lib/backlog-match";
+import { isBacklogItemActivelyWorked, isBacklogOwnerState } from "@/lib/backlog-match";
 import { reconcileSessionMode, sessionModeOptions } from "@/lib/session-modes";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
@@ -131,7 +131,10 @@ const SPAWN_PROMPT_HISTORY_STORAGE_KEY = "spur:input-history:spawn-prompt";
 const SPAWN_DRAFT_SAVE_DELAY_MS = 500;
 const SHEPHERD_PROJECT_ID = "spur-shepherd";
 
-type DashboardSessionsSnapshot = SpurSessionsResponse & { completeHistory?: true };
+type DashboardSessionsSnapshot = SpurSessionsResponse & {
+  completeHistory?: true;
+  activeReadSequence?: number;
+};
 
 function readCollapsedCategories(): Set<AttentionLevel> {
   if (typeof window === "undefined") return new Set();
@@ -290,12 +293,14 @@ async function allocatePreflightBatch(project: string): Promise<string> {
 function BacklogZone({
   items,
   projectNameMap,
+  canTake,
   onTake,
   collapsed,
   onToggle,
 }: {
   items: readonly AvailableBacklogItem[];
   projectNameMap: Map<string, string>;
+  canTake: boolean;
   onTake: (item: AvailableBacklogItem) => void;
   collapsed: boolean;
   onToggle: () => void;
@@ -337,7 +342,7 @@ function BacklogZone({
             </span>
             <RowIconButton
               activeClass="border-[var(--color-border-default)] text-[var(--color-text-secondary)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]"
-              disabled={false}
+              disabled={!canTake}
               label="Take task"
               onClick={() => onTake(item)}
             >
@@ -1365,6 +1370,11 @@ export function Dashboard() {
     [projectId, showHistory, searchForRead],
   );
   const activeSessionsKey = useRef(sessionsQueryKey);
+  const [sessionContinuation, setSessionContinuation] = useState<{
+    projectId: string;
+    instanceId: string;
+    sequence: number;
+  } | null>(null);
   useLayoutEffect(() => {
     activeSessionsKey.current = sessionsQueryKey;
   }, [sessionsQueryKey]);
@@ -1387,6 +1397,7 @@ export function Dashboard() {
     data,
     isPending,
     isPlaceholderData,
+    isFetching: sessionsFetching,
     error: sessionsError,
   } = useQuery<DashboardSessionsSnapshot>({
     queryKey: sessionsQueryKey,
@@ -1400,6 +1411,7 @@ export function Dashboard() {
       const previous = queryClient.getQueryData<DashboardSessionsSnapshot>(sessionsQueryKey);
       let progressive = !showHistory && previous?.nextCursor !== null;
       let observed: SpurSessionView[] = [];
+      let continuationSeen = false;
       const acceptPage = (result: SpurSessionsResponse) => {
         signal.throwIfAborted();
         const consumer = lifecycleRef.current;
@@ -1440,6 +1452,15 @@ export function Dashboard() {
         const result = await readDashboardSessions(projectId, searchForRead, "active", signal, {
           checkHistory: showHistory,
           onPage: (page) => {
+            if (projectId && !showHistory && page.nextCursor && !continuationSeen) {
+              continuationSeen = true;
+              if (activeSessionsKey.current === sessionsQueryKey)
+                setSessionContinuation({
+                  projectId,
+                  instanceId: page.lifecycleInstanceId,
+                  sequence: read.sequence,
+                });
+            }
             if (!showHistory && previous?.lifecycleInstanceId !== page.lifecycleInstanceId)
               progressive = true;
             if (!progressive) return;
@@ -1456,7 +1477,7 @@ export function Dashboard() {
           },
         });
         const active = progressive ? observed : acceptPage(result);
-        if (!showHistory) return { ...result, sessions: active };
+        if (!showHistory) return { ...result, sessions: active, activeReadSequence: read.sequence };
         if (previous && previous.lifecycleInstanceId !== result.lifecycleInstanceId) {
           queryClient.removeQueries({
             queryKey: [...historyScope, previous.lifecycleInstanceId],
@@ -1551,16 +1572,6 @@ export function Dashboard() {
     queryFn: ({ signal }) => readDashboardResource<ProjectInfo>("/api/projects", signal),
     refetchInterval: 15_000,
   });
-  const backlogQuery = useQuery({
-    queryKey: [...BACKLOG_QUERY_KEY, projectId],
-    queryFn: ({ signal }) =>
-      readDashboardResource<AvailableBacklogItem>(
-        `/api/backlog?${new URLSearchParams({ project: projectId })}`,
-        signal,
-      ),
-    enabled: !!projectId,
-    refetchInterval: 15_000,
-  });
   const facetQuery = useQuery({
     queryKey: ["dashboard-project-facets", searchForRead],
     queryFn: ({ signal }) => readDashboardSessions("", searchForRead, "active", signal),
@@ -1589,6 +1600,43 @@ export function Dashboard() {
     () => lifecycleRef.current.project(rawSessions).map((row) => requestAnswers.project(row)),
     [answerVersion, lifecycleVersion, rawSessions],
   );
+  const readingSessionPages = sessionsFetching && !!data?.nextCursor;
+  const backlogOwners = useMemo(
+    () =>
+      readingSessionPages
+        ? null
+        : effectiveRawSessions
+            .filter((row) => row.project === projectId && isBacklogOwnerState(row.state))
+            .map((row) => row.id)
+            .sort(),
+    [effectiveRawSessions, projectId, readingSessionPages],
+  );
+  // A new owner can claim work in its full prompt, beyond the summary preview.
+  // Bind availability to the observed owners and recheck once the pages settle.
+  const backlogQuery = useQuery({
+    queryKey: [...BACKLOG_QUERY_KEY, projectId, lifecycleRef.current.instanceId, backlogOwners],
+    queryFn: ({ signal }) =>
+      readDashboardResource<AvailableBacklogItem>(
+        `/api/backlog?${new URLSearchParams({ project: projectId })}`,
+        signal,
+      ),
+    enabled: !!projectId && !readingSessionPages,
+    staleTime: 0,
+    refetchInterval: 15_000,
+    placeholderData: (previous, query) => (query?.queryKey[1] === projectId ? previous : undefined),
+  });
+  const legacyBacklog = backlogQuery.data === undefined && data?.backlog !== undefined;
+  // Warm traversals retain the last complete snapshot while a continuation is
+  // pending. Its owner set cannot validate Take against a page still in flight.
+  const awaitingOwners =
+    sessionContinuation?.projectId === projectId &&
+    sessionContinuation.instanceId === lifecycleRef.current.instanceId &&
+    (data?.activeReadSequence ?? 0) < sessionContinuation.sequence;
+  const canTakeBacklog =
+    !readingSessionPages &&
+    !awaitingOwners &&
+    (legacyBacklog ||
+      (!backlogQuery.isPlaceholderData && !backlogQuery.isFetching && !backlogQuery.isError));
   const availableBacklog = backlogQuery.data ?? data?.backlog ?? [];
   const projects = projectsQuery.data ?? data?.projects ?? [];
   // Single shared catalog source (react-query key ["tag-catalog"]) so the
@@ -2435,12 +2483,12 @@ export function Dashboard() {
         void queryClient.invalidateQueries({ queryKey: cacheKey, exact: true });
       const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
       if (spawnTrackerUrl) {
-        await queryClient.cancelQueries({ queryKey: backlogKey, exact: true });
-        queryClient.setQueryData<AvailableBacklogItem[]>(backlogKey, (current) =>
+        await queryClient.cancelQueries({ queryKey: backlogKey });
+        queryClient.setQueriesData<AvailableBacklogItem[]>({ queryKey: backlogKey }, (current) =>
           current?.filter((item) => item.url !== spawnTrackerUrl),
         );
       }
-      void queryClient.invalidateQueries({ queryKey: backlogKey, exact: true });
+      void queryClient.invalidateQueries({ queryKey: backlogKey });
       setSpawnPrompt("");
       setSpawnModel(null);
       setSpawnReasoningIntent(initialReasoningIntent(false));
@@ -2727,6 +2775,7 @@ export function Dashboard() {
               : undefined;
           return {
             ...result,
+            activeReadSequence: read.sequence,
             completeHistory: previousHistory?.completeHistory,
             sessions: mergeDashboardRows(
               previousHistory?.sessions.filter(isTerminalSession) ?? [],
@@ -3067,6 +3116,7 @@ export function Dashboard() {
   };
 
   const openBacklogSpawnModal = (item: AvailableBacklogItem) => {
+    if (!canTakeBacklog) return;
     setSpawnPinnedProjectId(null);
     const draft = readSpawnDraft();
     if (draft?.trackerUrl === item.url) {
@@ -3759,6 +3809,7 @@ export function Dashboard() {
                 <BacklogZone
                   items={visibleBacklog}
                   projectNameMap={projectNameMap}
+                  canTake={canTakeBacklog}
                   onTake={openBacklogSpawnModal}
                   collapsed={!backlogExpanded}
                   onToggle={toggleBacklog}
