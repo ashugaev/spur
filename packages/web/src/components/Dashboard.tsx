@@ -1995,7 +1995,13 @@ export function Dashboard() {
 
   const spawnTakeNeedsProject =
     spawnTrackerUrl !== null && (!projectsKnown || !isValidSpawnProject(spawnProjectId));
+  const spawnTakeProjectBound = spawnTrackerUrl !== null && spawnProjectId.trim().length > 0;
   const spawnTargetProjectId = spawnTakeNeedsProject ? "" : spawnProjectId.trim();
+  const spawnProjectPlaceholder = spawnTakeNeedsProject
+    ? spawnTakeProjectBound
+      ? `${spawnProjectId} (${projectsKnown ? "unavailable" : "checking"})`
+      : "Select a project"
+    : undefined;
 
   const resolvePreferredSpawnProjectId = () => {
     const selectedFilterProjectId =
@@ -2136,10 +2142,10 @@ export function Dashboard() {
 
   const syncSpawnProject = (nextProjectId: string) => {
     const normalizedProjectId = nextProjectId.trim();
+    if (spawnTakeProjectBound && normalizedProjectId !== spawnProjectId) return;
     setSpawnPinnedProjectId(null);
     setSpawnProjectId(normalizedProjectId);
     if (normalizedProjectId !== spawnProjectId) {
-      if (!spawnTakeNeedsProject) setSpawnTrackerUrl(null);
       resetSpawnPreflightBatch(normalizedProjectId);
       setSpawnError(null);
     }
@@ -3597,7 +3603,8 @@ export function Dashboard() {
                 kind: "spawn",
                 project: {
                   value: spawnTakeNeedsProject ? "" : spawnProjectId,
-                  requiresSelection: spawnTakeNeedsProject,
+                  disabled: spawnTakeProjectBound,
+                  placeholder: spawnProjectPlaceholder,
                   onChange: (next) => {
                     if (!spawningRef.current) syncSpawnProject(next);
                   },

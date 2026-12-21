@@ -65,7 +65,8 @@ interface ProjectControl {
   value: string;
   onChange: (next: string) => void;
   options: { id: string; label: string }[];
-  requiresSelection?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
 }
 
 export type SpawnModalMode =
@@ -196,13 +197,13 @@ function ModeFields({
           <select
             aria-label="Spawn project"
             className={`flex-1 ${INPUT_CLASS}`}
-            disabled={mode.project.options.length === 0}
+            disabled={mode.project.disabled || mode.project.options.length === 0}
             onChange={(event) => mode.project.onChange(event.target.value)}
             value={mode.project.value}
           >
-            {mode.project.requiresSelection ? (
+            {mode.project.placeholder ? (
               <option disabled value="">
-                Select a project
+                {mode.project.placeholder}
               </option>
             ) : null}
             {mode.project.options.map((project) => (

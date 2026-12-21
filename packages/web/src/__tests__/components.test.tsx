@@ -289,7 +289,7 @@ describe("Dashboard", () => {
   it.each([
     ["keeps the guard and tracker link when editing a direct Take prompt", "available"],
     ["keeps a refused Take draft until the ordinary Spawn Clear action detaches it", "removed"],
-    ["detaches a refused Take when ordinary Spawn changes projects", "project"],
+    ["keeps the Take project locked until Clear enables ordinary project selection", "project"],
     ["preserves a lost-response Take batch through prompt corrections until Clear", "retry"],
     ["reopens an unsubmitted Take in its original project without a saved batch", "unsubmitted"],
   ] as const)("%s", async (_name, result) => {
@@ -408,6 +408,7 @@ describe("Dashboard", () => {
     await waitFor(() => {
       expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
     });
+    expect(screen.getByRole("combobox", { name: "Spawn project" })).toBeDisabled();
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
@@ -477,8 +478,15 @@ describe("Dashboard", () => {
       }
 
       if (result === "project") {
-        fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-          target: { value: "web" },
+        const projectSelect = screen.getByRole("combobox", { name: "Spawn project" });
+        expect(projectSelect).toBeDisabled();
+        fireEvent.change(projectSelect, { target: { value: "web" } });
+        expect(projectSelect).toHaveValue("api");
+        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        expect(projectSelect).toBeEnabled();
+        fireEvent.change(projectSelect, { target: { value: "web" } });
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: originalPrompt },
         });
       } else {
         if (holdPreview)
@@ -518,7 +526,7 @@ describe("Dashboard", () => {
     ["requires a project before submitting an unscoped v3 Take draft", "legacy"],
     ["leaves an unscoped v4 Take draft only after explicit Clear", "clear"],
     ["retains the saved Take batch until its project returns", "return"],
-    ["checks availability in the confirmed project with a fresh batch", "alternate"],
+    ["keeps the original Take when another project is attempted during a catalog gap", "alternate"],
     ["waits for the project catalog before restoring a scoped Take batch", "cold"],
   ] as const)("%s", async (_name, scenario) => {
     const url = "https://jira.example.com/browse/WEB-17";
@@ -597,7 +605,14 @@ describe("Dashboard", () => {
     const select = screen.getByRole("combobox", { name: "Spawn project" });
     if (scenario !== "cold") await screen.findByRole("option", { name: "Web" });
     expect(select).toHaveValue("");
-    expect(screen.getByRole("option", { name: "Select a project" })).toBeDisabled();
+    expect(
+      screen.getByRole("option", {
+        name: scoped
+          ? `api (${scenario === "cold" ? "checking" : "unavailable"})`
+          : "Select a project",
+      }),
+    ).toBeDisabled();
+    if (scoped) expect(select).toBeDisabled();
     expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(prompt);
     expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
     fireEvent.keyDown(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
@@ -610,6 +625,11 @@ describe("Dashboard", () => {
       fetchMock.mock.calls.map(([input]) => (typeof input === "string" ? input : input.url)),
     ).not.toEqual(expect.arrayContaining([expect.stringContaining("/spawn-defaults")]));
 
+    if (scenario === "alternate") {
+      fireEvent.change(select, { target: { value: "web" } });
+      expect(select).toHaveValue("");
+      expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    }
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(readSpawnDraft()).toMatchObject({
       trackerUrl: url,
@@ -630,7 +650,7 @@ describe("Dashboard", () => {
       fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
         target: { value: "Independent work" },
       });
-    } else if (scenario === "return") {
+    } else if (scenario === "return" || scenario === "alternate") {
       projects = [api, web];
       await act(async () => {
         await client.invalidateQueries({ queryKey: ["dashboard-projects"] });
@@ -639,17 +659,25 @@ describe("Dashboard", () => {
       resolveCatalog?.(Response.json([api, web]));
     } else {
       fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
-        target: { value: scenario === "legacy" ? "api" : "web" },
+        target: { value: "api" },
       });
+    }
+    if (scenario !== "clear") {
+      const confirmed = screen.getByRole("combobox", { name: "Spawn project" });
+      await waitFor(() => expect(confirmed).toHaveValue("api"));
+      expect(confirmed).toBeDisabled();
+      if (scenario === "alternate" || scenario === "legacy") {
+        fireEvent.change(confirmed, { target: { value: "web" } });
+        expect(confirmed).toHaveValue("api");
+      }
     }
     await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
     await waitFor(() => expect(submissions).toHaveLength(1));
     expect(submissions[0]).toMatchObject({
-      projectId:
-        scenario === "legacy" || scenario === "return" || scenario === "cold" ? "api" : "web",
+      projectId: scenario === "clear" ? "web" : "api",
       prompt: scenario === "clear" ? "Independent work" : prompt,
-      preflightBatchId: scenario === "return" || scenario === "cold" ? "saved-batch" : "new-batch",
+      preflightBatchId: scoped ? "saved-batch" : "new-batch",
     });
     if (scenario === "clear") {
       expect(submissions[0]).not.toHaveProperty("backlogUrl");
