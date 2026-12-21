@@ -656,7 +656,9 @@ describe("Dashboard", () => {
         await client.invalidateQueries({ queryKey: ["dashboard-projects"] });
       });
     } else if (scenario === "cold") {
-      resolveCatalog?.(Response.json([api, web]));
+      await act(async () => {
+        resolveCatalog?.(Response.json([api, web]));
+      });
     } else {
       fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
         target: { value: "api" },
@@ -671,7 +673,10 @@ describe("Dashboard", () => {
         expect(confirmed).toHaveValue("api");
       }
     }
-    await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("Opus");
+      expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
+    });
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
     await waitFor(() => expect(submissions).toHaveLength(1));
     expect(submissions[0]).toMatchObject({
