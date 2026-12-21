@@ -36,11 +36,15 @@ export async function GET(request: Request) {
         (typeof payload.nextCursor !== "string" && payload.nextCursor !== null)
       )
         throw new Error("Invalid session summary page");
+      const historyRevision = "historyRevision" in payload ? payload.historyRevision : undefined;
+      if (historyRevision !== undefined && typeof historyRevision !== "string")
+        throw new Error("Invalid session history revision");
       return NextResponse.json(
         {
           lifecycleInstanceId,
           sessions: payload.sessions,
           nextCursor: payload.nextCursor,
+          ...(historyRevision !== undefined && { historyRevision }),
           daemonAlive: true,
         } satisfies SpurSessionsResponse,
         { headers: sessionHeaders },
@@ -73,7 +77,9 @@ export async function GET(request: Request) {
       { headers: sessionHeaders },
     );
   } catch (error) {
-    return spurErrorResponse(error, "Failed to list Spur sessions");
+    const response = spurErrorResponse(error, "Failed to list Spur sessions");
+    for (const [name, value] of Object.entries(sessionHeaders)) response.headers.set(name, value);
+    return response;
   }
 }
 

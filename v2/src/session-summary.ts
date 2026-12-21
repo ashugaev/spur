@@ -25,6 +25,7 @@ export interface SessionSummaryQuery {
   limit: number;
   after: SummaryPosition | null;
   search: string;
+  checkHistory: boolean;
 }
 
 export function parseSessionSummaryQuery(params: URLSearchParams): SessionSummaryQuery {
@@ -65,7 +66,8 @@ export function parseSessionSummaryQuery(params: URLSearchParams): SessionSummar
       throw new Error("Invalid session summary cursor");
     }
   }
-  return { projects, states, scope, limit, after, search };
+  const checkHistory = scope === "active" && after === null && params.get("checkHistory") === "1";
+  return { projects, states, scope, limit, after, search, checkHistory };
 }
 
 export function summaryCursor({ createdAt, id }: SummaryPosition): string {
@@ -206,4 +208,5 @@ function summaryTask(view: DashboardSessionView): string {
 export type SessionSummaryPage = {
   sessions: ReturnType<typeof projectSessionSummary>[];
   nextCursor: string | null;
+  historyRevision?: string;
 };

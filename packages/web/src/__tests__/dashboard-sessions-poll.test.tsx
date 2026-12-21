@@ -1,9 +1,10 @@
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { tagCatalogQueryKey } from "@/hooks/useTagCatalog";
 import type * as BackendConnectionModule from "@/lib/backend-connection-context";
+import type { SpurSessionView } from "@/lib/types";
 
 vi.mock("next/font/google", () => ({
   JetBrains_Mono: () => ({ variable: "--font-jetbrains-mono" }),
@@ -22,6 +23,32 @@ vi.mock("@/lib/backend-connection-context", async (importOriginal) => ({
 
 const BASE_MS = 5_000;
 const TAGS = [{ name: "bug", description: "A defect", color: "hsl(0 62% 64%)" }];
+
+function session(id: string, status: SpurSessionView["status"] = "stopped"): SpurSessionView {
+  return {
+    id,
+    lifecycle: { instanceId: "epoch-one", revision: 0, operation: null },
+    project: "api",
+    agent: "codex",
+    prompt: id,
+    branch: id,
+    worktree: true,
+    tmuxSession: id,
+    status,
+    state: "stopped",
+    createdAt: "2026-12-21T00:00:00.000Z",
+    updatedAt: "2026-12-21T00:00:00.000Z",
+    lastActivityAt: "2026-12-21T00:00:00.000Z",
+    runtimeAlive: false,
+    workspaceExists: true,
+    worktreePath: "/tmp/test",
+    slots: { title: id, links: [] },
+  };
+}
+
+function sessionsPage(sessions: SpurSessionView[], nextCursor: string | null = null) {
+  return Response.json({ sessions, nextCursor, lifecycleInstanceId: "epoch-one" });
+}
 
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
@@ -107,6 +134,92 @@ describe("Dashboard sessions poll", () => {
       </QueryClientProvider>,
     );
   }
+
+  it("paints the first active page while the next page is pending", async () => {
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    let finishTail!: (response: Response) => void;
+    const tail = new Promise<Response>((resolve) => {
+      finishTail = resolve;
+    });
+    fetch.mockImplementation((input, init) => {
+      if (input === "/api/sessions")
+        return Promise.resolve(sessionsPage([session("first-row")], "tail"));
+      if (input === "/api/sessions?cursor=tail") return tail;
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(40);
+    expect(screen.getByRole("link", { name: "first-row" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "later-row" })).toBeNull();
+    finishTail(sessionsPage([session("later-row")]));
+    await advance(40);
+    expect(screen.getByRole("link", { name: "first-row" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "later-row" })).toBeVisible();
+    view.unmount();
+  });
+
+  it("loads the Closed pages on entry and only polls active sessions during the visit", async () => {
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const historyRequests: string[] = [];
+    let historyRevision = "before";
+    fetch.mockImplementation((input, init) => {
+      if (typeof input === "string" && input.includes("checkHistory=1")) {
+        sessionsCalls.push(Date.now() - t0);
+        return Promise.resolve(
+          Response.json({
+            sessions: [],
+            nextCursor: null,
+            lifecycleInstanceId: "epoch-one",
+            historyRevision,
+          }),
+        );
+      }
+      if (typeof input === "string" && input.includes("scope=history")) {
+        historyRequests.push(input);
+        return Promise.resolve(
+          input.includes("cursor=")
+            ? sessionsPage([
+                session(
+                  historyRevision === "before" ? "older-closed" : "external-closed",
+                  "completed",
+                ),
+              ])
+            : sessionsPage([session("recent-closed", "completed")], "older"),
+        );
+      }
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(40);
+    fireEvent.click(screen.getByRole("button", { name: "Filters", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Closed:/ }));
+    await advance(40);
+    expect(historyRequests).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "older-closed" })).toBeVisible();
+    const activeCalls = sessionsCalls.length;
+    await advance(3 * BASE_MS + 100);
+    expect(sessionsCalls.length).toBeGreaterThan(activeCalls);
+    expect(historyRequests).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "older-closed" })).toBeVisible();
+
+    historyRevision = "after";
+    await advance(BASE_MS + 100);
+    expect(historyRequests).toHaveLength(4);
+    expect(screen.getByRole("link", { name: "external-closed" })).toBeVisible();
+    await advance(2 * BASE_MS + 100);
+    expect(historyRequests).toHaveLength(4);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Closed:/ }));
+    await advance(40);
+    fireEvent.click(screen.getByRole("button", { name: /^Closed:/ }));
+    await advance(40);
+    expect(historyRequests).toHaveLength(6);
+    view.unmount();
+  });
 
   it("sends no sessions request while hidden and one immediately on visible", async () => {
     const view = mount();

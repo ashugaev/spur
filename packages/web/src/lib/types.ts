@@ -1202,6 +1202,7 @@ export interface SpurSessionsResponse {
   lifecycleInstanceId: string;
   sessions: SpurSessionView[];
   nextCursor?: string | null;
+  historyRevision?: string;
   projects?: ProjectInfo[];
   backlog?: AvailableBacklogItem[];
   daemonAlive?: boolean;

@@ -14777,6 +14777,35 @@ export class SessionService {
     });
   }
 
+  private summaryHistoryRevision(scoped: SessionRecord[]): string {
+    const hash = createHash("sha256");
+    const workspaces = new Map<string, Pick<SessionRecord, "slots" | "pr">>();
+    for (const record of scoped
+      .filter((row) => matchesSummaryScope(row, "history"))
+      .sort(compareSummaryPosition)) {
+      const workspaceId = workspaceIdOf(record);
+      let state: Pick<SessionRecord, "slots" | "pr"> = record;
+      // Older terminal desk members read shared slots until they have a frozen snapshot.
+      // Standalone records carry the workspace mirror.
+      if (!record.terminalSlotsCaptured && workspaceId !== record.id) {
+        state = workspaces.get(workspaceId) ?? resolveWorkspaceState(this.config.dataDir, record);
+        workspaces.set(workspaceId, state);
+      }
+      hash.update(
+        JSON.stringify([
+          record.id,
+          record.status,
+          record.createdAt,
+          record.updatedAt,
+          state.slots,
+          state.pr,
+          this.lifecycle.snapshot(record.id).revision,
+        ]),
+      );
+    }
+    return hash.digest("base64url");
+  }
+
   async listSummary(
     query: SessionSummaryQuery,
     links: readonly { label: string; url?: string }[],
@@ -14786,11 +14815,14 @@ export class SessionService {
     const matchesState = (view: Pick<DashboardSessionView, "state" | "slots">) =>
       (!query.states.length || query.states.includes(view.state)) &&
       matchesSessionLinks(view.slots?.links ?? [], links);
-    const candidates = listSessions(this.config.dataDir, query.projects)
+    const scoped = listSessions(this.config.dataDir, query.projects).filter(
+      (record) => !query.projects.length || query.projects.includes(record.project),
+    );
+    const historyRevision = query.checkHistory ? this.summaryHistoryRevision(scoped) : undefined;
+    const candidates = scoped
       .filter((record) => {
         if (
           !matchesSummaryScope(record, query.scope) ||
-          (query.projects.length && !query.projects.includes(record.project)) ||
           (query.after && compareSummaryPosition(record, query.after) <= 0)
         )
           return false;
@@ -14870,6 +14902,7 @@ export class SessionService {
     return {
       sessions,
       nextCursor: last && scanned < candidates.length ? summaryCursor(last) : null,
+      ...(historyRevision === undefined ? {} : { historyRevision }),
     };
   }
 

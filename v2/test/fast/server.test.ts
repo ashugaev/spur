@@ -102,6 +102,7 @@ describe("startServer", () => {
       project: string,
       status: SessionRecord["status"],
       retainInList?: true,
+      title = "A".repeat(50_000) + " title-tail",
     ) =>
       writeSession(dataDir, {
         id,
@@ -119,7 +120,7 @@ describe("startServer", () => {
         status,
         ...(status === "stopped" ? { stopReason: "manual_pause" } : {}),
         ...(retainInList ? { retainInList } : {}),
-        slots: { title: "A".repeat(50_000) + " title-tail", links: [] },
+        slots: { title, links: [] },
       });
     seed("api-01", "api", "stopped");
     seed("api-02", "api", "stopped");
@@ -166,6 +167,17 @@ describe("startServer", () => {
       ]);
       const history = await (await fetch(`${url}?view=summary&scope=history&project=api`)).json();
       expect(history.sessions.map((row: { id: string }) => row.id)).toEqual(["api-03", "api-05"]);
+
+      const historyCheck = `${url}?view=summary&project=api&checkHistory=1`;
+      const version = (await (await fetch(historyCheck)).json()).historyRevision;
+      expect(version).toEqual(expect.any(String));
+      seed("web-02", "web", "completed");
+      expect((await (await fetch(historyCheck)).json()).historyRevision).toBe(version);
+      seed("api-06", "api", "completed");
+      const completedVersion = (await (await fetch(historyCheck)).json()).historyRevision;
+      expect(completedVersion).not.toBe(version);
+      seed("api-06", "api", "completed", undefined, "Updated title");
+      expect((await (await fetch(historyCheck)).json()).historyRevision).not.toBe(completedVersion);
 
       const detail = await (await fetch(`${url}/api-03`)).json();
       expect(detail.prompt).toBe(task);

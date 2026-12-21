@@ -810,6 +810,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           "Summary only: active excludes completed and killed status.",
         ),
         field("limit", "integer", "Summary only: maximum row count, 1..100 (default 20)."),
+        field("checkHistory", '"1"', "Optional history revision on the first active summary page."),
         field(
           "cursor",
           "string",

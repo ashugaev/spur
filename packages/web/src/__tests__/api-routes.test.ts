@@ -295,6 +295,8 @@ describe("Spur web API routes", () => {
 
     expect(response.status).toBe(400);
     expect(payload.error).toBe("bad request");
+    expect(response.headers.get("vary")).toBe("X-Spur-Session-Summary");
+    expect(response.headers.get("cache-control")).toBe("no-store");
   });
 
   // ── GET /api/sessions/:id ──────────────────────────────────────────────
@@ -353,6 +355,30 @@ describe("Spur web API routes", () => {
     expect(response.headers.get("vary")).toContain("X-Spur-Session-Summary");
     expect(response.headers.get("cache-control")).toBe("no-store");
     await expect(response.json()).resolves.toMatchObject({ sessions, nextCursor });
+  });
+
+  it("keeps legacy and summary variants distinct at the same URL", async () => {
+    const url = "http://localhost/api/sessions";
+    const headers = { "x-spur-lifecycle-instance-id": "epoch" };
+    mockedSpurRequest
+      .mockResolvedValueOnce(new Response("[]", { headers }))
+      .mockResolvedValueOnce(
+        new Response('{"sessions":[],"nextCursor":"next","historyRevision":"v1"}', { headers }),
+      );
+    mockedSpurRequestJson.mockResolvedValue([]);
+    const legacy = await listSessions(new NextRequest(url));
+    const summary = await listSessions(
+      new NextRequest(url, { headers: { "x-spur-session-summary": "1" } }),
+    );
+    for (const response of [legacy, summary]) {
+      expect(response.headers.get("vary")).toBe("X-Spur-Session-Summary");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+    await expect(legacy.json()).resolves.toHaveProperty("projects", []);
+    await expect(summary.json()).resolves.toMatchObject({
+      nextCursor: "next",
+      historyRevision: "v1",
+    });
   });
 
   it.each([
