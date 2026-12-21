@@ -1212,30 +1212,48 @@ test.describe("D2: Filters modal status counts are correct", () => {
     await expectStatusCount(page, "Closed", 1);
   });
 
-  test("Closed count updates after polling when a session closes", async ({ page }) => {
+  test("Closed refreshes when an active poll reports a new history revision", async ({ page }) => {
     const working = makeWorkingSession({
-      id: "wk-complete-1",
-      prompt: "Completes after poll",
+      id: "history-active",
+      prompt: "Remains active",
     });
-    let sessions = [working];
-    await mockSessions(page, () => sessions);
+    const closed = makeCompletedSession({
+      id: "history-closed",
+      prompt: "Newly closed session",
+    });
+    let completionRecorded = false;
+    let historyReads = 0;
+    await mockSessions(page, [working]);
+    await page.route(
+      (url) => url.pathname === "/api/sessions",
+      (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const { searchParams } = new URL(route.request().url());
+        const all = searchParams.get("scope") === "all";
+        if (all) historyReads += 1;
+        return route.fulfill({
+          json: {
+            lifecycleInstanceId: "test-instance",
+            sessions: all && completionRecorded ? [working, closed] : [working],
+            nextCursor: null,
+            ...(searchParams.get("checkHistory") === "1"
+              ? { historyRevision: completionRecorded ? "after" : "before" }
+              : {}),
+          },
+        });
+      },
+    );
     await page.goto("/");
 
-    await expect(page.getByText("Completes after poll")).toBeVisible();
+    await expect(page.getByRole("link", { name: working.prompt })).toBeVisible();
     await selectStatus(page, "Closed");
     await expectStatusCount(page, "Closed", 0);
+    expect(historyReads).toBe(1);
 
-    sessions = [
-      {
-        ...working,
-        status: "completed",
-        state: "stopped",
-        runtimeAlive: false,
-        tmuxSession: null,
-      },
-    ];
+    completionRecorded = true;
 
-    await expect(page.getByText("Completes after poll")).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => historyReads, { timeout: 10_000 }).toBe(2);
+    await expect(page.getByRole("link", { name: closed.prompt })).toBeVisible();
     await expectStatusCount(page, "Closed", 1);
   });
 
