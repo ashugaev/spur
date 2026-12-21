@@ -1,35 +1,26 @@
 import { fetchJiraIssues } from "../jira.js";
-import type { BacklogProviderId, JiraSourceConfig } from "../types.js";
+import type { AvailableBacklogItem, BacklogConfig, SourceConfig } from "../types.js";
 
-export interface BacklogFetchItem {
-  externalId: string;
-  key: string;
-  title: string;
-  url: string;
-}
+type BacklogFetchItem = Pick<AvailableBacklogItem, "externalId" | "key" | "title" | "url">;
 
-export interface BacklogProvider<TConn> {
-  fetch(connection: TConn, query: string, limit: number): Promise<BacklogFetchItem[]>;
-}
+export type BacklogReader = () => Promise<{ items: readonly BacklogFetchItem[] }>;
 
-const jiraBacklogProvider: BacklogProvider<JiraSourceConfig> = {
-  async fetch(connection, query, limit): Promise<BacklogFetchItem[]> {
+export function bindBacklogReader(
+  binding: BacklogConfig,
+  connection: SourceConfig | undefined,
+): BacklogReader | undefined {
+  if (connection?.type !== binding.provider) return undefined;
+
+  return async () => {
     const issues = await fetchJiraIssues({
       baseUrl: connection.baseUrl,
       email: connection.email,
       token: connection.token,
-      jql: query,
-      maxResults: limit,
+      jql: binding.query,
+      maxResults: 100,
     });
-    return issues.map((issue) => ({
-      externalId: issue.id,
-      key: issue.key,
-      title: issue.title,
-      url: issue.url,
-    }));
-  },
-};
-
-export const BACKLOG_PROVIDERS: Record<BacklogProviderId, BacklogProvider<JiraSourceConfig>> = {
-  jira: jiraBacklogProvider,
-};
+    return {
+      items: issues.map(({ id, key, title, url }) => ({ externalId: id, key, title, url })),
+    };
+  };
+}
