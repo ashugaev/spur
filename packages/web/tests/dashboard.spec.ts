@@ -624,7 +624,7 @@ async function closeFilters(page: Page) {
 }
 
 function statusChip(page: Page, label: string) {
-  return page.getByRole("button", { name: new RegExp(`^${label}:`) });
+  return page.getByRole("button", { name: new RegExp(`^${label}(?::|$)`) });
 }
 
 async function selectStatus(page: Page, label: string) {
@@ -1201,10 +1201,14 @@ test.describe("D2: Filters modal status counts are correct", () => {
     await expectStatusCount(page, "Stopped", 1);
   });
 
-  test("Closed shows 1 with one closed session", async ({ page }) => {
+  test("Closed shows a count after history loads", async ({ page }) => {
     const session = makeCompletedSession({ prompt: "Completed session" });
     await mockSessions(page, [session]);
     await page.goto("/");
+    await openFilters(page);
+    await expect(statusChip(page, "Closed")).toHaveAccessibleName("Closed");
+    await closeFilters(page);
+    await selectStatus(page, "Closed");
     await expectStatusCount(page, "Closed", 1);
   });
 
@@ -1218,6 +1222,7 @@ test.describe("D2: Filters modal status counts are correct", () => {
     await page.goto("/");
 
     await expect(page.getByText("Completes after poll")).toBeVisible();
+    await selectStatus(page, "Closed");
     await expectStatusCount(page, "Closed", 0);
 
     sessions = [
@@ -1230,13 +1235,8 @@ test.describe("D2: Filters modal status counts are correct", () => {
       },
     ];
 
-    await page.waitForTimeout(5500);
-
+    await expect(page.getByText("Completes after poll")).toBeVisible({ timeout: 10_000 });
     await expectStatusCount(page, "Closed", 1);
-    await expect(page.getByText("Completes after poll")).not.toBeVisible();
-
-    await selectStatus(page, "Closed");
-    await expect(page.getByText("Completes after poll")).toBeVisible();
   });
 
   test("clicking Needs Input stat filters to only that session", async ({ page }) => {
@@ -1876,7 +1876,6 @@ test.describe("D4b: Merged/closed-PR done button", () => {
     await expect(page.getByText("Closed session history")).not.toBeVisible();
     await expect(page.locator("section").getByText("Completed", { exact: true })).toBeVisible();
     await expectStatusCount(page, "Completed", 1);
-    await expectStatusCount(page, "Closed", 1);
     await page.getByRole("button", { name: "Actions for task-completed" }).click();
     await expect(page.getByRole("menuitem", { name: "Close Session" })).toHaveAttribute(
       "title",
@@ -1884,6 +1883,7 @@ test.describe("D4b: Merged/closed-PR done button", () => {
     );
     await page.keyboard.press("Escape");
     await selectStatus(page, "Closed");
+    await expectStatusCount(page, "Closed", 1);
     await expect(page.getByText("Closed session history")).toBeVisible();
     await expect(page.getByText("Completed task stays live")).not.toBeVisible();
   });
@@ -1976,9 +1976,9 @@ test.describe("D4b: Merged/closed-PR done button", () => {
 
     await expect.poll(() => completeRequestSeen).toBe(true);
     await expect(page.getByText("Optimistic done row")).not.toBeVisible();
-    await expectStatusCount(page, "Closed", 1);
 
     await selectStatus(page, "Closed");
+    await expectStatusCount(page, "Closed", 1);
     await expect(page.getByText("Optimistic done row")).toBeVisible();
 
     releaseComplete();
@@ -4685,22 +4685,14 @@ test.describe("D7d: Sessions list cache on revisit", () => {
 
 test.describe("D8: Loading feedback", () => {
   test("maps dashboard and model waits to animated loaders", async ({ page }, testInfo) => {
+    await mockSessions(page, [], DEFAULT_PROJECTS);
     let releaseSessions: (() => void) | undefined;
     const sessionsReady = new Promise<void>((resolve) => {
       releaseSessions = resolve;
     });
     await page.route(/\/api\/sessions(\?.*)?$/, async (route) => {
       await sessionsReady;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          lifecycleInstanceId: "test-instance",
-          sessions: [],
-          projects: [{ id: "my-project", name: "my-project", configured: true }],
-          backlog: [],
-        }),
-      });
+      await route.fallback();
     });
 
     await page.goto("/");
