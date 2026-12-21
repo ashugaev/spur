@@ -287,9 +287,14 @@ describe("Dashboard", () => {
   });
 
   it.each([
-    ["submits an available Take draft with its tracker link", "available"],
-    ["keeps an open Take draft when the daemon refuses stale ownership", "removed"],
-    ["retries an unacknowledged Take with the same batch after the item disappears", "retry"],
+    ["keeps the guard and tracker link when editing a direct Take prompt", "available"],
+    [
+      "keeps a refused Take draft and detaches it when ordinary Spawn replaces the prompt",
+      "removed",
+    ],
+    ["detaches a refused Take when ordinary Spawn changes projects", "project"],
+    ["reopens an unacknowledged Take in its original project and retries the same batch", "retry"],
+    ["reopens an unsubmitted Take in its original project without a saved batch", "unsubmitted"],
   ] as const)("%s", async (_name, result) => {
     const backlogItem = {
       provider: "jira",
@@ -304,35 +309,65 @@ describe("Dashboard", () => {
     };
     let available = true;
     let submissions = 0;
+    let batchSequence = 0;
+    let holdPreview = false;
+    let resolveStalePreview: ((response: Response) => void) | undefined;
+    const originalPrompt = `Work on WEB-17: Fix checkout\n\n${backlogItem.url}`;
+    const replacementPrompt = "Start an unrelated task";
+    const committed = {
+      error: "Session api-backlog-1 was already created",
+      code: "spawn_committed",
+      sessionId: "api-backlog-1",
+    };
+    const committedTakeMessage = /Session api-backlog-1 was already created from this Take/;
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
+      if (url === "/api/projects")
+        return Response.json([
+          ...sessionsPayload().projects,
+          { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+        ]);
       if (url === "/api/backlog?project=api") return Response.json(available ? [backlogItem] : []);
+      if (url === "/api/backlog?project=web") return Response.json([]);
       if (url.startsWith("/api/models"))
         return new Response(JSON.stringify({ models: [{ id: "opus", label: "Opus" }] }));
       if (url.startsWith("/api/projects/") && url.includes("/spawn-defaults"))
-        return new Response(JSON.stringify({ model: null, worktree: true }));
+        return Response.json({ model: null, worktree: result !== "unsubmitted" });
       if (url.endsWith("/preflight-batches"))
-        return new Response(JSON.stringify({ preflightBatchId: "test-batch" }));
-      if (url === "/api/preflight")
-        return new Response(JSON.stringify({ branch: null }), { status: 200 });
+        return Response.json({ preflightBatchId: `test-batch-${++batchSequence}` });
+      if (url === "/api/preflight") {
+        if (result === "retry" && submissions > 0) return Response.json(committed, { status: 409 });
+        if (holdPreview) {
+          return new Promise<Response>((resolve) => {
+            resolveStalePreview = resolve;
+          });
+        }
+        return Response.json({ branch: null });
+      }
       if (url === "/api/spawn") {
         submissions++;
         expect(init?.method).toBe("POST");
+        const detached = submissions === 2 && (result === "removed" || result === "project");
         expect(JSON.parse(String(init?.body))).toEqual({
-          projectId: "api",
-          prompt: "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
+          projectId: detached && result === "project" ? "web" : "api",
+          prompt:
+            result === "available" || (detached && result === "removed")
+              ? replacementPrompt
+              : originalPrompt,
           agent: "claude",
           model: "opus",
-          overrides: { worktree: true },
-          preflightBatchId: "test-batch",
-          slots: { links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }] },
-          backlogUrl: backlogItem.url,
+          overrides: { worktree: result !== "unsubmitted" },
+          preflightBatchId: detached ? "test-batch-2" : "test-batch-1",
+          ...(!detached && {
+            slots: { links: [{ label: "tracker", url: backlogItem.url }] },
+            backlogUrl: backlogItem.url,
+          }),
         });
-        if (result === "removed") {
+        if ((result === "removed" || result === "project") && !detached) {
           return Response.json(
             {
               error:
@@ -343,14 +378,7 @@ describe("Dashboard", () => {
         }
         if (result === "retry") {
           if (submissions === 1) throw new Error("Response lost");
-          return Response.json(
-            {
-              error: "Session api-backlog-1 was already created",
-              code: "spawn_committed",
-              sessionId: "api-backlog-1",
-            },
-            { status: 409 },
-          );
+          return Response.json(committed, { status: 409 });
         }
         return new Response(
           JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-backlog-1" }),
@@ -373,9 +401,7 @@ describe("Dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Take task" }));
 
     await waitFor(() => {
-      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
-        "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
-      );
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
     });
 
     await waitFor(() => {
@@ -385,7 +411,7 @@ describe("Dashboard", () => {
       fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
       expect(await screen.findByText("Response lost")).toBeVisible();
     }
-    if (result !== "available") {
+    if (result !== "available" && result !== "unsubmitted") {
       available = false;
       await act(async () => {
         await client.invalidateQueries({ queryKey: ["dashboard-backlog", "api"] });
@@ -394,25 +420,72 @@ describe("Dashboard", () => {
         expect(screen.queryByRole("button", { name: "Take task" })).not.toBeInTheDocument(),
       );
     }
+    if (result === "retry" || result === "unsubmitted") {
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      if (result === "unsubmitted") {
+        expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain(
+          '"preflightBatchId":null',
+        );
+      }
+      selectProjectFilter("Web");
+      fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      if (result === "retry") expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+    }
+    if (result === "available") {
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: replacementPrompt },
+      });
+    }
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
 
-    if (result !== "available") {
+    if (result !== "available" && result !== "unsubmitted") {
       const message =
-        result === "removed"
-          ? "Backlog item is no longer available. Close this form and choose another item."
-          : "Session api-backlog-1 was already created";
+        result === "retry"
+          ? committedTakeMessage
+          : "Backlog item is no longer available. Close this form and choose another item.";
       expect(await screen.findByText(message)).toBeVisible();
-      expect(submissions).toBe(result === "retry" ? 2 : 1);
-      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
-        "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
-      );
-      return;
+      await waitFor(() => expect(submissions).toBe(result === "retry" ? 2 : 1));
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
+      if (result === "retry") {
+        fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+        await waitFor(() => expect(submissions).toBe(3));
+        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+        expect(batchSequence).toBe(1);
+        return;
+      }
+
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      holdPreview = result === "removed";
+      fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      if (result === "project") {
+        fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
+          target: { value: "web" },
+        });
+      } else {
+        await waitFor(() => expect(resolveStalePreview).toBeDefined(), { timeout: 3_000 });
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: replacementPrompt },
+        });
+        holdPreview = false;
+        await act(async () => {
+          resolveStalePreview?.(
+            Response.json({ branch: null, preflightBatchId: "obsolete-batch" }),
+          );
+        });
+        // Persist the detached draft even when closed before the next submit.
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      }
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
     }
 
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
     );
-    expect(submissions).toBe(1);
+    expect(submissions).toBe(result === "available" || result === "unsubmitted" ? 1 : 2);
   });
 
   it("restores edits for the same backlog item and seeds a different item", async () => {

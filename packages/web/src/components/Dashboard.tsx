@@ -69,7 +69,11 @@ import {
 } from "@/lib/spawn-draft";
 import { readSpawnBatchConflict } from "@/lib/spawn-batch-conflict";
 import { useResolvedSpawnDefaults } from "@/lib/spawn-defaults";
-import { isBacklogItemActivelyWorked, isBacklogOwnerState } from "@/lib/backlog-match";
+import {
+  hasBoundedToken,
+  isBacklogItemActivelyWorked,
+  isBacklogOwnerState,
+} from "@/lib/backlog-match";
 import { reconcileSessionMode, sessionModeOptions } from "@/lib/session-modes";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
@@ -1214,13 +1218,16 @@ export function Dashboard() {
   const [spawning, setSpawning] = useState(false);
   const spawningRef = useRef(false);
   const [spawnTrackerUrl, setSpawnTrackerUrl] = useState<string | null>(null);
+  const spawnRestoredTakeRef = useRef(false);
   const [spawnOpen, setSpawnOpen] = useState(false);
   const spawnPromptRef = useRef<HTMLTextAreaElement>(null);
   const spawnHistory = useInputHistory(SPAWN_PROMPT_HISTORY_STORAGE_KEY);
   const voice = useVoiceInput({
     contextKey: "spawn",
     onTranscribed: (text) => {
-      setSpawnPrompt((current) => (current.trim() ? `${current}\n${text}` : text));
+      if (!spawningRef.current) {
+        setSpawnPrompt((current) => (current.trim() ? `${current}\n${text}` : text));
+      }
     },
   });
   const searchVoice = useVoiceInput({
@@ -2008,7 +2015,11 @@ export function Dashboard() {
     return configuredProjectOptions[0]?.id ?? "";
   };
 
-  const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null) => {
+  const applySpawnDraft = (nextProjectId: string, draft: SpawnDraft | null, ordinary = false) => {
+    const takeProject = draft?.trackerProjectId ?? draft?.preflightBatchProjectId;
+    const trackerUrl =
+      !ordinary || takeProject === nextProjectId ? (draft?.trackerUrl ?? null) : null;
+    spawnRestoredTakeRef.current = ordinary && trackerUrl !== null;
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
     setSpawnAgent(draft?.agent ?? "claude");
@@ -2031,8 +2042,10 @@ export function Dashboard() {
     setSpawnWorkspaceModeConfirmedFor(draft?.workspaceModeConfirmedFor ?? null);
     setSpawnWorkspaceMode(draft?.workspaceMode ?? "worktree");
     setSpawnDefaultBranch(draft?.defaultBranch ?? "");
-    setSpawnTrackerUrl(draft?.trackerUrl ?? null);
-    const restoresPreflight = draft?.preflightBatchProjectId === nextProjectId;
+    setSpawnTrackerUrl(trackerUrl);
+    const restoresPreflight =
+      (!draft?.trackerUrl || trackerUrl !== null) &&
+      draft?.preflightBatchProjectId === nextProjectId;
     const restoredBatchId = restoresPreflight ? (draft.preflightBatchId ?? null) : null;
     if (
       spawnPreflightOwnerRef.current.project !== nextProjectId ||
@@ -2062,6 +2075,7 @@ export function Dashboard() {
     const nextProjectId = resolvePreferredSpawnProjectId();
     if (nextProjectId !== spawnProjectId) {
       setSpawnProjectId(nextProjectId);
+      setSpawnTrackerUrl(null);
       resetSpawnPreflightBatch(nextProjectId);
     }
   }, [projectsKnown, projectId, spawnProjectId, spawnPinnedProjectId, configuredProjectOptions]);
@@ -2074,12 +2088,31 @@ export function Dashboard() {
     setSpawnPreflightStatus("idle");
   };
 
-  // A claimed batch belongs to the session it created; rotate it unless that
-  // session is still being created.
+  function changeSpawnPrompt(next: string) {
+    if (spawningRef.current) return;
+    // Editing a restored draft in ordinary Spawn can start an independent task.
+    // An untouched draft still retries its Take and reports any existing claim.
+    if (
+      spawnRestoredTakeRef.current &&
+      spawnTrackerUrl &&
+      next.trim() !== spawnPrompt.trim() &&
+      !hasBoundedToken(next, spawnTrackerUrl)
+    ) {
+      setSpawnTrackerUrl(null);
+      resetSpawnPreflightBatch(spawnProjectId);
+      setSpawnError(null);
+    }
+    setSpawnPrompt(next);
+  }
+
+  // Keep a committed Take attached to its receipt until the draft is detached.
   const handleSpawnBatchConflict = (project: string, status: number, failure: unknown) => {
     const conflict = status === 409 ? readSpawnBatchConflict(failure) : null;
-    if (conflict && conflict.code !== "spawn_in_progress") resetSpawnPreflightBatch(project);
-    return conflict !== null;
+    if (!conflict) return null;
+    if (spawnTrackerUrl && conflict.code === "spawn_committed")
+      return `Session ${conflict.sessionId} was already created from this Take. Close this form, open Spawn Session, and replace the prompt to start separate work.`;
+    if (conflict.code !== "spawn_in_progress") resetSpawnPreflightBatch(project);
+    return responseErrorMessage(failure, "This spawn submission already has a session.");
   };
 
   const persistSpawnPreflightBatch = (project: string, id: string) => {
@@ -2097,7 +2130,9 @@ export function Dashboard() {
     setSpawnPinnedProjectId(null);
     setSpawnProjectId(normalizedProjectId);
     if (normalizedProjectId !== spawnProjectId) {
+      setSpawnTrackerUrl(null);
       resetSpawnPreflightBatch(normalizedProjectId);
+      setSpawnError(null);
     }
     // No explicit reset needed here: spawnWorkspaceModeAuto is derived from
     // spawnWorkspaceModeConfirmedFor !== spawnProjectId, so switching the
@@ -2147,6 +2182,7 @@ export function Dashboard() {
       selfDestructConditions: spawnSelfDestructConditions,
       steps: spawnSteps.map((step) => step.value),
       trackerUrl: spawnTrackerUrl,
+      trackerProjectId: spawnTrackerUrl ? spawnProjectId : null,
       sessionMode: spawnSessionMode,
       preflightBatchId: spawnPreflightBatchId,
       preflightBatchProjectId: spawnPreflightBatchId ? spawnProjectId : null,
@@ -2330,8 +2366,9 @@ export function Dashboard() {
                 if (!cancelled) setSpawnPreflightStatus("idle");
                 return;
               }
-              if (handleSpawnBatchConflict(project, status, result)) {
-                setSpawnError(responseErrorMessage(result, "Failed to run preflight"));
+              const conflictMessage = handleSpawnBatchConflict(project, status, result);
+              if (conflictMessage) {
+                setSpawnError(conflictMessage);
                 if (!cancelled) setSpawnPreflightStatus("idle");
                 return;
               }
@@ -2371,6 +2408,7 @@ export function Dashboard() {
     spawnWorkspaceMode,
     spawnDefaultBranch,
     spawnWorkspaceModeUnresolved,
+    spawnTrackerUrl,
   ]);
 
   const normalizedBranchPreview = useMemo(() => normalizeBranchName(spawnBranch), [spawnBranch]);
@@ -2452,10 +2490,11 @@ export function Dashboard() {
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
-        handleSpawnBatchConflict(nextProjectId, response.status, failure);
+        const conflictMessage = handleSpawnBatchConflict(nextProjectId, response.status, failure);
         if (spawnTrackerUrl && response.status === 409)
           void queryClient.invalidateQueries({ queryKey: backlogKey });
-        const message = responseErrorMessage(failure, "Failed to spawn Spur session");
+        const message =
+          conflictMessage ?? responseErrorMessage(failure, "Failed to spawn Spur session");
         setSpawnQuotaError(
           isQuotaBlockedPayload(failure) && failure.code === "account_cooldown" ? message : null,
         );
@@ -3106,12 +3145,15 @@ export function Dashboard() {
   const openSpawnModal = () => {
     setSpawnPinnedProjectId(null);
     const draft = readSpawnDraft();
-    // Before the project catalog loads, keep the draft's batch project so a
-    // retry of an already-submitted spawn reuses its batch.
-    applySpawnDraft(
-      !projectsKnown ? (draft?.preflightBatchProjectId ?? "") : resolvePreferredSpawnProjectId(),
-      draft,
-    );
+    const batchProject = draft?.preflightBatchProjectId ?? "";
+    const preferredProject = projectsKnown ? resolvePreferredSpawnProjectId() : batchProject;
+    // A Take belongs to its selected project even before the first batch exists.
+    const takeProject = draft?.trackerUrl ? (draft.trackerProjectId ?? batchProject) : "";
+    const nextProject =
+      takeProject && (!projectsKnown || isValidSpawnProject(takeProject))
+        ? takeProject
+        : preferredProject;
+    applySpawnDraft(nextProject, draft, true);
     setSpawnOpen(true);
   };
 
@@ -3125,7 +3167,8 @@ export function Dashboard() {
     if (!canTakeBacklog) return;
     setSpawnPinnedProjectId(null);
     const draft = readSpawnDraft();
-    if (draft?.trackerUrl === item.url) {
+    const takeProject = draft?.trackerProjectId ?? draft?.preflightBatchProjectId;
+    if (draft?.trackerUrl === item.url && (!takeProject || takeProject === item.projectId)) {
       applySpawnDraft(item.projectId, draft);
     } else {
       applySpawnDraft(item.projectId, null);
@@ -3534,15 +3577,15 @@ export function Dashboard() {
               clearLabel="Clear spawn prompt"
               history={{
                 entries: spawnHistory.entries,
-                onSelect: (next) => {
-                  setSpawnPrompt(next);
-                },
+                onSelect: changeSpawnPrompt,
               }}
               mode={{
                 kind: "spawn",
                 project: {
                   value: spawnProjectId,
-                  onChange: syncSpawnProject,
+                  onChange: (next) => {
+                    if (!spawningRef.current) syncSpawnProject(next);
+                  },
                   options: configuredProjectOptions.map((project) => ({
                     id: project.id,
                     label: projectOptionLabel(project),
@@ -3726,9 +3769,7 @@ export function Dashboard() {
                 setSpawnReasoningIntent(initialReasoningIntent(false));
               }}
               onClose={closeSpawnModal}
-              onPromptChange={(next) => {
-                setSpawnPrompt(next);
-              }}
+              onPromptChange={changeSpawnPrompt}
               onRemoveAttachment={(index) => {
                 const attachments = spawnAttachmentsRef.current.filter(
                   (_, currentIndex) => currentIndex !== index,
