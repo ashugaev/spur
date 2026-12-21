@@ -160,6 +160,38 @@ describe("Dashboard sessions poll", () => {
     view.unmount();
   });
 
+  it("shows incomplete search results after a continuation fails and clears them on retry", async () => {
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    let tailOk = false;
+    fetch.mockImplementation((input, init) => {
+      if (typeof input === "string" && input.startsWith("/api/sessions")) {
+        if (!input.includes("cursor="))
+          return Promise.resolve(sessionsPage([session("first-row")], "tail"));
+        return Promise.resolve(
+          tailOk ? sessionsPage([session("later-row")]) : new Response("{}", { status: 502 }),
+        );
+      }
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(40);
+    expect(screen.getByRole("link", { name: "first-row" })).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "later-row" } });
+    await advance(220);
+    await advance(80);
+    expect(screen.getByText("Session list incomplete. Retrying automatically.")).toBeVisible();
+    expect(screen.queryByRole("status", { name: "Loading dashboard" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/No sessions match/)).not.toBeInTheDocument();
+
+    tailOk = true;
+    await advance(2 * BASE_MS + 100);
+    expect(screen.getByRole("link", { name: "later-row" })).toBeVisible();
+    expect(screen.queryByText("Session list incomplete. Retrying automatically.")).toBeNull();
+    view.unmount();
+  });
+
   it("loads the Closed pages on entry and only polls active sessions during the visit", async () => {
     const fetch = vi.mocked(globalThis.fetch);
     const fallback = fetch.getMockImplementation()!;
@@ -230,6 +262,70 @@ describe("Dashboard sessions poll", () => {
     view.unmount();
   });
 
+  it("keeps the Closed count unknown until the first successful history read", async () => {
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    let historyOk = false;
+    fetch.mockImplementation((input, init) => {
+      if (typeof input === "string" && input.includes("scope=all"))
+        return Promise.resolve(historyOk ? sessionsPage([]) : new Response("{}", { status: 502 }));
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(40);
+    fireEvent.click(screen.getByRole("button", { name: "Filters", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Closed", exact: true }));
+    await advance(40);
+    expect(screen.getByRole("button", { name: "Closed", exact: true })).toBeVisible();
+    expect(screen.getByText("Could not load sessions. Retrying automatically.")).toBeVisible();
+
+    historyOk = true;
+    await advance(2 * BASE_MS + 100);
+    expect(screen.getByRole("button", { name: "Closed: 0" })).toBeVisible();
+    view.unmount();
+  });
+
+  it("keeps the Closed count unknown if replacement history fails after a restart", async () => {
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    let restarted = false;
+    let failReplacement!: () => void;
+    const replacementReady = new Promise<void>((resolve) => {
+      failReplacement = resolve;
+    });
+    fetch.mockImplementation((input, init) => {
+      if (typeof input === "string" && input.includes("scope=all"))
+        return restarted
+          ? replacementReady.then(() => new Response("{}", { status: 502 }))
+          : Promise.resolve(sessionsPage([session("old-closed", "completed")]));
+      if (restarted && typeof input === "string" && input.includes("checkHistory=1"))
+        return Promise.resolve(
+          Response.json({ sessions: [], nextCursor: null, lifecycleInstanceId: "epoch-two" }),
+        );
+      return fallback(input, init);
+    });
+
+    const view = mount();
+    await advance(40);
+    fireEvent.click(screen.getByRole("button", { name: "Filters", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Closed", exact: true }));
+    await advance(40);
+    expect(screen.getByRole("button", { name: "Closed: 1" })).toBeVisible();
+
+    restarted = true;
+    await advance(BASE_MS + 40);
+    expect(screen.getByRole("button", { name: "Closed", exact: true })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "old-closed" })).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Loading dashboard" })).toBeVisible();
+    expect(screen.queryByText(/No sessions match/)).not.toBeInTheDocument();
+
+    failReplacement();
+    await advance(60);
+    expect(screen.getByText("Session list incomplete. Retrying automatically.")).toBeVisible();
+    view.unmount();
+  });
+
   it("surfaces project and backlog failures while scoped sessions stay visible", async () => {
     window.history.replaceState(null, "", "/?project=api");
     const fetch = vi.mocked(globalThis.fetch);
@@ -249,14 +345,17 @@ describe("Dashboard sessions poll", () => {
     view.unmount();
   });
 
-  it("uses the scoped backlog result instead of matching against a clipped prompt", async () => {
+  it("suppresses cached backlog for current tracker links without trusting clipped prompts", async () => {
     window.history.replaceState(null, "", "/?project=api");
     localStorage.setItem("spur:backlog-expanded", "1");
     const fetch = vi.mocked(globalThis.fetch);
     const fallback = fetch.getMockImplementation()!;
     const url = "https://jira.example.com/browse/WEB-1";
+    let assigned = false;
+    let backlogReads = 0;
     fetch.mockImplementation((input, init) => {
-      if (input === "/api/backlog?project=api")
+      if (input === "/api/backlog?project=api") {
+        if (++backlogReads > 1) return Promise.resolve(new Response("{}", { status: 503 }));
         return Promise.resolve(
           Response.json([
             {
@@ -271,6 +370,7 @@ describe("Dashboard sessions poll", () => {
             },
           ]),
         );
+      }
       if (input === "/api/sessions?limit=100&project=api")
         return Promise.resolve(
           sessionsPage([
@@ -279,6 +379,7 @@ describe("Dashboard sessions poll", () => {
               state: "working",
               runtimeAlive: true,
               prompt: `Full prompt names ${url}…`,
+              slots: { links: assigned ? [{ label: "tracker", url }] : [] },
             },
           ]),
         );
@@ -287,6 +388,13 @@ describe("Dashboard sessions poll", () => {
     const view = mount();
     await advance(50);
     expect(screen.getByText("Available task")).toBeInTheDocument();
+    assigned = true;
+    await advance(BASE_MS + 100);
+    expect(backlogReads).toBe(1);
+    expect(screen.queryByText("Available task")).not.toBeInTheDocument();
+    await advance(2 * BASE_MS + 100);
+    expect(backlogReads).toBeGreaterThan(1);
+    expect(screen.queryByText("Available task")).not.toBeInTheDocument();
     view.unmount();
   });
 

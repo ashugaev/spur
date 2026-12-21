@@ -1384,6 +1384,7 @@ export function Dashboard() {
   const {
     data,
     isPending,
+    isPlaceholderData,
     error: sessionsError,
   } = useQuery<SpurSessionsResponse>({
     queryKey: sessionsQueryKey,
@@ -1737,10 +1738,10 @@ export function Dashboard() {
 
   const visibleBacklog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const matchPrompt = backlogQuery.data === undefined;
     return availableBacklog.filter((item) => {
-      if (backlogQuery.data === undefined && isBacklogItemActivelyWorked(item, allSessions))
-        return false;
       if (projectId && item.projectId !== projectId) return false;
+      if (isBacklogItemActivelyWorked(item, allSessions, { matchPrompt })) return false;
       if (!q) return true;
       return (
         item.key.toLowerCase().includes(q) ||
@@ -1897,11 +1898,16 @@ export function Dashboard() {
     setPrReadyOnly(false);
     syncProjectFilter("");
   };
-  const hasVisibleSessions = visibleLevels.length > 0;
   const hasVisibleBacklog =
     activeStatFilter === null && projectId !== "" && visibleBacklog.length > 0;
+  const hasVisibleRows = visibleLevels.length > 0 || hasVisibleBacklog;
+  const sessionReadComplete =
+    !isPlaceholderData &&
+    data?.nextCursor === null &&
+    data.lifecycleInstanceId === lifecycleRef.current.instanceId;
+  const incompleteSessionRead = !!sessionsError && !sessionReadComplete;
   const waitingForRows =
-    loading || (!!data?.nextCursor && !hasVisibleSessions && !hasVisibleBacklog);
+    loading || (!sessionReadComplete && !incompleteSessionRead && !hasVisibleRows);
   const activeProjectName = projectId
     ? (filterProjectOptions.find((project) => project.id === projectId)?.name ?? projectId)
     : "All Projects";
@@ -2417,14 +2423,14 @@ export function Dashboard() {
         });
       if (bootstrap || !accepted)
         void queryClient.invalidateQueries({ queryKey: cacheKey, exact: true });
+      const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
       if (spawnTrackerUrl) {
-        const backlogKey = [...BACKLOG_QUERY_KEY, nextProjectId];
         await queryClient.cancelQueries({ queryKey: backlogKey, exact: true });
         queryClient.setQueryData<AvailableBacklogItem[]>(backlogKey, (current) =>
           current?.filter((item) => item.url !== spawnTrackerUrl),
         );
-        void queryClient.invalidateQueries({ queryKey: backlogKey, exact: true });
       }
+      void queryClient.invalidateQueries({ queryKey: backlogKey, exact: true });
       setSpawnPrompt("");
       setSpawnModel(null);
       setSpawnReasoningIntent(initialReasoningIntent(false));
@@ -2885,7 +2891,11 @@ export function Dashboard() {
   ): Promise<boolean> => {
     const prAction = options?.prAction;
     if (data?.nextCursor) {
-      showErrorToast("Session list is loading. Retry Close when all rows arrive.");
+      showErrorToast(
+        incompleteSessionRead
+          ? "Session list incomplete. Retry Close when all rows arrive."
+          : "Session list is loading. Retry Close when all rows arrive.",
+      );
       return false;
     }
     const activeDeskSessions = sameDeskActiveSessions(
@@ -3378,9 +3388,7 @@ export function Dashboard() {
               color: toneColor(ATTENTION_LANE_META[level].tone),
               icon: STATUS_LANE_ICONS[level],
               count:
-                level === "done" && (!showHistory || loading || data?.nextCursor)
-                  ? null
-                  : stats[level],
+                level === "done" && (!showHistory || !sessionReadComplete) ? null : stats[level],
             }))}
             tagOptions={filterTagCatalog.map((tag) => ({
               name: tag.name,
@@ -3705,7 +3713,15 @@ export function Dashboard() {
 
           {waitingForRows ? <CenteredLoader className="flex-1" label="Loading dashboard" /> : null}
 
-          {!waitingForRows && !hasVisibleSessions && !hasVisibleBacklog ? (
+          {incompleteSessionRead ? (
+            <p className="mt-5 text-[var(--color-text-secondary)]" role="status">
+              {data
+                ? "Session list incomplete. Retrying automatically."
+                : "Could not load sessions. Retrying automatically."}
+            </p>
+          ) : null}
+
+          {!waitingForRows && !incompleteSessionRead && !hasVisibleRows ? (
             <section className="mt-5">
               <EmptyState message={emptyStateMessage} />
               {hasActiveFilters ? (
@@ -3722,7 +3738,7 @@ export function Dashboard() {
             </section>
           ) : null}
 
-          {!loading && (hasVisibleBacklog || hasVisibleSessions) ? (
+          {!loading && hasVisibleRows ? (
             <section className="mt-5 space-y-4">
               {hasVisibleBacklog ? (
                 <BacklogZone

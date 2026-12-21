@@ -29,6 +29,7 @@ export function hasBoundedToken(text: string, token: string): boolean {
 export function isBacklogItemActivelyWorked(
   item: Pick<AvailableBacklogItem, "url" | "projectId">,
   sessions: ReadonlyArray<Pick<DashboardSession, "state" | "prompt" | "links" | "projectId">>,
+  { matchPrompt = true }: { matchPrompt?: boolean } = {},
 ): boolean {
   const normalizedItemUrl = normalizeTrackerUrl(item.url);
   for (const session of sessions) {
@@ -44,8 +45,7 @@ export function isBacklogItemActivelyWorked(
     ) {
       return true;
     }
-    const prompt = session.prompt ?? "";
-    if (hasBoundedToken(prompt, item.url)) return true;
+    if (matchPrompt && hasBoundedToken(session.prompt ?? "", item.url)) return true;
   }
   return false;
 }

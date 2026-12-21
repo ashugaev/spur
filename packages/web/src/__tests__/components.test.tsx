@@ -964,6 +964,19 @@ describe("Dashboard", () => {
 
   it("resets search and project filters from the empty state action", async () => {
     window.history.replaceState(null, "", "/?project=api");
+    const fixture = {
+      ...sessionsPayload(),
+      sessions: [
+        {
+          ...sessionsPayload().sessions[0],
+          id: "web-a1",
+          project: "web",
+          prompt: "Ship web",
+          tmuxSession: "web-a1",
+          worktreePath: "/tmp/web-a1",
+        },
+      ],
+    };
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -971,26 +984,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [
-              {
-                ...sessionsPayload().sessions[0],
-                id: "web-a1",
-                project: "web",
-                prompt: "Ship web",
-                tmuxSession: "web-a1",
-                worktreePath: "/tmp/web-a1",
-              },
-            ],
-          }),
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, fixture);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
