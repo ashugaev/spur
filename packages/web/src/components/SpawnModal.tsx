@@ -127,6 +127,7 @@ interface SpawnModalProps {
   // Prompt
   prompt: string;
   onPromptChange: (next: string) => void;
+  onPromptClear?: () => void;
   promptRef: RefObject<HTMLTextAreaElement | null>;
   promptPlaceholder: string;
   promptAriaLabel?: string;
@@ -381,6 +382,7 @@ export function SpawnModal({
   agentAriaLabel,
   prompt,
   onPromptChange,
+  onPromptClear,
   promptRef,
   promptPlaceholder,
   promptAriaLabel,
@@ -451,6 +453,7 @@ export function SpawnModal({
             clearLabel={clearLabel}
             onAddFiles={onAddFiles}
             onChange={onPromptChange}
+            onClear={onPromptClear}
             onRemoveAttachment={onRemoveAttachment}
             placeholder={voicePlaceholder(promptPlaceholder, voice)}
             textareaRef={promptRef}

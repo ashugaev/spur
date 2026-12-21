@@ -288,12 +288,9 @@ describe("Dashboard", () => {
 
   it.each([
     ["keeps the guard and tracker link when editing a direct Take prompt", "available"],
-    [
-      "keeps a refused Take draft and detaches it when ordinary Spawn replaces the prompt",
-      "removed",
-    ],
+    ["keeps a refused Take draft until the ordinary Spawn Clear action detaches it", "removed"],
     ["detaches a refused Take when ordinary Spawn changes projects", "project"],
-    ["reopens an unacknowledged Take in its original project and retries the same batch", "retry"],
+    ["preserves a lost-response Take batch through prompt corrections until Clear", "retry"],
     ["reopens an unsubmitted Take in its original project without a saved batch", "unsubmitted"],
   ] as const)("%s", async (_name, result) => {
     const backlogItem = {
@@ -314,6 +311,8 @@ describe("Dashboard", () => {
     let resolveStalePreview: ((response: Response) => void) | undefined;
     const originalPrompt = `Work on WEB-17: Fix checkout\n\n${backlogItem.url}`;
     const replacementPrompt = "Start an unrelated task";
+    const takePrompt = "Fix chekout";
+    const correctedTakePrompt = "Fix checkout";
     const committed = {
       error: "Session api-backlog-1 was already created",
       code: "spawn_committed",
@@ -340,7 +339,8 @@ describe("Dashboard", () => {
       if (url.endsWith("/preflight-batches"))
         return Response.json({ preflightBatchId: `test-batch-${++batchSequence}` });
       if (url === "/api/preflight") {
-        if (result === "retry" && submissions > 0) return Response.json(committed, { status: 409 });
+        if (result === "retry" && submissions > 0 && batchSequence === 1)
+          return Response.json(committed, { status: 409 });
         if (holdPreview) {
           return new Promise<Response>((resolve) => {
             resolveStalePreview = resolve;
@@ -351,13 +351,18 @@ describe("Dashboard", () => {
       if (url === "/api/spawn") {
         submissions++;
         expect(init?.method).toBe("POST");
-        const detached = submissions === 2 && (result === "removed" || result === "project");
+        const detached =
+          (submissions === 2 && (result === "removed" || result === "project")) ||
+          (submissions === 4 && result === "retry");
+        let expectedPrompt = originalPrompt;
+        if (result === "available" || (detached && result !== "project")) {
+          expectedPrompt = replacementPrompt;
+        } else if (result === "retry") {
+          expectedPrompt = submissions === 1 ? takePrompt : correctedTakePrompt;
+        }
         expect(JSON.parse(String(init?.body))).toEqual({
           projectId: detached && result === "project" ? "web" : "api",
-          prompt:
-            result === "available" || (detached && result === "removed")
-              ? replacementPrompt
-              : originalPrompt,
+          prompt: expectedPrompt,
           agent: "claude",
           model: "opus",
           overrides: { worktree: result !== "unsubmitted" },
@@ -376,7 +381,7 @@ describe("Dashboard", () => {
             { status: 409 },
           );
         }
-        if (result === "retry") {
+        if (result === "retry" && !detached) {
           if (submissions === 1) throw new Error("Response lost");
           return Response.json(committed, { status: 409 });
         }
@@ -408,6 +413,9 @@ describe("Dashboard", () => {
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
     });
     if (result === "retry") {
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: takePrompt },
+      });
       fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
       expect(await screen.findByText("Response lost")).toBeVisible();
     }
@@ -431,9 +439,16 @@ describe("Dashboard", () => {
       fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
       expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
       await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
-      if (result === "retry") expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+      if (result === "retry") {
+        expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(takePrompt);
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: correctedTakePrompt },
+        });
+        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+      }
     }
     if (result === "available") {
+      fireEvent.click(screen.getByRole("button", { name: "Clear spawn prompt" }));
       fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
         target: { value: replacementPrompt },
       });
@@ -447,24 +462,33 @@ describe("Dashboard", () => {
           : "Backlog item is no longer available. Close this form and choose another item.";
       expect(await screen.findByText(message)).toBeVisible();
       await waitFor(() => expect(submissions).toBe(result === "retry" ? 2 : 1));
-      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
+        result === "retry" ? correctedTakePrompt : originalPrompt,
+      );
       if (result === "retry") {
         fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
         await waitFor(() => expect(submissions).toBe(3));
         expect(await screen.findByText(committedTakeMessage)).toBeVisible();
         expect(batchSequence).toBe(1);
-        return;
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        holdPreview = result === "removed";
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
       }
 
-      fireEvent.click(screen.getByRole("button", { name: "Close" }));
-      holdPreview = result === "removed";
-      fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
       if (result === "project") {
         fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
           target: { value: "web" },
         });
       } else {
-        await waitFor(() => expect(resolveStalePreview).toBeDefined(), { timeout: 3_000 });
+        if (holdPreview)
+          await waitFor(() => expect(resolveStalePreview).toBeDefined(), { timeout: 3_000 });
+        // Typing can empty the prompt while retaining the Take. Clear still offers detachment.
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: "" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveFocus();
         fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
           target: { value: replacementPrompt },
         });
@@ -485,7 +509,9 @@ describe("Dashboard", () => {
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
     );
-    expect(submissions).toBe(result === "available" || result === "unsubmitted" ? 1 : 2);
+    expect(submissions).toBe(
+      result === "retry" ? 4 : result === "available" || result === "unsubmitted" ? 1 : 2,
+    );
   });
 
   it("restores edits for the same backlog item and seeds a different item", async () => {

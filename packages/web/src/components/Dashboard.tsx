@@ -69,11 +69,7 @@ import {
 } from "@/lib/spawn-draft";
 import { readSpawnBatchConflict } from "@/lib/spawn-batch-conflict";
 import { useResolvedSpawnDefaults } from "@/lib/spawn-defaults";
-import {
-  hasBoundedToken,
-  isBacklogItemActivelyWorked,
-  isBacklogOwnerState,
-} from "@/lib/backlog-match";
+import { isBacklogItemActivelyWorked, isBacklogOwnerState } from "@/lib/backlog-match";
 import { reconcileSessionMode, sessionModeOptions } from "@/lib/session-modes";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
@@ -1218,7 +1214,8 @@ export function Dashboard() {
   const [spawning, setSpawning] = useState(false);
   const spawningRef = useRef(false);
   const [spawnTrackerUrl, setSpawnTrackerUrl] = useState<string | null>(null);
-  const spawnRestoredTakeRef = useRef(false);
+  const [spawnRestoredTake, setSpawnRestoredTake] = useState(false);
+  const canClearRestoredTake = spawnRestoredTake && spawnTrackerUrl !== null;
   const [spawnOpen, setSpawnOpen] = useState(false);
   const spawnPromptRef = useRef<HTMLTextAreaElement>(null);
   const spawnHistory = useInputHistory(SPAWN_PROMPT_HISTORY_STORAGE_KEY);
@@ -2019,7 +2016,7 @@ export function Dashboard() {
     const takeProject = draft?.trackerProjectId ?? draft?.preflightBatchProjectId;
     const trackerUrl =
       !ordinary || takeProject === nextProjectId ? (draft?.trackerUrl ?? null) : null;
-    spawnRestoredTakeRef.current = ordinary && trackerUrl !== null;
+    setSpawnRestoredTake(ordinary && trackerUrl !== null);
     setSpawnProjectId(nextProjectId);
     setSpawnPrompt(draft?.prompt ?? "");
     setSpawnAgent(draft?.agent ?? "claude");
@@ -2089,20 +2086,15 @@ export function Dashboard() {
   };
 
   function changeSpawnPrompt(next: string) {
+    if (!spawningRef.current) setSpawnPrompt(next);
+  }
+
+  function clearRestoredTake() {
     if (spawningRef.current) return;
-    // Editing a restored draft in ordinary Spawn can start an independent task.
-    // An untouched draft still retries its Take and reports any existing claim.
-    if (
-      spawnRestoredTakeRef.current &&
-      spawnTrackerUrl &&
-      next.trim() !== spawnPrompt.trim() &&
-      !hasBoundedToken(next, spawnTrackerUrl)
-    ) {
-      setSpawnTrackerUrl(null);
-      resetSpawnPreflightBatch(spawnProjectId);
-      setSpawnError(null);
-    }
-    setSpawnPrompt(next);
+    setSpawnPrompt("");
+    setSpawnTrackerUrl(null);
+    resetSpawnPreflightBatch(spawnProjectId);
+    setSpawnError(null);
   }
 
   // Keep a committed Take attached to its receipt until the draft is detached.
@@ -2110,7 +2102,7 @@ export function Dashboard() {
     const conflict = status === 409 ? readSpawnBatchConflict(failure) : null;
     if (!conflict) return null;
     if (spawnTrackerUrl && conflict.code === "spawn_committed")
-      return `Session ${conflict.sessionId} was already created from this Take. Close this form, open Spawn Session, and replace the prompt to start separate work.`;
+      return `Session ${conflict.sessionId} was already created from this Take. To start separate work, reopen with Spawn Session and use Clear prompt and leave Take.`;
     if (conflict.code !== "spawn_in_progress") resetSpawnPreflightBatch(project);
     return responseErrorMessage(failure, "This spawn submission already has a session.");
   };
@@ -3574,7 +3566,9 @@ export function Dashboard() {
               agentAriaLabel="Spawn agent"
               attachments={spawnAttachments}
               canClose={!spawning}
-              clearLabel="Clear spawn prompt"
+              clearLabel={
+                canClearRestoredTake ? "Clear prompt and leave Take" : "Clear spawn prompt"
+              }
               history={{
                 entries: spawnHistory.entries,
                 onSelect: changeSpawnPrompt,
@@ -3770,6 +3764,7 @@ export function Dashboard() {
               }}
               onClose={closeSpawnModal}
               onPromptChange={changeSpawnPrompt}
+              onPromptClear={canClearRestoredTake ? clearRestoredTake : undefined}
               onRemoveAttachment={(index) => {
                 const attachments = spawnAttachmentsRef.current.filter(
                   (_, currentIndex) => currentIndex !== index,
