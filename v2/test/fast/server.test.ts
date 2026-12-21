@@ -87,6 +87,103 @@ async function startFixtureServer(
 }
 
 describe("startServer", () => {
+  it("pages scoped session summaries before enrichment and keeps legacy lists and detail", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-server-"));
+    const dataDir = join(root, "data");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const task = ` ${"😀".repeat(160_000)} unique-tail`;
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const seed = (
+      id: string,
+      project: string,
+      status: SessionRecord["status"],
+      retainInList?: true,
+    ) =>
+      writeSession(dataDir, {
+        id,
+        project,
+        agent: "codex",
+        prompt: task,
+        originalTaskPrompt: task,
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status,
+        ...(status === "stopped" ? { stopReason: "manual_pause" } : {}),
+        ...(retainInList ? { retainInList } : {}),
+        slots: { title: "A".repeat(50_000) + " title-tail", links: [] },
+      });
+    seed("api-01", "api", "stopped");
+    seed("api-02", "api", "stopped");
+    seed("api-03", "api", "completed");
+    seed("api-04", "api", "killed");
+    seed("api-05", "api", "killed", true);
+    seed("web-01", "web", "stopped");
+    const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+    const url = `http://127.0.0.1:${port}/sessions`;
+    try {
+      const query = `${url}?view=summary&project=api&limit=1&search=unique-tail`;
+      const response = await fetch(query);
+      expect(response.status).toBe(200);
+      const text = await response.clone().text();
+      expect(Buffer.byteLength(text)).toBeLessThan(4096);
+      const first = await response.json();
+      expect(first.sessions).toMatchObject([
+        {
+          id: "api-01",
+          status: "stopped",
+          state: "stopped",
+          taskMatches: true,
+          lifecycle: { instanceId: response.headers.get("x-spur-lifecycle-instance-id") },
+        },
+      ]);
+      expect(first.sessions[0]).not.toHaveProperty("originalTaskPrompt");
+      expect(first.sessions[0].slots.title).toHaveLength(257);
+      expect(first.nextCursor).toEqual(expect.any(String));
+      const byTitle = await (
+        await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`)
+      ).json();
+      expect(byTitle.sessions[0].taskMatches).toBe(true);
+      const next = await (await fetch(`${query}&cursor=${first.nextCursor}`)).json();
+      expect(next.sessions.map((row: { id: string }) => row.id)).toEqual(["api-02"]);
+      expect(next.nextCursor).toBeNull();
+
+      const states = await (
+        await fetch(`${url}?view=summary&project=api&project=web&state=stopped`)
+      ).json();
+      expect(states.sessions.map((row: { id: string }) => row.id)).toEqual([
+        "api-01",
+        "api-02",
+        "web-01",
+      ]);
+      const history = await (await fetch(`${url}?view=summary&scope=history&project=api`)).json();
+      expect(history.sessions.map((row: { id: string }) => row.id)).toEqual(["api-03", "api-05"]);
+
+      const detail = await (await fetch(`${url}/api-03`)).json();
+      expect(detail.prompt).toBe(task);
+      const legacy = await (await fetch(`${url}?view=dashboard&includeCompleted=1`)).json();
+      expect(legacy).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "api-03", prompt: task, originalTaskPrompt: task }),
+          expect.objectContaining({ id: "web-01" }),
+        ]),
+      );
+      expect((await fetch(`${query}&cursor=bad`)).status).toBe(400);
+      expect((await fetch(`${url}?view=summary&limit=101`)).status).toBe(400);
+    } finally {
+      await server.stop();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
     const configPath = join(root, "config.yaml");

@@ -800,11 +800,30 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           false,
           false,
         ),
-        field("view", '"full"|"dashboard"', "Session detail projection.", false, "full"),
+        field("view", '"full"|"dashboard"|"summary"', "Session detail projection.", false, "full"),
         field("link", "string[]", "Repeatable link label or label=URL; all must match."),
+        field("project", "string[]", "Summary only: repeatable project IDs; any matches."),
+        field("state", "string[]", "Summary only: repeatable classified states; any matches."),
+        field(
+          "scope",
+          '"active"|"history"|"all"',
+          "Summary only: active excludes completed and killed status.",
+        ),
+        field("limit", "integer", "Summary only: maximum row count, 1..100 (default 20)."),
+        field(
+          "cursor",
+          "string",
+          "Summary only: nextCursor from the preceding page with the same filters.",
+        ),
+        field(
+          "search",
+          "string",
+          "Summary only: annotate task, title, or branch matches, up to 512 characters.",
+        ),
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
-      response: "SessionListView[]; x-spur-lifecycle-instance-id header",
+      response:
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
     },
   ),
   operation(

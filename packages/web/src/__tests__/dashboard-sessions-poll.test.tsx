@@ -77,6 +77,7 @@ describe("Dashboard sessions poll", () => {
         if (!tagsOk) return new Response("{}", { status: 503 });
         return new Response(JSON.stringify({ tags: TAGS }));
       }
+      if (url === "/api/projects") return new Response("[]");
       if (url.startsWith("/api/runtime/")) return new Response('{"available":false}');
       return new Response("{}");
     });

@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import nextImport from "next";
@@ -11,6 +12,17 @@ import { parseWebHosts } from "./web-hosts.js";
 // the default export at runtime but is typed as the module namespace. Re-type it.
 type NextFactory = (typeof nextImport)["default"];
 const next = nextImport as unknown as NextFactory;
+// The custom handler bypasses Next's router compression. Use the same
+// middleware at the Node response boundary, where Next cannot strip encoding.
+const compression = createRequire(import.meta.url)("next/dist/compiled/compression") as (options: {
+  filter: (request: IncomingMessage, response: ServerResponse) => boolean;
+}) => (request: IncomingMessage, response: ServerResponse, next: () => void) => void;
+const compressSessions = compression({
+  // Next appends headers, so Node can keep Content-Type as a single-item array.
+  filter: (_request, response) =>
+    response.statusCode === 200 &&
+    /^application\/json(?:;|$)/i.test(String(response.getHeader("content-type"))),
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -54,7 +66,12 @@ const tmuxPath = findTmux();
 // needs one server per interface, each with its own terminal WebSocket attach.
 for (const host of hosts) {
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
-    void handle(request, response);
+    const run = () => void handle(request, response);
+    if (request.method === "GET" && request.url?.split("?", 1)[0] === "/api/sessions") {
+      compressSessions(request, response, run);
+    } else {
+      run();
+    }
   });
 
   // Terminal WebSocket shares this server on `/ws` (no separate port or proxy config).

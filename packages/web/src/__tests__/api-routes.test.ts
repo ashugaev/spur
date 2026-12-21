@@ -332,6 +332,29 @@ describe("Spur web API routes", () => {
     },
   );
 
+  it("proxies scoped session pages without waiting for projects or backlog", async () => {
+    const sessions = [sessionFixture()];
+    const nextCursor = "next-page";
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify({ sessions, nextCursor }), {
+        headers: { "x-spur-lifecycle-instance-id": sessions[0]!.lifecycle.instanceId },
+      }),
+    );
+    const response = await listSessions(
+      new NextRequest("http://localhost/api/sessions?project=api&scope=history&limit=3", {
+        headers: { "x-spur-session-summary": "1" },
+      }),
+    );
+    expect(mockedSpurRequest).toHaveBeenCalledWith(
+      "/sessions?project=api&scope=history&limit=3&view=summary",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+    expect(response.headers.get("vary")).toContain("X-Spur-Session-Summary");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toMatchObject({ sessions, nextCursor });
+  });
+
   it.each([
     [completeSession, "complete", { operationId: "click-1", scope: "desk", skipPrCheck: true }],
     [restoreSession, "restore", { operationId: "click-1", force: true, overrideTokenBudget: true }],

@@ -71,6 +71,7 @@ import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
 import { writeStderr } from "./io.js";
 import { readSession } from "./metadata.js";
 import { parseSessionLinkFilters } from "./session-slots.js";
+import { parseSessionSummaryQuery } from "./session-summary.js";
 import {
   parseSessionTransitionsQuery,
   SessionTransitionsCursorError,
@@ -1793,8 +1794,10 @@ export async function startServer(
         const requestedView = url.searchParams.get("view")?.trim().toLowerCase();
         const view = requestedView === "dashboard" ? "dashboard" : "full";
         let links: { label: string; url?: string }[];
+        let summary: ReturnType<typeof parseSessionSummaryQuery> | undefined;
         try {
           links = parseSessionLinkFilters(url.searchParams.getAll("link"));
+          if (requestedView === "summary") summary = parseSessionSummaryQuery(url.searchParams);
         } catch (error) {
           sendJson(response, 400, {
             error: error instanceof Error ? error.message : String(error),
@@ -1805,9 +1808,11 @@ export async function startServer(
         response.once("close", () => {
           if (!response.writableEnded) abort.abort();
         });
-        let sessions: Awaited<ReturnType<typeof service.list>>;
+        let sessions: Awaited<ReturnType<typeof service.list | typeof service.listSummary>>;
         try {
-          sessions = await service.list({ includeCompleted, view, links, signal: abort.signal });
+          sessions = summary
+            ? await service.listSummary(summary, links, abort.signal)
+            : await service.list({ includeCompleted, view, links, signal: abort.signal });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;

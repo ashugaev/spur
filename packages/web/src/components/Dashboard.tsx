@@ -56,6 +56,11 @@ import {
 } from "@/lib/file-attachments";
 import { JiraIcon, isReviewLinkLabel, usePrReadyUrls } from "@/lib/link-icons";
 import { matchesSessionSearch } from "@/lib/session-search";
+import {
+  readDashboardBoard,
+  readDashboardResource,
+  readDashboardSession,
+} from "@/lib/dashboard-sessions";
 import { nextPollDelayMs } from "@/lib/poller";
 import { getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
 import { normalizeBranchName } from "@/lib/branch-name";
@@ -114,6 +119,8 @@ import { tagCatalogQueryKey, useTagCatalog } from "@/hooks/useTagCatalog";
 import { CronJobsModal } from "@/components/CronJobsModal";
 
 const SESSIONS_POLL_INTERVAL_MS = 5_000;
+const PROJECTS_QUERY_KEY = ["dashboard-projects"] as const;
+const BACKLOG_QUERY_KEY = ["dashboard-backlog"] as const;
 const LANE_ORDER_SET: ReadonlySet<string> = new Set(ATTENTION_ZONE_ORDER);
 const DEFAULT_COLLAPSED_MOBILE_CATEGORIES: AttentionLevel[] = ["stopped"];
 const LAST_SPAWN_PROJECT_STORAGE_KEY = "spur:last-spawn-project";
@@ -1110,6 +1117,7 @@ export function Dashboard() {
   // gated behind fetched-session state, not because render-time storage reads
   // are safe in general.
   const [locationSearch, setLocationSearch] = useState("");
+  const [locationReady, setLocationReady] = useState(false);
   const isMobile = useMediaQuery(MOBILE_BREAKPOINT);
   const [projectId, setProjectId] = useState("");
   const { toasts, showErrorToast, dismissToast } = useToasts();
@@ -1324,6 +1332,7 @@ export function Dashboard() {
       setProjectId(new URLSearchParams(search).get("project")?.trim() ?? "");
     };
     syncFromLocation();
+    setLocationReady(true);
     window.addEventListener("popstate", syncFromLocation);
     return () => {
       window.removeEventListener("popstate", syncFromLocation);
@@ -1337,7 +1346,29 @@ export function Dashboard() {
 
   const queryClient = useQueryClient();
   const answerVersion = useRequestAnswers();
-  const sessionsQueryKey = useMemo(() => ["sessions"] as const, []);
+  const showHistory = activeStatFilter === "done";
+  const [searchForRead, setSearchForRead] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setSearchForRead(searchQuery.trim().toLowerCase().slice(0, 512)),
+      220,
+    );
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+  const sessionsQueryKey = useMemo(
+    () =>
+      [
+        "sessions",
+        ...(projectId || showHistory || searchForRead
+          ? [projectId, showHistory, searchForRead]
+          : []),
+      ] as const,
+    [projectId, showHistory, searchForRead],
+  );
+  const activeSessionsKey = useRef(sessionsQueryKey);
+  useLayoutEffect(() => {
+    activeSessionsKey.current = sessionsQueryKey;
+  }, [sessionsQueryKey]);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
   const sessionsReadMsRef = useRef(0);
   const sessionsErrorBaselineRef = useRef(0);
@@ -1359,17 +1390,15 @@ export function Dashboard() {
     error: sessionsError,
   } = useQuery<SpurSessionsResponse>({
     queryKey: sessionsQueryKey,
+    enabled: locationReady,
     // Preserve request projection identity so definite failures can restore the raw snapshot.
     structuralSharing: false,
     queryFn: async ({ signal }) => {
       const startedAt = Date.now();
       try {
         const read = lifecycleRef.current.beginRead();
-        const response = await fetch("/api/sessions", { signal });
-        if (signal.aborted) throw new Error("Session read aborted");
-        if (!response.ok) throw new Error(`sessions ${response.status}`);
-        const result = (await response.json()) as SpurSessionsResponse;
-        if (signal.aborted) throw new Error("Session read aborted");
+        const result = await readDashboardBoard(projectId, searchForRead, showHistory, signal);
+        signal.throwIfAborted();
         const accepted = lifecycleRef.current.accept(
           result.lifecycleInstanceId ?? "",
           result.sessions,
@@ -1400,7 +1429,30 @@ export function Dashboard() {
     // A tab returning from hidden refetches at once, except while polls are
     // failing: then the backoff schedule decides, so focus cannot bypass it.
     refetchOnWindowFocus: (query) => sessionsFailures(query.state) === 0,
-    placeholderData: (prev) => prev,
+    placeholderData: (previous, query) =>
+      (query?.queryKey[1] ?? "") === projectId && (query?.queryKey[2] ?? false) === showHistory
+        ? previous
+        : undefined,
+  });
+  const projectsQuery = useQuery({
+    queryKey: PROJECTS_QUERY_KEY,
+    queryFn: ({ signal }) => readDashboardResource<ProjectInfo>("/api/projects", signal),
+    refetchInterval: 15_000,
+  });
+  const backlogQuery = useQuery({
+    queryKey: [...BACKLOG_QUERY_KEY, projectId],
+    queryFn: ({ signal }) =>
+      readDashboardResource<AvailableBacklogItem>(
+        `/api/backlog?${new URLSearchParams({ project: projectId })}`,
+        signal,
+      ),
+    enabled: !!projectId,
+    refetchInterval: 15_000,
+  });
+  const facetQuery = useQuery({
+    queryKey: ["dashboard-project-facets", searchForRead],
+    queryFn: ({ signal }) => readDashboardBoard("", searchForRead, false, signal),
+    enabled: filtersOpen && !!projectId,
   });
   useEffect(
     () =>
@@ -1425,8 +1477,8 @@ export function Dashboard() {
     () => lifecycleRef.current.project(rawSessions).map((row) => requestAnswers.project(row)),
     [answerVersion, lifecycleVersion, rawSessions],
   );
-  const availableBacklog = data?.backlog ?? [];
-  const projects = data?.projects ?? [];
+  const availableBacklog = backlogQuery.data ?? data?.backlog ?? [];
+  const projects = projectsQuery.data ?? data?.projects ?? [];
   // Single shared catalog source (react-query key ["tag-catalog"]) so the
   // dashboard dots popover and the detail chips popover dedupe on one cache.
   const tagCatalog = useTagCatalog();
@@ -1442,7 +1494,7 @@ export function Dashboard() {
     });
   }, [tagCatalog]);
   const loading = isPending;
-  const projectsKnown = data !== undefined;
+  const projectsKnown = projectsQuery.data !== undefined || data?.projects !== undefined;
   const sessionsErrorToastRef = useRef<{ id: number; message: string } | null>(null);
   const { phase: versionSwitchPhase } = useVersionSwitch();
   const { phase: backendPhase } = useBackendConnection();
@@ -1456,9 +1508,11 @@ export function Dashboard() {
       previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
     previousBackendPhaseRef.current = backendPhase;
     if (!recovered) return;
-    void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+    void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    void queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY });
+    void queryClient.invalidateQueries({ queryKey: BACKLOG_QUERY_KEY });
     void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
-  }, [backendPhase, queryClient, sessionsQueryKey]);
+  }, [backendPhase, queryClient]);
 
   useEffect(() => {
     if (!sessionsError) {
@@ -1655,10 +1709,32 @@ export function Dashboard() {
     [projectId, activeTagFilters, agentFilter, searchQuery, prReadyOnly, prReady],
   );
 
-  const projectCounts = useMemo(
-    () => buildFacetCounts(allSessions, "project", facetFilters, (s) => [s.projectId]),
-    [allSessions, facetFilters],
-  );
+  const projectCounts = useMemo(() => {
+    const facetRows =
+      projectId && facetQuery.data?.lifecycleInstanceId === data?.lifecycleInstanceId
+        ? facetQuery.data?.sessions
+        : undefined;
+    const source = facetRows
+      ? [
+          ...lifecycleRef.current
+            .project(facetRows)
+            .filter((row) => row.project !== projectId)
+            .map((row) =>
+              toDashboardSession(requestAnswers.project(row), projectNameMap.get(row.project)),
+            ),
+          ...projectSessions,
+        ]
+      : allSessions;
+    return buildFacetCounts(source, "project", facetFilters, (s) => [s.projectId]);
+  }, [
+    allSessions,
+    facetFilters,
+    projectId,
+    facetQuery.data,
+    data?.lifecycleInstanceId,
+    projectNameMap,
+    projectSessions,
+  ]);
 
   const allProjectsCount = useMemo(
     () => [...projectCounts.values()].reduce((total, count) => total + count, 0),
@@ -2317,6 +2393,7 @@ export function Dashboard() {
         throw new Error(message);
       }
       const created = (await response.json()) as CreateProjectResponse;
+      queryClient.setQueryData(PROJECTS_QUERY_KEY, created.projects);
       const spawnResponse = await fetch("/api/spawn", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -2387,14 +2464,7 @@ export function Dashboard() {
         throw new Error(payload?.error ?? `Failed to update project (${response.status})`);
       }
       const updated = (await response.json()) as UpdateProjectResponse;
-      queryClient.setQueryData<SpurSessionsResponse>(
-        sessionsQueryKey,
-        (current) =>
-          current && {
-            ...current,
-            projects: updated.projects,
-          },
-      );
+      queryClient.setQueryData(PROJECTS_QUERY_KEY, updated.projects);
       setEditingProject(null);
       setProjectActionError(null);
     } catch (updateError) {
@@ -2419,7 +2489,10 @@ export function Dashboard() {
       if (editingProject?.id === project.id) {
         setEditingProject(null);
       }
-      await queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY }),
+        queryClient.invalidateQueries({ queryKey: sessionsQueryKey }),
+      ]);
       return true;
     } catch (deleteError) {
       const message =
@@ -2472,24 +2545,48 @@ export function Dashboard() {
 
   const reconcileAttempt = async (owner: LifecycleIntent) => {
     if (!lifecycleRef.current.isCurrent(owner)) return;
-    await queryClient.cancelQueries({ queryKey: sessionsQueryKey });
+    const key = activeSessionsKey.current;
+    const project = String(key[1] ?? "");
+    const history = key[2] === true;
+    const search = String(key[3] ?? "");
+    await queryClient.cancelQueries({ queryKey: key });
     const read = lifecycleRef.current.beginRead();
     try {
-      const response = await fetch("/api/sessions", { cache: "no-store" });
-      if (!response.ok)
-        throw new Error(await readApiErrorMessage(response, "Failed to reconcile Spur session"));
-      const result = (await response.json()) as SpurSessionsResponse;
-      const accepted = lifecycleRef.current.accept(
-        result.lifecycleInstanceId ?? "",
-        result.sessions,
-        read,
+      const signal = AbortSignal.timeout(15_000);
+      const result = await readDashboardBoard(
+        project,
+        search,
+        history,
+        signal,
+        "Failed to reconcile Spur session",
       );
-      if (!accepted) return;
+      const visibleIds = new Set(result.sessions.map((row) => row.id));
+      const missing = await Promise.all(
+        [...owner.revisions.keys()]
+          .filter((id) => !visibleIds.has(id))
+          .map(async (id) => {
+            const row = await readDashboardSession(id, signal);
+            return row?.lifecycle?.instanceId === result.lifecycleInstanceId ? row : null;
+          }),
+      );
+      const rows = [...result.sessions, ...missing.filter((row) => row !== null)];
+      const accepted =
+        activeSessionsKey.current === key
+          ? lifecycleRef.current.accept(result.lifecycleInstanceId ?? "", rows, read)
+          : null;
+      if (!accepted) {
+        for (const row of rows) {
+          if (owner.revisions.has(row.id)) lifecycleRef.current.acceptMutation(row, owner, read);
+        }
+        void queryClient.invalidateQueries({ queryKey: activeSessionsKey.current });
+      }
       lifecycleRef.current.releaseUnmatched(owner);
-      queryClient.setQueryData<SpurSessionsResponse>(sessionsQueryKey, {
-        ...result,
-        sessions: accepted,
-      });
+      if (accepted) {
+        queryClient.setQueryData<SpurSessionsResponse>(key, {
+          ...result,
+          sessions: accepted.filter((row) => visibleIds.has(row.id)),
+        });
+      }
     } catch (error) {
       if (!lifecycleRef.current.isCurrent(owner)) return;
       lifecycleRef.current.releaseUnmatched(owner);
@@ -2590,7 +2687,7 @@ export function Dashboard() {
       throw transitionError;
     } finally {
       if (lifecycleRef.current.isCurrent(owner)) {
-        await queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+        await queryClient.invalidateQueries({ queryKey: ["sessions"] });
       }
     }
   };
@@ -2729,7 +2826,7 @@ export function Dashboard() {
       throw completeError;
     } finally {
       if (lifecycleRef.current.isCurrent(owner)) {
-        await queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+        await queryClient.invalidateQueries({ queryKey: ["sessions"] });
       }
     }
   };
@@ -2851,16 +2948,49 @@ export function Dashboard() {
   }, []);
 
   const [askSession, setAskSession] = useState<DashboardSession | null>(null);
-
-  const terminalSession = useMemo(() => {
-    if (!requestedTerminalSessionId) return null;
-    const session = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
-    if (!session) return null;
-    if (!session.runtimeAlive || isTerminalSession(session) || !session.tmuxSession) {
-      return null;
+  const askReadPending = useRef(false);
+  const openRequest = async (session: DashboardSession) => {
+    if (askReadPending.current) return;
+    if (!session.requestNeedsDetail) {
+      setAskSession(session);
+      return;
     }
-    return session;
-  }, [allSessions, requestedTerminalSessionId]);
+    askReadPending.current = true;
+    const read = lifecycleRef.current.beginRead();
+    try {
+      const source = await readDashboardSession(session.id, AbortSignal.timeout(10_000));
+      const accepted = source && lifecycleRef.current.acceptUpdate(source, read);
+      if (!accepted?.request) throw new Error("Question changed. Refresh before answering.");
+      requestAnswers.observe(accepted);
+      setAskSession(toDashboardSession(requestAnswers.project(accepted), session.projectName));
+    } catch (error) {
+      showErrorToast(errorMessage(error, "Failed to load the question"));
+    } finally {
+      askReadPending.current = false;
+    }
+  };
+
+  const listedTerminal = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
+  const terminalRead = useQuery({
+    queryKey: ["dashboard-terminal", requestedTerminalSessionId],
+    enabled: !!requestedTerminalSessionId && !listedTerminal,
+    queryFn: ({ signal }) => readDashboardSession(requestedTerminalSessionId ?? "", signal),
+    refetchInterval: SESSIONS_POLL_INTERVAL_MS,
+  });
+  const terminalCandidate =
+    listedTerminal ??
+    (terminalRead.data &&
+    terminalRead.data.lifecycle.instanceId ===
+      (data?.lifecycleInstanceId ?? lifecycleRef.current.instanceId)
+      ? toDashboardSession(terminalRead.data, projectNameMap.get(terminalRead.data.project))
+      : null);
+  const terminalSession =
+    terminalCandidate?.runtimeAlive &&
+    !isTerminalSession(terminalCandidate) &&
+    terminalCandidate.tmuxSession
+      ? terminalCandidate
+      : null;
+  const terminalKnown = !!terminalCandidate || terminalRead.data === null;
 
   useEffect(() => {
     if (!terminalSession) return;
@@ -2869,7 +2999,7 @@ export function Dashboard() {
 
   useEffect(() => {
     if (
-      loading ||
+      !terminalKnown ||
       !requestedTerminalSessionId ||
       terminalSession ||
       typeof window === "undefined"
@@ -2884,7 +3014,7 @@ export function Dashboard() {
       `${window.location.pathname}${query}${window.location.hash}`,
     );
     setLocationSearch(window.location.search);
-  }, [loading, requestedTerminalSessionId, terminalSession]);
+  }, [terminalKnown, requestedTerminalSessionId, terminalSession]);
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -3476,7 +3606,7 @@ export function Dashboard() {
                   onOpenTerminal={openTerminal}
                   onRestoreSession={handleRestoreSession}
                   onSessionAction={handleRowAction}
-                  onOpenRequest={setAskSession}
+                  onOpenRequest={openRequest}
                   projectFilterId={projectId || undefined}
                   onToggle={isMobile ? toggleCollapsed : undefined}
                   rows={grouped[level]}
@@ -3491,7 +3621,11 @@ export function Dashboard() {
           {askSession ? (
             <NeedsInputDialog
               // Live list entry feeds progress; the opened snapshot keeps the modal up once answered.
-              session={allSessions.find((entry) => entry.id === askSession.id) ?? askSession}
+              session={
+                allSessions.find(
+                  (entry) => entry.id === askSession.id && !entry.requestNeedsDetail,
+                ) ?? askSession
+              }
               onAnswered={() => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey })}
               onClose={() => setAskSession(null)}
             />
@@ -3525,7 +3659,7 @@ export function Dashboard() {
           ) : null}
         </main>
         <ToastViewport toasts={toasts} onDismiss={dismissToast} />
-        <StatusBar onOpenCron={() => setCronOpen(true)} />
+        <StatusBar onOpenCron={() => setCronOpen(true)} sessionsKey={sessionsQueryKey} />
       </div>
     </TagsContext.Provider>
   );
