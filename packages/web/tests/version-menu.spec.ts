@@ -475,6 +475,7 @@ test.describe("Version menu Auto checkbox", () => {
   });
 
   test("a refused Auto write says why instead of silently snapping back", async ({ page }) => {
+    const autoUpdateWrites: unknown[] = [];
     let releaseAutoUpdate: (() => void) | undefined;
     const autoUpdateDelay = new Promise<void>((resolve) => {
       releaseAutoUpdate = resolve;
@@ -491,6 +492,7 @@ test.describe("Version menu Auto checkbox", () => {
       {
         autoUpdateDelay,
         autoUpdateResponse: { status: 409, body: { error: "config changed on disk" } },
+        onAutoUpdate: (body) => autoUpdateWrites.push(body),
       },
     );
 
@@ -509,6 +511,10 @@ test.describe("Version menu Auto checkbox", () => {
       await autoUpdate.click();
       await expect(autoUpdate).toBeDisabled();
       await expect(autoUpdate).toBeFocused();
+      const bounds = await autoUpdate.boundingBox();
+      if (!bounds) throw new Error("Pending Auto update checkbox has no bounds");
+      await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await expect(autoUpdate).toBeFocused();
     } finally {
       releaseAutoUpdate?.();
     }
@@ -521,6 +527,7 @@ test.describe("Version menu Auto checkbox", () => {
     );
     await expect(rollbackNotice).toBeVisible();
     await expect(autoUpdate).not.toBeChecked();
+    expect(autoUpdateWrites).toEqual([{ enabled: true }]);
   });
 
   test("after a confirmed switch disarms auto-update, the reloaded page reopens with the box unchecked", async ({

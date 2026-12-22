@@ -483,6 +483,11 @@ export function VersionMenu() {
             className={`flex shrink-0 items-center gap-1.5 text-[var(--color-text-secondary)] ${
               autoUpdateMutation.isPending ? "cursor-not-allowed" : "cursor-pointer"
             }`}
+            onPointerDown={(event) => {
+              // Pending pointer hits land on the label. Keep focus on the checkbox.
+              if (autoUpdateInFlight.current || autoUpdateMutation.isPending)
+                event.preventDefault();
+            }}
             title="Update automatically as soon as a new version is detected"
           >
             <span
@@ -502,7 +507,7 @@ export function VersionMenu() {
               className={`${CHECKBOX_CLASS} aria-disabled:pointer-events-none aria-disabled:opacity-50 max-sm:h-4 max-sm:w-4`}
               type="checkbox"
               onChange={(event) => {
-                if (autoUpdateInFlight.current) return;
+                if (autoUpdateInFlight.current || autoUpdateMutation.isPending) return;
                 autoUpdateInFlight.current = true;
                 autoUpdateMutation.mutate(event.target.checked);
               }}
