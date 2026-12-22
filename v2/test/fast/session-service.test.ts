@@ -8829,6 +8829,144 @@ describe("SessionService", () => {
     expect(service.listAvailableBacklog()).toEqual([backlogItem]);
   });
 
+  describe("background backlog Take", () => {
+    const url = "https://jira.example.com/browse/WEB-17";
+    const request = {
+      project: "api",
+      prompt: "Fix checkout",
+      backlogUrl: url,
+      slots: { links: [{ label: "tracker", url }] },
+    };
+
+    async function setupTake() {
+      mockClaudeJsonlState("waiting");
+      const sessions = createSessionStore();
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      let nextId = 1;
+      reserveNextSessionIdMock.mockImplementation(async () => `api-${nextId++}`);
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          ...config.projects,
+          api: {
+            ...config.projects.api,
+            backlog: {
+              features: {
+                source: "jira",
+                provider: "jira",
+                query: "project = WEB",
+                intervalMs: 60_000,
+                runOnStart: false,
+              },
+            },
+          },
+        },
+      });
+      const item = {
+        provider: "jira" as const,
+        projectId: "api",
+        backlogId: "features",
+        externalId: "10001",
+        key: "WEB-17",
+        title: "Fix checkout",
+        url,
+        fetchedAt: "2026-06-16T12:00:00.000Z",
+        position: 0,
+      };
+      readAvailableBacklogItemsMock.mockReturnValue([item]);
+      readHostMemoryMock.mockReturnValue({
+        totalBytes: 65_000_000 * 1024,
+        availableBytes: 1,
+        swapTotalBytes: 0,
+        swapFreeBytes: 0,
+      });
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+      return { item, sessions, service };
+    }
+
+    it("refuses a stale Take for a full-prompt owner and releases the unused batch", async () => {
+      isolateSessionSlotTool();
+      const { item, sessions, service } = await setupTake();
+      try {
+        expect(service.listUnworkedBacklog("api")).toEqual([item]);
+        const { preflightBatchId } = await service.createPreflightBatch("api");
+        vi.spyOn(
+          service as unknown as {
+            prepareSessionAuthorization(): Promise<AuthRegistration | undefined>;
+          },
+          "prepareSessionAuthorization",
+        ).mockResolvedValueOnce({
+          sessionId: "api-1",
+          provider: "claude",
+          mode: "pinned",
+          accountId: "primary",
+          effectiveAccountId: "primary",
+          generation: 1,
+          endpoint: "http://127.0.0.1:9999",
+          token: "fixture-routing-key",
+        });
+        sessions.set(
+          "api-99",
+          runningSession({ id: "api-99", prompt: `${"x".repeat(4000)} ${url}` }),
+        );
+        await expect(
+          service.spawnInBackground({ ...request, preflightBatchId }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          message: expect.stringContaining("Backlog item is no longer available"),
+        });
+        expect([...sessions.keys()]).toEqual(["api-99"]);
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith("api-1");
+        sessions.delete("api-99");
+        await expect(
+          service.spawnInBackground({ ...request, preflightBatchId }),
+        ).resolves.toMatchObject({
+          slots: request.slots,
+          status: "spawning",
+        });
+      } finally {
+        service.dispose();
+        await service.settleBackgroundSpawns();
+      }
+    });
+
+    it("admits one of two concurrent Takes and still reports the committed batch on retry", async () => {
+      const { sessions, service } = await setupTake();
+      try {
+        const firstBatch = await service.createPreflightBatch("api");
+        const secondBatch = await service.createPreflightBatch("api");
+        const results = await Promise.allSettled([
+          service.spawnInBackground({ ...request, ...firstBatch }),
+          service.spawnInBackground({ ...request, ...secondBatch }),
+        ]);
+        expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+        const winner = results[0].status === "fulfilled" ? 0 : 1;
+        const accepted = results[winner];
+        expect(accepted).toMatchObject({ status: "fulfilled", value: { slots: request.slots } });
+        expect(results[1 - winner]).toMatchObject({
+          status: "rejected",
+          reason: {
+            statusCode: 409,
+            message: expect.stringContaining("Backlog item is no longer available"),
+          },
+        });
+        expect(sessions.size).toBe(1);
+        expect(service.listUnworkedBacklog("api")).toEqual([]);
+        await expect(
+          service.spawnInBackground({ ...request, ...(winner === 0 ? firstBatch : secondBatch) }),
+        ).rejects.toMatchObject({
+          payload: { code: "spawn_committed", sessionId: [...sessions.keys()][0] },
+        });
+        expect(sessions.size).toBe(1);
+      } finally {
+        service.dispose();
+        await service.settleBackgroundSpawns();
+      }
+    });
+  });
+
   it("concatenates per-backlog blocks in config order without a global fetchedAt/position sort", async () => {
     mockClaudeJsonlState("waiting");
     createSessionStore();

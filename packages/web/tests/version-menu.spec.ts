@@ -287,7 +287,7 @@ test.describe("Version menu Auto checkbox", () => {
       await checkbox.click();
       await expect.poll(() => autoUpdateCalls).toEqual(expectedRequests);
       await expect(checkbox).toBeVisible();
-      await expect(checkbox).toBeDisabled();
+      await expect(checkbox).toHaveAttribute("aria-disabled", "true");
     } finally {
       releaseAutoUpdate();
     }
@@ -517,24 +517,39 @@ test.describe("Version menu Auto checkbox", () => {
       exact: true,
     });
     await trigger.click();
-    const checkbox = page.getByRole("checkbox", { name: "Auto update" });
+    const rollbackNotice = page.getByTestId("version-update-failure");
+    await expect(rollbackNotice).toBeVisible();
+    const checkbox = page.getByRole("checkbox", { name: "Auto update", exact: true });
+    await expect(checkbox).not.toBeChecked();
     const expectedRequests = [{ method: "POST", body: { enabled: true } }];
+    const response = page.waitForResponse(
+      (result) =>
+        new URL(result.url()).pathname === "/api/runtime/auto-update" &&
+        result.request().method() === "POST",
+    );
     try {
       await checkbox.focus();
       await expect(checkbox).toBeFocused();
       await checkbox.press("Space");
       await expect.poll(() => autoUpdateCalls).toEqual(expectedRequests);
       await expect(checkbox).toBeVisible();
-      await expect(checkbox).toBeDisabled();
-      await expect(trigger).toBeFocused();
+      await expect(checkbox).toHaveAttribute("aria-disabled", "true");
+      await expect(checkbox).toBeFocused();
+      const bounds = await checkbox.boundingBox();
+      if (!bounds) throw new Error("Pending Auto update checkbox has no bounds");
+      await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await expect(checkbox).toBeFocused();
     } finally {
       releaseAutoUpdate();
     }
 
+    const refusal = await response;
+    expect(refusal.status()).toBe(409);
+    expect(refusal.request().postDataJSON()).toEqual({ enabled: true });
     const error = page.getByTestId("version-auto-update-error");
     await expect(error).toBeVisible();
     await expect(error).toHaveText("config changed on disk");
-    await expect(page.getByTestId("version-update-failure")).toBeVisible();
+    await expect(rollbackNotice).toBeVisible();
     await expect(checkbox).toBeEnabled();
     await expect(checkbox).not.toBeChecked();
     expect(autoUpdateCalls).toEqual(expectedRequests);

@@ -214,7 +214,7 @@ export function VersionMenu() {
     key: number;
   }>({ version: null, key: 0 });
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const autoUpdateRef = useRef<HTMLInputElement | null>(null);
+  const autoUpdateInFlight = useRef(false);
   const queryClient = useQueryClient();
 
   const infoQuery = useQuery<RuntimeInfoResponse>({
@@ -313,6 +313,9 @@ export function VersionMenu() {
           : old,
       );
     },
+    onSettled: () => {
+      autoUpdateInFlight.current = false;
+    },
   });
 
   const triggerLabel = (() => {
@@ -399,15 +402,7 @@ export function VersionMenu() {
     <div
       ref={popover.containerRef}
       className="min-w-0"
-      onBlur={(event) => {
-        const checkbox = autoUpdateRef.current;
-        if (checkbox?.disabled && event.target === checkbox && event.relatedTarget === null) {
-          // Disabling a focused checkbox can blur it without moving focus outside the menu.
-          if (!phone) triggerRef.current?.focus({ preventScroll: true });
-          return;
-        }
-        popover.onBlur(event);
-      }}
+      onBlur={popover.onBlur}
       onMouseEnter={popover.onMouseEnter}
       onMouseLeave={popover.onMouseLeave}
     >
@@ -488,6 +483,11 @@ export function VersionMenu() {
             className={`flex shrink-0 items-center gap-1.5 text-[var(--color-text-secondary)] ${
               autoUpdateMutation.isPending ? "cursor-not-allowed" : "cursor-pointer"
             }`}
+            onPointerDown={(event) => {
+              // Pending pointer hits land on the label. Keep focus on the checkbox.
+              if (autoUpdateInFlight.current || autoUpdateMutation.isPending)
+                event.preventDefault();
+            }}
             title="Update automatically as soon as a new version is detected"
           >
             <span
@@ -499,14 +499,18 @@ export function VersionMenu() {
               </b>
             </span>
             <input
-              ref={autoUpdateRef}
               aria-label="Auto update"
+              // Native disabling blurs the checkbox and dismisses the panel.
+              aria-disabled={autoUpdateMutation.isPending || undefined}
               checked={autoUpdateOn}
               // Phone sheet draws the large 16px box.
-              className={`${CHECKBOX_CLASS} max-sm:h-4 max-sm:w-4`}
-              disabled={autoUpdateMutation.isPending}
+              className={`${CHECKBOX_CLASS} aria-disabled:pointer-events-none aria-disabled:opacity-50 max-sm:h-4 max-sm:w-4`}
               type="checkbox"
-              onChange={(event) => autoUpdateMutation.mutate(event.target.checked)}
+              onChange={(event) => {
+                if (autoUpdateInFlight.current || autoUpdateMutation.isPending) return;
+                autoUpdateInFlight.current = true;
+                autoUpdateMutation.mutate(event.target.checked);
+              }}
             />
           </label>
         </div>
