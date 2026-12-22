@@ -960,9 +960,34 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
 function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
+  const cold = queuedMessages.coldInput;
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(cold &&
+    typeof cold.agentSessionId === "string" &&
+    Array.isArray(cold.messages) &&
+    cold.messages.every((message) => typeof message === "string")
+      ? {
+          coldInput: {
+            agentSessionId: cold.agentSessionId,
+            messages: cold.messages,
+            ...(cold.restoreAttempted === true ? { restoreAttempted: true as const } : {}),
+            ...(cold.attempt &&
+            typeof cold.attempt.message === "string" &&
+            typeof cold.attempt.typedAt === "string"
+              ? {
+                  attempt: {
+                    ...normalizeQueuedMessageTyped(cold.attempt),
+                    ...(typeof cold.attempt.queueMessage === "string"
+                      ? { queueMessage: cold.attempt.queueMessage }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1015,8 +1040,7 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
   }));
 }
 
-// A malformed ackBaseline drops alone: the marker then re-queues on restart,
-// the same as an unconfirmed ack.
+// Drop a malformed baseline while retaining the typed marker and its queue scope.
 function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {

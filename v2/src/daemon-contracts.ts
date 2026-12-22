@@ -186,13 +186,20 @@ const send = body("SendMessageRequest", [
     "Requires queue:false; interrupts active work, killing the tool call in flight. Repeats within 5 seconds queue at the tail; waiting sessions receive ordinary delivery.",
   ),
   forceQuota,
+  field(
+    "wakeIfStopped",
+    "boolean",
+    "Operator plain text only. Accept into the queue before native resume. Hold unconfirmed input for acknowledgement.",
+    false,
+    false,
+  ),
 ]);
 const restore = body("RestoreSessionRequest", [
   field("operationId", "string", "Optional lifecycle operation ID for receipt reconciliation."),
   field(
     "restart",
     "boolean",
-    "Restart a running terminal session; restore endpoint only.",
+    "Restart a running terminal session with no queued cold prompts; restore endpoint only.",
     false,
     false,
   ),
@@ -1037,7 +1044,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_session",
     "GET",
     "/sessions/{sessionId}",
-    "Read complete session state, lifecycle, services and artifacts.",
+    "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
     { response: "SessionView" },
   ),
   operation(
@@ -1294,7 +1301,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1312,7 +1319,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
-    "Remove queued message by trimmed text.",
+    "Remove queued message by trimmed text. Messages behind a removed unconfirmed cold head retain native readiness and acknowledgement checks.",
     {
       body: body("QueueMessageRequest", [
         field("message", "string", "Nonblank queued message text, trimmed before lookup.", true),

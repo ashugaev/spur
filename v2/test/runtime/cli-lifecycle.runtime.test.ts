@@ -4594,6 +4594,455 @@ projects:
     expect(result.spawned.agent).toBe("claude");
   });
 
+  it("accepts two cold prompts and acknowledges them on the same native conversation", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-cold-send-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const configPath = await context.writeConfig(
+      "cold-send.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          configPath,
+          "spawn",
+          "api",
+          "initial cold task",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    await pollUntil(async () => captureTmuxPane(spawned.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: initial cold task"),
+    });
+    const nativeId = readSession(context.dataDir, spawned.id)?.agentSessionId;
+    expect(nativeId).toBeTruthy();
+    await killTmuxSession(spawned.tmuxSession);
+    await pollUntil(() => context.fetchJson<SessionView>(`/sessions/${spawned.id}`), {
+      timeoutMs: 15_000,
+      accept: (view) => view.coldPromptAvailable === true,
+    });
+    for (const body of ["null", "[]"]) {
+      await expect(
+        context.fetchJson(`/sessions/${spawned.id}/send`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+          body,
+        }),
+      ).rejects.toThrow("Expected a send request object");
+    }
+    await expect(
+      context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-spur-origin": "ui",
+          "x-spur-caller-session": spawned.id,
+        },
+        body: JSON.stringify({ message: "agent prompt", wakeIfStopped: true }),
+      }),
+    ).rejects.toThrow("Cold prompts require operator input");
+    expect(readSession(context.dataDir, spawned.id)?.queuedMessages?.messages ?? []).toEqual([]);
+    const send = (message: string) =>
+      context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify({ message, queue: true, wakeIfStopped: true }),
+      });
+    const first = await send("first cold prompt");
+    const second = await send("second cold prompt");
+    expect([first, second]).toEqual([
+      { sessionId: spawned.id, queued: true },
+      { sessionId: spawned.id, queued: true },
+    ]);
+    const pane = await pollUntil(async () => captureTmuxPane(spawned.id), {
+      timeoutMs: 45_000,
+      accept: (output) => output.includes("ack: second cold prompt"),
+    });
+    expect(pane.match(/ack: first cold prompt\b/g)).toHaveLength(1);
+    expect(pane.match(/ack: second cold prompt\b/g)).toHaveLength(1);
+    expect(pane.indexOf("ack: first cold prompt")).toBeLessThan(
+      pane.indexOf("ack: second cold prompt"),
+    );
+    const settled = await pollUntil(
+      () => context.fetchJson<SessionView>(`/sessions/${spawned.id}`),
+      {
+        timeoutMs: 10_000,
+        accept: (view) => !view.queuedMessages?.coldInputPending,
+      },
+    );
+    expect(settled.agentSessionId).toBe(nativeId);
+    const recoveries = readEventLog(context.dataDir).filter(
+      (entry) => entry.sessionId === spawned.id && entry.event === "session.recover.started",
+    );
+    expect(recoveries).toHaveLength(1);
+  });
+
+  it("keeps a live-admitted cold queue stopped after held-head removal and daemon restart", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-cold-remove-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const configPath = await context.writeConfig(
+      "cold-remove.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (await context.execCli(["--config", configPath, "spawn", "api", "base task", "--json"]))
+        .stdout,
+    ) as SessionView;
+    await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: base task"),
+    });
+    await waitForCleanTodoLedger(context, spawned.id);
+    const readRecord = () => readSession(context.dataDir, spawned.id);
+    const running = readRecord();
+    const native = running?.agentSessionId;
+    if (!running || !native || !context.env.HOME) throw new Error("Missing fixture native session");
+    expect(running.status).toBe("running");
+    const projects = join(context.env.HOME, ".claude", "projects");
+    const file = (await readdir(projects))
+      .map((directory) => join(projects, directory, `${native}.jsonl`))
+      .find(existsSync);
+    if (!file) throw new Error("Missing fixture native transcript");
+    const head = "unconfirmed head";
+    const tagged = "live-admitted follower";
+    const ordinary = "ordinary follower";
+    // Seed the unresolved submission without giving the fixture a matching transcript row.
+    writeSession(context.dataDir, {
+      ...running,
+      queuedMessages: {
+        messages: [head],
+        awaitingPrompt: true,
+        coldInput: {
+          agentSessionId: native,
+          messages: [head],
+          attempt: {
+            message: head,
+            typedAt: new Date().toISOString(),
+            ackBaseline: { agent: "claude", file, size: (await readFile(file)).length },
+          },
+        },
+      },
+    });
+    const url = `/sessions/${spawned.id}`;
+    const post = (route: string, body: object) =>
+      context.fetchJson(`${url}/${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify(body),
+      });
+    await expect(post("send", { message: tagged, wakeIfStopped: true })).resolves.toEqual({
+      sessionId: spawned.id,
+      queued: true,
+    });
+    await post("send", { message: ordinary, queue: true });
+    expect(readRecord()?.queuedMessages?.coldInput).toMatchObject({ messages: [head, tagged] });
+    expect(readRecord()?.queuedMessages?.coldInput?.restoreAttempted).toBeUndefined();
+
+    await killTmuxSession(spawned.tmuxSession);
+    await pollUntil(() => context.fetchJson<SessionView>(url), {
+      timeoutMs: 15_000,
+      accept: (view) => view.stopReason === "runtime_lost",
+    });
+    await post("queue/remove", { message: head });
+    const recoveries = () =>
+      readEventLog(context.dataDir).filter(
+        (entry) => entry.sessionId === spawned.id && entry.event === "session.recover.started",
+      );
+    const verifyRetained = () => {
+      expect(readRecord()?.status).toBe("stopped");
+      expect(readRecord()?.queuedMessages?.coldInput).toEqual({
+        agentSessionId: native,
+        messages: [tagged, ordinary],
+        restoreAttempted: true,
+      });
+      expect(recoveries()).toEqual([]);
+    };
+    verifyRetained();
+    await stopDaemonByPid(daemon.info.pid);
+    delete currentActiveContext().daemonPid;
+    const restarted = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = restarted.info.pid;
+    await context.fetchJson<SessionView>(url);
+    verifyRetained();
+    expect(await tmuxSessionExists(spawned.id)).toBe(false);
+
+    await expect(post("restore", {})).resolves.toMatchObject({
+      status: "running",
+      agentSessionId: native,
+    });
+    const pane = await pollUntil(() => captureTmuxPane(spawned.id), {
+      // Explicit Restore warmup and the Claude prompt grace both apply.
+      timeoutMs: 60_000,
+      accept: (output) => output.includes(`ack: ${ordinary}`),
+    });
+    expect(pane).toContain(`ack: ${tagged}`);
+    expect(pane.indexOf(`ack: ${tagged}`)).toBeLessThan(pane.indexOf(`ack: ${ordinary}`));
+    await pollUntil(async () => readRecord(), {
+      timeoutMs: 10_000,
+      accept: (record) => record !== null && !record.queuedMessages?.coldInput,
+    });
+    const log = (await context.readAgentLog(spawned.id)).split("\n");
+    expect(log.filter((line) => line.startsWith(`startup:resume:${native}:`))).toHaveLength(1);
+    expect(log.filter((line) => line === tagged)).toHaveLength(1);
+    expect(log.filter((line) => line === ordinary)).toHaveLength(1);
+    expect(log).not.toContain(head);
+    expect(recoveries()).toEqual([]);
+  });
+
+  const coldCases = ["ledger", "question", "consent"];
+  it.each(coldCases)("restores cold input with ToDo migration (%s)", async (change) => {
+    const ask = change !== "ledger";
+    const consent = change === "consent";
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-cold-restore-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    if (consent) {
+      const policy = join(context.rootDir, "consent-policy.json");
+      await writeFile(policy, JSON.stringify({ repositories: ["fixture/consent"] }));
+      context.env["SPUR_REVIEW_APP_CONFIG"] = policy;
+    }
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const claude = join(context.fakeBinDir, "claude");
+    await writeFile(join(context.fakeBinDir, "claude-base"), await readFile(claude));
+    await writeFile(
+      claude,
+      `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--resume" ]]; then
+  touch "$SPUR_FAKE_AGENT_LOG_DIR/restore-entered"
+  until [[ -f "$SPUR_FAKE_AGENT_LOG_DIR/restore-ready" ]]; do sleep 0.05; done
+fi
+source "$(dirname "$0")/claude-base"
+`,
+    );
+    const configPath = await context.writeConfig(
+      "cold-restore.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(configPath);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (await context.execCli(["--config", configPath, "spawn", "api", "base task", "--json"]))
+        .stdout,
+    ) as SessionView;
+    const readRecord = () => readSession(context.dataDir, spawned.id);
+    await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 15_000,
+      accept: (pane) => pane.includes("ack: base task"),
+    });
+    await killTmuxSession(spawned.tmuxSession);
+    await pollUntil(() => context.fetchJson<SessionView>(`/sessions/${spawned.id}`), {
+      timeoutMs: 15_000,
+      accept: (view) => view.coldPromptAvailable === true && view.stopReason === "runtime_lost",
+    });
+    const stopped = readRecord();
+    if (!stopped?.agentSessionId || !stopped.agentLaunchId)
+      throw new Error("Missing stopped native session and launch IDs");
+    if (consent) {
+      await execFileAsync("git", [
+        "-C",
+        stopped.worktreePath,
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/fixture/consent",
+      ]);
+    }
+    const messages = ["keep this prompt", "second cold prompt"];
+    const { todoLedgerVersion: _ledger, ...legacy } = stopped;
+    writeSession(context.dataDir, {
+      ...legacy,
+      taskStatus: {
+        state: "completed",
+        revision: stopped.taskStatusRevision ?? 0,
+        agentLaunchId: stopped.agentLaunchId,
+        updatedAt: stopped.updatedAt,
+      },
+      queuedMessages: {
+        messages,
+        awaitingPrompt: false,
+        coldInput: { agentSessionId: stopped.agentSessionId, messages, restoreAttempted: true },
+      },
+    });
+
+    const restore = context.fetchJson<SessionView>(`/sessions/${spawned.id}/restore`, {
+      method: "POST",
+    });
+    try {
+      await pollUntil(async () => readRecord(), {
+        timeoutMs: 15_000,
+        accept: (record) =>
+          record?.status === "running" && existsSync(join(context.agentLogDir, "restore-entered")),
+      });
+      expect(readRecord()).not.toHaveProperty("taskStatus");
+      expect(readRecord()).not.toHaveProperty("todoLedgerVersion");
+      await context.fetchJson(`/sessions/${spawned.id}/todo`);
+      expect(readRecord()?.todoLedgerVersion).toBe(1);
+      if (ask) {
+        const ready = readRecord();
+        if (!ready?.agentLaunchId) throw new Error("Missing resumed pane launch ID");
+        await context.fetchJson(`/sessions/${spawned.id}/task-status`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-spur-caller-session": spawned.id },
+          body: JSON.stringify({
+            state: "needs_input",
+            revision: ready.taskStatusRevision ?? 0,
+            agentLaunchId: ready.agentLaunchId,
+            questions: [
+              {
+                question: consent ? "Allow the fixture flag?" : "Which target?",
+                options: [],
+                images: [],
+              },
+            ],
+            ...(consent
+              ? {
+                  interfaceManifest: {
+                    version: 1,
+                    repository: "fixture/consent",
+                    baseBranch: "main",
+                    surfaces: [
+                      {
+                        kind: "CLI",
+                        id: "run",
+                        before: ["No flags"],
+                        after: ["Accept flag"],
+                        constraints: [],
+                      },
+                    ],
+                  },
+                }
+              : {}),
+          }),
+        });
+      } else {
+        const afterRemoval = await context.fetchJson<SessionView>(
+          `/sessions/${spawned.id}/queue/remove`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ message: messages[1] }),
+          },
+        );
+        expect(afterRemoval.queuedMessages?.messages).toEqual([messages[0]]);
+      }
+    } finally {
+      await writeFile(join(context.agentLogDir, "restore-ready"), "");
+      await expect(restore).resolves.toMatchObject({
+        status: "running",
+        agentSessionId: stopped.agentSessionId,
+      });
+    }
+    const attachment = {
+      name: "queued-fixture.txt",
+      data: Buffer.from("fixture").toString("base64"),
+    };
+    const artifactDir = join(context.dataDir, "session-artifacts", spawned.id);
+    if (ask) {
+      const restored = await restore;
+      expect(restored.request).toMatchObject(
+        consent
+          ? { kind: "consent", summary: "Allow the fixture flag?" }
+          : { kind: "question", questions: [{ question: "Which target?" }] },
+      );
+      expect(restored.error).toBeUndefined();
+      expect(restored.queuedMessages?.messages).toEqual(messages);
+      const beforeAnswer = await captureTmuxPane(spawned.id);
+      expect(beforeAnswer).not.toContain("This session was restored");
+      expect(beforeAnswer).not.toContain("ack: keep this prompt");
+      if (consent) {
+        const message = "ordinary live queue during consent";
+        const originalArtifacts = (await readdir(artifactDir)).sort();
+        const response = await fetch(`http://127.0.0.1:${port}/sessions/${spawned.id}/send`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+          body: JSON.stringify({ message, queue: true, attachments: [attachment] }),
+        });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          error: "Answer the pending interface consent before queueing a message.",
+        });
+        const view = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
+        expect(view.request).toEqual(restored.request);
+        expect(view.queuedMessages?.messages).toEqual(messages);
+        expect((await readdir(artifactDir)).sort()).toEqual(originalArtifacts);
+        expect(await captureTmuxPane(spawned.id)).not.toContain(message);
+      }
+      await context.execCli([
+        "--config",
+        configPath,
+        "answer",
+        "--session",
+        spawned.id,
+        ...(consent ? ["--option", "rejected"] : ["fixture target"]),
+        "--json",
+      ]);
+    }
+    const answerAck = consent
+      ? "ack: Answer to your interface approval request: rejected"
+      : "ack: Answers to your questions:";
+    const pane = await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 55_000,
+      accept: (pane) => pane.includes(ask ? answerAck : "ack: keep this prompt"),
+    });
+    expect(pane.match(/ack: keep this prompt\b/g)).toHaveLength(1);
+    if (ask) {
+      if (!consent) expect(pane).toContain("fixture target");
+      expect(pane.match(/ack: second cold prompt\b/g)).toHaveLength(1);
+      expect(pane.split(answerAck)).toHaveLength(2);
+      expect(pane.indexOf("ack: keep this prompt")).toBeLessThan(
+        pane.indexOf("ack: second cold prompt"),
+      );
+      expect(pane.indexOf("ack: second cold prompt")).toBeLessThan(pane.indexOf(answerAck));
+    } else expect(pane).not.toContain("second cold prompt");
+    await pollUntil(async () => readRecord(), {
+      timeoutMs: 10_000,
+      accept: (record) =>
+        record !== null &&
+        !record.queuedMessages?.coldInput &&
+        !record.finalQuestionAnswers?.length,
+    });
+    if (consent) {
+      await context.fetchJson(`/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify({
+          message: "queue after decision",
+          queue: true,
+          attachments: [attachment],
+        }),
+      });
+      expect(
+        (await readdir(artifactDir)).filter((name) => name.endsWith(attachment.name)),
+      ).toHaveLength(1);
+    }
+  });
+
   it("restores a manually stopped session in place without sending a restore prompt", async () => {
     const result = await runRestoreScenario({
       configName: "restore-paused.yaml",
@@ -4656,6 +5105,137 @@ projects:
   it("restores a codex session through the native resume command", async () => {
     const result = await runRestoreScenario({ agent: "codex", configName: "restore-codex.yaml" });
     expect(result.spawned.agent).toBe("codex");
+  });
+
+  it("blocks attached Queue before the Codex native dialog override during bound consent", async () => {
+    const port = await findFreePort();
+    const context = await createRuntimeTestContext(port);
+    const sessionPrefix = `rt-codex-consent-${port}`;
+    activeContexts.push({ context, sessionPrefix });
+    const policy = join(context.rootDir, "consent-policy.json");
+    await writeFile(policy, JSON.stringify({ repositories: ["fixture/consent"] }));
+    context.env["SPUR_REVIEW_APP_CONFIG"] = policy;
+    await syncTmuxEnvironment({
+      HOME: context.env.HOME,
+      PATH: context.env.PATH,
+      SPUR_FAKE_AGENT_LOG_DIR: context.agentLogDir,
+    });
+    const config = await context.writeConfig(
+      "codex-consent.yaml",
+      baseConfig(context, sessionPrefix),
+    );
+    const daemon = await context.startDaemon(config);
+    currentActiveContext().daemonPid = daemon.info.pid;
+    const spawned = JSON.parse(
+      (
+        await context.execCli([
+          "--config",
+          config,
+          "spawn",
+          "api",
+          "initial task",
+          "--agent",
+          "codex",
+          "--json",
+        ])
+      ).stdout,
+    ) as SessionView;
+    const send = (body: object) =>
+      fetch(`http://127.0.0.1:${port}/sessions/${spawned.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-spur-origin": "ui" },
+        body: JSON.stringify(body),
+      });
+    const showDialog = await send({ message: "show-fixture-mcp-dialog", queue: false });
+    expect(showDialog.ok).toBe(true);
+    await waitForCleanTodoLedger(context, spawned.id);
+    await pollUntil(() => captureTmuxPane(spawned.id), {
+      timeoutMs: 10_000,
+      accept: (pane) => pane.includes('to run tool "fixture_tool"?'),
+    });
+    const record = readSession(context.dataDir, spawned.id);
+    if (!record?.agentLaunchId) throw new Error("Missing Codex launch ID");
+    await execFileAsync("git", [
+      "-C",
+      record.worktreePath,
+      "remote",
+      "set-url",
+      "origin",
+      "https://github.com/fixture/consent",
+    ]);
+    await context.fetchJson(`/sessions/${spawned.id}/task-status`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-spur-caller-session": spawned.id },
+      body: JSON.stringify({
+        state: "needs_input",
+        revision: record.taskStatusRevision ?? 0,
+        agentLaunchId: record.agentLaunchId,
+        questions: [{ question: "Allow the fixture flag?", options: [], images: [] }],
+        interfaceManifest: {
+          version: 1,
+          repository: "fixture/consent",
+          baseBranch: "main",
+          surfaces: [
+            {
+              kind: "CLI",
+              id: "run",
+              before: ["No flags"],
+              after: ["Accept flag"],
+              constraints: [],
+            },
+          ],
+        },
+      }),
+    });
+    // The fixture's direct tmux capture can see the dialog before the daemon's cached capture.
+    const before = await pollUntil(
+      () => context.fetchJson<SessionView>(`/sessions/${spawned.id}`),
+      {
+        timeoutMs: 10_000,
+        label: "session view with the Codex permission dialog and bound consent",
+        accept: (view) =>
+          view.nativePrompt === "codex_mcp_permission" && view.request?.kind === "consent",
+      },
+    );
+    const log = await context.readAgentLog(spawned.id);
+    const path = join(context.dataDir, "session-artifacts", spawned.id);
+    const files = (await readdir(path)).sort();
+    const request = {
+      message: "queue fixture reply",
+      queue: true,
+      attachments: [{ name: "fixture.txt", data: "Zml4dHVyZQ==" }],
+    };
+
+    const rejected = await send(request);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toEqual({
+      error: "Answer the pending interface consent before queueing a message.",
+    });
+    expect(await context.readAgentLog(spawned.id)).toBe(log);
+    expect((await readdir(path)).sort()).toEqual(files);
+    expect(before.request).toMatchObject({ kind: "consent", summary: "Allow the fixture flag?" });
+    const retained = await context.fetchJson<SessionView>(`/sessions/${spawned.id}`);
+    expect(retained.nativePrompt).toBe(before.nativePrompt);
+    expect(retained.request).toEqual(before.request);
+    expect(retained.queuedMessages).toEqual(before.queuedMessages);
+
+    await context.execCli([
+      "--config",
+      config,
+      "answer",
+      "--session",
+      spawned.id,
+      "--option",
+      "rejected",
+      "--json",
+    ]);
+    const accepted = await send(request);
+    expect(accepted.ok).toBe(true);
+    await pollUntil(() => context.readAgentLog(spawned.id), {
+      timeoutMs: 10_000,
+      accept: (log) => log.includes("fixture dialog key: 4") && log.includes(request.message),
+    });
+    expect((await readdir(path)).filter((name) => name.endsWith("fixture.txt"))).toHaveLength(1);
   });
 
   it("trims a completed codex session's tools to its rollouts and reopens the same thread", async () => {

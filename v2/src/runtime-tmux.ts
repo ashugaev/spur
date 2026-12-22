@@ -905,6 +905,36 @@ export function captureTmuxPane(
   }).catch(() => null);
 }
 
+export async function captureTmuxPaneWithCursor(
+  sessionName: string,
+): Promise<{ lines: string[]; x: number; y: number } | null> {
+  const target = exactPaneTarget(sessionName);
+  try {
+    // Cursor coordinates are relative to visible, physical rows, without scrollback.
+    const [position = "", ...lines] = (
+      await tmuxRead(
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        "#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}",
+        ";",
+        "capture-pane",
+        "-t",
+        target,
+        "-p",
+      )
+    ).split("\n");
+    const match = position.match(/^(\d+) (\d+) 1 0$/);
+    if (!match) return null;
+    const x = Number(match[1]);
+    const y = Number(match[2]);
+    return y < lines.length ? { lines, x, y } : null;
+  } catch {
+    return null;
+  }
+}
+
 // Display-only convenience: collapses "could not look" into "", the same
 // value a blank pane would produce. Never feed this into a rate-limit or
 // menu detector — those must see `null` to skip taking an observation.
