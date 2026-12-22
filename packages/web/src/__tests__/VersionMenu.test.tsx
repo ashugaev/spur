@@ -1033,7 +1033,7 @@ describe("VersionMenu", () => {
     const checkbox = await screen.findByRole("checkbox", { name: "Auto update" });
     expect(checkbox).not.toBeChecked();
     // The DS square, drawn large (16px) in the phone sheet.
-    expect(checkbox.className).toBe(`${CHECKBOX_CLASS} max-sm:h-4 max-sm:w-4`);
+    expect(checkbox).toHaveClass(...CHECKBOX_CLASS.split(" "), "max-sm:h-4", "max-sm:w-4");
     expect(checkbox.closest("label")).toHaveTextContent(/^Auto-updateoff$/);
     expect(screen.getByTestId("version-auto-word")).toHaveClass(
       "text-[var(--color-text-tertiary)]",
@@ -1147,6 +1147,7 @@ describe("VersionMenu", () => {
   });
 
   it("dims each part of the Auto control once while the toggle request is in flight", async () => {
+    const autoUpdateCalls: AutoUpdateCallRecord[] = [];
     let releaseAutoUpdate: (() => void) | undefined;
     const autoUpdateDelay = new Promise<void>((resolve) => {
       releaseAutoUpdate = resolve;
@@ -1156,28 +1157,34 @@ describe("VersionMenu", () => {
       versions: { payload: { current: "1.4.2", available: [], autoUpdate: false } },
       autoUpdate: { payload: { autoUpdate: true } },
       autoUpdateDelay,
+      onAutoUpdate: (record) => autoUpdateCalls.push(record),
     });
 
     render(<VersionMenu />);
     fireEvent.click(await screen.findByRole("button", { name: /Show Spur version information/ }));
     const checkbox = await screen.findByRole("checkbox", { name: "Auto update" });
+    checkbox.focus();
     fireEvent.click(checkbox);
 
     await waitFor(() => {
-      expect(checkbox).toBeDisabled();
+      expect(checkbox).toHaveAttribute("aria-disabled", "true");
     });
+    expect(checkbox).toHaveFocus();
+    fireEvent.click(checkbox);
+    expect(autoUpdateCalls).toEqual([{ body: { enabled: true } }]);
     const label = checkbox.closest("label");
     const words = screen.getByTestId("version-auto-word").parentElement;
     expect(label?.className).toContain("cursor-not-allowed");
     expect(label?.className).not.toContain("opacity-50");
     expect(words?.className).toContain("opacity-50");
-    expect(checkbox.className).toContain("disabled:opacity-50");
+    expect(checkbox.className).toContain("aria-disabled:opacity-50");
     expect(label?.className).not.toContain("cursor-pointer");
 
     releaseAutoUpdate?.();
     await waitFor(() => {
-      expect(checkbox).not.toBeDisabled();
+      expect(checkbox).not.toHaveAttribute("aria-disabled");
     });
+    expect(autoUpdateCalls).toEqual([{ body: { enabled: true } }]);
     expect(label?.className).toContain("cursor-pointer");
     expect(label?.className).not.toContain("opacity-50");
     expect(words?.className).not.toContain("opacity-50");
@@ -1196,7 +1203,7 @@ describe("VersionMenu", () => {
     fireEvent.click(checkbox);
 
     await waitFor(() => {
-      expect(checkbox).not.toBeDisabled();
+      expect(checkbox).not.toHaveAttribute("aria-disabled");
     });
     expect(checkbox).not.toBeChecked();
   });
