@@ -132,14 +132,19 @@ describe("DirectTerminal send failures", () => {
     vi.stubGlobal("fetch", vi.fn());
   });
 
-  it("shows a rate-limited toast when the send endpoint returns 409", async () => {
+  it("shows a rate-limited toast for a structured quota refusal", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ error: "Session api-a1 is rate limited" }), {
-          status: 409,
-          headers: { "content-type": "application/json" },
-        }),
+        Response.json(
+          {
+            code: "session_rate_limited",
+            error: "Session api-a1 is rate limited",
+            sessionId: "api-a1",
+            resetAt: null,
+          },
+          { status: 409 },
+        ),
       ),
     );
 
@@ -158,6 +163,28 @@ describe("DirectTerminal send failures", () => {
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent(RATE_LIMITED_TOAST_TEXT);
     });
+  });
+
+  it("passes the consent error to the voice draft without a quota toast", async () => {
+    const error = "Answer the pending interface consent before queueing a message.";
+    const draftError = vi.fn();
+    mockVoiceState.confirmDraft.mockImplementationOnce(async (submit) => {
+      try {
+        await submit(mockVoiceState.voiceDraft);
+      } catch (error) {
+        draftError(error);
+      }
+    });
+    vi.mocked(fetch).mockResolvedValue(Response.json({ error }, { status: 409 }));
+    const { DirectTerminal } = await import("@/components/DirectTerminal");
+
+    await act(async () => {
+      render(<DirectTerminal agent="claude" sessionId="consent-session" />);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Queue voice input" }));
+
+    await waitFor(() => expect(draftError).toHaveBeenCalledExactlyOnceWith(new Error(error)));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("does not show the rate-limited toast for a non-409 failure", async () => {

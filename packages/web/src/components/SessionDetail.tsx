@@ -1787,6 +1787,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [answerVersion, rawSession],
   );
   const [message, setMessage] = useState("");
+  const draftGeneration = useRef(0);
+  const [admittedDraft, setAdmittedDraft] = useState<{ sessionId: string; generation: number }>();
+  const editMessage = (value: Parameters<typeof setMessage>[0]) => {
+    draftGeneration.current += 1;
+    setMessage(value);
+  };
   const [error, setError] = useState<SessionLoadFailure | null>(null);
   const [busyRequestAction, setBusyAction] = useState<string | null>(null);
   const lifecycleRef = useRef(new SessionLifecycleConsumer());
@@ -1830,7 +1836,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const voice = useVoiceInput({
     contextKey: `session:${sessionId}`,
     onTranscribed: (text) =>
-      setMessage((current) => (current.trim() ? `${current}\n${text}` : text)),
+      editMessage((current) => (current.trim() ? `${current}\n${text}` : text)),
   });
   const [locationSearch, setLocationSearch] = useState("");
   const [logsOpen, setLogsOpen] = useState(false);
@@ -1839,6 +1845,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [logsRetrying, setLogsRetrying] = useState(false);
   const logsRequestId = useRef(0);
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
+  const attachmentsRef = useRef(attachments);
+  const pendingAttachmentAdds = useRef(Promise.resolve());
+  const editAttachments = (next: FileAttachment[]) => {
+    if (next === attachmentsRef.current) return;
+    attachmentsRef.current = next;
+    draftGeneration.current += 1;
+    setAttachments(next);
+  };
   const [conversation, setConversation] = useState<ConversationResponse | null>(null);
   // Absolute transcript index of the oldest page currently requested. null
   // means "follow the live tail" (the default, no `from` query param).
@@ -2218,6 +2232,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     options: { skipKillConfirm?: boolean } = {},
   ) => {
     const actionLabel = action === "complete" ? "close" : action;
+    const submittedDraftGeneration = draftGeneration.current;
     const daemonOperation = action === "complete" || action === "restore" || action === "reopen";
     const consumer = lifecycleRef.current;
     let owner: LifecycleIntent | null = null;
@@ -2328,8 +2343,23 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (submittedMessage) {
           messageHistory.saveEntry(submittedMessage);
         }
-        setMessage("");
-        setAttachments([]);
+        if (body?.["wakeIfStopped"] === true) {
+          setAdmittedDraft({ sessionId, generation: submittedDraftGeneration });
+          const clearColdDraft = async () => {
+            let pending: Promise<void>;
+            do {
+              pending = pendingAttachmentAdds.current;
+              await pending;
+              if (!isCurrentAction() || draftGeneration.current !== submittedDraftGeneration)
+                return;
+            } while (pending !== pendingAttachmentAdds.current);
+            setMessage("");
+          };
+          void clearColdDraft();
+        } else {
+          setMessage("");
+          if (attachmentsRef.current.length) editAttachments([]);
+        }
         // A 200 Send now the agent never acked: typed, not confirmed; the
         // banner holds further sends until the agent shows activity.
         if (
@@ -2549,23 +2579,33 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const addFiles = (files: FileList | File[] | null) => {
-    void fileAttachmentsFromFiles(files)
-      .then((entries) => {
-        if (entries.length === 0) return;
-        let rejectedMessage: string | null = null;
-        setAttachments((prev) => {
-          const result = mergeAttachmentsWithinLimit(prev, entries);
-          rejectedMessage = result.rejectedMessage;
-          return result.attachments;
-        });
-        if (rejectedMessage) showErrorToast(rejectedMessage);
+    if (!files?.length) return;
+    const selected = Array.from(files);
+    pendingAttachmentAdds.current = pendingAttachmentAdds.current
+      .then(async () => {
+        const entries = await fileAttachmentsFromFiles(selected);
+        if (currentSessionIdRef.current !== sessionId) return;
+        const result = mergeAttachmentsWithinLimit(attachmentsRef.current, entries);
+        if (result.rejectedMessage) showErrorToast(result.rejectedMessage);
+        else editAttachments(result.attachments);
       })
       .catch(() => {});
   };
 
+  const coldComposer = session?.coldPromptAvailable === true && !isTerminalSession(session);
+  const alreadyAdmittedDraft =
+    admittedDraft?.sessionId === sessionId && admittedDraft.generation === draftGeneration.current;
+  const invalidColdDraft =
+    coldComposer && (attachments.length > 0 || message.trimStart().startsWith("/"));
   const doSend = async (options?: { queue?: boolean; interrupt?: boolean }) => {
     const trimmed = message.trim();
-    if (busyAction !== null || (!trimmed && attachments.length === 0)) return;
+    if (
+      busyAction !== null ||
+      alreadyAdmittedDraft ||
+      invalidColdDraft ||
+      (!trimmed && attachments.length === 0)
+    )
+      return;
     if (sendingRef.current) return;
     sendingRef.current = true;
     setAnswerConflict(false);
@@ -2612,8 +2652,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       assertAttachmentsWithinLimit(encoded);
       const body: Record<string, unknown> = { message: trimmed };
       if (encoded.length > 0) body.attachments = encoded;
-      if (options?.queue !== undefined) body.queue = options.queue;
-      if (options?.interrupt !== undefined) body.interrupt = options.interrupt;
+      if (coldComposer) {
+        body.queue = true;
+        body.wakeIfStopped = true;
+      } else {
+        if (options?.queue !== undefined) body.queue = options.queue;
+        if (options?.interrupt !== undefined) body.interrupt = options.interrupt;
+      }
       await handleAction("send", body);
     } catch (sendError) {
       showErrorToast(errorMessage(sendError, "Failed to send session message"));
@@ -2704,7 +2749,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   // The daemon refuses every immediate send (409) while the last prompt is
   // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
   const launchPending = Boolean(session?.submitUnconfirmedAt);
-  const sendNowBlocked = sessionStarting || launchPending;
+  const sendNowBlocked =
+    sessionStarting || launchPending || coldComposer || session?.queuedMessages.coldInputPending;
   const hasSession = Boolean(session);
   const faviconLinkRef = useRef<HTMLLinkElement | null>(null);
 
@@ -3276,7 +3322,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   ) : null}
                   {canPause(session) ? (
                     <button
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || session.queuedMessages.coldInputPending}
                       onClick={() => {
                         closeSessionMenu();
                         void handleAction("restore", { restart: true });
@@ -3449,7 +3495,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       })}
                     </ol>
                   ) : null}
-                  {session.queuedMessages.awaitingPrompt ? (
+                  {session.queuedMessages.coldInputUnconfirmed ? (
+                    <p className="mt-2 text-[var(--color-text-secondary)]">
+                      Agent has not confirmed the last prompt. Messages are held until it does.
+                    </p>
+                  ) : session.queuedMessages.awaitingPrompt ? (
                     <p className="mt-2 text-[var(--color-text-secondary)]">
                       Awaiting agent prompt — queued messages will send automatically.
                     </p>
@@ -3500,7 +3550,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   Message
                   <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
                 </h2>
-                {canSendMessage(session) && !tokenBudgetBlocked ? (
+                {(canSendMessage(session) || coldComposer) && !tokenBudgetBlocked ? (
                   <div className="space-y-2">
                     {launchPending ? (
                       <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
@@ -3517,7 +3567,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       clearLabel="Clear message"
                       minHeightClass="min-h-24"
                       onAddFiles={addFiles}
-                      onChange={setMessage}
+                      onChange={editMessage}
                       onKeyDown={(event) => {
                         if (isVoiceToggleHotkey(event)) {
                           event.preventDefault();
@@ -3531,11 +3581,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           );
                         }
                       }}
-                      onRemoveAttachment={(index) =>
-                        setAttachments((current) =>
-                          current.filter((_, currentIndex) => currentIndex !== index),
-                        )
-                      }
+                      onRemoveAttachment={(index) => {
+                        const current = attachmentsRef.current;
+                        const removed = attachments[index];
+                        if (removed && current.includes(removed))
+                          editAttachments(current.filter((attachment) => attachment !== removed));
+                      }}
                       placeholder={voicePlaceholder("Message...", voice)}
                       textareaRef={messageRef}
                       value={message}
@@ -3570,19 +3621,22 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                               : null
                           }
                           onSelect={(entry) =>
-                            insertTextAtCursor(messageRef.current, entry.insertText, setMessage)
+                            insertTextAtCursor(messageRef.current, entry.insertText, editMessage)
                           }
                         />
                         <InputHistoryButton
                           entries={messageHistory.entries}
-                          onSelect={setMessage}
+                          onSelect={editMessage}
                         />
                         <button
                           aria-busy={busyAction === "send" || undefined}
                           aria-label={busyAction === "send" ? "Queueing message" : undefined}
                           type="button"
                           disabled={
-                            busyAction !== null || (!message.trim() && attachments.length === 0)
+                            invalidColdDraft ||
+                            alreadyAdmittedDraft ||
+                            busyAction !== null ||
+                            (!message.trim() && attachments.length === 0)
                           }
                           onClick={() => void doSend({ queue: true })}
                           className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
@@ -3595,6 +3649,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           type="button"
                           disabled={
                             sendNowBlocked ||
+                            alreadyAdmittedDraft ||
                             busyAction !== null ||
                             (!message.trim() && attachments.length === 0)
                           }

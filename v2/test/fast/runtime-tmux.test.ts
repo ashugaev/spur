@@ -405,6 +405,33 @@ describe("runtime-tmux", () => {
     }
   });
 
+  it.each(["5 1 1 0", "5 1 0 0", "5 1 1 1", "unreadable"])(
+    "captures only a visible ordinary pane cursor (%s)",
+    async (position) => {
+      execFileAsyncMock.mockResolvedValue({ stdout: `${position}\n\n  ┃\n`, stderr: "" });
+      const { captureTmuxPaneWithCursor } = await import("../../src/runtime-tmux.js");
+      await expect(captureTmuxPaneWithCursor("api-1")).resolves.toEqual(
+        position === "5 1 1 0" ? { x: 5, y: 1, lines: ["", "  ┃"] } : null,
+      );
+      expect(execFileAsyncMock).toHaveBeenCalledExactlyOnceWith(
+        "tmux",
+        [
+          "display-message",
+          "-t",
+          "=api-1:",
+          "-p",
+          "#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}",
+          ";",
+          "capture-pane",
+          "-t",
+          "=api-1:",
+          "-p",
+        ],
+        { signal: expect.any(AbortSignal) },
+      );
+    },
+  );
+
   // AC2: a capture-pane killed by its own timeout must never surface as a
   // thrown error out of captureTmuxPane — the sweep continues to the next
   // session on null ("could not look"), kept distinct from "" so no caller
