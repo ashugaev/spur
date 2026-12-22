@@ -4399,6 +4399,69 @@ describe("SessionDetail voice input", () => {
     });
   });
 
+  it.each(["unchanged", "different", "recomposed", "attachment", "oversized attachment"])(
+    "queues a cold prompt once and preserves a newer draft (%s)",
+    async (draft) => {
+      let respond!: (response: Response) => void;
+      const reply = new Promise<Response>((resolve) => {
+        respond = resolve;
+      });
+      const requests: unknown[] = [];
+      const cold = sessionFixture({
+        status: "stopped",
+        state: "stale",
+        runtimeAlive: false,
+        coldPromptAvailable: true,
+      });
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/sessions/api-a1") return Response.json(cold);
+        if (url === "/api/sessions/api-a1/conversation")
+          return Response.json(conversationFixture());
+        if (url === "/api/runtime/voice") return Response.json({ available: false, modelPath: "" });
+        if (url === "/api/sessions/api-a1/send" && init?.method === "POST") {
+          requests.push(JSON.parse(String(init.body)));
+          return reply;
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      render(<SessionDetail sessionId="api-a1" />);
+
+      const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
+      const queue = screen.getByRole("button", { name: "Queue" });
+      fireEvent.change(textarea, { target: { value: "/status" } });
+      expect(queue).toBeDisabled();
+      fireEvent.change(textarea, { target: { value: " continue work " } });
+      expect(screen.getByRole("button", { name: "Send now" })).toBeDisabled();
+      fireEvent.click(queue);
+      fireEvent.click(queue);
+      expect(requests).toEqual([{ message: "continue work", queue: true, wakeIfStopped: true }]);
+      expect(textarea).toHaveValue(" continue work ");
+      const nextDraft = draft === "different" ? "new draft" : " continue work ";
+      if (draft === "attachment" || draft === "oversized attachment") {
+        const file =
+          draft === "attachment"
+            ? new File(["note"], "note.txt", { type: "text/plain" })
+            : new File([new Uint8Array(6 * 1024 * 1024)], "large.txt", { type: "text/plain" });
+        fireEvent.drop(textarea, {
+          dataTransfer: { files: [file] },
+        });
+      } else if (draft !== "unchanged") {
+        fireEvent.change(textarea, { target: { value: "" } });
+        fireEvent.change(textarea, { target: { value: nextDraft } });
+      }
+      respond(Response.json({ sessionId: "api-a1", queued: true }));
+      await waitFor(() => expect(queue).not.toHaveAttribute("aria-busy"));
+      await waitFor(() =>
+        expect(textarea).toHaveValue(
+          draft === "unchanged" || draft === "oversized attachment" ? "" : nextDraft,
+        ),
+      );
+      if (draft === "attachment")
+        expect(await screen.findByRole("button", { name: "Remove note.txt" })).toBeVisible();
+    },
+  );
+
   it("clears the message composer from the corner button", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
@@ -10435,6 +10498,24 @@ describe("SessionDetail lifecycle operation", () => {
     expect(screen.queryByRole("menuitem", { name: "Restart session" })).not.toBeInTheDocument();
   });
 
+  it("disables Restart while a live session has queued cold input", async () => {
+    const restore = vi.fn(async () => new Response("{}"));
+    mockLifecycleFetch(
+      () =>
+        sessionFixture({
+          queuedMessages: { messages: ["held"], awaitingPrompt: true, coldInputPending: true },
+        }),
+      restore,
+    );
+    render(<SessionDetail sessionId="api-a1" />);
+    await advance();
+    fireEvent.click(sessionActionsTrigger());
+    const restart = screen.getByRole("menuitem", { name: "Restart session" });
+    expect(restart).toBeDisabled();
+    fireEvent.click(restart);
+    expect(restore).not.toHaveBeenCalled();
+  });
+
   it("hands a settled receipt to current Waiting before the restore POST resolves", async () => {
     const delivery = deferred<Response>();
     let current = sessionFixture({ status: "stopped", state: "stopped", runtimeAlive: false });
@@ -11153,6 +11234,30 @@ describe("SessionDetail functional panes", () => {
       target: { files: [new File(["first"], "first-agent.txt", { type: "text/plain" })] },
     });
     await screen.findByText("first-agent.txt");
+
+    const oldFile = new File(["delayed"], "previous-draft.txt", { type: "text/plain" });
+    const readAsDataURL = FileReader.prototype.readAsDataURL;
+    let releaseOldDecode!: () => void;
+    let finishOldDecode!: () => void;
+    const oldDecodeFinished = new Promise<void>((resolve) => {
+      finishOldDecode = resolve;
+    });
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader,
+      file,
+    ) {
+      if (file !== oldFile) {
+        readAsDataURL.call(this, file);
+        return;
+      }
+      this.addEventListener("loadend", finishOldDecode, { once: true });
+      releaseOldDecode = () => readAsDataURL.call(this, file);
+    });
+    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [oldFile] },
+    });
+    await waitFor(() => expect(read).toHaveBeenCalledWith(oldFile));
+
     fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
     await screen.findByRole("textbox", { name: "Native terminal draft" });
     current = sessionFixture({ id: "api-b2", tmuxSession: "api-b2" });
@@ -11163,6 +11268,21 @@ describe("SessionDetail functional panes", () => {
     expect(screen.queryByText("first-agent.txt")).not.toBeInTheDocument();
     expect(terminalDisposed).toHaveBeenCalledOnce();
     expect(terminalMounted).toHaveBeenCalledOnce();
+
+    current = sessionFixture();
+    view.rerender(<SessionDetail sessionId="api-a1" />);
+    await screen.findByLabelText("claude api-a1");
+    fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, {
+      target: { files: [new File(["current"], "current-draft.txt", { type: "text/plain" })] },
+    });
+    await screen.findByText("current-draft.txt");
+    await act(async () => {
+      releaseOldDecode();
+      await oldDecodeFinished;
+    });
+    expect(screen.getByText("current-draft.txt")).toBeVisible();
+    expect(screen.queryByText("previous-draft.txt")).not.toBeInTheDocument();
+    expect(screen.queryByText("first-agent.txt")).not.toBeInTheDocument();
   });
 
   it("honors main deep links and popstate without duplicate history writes", async () => {

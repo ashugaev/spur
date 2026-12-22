@@ -67,7 +67,7 @@ jobs:
     name: Install Candidate
     if: github.event_name == 'pull_request'
     needs: quality
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       SPUR_BUILD_RESTART: "0"
@@ -117,7 +117,7 @@ jobs:
 
   playwright:
     name: Playwright E2E
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [quality, playwright-admission]
     if: ${{ !cancelled() && needs.quality.result == 'success' && (github.event_name != 'pull_request' || needs.playwright-admission.result == 'success') }}
     steps:

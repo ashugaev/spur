@@ -393,7 +393,7 @@ function SessionActions({
             {canStop || busyAction === "restart" ? (
               <SessionHeaderMenuItem
                 busyLabel={busyAction === "restart" ? "Restarting session" : undefined}
-                disabled={disabled}
+                disabled={disabled || session.queuedMessages.coldInputPending}
                 icon={<RestoreIcon />}
                 onClick={run(onRestart)}
                 title="Kill and start the agent again with the same prompt and history"

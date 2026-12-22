@@ -610,6 +610,96 @@ export function parseReply(value: unknown): ReplyRequest {
 }
 const REVIEW_THREADS = `query($owner:String!,$name:String!,$pr:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}`;
 const RESOLVE_THREAD = `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}`;
+
+class ThreadGraphqlError extends ReviewAppError {
+  constructor(
+    readonly errorCount: number | undefined,
+    readonly errorKinds: string[],
+  ) {
+    super("graphql-errors");
+  }
+}
+
+function threadGraphqlResult(value: unknown): Record<string, unknown> {
+  const result = object(value);
+  if (result["errors"] !== undefined) {
+    const errors = result["errors"];
+    const entries: unknown[] = Array.isArray(errors) ? errors.slice(0, 20) : [];
+    const errorKinds = new Set<string>();
+    for (const entry of entries) {
+      if (typeof entry !== "object" || entry === null || !("type" in entry)) continue;
+      const type = entry.type;
+      if (type === "FORBIDDEN" || type === "NOT_FOUND" || type === "RATE_LIMITED")
+        errorKinds.add(type);
+    }
+    throw new ThreadGraphqlError(Array.isArray(errors) ? entries.length : undefined, [
+      ...errorKinds,
+    ]);
+  }
+  return object(result["data"]);
+}
+
+function threadDiagnostic(error: unknown) {
+  if (error instanceof ThreadGraphqlError) {
+    return {
+      reason: "graphql-errors" as const,
+      ...(error.errorCount === undefined ? {} : { errorCount: error.errorCount }),
+      ...(error.errorKinds.length === 0 ? {} : { errorKinds: error.errorKinds }),
+    };
+  }
+  if (!(error instanceof ReviewAppError)) return { reason: "internal" as const };
+  const httpStatus = /^http-([45]\d\d)$/.exec(error.category)?.[1];
+  if (httpStatus) return { reason: "http-error" as const, httpStatus: Number(httpStatus) };
+  switch (error.category) {
+    case "ambiguous-write":
+    case "network":
+      return { reason: "transport-unknown" as const };
+    case "invalid-response":
+      return { reason: "invalid-response" as const };
+    default:
+      return { reason: "internal" as const };
+  }
+}
+
+async function findReplyThread(app: GitHubApp, request: ReplyRequest) {
+  const [owner, name] = request.repo.split("/");
+  let cursor: string | null = null;
+  let nextPage = true;
+  const seen = new Set<string>();
+  while (nextPage) {
+    const page = threadGraphqlResult(
+      await app.request("/graphql", "POST", {
+        query: REVIEW_THREADS,
+        variables: { owner, name, pr: request.pr, cursor },
+      }),
+    );
+    const threads = object(object(object(page["repository"])["pullRequest"])["reviewThreads"]);
+    const nodes = threads["nodes"];
+    if (!Array.isArray(nodes)) throw new ReviewAppError("invalid-response");
+    for (const node of nodes) {
+      const row = object(node);
+      const first = object(row["comments"])["nodes"];
+      if (!Array.isArray(first)) throw new ReviewAppError("invalid-response");
+      if (first[0] !== undefined && object(first[0])["databaseId"] === request.comment) {
+        const isResolved = row["isResolved"];
+        const id = string(row["id"]);
+        if (typeof isResolved !== "boolean" || !/^[A-Za-z0-9_+=-]{1,256}$/.test(id))
+          throw new ReviewAppError("invalid-response");
+        return { id, isResolved };
+      }
+    }
+    const info = object(threads["pageInfo"]);
+    if (typeof info["hasNextPage"] !== "boolean") throw new ReviewAppError("invalid-response");
+    nextPage = info["hasNextPage"];
+    if (nextPage) {
+      cursor = string(info["endCursor"]);
+      if (seen.has(cursor)) throw new ReviewAppError("invalid-response");
+      seen.add(cursor);
+    }
+  }
+  return null;
+}
+
 // Answers a thread this lane App opened and optionally resolves it; never touches another author's thread.
 export async function replyThread(
   config: Config,
@@ -649,43 +739,40 @@ export async function replyThread(
     )["id"],
   );
   if (!request.resolve) return { status: "REPLIED" as const, replyId, threadId: null };
-  const [owner, name] = request.repo.split("/");
-  let cursor: string | null = null;
-  let thread: { id: string; isResolved: boolean } | undefined;
-  while (!thread) {
-    const page = object(
-      await app.request("/graphql", "POST", {
-        query: REVIEW_THREADS,
-        variables: { owner, name, pr: request.pr, cursor },
-      }),
-    );
-    if (page["errors"] !== undefined) throw new ReviewAppError("thread-resolve-failed");
-    const threads = object(
-      object(object(object(page["data"])["repository"])["pullRequest"])["reviewThreads"],
-    );
-    for (const node of threads["nodes"] as unknown[]) {
-      const row = object(node);
-      const first = object(row["comments"])["nodes"] as unknown[];
-      if (first[0] !== undefined && object(first[0])["databaseId"] === request.comment) {
-        thread = { id: string(row["id"]), isResolved: row["isResolved"] === true };
-        break;
-      }
-    }
-    const info = object(threads["pageInfo"]);
-    if (thread || info["hasNextPage"] !== true) break;
-    cursor = string(info["endCursor"]);
+  const partial = (
+    stage: "thread-lookup" | "thread-resolve",
+    outcome: "not-submitted" | "unknown" | "unresolved",
+    threadId: string | null,
+    diagnostic: ReturnType<typeof threadDiagnostic> | { reason: "not-found" | "still-unresolved" },
+  ) => ({
+    status: "PARTIAL" as const,
+    replyId,
+    threadId,
+    resolution: { stage, outcome, ...diagnostic },
+  });
+  let thread: Awaited<ReturnType<typeof findReplyThread>>;
+  try {
+    thread = await findReplyThread(app, request);
+  } catch (error) {
+    return partial("thread-lookup", "not-submitted", null, threadDiagnostic(error));
   }
-  if (!thread) throw new ReviewAppError("thread-resolve-failed");
+  if (!thread) return partial("thread-lookup", "not-submitted", null, { reason: "not-found" });
   if (!thread.isResolved) {
-    const result = object(
-      await app.request("/graphql", "POST", {
-        query: RESOLVE_THREAD,
-        variables: { id: thread.id },
-      }),
-    );
-    if (result["errors"] !== undefined) throw new ReviewAppError("thread-resolve-failed");
-    const resolved = object(object(object(result["data"])["resolveReviewThread"])["thread"]);
-    if (resolved["isResolved"] !== true) throw new ReviewAppError("thread-resolve-failed");
+    try {
+      const result = threadGraphqlResult(
+        await app.request("/graphql", "POST", {
+          query: RESOLVE_THREAD,
+          variables: { id: thread.id },
+        }),
+      );
+      const resolved = object(object(result["resolveReviewThread"])["thread"]);
+      if (resolved["id"] !== thread.id || typeof resolved["isResolved"] !== "boolean")
+        throw new ReviewAppError("invalid-response");
+      if (!resolved["isResolved"])
+        return partial("thread-resolve", "unresolved", thread.id, { reason: "still-unresolved" });
+    } catch (error) {
+      return partial("thread-resolve", "unknown", thread.id, threadDiagnostic(error));
+    }
   }
   return { status: "RESOLVED" as const, replyId, threadId: thread.id };
 }
@@ -1282,6 +1369,7 @@ export function registerReviewApp(program: Command): void {
         process.env["SPUR_SESSION"],
       );
       process.stdout.write(`${JSON.stringify(result)}\n`);
+      if (result.status === "PARTIAL") process.exitCode = 1;
     });
   command
     .command("publish")

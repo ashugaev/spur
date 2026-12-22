@@ -22,7 +22,8 @@ INTERFACES
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
   Manual-wake response fields: `docs/daemon-api.md`.
-  Task outcomes, input blocking, session-preserving completion: `docs/commands.md#todo-snapshot`.
+  Cold composer admission, readiness, and queue removal safeguards: `docs/daemon-api.md#session-routes`.
+  Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>" [--multi] [--option <label[=value]> [--option-desc <text>]]... [--image <path>]...`; put every open question in one request (repeat --question; flags bind to the preceding --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Add `--request-interface-approval <manifest-file>` for interface consent; policy prerequisite: docs/configuration.md. Web UI, `spur answer` or Telegram answers through one route, no source required; all answers arrive as one user message after the last. Contract: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
   Automatic reminder limits: `docs/configuration.md#automatic-reminders`.
@@ -60,14 +61,15 @@ DOCS
   Any path under `docs/` resolves as https://raw.githubusercontent.com/ashugaev/spur/main/<path>
   Commands, session tools/variables, list/feed links: docs/commands.md
   Cursor send correlation and retained acknowledgement baselines: docs/commands.md, docs/daemon-api.md.
-  Review feedback, recovery, package checks: docs/commands.md
-  Routes, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
+  Consent with queued sends and native prompts: docs/daemon-api.md#session-routes.
+  Review feedback, partial thread outcomes, recovery, package checks: docs/commands.md
+  Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
   Jira backlog linked-issue visibility: docs/configuration.md#field-reference
   Native PR alert ownership: docs/configuration.md#pr-alert-ownership.
   Closeout takeover and blocked-trigger notices: docs/commands.md, docs/configuration.md.
-  Select reasoning effort per agent or session: docs/commands.md, docs/configuration.md, docs/daemon-api.md.
+  Select models and reasoning effort per agent or session: docs/commands.md, docs/configuration.md, docs/daemon-api.md.
   Saved accounts, pools, rotation, switching and restore constraints: docs/claude-accounts.md; `spur auth`: docs/commands.md; preflight fallback: docs/configuration.md#field-reference.
   Automatic updates and retry policy: docs/configuration.md#auto-update
   Full-access MCP: Pages source binding, backend controls/logs, cached attached PR status; setup: docs/mcp.md

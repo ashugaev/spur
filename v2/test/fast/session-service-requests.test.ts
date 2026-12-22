@@ -8,8 +8,10 @@ import {
   consentPolicyMock,
   consentRepositoryMock,
   createSessionStore,
+  createAgentSubmitAckBindingMock,
   disposeSessionServiceHarness,
   loadConfigMock,
+  isProcessRunningInTmuxMock,
   loadSessionServiceModule,
   logSpurEventMock,
   mockClaudeJsonlState,
@@ -20,6 +22,7 @@ import {
   readSessionArtifactMock,
   readTelegramReplyTargetMock,
   resetSessionServiceHarness,
+  resumeAgentSubmitAckBindingMock,
   retireTelegramRequestChoicesMock,
   runningSession,
   sendMenuSelectionKeysMock,
@@ -36,6 +39,7 @@ import type { InterfaceConsent } from "../../src/review-interface-consent.js";
 import type { SessionAttentionEvent } from "../../src/session-request.js";
 import type { TelegramPhoto } from "../../src/telegram-source-state.js";
 import type { SessionRecord, SessionView } from "../../src/types.js";
+import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
 
 const CODEX_DIALOG = [
   'Allow the docs MCP server to run tool "search"?',
@@ -46,10 +50,25 @@ const CODEX_DIALOG = [
 ].join("\n");
 
 async function createService() {
+  const config = loadConfigMock() as ReturnType<typeof baseConfig>;
+  loadConfigMock.mockReturnValue({
+    ...config,
+    worktreeDir: join(TEST_DATA_DIR, "worktrees"),
+    models: { ...config.models, codexHome: join(TEST_DATA_DIR, "codex") },
+  });
   const { SessionService } = await loadSessionServiceModule();
   return new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z", {
     deferBackgroundLoops: true,
   });
+}
+
+function holdFinalAnswerDelivery(service: Awaited<ReturnType<typeof createService>>) {
+  return vi
+    .spyOn(
+      service as unknown as { startQueuedDeliveryAttempt(sessionId: string): Promise<boolean> },
+      "startQueuedDeliveryAttempt",
+    )
+    .mockResolvedValue(false);
 }
 
 const deployQuestion = {
@@ -260,12 +279,12 @@ describe("SessionService requests", () => {
     });
 
     it("delivers one answer with source-free text, then rejects the stale one", async () => {
-      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const store = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
       const service = await createService();
       try {
         const { request } = await service.writeTaskStatus("api-1", declaration);
         const at = { requestId: request?.id ?? "", questionIndex: 0 };
-        const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        const delivery = holdFinalAnswerDelivery(service);
         const events: SessionAttentionEvent[] = [];
         service.attentionEvents.subscribe((event) => events.push(event));
 
@@ -281,8 +300,9 @@ describe("SessionService requests", () => {
         expect(answers.find((answer) => answer.status === "rejected")).toMatchObject({
           reason: { statusCode: 409, code: "request_superseded" },
         });
-        expect(send).toHaveBeenCalledOnce();
-        expect(send.mock.calls[0]?.[1].message).toMatch(
+        expect(delivery).toHaveBeenCalledOnce();
+        expect(store.get("api-1")?.queuedMessages?.messages).toHaveLength(1);
+        expect(store.get("api-1")?.queuedMessages?.messages[0]).toMatch(
           /^Answers to your questions:\n1\. Deploy now\?\n(deploy|Other: ship it)$/,
         );
         expect(events).toEqual([
@@ -299,12 +319,12 @@ describe("SessionService requests", () => {
     });
 
     it("S10: advances through questions and delivers every answer once after the last", async () => {
-      createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
+      const store = createSessionStore(runningSession({ agentLaunchId: "launch-a" }));
       const service = await createService();
       try {
         const { request } = await service.writeTaskStatus("api-1", twoQuestions);
         const requestId = request?.id ?? "";
-        const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        const delivery = holdFinalAnswerDelivery(service);
         const events: SessionAttentionEvent[] = [];
         service.attentionEvents.subscribe((event) => events.push(event));
 
@@ -314,7 +334,8 @@ describe("SessionService requests", () => {
           questionIndex: 0,
           value: "wait",
         });
-        expect(send).not.toHaveBeenCalled();
+        expect(delivery).not.toHaveBeenCalled();
+        expect(store.get("api-1")?.queuedMessages).toBeUndefined();
         expect(events).toEqual([
           { kind: "request_progress", sessionId: "api-1", requestId, questionIndex: 0 },
         ]);
@@ -358,8 +379,9 @@ describe("SessionService requests", () => {
           }),
         ]);
         expect(finals.map((answer) => answer.status).sort()).toEqual(["fulfilled", "rejected"]);
-        expect(send).toHaveBeenCalledOnce();
-        expect(send.mock.calls[0]?.[1].message).toMatch(
+        expect(delivery).toHaveBeenCalledOnce();
+        expect(store.get("api-1")?.queuedMessages?.messages).toHaveLength(1);
+        expect(store.get("api-1")?.queuedMessages?.messages[0]).toMatch(
           /^Answers to your questions:\n1\. Deploy now\?\nwait\n2\. Which targets\?\n(cli, web|Other: mobile)$/,
         );
         expect(events.at(-1)).toEqual({
@@ -379,7 +401,7 @@ describe("SessionService requests", () => {
       try {
         const { request } = await service.writeTaskStatus("api-1", twoQuestions);
         const requestId = request?.id ?? "";
-        const send = vi.spyOn(service, "send").mockResolvedValue({} as SessionView);
+        const delivery = holdFinalAnswerDelivery(service);
         const listed = async () => await service.list({ view: "dashboard" });
         expect((await listed()).map((row) => row.id)).toEqual(["api-1"]);
         await service.answerRequest("api-1", {
@@ -403,7 +425,7 @@ describe("SessionService requests", () => {
         const rows = await listed();
         expect(rows.map((row) => row.id)).toEqual(["api-1"]);
         expect(rows[0]?.request).toBeUndefined();
-        expect(send).toHaveBeenCalledOnce();
+        expect(delivery).toHaveBeenCalledOnce();
       } finally {
         service.dispose();
       }
@@ -430,6 +452,7 @@ describe("SessionService requests", () => {
         questionIndex: 0,
         value: "deploy",
       });
+      await service.settleBackgroundSpawns();
       expect(duringDelivery).toEqual([["api-1"]]);
       expect(await listed()).toEqual(["api-1"]);
     } finally {
@@ -460,6 +483,454 @@ describe("SessionService requests", () => {
     } finally {
       service.dispose();
     }
+  });
+
+  describe("final question durable acceptance", () => {
+    const bundle = [
+      "Answers to your questions:",
+      "1. Deploy now?",
+      "wait",
+      "2. Which targets?",
+      "cli, web",
+    ].join("\n");
+
+    async function fixture() {
+      const config = baseConfig();
+      config.projects.api.path = join(TEST_DATA_DIR, "repo");
+      loadConfigMock.mockReturnValue(config);
+      const store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          agentSessionId: "native-a",
+          worktreePath: join(TEST_DATA_DIR, "workspace"),
+        }),
+      );
+      const service = await createService();
+      const internals = service as unknown as {
+        scheduleDeliveryRunner(id: string): void;
+        ensureDeliveryRunner(id: string): void;
+        ensureReadyForQueuedSend(...args: unknown[]): Promise<void>;
+        tryDeliverQueuedMessage(id: string): Promise<boolean>;
+        deliverQueuedMessage(
+          session: SessionRecord,
+          message: string,
+        ): Promise<SessionRecord | null>;
+        completeAgentMessage(...args: unknown[]): Promise<unknown>;
+        recoverTypedQueuedMessage(id: string): Promise<void>;
+        paneGenerationMatches(...args: unknown[]): Promise<boolean>;
+        relaunchSessionInPlace(...args: unknown[]): Promise<unknown>;
+        writeRecoverySession(session: SessionRecord): SessionRecord;
+        lifecycle: SessionLifecycleRegister;
+      };
+      holdFinalAnswerDelivery(service);
+      vi.spyOn(internals, "scheduleDeliveryRunner").mockImplementation(() => {});
+      const baseline = {
+        agent: "claude" as const,
+        file: join(TEST_DATA_DIR, "turn.jsonl"),
+        size: 0,
+      };
+      const scan = vi.fn().mockResolvedValue({ found: true, lastScannedFile: baseline.file });
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
+      const current = () => {
+        const record = store.get("api-1");
+        if (!record) throw new Error("missing fixture session");
+        return record;
+      };
+      const { request } = await service.writeTaskStatus("api-1", twoQuestions);
+      const requestId = request?.id ?? "";
+      await service.answerRequest("api-1", {
+        kind: "option",
+        requestId,
+        questionIndex: 0,
+        value: "wait",
+      });
+      const finish = () =>
+        service.answerRequest("api-1", {
+          kind: "options",
+          requestId,
+          questionIndex: 1,
+          values: ["cli", "web"],
+        });
+      return { service, internals, store, current, requestId, finish, baseline, scan };
+    }
+
+    it("retains accepted answers through pre-input readiness failure and one same-owner ack", async () => {
+      const f = await fixture();
+      try {
+        const revision = f.current().taskStatusRevision ?? 0;
+        const readiness = vi
+          .spyOn(f.internals, "ensureReadyForQueuedSend")
+          .mockRejectedValueOnce(new Error("ps-abort"));
+        await f.finish();
+        expect(readiness).not.toHaveBeenCalled();
+        expect(f.current()).toMatchObject({
+          taskStatusRevision: revision + 1,
+          queuedMessages: { messages: [bundle] },
+          finalQuestionAnswers: [{ message: bundle, requestId: f.requestId, revision }],
+        });
+        expect(f.current().taskStatus).toBeUndefined();
+        expect(await f.service.get("api-1")).not.toHaveProperty("finalQuestionAnswers");
+        expect((await f.service.list({ view: "dashboard" }))[0]).not.toHaveProperty(
+          "finalQuestionAnswers",
+        );
+        await expect(f.finish()).rejects.toMatchObject({ code: "request_superseded" });
+        await f.internals.tryDeliverQueuedMessage("api-1");
+        expect(readiness).toHaveBeenCalledOnce();
+        expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        readiness.mockRestore();
+
+        await f.internals.tryDeliverQueuedMessage("api-1");
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+        expect(f.scan).toHaveBeenCalledWith(bundle);
+        expect(f.current().queuedMessages?.messages ?? []).toEqual([]);
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+        expect(f.current().taskStatus).toBeUndefined();
+        const restarted = await createService();
+        try {
+          await (
+            restarted as unknown as {
+              recoverTypedQueuedMessage(id: string): Promise<void>;
+            }
+          ).recoverTypedQueuedMessage("api-1");
+          expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        } finally {
+          restarted.dispose();
+        }
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("does not retire a newer partial request during bound flush", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const newer = await f.service.writeTaskStatus("api-1", {
+          ...twoQuestions,
+          revision: f.current().taskStatusRevision ?? 0,
+        });
+        await f.service.answerRequest("api-1", {
+          kind: "text",
+          requestId: newer.request?.id ?? "",
+          questionIndex: 0,
+          text: "new answer",
+        });
+        await f.service.flushQueuedMessage("api-1", bundle);
+        expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual([bundle]);
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+        expect(f.current().taskStatus?.request).toMatchObject({
+          id: newer.request?.id,
+          answers: [{ kind: "text", text: "new answer" }],
+        });
+        expect(f.current().queuedMessages?.messages ?? []).toEqual([]);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("preserves preceding queue order and rejects a colliding bundle before retirement", async () => {
+      const f = await fixture();
+      try {
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessages: { messages: ["earlier", bundle], awaitingPrompt: true },
+        });
+        const before = structuredClone(f.current());
+        await expect(f.finish()).rejects.toMatchObject({ statusCode: 400, code: "invalid_answer" });
+        expect(f.current()).toEqual(before);
+        f.store.set("api-1", {
+          ...before,
+          queuedMessages: { messages: ["earlier"], awaitingPrompt: true },
+        });
+        await f.finish();
+        expect(f.current().queuedMessages?.messages).toEqual(["earlier", bundle]);
+        expect(f.current().finalQuestionAnswers).toHaveLength(1);
+        const collision = await f.service.writeTaskStatus("api-1", {
+          ...twoQuestions,
+          revision: f.current().taskStatusRevision ?? 0,
+        });
+        await f.service.answerRequest("api-1", {
+          kind: "option",
+          requestId: collision.request?.id ?? "",
+          questionIndex: 0,
+          value: "wait",
+        });
+        const beforeCollision = structuredClone(f.current());
+        await expect(
+          f.service.answerRequest("api-1", {
+            kind: "options",
+            requestId: collision.request?.id ?? "",
+            questionIndex: 1,
+            values: ["cli", "web"],
+          }),
+        ).rejects.toMatchObject({ code: "invalid_answer" });
+        expect(f.current()).toEqual(beforeCollision);
+        const next = await f.service.writeTaskStatus("api-1", {
+          ...declaration,
+          revision: f.current().taskStatusRevision ?? 0,
+        });
+        await f.service.answerRequest("api-1", {
+          kind: "option",
+          requestId: next.request?.id ?? "",
+          questionIndex: 0,
+          value: "deploy",
+        });
+        const nextBundle = "Answers to your questions:\n1. Deploy now?\ndeploy";
+        expect(f.current().finalQuestionAnswers).toHaveLength(2);
+        await f.service.removeQueuedMessage("api-1", bundle);
+        expect(f.current().queuedMessages?.messages).toEqual(["earlier", nextBundle]);
+        expect(f.current().finalQuestionAnswers?.map((entry) => entry.requestId)).toEqual([
+          next.request?.id,
+        ]);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    const recoveryMarkerStates = ["absent", "stale-a", "valid-b", "consumed"] as const;
+    it.each(recoveryMarkerStates)("two recovery writes: %s", async (markerState) => {
+      const f = await fixture();
+      try {
+        vi.spyOn(f.internals, "ensureDeliveryRunner").mockImplementation(() => {});
+        await f.finish();
+        const accepted = structuredClone(f.current().finalQuestionAnswers);
+        const newer = await f.service.writeTaskStatus("api-1", {
+          ...twoQuestions,
+          revision: f.current().taskStatusRevision ?? 0,
+        });
+        await f.service.answerRequest("api-1", {
+          kind: "text",
+          requestId: newer.request?.id ?? "",
+          questionIndex: 0,
+          text: "new partial",
+        });
+        await f.service.send("api-1", { message: "unrelated" });
+        expect(f.current().finalQuestionAnswers).toEqual(accepted);
+        expect(f.current().queuedMessages?.messages).toEqual([
+          bundle,
+          "Answers to your questions:\n1. Deploy now?\nOther: new partial\n2. Which targets?\n(unanswered)\n\nunrelated",
+        ]);
+        const typed = {
+          message: bundle,
+          typedAt: new Date().toISOString(),
+          ackBaseline: f.baseline,
+        };
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessageTyped: typed,
+          submitUnconfirmedAt: typed.typedAt,
+          queuedMessages: {
+            messages:
+              f.current().queuedMessages?.messages.filter((message) => message !== bundle) ?? [],
+            awaitingPrompt: true,
+          },
+        });
+        const original = structuredClone(f.current());
+        const ownerB = {
+          agentLaunchId: "launch-b",
+          agentSessionId: "native-b",
+          launchCommand: "fixture-b-command",
+        };
+        // First write carries the full A snapshot, including the copied A marker.
+        f.internals.writeRecoverySession({ ...original, ...ownerB });
+        expect(f.current().agentLaunchId).toBe("launch-b");
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(f.current().submitUnconfirmedAt).toBeUndefined();
+        expect(f.current().queuedMessages?.messages[0]).toBe(bundle);
+        expect(f.current().finalQuestionAnswers).toEqual(accepted);
+
+        await f.service.writeTaskStatus("api-1", {
+          ...twoQuestions,
+          agentLaunchId: ownerB.agentLaunchId,
+          revision: f.current().taskStatusRevision ?? 0,
+        });
+        const typedB = {
+          message: "B-owned input",
+          // Equal timestamps do not transfer A's binding or invalidate B's write.
+          typedAt: typed.typedAt,
+          ackBaseline: { ...f.baseline, file: join(TEST_DATA_DIR, "native-b.jsonl"), size: 17 },
+        };
+        if (markerState === "valid-b" || markerState === "stale-a") {
+          f.store.set("api-1", {
+            ...f.current(),
+            queuedMessageTyped: markerState === "valid-b" ? typedB : typed,
+            submitUnconfirmedAt: typed.typedAt,
+          });
+        }
+        if (markerState === "consumed") await f.service.removeQueuedMessage("api-1", bundle);
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessages: {
+            messages: f.current().queuedMessages?.messages ?? [],
+            awaitingPrompt: markerState === "valid-b" || markerState === "stale-a",
+          },
+        });
+        const authoritative = structuredClone(f.current());
+        // Second write is older A data stamped with the SAME B identity as stored.
+        f.internals.writeRecoverySession({ ...original, ...ownerB });
+        expect(f.current().queuedMessages).toEqual(authoritative.queuedMessages);
+        expect(f.current().finalQuestionAnswers).toEqual(authoritative.finalQuestionAnswers);
+        expect(f.current().taskStatus).toEqual(authoritative.taskStatus);
+        expect(f.current().taskStatusRevision).toBe(authoritative.taskStatusRevision);
+        if (markerState === "valid-b") {
+          expect(f.current().queuedMessageTyped).toEqual(typedB);
+          expect(f.current().submitUnconfirmedAt).toBe(typedB.typedAt);
+          expect(f.current().queuedMessages?.messages).not.toContain(typedB.message);
+        } else {
+          expect(f.current().queuedMessageTyped).toBeUndefined();
+          expect(f.current().submitUnconfirmedAt).toBeUndefined();
+        }
+        expect(
+          f.current().queuedMessages?.messages.filter((message) => message === bundle),
+        ).toHaveLength(markerState === "consumed" ? 0 : 1);
+        const afterRecovery = structuredClone(f.current());
+        await f.internals.recoverTypedQueuedMessage("api-1");
+        expect(f.current()).toEqual(afterRecovery);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("preserves final ownership on explicit Retry and prunes it on Dismiss", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const accepted = structuredClone(f.current().finalQuestionAnswers);
+        const failed = { message: bundle, at: new Date().toISOString() };
+        f.store.set("api-1", {
+          ...f.current(),
+          queuedMessages: { messages: [], awaitingPrompt: true },
+          submitFailedMessage: failed,
+        });
+        await f.service.resolveSubmitFailure("api-1", "retry");
+        expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+        expect(f.current().finalQuestionAnswers).toEqual(accepted);
+        expect(f.current().submitFailedMessage).toBeUndefined();
+        f.store.set("api-1", {
+          ...f.current(),
+          agentLaunchId: "launch-b",
+          submitFailedMessage: failed,
+          queuedMessages: { messages: [], awaitingPrompt: true },
+        });
+        const before = structuredClone(f.current());
+        await expect(f.service.resolveSubmitFailure("api-1", "retry")).rejects.toThrow("owner");
+        expect(f.current()).toEqual(before);
+        await f.service.resolveSubmitFailure("api-1", "dismiss");
+        expect(f.current().submitFailedMessage).toBeUndefined();
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("rejects a replaced request without accepting the old final answer", async () => {
+      const f = await fixture();
+      try {
+        await f.service.writeTaskStatus("api-1", {
+          ...declaration,
+          revision: f.current().taskStatusRevision ?? 0,
+        });
+        const before = structuredClone(f.current());
+        await expect(f.finish()).rejects.toMatchObject({ code: "request_superseded" });
+        expect(f.current()).toEqual(before);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each(["launch", "workspace", "lifecycle", "pane"] as const)(
+      "holds final answers when %s changes before paste",
+      async (change) => {
+        const f = await fixture();
+        try {
+          await f.finish();
+          vi.spyOn(f.internals, "paneGenerationMatches").mockImplementationOnce(async () => {
+            if (change === "launch")
+              f.store.set("api-1", { ...f.current(), agentLaunchId: "launch-b" });
+            if (change === "workspace")
+              f.store.set("api-1", { ...f.current(), workspaceId: "other" });
+            if (change === "lifecycle") f.internals.lifecycle.begin("restore", ["api-1"]);
+            return change !== "pane";
+          });
+          await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow();
+          expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+          expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+          expect(f.current().finalQuestionAnswers).toHaveLength(1);
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
+
+    it("refuses replacement-owner recovery and malformed ownership without relaunch", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const relaunch = vi.spyOn(f.internals, "relaunchSessionInPlace");
+        isProcessRunningInTmuxMock.mockResolvedValue(false);
+        await f.internals.tryDeliverQueuedMessage("api-1");
+        expect(relaunch).not.toHaveBeenCalled();
+        expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+        isProcessRunningInTmuxMock.mockResolvedValue(true);
+        f.store.set("api-1", { ...f.current(), agentLaunchId: "launch-b" });
+        await f.internals.tryDeliverQueuedMessage("api-1");
+        expect(relaunch).not.toHaveBeenCalled();
+        f.store.set("api-1", { ...f.current(), finalQuestionAnswers: null });
+        await f.internals.tryDeliverQueuedMessage("api-1");
+        await expect(f.service.flushQueuedMessage("api-1", bundle)).rejects.toThrow("metadata");
+        expect(relaunch).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("holds post-write UNKNOWN across restart and ignores a stale-owner acknowledgement", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        vi.spyOn(f.internals, "completeAgentMessage").mockRejectedValueOnce(
+          new Error("ack unreadable"),
+        );
+        await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+          "ack unreadable",
+        );
+        expect(f.current()).toMatchObject({
+          queuedMessageTyped: { message: bundle },
+          submitUnconfirmedAt: expect.any(String),
+          finalQuestionAnswers: [{ message: bundle }],
+        });
+        expect(f.current().queuedMessages?.messages ?? []).toEqual([]);
+        const { submitUnconfirmedAt: _hold, ...restartRecord } = f.current();
+        f.store.set("api-1", restartRecord);
+        resumeAgentSubmitAckBindingMock.mockResolvedValue({
+          scan: vi.fn().mockResolvedValue({ found: false }),
+        });
+        await f.internals.recoverTypedQueuedMessage("api-1");
+        expect(f.current().submitUnconfirmedAt).toBeDefined();
+        expect(f.current().queuedMessages?.messages ?? []).toEqual([]);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+
+        const { submitUnconfirmedAt: _retryHold, ...ackRecord } = f.current();
+        f.store.set("api-1", ackRecord);
+        resumeAgentSubmitAckBindingMock.mockResolvedValue({
+          scan: vi.fn().mockImplementation(async () => {
+            f.store.set("api-1", { ...f.current(), agentLaunchId: "launch-b" });
+            return { found: true };
+          }),
+        });
+        await f.internals.recoverTypedQueuedMessage("api-1");
+        expect(f.current().queuedMessageTyped?.message).toBe(bundle);
+        expect(f.current().finalQuestionAnswers).toHaveLength(1);
+      } finally {
+        f.service.dispose();
+      }
+    });
   });
 
   describe("partial answers retired by another delivery", () => {
@@ -1041,7 +1512,10 @@ describe("SessionService requests", () => {
 
     it("cancels the dialog with option 4, then types the text directly", async () => {
       createSessionStore(codexSession());
-      captureTmuxPaneOrEmptyMock.mockResolvedValueOnce(CODEX_DIALOG).mockResolvedValue("");
+      captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+      sendMenuSelectionKeysMock.mockImplementationOnce(async () => {
+        captureTmuxPaneOrEmptyMock.mockResolvedValue("");
+      });
       mockTimerPromisesSleepWithFakeTimers();
       const service = await createService();
       try {
