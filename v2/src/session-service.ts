@@ -318,6 +318,15 @@ import {
 } from "./user-action-log.js";
 import { archivePath, tryRotate } from "./jsonl-log-io.js";
 import { SessionTransitions } from "./session-transitions.js";
+import {
+  compareSummaryPosition,
+  matchesSummaryScope,
+  projectSessionSummary,
+  SESSION_SUMMARY_PAGE_BYTES,
+  summaryCursor,
+  type SessionSummaryPage,
+  type SessionSummaryQuery,
+} from "./session-summary.js";
 import { DISK_PROBE_TIMEOUT_MS, readFreeKb } from "./disk-space.js";
 import { reserveNextSessionId } from "./ids.js";
 import {
@@ -14902,6 +14911,134 @@ export class SessionService {
       ...(stateSubscriptions.length > 0 ? { stateSubscriptions } : {}),
       updatedAt,
     });
+  }
+
+  private summaryHistoryRevision(scoped: SessionRecord[]): string {
+    const hash = createHash("sha256");
+    const workspaces = new Map<string, Pick<SessionRecord, "slots" | "pr">>();
+    for (const record of scoped
+      .filter((row) => matchesSummaryScope(row, "history"))
+      .sort(compareSummaryPosition)) {
+      const workspaceId = workspaceIdOf(record);
+      let state: Pick<SessionRecord, "slots" | "pr"> = record;
+      // Older terminal desk members read shared slots until they have a frozen snapshot.
+      // Standalone records carry the workspace mirror.
+      if (!record.terminalSlotsCaptured && workspaceId !== record.id) {
+        state = workspaces.get(workspaceId) ?? resolveWorkspaceState(this.config.dataDir, record);
+        workspaces.set(workspaceId, state);
+      }
+      hash.update(
+        JSON.stringify([
+          record.id,
+          record.status,
+          record.createdAt,
+          record.updatedAt,
+          state.slots,
+          state.pr,
+          this.lifecycle.snapshot(record.id).revision,
+        ]),
+      );
+    }
+    return hash.digest("base64url");
+  }
+
+  async listSummary(
+    query: SessionSummaryQuery,
+    links: readonly { label: string; url?: string }[],
+    signal: AbortSignal,
+  ): Promise<SessionSummaryPage> {
+    const binding = this.transitionsBinding;
+    const matchesState = (view: Pick<DashboardSessionView, "state" | "slots">) =>
+      (!query.states.length || query.states.includes(view.state)) &&
+      matchesSessionLinks(view.slots?.links ?? [], links);
+    const scoped = listSessions(this.config.dataDir, query.projects).filter(
+      (record) => !query.projects.length || query.projects.includes(record.project),
+    );
+    const historyRevision = query.checkHistory ? this.summaryHistoryRevision(scoped) : undefined;
+    const candidates = scoped
+      .filter((record) => {
+        if (
+          !matchesSummaryScope(record, query.scope) ||
+          (query.after && compareSummaryPosition(record, query.after) <= 0)
+        )
+          return false;
+        const cached = this.dashboardCache.get(record.id);
+        return (
+          !cached || this.dashboardEnrichedRecords.get(record.id) !== record || matchesState(cached)
+        );
+      })
+      .sort(compareSummaryPosition);
+    const page = candidates.slice(0, query.limit);
+    const rows = await Promise.all(
+      page.map(async (record) => {
+        const receipt = this.lifecycle.snapshot(record.id);
+        const cached = this.dashboardCache.get(record.id);
+        if (cached && this.dashboardEnrichedRecords.get(record.id) === record) {
+          return { view: cached, source: record, receipt, identity: true };
+        }
+        try {
+          const assembled = await this.fullListGate.run(() => {
+            signal.throwIfAborted();
+            return this.assembleDashboard(record);
+          });
+          return assembled && { ...assembled, receipt, identity: false };
+        } catch (error) {
+          if (signal.aborted || error instanceof SessionLifecycleError) throw error;
+          if (
+            !(
+              error instanceof SessionResourceNotFoundError &&
+              !readSession(this.config.dataDir, record.id)
+            )
+          )
+            this.logListEnrichFailed(record.id, error);
+          return undefined;
+        }
+      }),
+    );
+    const views = await this.finalizeLifecycleRows(
+      rows.filter((row) => row !== undefined),
+      (record) => this.assembleDashboard(record),
+      { includePending: false, onExhausted: "lastBuild", signal },
+    );
+    if (this.transitionsBinding !== binding) throw new Error("Session store changed during list");
+
+    const sessions: SessionSummaryPage["sessions"] = [];
+    // Reserve room for the envelope and cursor. A single large request or
+    // metadata block is available on the by-id read.
+    const byteBudget = SESSION_SUMMARY_PAGE_BYTES - 4096;
+    let bytes = 0;
+    let scanned = 0;
+    const byId = new Map(views.map((view) => [view.id, view]));
+    for (const record of page) {
+      const view = byId.get(record.id);
+      if (view && matchesSummaryScope(view, query.scope) && matchesState(view)) {
+        this.guardSidecarViews(view.id, view.sidecars);
+        let row = projectSessionSummary(view, query.search);
+        let size = Buffer.byteLength(JSON.stringify(row)) + 1;
+        if (size > byteBudget) {
+          row = {
+            ...row,
+            request: undefined,
+            requestNeedsDetail: row.request !== undefined,
+            sidecars: undefined,
+          };
+          size = Buffer.byteLength(JSON.stringify(row)) + 1;
+        }
+        if (bytes + size > byteBudget) {
+          if (scanned === 0) throw new Error("Session summary exceeds page byte limit");
+          break;
+        }
+        bytes += size;
+        sessions.push(row);
+      }
+      scanned += 1;
+    }
+    const last = page[scanned - 1];
+    return {
+      sessions,
+      nextCursor: last && scanned < candidates.length ? summaryCursor(last) : null,
+      ...(historyRevision === undefined ? {} : { historyRevision }),
+    };
   }
 
   async list(options?: {
