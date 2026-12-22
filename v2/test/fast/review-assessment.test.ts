@@ -1,7 +1,8 @@
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, writeFileSync, type PathLike } from "node:fs";
+import type * as Fs from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitHubApp, ReviewAppError, type AppAccess } from "../../src/github-app.js";
 import { assessReview } from "../../src/review-app.js";
@@ -10,7 +11,99 @@ import { digest, type InterfaceAssessment } from "../../src/review-interface.js"
 import { publishLaneState, readStateBody, stateBody } from "../../src/review-state.js";
 
 const roots: string[] = [];
+const volume = vi.hoisted(() => ({
+  directory: "",
+  machineId: "",
+  layout: "ata" as "ata" | "btrfs" | "lvm" | "moved-stage",
+  beforeStage: undefined as (() => void) | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof Fs>();
+  const boot = "/proc/sys/kernel/random/boot_id";
+  const mountInfo = "/proc/self/mountinfo";
+  const ns = "/proc/self/ns";
+  const fdPrefix = "/proc/self/fd/";
+  const fdInfoPrefix = "/proc/self/fdinfo/";
+  const sysBlock = "/sys/dev/block/";
+  const ata = "/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda";
+  const mapper = "/sys/devices/virtual/block/dm-0";
+  const descriptors = new Map<number, "machine" | "receipt" | "staged">();
+  const receiptDevice = () => (volume.layout === "lvm" ? 0xfd00n : 0x802n);
+  const receiptBlock = () => (volume.layout === "lvm" ? "253:0" : "8:2");
+  return {
+    ...fs,
+    openSync(path: PathLike, flags: string | number, mode?: number) {
+      const fd = fs.openSync(path === "/etc/machine-id" ? volume.machineId : path, flags, mode);
+      if (path === "/etc/machine-id") descriptors.set(fd, "machine");
+      else if (path === volume.directory) descriptors.set(fd, "receipt");
+      else if (String(path).endsWith("/owner")) descriptors.set(fd, "staged");
+      return fd;
+    },
+    closeSync(fd: number) {
+      descriptors.delete(fd);
+      fs.closeSync(fd);
+    },
+    fstatSync(fd: number, options?: { bigint?: boolean }) {
+      if (!options?.bigint) return fs.fstatSync(fd);
+      const stat = fs.fstatSync(fd, { bigint: true });
+      const role = descriptors.get(fd);
+      if (role === "machine") {
+        stat.uid = 0n;
+        stat.dev = 0x801n;
+      } else if (role === "staged" || role === "receipt") {
+        if (role === "staged") volume.beforeStage?.();
+        stat.dev = role === "staged" && volume.layout === "moved-stage" ? 0x803n : receiptDevice();
+      }
+      return stat;
+    },
+    lstatSync(path: PathLike, options?: { bigint?: boolean }) {
+      if (!options?.bigint) return fs.lstatSync(path);
+      const stat = fs.lstatSync(path, { bigint: true });
+      if (path === volume.directory + "/code.json.lock") stat.dev = receiptDevice();
+      return stat;
+    },
+    readFileSync(...args: Parameters<typeof fs.readFileSync>) {
+      const [path] = args;
+      if (path === boot) return "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      if (path === mountInfo)
+        return [
+          "1 0 8:1 / / rw - ext4 /dev/sda1 rw",
+          `2 1 ${receiptBlock()} / /state rw - ${volume.layout === "btrfs" ? "btrfs" : "ext4"} /dev/fixture rw`,
+        ].join("\n");
+      if (typeof path === "string" && path.startsWith(fdInfoPrefix))
+        return `mnt_id:\t${descriptors.get(Number(path.slice(fdInfoPrefix.length))) === "machine" ? 1 : 2}\n`;
+      if (path === ata + "/sda1/dev") return "8:1";
+      if (path === ata + "/sda2/dev") return "8:2";
+      if (path === mapper + "/dev") return "253:0";
+      return fs.readFileSync(...args);
+    },
+    readlinkSync(path: PathLike) {
+      if (path === ns + "/pid") return "pid:[4026531836]";
+      if (path === ns + "/net") return "net:[4026531833]";
+      return fs.readlinkSync(path);
+    },
+    realpathSync(path: PathLike) {
+      if (path === sysBlock + "8:1") return ata + "/sda1";
+      if (path === sysBlock + "8:2") return ata + "/sda2";
+      if (path === sysBlock + "253:0") return mapper;
+      return fs.realpathSync(path);
+    },
+    statfsSync(path: PathLike) {
+      const name = String(path);
+      if (path === boot || path === mountInfo || name.startsWith(fdInfoPrefix))
+        return { type: 0x9fa0 };
+      if (name.startsWith(sysBlock)) return { type: 0x62656572 };
+      if (name.startsWith(fdPrefix))
+        return { type: volume.layout === "btrfs" ? 0x9123683e : 0xef53 };
+      return fs.statfsSync(path);
+    },
+  };
+});
+
 afterEach(async () => {
+  volume.layout = "ata";
+  volume.beforeStage = undefined;
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 const scope = {
@@ -65,6 +158,9 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
   roots.push(root);
   const directory = join(root, "owner", "repo", "7");
   await mkdir(directory, { recursive: true });
+  volume.directory = directory;
+  volume.machineId = join(root, "machine-id-fixture");
+  await writeFile(volume.machineId, "a".repeat(32), { mode: 0o444 });
   const receipt = join(directory, "code.json");
   const receiptData = {
     repository: scope.repo,
@@ -113,6 +209,7 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
     failPreDispatch: false,
     failReadback: false,
     duplicateHistory: false,
+    removeJournalBeforeReadback: false,
   };
   const journal = join(directory, `code-assessment-${attempt}.json`);
   const transport = vi.fn<typeof fetch>().mockImplementation(async (url, options) => {
@@ -138,7 +235,11 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
     throw new Error("unexpected history");
   });
   const send = vi.spyOn(app, "request").mockImplementation(async (path, method, value) => {
-    if (path.endsWith("/pulls/7"))
+    if (path.endsWith("/pulls/7")) {
+      if (controls.removeJournalBeforeReadback) {
+        controls.removeJournalBeforeReadback = false;
+        await rm(journal);
+      }
       return {
         state: "open",
         head: {
@@ -152,6 +253,7 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
         comments: comments.length,
         changed_files: 1,
       };
+    }
     if (path.endsWith("/issues/7/comments") && method === "POST") {
       if (controls.post === "http") return request(path, method, value);
       if (controls.post === "unverified-status") throw new ReviewAppError("http-422");
@@ -201,7 +303,7 @@ async function fixture(oldAssessment: InterfaceAssessment = assessment("Original
 }
 
 describe("authenticated assessment-only transport", () => {
-  it.each(["ok", "lost-response"])("appends once and confirms exact readback: %s", async (post) => {
+  it.each(["ok", "lost-response"])("local ATA appends once: %s", async (post) => {
     const test = await fixture();
     test.controls.post = post;
     expect(await test.read()).toEqual(assessment("Original scope."));
@@ -217,6 +319,70 @@ describe("authenticated assessment-only transport", () => {
     test.input.assessment = assessment("Incompatible second attempt.");
     await expect(test.append()).rejects.toThrow("assessment-attempt-conflict");
     expect(test.posts()).toHaveLength(1);
+  });
+
+  it.each(["btrfs", "lvm", "moved-stage"] as const)(
+    "refuses a fresh correction on %s before linking a lock, recording intent or dispatch",
+    async (layout) => {
+      const test = await fixture();
+      volume.layout = layout;
+      await expect(test.append()).rejects.toMatchObject({
+        category: "receipt-reboot-custody-unproven",
+        message: expect.stringContaining("Ask the operator to verify receipt storage"),
+      });
+      expect(test.posts()).toHaveLength(0);
+      expect(test.transport).not.toHaveBeenCalled();
+      expect(await readdir(dirname(test.receipt))).toEqual(["code.json"]);
+      expect(await readFile(test.receipt, "utf8")).toBe(test.raw);
+    },
+  );
+
+  it("only reads back an existing UNKNOWN on unproven storage, even with a held lock", async () => {
+    const test = await fixture();
+    test.controls.post = "not-visible";
+    const unknown = await test.append();
+    expect(unknown.status).toBe("UNKNOWN");
+    const journal = await readFile(test.journal, "utf8");
+    volume.layout = "btrfs";
+    const lock = `${test.receipt}.lock`;
+    await writeFile(lock, "original lock");
+
+    expect(await test.append()).toEqual(unknown);
+    test.comments.push(note(12, journal));
+    expect(await test.append()).toMatchObject({ status: "CONFIRMED", commentId: 12 });
+    expect(test.posts()).toHaveLength(1);
+    expect(await readFile(lock, "utf8")).toBe("original lock");
+    expect(await readFile(test.journal, "utf8")).toBe(journal);
+    expect(await readFile(test.receipt, "utf8")).toBe(test.raw);
+  });
+
+  it("never dispatches after observing a journal that disappears during readback", async () => {
+    const test = await fixture();
+    test.controls.post = "not-visible";
+    const unknown = await test.append();
+    expect(unknown.status).toBe("UNKNOWN");
+    test.controls.removeJournalBeforeReadback = true;
+    expect(await test.append()).toEqual(unknown);
+    expect(test.posts()).toHaveLength(1);
+    expect(await readdir(dirname(test.receipt))).toEqual(["code.json"]);
+  });
+
+  it("reconciles an exact journal that appears at custody refusal without dispatch", async () => {
+    const test = await fixture();
+    test.controls.post = "not-visible";
+    const unknown = await test.append();
+    expect(unknown.status).toBe("UNKNOWN");
+    const journal = await readFile(test.journal, "utf8");
+    await rm(test.journal);
+    const lock = `${test.receipt}.lock`;
+    await writeFile(lock, "original lock");
+    volume.layout = "lvm";
+    volume.beforeStage = () => writeFileSync(test.journal, journal, { flag: "wx" });
+
+    expect(await test.append()).toEqual(unknown);
+    expect(test.posts()).toHaveLength(1);
+    expect(await readFile(lock, "utf8")).toBe("original lock");
+    expect(await readFile(test.journal, "utf8")).toBe(journal);
   });
 
   it("keeps an invisible attempt UNKNOWN without another POST or legacy fallback", async () => {

@@ -822,7 +822,9 @@ async function physicalGraph(root, files, edges) {
 
 const executionHarness = String.raw`
 import { generateKeyPairSync, createHash } from "node:crypto";
+import fs from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 const [entry, root] = process.argv.slice(2);
@@ -951,11 +953,51 @@ await writeFile(receipt, verdictReceipt);
 const assessRequest = join(root, "assessment.json");
 await writeFile(assessRequest, JSON.stringify({ ...attempt, original: originalRequest, assessment: assessment("Corrected behavior.") }), { mode: 0o600, flag: "wx" });
 const assess = argv("assess", "--app-config", config, "--request", assessRequest, "--json");
+const machineFile = join(root, "machine-id-fixture");
+const bootFile = "/proc/sys/kernel/random/boot_id";
+await writeFile(machineFile, "a".repeat(32), { mode: 0o444, flag: "wx" });
+let hasCustody = false;
+let identityFd;
+const { openSync, fstatSync, readFileSync, readlinkSync, statfsSync, closeSync } = fs;
+fs.openSync = (path, ...args) => {
+  if (path !== "/etc/machine-id") return openSync(path, ...args);
+  identityFd = openSync(machineFile, ...args);
+  return identityFd;
+};
+fs.fstatSync = (fd, ...args) => {
+  const stat = fstatSync(fd, ...args);
+  if (fd === identityFd) stat.uid = 0n;
+  return stat;
+};
+fs.closeSync = (fd) => {
+  if (fd === identityFd) identityFd = undefined;
+  return closeSync(fd);
+};
+fs.readFileSync = (path, ...args) =>
+  path === bootFile ? "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" : readFileSync(path, ...args);
+fs.readlinkSync = (path, ...args) => {
+  if (path === "/proc/self/ns/pid") return "pid:[4026531836]";
+  if (path === "/proc/self/ns/net") return "net:[4026531833]";
+  return readlinkSync(path, ...args);
+};
+fs.statfsSync = (path, ...args) => {
+  if (path === bootFile) return { type: 0x9fa0 };
+  if (typeof path === "string" && path.startsWith("/proc/self/fd/"))
+    return { type: hasCustody ? 0xef53 : 0x6969 };
+  return statfsSync(path, ...args);
+};
+syncBuiltinESMExports();
+const journal = join(receipts, "fixture/repo/7/code-assessment-fresh-attempt.json");
+await run(assess);
+assert(process.exitCode === 1 && comments.length === 1 && !fs.existsSync(journal) && !fs.existsSync(receipt + ".lock"), "assessment custody refusal changed state");
+process.exitCode = undefined;
+hasCustody = true;
 await run(assess);
 assert(!process.exitCode && comments.length === 2 && comments[1].body.includes("Spur review state v2"), "assessment append failed");
+hasCustody = false;
 await run(assess);
 assert(!process.exitCode && comments.length === 2 && comments[0] === originalComment && verdictReceipt.equals(await readFile(receipt)) && nativePosts === 0, "assessment replay changed verdict or duplicated append");
-process.stdout.write("SPUR_PACKAGE_PROOF=" + JSON.stringify({ status: true, recover: true, pending: true, replay: true, session: true, readback: true, error: true, assess: true, nativePosts, calls: calls.length }) + "\n");
+process.stdout.write("SPUR_PACKAGE_PROOF=" + JSON.stringify({ status: true, recover: true, pending: true, replay: true, session: true, readback: true, error: true, assess: true, custodyRefusal: true, nativePosts, calls: calls.length }) + "\n");
 `;
 
 /** Phase API: fake execution mechanics; callers must first prove archive and closure admission. */
@@ -1053,9 +1095,17 @@ export async function executeFrozenClosure(root, files, edges) {
     "invalid isolated fake proof",
   );
   if (
-    ["status", "recover", "pending", "replay", "session", "readback", "error", "assess"].some(
-      (key) => proof[key] !== true,
-    ) ||
+    [
+      "status",
+      "recover",
+      "pending",
+      "replay",
+      "session",
+      "readback",
+      "error",
+      "assess",
+      "custodyRefusal",
+    ].some((key) => proof[key] !== true) ||
     proof.nativePosts !== 0
   )
     refuse("incomplete isolated fake proof");

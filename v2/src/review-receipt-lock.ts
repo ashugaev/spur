@@ -230,7 +230,10 @@ async function reconcileInterruptedLock(file: string, scope: RecoveryScope | nul
   }
 }
 
-export async function acquireReviewReceiptLock(file: string): Promise<() => void> {
+export async function acquireReviewReceiptLock(
+  file: string,
+  options?: { requireRebootCustody: true },
+): Promise<() => void> {
   const directory = dirname(file);
   const scope = recoveryScope(directory);
   const stage = mkdtempSync(join(directory, ".review-lock-"));
@@ -240,13 +243,19 @@ export async function acquireReviewReceiptLock(file: string): Promise<() => void
     let owned: BigIntStats;
     try {
       owned = fstatSync(fd, { bigint: true });
+      const host = scope?.device === owned.dev ? scope.host : null;
+      if (options?.requireRebootCustody && host === null)
+        throw new ReviewAppError(
+          "receipt-reboot-custody-unproven",
+          "New assessment corrections require a receipt filesystem with proven reboot recovery. Ask the operator to verify receipt storage before starting a new attempt.",
+        );
       writeFileSync(
         fd,
         JSON.stringify({
           version: 2,
           pid: process.pid,
           scope: scope?.scope ?? null,
-          host: scope?.device === owned.dev ? scope.host : null,
+          host,
         }),
         { flush: true },
       );

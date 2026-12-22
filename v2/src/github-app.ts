@@ -4,8 +4,11 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 export class ReviewAppError extends Error {
-  constructor(public readonly category: string) {
-    super(`review-app: ${category}`);
+  constructor(
+    public readonly category: string,
+    detail?: string,
+  ) {
+    super(`review-app: ${category}${detail ? `. ${detail}` : ""}`);
   }
 }
 

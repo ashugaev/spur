@@ -70,11 +70,12 @@ async function withLaneLocks<T>(
   directory: string,
   lanes: readonly Lane[],
   action: () => Promise<T>,
+  options?: { requireRebootCustody: true },
 ) {
   const acquired: (() => void)[] = [];
   try {
     for (const lane of lanes) {
-      acquired.push(await acquireReviewReceiptLock(join(directory, `${lane}.json.lock`)));
+      acquired.push(await acquireReviewReceiptLock(join(directory, `${lane}.json.lock`), options));
     }
     return await action();
   } finally {
@@ -550,6 +551,11 @@ export async function appendLaneAssessment(
   if (!checked && preexisting) return unknown(preexisting.correction.correctionDigest);
   if (!checked) throw new ReviewAppError("lane-assessment-history-unverified");
   const { snapshot, result } = checked;
+  const existing = snapshot.journals.find((row) => row.file === file);
+  if (preexisting && !existing) {
+    if (preexisting.noWrite) throw new ReviewAppError("lane-assessment-history-unverified");
+    return unknown(preexisting.correction.correctionDigest);
+  }
   if (!("binding" in result)) throw new ReviewAppError("stale-lane-assessment");
   const binding = result.binding;
   if (
@@ -588,7 +594,6 @@ export async function appendLaneAssessment(
       throw new ReviewAppError("invalid-assessment-journal");
     return noWriteResult(outcome);
   };
-  const existing = snapshot.journals.find((row) => row.file === file);
   if (existing && existing.body !== body) throw new ReviewAppError("assessment-attempt-conflict");
   const finish = async () => {
     try {
@@ -608,7 +613,7 @@ export async function appendLaneAssessment(
   };
 
   if (existing) return existing.noWrite ? noWriteResult(existing.noWrite) : finish();
-  return withLaneLocks(directory, [request.lane], async () => {
+  const publishFresh = async () => {
     const locked = await stableSnapshot(app, identity, directory, request, true);
     const current = locked.journals.find(
       (journal) => journal.file === file && journal.body === body,
@@ -644,5 +649,26 @@ export async function appendLaneAssessment(
       // Once dispatch starts, absence cannot distinguish a lost write from a lost response.
     }
     return finish();
-  });
+  };
+  try {
+    return await withLaneLocks(directory, [request.lane], publishFresh, {
+      requireRebootCustody: true,
+    });
+  } catch (error) {
+    if (!(error instanceof ReviewAppError) || error.category !== "receipt-reboot-custody-unproven")
+      throw error;
+    // A concurrent writer may have registered an intent before the refusal.
+    // Recover only matching existing evidence without taking a publication lock.
+    const concurrent = (await readJournals(directory, request)).find((row) => row.file === file);
+    if (!concurrent) throw error;
+    if (concurrent.body !== body) throw new ReviewAppError("assessment-attempt-conflict");
+    if (!concurrent.noWrite) return finish();
+    const { snapshot: latest } = await assess();
+    const verified = latest.journals.find((row) => row.file === file && row.body === body);
+    if (!verified?.noWrite || digest(verified.noWrite) !== digest(concurrent.noWrite))
+      throw new ReviewAppError("lane-assessment-history-unverified");
+    if ((await readRecord(canonical)) !== original)
+      throw new ReviewAppError("assessment-receipt-mismatch");
+    return noWriteResult(verified.noWrite);
+  }
 }
