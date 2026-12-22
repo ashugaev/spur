@@ -3389,6 +3389,50 @@ describe("session metadata PR migration", () => {
     expect(readSession(dataDir, "api-1")?.queuedMessageTyped).toBeUndefined();
   });
 
+  it.each([undefined, "expanded-command"] as const)(
+    "round trips the cold acknowledgement fence and ignores the obsolete ACK mode (%s)",
+    async (mode) => {
+      const dataDir = await newDataDir();
+      const messages = [mode ? "/first" : "first", "second"];
+      const queuedMessages = {
+        messages,
+        awaitingPrompt: true,
+        coldInput: {
+          agentSessionId: "native-id",
+          messages,
+          restoreAttempted: true as const,
+          attempt: {
+            message: mode ? "/first" : "decorated first",
+            typedAt: "2026-03-18T10:00:30.000Z",
+            ackBaseline: { agent: "opencode" as const, sessionId: "native-id", after: null },
+            ...(mode ? { openCodeAckMode: mode } : {}),
+            ...(!mode ? { queueMessage: "first" } : {}),
+          },
+        },
+      };
+      writeSession(dataDir, {
+        id: "api-1",
+        project: "api",
+        agent: "opencode",
+        agentSessionId: "native-id",
+        prompt: "ship it",
+        branch: "api-1",
+        worktree: true,
+        worktreePath: "/tmp/spur-worktrees/api/api-1",
+        tmuxSession: "api-1",
+        launchCommand: "opencode",
+        status: "running",
+        createdAt: "2026-03-18T10:00:00.000Z",
+        updatedAt: "2026-03-18T10:01:00.000Z",
+        queuedMessages,
+      });
+      const { openCodeAckMode: _obsolete, ...attempt } = queuedMessages.coldInput.attempt;
+      const expected = { ...queuedMessages, coldInput: { ...queuedMessages.coldInput, attempt } };
+      expect(readSession(dataDir, "api-1")?.queuedMessages).toEqual(expected);
+      expect(listSessions(dataDir)[0]?.queuedMessages).toEqual(expected);
+    },
+  );
+
   it("keeps every agent's ack baseline shape on the typed marker and drops a malformed one alone", async () => {
     const dataDir = await newDataDir();
     const base = {

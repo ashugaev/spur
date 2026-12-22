@@ -844,6 +844,7 @@ export interface SpurSessionView {
   lastOpenedAt?: string;
   lastActivityAt: string;
   runtimeAlive: boolean;
+  coldPromptAvailable?: true;
   workspaceExists: boolean;
   worktreePath: string;
   services?: SpurServiceView[];
@@ -851,6 +852,8 @@ export interface SpurSessionView {
     messages: string[];
     awaitingPrompt: boolean;
     pipelineMessages?: string[];
+    coldInputPending?: true;
+    coldInputUnconfirmed?: true;
   };
   /** Set while the agent has not confirmed the last prompt; sends are held. */
   submitUnconfirmedAt?: string;
@@ -1306,6 +1309,7 @@ export interface DashboardSession {
   workspaceExists: boolean;
   worktreePath: string;
   services: SpurServiceView[];
+  coldPromptAvailable?: true;
   artifacts: SpurSessionArtifact[];
   /** True only when a nested-artifact budget cut the daemon's walk short. */
   artifactsTruncated?: boolean;
@@ -1313,6 +1317,8 @@ export interface DashboardSession {
     messages: string[];
     awaitingPrompt: boolean;
     pipelineMessages?: string[];
+    coldInputPending?: true;
+    coldInputUnconfirmed?: true;
   };
   submitUnconfirmedAt?: string;
   submitFailedMessage?: { message: string; at: string };
@@ -1371,6 +1377,10 @@ export function toDashboardSession(
   const queuedMessages = {
     messages: session.queuedMessages?.messages ?? [],
     awaitingPrompt: session.queuedMessages?.awaitingPrompt ?? false,
+    ...(session.queuedMessages?.coldInputPending ? { coldInputPending: true as const } : {}),
+    ...(session.queuedMessages?.coldInputUnconfirmed
+      ? { coldInputUnconfirmed: true as const }
+      : {}),
     ...(session.queuedMessages?.pipelineMessages !== undefined
       ? { pipelineMessages: session.queuedMessages.pipelineMessages }
       : {}),
@@ -1400,6 +1410,7 @@ export function toDashboardSession(
     lastOpenedAt: session.lastOpenedAt,
     lastActivityAt: session.lastActivityAt,
     runtimeAlive: session.runtimeAlive,
+    ...(session.coldPromptAvailable ? { coldPromptAvailable: true as const } : {}),
     workspaceExists: session.workspaceExists,
     worktreePath: session.worktreePath,
     services: session.services ?? [],

@@ -1294,6 +1294,14 @@ export interface SessionPipelineState {
 export interface SessionQueuedMessagesState {
   messages: string[];
   awaitingPrompt: boolean;
+  coldInput?: ColdQueuedInput;
+}
+
+export interface ColdQueuedInput {
+  agentSessionId: string;
+  messages: string[];
+  restoreAttempted?: true;
+  attempt?: NonNullable<SessionRecord["queuedMessageTyped"]> & { queueMessage?: string };
 }
 
 /** Ownership of one accepted final-question bundle, through queue/submit/ack. */
@@ -1311,13 +1319,15 @@ export interface FinalQuestionAnswerBinding {
 // remove/flush control can act on), `pipelineMessages` carries derived future
 // pipeline step text separately and is omitted when empty. Kept distinct
 // from SessionQueuedMessagesState (the persisted record shape, whitelisted
-// to exactly two fields by metadata.ts's normalizeQueuedMessagesState) so a
+// by metadata.ts's normalizeQueuedMessagesState) so a
 // pipeline-derived string can never be mistaken for a real queued message at
 // the type level.
 export interface SessionQueuedMessagesView {
   messages: string[];
   awaitingPrompt: boolean;
   pipelineMessages?: string[];
+  coldInputPending?: true;
+  coldInputUnconfirmed?: true;
 }
 
 export interface SessionScheduledWakeState {
@@ -1687,6 +1697,7 @@ export interface SessionView extends Omit<
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
   runtimeAlive: boolean;
+  coldPromptAvailable?: true;
   workspaceExists: boolean;
   state: SessionState;
   stateSource?: StateSource;
@@ -1942,6 +1953,13 @@ export interface SendMessageRequest {
   interrupt?: boolean;
   /** Human override: clear the session usage limit before delivery. */
   forceQuota?: boolean;
+  /** Operator plain-text input that can be accepted before native resume. */
+  wakeIfStopped?: boolean;
+}
+
+export interface ColdPromptReceipt {
+  sessionId: string;
+  queued: true;
 }
 
 export interface TelegramBotIdentity {

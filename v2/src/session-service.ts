@@ -1,6 +1,9 @@
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -129,6 +132,7 @@ import {
 } from "./agents/index.js";
 import {
   captureOpenCodeSessionBaseline,
+  openCodeComposerFocused,
   openCodeHeartbeatExpired,
   readOpenCodeStructuredState,
   resolveNewOpenCodeSessionId,
@@ -203,6 +207,8 @@ import {
   codexHookHomePath,
   codexUsesCustomProvider,
   findLatestCodexSessionFile,
+  hasOwnedCodexSubmitAckBaseline,
+  isCodexSubmitAckOffset,
   readCodexConversationTail,
   readCodexResumeProvider,
   readCodexRolloutState,
@@ -404,6 +410,7 @@ import {
 } from "./session-mode.js";
 import {
   captureTmuxPane,
+  captureTmuxPaneWithCursor,
   captureTmuxPaneOrEmpty,
   createTmuxCommandSession,
   createTmuxSidecarSession,
@@ -474,6 +481,7 @@ import {
   withSessionSlotInstructions,
 } from "./session-slots.js";
 import {
+  deleteSessionArtifactById,
   deleteSessionArtifactsExcept,
   deleteSessionArtifactsDir,
   ensureSessionArtifactsDir,
@@ -685,6 +693,8 @@ import {
   type SharedMemoryListResponse,
   type SharedMemoryRemoveResponse,
   type SubmitAckBaseline,
+  type ColdPromptReceipt,
+  type ColdQueuedInput,
   type SharedMemoryScope,
   type StartSidecarRequest,
   type SessionRecord,
@@ -1770,11 +1780,18 @@ type StartedAgentMessage =
 type AgentMessageOptions = AgentMessageWriteOptions & {
   operation?: RestoreOperationContext;
   skipSubmitAck?: boolean;
+  strictSubmitAck?: true;
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
   authorizeInput?: (send: () => Promise<void>) => Promise<boolean>;
+  withholdPaneWrite?: () => boolean;
+  beforePaneWrite?: (baseline: SubmitAckBaseline | null, pastedAt: number) => void;
   onInterrupt?: () => void;
 };
+
+type PersistStagedAttachments = () => () => void;
+type ColdInputAttempt = NonNullable<ColdQueuedInput["attempt"]>;
+class ColdAckSettlementUnknownError extends Error {}
 
 type PlannedAgentMessage = {
   session: AgentMessageTarget;
@@ -1827,6 +1844,7 @@ type SessionPreparationOptions = {
   forceQuota?: boolean;
   preparedObservation?: PreparedSessionObservation;
   observePreparedSession?: (session: SessionRecord) => void;
+  coldInput?: true;
 };
 
 type ForegroundSpawnReceipt = {
@@ -2021,6 +2039,39 @@ function withoutFailedSubmit(record: SessionRecord, ackedMessage: string | null)
 
 function submitPending(session: Pick<SessionRecord, "submitUnconfirmedAt">): boolean {
   return session.submitUnconfirmedAt !== undefined;
+}
+
+function acceptsColdPrompt(session: SessionRecord): boolean {
+  return (
+    (session.status === "running" ||
+      (session.status === "errored" && session.errorSource === "inferred_runtime_exit") ||
+      (session.status === "stopped" &&
+        (session.stopReason === undefined ||
+          session.stopReason === "stale_timeout" ||
+          session.stopReason === "runtime_lost"))) &&
+    Boolean(session.agentSessionId) &&
+    agentWaitsForSubmitAck(session.agent) &&
+    !submitPending(session) &&
+    !session.queuedMessageTyped &&
+    session.finalQuestionAnswers !== null &&
+    !session.finalQuestionAnswers?.length &&
+    !taskStatusView(session).request &&
+    (session.errorSource === "inferred_runtime_exit" || !blocksAutomaticRecovery(session)) &&
+    !session.serverErrorAt
+  );
+}
+
+function isColdAckBaselineForSession(
+  baseline: SubmitAckBaseline | null | undefined,
+  session: Pick<SessionRecord, "agent" | "agentSessionId">,
+): baseline is SubmitAckBaseline {
+  return (
+    baseline?.agent === session.agent &&
+    (baseline.agent !== "codex" ||
+      (Boolean(session.agentSessionId?.trim()) &&
+        Object.values(baseline.offsets).some(isCodexSubmitAckOffset))) &&
+    (baseline.agent !== "opencode" || baseline.sessionId === session.agentSessionId)
+  );
 }
 
 // Status gate for the user send paths (send, flush, answer). A restorable
@@ -3203,6 +3254,16 @@ function hasQueuedMessages(session: SessionRecord): boolean {
   return queuedMessages(session).length > 0;
 }
 
+function retainColdQueue(target: SessionRecord, current: SessionRecord | null): SessionRecord {
+  if (!current || !(current.queuedMessages?.coldInput || target.queuedMessages?.coldInput))
+    return target;
+  const { queuedMessages: _replaced, ...base } = target;
+  return {
+    ...base,
+    ...(current.queuedMessages ? { queuedMessages: current.queuedMessages } : {}),
+  };
+}
+
 function queuedPipelineMessages(session: Pick<SessionRecord, "prompt" | "pipeline">): string[] {
   const pipeline = session.pipeline;
   if (!pipeline || pipeline.status !== "running") {
@@ -3225,6 +3286,7 @@ function displayQueuedMessages(session: SessionRecord): SessionQueuedMessagesVie
   const pipelineMessages = queuedPipelineMessages(session);
   // The record's awaitingPrompt keeps holding the next send after a delivery;
   // with nothing queued there is nothing waiting on the prompt to show.
+  const cold = session.queuedMessages?.coldInput;
   const awaitingPrompt = messages.length > 0 && session.queuedMessages?.awaitingPrompt === true;
   if (messages.length === 0 && pipelineMessages.length === 0) {
     return undefined;
@@ -3232,6 +3294,8 @@ function displayQueuedMessages(session: SessionRecord): SessionQueuedMessagesVie
   return {
     messages,
     awaitingPrompt,
+    ...(cold ? { coldInputPending: true as const } : {}),
+    ...(cold?.attempt ? { coldInputUnconfirmed: true as const } : {}),
     ...(pipelineMessages.length > 0 ? { pipelineMessages } : {}),
   };
 }
@@ -3246,13 +3310,66 @@ function withQueuedMessages(
     delete next.queuedMessages;
     return next;
   }
+  const cold = session.queuedMessages?.coldInput;
+  const coldMessages = cold?.messages.filter((message) => messages.includes(message));
   return {
     ...session,
     queuedMessages: {
       messages,
       awaitingPrompt,
+      ...(cold && coldMessages?.length
+        ? {
+            coldInput: {
+              agentSessionId: cold.agentSessionId,
+              messages: coldMessages,
+              ...(cold.restoreAttempted ? { restoreAttempted: cold.restoreAttempted } : {}),
+              ...(cold.attempt &&
+              coldMessages.includes(cold.attempt.queueMessage ?? cold.attempt.message)
+                ? { attempt: cold.attempt }
+                : {}),
+            },
+          }
+        : {}),
     },
   };
+}
+
+function matchesColdRestoreQueue(provisional: SessionRecord, latest: SessionRecord): boolean {
+  const before = queuedMessages(provisional);
+  const after = queuedMessages(latest);
+  if (isDeepStrictEqual(provisional.queuedMessages, latest.queuedMessages)) return true;
+  return (
+    before[0] === after[0] &&
+    after.length < before.length &&
+    isDeepStrictEqual(
+      latest.queuedMessages,
+      withQueuedMessages(
+        provisional,
+        before.filter((message) => after.includes(message)),
+      ).queuedMessages,
+    )
+  );
+}
+
+function hasBoundColdRestoreAnswer(provisional: SessionRecord, latest: SessionRecord): boolean {
+  const bindings = latest.finalQuestionAnswers;
+  if (!bindings) return false;
+  const answer = bindings.at(-1);
+  const revision = provisional.taskStatusRevision ?? 0;
+  return Boolean(
+    answer &&
+    provisional.finalQuestionAnswers !== null &&
+    !latest.taskStatus &&
+    latest.taskStatusRevision === revision + 1 &&
+    answer.revision === revision &&
+    finalQuestionAnswerOwnerMatches(latest, answer) &&
+    isDeepStrictEqual(bindings.slice(0, -1), provisional.finalQuestionAnswers ?? []) &&
+    queuedMessages(latest).at(-1) === answer.message &&
+    matchesColdRestoreQueue(
+      provisional,
+      withQueuedMessages(latest, queuedMessages(latest).slice(0, -1)),
+    ),
+  );
 }
 
 // session.spawn.failed details: messages queued while spawning stay on the
@@ -3843,6 +3960,7 @@ async function waitForRestorePlan(
   worktreePath: string,
   restoreMessage: string,
   options?: {
+    agentSessionId?: string;
     claudeSettingsPath?: string;
     codexHomePath?: string;
     cursorConfigDir?: string;
@@ -4543,6 +4661,11 @@ export class SessionService {
   // (notifyQueuedPaneWrite) or their own attempt's end, capped at
   // QUEUED_SEND_PANE_WRITE_WAIT_MS.
   private readonly queuedPaneWriteWaiters = new Map<string, Set<() => void>>();
+  // Ordinary sends keep their legacy disk boundary unless a cold follower joins.
+  private readonly ordinaryQueueWrites = new Map<
+    string,
+    { owner: SessionRecord; attempt: ColdInputAttempt; promoted: boolean }
+  >();
   // ensureDeliveryRunner calls that landed while a run was live. The run
   // may already be past its last read, so its exit re-arms once for them.
   private readonly deliveryRerunRequested = new Set<string>();
@@ -4656,6 +4779,17 @@ export class SessionService {
   private hostDiskProbe?: { checkedAtMs: number; freeKb: number | undefined };
   private hostDiskProbeInflight?: Promise<void>;
   private readonly lifecycle = new SessionLifecycleRegister();
+  private readonly coldRestoreOwners = new Map<string, SessionLifecycleSnapshot>();
+  // Enqueuing the decision retires the declaration before Restore can recheck it.
+  private readonly coldRestoreConsentReplies = new Map<
+    string,
+    {
+      operationId: string;
+      agentLaunchId: string;
+      consent: Pick<InterfaceConsent, "challenge" | "generation" | "decision" | "decidedAt">;
+      message: string;
+    }
+  >();
   private dashboardCache: Map<string, Omit<DashboardSessionView, "lifecycle">> = new Map();
   private dashboardRefreshSequence = 0;
   private readonly dashboardRefreshVersions = new Map<string, number>();
@@ -9542,11 +9676,6 @@ export class SessionService {
   }
 
   private scheduleDeliveryRunner(sessionId: string): void {
-    const active = this.deliveryRuns.get(sessionId);
-    if (active) {
-      void active.finally(() => this.ensureDeliveryRunner(sessionId));
-      return;
-    }
     this.ensureDeliveryRunner(sessionId);
   }
 
@@ -13555,17 +13684,20 @@ export class SessionService {
       return session;
     }
 
-    const updated: SessionRecord = {
-      ...session,
-      sidecarPorts: {
-        ...(session.sidecarPorts ?? {}),
-        [sidecarName]: {
-          ...currentSidecarPorts,
-          ...reservedForSidecar,
+    const updated = retainColdQueue(
+      {
+        ...session,
+        sidecarPorts: {
+          ...(session.sidecarPorts ?? {}),
+          [sidecarName]: {
+            ...currentSidecarPorts,
+            ...reservedForSidecar,
+          },
         },
+        updatedAt: nowIso(),
       },
-      updatedAt: nowIso(),
-    };
+      readSession(this.config.dataDir, session.id),
+    );
     operation?.assertActive();
     writeSession(this.config.dataDir, updated);
     return updated;
@@ -14023,14 +14155,18 @@ export class SessionService {
       const nextSidecarProcs = identity
         ? { ...sidecarProcsWithoutStale, [args.sidecarName]: identity }
         : sidecarProcsWithoutStale;
-      const updated: SessionRecord = {
-        ...reservedSession,
-        updatedAt: nowIso(),
-        ...(sidecarNames.includes(args.sidecarName)
-          ? {}
-          : { sidecarNames: [...sidecarNames, args.sidecarName] }),
-      };
-      const pendingLaunches = readSession(this.config.dataDir, reservedSession.id)?.sidecarLaunches;
+      const latest = readSession(this.config.dataDir, reservedSession.id);
+      const updated = retainColdQueue(
+        {
+          ...reservedSession,
+          updatedAt: nowIso(),
+          ...(sidecarNames.includes(args.sidecarName)
+            ? {}
+            : { sidecarNames: [...sidecarNames, args.sidecarName] }),
+        },
+        latest,
+      );
+      const pendingLaunches = latest?.sidecarLaunches;
       if (pendingLaunches) updated.sidecarLaunches = pendingLaunches;
       else delete updated.sidecarLaunches;
       if (Object.keys(nextSidecarProcs).length > 0) {
@@ -16564,6 +16700,7 @@ export class SessionService {
       (finalAnswer && !finalQuestionAnswerMatches(session, finalAnswer))
     )
       return session;
+    if (typed && !finalAnswer && session.queuedMessages?.coldInput) return session;
     const strictCodex = session.agent === "codex" && typed?.ackBaseline?.agent === "codex";
     const qualifiedObservation = ackOnly || strictCodex;
     if (!holdAt) return session;
@@ -21335,8 +21472,13 @@ export class SessionService {
     sessionId: string,
     request: SendMessageRequest,
     options?: { human: true },
-  ): Promise<SessionView> {
+  ): Promise<SessionView | ColdPromptReceipt> {
     const target = readSession(this.config.dataDir, sessionId);
+    if (request.wakeIfStopped === true) {
+      if (!options?.human) throw new SessionEndedError("Cold prompts require operator input");
+      return this.queueColdPrompt(sessionId, request);
+    }
+    if (target && request.queue !== false) this.assertQueueConsent(target);
     const forceQuota = request.forceQuota === true;
     if (target?.status === "running" && (forceQuota || this.isLiveStateRateLimited(target)))
       await this.releaseLatchForSend(sessionId, forceQuota);
@@ -21346,6 +21488,107 @@ export class SessionService {
         return this.send(sessionId, { ...request, queue: false }, options);
     }
     return this.send(sessionId, request, options);
+  }
+
+  private async queueColdPrompt(
+    sessionId: string,
+    request: SendMessageRequest,
+    checked?: { owner: SessionRecord; attempt: ColdInputAttempt; qualifies: boolean },
+  ): Promise<ColdPromptReceipt> {
+    const current = readSession(this.config.dataDir, sessionId);
+    if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    if (
+      checked &&
+      (!sameSessionRuntimeOwner(current, checked.owner) ||
+        current.agentLaunchId !== checked.owner.agentLaunchId)
+    )
+      throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
+    this.assertTokenBudgetAllowsActivation(current);
+    const message = typeof request.message === "string" ? request.message.trim() : "";
+    if (!message || message.startsWith("/") || request.attachments?.length || request.forceQuota)
+      throw new SessionEndedError("Send and wake requires plain text");
+    if (
+      !acceptsColdPrompt(current) ||
+      !current.agentSessionId ||
+      !workspaceExists(current.worktreePath) ||
+      (this.lifecycle.snapshot(sessionId).operation?.phase === "pending" &&
+        !this.coldRestoreOwners.has(sessionId)) ||
+      this.isLiveStateRateLimited(current)
+    ) {
+      throw new SessionEndedError("Session cannot accept a cold prompt. Check its status.");
+    }
+    this.assertNoHeldCloseoutTake(sessionId);
+    const queue = current.queuedMessages ?? { messages: [], awaitingPrompt: false };
+    const cold = queue.coldInput ?? { agentSessionId: current.agentSessionId, messages: [] };
+    const entry = queue.messages.find((queued) => queuedEntryCarries(queued, message)) ?? message;
+    if (cold.agentSessionId !== current.agentSessionId)
+      throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
+    if (
+      queue.messages[0] === entry &&
+      !cold.messages.includes(entry) &&
+      this.queueDeliveryInFlight.has(sessionId)
+    ) {
+      throw new QueueDeliveryInFlightError(
+        "This prompt is already being delivered. Inspect the queue.",
+      );
+    }
+    // The queue uses exact text as its remove/flush key. Promote any existing
+    // duplicate without changing its FIFO position.
+    let scoped: SessionRecord = {
+      ...current,
+      queuedMessages: {
+        ...queue,
+        coldInput: { ...cold, messages: [...new Set([...cold.messages, entry])] },
+      },
+    };
+    const activeWrite = this.ordinaryQueueWrites.get(sessionId);
+    const writing =
+      activeWrite &&
+      queue.messages[0] === (activeWrite.attempt.queueMessage ?? activeWrite.attempt.message)
+        ? activeWrite
+        : undefined;
+    if (writing && !cold.attempt) {
+      if (
+        !sameSessionRuntimeOwner(current, writing.owner) ||
+        current.agentLaunchId !== writing.owner.agentLaunchId
+      )
+        throw new SessionEndedError("Original conversation changed. Inspect the session queue.");
+      const baseline = writing.attempt.ackBaseline;
+      if (
+        !isColdAckBaselineForSession(baseline, current) ||
+        (checked && (checked.attempt !== writing.attempt || !checked.qualifies))
+      ) {
+        throw new QueueDeliveryInFlightError(
+          "The current message is being delivered without a usable native acknowledgement baseline. Retry after it finishes.",
+        );
+      }
+      if (baseline.agent === "codex" && !checked) {
+        // The active writer holds the pane lock. Check disk outside that lock,
+        // then repeat the synchronous admission against this exact writing attempt.
+        const qualifies = await hasOwnedCodexSubmitAckBaseline(
+          this.codexSessionsDir(sessionId),
+          baseline.offsets,
+          { nativeSessionId: current.agentSessionId, worktreePath: current.worktreePath },
+        );
+        return this.queueColdPrompt(sessionId, request, {
+          owner: current,
+          attempt: writing.attempt,
+          qualifies,
+        });
+      }
+      scoped = this.withColdQueueAttempt(scoped, writing.attempt);
+    }
+    this.appendQueuedMessage(
+      scoped,
+      message,
+      scoped.queuedMessages?.awaitingPrompt ?? queue.awaitingPrompt,
+      undefined,
+      undefined,
+      true,
+    );
+    if (writing) writing.promoted = true;
+    this.ensureDeliveryRunner(sessionId);
+    return { sessionId, queued: true };
   }
 
   /**
@@ -21360,9 +21603,19 @@ export class SessionService {
   ): Promise<SessionView> {
     if (options?.human && request.queue !== false) {
       const session = readSession(this.config.dataDir, sessionId);
-      if (session?.status === "running" && (await this.dismissCodexMcpPrompt(session))) {
+      if (session) this.assertQueueConsent(session);
+      if (
+        session?.status === "running" &&
+        !session.queuedMessages?.coldInput &&
+        (await this.dismissCodexMcpPrompt(session, true))
+      ) {
         return (
-          await this.sendWithAttempt(sessionId, { ...request, queue: false, interrupt: false })
+          await this.sendWithAttempt(
+            sessionId,
+            { ...request, queue: false, interrupt: false },
+            undefined,
+            true,
+          )
         ).view;
       }
     }
@@ -21407,7 +21660,7 @@ export class SessionService {
     ) {
       return null;
     }
-    return this.appendQueuedMessage(session, this.prepareSendMessage(session, request), true);
+    return this.appendQueuedMessage(session, this.stageQueuedMessage(session, request), true);
   }
 
   // `attempt` is the queued message's own detached delivery attempt, null
@@ -21416,6 +21669,7 @@ export class SessionService {
     sessionId: string,
     request: SendMessageRequest,
     wakeClaim?: ScheduledWakeClaim,
+    queuedNativeOverride = false,
   ): Promise<{ view: SessionView; attempt: Promise<boolean> | null }> {
     const interruptRequestedAt =
       request.queue === false && request.interrupt === true ? Date.now() : undefined;
@@ -21423,36 +21677,38 @@ export class SessionService {
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    if (queuedNativeOverride || request.queue !== false) this.assertQueueConsent(session);
     this.assertTokenBudgetAllowsActivation(session);
     if (!hasMessageContent(request)) {
       throw new Error("message or attachments required");
     }
-    if (session.status === "spawning" && request.queue !== false) {
-      // Held on the placeholder; the spawn carries it into the running record
-      // behind the initial prompt (carrySpawnQueue) and arms delivery.
-      const queued = wakeClaim
-        ? await this.withWorkspaceLifecycleLocks(sessionId, async () => {
-            const current = readSession(this.config.dataDir, sessionId);
-            if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
-            return this.appendQueuedMessage(
-              current,
-              this.prepareSendMessage(session, request),
-              true,
-              wakeClaim,
-            );
-          })
-        : this.appendQueuedMessage(session, this.prepareSendMessage(session, request), true);
-      return { view: await this.enrich(queued), attempt: null };
-    }
-    assertSendableStatus(session);
-    const finalMessage = this.prepareSendMessage(session, request);
     if (request.queue === false) {
-      const view = await this.deliverPrepared(sessionId, finalMessage, {
+      assertSendableStatus(session);
+      const staged = queuedNativeOverride ? this.stageQueuedMessage(session, request) : undefined;
+      let inputAuthorized = false;
+      const message = staged?.message ?? this.prepareSendMessage(session, request);
+      const view = await this.deliverPrepared(sessionId, message, {
         interrupt: request.interrupt === true,
         ...(interruptRequestedAt !== undefined ? { interruptRequestedAt } : {}),
         ...(request.forceQuota === true ? { forceQuota: true } : {}),
         entryPoint: "send",
         hasAttachments: (request.attachments?.length ?? 0) > 0,
+        ...(queuedNativeOverride
+          ? {
+              allowDelivery: () => {
+                if (inputAuthorized) return true;
+                const current = readSession(this.config.dataDir, sessionId);
+                if (!current) return false;
+                this.assertQueueConsent(current);
+                return true;
+              },
+              beforeInput: () => {
+                const rollback = staged?.persistAttachments?.();
+                inputAuthorized = true;
+                return rollback;
+              },
+            }
+          : {}),
         ...(wakeClaim
           ? {
               allowDelivery: () => this.scheduledWakeClaimCurrent(wakeClaim),
@@ -21465,6 +21721,33 @@ export class SessionService {
       });
       return { view, attempt: null };
     }
+    if (session.status === "spawning") {
+      // Held on the placeholder; the spawn carries it into the running record
+      // behind the initial prompt (carrySpawnQueue) and arms delivery.
+      const staged = this.stageQueuedMessage(session, request);
+      const queued = wakeClaim
+        ? await this.withWorkspaceLifecycleLocks(sessionId, async () => {
+            const current = readSession(this.config.dataDir, sessionId);
+            if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+            return this.appendQueuedMessage(current, staged, true, wakeClaim);
+          })
+        : this.appendQueuedMessage(session, staged, true);
+      return { view: await this.enrich(queued), attempt: null };
+    }
+    if (session.queuedMessages?.coldInput) {
+      if (session.status !== "running")
+        throw new SessionStartingError("Cold prompts are queued. Inspect or restore the session.");
+      const queued = this.appendQueuedMessage(
+        session,
+        this.stageQueuedMessage(session, request),
+        session.queuedMessages.awaitingPrompt,
+        wakeClaim,
+      );
+      this.ensureDeliveryRunner(sessionId);
+      return { view: await this.enrich(queued), attempt: null };
+    }
+    assertSendableStatus(session);
+    const staged = this.stageQueuedMessage(session, request);
     const activationStamp = this.lifecycleStamp(session);
     const operation = wakeClaim
       ? createRestoreOperation(undefined, () => this.scheduledWakeClaimCurrent(wakeClaim))
@@ -21492,7 +21775,7 @@ export class SessionService {
         this.lifecycleStampMatches(latest, activationStamp)
           ? { ...latest, status: "running" }
           : latest,
-        finalMessage,
+        staged,
         latest.queuedMessages?.awaitingPrompt === true ||
           sendState !== "waiting" ||
           submitPending(latest),
@@ -21562,12 +21845,16 @@ export class SessionService {
         if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
         const parkedDuringProbe =
           expectedLifecycle?.status === "running" &&
-          isStaleParked(current) &&
+          (isStaleParked(current) ||
+            (options?.coldInput &&
+              ((current.status === "stopped" && current.stopReason === "runtime_lost") ||
+                (current.status === "errored" &&
+                  current.errorSource === "inferred_runtime_exit")))) &&
           current.agentLaunchId === hint.agentLaunchId &&
           this.lifecycleStateMatches(current, {
             ...expectedLifecycle,
-            status: "stopped",
-            stopReason: "stale_timeout",
+            status: current.status,
+            stopReason: current.stopReason,
           });
         if (
           expectedLifecycle &&
@@ -21674,15 +21961,18 @@ export class SessionService {
   // use the fresh record; completed questions also retire that fresh record.
   private appendQueuedMessage(
     base: SessionRecord,
-    message: string,
+    input: string | { message: string; persistAttachments?: PersistStagedAttachments },
     awaitingPrompt: boolean,
     wakeClaim?: ScheduledWakeClaim,
     completedQuestion?: QuestionRequest,
+    coldInput = false,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, base.id) ?? base;
+    this.assertQueueConsent(latest);
     if (wakeClaim && !this.scheduledWakeClaimCurrent(wakeClaim, latest)) {
       throw new WakeDispatchConflictError(`Wake target "scheduled" changed for ${base.id}`);
     }
+    const message = typeof input === "string" ? input : input.message;
     const { scheduledWake: _wake, ...withoutWake } = base;
     const acceptedBase = wakeClaim ? withoutWake : base;
     const latestQueued = queuedMessages(latest);
@@ -21742,6 +22032,9 @@ export class SessionService {
           messageLength: message.length,
         },
       });
+      if (coldInput) {
+        return this.writeQueueWithReadback(base);
+      }
       if (!wakeClaim) return latest;
       const { scheduledWake: _duplicateWake, ...consumed } = latest;
       const record = { ...consumed, updatedAt: nowIso() };
@@ -21749,7 +22042,7 @@ export class SessionService {
       wakeClaim.stage = "accepted";
       return record;
     }
-    const record = withQueuedMessages(
+    let record = withQueuedMessages(
       {
         ...clearTaskStatus(
           {
@@ -21763,10 +22056,18 @@ export class SessionService {
           : {}),
         updatedAt: nowIso(),
       },
-      [...latestQueued, completedBinding ? message : withRetiredAnswers(latest, message)],
+      [
+        ...(coldInput ? queuedMessages(acceptedBase) : latestQueued),
+        completedBinding ? message : withRetiredAnswers(latest, message),
+      ],
       awaitingPrompt,
     );
-    writeSession(this.config.dataDir, record);
+    const rollback = typeof input === "string" ? undefined : input.persistAttachments?.();
+    if (rollback || coldInput) {
+      record = this.writeQueueWithReadback(record, (persisted) => {
+        if (isDeepStrictEqual(persisted, latest)) rollback?.();
+      });
+    } else writeSession(this.config.dataDir, record);
     if (wakeClaim) wakeClaim.stage = "accepted";
     this.logEvent("session.message.queued", {
       level: "info",
@@ -21780,6 +22081,60 @@ export class SessionService {
       },
     });
     return record;
+  }
+
+  private writeQueueWithReadback(
+    record: SessionRecord,
+    onUncommitted?: (persisted: SessionRecord) => void,
+  ): SessionRecord {
+    try {
+      writeSession(this.config.dataDir, record);
+      return record;
+    } catch (error) {
+      // Observers and the index run after the session file commit.
+      let persisted: SessionRecord | null;
+      try {
+        persisted = readSession(this.config.dataDir, record.id);
+      } catch {
+        throw error;
+      }
+      if (
+        persisted &&
+        sameSessionRuntimeOwner(persisted, record) &&
+        persisted.agentLaunchId === record.agentLaunchId &&
+        persisted.status === record.status &&
+        persisted.stopReason === record.stopReason &&
+        persisted.updatedAt === record.updatedAt &&
+        persisted.taskStatusRevision === record.taskStatusRevision &&
+        isDeepStrictEqual(persisted.taskStatus, record.taskStatus) &&
+        isDeepStrictEqual(persisted.scheduledWake, record.scheduledWake) &&
+        isDeepStrictEqual(persisted.queuedMessages, record.queuedMessages) &&
+        isDeepStrictEqual(persisted.queuedMessageTyped, record.queuedMessageTyped)
+      )
+        return persisted;
+      if (persisted) onUncommitted?.(persisted);
+      throw error;
+    }
+  }
+
+  private settleColdQueueAck(
+    previous: SessionRecord,
+    updated: SessionRecord,
+  ): SessionRecord | null {
+    const readback = { priorIntact: false };
+    try {
+      const persisted = this.writeQueueWithReadback(updated, (record) => {
+        readback.priorIntact = isDeepStrictEqual(record, previous);
+      });
+      this.queuedDeliveryAckedAt.set(persisted.id, Date.now());
+      return persisted;
+    } catch (error) {
+      // Retry only while the original attempt is still on disk.
+      if (readback.priorIntact) return null;
+      throw new ColdAckSettlementUnknownError("Cold queue acknowledgement could not be confirmed", {
+        cause: error,
+      });
+    }
   }
 
   // A submit that failed twice (settleSubmitHold): Retry puts the text back at
@@ -21910,16 +22265,45 @@ export class SessionService {
    * still up after the window: throws NativePromptActiveError, nothing typed.
    * Resolves true when a dialog was cancelled.
    */
-  private async dismissCodexMcpPrompt(session: SessionRecord): Promise<boolean> {
+  private async dismissCodexMcpPrompt(
+    session: SessionRecord,
+    queuedSend = false,
+  ): Promise<boolean> {
     if (session.agent !== "codex") return false;
     const dialogShown = async () =>
       detectCodexMcpPermissionDialog(
         await captureTmuxPaneOrEmpty(session.tmuxSession, 200, { fresh: true }),
       );
     if (!(await dialogShown())) return false;
-    const writeStartedAt = Date.now();
-    await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
-    this.recordPaneWrite(session, writeStartedAt);
+    const cancel = async () => {
+      const current = readSession(this.config.dataDir, session.id);
+      if (queuedSend) {
+        if (!current) return false;
+        this.assertQueueConsent(current);
+        if (
+          current.status !== "running" ||
+          !sameSessionRuntimeOwner(current, session) ||
+          current.agentLaunchId !== session.agentLaunchId
+        )
+          return false;
+      }
+      if (current?.queuedMessages?.coldInput) return false;
+      const writeStartedAt = Date.now();
+      await sendMenuSelectionKeys(session.tmuxSession, CODEX_MCP_DIALOG_CANCEL_INDEX);
+      this.recordPaneWrite(session, writeStartedAt);
+      return true;
+    };
+    const generation = queuedSend ? await this.capturePaneGeneration(session) : null;
+    const cancelled = generation
+      ? await this.withPaneWriteLock(session.tmuxSession, () =>
+          this.withWorkspaceLifecycleLocks(session.id, async () => {
+            if (!(await dialogShown()) || !(await this.paneGenerationMatches(session, generation)))
+              return false;
+            return cancel();
+          }),
+        )
+      : await cancel();
+    if (!cancelled) return false;
     const deadline = Date.now() + NATIVE_PROMPT_DISMISS_TIMEOUT_MS;
     while (Date.now() < deadline) {
       await sleep(NATIVE_PROMPT_DISMISS_POLL_MS);
@@ -21983,9 +22367,27 @@ export class SessionService {
         });
         writeInterfaceConsent(this.config.dataDir, decided);
         this.patchDashboardRequest(sessionId, undefined);
+        const message = formatRequestAnswer({ kind: "consent", decision: answer.decision });
+        const operation = this.lifecycle.snapshot(sessionId).operation;
+        if (
+          session.queuedMessages?.coldInput &&
+          session.agentLaunchId &&
+          operation?.action === "restore" &&
+          operation.phase === "pending" &&
+          this.launchesInFlight.has(sessionId) &&
+          !this.coldRestoreOwners.has(sessionId)
+        ) {
+          const { challenge, generation, decision, decidedAt } = decided;
+          this.coldRestoreConsentReplies.set(sessionId, {
+            operationId: operation.operationId,
+            agentLaunchId: session.agentLaunchId,
+            consent: { challenge, generation, decision, ...(decidedAt ? { decidedAt } : {}) },
+            message,
+          });
+        }
         return {
           requestId: answer.challenge,
-          message: formatRequestAnswer({ kind: "consent", decision: answer.decision }),
+          message,
         };
       }
       const declaration = session.taskStatus;
@@ -22165,14 +22567,12 @@ export class SessionService {
 
   // Rewritten through withQueuedMessages so the empty-queue delete and the
   // awaitingPrompt default stay in the one place that owns them.
-  private writeQueueWithout(session: SessionRecord, message: string): SessionRecord {
-    const updated = withQueuedMessages(
+  private queueRecordWithout(session: SessionRecord, message: string): SessionRecord {
+    return withQueuedMessages(
       { ...withoutFinalQuestionAnswer(session, message), updatedAt: nowIso() },
       removeFirstOccurrence(queuedMessages(session), message),
       session.queuedMessages?.awaitingPrompt ?? false,
     );
-    writeSession(this.config.dataDir, updated);
-    return updated;
   }
 
   async removeQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
@@ -22196,7 +22596,39 @@ export class SessionService {
     ) {
       throw new QueueDeliveryInFlightError(`Delivery already in flight for ${sessionId}`);
     }
-    const updated = this.writeQueueWithout(session, message);
+    const cold = session.queuedMessages?.coldInput;
+    const resumeCold =
+      isHead &&
+      cold?.attempt &&
+      cold.agentSessionId === session.agentSessionId &&
+      (cold.attempt.queueMessage ?? cold.attempt.message) === message;
+    let updated = this.queueRecordWithout(session, message);
+    if (resumeCold) {
+      const queue = updated.queuedMessages;
+      if (
+        queue &&
+        queue.messages.length > 0 &&
+        session.status !== "spawning" &&
+        !isTerminalSessionStatus(session.status)
+      ) {
+        // Keep the surviving FIFO behind the same native input checks.
+        // Removing a held prompt does not authorize automatic restoration.
+        updated = {
+          ...updated,
+          queuedMessages: {
+            ...queue,
+            coldInput: {
+              agentSessionId: cold.agentSessionId,
+              messages: queue.messages,
+              restoreAttempted: true,
+            },
+          },
+        };
+      }
+      updated = this.writeQueueWithReadback(updated);
+    } else {
+      writeSession(this.config.dataDir, updated);
+    }
     // A removed head ends its trigger-batch hold clock: the same text queued
     // again before the next poll is a new head.
     if (isHead) this.triggerBatchHeadYield.delete(sessionId);
@@ -22210,6 +22642,8 @@ export class SessionService {
         messageLength: message.length,
       },
     });
+    if (resumeCold && !isTerminalSessionStatus(updated.status) && updated.queuedMessages?.coldInput)
+      this.ensureDeliveryRunner(sessionId);
     return this.enrich(updated);
   }
 
@@ -22222,6 +22656,10 @@ export class SessionService {
   // for flush.
   async flushQueuedMessage(sessionId: string, message: string): Promise<SessionView> {
     const session = this.readSessionWithQueuedMessage(sessionId, message);
+    if (session.queuedMessages?.coldInput)
+      throw new QueueDeliveryInFlightError(
+        "Cold prompts deliver in queue order. Inspect the queue.",
+      );
     const probeRevision = this.lifecycle.snapshot(sessionId).revision;
     this.assertTokenBudgetAllowsActivation(session);
     assertSendableStatus(session);
@@ -22292,6 +22730,12 @@ export class SessionService {
       return null;
     }
     this.assertTokenBudgetAllowsActivation(current);
+    const cold = current.queuedMessages?.coldInput;
+    if (cold?.attempt || (cold && intent.kind !== "queued-drain")) {
+      throw new QueueDeliveryInFlightError(
+        "Cold prompts deliver in queue order. Inspect the queue.",
+      );
+    }
     const finalAnswer =
       finalAnswerMessage !== undefined
         ? assertFinalQuestionAnswerOwner(current, finalAnswerMessage)
@@ -22351,6 +22795,7 @@ export class SessionService {
       const latest = readSession(this.config.dataDir, sessionId);
       if (
         !this.shouldRunDelivery(latest) ||
+        (cold && latest.status !== "running") ||
         queuedMessages(latest)[0] !== intent.message ||
         latest.tmuxSession !== paneKey
       ) {
@@ -22381,16 +22826,25 @@ export class SessionService {
     typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null,
     recovered: SubmitAckTimeoutError | null,
     allowWrite?: () => boolean,
-    finalAnswerAcknowledged = false,
+    acknowledged = false,
+    ownAttempt?: ColdQueuedInput["attempt"],
   ): Promise<SessionRecord | null> {
     return this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-      if (allowWrite?.() === false) return null;
       const beforeProbe = readSession(this.config.dataDir, prepared.session.id);
       if (!beforeProbe || workspaceIdOf(beforeProbe) !== workspaceIdOf(prepared.session))
         return null;
+      const finalAnswer = prepared.session.finalQuestionAnswers?.find(
+        (entry) => entry.message === message,
+      );
+      const retainAfterInvalidation = (latest: SessionRecord | null) => {
+        if (latest && prepared.intent.kind === "queued-drain" && !finalAnswer && typed)
+          this.retainColdQueueAttempt(latest, typed, prepared.session);
+        return null;
+      };
+      if (allowWrite?.() === false) return retainAfterInvalidation(beforeProbe);
       const generationMatches = await this.paneGenerationMatches(beforeProbe, prepared.generation);
-      if (allowWrite?.() === false) return null;
       const latest = readSession(this.config.dataDir, prepared.session.id);
+      if (allowWrite?.() === false) return retainAfterInvalidation(latest);
       if (
         !latest ||
         workspaceIdOf(latest) !== workspaceIdOf(prepared.session) ||
@@ -22400,9 +22854,6 @@ export class SessionService {
         return null;
       const lifecycleMatches =
         latest.status === prepared.status && latest.stopReason === prepared.stopReason;
-      const finalAnswer = prepared.session.finalQuestionAnswers?.find(
-        (entry) => entry.message === message,
-      );
       if (
         finalAnswer &&
         (!generationMatches ||
@@ -22414,8 +22865,26 @@ export class SessionService {
         return latest;
       }
 
+      const cold = latest.queuedMessages?.coldInput;
+      const attempt = cold?.attempt;
+      const coldAttempt =
+        prepared.intent.kind === "queued-drain" &&
+        attempt !== undefined &&
+        (attempt.queueMessage ?? attempt.message) === message;
+      if (ownAttempt && (!coldAttempt || !isDeepStrictEqual(attempt, ownAttempt))) return null;
+      if (
+        coldAttempt &&
+        (!acknowledged ||
+          !generationMatches ||
+          !lifecycleMatches ||
+          !sameSessionRuntimeOwner(latest, prepared.session) ||
+          latest.agentLaunchId !== prepared.session.agentLaunchId ||
+          latest.agentSessionId !== cold?.agentSessionId)
+      ) {
+        return null;
+      }
       const remaining =
-        prepared.intent.kind === "queued-flush"
+        prepared.intent.kind === "queued-flush" || coldAttempt
           ? this.queueWithoutFlushed(latest, message)
           : queuedMessages(latest);
       const { queuedMessageTyped: persistedTyped, ...withoutTyped } = latest;
@@ -22424,7 +22893,9 @@ export class SessionService {
         persistedTyped?.message === typedMessage &&
         persistedTyped.typedAt === typed.typedAt;
       if (finalAnswer && typed && !ownsTyped) return null;
-      const finalAnswerUnconfirmed = finalAnswer && !finalAnswerAcknowledged;
+      if (prepared.intent.kind === "queued-drain" && !finalAnswer && !acknowledged && cold && typed)
+        return retainAfterInvalidation(latest);
+      const finalAnswerUnconfirmed = finalAnswer && !acknowledged;
       const fresh = ownsTyped && !finalAnswerUnconfirmed ? withoutTyped : latest;
       const base =
         generationMatches && lifecycleMatches
@@ -22438,7 +22909,7 @@ export class SessionService {
         recovered || finalAnswerUnconfirmed ? null : typedMessage,
       );
       const kept =
-        finalAnswer && finalAnswerAcknowledged
+        finalAnswer && acknowledged
           ? withoutFinalQuestionAnswer(keptWithBinding, message)
           : keptWithBinding;
       const delivered = withQueuedMessages(
@@ -22454,9 +22925,17 @@ export class SessionService {
         unconfirmedSubmitHolds(typedMessage)
           ? this.withSubmitUnconfirmed(delivered, typed)
           : delivered;
-      writeSession(this.config.dataDir, updated);
+      let persisted = updated;
+      if (coldAttempt) {
+        const settled = this.settleColdQueueAck(latest, updated);
+        if (!settled) return null;
+        persisted = settled;
+      } else {
+        writeSession(this.config.dataDir, updated);
+      }
+      if (prepared.intent.kind === "queued-drain") this.ordinaryQueueWrites.delete(latest.id);
       this.stateCache.delete(prepared.session.id);
-      return updated;
+      return persisted;
     });
   }
 
@@ -22481,6 +22960,7 @@ export class SessionService {
       /** Message text never persists: no queue entry, typed marker, or requeue. */
       sensitive?: true;
       allowDelivery?: () => boolean;
+      beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
     },
@@ -22582,6 +23062,11 @@ export class SessionService {
         return queueGuardedInterrupt(held);
       }
       if (!prepared) return { record: null, recovered: null };
+      const coldPrompt =
+        intent.kind === "queued-drain" &&
+        prepared.session.queuedMessages?.coldInput?.messages.includes(message) === true;
+      const coldQueue =
+        intent.kind === "queued-drain" && prepared.session.queuedMessages?.coldInput !== undefined;
 
       if (
         options?.interactive &&
@@ -22784,26 +23269,69 @@ export class SessionService {
         ? undefined
         : retiredAnswersBlock(taskStatusView(prepared.session).request);
       const typedMessage = answersAtPrepare ? `${answersAtPrepare}\n\n${message}` : message;
+      const queuedHead = intent.kind === "queued-drain" && !finalAnswer;
       let taskRevisionRetired = false;
-      const retireTaskRevision = (current: SessionRecord): boolean => {
+      const retireTaskRevision = (
+        current: SessionRecord,
+        beforeRetire?: () => (() => void) | undefined,
+      ): boolean => {
         if (finalAnswer) {
           const latest = readSession(this.config.dataDir, sessionId);
-          return (
-            latest !== null &&
-            this.lifecycle.snapshot(sessionId).revision === deliveryRevision &&
-            finalQuestionAnswerMatches(latest, finalAnswer)
-          );
+          if (
+            !latest ||
+            this.lifecycle.snapshot(sessionId).revision !== deliveryRevision ||
+            !finalQuestionAnswerMatches(latest, finalAnswer)
+          )
+            return false;
+          beforeRetire?.();
+          return true;
         }
         if (taskRevisionRetired) return true;
         if (retiredAnswersBlock(taskStatusView(current).request) !== answersAtPrepare) return false;
-        writeSession(this.config.dataDir, clearTaskStatus(current, true));
+        const retired = clearTaskStatus(current, true);
+        const rollback = beforeRetire?.();
+        try {
+          writeSession(this.config.dataDir, retired);
+        } catch (error) {
+          rollback?.();
+          if (beforeRetire && current.taskStatus) {
+            // A failed index or observer can leave the retirement on disk.
+            const latest = readSession(this.config.dataDir, sessionId);
+            if (latest && isDeepStrictEqual(latest, retired)) {
+              try {
+                writeSession(this.config.dataDir, current);
+              } catch (restoreError) {
+                this.logEvent("session.message.question_restore_failed", {
+                  level: "warn",
+                  sessionId,
+                  message:
+                    restoreError instanceof Error ? restoreError.message : String(restoreError),
+                });
+              }
+            }
+          }
+          throw error;
+        }
         this.patchDashboardRequest(sessionId, undefined);
         taskRevisionRetired = true;
         return true;
       };
+      const pane: {
+        typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
+        written: boolean;
+        acknowledged: boolean;
+        retainedAfterWrite: boolean;
+        attempt?: ColdQueuedInput["attempt"];
+      } = {
+        typed: null,
+        written: false,
+        acknowledged: false,
+        retainedAfterWrite: false,
+      };
+      const promoted = () => this.ordinaryQueueWrites.get(sessionId)?.promoted === true;
+      const allowAck = () => !promoted() && options?.allowDelivery?.() !== false;
       const authorizeGenerationResend = (send: () => Promise<void>) =>
         this.withSessionLifecycleLocks(prepared.lifecycleIds, async () => {
-          // A submitted final answer needs an acknowledgement, never a blind replay.
           if (finalAnswer) return false;
           const current = readSession(this.config.dataDir, sessionId);
           if (
@@ -22814,18 +23342,17 @@ export class SessionService {
             return false;
           }
           if (options?.allowDelivery?.() === false) return false;
-          if (!retireTaskRevision(current)) return false;
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (!latest) return false;
+          if (promoted() || (intent.kind === "queued-drain" && latest.queuedMessages?.coldInput))
+            return false;
+          if (!retireTaskRevision(latest)) return false;
           options?.observeDelivery?.("input-started");
           await send();
           return true;
         });
       let recovered: SubmitAckTimeoutError | null = null;
       let interrupted = false;
-      const pane: {
-        typed: NonNullable<SessionRecord["queuedMessageTyped"]> | null;
-        written: boolean;
-        acknowledged: boolean;
-      } = { typed: null, written: false, acknowledged: false };
       try {
         const submission = await this.beginAgentMessage(prepared.session, typedMessage, {
           interrupt,
@@ -22838,11 +23365,76 @@ export class SessionService {
               }
             : {}),
           interactive: options?.interactive === true,
+          ...(coldQueue ? { strictSubmitAck: true as const } : {}),
           ...(options?.sensitive ? { sensitive: true as const } : {}),
+          ...(queuedHead
+            ? {
+                beforePaneWrite: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
+                  const current = readSession(this.config.dataDir, sessionId);
+                  const queue = current?.queuedMessages;
+                  const cold = queue?.coldInput;
+                  if (
+                    !current ||
+                    queue?.messages[0] !== message ||
+                    Boolean(cold) !== coldQueue ||
+                    !this.lifecycleStateMatches(current, prepared.stamp) ||
+                    options?.allowDelivery?.() === false ||
+                    !sameSessionRuntimeOwner(current, prepared.session) ||
+                    current.agentLaunchId !== prepared.session.agentLaunchId
+                  ) {
+                    throw new Error(`Session ${sessionId} changed before message delivery`);
+                  }
+                  const attempt = {
+                    message: typedMessage,
+                    ...(typedMessage !== message ? { queueMessage: message } : {}),
+                    ...(ackBaseline ? { ackBaseline } : {}),
+                    typedAt: new Date(pastedAt).toISOString(),
+                  };
+                  if (!cold) {
+                    this.ordinaryQueueWrites.set(sessionId, {
+                      owner: current,
+                      attempt,
+                      promoted: false,
+                    });
+                    return;
+                  }
+                  if (
+                    !isColdAckBaselineForSession(ackBaseline, current) ||
+                    cold.attempt ||
+                    cold.agentSessionId !== current.agentSessionId ||
+                    this.memoryHold.engaged ||
+                    this.hasColdInputRequest(current)
+                  ) {
+                    throw new Error("Cold prompt awaits its original ready conversation");
+                  }
+                  this.writeQueueWithReadback(this.withColdQueueAttempt(current, attempt));
+                  pane.attempt = attempt;
+                },
+              }
+            : options?.beforeInput
+              ? {
+                  beforePaneWrite: () => {
+                    const current = readSession(this.config.dataDir, sessionId);
+                    if (
+                      !current ||
+                      !this.lifecycleStateMatches(current, prepared.stamp) ||
+                      options.allowDelivery?.() === false ||
+                      current.queuedMessages?.coldInput ||
+                      !retireTaskRevision(current, options.beforeInput)
+                    )
+                      throw new Error(`Session ${sessionId} changed before message delivery`);
+                  },
+                }
+              : {}),
           onPaneWritten: (ackBaseline, pastedAt) => {
             options?.observeDelivery?.("accepted");
             pane.written = true;
-            if (options?.sensitive) return;
+            if (options?.sensitive || (coldQueue && queuedHead)) return;
+            if (promoted()) {
+              pane.retainedAfterWrite = true;
+              this.notifyQueuedPaneWrite(sessionId);
+              return;
+            }
             const typed = {
               message: typedMessage,
               typedAt: new Date(pastedAt).toISOString(),
@@ -22852,25 +23444,43 @@ export class SessionService {
             if (intent.kind !== "queued-drain" && !finalAnswer) return;
             const latest = readSession(this.config.dataDir, sessionId);
             if (!latest) return;
+            const writing = this.ordinaryQueueWrites.get(sessionId);
+            if (
+              writing &&
+              isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, writing.attempt)
+            ) {
+              writing.promoted = true;
+              pane.retainedAfterWrite = true;
+              this.notifyQueuedPaneWrite(sessionId);
+              return;
+            }
+            if (
+              latest.queuedMessages?.coldInput &&
+              (!sameSessionRuntimeOwner(latest, prepared.session) ||
+                latest.agentLaunchId !== prepared.session.agentLaunchId)
+            )
+              throw new Error(`Session ${sessionId} changed during message delivery`);
             if (
               finalAnswer &&
               (!finalQuestionAnswerMatches(latest, finalAnswer) ||
                 this.lifecycle.snapshot(sessionId).revision !== deliveryRevision)
             )
               return;
-            writeSession(
-              this.config.dataDir,
-              withQueuedMessages(
-                {
-                  ...latest,
-                  status: "running",
-                  updatedAt: typed.typedAt,
-                  queuedMessageTyped: typed,
-                },
-                removeFirstOccurrence(queuedMessages(latest), message),
-                true,
-              ),
+            const written = withQueuedMessages(
+              {
+                ...latest,
+                status: "running",
+                updatedAt: typed.typedAt,
+                queuedMessageTyped: typed,
+              },
+              removeFirstOccurrence(queuedMessages(latest), message),
+              true,
             );
+            // A cold follower arrived during the native write. Confirm under
+            // the cold fence instead of using the ordinary live ACK matcher.
+            pane.retainedAfterWrite =
+              !coldQueue && !finalAnswer && this.retainColdQueueAttempt(written, typed);
+            if (!pane.retainedAfterWrite) writeSession(this.config.dataDir, written);
             this.queuedDeliveryTyped.add(sessionId);
             this.notifyQueuedPaneWrite(sessionId);
           },
@@ -22885,26 +23495,64 @@ export class SessionService {
               ) {
                 return false;
               }
+              if (coldQueue && current.agent === "opencode") {
+                const pane = await captureTmuxPaneWithCursor(current.tmuxSession);
+                if (!pane || !openCodeComposerFocused(pane)) return false;
+                if (!(await this.paneGenerationMatches(current, prepared.generation))) return false;
+              }
               if (options?.allowDelivery?.() === false) return false;
-              if (!retireTaskRevision(current)) return false;
+              const latest = readSession(this.config.dataDir, sessionId);
+              if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (
+                latest.queuedMessages?.coldInput &&
+                (this.memoryHold.engaged || this.hasColdInputRequest(latest))
+              )
+                return false;
+              const scoped =
+                intent.kind === "queued-drain" &&
+                latest.queuedMessages?.coldInput?.messages.includes(message) === true;
+              if (latest.queuedMessages?.coldInput && intent.kind !== "queued-drain") return false;
+              if (Boolean(latest.queuedMessages?.coldInput) !== coldQueue) return false;
+              if (scoped !== coldPrompt) return false;
+              if (!coldPrompt && !options?.beforeInput && !retireTaskRevision(latest)) return false;
               options?.observeDelivery?.("input-started");
               await send();
               return true;
             }),
         });
+        if (pane.retainedAfterWrite) return { record: null, recovered: null };
         const outcome = await this.completeAgentMessage(submission, {
           authorizeResend: authorizeGenerationResend,
           recoveryGenerationMatches: generationStillMatches,
-          ...(options?.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
+          ...(coldQueue ? { skipResends: true as const } : {}),
+          allowDelivery: allowAck,
         });
         if (outcome === "stale") {
+          if ((coldQueue && queuedHead) || promoted()) return { record: null, recovered: null };
           throw new Error(`Session ${sessionId} changed during message delivery`);
         }
         pane.acknowledged = submission.kind === "pending" && outcome === "submitted";
-        if (intent.kind === "queued-drain" && (!finalAnswer || pane.acknowledged))
+        if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
+        if (promoted()) throw error;
+        if (intent.kind === "queued-drain" && !finalAnswer && pane.typed) {
+          const typed = pane.typed;
+          const hasColdQueue = await this.withSessionLifecycleLocks(
+            prepared.lifecycleIds,
+            async () => {
+              const latest = readSession(this.config.dataDir, sessionId);
+              if (!latest?.queuedMessages?.coldInput) return false;
+              this.retainColdQueueAttempt(latest, typed, prepared.session);
+              return true;
+            },
+          );
+          if (hasColdQueue) {
+            if (isRecoveredSubmitAckTimeout(error)) return { record: null, recovered: null };
+            throw error;
+          }
+        }
         if (options?.sensitive && error instanceof TmuxProbeUnknownError && pane.written) {
           // Written, ack unknown: the text must not be kept to retry, so the
           // send counts as delivered. A probe failure before the write rejects.
@@ -22969,6 +23617,7 @@ export class SessionService {
       } finally {
         this.queuedDeliveryTyped.delete(sessionId);
       }
+      if (coldQueue && !finalAnswer && !pane.acknowledged) return { record: null, recovered: null };
       const record = await this.commitPreparedDelivery(
         prepared,
         message,
@@ -22979,8 +23628,9 @@ export class SessionService {
           ? () =>
               options?.allowDelivery?.() !== false &&
               this.lifecycle.snapshot(sessionId).revision === deliveryRevision
-          : options?.allowDelivery,
+          : allowAck,
         pane.acknowledged,
+        pane.attempt,
       );
       return {
         record,
@@ -23018,6 +23668,53 @@ export class SessionService {
       details: { agent: record.agent },
     });
     return { ...record, submitUnconfirmedAt: typed.typedAt, queuedMessageTyped: typed };
+  }
+
+  private withColdQueueAttempt(session: SessionRecord, attempt: ColdInputAttempt): SessionRecord {
+    const queue = session.queuedMessages;
+    const cold = queue?.coldInput;
+    if (!queue || !cold) throw new Error("Cold input queue required");
+    const message = attempt.queueMessage ?? attempt.message;
+    const { queuedMessageTyped: _typed, ...base } = session;
+    if (base.submitUnconfirmedAt === attempt.typedAt) delete base.submitUnconfirmedAt;
+    return {
+      ...base,
+      queuedMessages: {
+        messages: [message, ...removeFirstOccurrence(queue.messages, message)],
+        awaitingPrompt: true,
+        coldInput: {
+          ...cold,
+          messages: [message, ...removeFirstOccurrence(cold.messages, message)],
+          attempt,
+        },
+      },
+    };
+  }
+
+  // Move a legacy ordinary typed marker into the cold queue's acknowledgement fence.
+  private retainColdQueueAttempt(
+    session: SessionRecord,
+    typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
+    owner = session,
+  ): boolean {
+    const queue = session.queuedMessages;
+    const cold = queue?.coldInput;
+    if (
+      !queue ||
+      !cold ||
+      isTerminalSessionStatus(session.status) ||
+      !sameSessionRuntimeOwner(session, owner) ||
+      session.agentLaunchId !== owner.agentLaunchId ||
+      cold.agentSessionId !== session.agentSessionId ||
+      cold.attempt ||
+      !isDeepStrictEqual(session.queuedMessageTyped, typed)
+    )
+      return false;
+    writeSession(this.config.dataDir, {
+      ...this.withColdQueueAttempt(session, typed),
+      updatedAt: nowIso(),
+    });
+    return true;
   }
 
   // Queue head, held for the prompt, on a fresh queue read: the next runner
@@ -23070,6 +23767,7 @@ export class SessionService {
       entryPoint: "send" | "deliver" | "flush";
       hasAttachments?: boolean;
       allowDelivery?: () => boolean;
+      beforeInput?: () => (() => void) | undefined;
       observeDelivery?: (stage: "input-started" | "accepted") => void;
       wakeClaim?: ScheduledWakeClaim;
       forceQuota?: boolean;
@@ -23116,6 +23814,7 @@ export class SessionService {
           interactive,
           ...(options.sensitive ? { sensitive: true as const } : {}),
           ...(options.allowDelivery ? { allowDelivery: options.allowDelivery } : {}),
+          ...(options.beforeInput ? { beforeInput: options.beforeInput } : {}),
           ...(options.observeDelivery ? { observeDelivery: options.observeDelivery } : {}),
           ...(options.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
         },
@@ -23222,6 +23921,7 @@ export class SessionService {
   private storeAttachments(
     sessionId: string,
     attachments: SendMessageAttachment[] | undefined,
+    defer?: (persist: PersistStagedAttachments) => void,
   ): StoredImageAttachment[] {
     if (!attachments || attachments.length === 0) {
       return [];
@@ -23246,21 +23946,61 @@ export class SessionService {
       }
       return { name: att.name, buf };
     });
-    const attachDir = ensureSessionArtifactsDir(this.config.dataDir, sessionId);
-    const stored: StoredImageAttachment[] = [];
-    for (const [index, att] of decoded.entries()) {
-      let filename = `${Date.now()}-${att.name}`;
-      const initialPath = join(attachDir, filename);
-      if (existsSync(initialPath)) {
-        filename = `${Date.now()}-${index}-${att.name}`;
+    const attachDir = sessionArtifactsDir(this.config.dataDir, sessionId);
+    const planned = new Set<string>();
+    const files = decoded.map(({ name, buf }, index) => {
+      const issuedAt = Date.now();
+      const id = `${issuedAt}-${name}`;
+      const filename = defer
+        ? `${issuedAt}-${randomBytes(6).readUIntBE(0, 6)}-${name}`
+        : planned.has(id) || existsSync(join(attachDir, id))
+          ? `${issuedAt}-${index}-${name}`
+          : id;
+      planned.add(filename);
+      return { buf, attachment: { id: filename, path: join(attachDir, filename), name } };
+    });
+    const persist = () => {
+      const created: Array<{ id: string; dev: number; ino: number }> = [];
+      const rollback = () => {
+        for (const file of created.splice(0)) {
+          try {
+            deleteSessionArtifactById(this.config.dataDir, sessionId, file.id, file);
+          } catch (error) {
+            this.logEvent("session.message.attachment_rollback_failed", {
+              level: "warn",
+              sessionId,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      };
+      try {
+        ensureSessionArtifactsDir(this.config.dataDir, sessionId);
+        for (const { buf, attachment } of files) {
+          if (defer) {
+            const fd = openSync(attachment.path, "wx", 0o644);
+            try {
+              const { dev, ino } = fstatSync(fd);
+              created.push({ id: attachment.id, dev, ino });
+              writeFileSync(fd, buf);
+            } finally {
+              closeSync(fd);
+            }
+          } else {
+            writeFileSync(attachment.path, buf, { mode: 0o644 });
+          }
+          setSessionArtifactOrigin(this.config.dataDir, sessionId, attachment.id, "intentional");
+          setSessionArtifactUserAdded(this.config.dataDir, sessionId, attachment.id, true);
+        }
+      } catch (error) {
+        rollback();
+        throw error;
       }
-      const filePath = join(attachDir, filename);
-      writeFileSync(filePath, att.buf, { mode: 0o644 });
-      setSessionArtifactOrigin(this.config.dataDir, sessionId, filename, "intentional");
-      setSessionArtifactUserAdded(this.config.dataDir, sessionId, filename, true);
-      stored.push({ id: filename, path: filePath, name: att.name });
-    }
-    return stored;
+      return rollback;
+    };
+    if (defer) defer(persist);
+    else persist();
+    return files.map(({ attachment }) => attachment);
   }
 
   private cloneStartupAttachments(
@@ -23400,6 +24140,7 @@ export class SessionService {
   private prepareSendMessage(
     session: Pick<SessionRecord, "id" | "project" | "workspaceId" | "deskId">,
     request: SendMessageRequest,
+    defer?: (persist: PersistStagedAttachments) => void,
   ): string {
     const hasAttachments = Array.isArray(request.attachments) && request.attachments.length > 0;
     const message = typeof request.message === "string" ? request.message.trim() : "";
@@ -23412,15 +24153,41 @@ export class SessionService {
       return message;
     }
 
-    const stored = this.storeAttachments(workspaceIdOf(session), request.attachments);
-    this.logUserInput(session.id, session.project, {
-      kind: "send_message",
-      source: request.queue === false ? "send_direct" : "send",
-      text: message,
-      attachments: stored,
-    });
+    const log = (attachments: StoredImageAttachment[]) =>
+      this.logUserInput(session.id, session.project, {
+        kind: "send_message",
+        source: request.queue === false ? "send_direct" : "send",
+        text: message,
+        attachments,
+      });
+    const stored = this.storeAttachments(
+      workspaceIdOf(session),
+      request.attachments,
+      defer
+        ? (persist) =>
+            defer(() => {
+              const rollback = persist();
+              try {
+                log(stored);
+              } catch (error) {
+                rollback();
+                throw error;
+              }
+              return rollback;
+            })
+        : undefined,
+    );
+    if (!defer) log(stored);
     const prefixLines = buildAttachmentReferenceLines(stored.map((attachment) => attachment.id));
     return prefixLines.join("\n") + (message ? `\n${message}` : "");
+  }
+
+  private stageQueuedMessage(session: SessionRecord, request: SendMessageRequest) {
+    let persistAttachments: PersistStagedAttachments | undefined;
+    const message = this.prepareSendMessage(session, request, (persist) => {
+      persistAttachments = persist;
+    });
+    return { message, ...(persistAttachments ? { persistAttachments } : {}) };
   }
 
   async pause(sessionId: string): Promise<SessionView> {
@@ -23534,13 +24301,40 @@ export class SessionService {
       options?.skipSubmitAck !== true &&
       agentWaitsForSubmitAck(session.agent) &&
       !(session.agent === "codex" && process.env["SPUR_SKIP_CODEX_SUBMIT_ACK"]);
-    const binding: SubmitAckBinding | null = shouldWaitForSubmitAck
+    const initialBinding: SubmitAckBinding | null = shouldWaitForSubmitAck
       ? await createAgentSubmitAckBinding(session.agent, {
           ...this.submitAckContext(session),
           freshLaunch,
           message,
+          ...(options?.strictSubmitAck && session.agent === "opencode"
+            ? { strictOpenCodeText: true as const }
+            : {}),
         })
       : null;
+    let binding = initialBinding;
+    if (
+      options?.strictSubmitAck &&
+      session.agent === "codex" &&
+      initialBinding?.baseline.agent === "codex"
+    ) {
+      if (
+        !session.agentSessionId ||
+        !(await hasOwnedCodexSubmitAckBaseline(
+          this.codexSessionsDir(session.id),
+          initialBinding.baseline.offsets,
+          {
+            nativeSessionId: session.agentSessionId,
+            worktreePath: session.worktreePath,
+          },
+        ))
+      )
+        throw new Error("Cold prompt awaits its original ready conversation");
+      binding = await resumeAgentSubmitAckBinding(
+        "codex",
+        { ...this.submitAckContext(session), codexAckScope: "current-native-baseline" },
+        initialBinding.baseline,
+      );
+    }
     options?.operation?.assertActive();
     const startedAt = Date.now();
     const interruptState = { interrupted: false };
@@ -23586,6 +24380,8 @@ export class SessionService {
       options?.operation?.assertActive();
       await binding?.markWriteStart?.();
       options?.operation?.assertActive();
+      if (options?.withholdPaneWrite?.()) return;
+      options?.beforePaneWrite?.(binding?.baseline ?? null, pastedAt);
       if (options?.sensitive) {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
@@ -23650,6 +24446,7 @@ export class SessionService {
       allowDelivery?: () => boolean;
       authorizeResend?: (send: () => Promise<void>) => Promise<boolean>;
       recoveryGenerationMatches?: () => Promise<boolean>;
+      skipResends?: true;
     },
   ): Promise<AgentSendOutcome | "stale"> {
     options?.operation?.assertActive();
@@ -23701,7 +24498,9 @@ export class SessionService {
         this.paneWriteFenceAt.set(session.id, lastMissAt);
         return "submitted";
       }
-      if (attempt < maxResends) {
+      // A mixed FIFO keeps the initial pane write and scans every window
+      // without sending another Enter, even if a cold follower is removed.
+      if (attempt < maxResends && !options?.skipResends) {
         // Fast dead-agent exit before each resent Enter: cursor, interactive
         // sends, and the launch send (a kill mid-spawn removes its pane).
         // Deliver() into a busy claude/codex/opencode keeps its long window
@@ -26975,6 +27774,7 @@ export class SessionService {
       );
     }
     const latestAnswers = readSession(this.config.dataDir, record.id);
+    recovered = retainColdQueue(recovered, latestAnswers);
     // Every recovery write uses authoritative final-answer queue and marker state.
     if (latestAnswers) recovered = retainFinalQuestionSubmit(recovered, latestAnswers);
     writeSession(this.config.dataDir, recovered);
@@ -27057,9 +27857,10 @@ export class SessionService {
       this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
       throw new TmuxProbeUnknownError(diagnostic);
     }
-    const current = readSession(this.config.dataDir, session.id) ?? session;
+    let current = readSession(this.config.dataDir, session.id) ?? session;
     if (
-      (blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) ||
+      ((blocksAutomaticRecovery(current, this.lastClassifiedLogStates.get(session.id)) &&
+        !(options?.coldInput && current.errorSource === "inferred_runtime_exit")) ||
         current.serverErrorAt) &&
       options?.paneAlreadyConfirmedGone !== true
     ) {
@@ -27119,7 +27920,8 @@ export class SessionService {
     // kills a live process or does any destructive work.
     if (
       isStaleParked(session) ||
-      (session.status === "stopped" && session.stopReason === "memory_shed")
+      (session.status === "stopped" && session.stopReason === "memory_shed") ||
+      (options?.coldInput && !this.isLiveSessionRecord(current))
     ) {
       this.assertWakeAdmissible(
         session,
@@ -27137,6 +27939,29 @@ export class SessionService {
     }
     this.assertNoHeldCloseoutTake(session.id);
 
+    if (options?.coldInput) {
+      const queue = current.queuedMessages;
+      const cold = queue?.coldInput;
+      if (
+        !queue ||
+        !cold ||
+        cold.restoreAttempted ||
+        cold.agentSessionId !== current.agentSessionId ||
+        !acceptsColdPrompt(current) ||
+        this.lifecycle.snapshot(current.id).operation?.phase === "pending" ||
+        this.memoryHold.engaged
+      ) {
+        throw new SessionStartingError("Cold prompt is queued. Inspect or restore the session.");
+      }
+      // Persist under the existing pane and lifecycle locks before launch.
+      // A crash or failed launch leaves the prompt for explicit restoration.
+      current = {
+        ...current,
+        queuedMessages: { ...queue, coldInput: { ...cold, restoreAttempted: true } },
+      };
+      writeSession(this.config.dataDir, current);
+    }
+
     const project = this.getProject(session.project);
     // Same restore-warmup protection as restore() above: relaunchSessionInPlace
     // starts the MCP sidecar before this session's status is guaranteed
@@ -27151,17 +27976,25 @@ export class SessionService {
     // The caller's record predates the awaits above; a reuse spawn can have
     // taken closeout since, and env plus record writes must carry the flag.
     const relaunchTarget: SessionRecord = {
-      ...session,
+      ...(options?.coldInput ? current : session),
       closeoutOwner: readSession(this.config.dataDir, session.id)?.closeoutOwner === true,
     };
     let recovered: ReadySessionForSend;
+    let coldOwner: SessionLifecycleSnapshot | undefined;
+    let coldRestoreSucceeded = false;
     try {
+      if (options?.coldInput) {
+        coldOwner = this.lifecycle.begin("restore", [session.id]);
+        this.coldRestoreOwners.set(session.id, coldOwner);
+        if (options.preparedObservation) options.preparedObservation.revision = coldOwner.revision;
+      }
       recovered = await this.relaunchSessionInPlace(relaunchTarget, project, {
         ...options,
         paneAlreadyOwned: options?.paneAlreadyOwned === true,
         ...(operation ? { operation } : {}),
         ...(options?.wakeClaim ? { wakeClaim: options.wakeClaim } : {}),
       });
+      coldRestoreSucceeded = true;
     } catch (error) {
       assertActive();
       const latest = readSession(this.config.dataDir, session.id);
@@ -27175,6 +28008,11 @@ export class SessionService {
       }
       throw error;
     } finally {
+      if (coldOwner) {
+        this.coldRestoreOwners.delete(session.id);
+        const settled = this.settleLifecycle(coldOwner, coldRestoreSucceeded);
+        if (options?.preparedObservation) options.preparedObservation.revision = settled.revision;
+      }
       this.restoreWarmupUntil.delete(session.id);
       this.launchesInFlight.delete(session.id);
     }
@@ -27368,6 +28206,13 @@ export class SessionService {
           planOptions,
         )
       : null;
+    if (
+      options?.coldInput &&
+      (!recoveryPlan ||
+        sessionWithAgentId.agentSessionId !== session.queuedMessages?.coldInput?.agentSessionId)
+    ) {
+      throw new Error("Original conversation is unavailable for cold prompt delivery");
+    }
     this.logEvent("session.recover.started", {
       level: "info",
       sessionId: session.id,
@@ -27592,7 +28437,7 @@ export class SessionService {
           await this.retainLaunchedError(failedAttempt, error, operation);
           throw error;
         }
-        if (!recoveryPlan) throw error;
+        if (!recoveryPlan || options?.coldInput) throw error;
 
         const failure = error instanceof Error ? error.message : String(error);
         this.logEvent("session.recover.resume_failed", {
@@ -27825,6 +28670,11 @@ export class SessionService {
             }
             if (request.restart === true) {
               operation?.assertActive();
+              if (current.queuedMessages?.coldInput) {
+                throw new SessionStartingError(
+                  "Cold prompts are queued. Let them settle or remove them before restarting.",
+                );
+              }
               if (current.status !== "running") {
                 throw new SessionNotRestorableError(
                   sessionId,
@@ -27874,9 +28724,78 @@ export class SessionService {
           );
         } finally {
           this.launchesInFlight.delete(sessionId);
+          this.coldRestoreConsentReplies.delete(sessionId);
         }
       },
       operation,
+    );
+  }
+
+  private coldRestoreContextAuthority(
+    provisional: SessionRecord,
+    latest: SessionRecord,
+    nativeId: string,
+    forceQuota: boolean,
+  ): "allowed" | "withheld" | "stale" {
+    if (
+      !this.lifecycleStateMatches(latest, this.lifecycleStamp(provisional)) ||
+      !sameSessionRuntimeOwner(latest, provisional) ||
+      !latest.agentLaunchId ||
+      latest.agentLaunchId !== provisional.agentLaunchId ||
+      latest.agentSessionId !== nativeId ||
+      !isDeepStrictEqual(latest.queuedMessageTyped, provisional.queuedMessageTyped) ||
+      latest.submitUnconfirmedAt !== provisional.submitUnconfirmedAt ||
+      latest.serverErrorAt !== provisional.serverErrorAt ||
+      latest.error !== provisional.error ||
+      latest.errorSource !== provisional.errorSource ||
+      this.tokenBudgetActivationError(latest) !== undefined ||
+      (!forceQuota && (latest.rateLimitedAt !== undefined || this.isLiveStateRateLimited(latest)))
+    )
+      return "stale";
+    if (
+      hasBoundColdRestoreAnswer(provisional, latest) ||
+      this.hasColdRestoreConsentReply(provisional, latest)
+    )
+      return "withheld";
+    if (
+      !matchesColdRestoreQueue(provisional, latest) ||
+      latest.taskStatusRevision !== provisional.taskStatusRevision ||
+      !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers)
+    )
+      return "stale";
+    if (currentConsentChallenge(latest)) {
+      const consent = this.currentInterfaceConsent(latest);
+      return this.isPendingInterfaceConsent(consent) ||
+        consent?.decision === "approved" ||
+        consent?.decision === "rejected"
+        ? "withheld"
+        : "stale";
+    }
+    const question = taskStatusView(latest).request;
+    if (question && currentQuestion(question)) return "withheld";
+    if (!isDeepStrictEqual(latest.taskStatus, provisional.taskStatus)) return "stale";
+    return this.memoryHold.engaged ? "withheld" : "allowed";
+  }
+
+  private hasColdRestoreConsentReply(provisional: SessionRecord, latest: SessionRecord): boolean {
+    const reply = this.coldRestoreConsentReplies.get(latest.id);
+    const queue = queuedMessages(latest);
+    if (
+      !reply ||
+      this.lifecycle.snapshot(latest.id).operation?.operationId !== reply.operationId ||
+      reply.agentLaunchId !== latest.agentLaunchId ||
+      latest.taskStatus ||
+      latest.taskStatusRevision !== (provisional.taskStatusRevision ?? 0) + 1 ||
+      !isDeepStrictEqual(latest.finalQuestionAnswers, provisional.finalQuestionAnswers) ||
+      queue.at(-1) !== reply.message ||
+      !matchesColdRestoreQueue(provisional, withQueuedMessages(latest, queue.slice(0, -1)))
+    )
+      return false;
+    const consent = this.interfaceConsentForChallenge(latest, reply.consent.challenge);
+    return (
+      consent?.decision === reply.consent.decision &&
+      consent.generation === reply.consent.generation &&
+      consent.decidedAt === reply.consent.decidedAt
     );
   }
 
@@ -28090,17 +29009,37 @@ export class SessionService {
       request.force === true,
     );
     operation?.assertActive();
-    // Past both gates above (restorability, foreign-process): this restore is
-    // actually going to proceed, so clear the GitHub poll-disable registry for this
-    // session now, not earlier — a rejected restore (not restorable, or refused over
-    // a live foreign process) must stay a no-op for the caller AND leave the durable
-    // disable untouched, or a poll-eligible (running/stale-parked) session would pick
-    // up a spurious source.poll.disabled on its very next cycle. Re-probes the PR
-    // immediately instead of waiting on the bounded recheck window. Covers spur
-    // restore, spur reopen (funnels here via reopenLocked), and the automatic reboot
-    // restore (restoreRebootedSessions -> this.restore). Swallowed: a failed clear
-    // must never fail a restore, and the recheck window still recovers the session
-    // on its own.
+    const authorization =
+      preparedAuthorization ??
+      (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
+    operation?.assertActive();
+    const checkedCodexResumeId = authorization.checkedCodexResumeId;
+    if (expectedConversation && checkedCodexResumeId === null) {
+      throw new Error("Original session conversation is unavailable for restore");
+    }
+    const expectedColdConversation = readSession(this.config.dataDir, sessionId)?.queuedMessages
+      ?.coldInput?.agentSessionId;
+    // Claude only resumes a pinned conversation if its transcript exists.
+    // Keep the probe's plan and rebuild the resume command with the final hook options.
+    const coldClaudePlan =
+      expectedColdConversation && current.agent === "claude"
+        ? await wait(
+            waitForRestorePlan(current.agent, current.worktreePath, "", {
+              agentSessionId: expectedColdConversation,
+            }),
+          )
+        : undefined;
+    operation?.assertActive();
+    if (
+      expectedColdConversation &&
+      (current.agentSessionId !== expectedColdConversation ||
+        checkedCodexResumeId === null ||
+        coldClaudePlan === null)
+    ) {
+      throw new Error("Original conversation is unavailable for cold prompt delivery");
+    }
+    // Clear polling only after restorability, ownership, and native-resume checks.
+    // A failed clear still recovers through the bounded recheck window.
     try {
       await this.enableSourcePoll(sessionId);
     } catch (error) {
@@ -28118,14 +29057,6 @@ export class SessionService {
       : null;
     operation?.assertActive();
     if (current.agent === "cursor") this.cursorJsonlReaders.delete(sessionId);
-    const authorization =
-      preparedAuthorization ??
-      (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
-    operation?.assertActive();
-    const checkedCodexResumeId = authorization.checkedCodexResumeId;
-    if (expectedConversation && checkedCodexResumeId === null) {
-      throw new Error("Original session conversation is unavailable for restore");
-    }
     let authRegistration: AuthRegistration | undefined;
     try {
       authRegistration = authorization.selection
@@ -28255,8 +29186,9 @@ export class SessionService {
       });
       const pinnedCodexId =
         current.agent === "codex" ? (checkedCodexResumeId ?? current.agentSessionId) : undefined;
-      const launchPlan =
-        pinnedCodexId || checkedCodexResumeId === null
+      const launchPlan = coldClaudePlan
+        ? { ...coldClaudePlan, initialMessage: restorePrompt }
+        : pinnedCodexId || checkedCodexResumeId === null
           ? null
           : await wait(
               waitForRestorePlan(
@@ -28269,18 +29201,6 @@ export class SessionService {
       const effectivePlan =
         launchPlan ?? buildAgentLaunchPlan(current.agent, freshLaunchPrompt, launchPlanOptions);
       operation?.assertActive();
-      await withLocks(async () => {
-        const latest = readSession(this.config.dataDir, sessionId);
-        if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
-          throw new Error(`Session ${sessionId} changed during restore`);
-        }
-        assertTopicAssignment();
-        await this.killAgentPaneAndConfirmExit(current, {
-          failOnSurvivors: true,
-          ...(operation ? { operation } : {}),
-        });
-        operation?.assertActive();
-      });
       let restoreLaunchCommand = effectivePlan.launchCommand;
       let restoreReadyMarkers = effectivePlan.readyMarkers;
       let restoreClaudeRegistration = effectivePlan.claudeRegistration;
@@ -28323,6 +29243,18 @@ export class SessionService {
       ) {
         throw new Error("Original session conversation is unavailable for restore");
       }
+      await withLocks(async () => {
+        const latest = readSession(this.config.dataDir, sessionId);
+        if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
+          throw new Error(`Session ${sessionId} changed during restore`);
+        }
+        assertTopicAssignment();
+        await this.killAgentPaneAndConfirmExit(current, {
+          failOnSurvivors: true,
+          ...(operation ? { operation } : {}),
+        });
+        operation?.assertActive();
+      });
       if (freshLaunchFallback) {
         this.logEvent("session.restore.started", {
           level: "info",
@@ -28378,7 +29310,7 @@ export class SessionService {
       launched = true;
       restoreGeneration = await wait(this.capturePaneGeneration(current));
       operation?.assertActive();
-      claim = await withLocks(async () => {
+      const provisional = await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
         if (
           !latest ||
@@ -28401,9 +29333,13 @@ export class SessionService {
           mcpSidecarUpdate,
         );
         operation?.assertActive();
-        writeSession(this.config.dataDir, provisional);
-        return this.lifecycleStamp(provisional);
+        const persisted = retainColdQueue(provisional, readSession(this.config.dataDir, sessionId));
+        writeSession(this.config.dataDir, persisted);
+        const normalized = readSession(this.config.dataDir, sessionId);
+        if (!normalized) throw new Error(`Session ${sessionId} disappeared during restore launch`);
+        return normalized;
       });
+      claim = this.lifecycleStamp(provisional);
       try {
         await wait(
           waitForTmuxReady(current.tmuxSession, restoreReadyMarkers, undefined, {
@@ -28464,6 +29400,38 @@ export class SessionService {
       operation?.assertActive();
       const sendsLaunchMessage = isPageSession ? freshLaunchFallback : shouldSendRestoreMessage;
       if (sendsLaunchMessage && effectivePlan.initialMessage.trim()) {
+        const cold = provisional.queuedMessages?.coldInput;
+        const contextInput = { withheld: false };
+        const authorizeRestoreContextInput = (send: () => Promise<void>, initial: boolean) =>
+          withLocks(async () => {
+            const paneTarget = readSession(this.config.dataDir, sessionId);
+            if (
+              !paneTarget ||
+              reopenInvalidated() ||
+              !restoreGeneration ||
+              !(await this.paneGenerationMatches(paneTarget, restoreGeneration))
+            )
+              return false;
+            operation?.assertActive();
+            const latest = readSession(this.config.dataDir, sessionId);
+            if (!latest || reopenInvalidated()) return false;
+            if (cold) {
+              const authority = this.coldRestoreContextAuthority(
+                provisional,
+                latest,
+                cold.agentSessionId,
+                request.forceQuota === true,
+              );
+              if (authority === "stale") return false;
+              if (authority === "withheld") {
+                // Skip the initial context callback, or stop the ACK retry loop.
+                contextInput.withheld = true;
+                return initial;
+              }
+            } else if (initial && !this.lifecycleStampMatches(latest, claim)) return false;
+            await send();
+            return true;
+          });
         const restoreInitialMessage = buildInitialMessage(
           effectivePlan.initialMessage,
           restoreSidecarNames,
@@ -28488,60 +29456,40 @@ export class SessionService {
               freshLaunch: freshLaunchFallback,
               ...(operation ? { operation } : {}),
               ...(current.agent === "codex" ? { skipSubmitAck: true } : {}),
-              authorizeInput: (send) =>
-                withLocks(async () => {
-                  operation?.assertActive();
-                  const latest = readSession(this.config.dataDir, sessionId);
-                  if (
-                    !latest ||
-                    reopenInvalidated() ||
-                    !restoreGeneration ||
-                    !this.lifecycleStampMatches(latest, claim) ||
-                    !(await this.paneGenerationMatches(latest, restoreGeneration))
-                  ) {
-                    return false;
+              authorizeInput: (send) => authorizeRestoreContextInput(send, true),
+              ...(cold
+                ? {
+                    withholdPaneWrite: () => {
+                      if (!this.memoryHold.engaged) return false;
+                      contextInput.withheld = true;
+                      return true;
+                    },
                   }
-                  operation?.assertActive();
-                  await send();
-                  return true;
-                }),
+                : {}),
             },
           ),
         );
-        const restoreSendOutcome = await wait(
-          this.completeAgentMessage(restoreSubmission, {
-            ...(operation ? { operation } : {}),
-            authorizeResend: (send) =>
-              withLocks(async () => {
-                operation?.assertActive();
-                const latest = readSession(this.config.dataDir, sessionId);
-                if (
-                  !latest ||
-                  reopenInvalidated() ||
-                  !restoreGeneration ||
-                  !(await this.paneGenerationMatches(latest, restoreGeneration))
-                ) {
-                  return false;
-                }
-                operation?.assertActive();
-                await send();
-                return true;
+        const restoreSendOutcome = contextInput.withheld
+          ? undefined
+          : await wait(
+              this.completeAgentMessage(restoreSubmission, {
+                ...(operation ? { operation } : {}),
+                authorizeResend: (send) => authorizeRestoreContextInput(send, false),
+                recoveryGenerationMatches: () =>
+                  withLocks(async () => {
+                    operation?.assertActive();
+                    const latest = readSession(this.config.dataDir, sessionId);
+                    return Boolean(
+                      latest &&
+                      !reopenInvalidated() &&
+                      restoreGeneration &&
+                      (await this.paneGenerationMatches(latest, restoreGeneration)),
+                    );
+                  }),
               }),
-            recoveryGenerationMatches: () =>
-              withLocks(async () => {
-                operation?.assertActive();
-                const latest = readSession(this.config.dataDir, sessionId);
-                return Boolean(
-                  latest &&
-                  !reopenInvalidated() &&
-                  restoreGeneration &&
-                  (await this.paneGenerationMatches(latest, restoreGeneration)),
-                );
-              }),
-          }),
-        );
+            );
         operation?.assertActive();
-        if (restoreSendOutcome === "stale") {
+        if (restoreSendOutcome === "stale" && !contextInput.withheld) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
         if (restoreSendOutcome === "submit_unconfirmed") {
@@ -28611,12 +29559,16 @@ export class SessionService {
           delete recovered.queuedMessageTyped;
           delete recovered.submitRequeuedMessage;
           delete recovered.submitFailedMessage;
-          const persistedRecovered = await this.captureAgentSessionId(
+          let persistedRecovered = await this.captureAgentSessionId(
             retainFinalQuestionSubmit(recovered, latest),
             AGENT_SESSION_ID_REFRESH_WAIT_MS,
             operation,
           );
           operation?.assertActive();
+          persistedRecovered = retainColdQueue(
+            persistedRecovered,
+            readSession(this.config.dataDir, sessionId),
+          );
           persistedRecovered.restoredAt = nowIso();
           writeSession(this.config.dataDir, persistedRecovered);
           await this.refreshDashboardCacheEntry(persistedRecovered);
@@ -28739,12 +29691,16 @@ export class SessionService {
       delete restored.queuedMessageTyped;
       delete restored.submitRequeuedMessage;
       delete restored.submitFailedMessage;
-      const persistedRestored = await this.captureAgentSessionId(
+      let persistedRestored = await this.captureAgentSessionId(
         retainFinalQuestionSubmit(restored, latestBeforeCommit),
         AGENT_SESSION_ID_REFRESH_WAIT_MS,
         operation,
       );
       operation?.assertActive();
+      persistedRestored = retainColdQueue(
+        persistedRestored,
+        readSession(this.config.dataDir, sessionId),
+      );
       writeSession(this.config.dataDir, persistedRestored);
       await this.startAutoStartSidecars(
         persistedRestored,
@@ -28759,6 +29715,13 @@ export class SessionService {
       if (!latestAfterSidecars) throw new Error(`Session ${sessionId} disappeared during restore`);
       const restoredWithSidecars = { ...latestAfterSidecars, restoredAt: nowIso() };
       writeSession(this.config.dataDir, restoredWithSidecars);
+      const requestPending =
+        restoredWithSidecars.queuedMessages?.coldInput &&
+        this.hasColdInputRequest(restoredWithSidecars);
+      if (requestPending) {
+        this.restoreWarmupUntil.delete(sessionId);
+        this.stateCache.delete(sessionId);
+      }
       await this.refreshDashboardCacheEntry(restoredWithSidecars);
       operation?.assertActive();
       requestGitHubMergeConflictRestoreReplays(
@@ -28777,7 +29740,7 @@ export class SessionService {
         },
       });
       this.stateCache.delete(sessionId);
-      this.restoreWarmupUntil.set(sessionId, Date.now() + RESTORE_WARMUP_MS);
+      if (!requestPending) this.restoreWarmupUntil.set(sessionId, Date.now() + RESTORE_WARMUP_MS);
       if (this.shouldRunDelivery(restoredWithSidecars)) {
         this.scheduleDeliveryRunner(restoredWithSidecars.id);
       }
@@ -30466,8 +31429,15 @@ export class SessionService {
   }
 
   private shouldRunDelivery(session: SessionRecord | null): session is SessionRecord {
-    if (!session || session.status !== "running") {
-      return false;
+    if (!session) return false;
+    if (session.status !== "running") {
+      const cold = session.queuedMessages?.coldInput;
+      return Boolean(
+        cold &&
+        (cold.attempt
+          ? !isTerminalSessionStatus(session.status)
+          : !cold.restoreAttempted && acceptsColdPrompt(session)),
+      );
     }
     return (
       hasQueuedMessages(session) ||
@@ -30534,17 +31504,18 @@ export class SessionService {
   // this one, past the prompt hold. Never rejects: nothing awaits it to the end.
   private startQueuedDeliveryAttempt(sessionId: string): Promise<boolean> {
     const run = this.tryDeliverQueuedMessage(sessionId)
+      .then((delivered) => ({ delivered, schedule: true }))
       .catch((error: unknown) => {
         this.logEvent("session.message.delivery_failed", {
           level: "error",
           sessionId,
           message: `Failed to deliver queued message to ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
         });
-        return false;
+        return { delivered: false, schedule: !(error instanceof ColdAckSettlementUnknownError) };
       })
-      .then((delivered) => {
+      .then(({ delivered, schedule }) => {
         this.queuedDeliveryAttempts.delete(run);
-        this.scheduleDeliveryRunner(sessionId);
+        if (schedule) this.scheduleDeliveryRunner(sessionId);
         return delivered;
       });
     this.queuedDeliveryAttempts.add(run);
@@ -30597,8 +31568,17 @@ export class SessionService {
       return false;
     }
     const probeRevision = this.lifecycle.snapshot(sessionId).revision;
-    // While the memory hold is engaged, defer this attempt for cold or
-    // stale-parked sessions: it would otherwise call ensureSessionReadyForSend,
+    const cold = session.queuedMessages?.coldInput;
+    if (
+      cold?.attempt ||
+      (cold &&
+        (session.queuedMessageTyped ||
+          this.lifecycle.snapshot(sessionId).operation?.phase === "pending" ||
+          this.memoryHold.engaged))
+    )
+      return false;
+    // While the memory hold is engaged, defer attempts for other unavailable
+    // or stale-parked sessions: delivery would call ensureSessionReadyForSend,
     // which can relaunch the session in place and write to its pane — real
     // work this loop should not do under host memory pressure. Live running
     // sessions proceed with delivery. Returning false is safe:
@@ -30622,9 +31602,11 @@ export class SessionService {
     try {
       let nextMessage: string | undefined;
       try {
+        if (cold && this.hasColdInputRequest(session)) return false;
         await this.ensureReadyForQueuedSend(sessionId, this.lifecycleStamp(session), {
           preparedObservation,
           observePreparedSession,
+          ...(cold ? { coldInput: true as const } : {}),
         });
         const readySession = readSession(this.config.dataDir, sessionId);
         if (!readySession) return false;
@@ -30653,6 +31635,15 @@ export class SessionService {
             },
           );
           const state = this.queuedDeliveryState(classified);
+          if (
+            cold &&
+            (classified.session.status !== "running" ||
+              classified.session.agentSessionId !== cold.agentSessionId ||
+              classified.source === "status" ||
+              this.memoryHold.engaged ||
+              this.hasColdInputRequest(classified.session))
+          )
+            return null;
           settle.holdable = state === "waiting" && !classified.serverError;
           if (state !== "waiting" && !classified.serverError) {
             return null;
@@ -30699,7 +31690,11 @@ export class SessionService {
         // before it is already gone from `latest`; one after it sees the claim.
         this.queueDeliveryInFlight.add(sessionId);
         claimed = true;
-        const delivered = await this.deliverQueuedMessage(latest, nextMessage);
+        const delivered = await this.deliverQueuedMessage(
+          latest,
+          nextMessage,
+          cold ? () => this.preparedSessionObservationCurrent(preparedObservation) : undefined,
+        );
         if (!delivered) return false;
         // A delivery that actually landed clears any dedup so a LATER
         // failure (a new problem, not a repeat) logs fresh.
@@ -30707,6 +31702,7 @@ export class SessionService {
         this.triggerBatchHeadYield.delete(sessionId);
         return true;
       } catch (error) {
+        if (error instanceof ColdAckSettlementUnknownError) throw error;
         // Wraps the whole attempt, not just the pane write: ensureSessionReadyForSend
         // throws on real live conditions (missing workspace, killed/completed,
         // a failed relaunch), and that throw must never reach runDeliveryLoop's
@@ -30746,6 +31742,7 @@ export class SessionService {
       }
     } finally {
       if (claimed) {
+        this.ordinaryQueueWrites.delete(sessionId);
         this.queueDeliveryInFlight.delete(sessionId);
       }
     }
@@ -30754,13 +31751,19 @@ export class SessionService {
   private async deliverQueuedMessage(
     session: SessionRecord,
     message: string,
+    allowDelivery?: () => boolean,
   ): Promise<SessionRecord | null> {
     const sessionId = session.id;
     const { record: persisted, recovered } = await this.runDeliveryTransaction(
       sessionId,
       message,
       { kind: "queued-drain", message },
-      { interrupt: false, interactive: true, recoverOnLiveAckTimeout: true },
+      {
+        interrupt: false,
+        interactive: true,
+        recoverOnLiveAckTimeout: true,
+        ...(allowDelivery ? { allowDelivery } : {}),
+      },
     );
     if (!persisted) return null;
     if (persisted.finalQuestionAnswers?.some((entry) => entry.message === message))
@@ -30825,10 +31828,9 @@ export class SessionService {
   // ack wait is gone, and a swallowed Enter would leave the text in the
   // composer for the next message's line clear to erase. The live send's own
   // ack scan, rebound to its persisted pre-send baseline, decides: only turns
-  // recorded after that send count, with the agent's own matching (opencode:
-  // any new user message id, since it stores a /cmd prompt expanded). No ack,
-  // or no baseline to scan from -> back at the head. Skipped while this
-  // daemon's own delivery owns the session.
+  // recorded after the send count. Mixed cold queues preserve the pending
+  // attempt. Ordinary queues requeue if no positive ack is available.
+  // Skipped while this daemon's own delivery owns the session.
   private async recoverTypedQueuedMessage(sessionId: string): Promise<void> {
     await this.withWorkspaceLifecycleLocks(sessionId, async () => {
       const session = readSession(this.config.dataDir, sessionId);
@@ -30838,7 +31840,7 @@ export class SessionService {
       if (
         !session ||
         !typed ||
-        submitPending(session) ||
+        (submitPending(session) && !session.queuedMessages?.coldInput) ||
         this.queuedDeliveryTyped.has(sessionId) ||
         this.queueDeliveryInFlight.has(sessionId)
       ) {
@@ -30859,6 +31861,11 @@ export class SessionService {
         writeSession(this.config.dataDir, cleared);
         return;
       }
+      if (!finalAnswer && session.queuedMessages?.coldInput) {
+        this.retainColdQueueAttempt(session, typed);
+        return;
+      }
+      if (submitPending(session)) return;
       const binding = typed.ackBaseline
         ? await resumeAgentSubmitAckBinding(
             session.agent,
@@ -30902,6 +31909,46 @@ export class SessionService {
     this.ensureDeliveryRunner(sessionId);
   }
 
+  private async confirmColdPrompt(session: SessionRecord): Promise<void> {
+    const cold = session.queuedMessages?.coldInput;
+    const attempt = cold?.attempt;
+    if (
+      !cold ||
+      !attempt ||
+      cold.agentSessionId !== session.agentSessionId ||
+      !isColdAckBaselineForSession(attempt.ackBaseline, session)
+    )
+      return;
+    const binding = await resumeAgentSubmitAckBinding(
+      session.agent,
+      {
+        ...this.submitAckContext(session),
+        ackNotBeforeMs: Date.parse(attempt.typedAt),
+        ...(session.agent === "codex" ? { codexAckScope: "current-native-baseline" as const } : {}),
+        // An expanded slash command has no correlation ID in the native data.
+        ...(session.agent === "opencode" ? { strictOpenCodeText: true as const } : {}),
+      },
+      attempt.ackBaseline,
+    );
+    if (!(await binding?.scan(attempt.message))?.found) return;
+    await this.withPaneWriteLock(session.tmuxSession, () =>
+      this.withWorkspaceLifecycleLocks(session.id, async () => {
+        const latest = readSession(this.config.dataDir, session.id);
+        if (
+          !latest ||
+          latest.tmuxSession !== session.tmuxSession ||
+          latest.agentSessionId !== cold.agentSessionId ||
+          !isDeepStrictEqual(latest.queuedMessages?.coldInput?.attempt, attempt)
+        )
+          return;
+        this.settleColdQueueAck(
+          latest,
+          this.queueRecordWithout(latest, attempt.queueMessage ?? attempt.message),
+        );
+      }),
+    );
+  }
+
   private async runDeliveryLoop(sessionId: string): Promise<void> {
     // Per-run state, not an instance field: the bound must not leak budget
     // across separate delivery runs for the same session.
@@ -30919,6 +31966,17 @@ export class SessionService {
         }
         if (!this.shouldRunDelivery(session)) {
           return;
+        }
+
+        if (session.queuedMessages?.coldInput?.attempt) {
+          await this.confirmColdPrompt(session);
+          await sleep(PIPELINE_POLL_INTERVAL_MS);
+          continue;
+        }
+        if (session.status !== "running") {
+          await this.tryDeliverQueuedMessage(sessionId);
+          await sleep(PIPELINE_POLL_INTERVAL_MS);
+          continue;
         }
 
         if (session.queuedMessages?.awaitingPrompt) {
@@ -31283,6 +32341,15 @@ export class SessionService {
         await sleep(PIPELINE_POLL_INTERVAL_MS);
       }
     } catch (error) {
+      if (error instanceof ColdAckSettlementUnknownError) {
+        this.deliveryRerunRequested.delete(sessionId);
+        this.logEvent("session.message.delivery_failed", {
+          level: "error",
+          sessionId,
+          message: error.message,
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       this.markPipelineErrored(sessionId, message);
     }
@@ -32218,6 +33285,48 @@ export class SessionService {
     this.dashboardCache.set(sessionId, request ? { ...rest, request } : rest);
   }
 
+  private currentInterfaceConsent(session: SessionRecord): InterfaceConsent | undefined {
+    const challenge = currentConsentChallenge(session);
+    return challenge ? this.interfaceConsentForChallenge(session, challenge) : undefined;
+  }
+
+  private interfaceConsentForChallenge(
+    session: SessionRecord,
+    challenge: string,
+  ): InterfaceConsent | undefined {
+    const consent = readInterfaceConsent(this.config.dataDir, session.id);
+    if (
+      consent?.challenge === challenge &&
+      consent.session === session.id &&
+      consent.projectId === session.project &&
+      consent.authority === workspaceIdOf(session) &&
+      consent.branch === session.branch
+    )
+      return consent;
+    return undefined;
+  }
+
+  private isPendingInterfaceConsent(
+    consent: InterfaceConsent | undefined,
+  ): consent is InterfaceConsent & { decision: "pending" } {
+    return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
+  }
+
+  private assertQueueConsent(session: SessionRecord): void {
+    if (this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))) {
+      throw new QueueDeliveryInFlightError(
+        "Answer the pending interface consent before queueing a message.",
+      );
+    }
+  }
+
+  private hasColdInputRequest(session: SessionRecord): boolean {
+    return (
+      Boolean(taskStatusView(session).request) ||
+      this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))
+    );
+  }
+
   /** The request a needs_input view shows: consent > declared question > Claude menu. */
   private sessionRequestView(
     session: SessionRecord,
@@ -32226,18 +33335,13 @@ export class SessionService {
     pendingMenu: ClaudePendingMenu | undefined,
   ): SessionRequestView | undefined {
     if (state !== "needs_input") return undefined;
-    if (stateSource !== "task_status")
+    if (stateSource !== "task_status" && !this.nativePromptOf(session, state, stateSource))
       return session.agent === "claude" && pendingMenu
         ? { kind: "menu", ...pendingMenu }
         : undefined;
-    const challenge = currentConsentChallenge(session);
-    // Only the declaration that requested the consent shows it.
-    const consent = challenge ? readInterfaceConsent(this.config.dataDir, session.id) : null;
+    const consent = this.currentInterfaceConsent(session);
     if (
-      consent &&
-      consent.challenge === challenge &&
-      consent.decision === "pending" &&
-      Date.parse(consent.expiresAt) > Date.now() &&
+      this.isPendingInterfaceConsent(consent) &&
       consent.summary !== undefined &&
       consent.manifestArtifact !== undefined
     )
@@ -32251,6 +33355,7 @@ export class SessionService {
         images: consent.images ?? [],
         imageBytes: requestImageBytes(this.config.dataDir, session, consent.images ?? []),
       };
+    if (stateSource !== "task_status") return undefined;
     const request = taskStatusView(session).request;
     return request && questionRequestView(this.config.dataDir, session, request);
   }
@@ -34903,6 +36008,12 @@ export class SessionService {
       planMode: resolvePlanMode(session),
       restrictWrites: resolveRestrictWrites(session),
       runtimeAlive: classified.runtime.runtimeAlive,
+      ...(!classified.runtime.processAlive &&
+      !classified.runtime.probeUnresponsive &&
+      workspacePresent &&
+      acceptsColdPrompt(session)
+        ? { coldPromptAvailable: true as const }
+        : {}),
       state,
       stateSource,
       ...(request ? { request } : {}),
