@@ -20,6 +20,7 @@ import {
 import { sessionArtifactsDir } from "../../src/session-artifacts.js";
 import { createGcDeps } from "../../src/session-gc.js";
 import { startServer, type StartedServer } from "../../src/server.js";
+import type { SessionSummaryPage } from "../../src/session-summary.js";
 import { AgentModelError, AgentReasoningEffortError } from "../../src/agents/models.js";
 import { AuthProxy } from "../../src/auth-proxy.js";
 import { PrAlertOwnerRequestError } from "../../src/pr-alert-owner.js";
@@ -87,6 +88,129 @@ async function startFixtureServer(
 }
 
 describe("startServer", () => {
+  it("pages scoped session summaries before enrichment and keeps legacy lists and detail", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-server-"));
+    const dataDir = join(root, "data");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const task = ` ${"😀".repeat(160_000)} unique-tail`;
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const seed = (
+      id: string,
+      project: string,
+      status: SessionRecord["status"],
+      retainInList?: true,
+      title = "A".repeat(50_000) + " title-tail",
+      links: NonNullable<SessionRecord["slots"]>["links"] = [],
+    ) =>
+      writeSession(dataDir, {
+        id,
+        project,
+        agent: "codex",
+        prompt: task,
+        originalTaskPrompt: task,
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status,
+        ...(status === "stopped" ? { stopReason: "manual_pause" } : {}),
+        ...(retainInList ? { retainInList } : {}),
+        slots: { title, links },
+      });
+    seed("api-01", "api", "stopped", undefined, undefined, [
+      ...Array.from({ length: 24 }, (_, index) => ({
+        label: `custom-${index}`,
+        url: `https://example.com/${index}`,
+      })),
+      { label: "pr", url: "https://github.com/example/project/pull/7" },
+    ]);
+    seed("api-02", "api", "stopped");
+    seed("api-03", "api", "completed");
+    seed("api-04", "api", "killed");
+    seed("api-05", "api", "killed", true);
+    seed("web-01", "web", "stopped");
+    const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+    const url = `http://127.0.0.1:${port}/sessions`;
+    const readSummary = async (response: Response) => (await response.json()) as SessionSummaryPage;
+    try {
+      const query = `${url}?view=summary&project=api&limit=1&search=unique-tail`;
+      const response = await fetch(query);
+      expect(response.status).toBe(200);
+      const text = await response.clone().text();
+      expect(Buffer.byteLength(text)).toBeLessThan(8192);
+      const first = await readSummary(response);
+      expect(first.sessions).toMatchObject([
+        {
+          id: "api-01",
+          status: "stopped",
+          state: "stopped",
+          taskMatches: true,
+          lifecycle: { instanceId: response.headers.get("x-spur-lifecycle-instance-id") },
+        },
+      ]);
+      const [firstRow] = first.sessions;
+      expect(firstRow).not.toHaveProperty("originalTaskPrompt");
+      expect(firstRow?.slots?.title).toHaveLength(257);
+      expect(firstRow?.slots?.links).toContainEqual({
+        label: "pr",
+        url: "https://github.com/example/project/pull/7",
+      });
+      expect(firstRow?.slots?.links).toHaveLength(24);
+      expect(first.nextCursor).toEqual(expect.any(String));
+      const byTitle = await readSummary(
+        await fetch(`${url}?view=summary&project=api&limit=1&search=title-tail`),
+      );
+      expect(byTitle.sessions[0]?.taskMatches).toBe(true);
+      const next = await readSummary(await fetch(`${query}&cursor=${first.nextCursor}`));
+      expect(next.sessions.map((row) => row.id)).toEqual(["api-02"]);
+      expect(next.nextCursor).toBeNull();
+
+      const states = await readSummary(
+        await fetch(`${url}?view=summary&project=api&project=web&state=stopped`),
+      );
+      expect(states.sessions.map((row) => row.id)).toEqual(["api-01", "api-02", "web-01"]);
+      const history = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(history.sessions.map((row) => row.id)).toEqual(["api-03", "api-05"]);
+
+      const historyCheck = `${url}?view=summary&project=api&checkHistory=1`;
+      const version = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(version).toEqual(expect.any(String));
+      seed("web-02", "web", "completed");
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).toBe(version);
+      seed("api-06", "api", "completed");
+      const completedVersion = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(completedVersion).not.toBe(version);
+      seed("api-06", "api", "completed", undefined, "Updated title");
+      expect((await readSummary(await fetch(historyCheck))).historyRevision).not.toBe(
+        completedVersion,
+      );
+
+      const detail = await (await fetch(`${url}/api-03`)).json();
+      expect(detail).toMatchObject({ prompt: task });
+      const legacy = await (await fetch(`${url}?view=dashboard&includeCompleted=1`)).json();
+      expect(legacy).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "api-03", prompt: task, originalTaskPrompt: task }),
+          expect.objectContaining({ id: "web-01" }),
+        ]),
+      );
+      expect((await fetch(`${query}&cursor=bad`)).status).toBe(400);
+      expect((await fetch(`${url}?view=summary&limit=101`)).status).toBe(400);
+    } finally {
+      await server.stop();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("refuses agent rate-limit clear before mutation and accepts headerless force", async () => {
     const root = await mkdtemp(join(tmpdir(), "spur-rate-limit-clear-server-"));
     const configPath = join(root, "config.yaml");
@@ -3091,7 +3215,10 @@ projects:
           launchCommand: "",
           slots: tracker(url("WEB-FAILED")),
         }),
-        makeSession("demo-prompt", { prompt: `Fix ${url("WEB-PROMPT")}` }),
+        makeSession("demo-prompt", {
+          stopReason: "stale_timeout",
+          prompt: `${"Task context ".repeat(90)}Fix ${url("WEB-PROMPT")}`,
+        }),
         makeSession("demo-label", { slots: { links: [{ label: "docs", url: url("WEB-LABEL") }] } }),
         makeSession("demo-different-urls", {
           slots: {
@@ -3113,6 +3240,11 @@ projects:
         ...ranked.filter(({ key }) => remainingKeys.includes(key) && key !== "WEB-UNLINK"),
         siblingItem,
       ]);
+      const scoped = await fetch(`http://127.0.0.1:${fixture.port}/backlog/available?project=demo`);
+      expect(scoped.status).toBe(200);
+      const scopedItems = (await scoped.json()) as AvailableBacklogItem[];
+      expect(scopedItems.some(({ key }) => key === "WEB-PROMPT")).toBe(false);
+      expect(scopedItems.some(({ key }) => key === "WEB-LABEL")).toBe(true);
       writeWorkspaceState(dataDir, unlink.id, {});
       archiveSessions(dataDir, [legacy]);
       const remaining = [...ranked.filter(({ key }) => remainingKeys.includes(key)), siblingItem];

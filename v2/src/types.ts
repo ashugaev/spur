@@ -1878,6 +1878,8 @@ export interface SpawnSessionRequest {
   configPath?: string;
   preflightBatchId?: string;
   slots?: { links?: SessionLink[] };
+  /** Background spawn only: require this tracker item to be unworked in the selected project. */
+  backlogUrl?: string;
   selfDestruct?: SelfDestructConfig;
   bootstrap?: boolean;
   /** Saved provider account; omitted or null selects the managed Auto pool. */

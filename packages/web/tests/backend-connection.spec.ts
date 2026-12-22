@@ -148,6 +148,11 @@ test.describe("D6e: Backend-connection gate", () => {
         body: JSON.stringify({ error: "Backend unavailable" }),
       });
     });
+    await page.route("/api/sessions/recovery-session", (route) =>
+      state.alive
+        ? route.fulfill({ json: sessions[0] })
+        : route.fulfill({ status: 502, json: { error: "Backend unavailable" } }),
+    );
     await routeRuntimeInfo(page, () => state);
 
     await page.goto("/");

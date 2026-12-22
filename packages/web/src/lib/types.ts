@@ -830,6 +830,10 @@ export interface SpurSessionView {
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   prompt: string;
+  taskMatches?: boolean;
+  taskMatchQuery?: string;
+  bootstrapTask?: boolean;
+  requestNeedsDetail?: boolean;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
   branch: string;
@@ -1200,6 +1204,8 @@ export interface AgentSuggestionsResponse {
 export interface SpurSessionsResponse {
   lifecycleInstanceId: string;
   sessions: SpurSessionView[];
+  nextCursor?: string | null;
+  historyRevision?: string;
   projects?: ProjectInfo[];
   backlog?: AvailableBacklogItem[];
   daemonAlive?: boolean;
@@ -1292,6 +1298,10 @@ export interface DashboardSession {
   reasoningEffort?: ProviderReasoningEffort;
   title: string | null;
   prompt: string;
+  taskMatches?: boolean;
+  taskMatchQuery?: string;
+  bootstrapTask?: boolean;
+  requestNeedsDetail?: boolean;
   originalTaskPrompt: string | null;
   startupAttachmentIds: string[];
   branch: string | null;
@@ -1396,6 +1406,10 @@ export function toDashboardSession(
     ...(session.reasoningEffort !== undefined ? { reasoningEffort: session.reasoningEffort } : {}),
     title: session.slots?.title?.trim() || null,
     prompt: session.prompt,
+    taskMatches: session.taskMatches,
+    taskMatchQuery: session.taskMatchQuery,
+    bootstrapTask: session.bootstrapTask,
+    requestNeedsDetail: session.requestNeedsDetail,
     originalTaskPrompt: session.originalTaskPrompt?.trim() || null,
     startupAttachmentIds: session.startupAttachmentIds ?? [],
     branch: session.branch?.trim() || null,
