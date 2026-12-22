@@ -1463,6 +1463,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "bareSpawnMessage",
       "preflightBatchId",
       "slots",
+      "backlogUrl",
       "selfDestruct",
       "bootstrap",
       "authAccountId",
@@ -1485,6 +1486,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "reuseWorkspaceSessionId",
     "preflightBatchId",
     "claudeAccountId",
+    "backlogUrl",
   ]) {
     durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
   }
@@ -2108,7 +2110,7 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
   return names;
 }
 
-export function listSessions(dataDir: string): SessionRecord[] {
+export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   if (!existsSync(rootDir)) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
@@ -2121,6 +2123,7 @@ export function listSessions(dataDir: string): SessionRecord[] {
   const visitedDirs = new Set<string>();
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    if (projects.length && !projects.includes(entry.name)) continue;
     const projectDir = join(rootDir, entry.name);
     visitedDirs.add(projectDir);
     for (const fileName of listSessionDirJsonNames(projectDir)) {
@@ -2133,9 +2136,11 @@ export function listSessions(dataDir: string): SessionRecord[] {
     }
   }
 
-  pruneStaleSessionFileCacheEntries(rootDir, visited);
-  pruneInvalidSessionLogEntries(rootDir, visited);
-  pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  if (!projects.length) {
+    pruneStaleSessionFileCacheEntries(rootDir, visited);
+    pruneInvalidSessionLogEntries(rootDir, visited);
+    pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  }
 
   sessions.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   return sessions;

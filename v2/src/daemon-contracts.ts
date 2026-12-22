@@ -807,11 +807,35 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           false,
           false,
         ),
-        field("view", '"full"|"dashboard"', "Session detail projection.", false, "full"),
+        field("view", '"full"|"dashboard"|"summary"', "Session detail projection.", false, "full"),
         field("link", "string[]", "Repeatable link label or label=URL; all must match."),
+        field("project", "string[]", "Summary only: repeatable project IDs; any matches."),
+        field("state", "string[]", "Summary only: repeatable classified states; any matches."),
+        field(
+          "scope",
+          '"active"|"history"|"all"',
+          "Summary only: active excludes completed and killed status.",
+        ),
+        field("limit", "integer", "Summary only: maximum row count, 1..100 (default 20)."),
+        field(
+          "checkHistory",
+          '"1"',
+          "Optional history revision on the first active or all summary page.",
+        ),
+        field(
+          "cursor",
+          "string",
+          "Summary only: nextCursor from the preceding page with the same filters.",
+        ),
+        field(
+          "search",
+          "string",
+          "Summary only: annotate task, title, or branch matches, up to 512 characters.",
+        ),
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
-      response: "SessionListView[]; x-spur-lifecycle-instance-id header",
+      response:
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
     },
   ),
   operation(
@@ -913,7 +937,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       extraResponses: cronJobValidation,
     },
   ),
-  operation("list_backlog", "GET", "/backlog/available", "List available backlog work."),
+  operation("list_backlog", "GET", "/backlog/available", "List available backlog work.", {
+    query: [
+      field(
+        "project",
+        "string",
+        "Scope to available work without an active owner in this project.",
+      ),
+    ],
+  }),
   operation("list_models", "GET", "/models", "Discover provider model catalog.", {
     query: [{ ...agent, required: true }],
     examples: [{ query: { agent: "codex" } }],
@@ -1239,7 +1271,14 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/background",
     "Spawn session in background; accepts identity before resource recovery and launch.",
     {
-      body: spawn,
+      body: body("SpawnSessionRequest", [
+        ...spawn.fields,
+        field(
+          "backlogUrl",
+          "string",
+          "Require this project backlog item to be unworked. Must match an initial tracker link. Incompatible with reuseWorkspaceSessionId. An unavailable item returns 409 after any preflight-batch conflict.",
+        ),
+      ]),
       examples: [{ body: { project: "example-project", prompt: "Inspect code", agent: "codex" } }],
       status: 201,
       response:

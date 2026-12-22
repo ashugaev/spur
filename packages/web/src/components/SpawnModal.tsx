@@ -65,6 +65,8 @@ interface ProjectControl {
   value: string;
   onChange: (next: string) => void;
   options: { id: string; label: string }[];
+  disabled?: boolean;
+  placeholder?: string;
 }
 
 export type SpawnModalMode =
@@ -127,6 +129,7 @@ interface SpawnModalProps {
   // Prompt
   prompt: string;
   onPromptChange: (next: string) => void;
+  onPromptClear?: () => void;
   promptRef: RefObject<HTMLTextAreaElement | null>;
   promptPlaceholder: string;
   promptAriaLabel?: string;
@@ -194,10 +197,15 @@ function ModeFields({
           <select
             aria-label="Spawn project"
             className={`flex-1 ${INPUT_CLASS}`}
-            disabled={mode.project.options.length === 0}
+            disabled={mode.project.disabled || mode.project.options.length === 0}
             onChange={(event) => mode.project.onChange(event.target.value)}
             value={mode.project.value}
           >
+            {mode.project.placeholder ? (
+              <option disabled value="">
+                {mode.project.placeholder}
+              </option>
+            ) : null}
             {mode.project.options.map((project) => (
               <option key={project.id} value={project.id}>
                 {project.label}
@@ -381,6 +389,7 @@ export function SpawnModal({
   agentAriaLabel,
   prompt,
   onPromptChange,
+  onPromptClear,
   promptRef,
   promptPlaceholder,
   promptAriaLabel,
@@ -451,6 +460,7 @@ export function SpawnModal({
             clearLabel={clearLabel}
             onAddFiles={onAddFiles}
             onChange={onPromptChange}
+            onClear={onPromptClear}
             onRemoveAttachment={onRemoveAttachment}
             placeholder={voicePlaceholder(promptPlaceholder, voice)}
             textareaRef={promptRef}

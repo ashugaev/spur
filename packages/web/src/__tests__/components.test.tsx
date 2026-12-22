@@ -19,10 +19,11 @@ import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
-import { SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
+import { readSpawnDraft, SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
 import { spurRequestJson } from "@/lib/spur-daemon";
 import type * as versionSwitchContextModule from "@/lib/version-switch-context";
 import type { VersionSwitchPhase } from "@/lib/version-switch-context";
+import { dashboardReadResponse } from "./fixtures/dashboard-responses";
 
 vi.mock("@/lib/spur-daemon", () => ({
   spurRequestJson: vi.fn(),
@@ -285,7 +286,13 @@ describe("Dashboard", () => {
     expect(screen.getByRole("link", { name: /WEB-17/ })).toBeInTheDocument();
   });
 
-  it("spawns from the prefilled backlog modal with the tracker link in slots.links", async () => {
+  it.each([
+    ["keeps the guard and tracker link when editing a direct Take prompt", "available"],
+    ["keeps a refused Take draft until the ordinary Spawn Clear action detaches it", "removed"],
+    ["keeps the Take project locked until Clear enables ordinary project selection", "project"],
+    ["preserves a lost-response Take batch through prompt corrections until Clear", "retry"],
+    ["reopens an unsubmitted Take in its original project without a saved batch", "unsubmitted"],
+  ] as const)("%s", async (_name, result) => {
     const backlogItem = {
       provider: "jira",
       projectId: "api",
@@ -297,31 +304,87 @@ describe("Dashboard", () => {
       fetchedAt: "2026-06-16T12:00:00.000Z",
       position: 0,
     };
-    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+    let available = true;
+    let submissions = 0;
+    let batchSequence = 0;
+    let holdPreview = false;
+    let resolveStalePreview: ((response: Response) => void) | undefined;
+    const originalPrompt = `Work on WEB-17: Fix checkout\n\n${backlogItem.url}`;
+    const replacementPrompt = "Start an unrelated task";
+    const takePrompt = "Fix chekout";
+    const correctedTakePrompt = "Fix checkout";
+    const committed = {
+      error: "Session api-backlog-1 was already created",
+      code: "spawn_committed",
+      sessionId: "api-backlog-1",
+    };
+    const committedTakeMessage = /Session api-backlog-1 was already created from this Take/;
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
+      if (url === "/api/projects")
+        return Response.json([
+          ...sessionsPayload().projects,
+          { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+        ]);
+      if (url === "/api/backlog?project=api") return Response.json(available ? [backlogItem] : []);
+      if (url === "/api/backlog?project=web") return Response.json([]);
       if (url.startsWith("/api/models"))
         return new Response(JSON.stringify({ models: [{ id: "opus", label: "Opus" }] }));
       if (url.startsWith("/api/projects/") && url.includes("/spawn-defaults"))
-        return new Response(JSON.stringify({ model: null, worktree: true }));
+        return Response.json({ model: null, worktree: result !== "unsubmitted" });
       if (url.endsWith("/preflight-batches"))
-        return new Response(JSON.stringify({ preflightBatchId: "test-batch" }));
-      if (url === "/api/preflight")
-        return new Response(JSON.stringify({ branch: null }), { status: 200 });
+        return Response.json({ preflightBatchId: `test-batch-${++batchSequence}` });
+      if (url === "/api/preflight") {
+        if (result === "retry" && submissions > 0 && batchSequence === 1)
+          return Response.json(committed, { status: 409 });
+        if (holdPreview) {
+          return new Promise<Response>((resolve) => {
+            resolveStalePreview = resolve;
+          });
+        }
+        return Response.json({ branch: null });
+      }
       if (url === "/api/spawn") {
+        submissions++;
         expect(init?.method).toBe("POST");
+        const detached =
+          (submissions === 2 && (result === "removed" || result === "project")) ||
+          (submissions === 4 && result === "retry");
+        let expectedPrompt = originalPrompt;
+        if (result === "available" || (detached && result !== "project")) {
+          expectedPrompt = replacementPrompt;
+        } else if (result === "retry") {
+          expectedPrompt = submissions === 1 ? takePrompt : correctedTakePrompt;
+        }
         expect(JSON.parse(String(init?.body))).toEqual({
-          projectId: "api",
-          prompt: "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
+          projectId: detached && result === "project" ? "web" : "api",
+          prompt: expectedPrompt,
           agent: "claude",
           model: "opus",
-          overrides: { worktree: true },
-          preflightBatchId: "test-batch",
-          slots: { links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }] },
+          overrides: { worktree: result !== "unsubmitted" },
+          preflightBatchId: detached ? "test-batch-2" : "test-batch-1",
+          ...(!detached && {
+            slots: { links: [{ label: "tracker", url: backlogItem.url }] },
+            backlogUrl: backlogItem.url,
+          }),
         });
+        if ((result === "removed" || result === "project") && !detached) {
+          return Response.json(
+            {
+              error:
+                "Backlog item is no longer available. Close this form and choose another item.",
+            },
+            { status: 409 },
+          );
+        }
+        if (result === "retry" && !detached) {
+          if (submissions === 1) throw new Error("Response lost");
+          return Response.json(committed, { status: 409 });
+        }
         return new Response(
           JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-backlog-1" }),
           { status: 201 },
@@ -331,34 +394,309 @@ describe("Dashboard", () => {
     });
 
     window.history.replaceState(null, "", "/?project=api");
-    render(<Dashboard />);
+    const client = createTestQueryClient();
+    rtlRender(
+      <QueryClientProvider client={client}>
+        <Dashboard />
+      </QueryClientProvider>,
+    );
 
     await expandBacklog();
 
     fireEvent.click(screen.getByRole("button", { name: "Take task" }));
 
     await waitFor(() => {
-      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
-        "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
-      );
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
     });
+    expect(screen.getByRole("combobox", { name: "Spawn project" })).toBeDisabled();
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
     });
+    if (result === "retry") {
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: takePrompt },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+      expect(await screen.findByText("Response lost")).toBeVisible();
+    }
+    if (result !== "available" && result !== "unsubmitted") {
+      available = false;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["dashboard-backlog", "api"] });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Take task" })).not.toBeInTheDocument(),
+      );
+    }
+    if (result === "retry" || result === "unsubmitted") {
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      if (result === "unsubmitted") {
+        expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain(
+          '"preflightBatchId":null',
+        );
+      }
+      selectProjectFilter("Web");
+      fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      if (result === "retry") {
+        expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(takePrompt);
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: correctedTakePrompt },
+        });
+        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+      }
+    }
+    if (result === "available") {
+      fireEvent.click(screen.getByRole("button", { name: "Clear spawn prompt" }));
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: replacementPrompt },
+      });
+    }
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
 
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/api/spawn",
-        expect.objectContaining({
-          method: "POST",
-          body: expect.stringContaining(
-            '"slots":{"links":[{"label":"tracker","url":"https://jira.example.com/browse/WEB-17"}]}}',
-          ),
-        }),
+    if (result !== "available" && result !== "unsubmitted") {
+      const message =
+        result === "retry"
+          ? committedTakeMessage
+          : "Backlog item is no longer available. Close this form and choose another item.";
+      expect(await screen.findByText(message)).toBeVisible();
+      await waitFor(() => expect(submissions).toBe(result === "retry" ? 2 : 1));
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
+        result === "retry" ? correctedTakePrompt : originalPrompt,
       );
+      if (result === "retry") {
+        fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+        await waitFor(() => expect(submissions).toBe(3));
+        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+        expect(batchSequence).toBe(1);
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        holdPreview = result === "removed";
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      }
+
+      if (result === "project") {
+        const projectSelect = screen.getByRole("combobox", { name: "Spawn project" });
+        expect(projectSelect).toBeDisabled();
+        fireEvent.change(projectSelect, { target: { value: "web" } });
+        expect(projectSelect).toHaveValue("api");
+        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        expect(projectSelect).toBeEnabled();
+        fireEvent.change(projectSelect, { target: { value: "web" } });
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: originalPrompt },
+        });
+      } else {
+        if (holdPreview)
+          await waitFor(() => expect(resolveStalePreview).toBeDefined(), { timeout: 3_000 });
+        // Typing can empty the prompt while retaining the Take. Clear still offers detachment.
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: "" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveFocus();
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: replacementPrompt },
+        });
+        holdPreview = false;
+        await act(async () => {
+          resolveStalePreview?.(
+            Response.json({ branch: null, preflightBatchId: "obsolete-batch" }),
+          );
+        });
+        // Persist the detached draft even when closed before the next submit.
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      }
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+    }
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+    );
+    expect(submissions).toBe(
+      result === "retry" ? 4 : result === "available" || result === "unsubmitted" ? 1 : 2,
+    );
+  });
+
+  it.each([
+    ["requires a project before submitting an unscoped v3 Take draft", "legacy"],
+    ["leaves an unscoped v4 Take draft only after explicit Clear", "clear"],
+    ["retains the saved Take batch until its project returns", "return"],
+    ["keeps the original Take when another project is attempted during a catalog gap", "alternate"],
+    ["waits for the project catalog before restoring a scoped Take batch", "cold"],
+  ] as const)("%s", async (_name, scenario) => {
+    const url = "https://jira.example.com/browse/WEB-17";
+    const prompt = "Edited task with no tracker URL in its text";
+    const scoped = scenario === "return" || scenario === "alternate" || scenario === "cold";
+    const api = sessionsPayload().projects[0];
+    const web = { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" };
+    let projects = scoped ? [web] : [api, web];
+    const submissions: unknown[] = [];
+    let resolveCatalog: ((response: Response) => void) | undefined;
+    const coldCatalog = new Promise<Response>((resolve) => {
+      resolveCatalog = resolve;
     });
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const path = typeof input === "string" ? input : input.url;
+      if (path === "/api/projects")
+        return scenario === "cold" ? coldCatalog : Response.json(projects);
+      if (path === "/api/runtime/resources" || path === "/api/runtime/voice")
+        return Response.json({ available: false });
+      if (path.startsWith("/api/models"))
+        return Response.json({ models: [{ id: "opus", label: "Opus" }] });
+      if (path.includes("/spawn-defaults")) return Response.json({ model: null, worktree: false });
+      if (path.endsWith("/preflight-batches"))
+        return Response.json({ preflightBatchId: "new-batch" });
+      if (path === "/api/spawn") {
+        submissions.push(JSON.parse(String(init?.body)) as unknown);
+        if (scenario === "clear")
+          return Response.json(sessionsPayload().sessions[0], { status: 201 });
+        return Response.json({ error: "Tracker item unavailable" }, { status: 409 });
+      }
+      if (scenario === "cold") {
+        const { lifecycleInstanceId, sessions } = sessionsPayload();
+        return Response.json({ lifecycleInstanceId, sessions, backlog: [] });
+      }
+      return Response.json({ ...sessionsPayload(), projects, backlog: [] });
+    });
+    window.localStorage.setItem(
+      SPAWN_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        version: scoped ? 5 : scenario === "legacy" ? 3 : 4,
+        savedAt: Date.now(),
+        prompt,
+        agent: "claude",
+        model: null,
+        reasoningIntent: { kind: "default-new" },
+        branch: "",
+        branchIsExplicit: false,
+        workspaceMode: "shared",
+        workspaceModeConfirmedFor: scenario === "cold" ? "api" : null,
+        defaultBranch: "",
+        planMode: false,
+        selfDestruct: false,
+        selfDestructConditions: "",
+        steps: [],
+        trackerUrl: url,
+        sessionMode: null,
+        ...(scoped
+          ? {
+              trackerProjectId: "api",
+              preflightBatchId: "saved-batch",
+              preflightBatchProjectId: "api",
+            }
+          : scenario === "clear"
+            ? { preflightBatchId: null, preflightBatchProjectId: null }
+            : {}),
+      }),
+    );
+    window.history.replaceState(null, "", "/?project=web");
+    const client = createTestQueryClient();
+    rtlRender(
+      <QueryClientProvider client={client}>
+        <Dashboard />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Spawn Session" }));
+    const select = screen.getByRole("combobox", { name: "Spawn project" });
+    if (scenario !== "cold") await screen.findByRole("option", { name: "Web" });
+    expect(select).toHaveValue("");
+    expect(
+      screen.getByRole("option", {
+        name: scoped
+          ? `api (${scenario === "cold" ? "checking" : "unavailable"})`
+          : "Select a project",
+      }),
+    ).toBeDisabled();
+    if (scoped) expect(select).toBeDisabled();
+    expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(prompt);
+    expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+      key: "Enter",
+      metaKey: true,
+    });
+    expect(submissions).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/preflight", expect.anything());
+    expect(
+      fetchMock.mock.calls.map(([input]) => (typeof input === "string" ? input : input.url)),
+    ).not.toEqual(expect.arrayContaining([expect.stringContaining("/spawn-defaults")]));
+
+    if (scenario === "alternate") {
+      fireEvent.change(select, { target: { value: "web" } });
+      expect(select).toHaveValue("");
+      expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(readSpawnDraft()).toMatchObject({
+      trackerUrl: url,
+      trackerProjectId: scoped ? "api" : null,
+      preflightBatchId: scoped ? "saved-batch" : null,
+    });
+    if (scenario === "legacy") {
+      selectProjectFilter("API");
+      // A closed draft must not acquire the filtered project through debounced preflight.
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 550)));
+      expect(readSpawnDraft()).toMatchObject({ trackerProjectId: null, preflightBatchId: null });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("");
+
+    if (scenario === "clear") {
+      fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: "Independent work" },
+      });
+    } else if (scenario === "return" || scenario === "alternate") {
+      projects = [api, web];
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["dashboard-projects"] });
+      });
+    } else if (scenario === "cold") {
+      await act(async () => {
+        resolveCatalog?.(Response.json([api, web]));
+      });
+    } else {
+      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
+        target: { value: "api" },
+      });
+    }
+    if (scenario !== "clear") {
+      const confirmed = screen.getByRole("combobox", { name: "Spawn project" });
+      await waitFor(() => expect(confirmed).toHaveValue("api"));
+      expect(confirmed).toBeDisabled();
+      if (scenario === "alternate" || scenario === "legacy") {
+        fireEvent.change(confirmed, { target: { value: "web" } });
+        expect(confirmed).toHaveValue("api");
+      }
+    }
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("Opus");
+      expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+    await waitFor(() => expect(submissions).toHaveLength(1));
+    expect(submissions[0]).toMatchObject({
+      projectId: scenario === "clear" ? "web" : "api",
+      prompt: scenario === "clear" ? "Independent work" : prompt,
+      preflightBatchId: scoped ? "saved-batch" : "new-batch",
+    });
+    if (scenario === "clear") {
+      expect(submissions[0]).not.toHaveProperty("backlogUrl");
+      expect(submissions[0]).not.toHaveProperty("slots");
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+      );
+    } else {
+      expect(submissions[0]).toMatchObject({
+        backlogUrl: url,
+        slots: { links: [{ label: "tracker", url }] },
+      });
+      expect(await screen.findByText("Tracker item unavailable")).toBeVisible();
+    }
   });
 
   it("restores edits for the same backlog item and seeds a different item", async () => {
@@ -777,9 +1115,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsPayload());
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -790,7 +1127,11 @@ describe("Dashboard", () => {
     });
 
     expect(screen.getByTestId("project-filter-chevron")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/api/sessions", expect.any(Object));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/sessions?limit=100&project=api",
+      expect.objectContaining({ headers: { "x-spur-session-summary": "1" } }),
+    );
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/sessions", expect.any(Object));
   });
 
   it("preserves the explicit project filter in session links", async () => {
@@ -802,9 +1143,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsPayload());
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -814,36 +1154,34 @@ describe("Dashboard", () => {
     expect(sessionLink).toHaveAttribute("href", "/sessions/api-a1?project=api");
   });
 
-  it("switches project filters without refetching sessions", async () => {
+  it("requests the selected project's sessions when switching filters", async () => {
+    const firstSession = sessionsPayload().sessions[0];
+    const sessionsData = {
+      projects: [
+        { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+        { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+      ],
+      lifecycleInstanceId: "test-instance",
+      sessions: [
+        firstSession,
+        {
+          ...firstSession,
+          id: "web-a1",
+          project: "web",
+          prompt: "Ship web",
+          tmuxSession: "web-a1",
+          worktreePath: "/tmp/web-a1",
+        },
+      ],
+    };
     const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-              { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [
-              sessionsPayload().sessions[0],
-              {
-                ...sessionsPayload().sessions[0],
-                id: "web-a1",
-                project: "web",
-                prompt: "Ship web",
-                tmuxSession: "web-a1",
-                worktreePath: "/tmp/web-a1",
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -859,10 +1197,11 @@ describe("Dashboard", () => {
       expect(screen.getByRole("link", { name: "Ship web" })).toBeInTheDocument();
     });
 
-    const sessionFetchCalls = fetchMock.mock.calls.filter(
-      ([input]) => (typeof input === "string" ? input : input.url) === "/api/sessions",
-    );
-    expect(sessionFetchCalls).toHaveLength(1);
+    expect(screen.queryByRole("link", { name: "Fix auth" })).not.toBeInTheDocument();
+    const sessionFetchUrls = fetchMock.mock.calls
+      .map(([input]) => (input instanceof Request ? input.url : input.toString()))
+      .filter((url) => url === "/api/sessions" || url.startsWith("/api/sessions?"));
+    expect(sessionFetchUrls).toEqual(["/api/sessions", "/api/sessions?limit=100&project=web"]);
   });
 
   it("collapses the Stopped category by default on mobile until expanded", async () => {
@@ -962,6 +1301,19 @@ describe("Dashboard", () => {
 
   it("resets search and project filters from the empty state action", async () => {
     window.history.replaceState(null, "", "/?project=api");
+    const fixture = {
+      ...sessionsPayload(),
+      sessions: [
+        {
+          ...sessionsPayload().sessions[0],
+          id: "web-a1",
+          project: "web",
+          prompt: "Ship web",
+          tmuxSession: "web-a1",
+          worktreePath: "/tmp/web-a1",
+        },
+      ],
+    };
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -969,26 +1321,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [
-              {
-                ...sessionsPayload().sessions[0],
-                id: "web-a1",
-                project: "web",
-                prompt: "Ship web",
-                tmuxSession: "web-a1",
-                worktreePath: "/tmp/web-a1",
-              },
-            ],
-          }),
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, fixture);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -1362,7 +1696,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2302,7 +2638,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2337,7 +2675,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -3077,7 +3417,7 @@ describe("Dashboard", () => {
     expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
   });
 
-  it("keeps a matching project filter and URL unchanged while showing the new placeholder", async () => {
+  it.each([false, true])("keeps project on spawn (list held: %s)", async (holdSessionRead) => {
     window.history.replaceState(null, "", "/?project=api");
     const sessionsData = {
       projects: [
@@ -3098,6 +3438,7 @@ describe("Dashboard", () => {
       tmuxSession: "api-spawn-1",
       worktreePath: "/tmp/worktrees/api-spawn-1",
     };
+    const heldReads: AbortSignal[] = [];
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -3116,16 +3457,19 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsData), { status: 200 });
+      if (holdSessionRead && url.startsWith("/api/sessions?")) {
+        if (init?.signal) heldReads.push(init.signal);
+        return new Promise<Response>(() => {});
       }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url} ${JSON.stringify(init)}`);
     });
 
     render(<Dashboard />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Spawn Session" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Project filter: API" })).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
@@ -3144,6 +3488,10 @@ describe("Dashboard", () => {
 
     expect(projectFilterButton()).toHaveTextContent("API");
     expect(window.location.search).toBe("?project=api");
+    if (holdSessionRead) {
+      expect(heldReads[0]?.aborted).toBe(true);
+      expect(heldReads).toHaveLength(2);
+    }
   });
 
   it("keeps a mismatched project filter and URL unchanged without showing the new placeholder", async () => {
@@ -3187,9 +3535,8 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsData), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url} ${JSON.stringify(init)}`);
     });
 
