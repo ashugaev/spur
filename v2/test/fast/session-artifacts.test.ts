@@ -1,6 +1,6 @@
 import type * as fs from "node:fs";
 import { type Mode, type PathLike, existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -568,6 +568,24 @@ describe("deleteSessionArtifactById", () => {
 
     expect(deleteSessionArtifactById(dataDir, sessionId, "agent-history-link.jsonl")).toBe(false);
     expect(existsSync(join(dataDir, "secret.txt"))).toBe(true);
+  });
+
+  it("does not roll back a staged name replaced with an earlier artifact", async () => {
+    const dataDir = await newDataDir();
+    const sessionId = "api-rollback";
+    const dir = sessionArtifactsDir(dataDir, sessionId);
+    await mkdir(dir, { recursive: true });
+    const staged = join(dir, "staged.txt");
+    const prior = join(dir, "prior.txt");
+    await writeFile(staged, "new");
+    const identity = await stat(staged);
+    await writeFile(prior, "old");
+    await rename(staged, join(dir, "moved.txt"));
+    await symlink(prior, staged);
+    expect(deleteSessionArtifactById(dataDir, sessionId, "staged.txt", identity)).toBe(false);
+    expect(await readFile(prior, "utf8")).toBe("old");
+    expect(await readFile(staged, "utf8")).toBe("old");
+    expect(deleteSessionArtifactById(dataDir, sessionId, "moved.txt", identity)).toBe(true);
   });
 });
 

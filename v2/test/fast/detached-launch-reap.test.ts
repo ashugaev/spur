@@ -80,6 +80,50 @@ describe.runIf(process.platform === "linux")(
       expect(await isPidAlive(otherInstance.pid as number)).toBe(true);
     });
 
+    it("with agentLaunchId kills launcher and its child of that launch, spares another launch", async () => {
+      const sessionId = `spur-${rand()}`;
+      const toolDir = `/tmp/${rand()}/session-tools/${sessionId}`;
+      const launch = rand();
+      const markers = (id: string) => ({
+        SPUR_SESSION: sessionId,
+        SPUR_SESSION_TOOL_DIR: toolDir,
+        SPUR_AGENT_LAUNCH_ID: id,
+      });
+      // Launcher spawns a child that inherits the markers and prints its pid.
+      const launcher = spawn(
+        process.execPath,
+        [
+          "-e",
+          "const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});console.log(c.pid);setInterval(()=>{},1000)",
+        ],
+        {
+          detached: true,
+          stdio: ["ignore", "pipe", "ignore"],
+          env: { PATH: process.env["PATH"] ?? "", ...markers(launch) },
+        },
+      );
+      launcher.unref();
+      spawned.push(launcher);
+      const childPid = await new Promise<number>((resolve, reject) => {
+        launcher.stdout?.once("data", (chunk: Buffer) => resolve(Number(chunk.toString().trim())));
+        launcher.once("error", reject);
+      });
+      spawned.push({ pid: childPid } as ChildProcess);
+      const otherLaunch = spawnDetached(markers(rand()));
+      spawned.push(otherLaunch);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      const outcome = await terminateDetachedSessionProcesses(
+        { sessionId, sessionToolDir: toolDir, tmuxServerPid: null, agentLaunchId: launch },
+        { hupGraceMs: 2_000, termGraceMs: 2_000, killGraceMs: 2_000 },
+      );
+
+      expect(outcome).toEqual({ status: "clear", matched: 2 });
+      expect(await waitDead(launcher.pid as number)).toBe(true);
+      expect(await waitDead(childPid)).toBe(true);
+      expect(await isPidAlive(otherLaunch.pid as number)).toBe(true);
+    });
+
     it("lists owners under this tool dir root", async () => {
       const sessionId = `spur-${rand()}`;
       const root = `/tmp/${rand()}/session-tools`;
