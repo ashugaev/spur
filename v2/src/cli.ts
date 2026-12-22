@@ -437,6 +437,9 @@ function renderSessionMemoryRecord(record: SessionMemoryRecord): string {
 }
 
 function submitHoldLine(session: SessionView): string | undefined {
+  if (session.submitInputUnknown) {
+    return "Final-answer input is unconfirmed. Inspect the session for its delivery state.";
+  }
   const heldAt = session.submitUnconfirmedAt;
   if (!heldAt) {
     return undefined;
@@ -4213,12 +4216,13 @@ export function createProgram(cliEntrypoint: string): Command {
                     ? `Sent message to ${session.id}; the agent has not confirmed it yet.`
                     : `Delivered message to ${session.id}.`;
           const failed = session.submitFailedMessage;
+          const failureAdvice = session.submitInputUnknown
+            ? ""
+            : " Retry or dismiss it in the web view.";
           return [
             line,
             submitHoldLine(session),
-            failed
-              ? `Agent did not confirm: "${failed.message}". Retry or dismiss it in the web view.`
-              : undefined,
+            failed ? `Agent did not confirm: "${failed.message}".${failureAdvice}` : undefined,
           ]
             .filter((part) => part !== undefined)
             .join("\n");

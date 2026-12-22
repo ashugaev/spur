@@ -1015,6 +1015,33 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
   }));
 }
 
+function normalizeSubmitInputReceipt(
+  value: unknown,
+  finalAnswers: SessionRecord["finalQuestionAnswers"],
+  queue: SessionRecord["queuedMessages"],
+  holdAt: string | undefined,
+): SessionRecord["submitInputReceipt"] {
+  if (value === undefined) return undefined;
+  if (
+    !isRecord(value) ||
+    typeof value.at !== "string" ||
+    !Number.isFinite(Date.parse(value.at)) ||
+    value.at !== holdAt
+  )
+    return null;
+  const matches = (finalAnswers ?? []).filter(
+    (entry) => entry.requestId === value.requestId && entry.revision === value.revision,
+  );
+  const binding = matches[0];
+  if (
+    !binding ||
+    matches.length !== 1 ||
+    queue?.messages.filter((message) => message === binding.message).length !== 1
+  )
+    return null;
+  return { requestId: binding.requestId, revision: binding.revision, at: value.at };
+}
+
 // A malformed ackBaseline drops alone: the marker then re-queues on restart,
 // the same as an unconfirmed ack.
 function normalizeQueuedMessageTyped(
@@ -1710,6 +1737,15 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const submitUnconfirmedAt =
     normalizedSession.submitUnconfirmedAt ??
     (typeof legacyUnconfirmed === "string" ? legacyUnconfirmed : undefined);
+  const queuedMessages = normalizedSession.queuedMessages
+    ? normalizeQueuedMessagesState(normalizedSession.queuedMessages)
+    : undefined;
+  const submitInputReceipt = normalizeSubmitInputReceipt(
+    normalizedSession.submitInputReceipt,
+    finalQuestionAnswers,
+    queuedMessages,
+    submitUnconfirmedAt,
+  );
   const workspaceId = workspaceIdOf(normalizedSession);
   const rawPrAlertTransfer: unknown = normalizedSession.prAlertTransfer;
   let prAlertTransfer: SessionRecord["prAlertTransfer"];
@@ -1836,10 +1872,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.pipeline
       ? { pipeline: normalizePipelineState(normalizedSession.pipeline) }
       : {}),
-    ...(normalizedSession.queuedMessages
-      ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
-      : {}),
+    ...(queuedMessages ? { queuedMessages } : {}),
     ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
+    ...(submitInputReceipt !== undefined ? { submitInputReceipt } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
       ? { submitRequeuedMessage: normalizedSession.submitRequeuedMessage }

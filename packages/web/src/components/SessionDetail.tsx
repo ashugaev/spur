@@ -2701,10 +2701,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     session?.status === "spawning" ||
     session?.lifecyclePending === "restore" ||
     session?.lifecyclePending === "reopen";
-  // The daemon refuses every immediate send (409) while the last prompt is
-  // unconfirmed; Queue stays, and PendingLaunchBanner submits the prompt.
-  const launchPending = Boolean(session?.submitUnconfirmedAt);
-  const sendNowBlocked = sessionStarting || launchPending;
+  // The daemon holds immediate input while the last prompt is unconfirmed.
+  const inputUnknown = session?.submitInputUnknown === true;
+  const inputHeld = inputUnknown || Boolean(session?.submitUnconfirmedAt);
+  const sendNowBlocked = sessionStarting || inputHeld;
   const hasSession = Boolean(session);
   const faviconLinkRef = useRef<HTMLLinkElement | null>(null);
 
@@ -3449,9 +3449,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       })}
                     </ol>
                   ) : null}
-                  {session.queuedMessages.awaitingPrompt ? (
+                  {inputUnknown || session.queuedMessages.awaitingPrompt ? (
                     <p className="mt-2 text-[var(--color-text-secondary)]">
-                      Awaiting agent prompt — queued messages will send automatically.
+                      {inputUnknown
+                        ? "Queued delivery is paused while the last input is unconfirmed."
+                        : "Awaiting agent prompt — queued messages will send automatically."}
                     </p>
                   ) : null}
                   {(session.queuedMessages.pipelineMessages?.length ?? 0) > 0 ? (
@@ -3502,14 +3504,19 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </h2>
                 {canSendMessage(session) && !tokenBudgetBlocked ? (
                   <div className="space-y-2">
-                    {launchPending ? (
-                      <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
+                    {inputHeld ? (
+                      <PendingLaunchBanner
+                        sessionId={sessionId}
+                        onSubmitted={loadSession}
+                        inputUnknown={inputUnknown}
+                      />
                     ) : null}
                     {session.submitFailedMessage ? (
                       <SubmitFailedBanner
                         sessionId={sessionId}
                         message={session.submitFailedMessage.message}
                         onResolved={loadSession}
+                        inputUnknown={inputUnknown}
                       />
                     ) : null}
                     <FileAttachmentTextarea

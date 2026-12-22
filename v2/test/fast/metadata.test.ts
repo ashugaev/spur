@@ -318,6 +318,34 @@ describe("final question answer metadata", () => {
     expect(readSession(dataDir, session.id)?.finalQuestionAnswers).toBeNull();
   });
 
+  it.each(["exact", "wrong-binding", "missing-hold", "missing-queue", "invalid"] as const)(
+    "retains bound input custody evidence through disk normalization: %s",
+    async (state) => {
+      const dataDir = await newDataDir();
+      const { session, binding } = fixture(dataDir);
+      const at = session.updatedAt;
+      const receipt = { requestId: binding.requestId, revision: binding.revision, at };
+      writeRawSession(dataDir, session.id, {
+        ...session,
+        finalQuestionAnswers: [binding],
+        ...(state !== "missing-queue"
+          ? { queuedMessages: { messages: [binding.message], awaitingPrompt: true } }
+          : {}),
+        ...(state !== "missing-hold" ? { submitUnconfirmedAt: at } : {}),
+        submitInputReceipt:
+          state === "invalid"
+            ? []
+            : { ...receipt, revision: state === "wrong-binding" ? 0 : receipt.revision },
+      });
+      const stored = readSession(dataDir, session.id);
+      if (!stored) throw new Error("missing fixture session");
+      const expected = state === "exact" ? receipt : null;
+      expect(stored.submitInputReceipt).toEqual(expected);
+      writeSession(dataDir, stored);
+      expect(readSession(dataDir, session.id)?.submitInputReceipt).toEqual(expected);
+    },
+  );
+
   it("rejects duplicate content keys and malformed owner generations without dropping queued text", async () => {
     const dataDir = await newDataDir();
     const { session, binding } = fixture(dataDir);

@@ -25,10 +25,13 @@ import {
   resumeAgentSubmitAckBindingMock,
   retireTelegramRequestChoicesMock,
   runningSession,
+  sendInterruptKeysToTmuxMock,
   sendMenuSelectionKeysMock,
   sendMessageToTmuxMock,
+  sendSubmitKeyToTmuxMock,
   sendTelegramReplyMock,
   writeInterfaceConsentMock,
+  writeSessionMock,
   writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -40,6 +43,7 @@ import type { SessionAttentionEvent } from "../../src/session-request.js";
 import type { TelegramPhoto } from "../../src/telegram-source-state.js";
 import type { SessionRecord, SessionView } from "../../src/types.js";
 import type { SessionLifecycleRegister } from "../../src/session-lifecycle.js";
+import type { sendMessageToTmux } from "../../src/runtime-tmux.js";
 
 const CODEX_DIALOG = [
   'Allow the docs MCP server to run tool "search"?',
@@ -164,9 +168,22 @@ function noticeImages(call = 0): string[] {
 
 describe("SessionService requests", () => {
   let testAccounts: TestAccount[] = [];
+  const sendMessageInputMock = vi.fn<(message: string) => Promise<void>>();
   beforeEach(async () => {
     testAccounts = [];
     await resetSessionServiceHarness(() => testAccounts);
+    sendMessageInputMock.mockReset().mockResolvedValue(undefined);
+    sendMessageToTmuxMock.mockImplementation(
+      async (
+        _session: string,
+        message: string,
+        options?: Parameters<typeof sendMessageToTmux>[2],
+      ) => {
+        const write = () => sendMessageInputMock(message);
+        if (options?.writeMessageInput) await options.writeMessageInput(write);
+        else await write();
+      },
+    );
     mockClaudeJsonlState("waiting");
   });
   afterEach(async () => {
@@ -443,7 +460,7 @@ describe("SessionService requests", () => {
       const listed = async () => (await service.list({ view: "dashboard" })).map((row) => row.id);
       expect(await listed()).toEqual(["api-1"]);
       const duringDelivery: string[][] = [];
-      sendMessageToTmuxMock.mockImplementationOnce(async () => {
+      sendMessageInputMock.mockImplementationOnce(async () => {
         duringDelivery.push(await listed());
       });
       await service.answerRequest("api-1", {
@@ -517,9 +534,15 @@ describe("SessionService requests", () => {
         ): Promise<SessionRecord | null>;
         completeAgentMessage(...args: unknown[]): Promise<unknown>;
         recoverTypedQueuedMessage(id: string): Promise<void>;
+        settleSubmitHold(
+          session: SessionRecord,
+          state: "waiting",
+          activity: Date,
+        ): Promise<SessionRecord>;
         paneGenerationMatches(...args: unknown[]): Promise<boolean>;
         relaunchSessionInPlace(...args: unknown[]): Promise<unknown>;
         writeRecoverySession(session: SessionRecord): SessionRecord;
+        runDashboardCacheTick(): Promise<void>;
         lifecycle: SessionLifecycleRegister;
       };
       holdFinalAnswerDelivery(service);
@@ -598,6 +621,289 @@ describe("SessionService requests", () => {
         } finally {
           restarted.dispose();
         }
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("bound final input custody prevents replay after a partial native write and restart", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const originalBinding = structuredClone(f.current().finalQuestionAnswers);
+        await f.internals.runDashboardCacheTick();
+        const dashboard = async () => (await f.service.list({ view: "dashboard" }))[0];
+        expect(await dashboard()).toBeDefined();
+        expect(await dashboard()).not.toHaveProperty("submitInputUnknown");
+        const beforeSetup = structuredClone(f.current());
+        sendMessageToTmuxMock.mockRejectedValueOnce(new Error("load-buffer setup failed"));
+        await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+          "load-buffer setup failed",
+        );
+        expect(sendMessageInputMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(beforeSetup);
+
+        sendMessageInputMock.mockImplementationOnce(async () => {
+          expect(f.current()).toMatchObject({
+            submitInputReceipt: {
+              requestId: f.requestId,
+              revision: originalBinding?.[0]?.revision,
+              at: f.current().submitUnconfirmedAt,
+            },
+            queuedMessages: { messages: [bundle] },
+            finalQuestionAnswers: originalBinding,
+          });
+          expect(f.current().queuedMessageTyped).toBeUndefined();
+          throw new Error("native input may have started");
+        });
+        await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+          "native input may have started",
+        );
+        expect(sendMessageInputMock).toHaveBeenCalledExactlyOnceWith(bundle);
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(f.current().finalQuestionAnswers).toEqual(originalBinding);
+        const restarted = await createService();
+        try {
+          const recovery = restarted as unknown as {
+            recoverTypedQueuedMessage(id: string): Promise<void>;
+            tryDeliverQueuedMessage(id: string): Promise<boolean>;
+          };
+          await recovery.recoverTypedQueuedMessage("api-1");
+          expect(await recovery.tryDeliverQueuedMessage("api-1")).toBe(false);
+          await expect(restarted.flushQueuedMessage("api-1", bundle)).rejects.toThrow(
+            "Input placement is unconfirmed",
+          );
+          await expect(restarted.submitPendingLaunch("api-1")).rejects.toThrow(
+            "Input placement is unconfirmed",
+          );
+          for (const action of ["retry", "dismiss"] as const) {
+            await expect(restarted.resolveSubmitFailure("api-1", action)).rejects.toThrow(
+              "Input placement is unconfirmed",
+            );
+          }
+          await expect(restarted.removeQueuedMessage("api-1", bundle)).rejects.toThrow(
+            "Input placement is unconfirmed",
+          );
+          await restarted.send("api-1", { message: "unrelated" });
+          await restarted.removeQueuedMessage("api-1", "unrelated");
+          for (const view of [
+            await restarted.get("api-1"),
+            (await restarted.list({ view: "full" }))[0],
+            await dashboard(),
+          ]) {
+            expect(view).toHaveProperty("submitInputUnknown", true);
+            expect(view).not.toHaveProperty("submitInputReceipt");
+          }
+          expect(sendMessageInputMock).toHaveBeenCalledExactlyOnceWith(bundle);
+          expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+          expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+          expect(f.current().finalQuestionAnswers).toEqual(originalBinding);
+        } finally {
+          restarted.dispose();
+        }
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("bound final input custody refuses provider preflight after interrupt with no receipt", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const original = structuredClone(f.current());
+        mockClaudeJsonlState("working", { lastMtimeMs: Date.now() });
+        createAgentSubmitAckBindingMock.mockResolvedValueOnce({
+          baseline: f.baseline,
+          scan: f.scan,
+          markWriteStart: vi.fn().mockRejectedValue(new Error("write preflight refused")),
+        });
+        await expect(f.service.flushQueuedMessage("api-1", bundle)).rejects.toThrow(
+          "write preflight refused",
+        );
+        expect(sendInterruptKeysToTmuxMock).toHaveBeenCalledOnce();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(f.current().queuedMessages).toEqual(original.queuedMessages);
+        expect(f.current().finalQuestionAnswers).toEqual(original.finalQuestionAnswers);
+        expect(f.current().taskStatusRevision).toBe(original.taskStatusRevision);
+        expect(f.current().submitInputReceipt).toBeUndefined();
+        expect(f.current().submitUnconfirmedAt).toBeUndefined();
+        mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() });
+        await f.service.flushQueuedMessage("api-1", bundle);
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each([false, true])(
+      "bound final input custody does not type after a reported receipt write error (committed=%s)",
+      async (committed) => {
+        const f = await fixture();
+        try {
+          await f.finish();
+          const original = structuredClone(f.current());
+          const write = writeSessionMock.getMockImplementation();
+          writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+            if (record.submitInputReceipt !== undefined) {
+              if (committed) write?.(dataDir, record);
+              throw new Error("receipt write failed");
+            }
+            return write?.(dataDir, record);
+          });
+          await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+            "receipt write failed",
+          );
+          expect(sendMessageInputMock).not.toHaveBeenCalled();
+          if (committed) {
+            expect(f.current()).toMatchObject({
+              submitInputReceipt: { requestId: f.requestId },
+              submitUnconfirmedAt: expect.any(String),
+              queuedMessages: original.queuedMessages,
+              finalQuestionAnswers: original.finalQuestionAnswers,
+            });
+          } else {
+            expect(f.current()).toEqual(original);
+          }
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
+
+    it("bound final input custody rechecks manual Submit after its final pane probe", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const hold = new Date().toISOString();
+        f.store.set("api-1", { ...f.current(), submitUnconfirmedAt: hold });
+        vi.spyOn(f.internals, "paneGenerationMatches").mockImplementationOnce(async () => {
+          f.store.set("api-1", { ...f.current(), submitInputReceipt: null });
+          return true;
+        });
+        await expect(f.service.submitPendingLaunch("api-1")).rejects.toThrow(
+          "Input placement is unconfirmed",
+        );
+        expect(f.current().submitInputReceipt).toBeNull();
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("bound final input custody stops if the lifecycle changes at the durable fence", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const write = writeSessionMock.getMockImplementation();
+        writeSessionMock.mockImplementation((dataDir: string, record: SessionRecord) => {
+          write?.(dataDir, record);
+          if (record.submitInputReceipt) f.internals.lifecycle.begin("restore", ["api-1"]);
+        });
+        await expect(f.internals.deliverQueuedMessage(f.current(), bundle)).rejects.toThrow(
+          "Final question answer changed during delivery",
+        );
+        expect(sendMessageInputMock).not.toHaveBeenCalled();
+        expect(f.current().submitInputReceipt).toMatchObject({ requestId: f.requestId });
+        expect(f.current().queuedMessages?.messages).toEqual([bundle]);
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("bound final input custody transfers to the original typed and ACK path before append", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        await f.internals.runDashboardCacheTick();
+        sendMessageInputMock.mockImplementationOnce(async () => {
+          await f.internals.runDashboardCacheTick();
+          expect((await f.service.list({ view: "dashboard" }))[0]).toHaveProperty(
+            "submitInputUnknown",
+            true,
+          );
+        });
+        let scanStarted!: () => void;
+        const scanning = new Promise<void>((resolve) => {
+          scanStarted = resolve;
+        });
+        let confirm!: (result: { found: true }) => void;
+        const ack = new Promise<{ found: true }>((resolve) => {
+          confirm = resolve;
+        });
+        f.scan.mockImplementation(async () => {
+          scanStarted();
+          return ack;
+        });
+        const delivery = f.service.flushQueuedMessage("api-1", bundle);
+        try {
+          await Promise.race([scanning, delivery]);
+          const placed = structuredClone(f.current());
+          expect(placed).toMatchObject({
+            queuedMessageTyped: { message: bundle, ackBaseline: f.baseline },
+            queuedMessages: { messages: [], awaitingPrompt: true },
+            finalQuestionAnswers: [{ message: bundle, requestId: f.requestId }],
+          });
+          expect(placed.submitInputReceipt).toBeUndefined();
+          expect(placed.submitUnconfirmedAt).toBeUndefined();
+          expect(await f.service.get("api-1")).not.toHaveProperty("submitInputUnknown");
+          const dashboard = (await f.service.list({ view: "dashboard" }))[0];
+          expect(dashboard).toBeDefined();
+          expect(dashboard).not.toHaveProperty("submitInputUnknown");
+          expect(dashboard).not.toHaveProperty("submitUnconfirmedAt");
+          await f.service.send("api-1", { message: "queued behind placed input" });
+          expect(f.current().queuedMessageTyped).toEqual(placed.queuedMessageTyped);
+          expect(f.current().queuedMessages?.messages).toEqual(["queued behind placed input"]);
+          expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        } finally {
+          confirm({ found: true });
+          await delivery;
+        }
+        expect(f.scan).toHaveBeenCalledWith(bundle);
+        expect(f.current().queuedMessages?.messages).toEqual(["queued behind placed input"]);
+        expect(f.current().finalQuestionAnswers).toBeUndefined();
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(f.current().submitUnconfirmedAt).toBeUndefined();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("bound final input custody ignores stale typed evidence across recovery writes", async () => {
+      const f = await fixture();
+      try {
+        await f.finish();
+        const at = "2026-03-18T10:03:00.000Z";
+        const current = f.current();
+        const binding = current.finalQuestionAnswers?.[0];
+        if (!binding) throw new Error("missing final answer binding");
+        const receipt = { requestId: f.requestId, revision: binding.revision, at };
+        const unresolved: SessionRecord = {
+          ...current,
+          submitInputReceipt: receipt,
+          submitUnconfirmedAt: at,
+          queuedMessageTyped: { message: bundle, typedAt: at, ackBaseline: f.baseline },
+        };
+        f.store.set("api-1", unresolved);
+        await f.internals.settleSubmitHold(unresolved, "waiting", new Date());
+        await f.internals.recoverTypedQueuedMessage("api-1");
+        expect(resumeAgentSubmitAckBindingMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(unresolved);
+        const successor = { ...unresolved, agentLaunchId: "launch-b" };
+        f.internals.writeRecoverySession(successor);
+        f.internals.writeRecoverySession(successor);
+        expect(f.current()).toMatchObject({
+          agentLaunchId: "launch-b",
+          submitInputReceipt: receipt,
+          submitUnconfirmedAt: at,
+          finalQuestionAnswers: unresolved.finalQuestionAnswers,
+          queuedMessages: { messages: [bundle] },
+        });
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        await expect(f.service.flushQueuedMessage("api-1", bundle)).rejects.toThrow(
+          "Input placement is unconfirmed",
+        );
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       } finally {
         f.service.dispose();
       }
@@ -1160,7 +1466,7 @@ describe("SessionService requests", () => {
 
   describe("Claude menu", () => {
     it("rejects a stale menu id with 409 and presses no key", async () => {
-      createSessionStore(runningSession());
+      const store = createSessionStore(runningSession());
       readClaudeJsonlStateMock.mockResolvedValue({
         state: "needs_input",
         reader: {
@@ -1191,6 +1497,18 @@ describe("SessionService requests", () => {
         ).rejects.toMatchObject({ statusCode: 409, code: "request_superseded" });
         expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
 
+        const current = store.get("api-1");
+        if (!current) throw new Error("missing fixture session");
+        const events: SessionAttentionEvent[] = [];
+        service.attentionEvents.subscribe((event) => events.push(event));
+        store.set("api-1", { ...current, submitInputReceipt: null });
+        await expect(
+          service.answerRequest("api-1", { kind: "menu", menuId: "toolu_2", optionIndex: 1 }),
+        ).rejects.toThrow("Input placement is unconfirmed");
+        expect((await service.get("api-1")).request).toMatchObject({ kind: "menu", id: "toolu_2" });
+        expect(events).not.toContainEqual(expect.objectContaining({ kind: "request_answered" }));
+        expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
+        store.set("api-1", current);
         await service.answerRequest("api-1", { kind: "menu", menuId: "toolu_2", optionIndex: 1 });
         await expect(
           service.answerRequest("api-1", { kind: "menu", menuId: "toolu_2", optionIndex: 0 }),
@@ -1567,6 +1885,24 @@ describe("SessionService requests", () => {
         await service.deliver("api-1", "telegram text", { dismissNativePrompt: true });
         expect(sendMenuSelectionKeysMock).toHaveBeenCalledExactlyOnceWith("api-1", 3);
         expect(sendMessageToTmuxMock.mock.calls.map((call) => call[1])).toEqual(["telegram text"]);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("bound final input custody prevents a native dialog action and lets a human queue", async () => {
+      const store = createSessionStore({ ...codexSession(), submitInputReceipt: null });
+      captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+      const service = await createService();
+      try {
+        await expect(
+          service.deliver("api-1", "direct text", { dismissNativePrompt: true }),
+        ).rejects.toThrow("Input placement is unconfirmed");
+        const result = await service.send("api-1", { message: "queued text" }, { human: true });
+        expect(result.submitInputUnknown).toBe(true);
+        expect(store.get("api-1")?.queuedMessages?.messages).toEqual(["queued text"]);
+        expect(sendMenuSelectionKeysMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       } finally {
         service.dispose();
       }
