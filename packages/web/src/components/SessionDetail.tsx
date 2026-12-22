@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { requestAnswers } from "@/lib/request-answers";
+import { useBackendConnection } from "@/lib/backend-connection-context";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
@@ -115,9 +116,10 @@ import {
 import { insertTextAtCursor } from "@/lib/textarea";
 import { useToasts } from "@/hooks/useToasts";
 import { usePoll } from "@/hooks/usePoll";
-import type { PollOutcome } from "@/lib/poller";
+import { isHidden, type PollOutcome } from "@/lib/poller";
 import {
   CLOSE_SESSION_TOOLTIP,
+  HIDDEN_STATUS_POLL_INTERVAL_MS,
   killConfirmText,
   SessionLifecycleConsumer,
   type LifecycleIntent,
@@ -156,6 +158,7 @@ import {
   type SpurSidecarPortConflictCandidate,
   type SpurSidecarStopResponse,
   type SpurSessionView,
+  type SpurSessionsResponse,
   type SpurUpdateSessionSlotsResponse,
 } from "@/lib/types";
 import { partitionSnippetArtifacts } from "@/lib/snippets/snippet-manifest";
@@ -1884,6 +1887,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const currentSessionIdRef = useRef(sessionId);
   currentSessionIdRef.current = sessionId;
   const loadRequestIdRef = useRef(0);
+  const hiddenOmissionRef = useRef<{ instanceId: string; confirmAfter: number } | null>(null);
+  const confirmedMissingInstanceRef = useRef<string | null>(null);
   const lastLoadErrorToastRef = useRef<{ id: number; message: string } | null>(null);
   const messageRef = useRef<HTMLTextAreaElement>(null);
   const openedMarkerRef = useRef<string | null>(null);
@@ -1902,6 +1907,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   useEffect(() => {
     lifecycleRef.current = new SessionLifecycleConsumer();
     rawSessionRef.current = null;
+    hiddenOmissionRef.current = null;
+    confirmedMissingInstanceRef.current = null;
     lifecycleActionRef.current = null;
     lifecycleReconcileRef.current = null;
     setBusyAction(null);
@@ -1940,6 +1947,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [showErrorToast],
   );
 
+  const clearLifecycleSession = useCallback(() => {
+    rawSessionRef.current = null;
+    sessionRef.current = null;
+    lifecycleActionRef.current = null;
+    lifecycleReconcileRef.current = null;
+    setBusyAction(null);
+    setSession(null);
+  }, []);
+
   const fetchSession = useCallback(
     async (signal: AbortSignal): Promise<PollOutcome> => {
       const requestedSessionId = sessionId;
@@ -1947,61 +1963,124 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       loadRequestIdRef.current = requestId;
       const consumer = lifecycleRef.current;
       const read = consumer.beginRead();
+      const statusOnly = isHidden();
+      const sessionUrl = `/api/sessions/${encodeURIComponent(requestedSessionId)}`;
+      const isCurrent = () =>
+        !signal.aborted &&
+        requestId === loadRequestIdRef.current &&
+        currentSessionIdRef.current === requestedSessionId;
+      const readSession = (url: string) => fetch(url, { cache: "no-store", signal });
+      let confirmingInstanceId: string | undefined;
+      let confirmedMissing = false;
       try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(requestedSessionId)}`, {
-          cache: "no-store",
-          signal,
-        });
-        if (
-          signal.aborted ||
-          requestId !== loadRequestIdRef.current ||
-          currentSessionIdRef.current !== requestedSessionId
-        ) {
-          return "ok";
+        let response = await readSession(statusOnly ? "/api/sessions?view=status" : sessionUrl);
+        if (!isCurrent()) return "ok";
+        let payload: SpurSessionView | undefined;
+        if (statusOnly && response.ok) {
+          const snapshot = (await response.json()) as SpurSessionsResponse;
+          if (!isCurrent()) return "ok";
+          const { lifecycleInstanceId: instanceId } = snapshot;
+          const row = snapshot.sessions.find((candidate) => candidate.id === requestedSessionId);
+          const current = rawSessionRef.current;
+          if (!row) {
+            if (
+              confirmedMissingInstanceRef.current === instanceId ||
+              (current?.id === requestedSessionId &&
+                current.lifecycle.instanceId === instanceId &&
+                current.status === "killed")
+            )
+              return "ok";
+            // A single dashboard cache miss does not establish that the session is gone.
+            // Recovery events can poll immediately, so bound confirmation by elapsed time.
+            const now = performance.now();
+            const omission = hiddenOmissionRef.current;
+            if (omission?.instanceId !== instanceId) {
+              hiddenOmissionRef.current = {
+                instanceId,
+                confirmAfter: now + HIDDEN_STATUS_POLL_INTERVAL_MS,
+              };
+              return "ok";
+            }
+            if (now < omission.confirmAfter) return "ok";
+            omission.confirmAfter = now + 2 * HIDDEN_STATUS_POLL_INTERVAL_MS;
+            confirmingInstanceId = instanceId;
+            response = await readSession(sessionUrl);
+            if (!isCurrent()) return "ok";
+          } else {
+            if (row.lifecycle.instanceId !== instanceId)
+              throw new Error("Invalid session lifecycle identity");
+            const sameWorkspace =
+              current?.id === row.id &&
+              current.lifecycle.instanceId === instanceId &&
+              (current.workspaceId ?? current.deskId ?? current.id) ===
+                (row.workspaceId ?? row.deskId ?? row.id) &&
+              current.worktreePath === row.worktreePath;
+            // Only merge dashboard status into full detail from the same daemon and workspace.
+            payload = sameWorkspace
+              ? {
+                  ...current,
+                  lifecycle: row.lifecycle,
+                  lifecyclePending: row.lifecyclePending,
+                  status: row.status,
+                  state: row.state,
+                  request: row.request,
+                  error: row.error,
+                  slots: row.slots,
+                  updatedAt: row.updatedAt,
+                  lastActivityAt: row.lastActivityAt,
+                  lastOpenedAt: row.lastOpenedAt,
+                  hasUnseenAttention: row.hasUnseenAttention,
+                  runtimeAlive: row.runtimeAlive,
+                  workspaceExists: row.workspaceExists,
+                  workspaceAccess: row.workspaceExists
+                    ? (row.workspaceAccess ??
+                      (current.workspaceExists ? current.workspaceAccess : undefined))
+                    : undefined,
+                  hasServiceIssues: row.hasServiceIssues,
+                  tokenBudgetView: row.tokenBudgetView,
+                  submitUnconfirmedAt: row.submitUnconfirmedAt,
+                  submitFailedMessage: row.submitFailedMessage,
+                }
+              : row;
+          }
         }
         if (!response.ok) {
           if (response.status === 404) {
-            const baseline = await fetch("/api/runtime/info", { cache: "no-store", signal });
-            if (
-              signal.aborted ||
-              requestId !== loadRequestIdRef.current ||
-              currentSessionIdRef.current !== requestedSessionId
-            )
-              return "ok";
+            if (statusOnly && confirmingInstanceId === undefined) return "failed";
+            const baseline = await readSession("/api/runtime/info");
+            if (!isCurrent()) return "ok";
             if (baseline.ok) {
               const info = (await baseline.json()) as { lifecycleInstanceId?: string };
+              if (!isCurrent()) return "ok";
               if (
-                signal.aborted ||
-                requestId !== loadRequestIdRef.current ||
-                currentSessionIdRef.current !== requestedSessionId
-              )
-                return "ok";
-              if (info.lifecycleInstanceId && consumer.accept(info.lifecycleInstanceId, [], read)) {
-                rawSessionRef.current = null;
-                sessionRef.current = null;
-                lifecycleActionRef.current = null;
-                lifecycleReconcileRef.current = null;
-                setBusyAction(null);
-                setSession(null);
+                info.lifecycleInstanceId &&
+                (confirmingInstanceId === undefined ||
+                  confirmingInstanceId === info.lifecycleInstanceId) &&
+                consumer.accept(info.lifecycleInstanceId, [], read)
+              ) {
+                clearLifecycleSession();
+                confirmedMissingInstanceRef.current = info.lifecycleInstanceId;
+                confirmedMissing = true;
               }
             }
+            if (confirmingInstanceId !== undefined && !confirmedMissing) return "failed";
           }
           throw new SessionLoadHttpError(
             await readApiErrorMessage(response, "Failed to load session"),
             response.status,
           );
         }
-        const payload = (await response.json()) as SpurSessionView;
-        if (
-          signal.aborted ||
-          requestId !== loadRequestIdRef.current ||
-          currentSessionIdRef.current !== requestedSessionId
-        ) {
-          return "ok";
-        }
-        if (!payload.lifecycle) throw new Error("Invalid session lifecycle snapshot");
+        payload ??= (await response.json()) as SpurSessionView;
+        if (!isCurrent()) return "ok";
+        if (payload.id !== requestedSessionId || !payload.lifecycle)
+          throw new Error("Invalid session lifecycle snapshot");
         const accepted = consumer.accept(payload.lifecycle.instanceId, [payload], read)?.[0];
         if (!accepted) return "ok";
+        if (accepted === payload) {
+          if (confirmingInstanceId !== accepted.lifecycle.instanceId)
+            hiddenOmissionRef.current = null;
+          confirmedMissingInstanceRef.current = null;
+        }
         const reconciling = lifecycleReconcileRef.current;
         if (reconciling && accepted === payload) {
           consumer.releaseUnmatched(reconciling);
@@ -2012,13 +2091,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         dismissLoadErrorToast();
         return "ok";
       } catch (loadError) {
-        if (
-          signal.aborted ||
-          requestId !== loadRequestIdRef.current ||
-          currentSessionIdRef.current !== requestedSessionId
-        ) {
-          return "ok";
-        }
+        if (!isCurrent()) return "ok";
+        if (confirmingInstanceId !== undefined && !confirmedMissing) return "failed";
         const message = errorMessage(loadError, "Failed to load session");
         if (sessionRef.current?.id !== requestedSessionId) {
           setSession(null);
@@ -2037,9 +2111,23 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         return "failed";
       }
     },
-    [dismissLoadErrorToast, publishLifecycleSession, sessionId, showErrorToast],
+    [
+      clearLifecycleSession,
+      dismissLoadErrorToast,
+      publishLifecycleSession,
+      sessionId,
+      showErrorToast,
+    ],
   );
-  const loadSession = usePoll(fetchSession, POLL_INTERVAL_MS);
+  const loadSession = usePoll(fetchSession, POLL_INTERVAL_MS, HIDDEN_STATUS_POLL_INTERVAL_MS);
+  const { phase: backendPhase } = useBackendConnection();
+  const previousBackendPhaseRef = useRef(backendPhase);
+  useEffect(() => {
+    const recovered =
+      previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
+    previousBackendPhaseRef.current = backendPhase;
+    if (recovered) void loadSession.recover();
+  }, [backendPhase, loadSession]);
   const applySessionUpdate = useCallback(() => {
     void loadSession();
   }, [loadSession]);
@@ -2069,26 +2157,40 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   );
 
   useEffect(() => {
-    if (!session) return;
-    if (session.hasUnseenAttention !== true) return;
-    const marker = `${session.id}:${session.state}:${session.lastActivityAt}`;
-    if (openedMarkerRef.current === marker) return;
-    openedMarkerRef.current = marker;
-    void (async () => {
-      try {
-        await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/opened`, {
-          method: "POST",
-          cache: "no-store",
-        });
-        await loadSession();
-      } catch {
-        openedMarkerRef.current = null;
-      }
-    })();
+    if (!session || session.hasUnseenAttention !== true) return;
+    const marker = `${session.lifecycle?.instanceId}:${session.id}:${session.state}:${session.lastActivityAt}`;
+    const markOpened = () => {
+      if (
+        currentSessionIdRef.current !== sessionId ||
+        document.visibilityState === "hidden" ||
+        openedMarkerRef.current === marker
+      )
+        return;
+      openedMarkerRef.current = marker;
+      void (async () => {
+        try {
+          await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/opened`, {
+            method: "POST",
+            cache: "no-store",
+          });
+          if (
+            currentSessionIdRef.current === sessionId &&
+            rawSessionRef.current?.lifecycle.instanceId === session.lifecycle?.instanceId
+          )
+            await loadSession();
+        } catch {
+          if (openedMarkerRef.current === marker) openedMarkerRef.current = null;
+        }
+      })();
+    };
+    markOpened();
+    document.addEventListener("visibilitychange", markOpened);
+    return () => document.removeEventListener("visibilitychange", markOpened);
   }, [
     loadSession,
     session?.hasUnseenAttention,
     session?.id,
+    session?.lifecycle?.instanceId,
     session?.lastActivityAt,
     session?.state,
     sessionId,
@@ -2738,9 +2840,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     if (session.state === "error" || session.state === "killed" || session.state === "stopped") {
       return session.state;
     }
-    if (session.agent === "claude" && conversation?.state === "working") return "working";
     return session.state;
-  }, [conversation?.state, session]);
+  }, [session]);
 
   const sessionStarting =
     session?.status === "spawning" ||

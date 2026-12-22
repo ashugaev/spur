@@ -62,6 +62,7 @@ describe("Dashboard spawn photo preparation", () => {
   let batchRequests: number;
   let sessionsGate: Promise<void> | undefined;
   let sessionsFailures: number;
+  let projectCatalogEmpty: boolean;
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
@@ -74,8 +75,11 @@ describe("Dashboard spawn photo preparation", () => {
     batchRequests = 0;
     sessionsGate = undefined;
     sessionsFailures = 0;
+    projectCatalogEmpty = false;
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions?view=status")
+        return Response.json({ lifecycleInstanceId: "test-instance", sessions: [] });
       if (url === "/api/sessions") {
         await sessionsGate;
         if (sessionsFailures > 0) {
@@ -84,9 +88,9 @@ describe("Dashboard spawn photo preparation", () => {
         }
         return Response.json({
           lifecycleInstanceId: "test-instance",
-          projects: [
-            { id: "demo", name: "Demo", configured: true, prefix: "demo", path: "/repo/demo" },
-          ],
+          projects: projectCatalogEmpty
+            ? []
+            : [{ id: "demo", name: "Demo", configured: true, prefix: "demo", path: "/repo/demo" }],
           sessions: [],
         });
       }
@@ -416,6 +420,71 @@ describe("Dashboard spawn photo preparation", () => {
     expect(sentBatchId(0)).toBe("saved-batch");
     expect(batchRequests).toBe(0);
   });
+
+  it.each(["configured", "empty"] as const)(
+    "keeps the saved batch through a hidden status read until the full %s project catalog loads",
+    async (catalog) => {
+      saveBatchDraft("demo");
+      sessionsFailures = 1;
+      projectCatalogEmpty = catalog === "empty";
+      let releaseSessions!: () => void;
+      sessionsGate = new Promise<void>((accept) => {
+        releaseSessions = accept;
+      });
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+      await waitFor(() => expect(client.getQueryState(["sessions"])?.status).toBe("success"));
+      expect(fetch).toHaveBeenCalledWith("/api/sessions?view=status", expect.anything());
+      expect(fetch).not.toHaveBeenCalledWith("/api/sessions", expect.anything());
+
+      visibility.mockReturnValue("visible");
+      fireEvent(document, new Event("visibilitychange", { bubbles: true }));
+      await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/sessions", expect.anything()));
+      fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]);
+      expect(screen.getByLabelText("Prompt...")).toHaveValue("Retry after reload");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(
+        JSON.parse(String(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY))),
+      ).toMatchObject({
+        preflightBatchId: "saved-batch",
+        preflightBatchProjectId: "demo",
+      });
+      fireEvent.click((await screen.findAllByRole("button", { name: "Spawn Session" }))[0]);
+
+      await act(async () => releaseSessions());
+      await waitFor(() => expect(client.getQueryState(["sessions"])?.status).toBe("error"));
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["sessions"] });
+      });
+      if (catalog === "empty") {
+        expect(client.getQueryData(["sessions"])).toMatchObject({ projects: [] });
+        expect(submit()).toBeDisabled();
+        fireEvent.keyDown(window, { key: "Escape" });
+        expect(
+          JSON.parse(String(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY))),
+        ).toMatchObject({
+          preflightBatchId: null,
+          preflightBatchProjectId: null,
+        });
+        expect(batchRequests).toBe(0);
+        return;
+      }
+      await waitFor(() => expect(submit()).not.toBeDisabled());
+      fireEvent.click(submit());
+      await waitFor(() => expect(requests).toHaveLength(1));
+      expect(JSON.parse(String(requests[0].body))).toMatchObject({
+        projectId: "demo",
+        preflightBatchId: "saved-batch",
+      });
+      expect(batchRequests).toBe(0);
+    },
+  );
 
   function previewConflict(code: "spawn_in_progress" | "spawn_committed" | "spawn_failed") {
     return Response.json(

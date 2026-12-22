@@ -56,7 +56,7 @@ import {
 } from "@/lib/file-attachments";
 import { JiraIcon, isReviewLinkLabel, usePrReadyUrls } from "@/lib/link-icons";
 import { matchesSessionSearch } from "@/lib/session-search";
-import { nextPollDelayMs } from "@/lib/poller";
+import { isHidden, nextPollDelayMs } from "@/lib/poller";
 import { getTerminalQuerySessionId, withTerminalQuery } from "@/lib/project-routes";
 import { normalizeBranchName } from "@/lib/branch-name";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
@@ -73,6 +73,7 @@ import { reconcileSessionMode, sessionModeOptions } from "@/lib/session-modes";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { isVoiceToggleHotkey } from "@/lib/submit-hotkeys";
 import {
+  HIDDEN_STATUS_POLL_INTERVAL_MS,
   killConfirmText,
   SessionLifecycleConsumer,
   type LifecycleIntent,
@@ -1365,7 +1366,10 @@ export function Dashboard() {
       const startedAt = Date.now();
       try {
         const read = lifecycleRef.current.beginRead();
-        const response = await fetch("/api/sessions", { signal });
+        const statusOnly = isHidden();
+        const response = await fetch(statusOnly ? "/api/sessions?view=status" : "/api/sessions", {
+          signal,
+        });
         if (signal.aborted) throw new Error("Session read aborted");
         if (!response.ok) throw new Error(`sessions ${response.status}`);
         const result = (await response.json()) as SpurSessionsResponse;
@@ -1382,7 +1386,15 @@ export function Dashboard() {
         }
         publishTransitions();
         for (const row of accepted) requestAnswers.observe(row);
-        return { ...result, sessions: accepted.map((row) => requestAnswers.project(row)) };
+        const current = queryClient.getQueryData<SpurSessionsResponse>(sessionsQueryKey);
+        const sameInstance = current?.lifecycleInstanceId === result.lifecycleInstanceId;
+        const retainedCatalogs = sameInstance ? current : undefined;
+        return {
+          ...result,
+          projects: statusOnly ? retainedCatalogs?.projects : result.projects,
+          backlog: statusOnly ? retainedCatalogs?.backlog : result.backlog,
+          sessions: accepted.map((row) => requestAnswers.project(row)),
+        };
       } finally {
         sessionsReadMsRef.current = Date.now() - startedAt;
       }
@@ -1392,14 +1404,13 @@ export function Dashboard() {
     // slow-read spacing share nextPollDelayMs with the other pollers.
     refetchInterval: (query) =>
       nextPollDelayMs(
-        SESSIONS_POLL_INTERVAL_MS,
+        isHidden() ? HIDDEN_STATUS_POLL_INTERVAL_MS : SESSIONS_POLL_INTERVAL_MS,
         sessionsFailures(query.state),
         sessionsReadMsRef.current,
       ),
-    refetchIntervalInBackground: false,
-    // A tab returning from hidden refetches at once, except while polls are
-    // failing: then the backoff schedule decides, so focus cannot bypass it.
-    refetchOnWindowFocus: (query) => sessionsFailures(query.state) === 0,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     placeholderData: (prev) => prev,
   });
   useEffect(
@@ -1442,7 +1453,7 @@ export function Dashboard() {
     });
   }, [tagCatalog]);
   const loading = isPending;
-  const projectsKnown = data !== undefined;
+  const projectsKnown = data?.projects !== undefined;
   const sessionsErrorToastRef = useRef<{ id: number; message: string } | null>(null);
   const { phase: versionSwitchPhase } = useVersionSwitch();
   const { phase: backendPhase } = useBackendConnection();
@@ -1451,14 +1462,54 @@ export function Dashboard() {
   // out. The refetch succeeds, which also resets the failure baseline. The
   // tag catalog reloads too, or tags render grey until the next page load.
   const previousBackendPhaseRef = useRef(backendPhase);
+  const recoveryRef = useRef<{ hidden: boolean } | null>(null);
+  const tagCatalogRecoveryPendingRef = useRef(false);
+  const recoverSessions = useCallback(() => {
+    const hidden = isHidden();
+    if (!hidden && tagCatalogRecoveryPendingRef.current) {
+      tagCatalogRecoveryPendingRef.current = false;
+      void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
+    }
+    if (recoveryRef.current?.hidden === hidden) return;
+    const owner = { hidden };
+    recoveryRef.current = owner;
+    void Promise.resolve()
+      .then(async () => {
+        if (recoveryRef.current !== owner) return;
+        await queryClient.cancelQueries({ queryKey: sessionsQueryKey, exact: true });
+        if (recoveryRef.current !== owner) return;
+        await queryClient.invalidateQueries({ queryKey: sessionsQueryKey, exact: true });
+      })
+      .finally(() => {
+        if (recoveryRef.current === owner) recoveryRef.current = null;
+      });
+  }, [queryClient, sessionsQueryKey]);
+  useEffect(() => {
+    const onVisibility = () => {
+      if (!isHidden()) recoverSessions();
+      else {
+        recoveryRef.current = null;
+        void queryClient.cancelQueries({ queryKey: sessionsQueryKey, exact: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", recoverSessions);
+    window.addEventListener("online", recoverSessions);
+    return () => {
+      recoveryRef.current = null;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", recoverSessions);
+      window.removeEventListener("online", recoverSessions);
+    };
+  }, [queryClient, recoverSessions, sessionsQueryKey]);
   useEffect(() => {
     const recovered =
       previousBackendPhaseRef.current === "disconnected" && backendPhase === "connected";
     previousBackendPhaseRef.current = backendPhase;
     if (!recovered) return;
-    void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
-    void queryClient.invalidateQueries({ queryKey: tagCatalogQueryKey });
-  }, [backendPhase, queryClient, sessionsQueryKey]);
+    tagCatalogRecoveryPendingRef.current = true;
+    recoverSessions();
+  }, [backendPhase, recoverSessions]);
 
   useEffect(() => {
     if (!sessionsError) {
