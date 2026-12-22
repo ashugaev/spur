@@ -1456,6 +1456,14 @@ export class SpawnBatchConflictError extends Error {
   }
 }
 
+export class BacklogTakeConflictError extends Error {
+  readonly statusCode = 409;
+
+  constructor() {
+    super("Backlog item is no longer available. Close this form and choose another item.");
+  }
+}
+
 export class IdempotencyKeyConflictError extends Error {
   readonly statusCode = 409;
   readonly payload: IdempotencyKeyConflictPayload;
@@ -4078,11 +4086,19 @@ function resolveSpawnDefaultBranch(args: {
   return args.overrides?.defaultBranch ?? args.project.defaultBranch;
 }
 
-function jiraBacklogUrlKey(value: string): string {
+function jiraBacklogUrlKey(value: string, includePort = true): string {
   const url = URL.parse(value);
   if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "";
-  return `${url.host}${url.pathname.replace(/\/+$/, "")}`;
+  return `${includePort ? url.host : url.hostname}${url.pathname.replace(/\/+$/, "")}`;
 }
+
+const ACTIVE_BACKLOG_STATES = new Set<SessionState>([
+  "working",
+  "waiting",
+  "needs_input",
+  "rate_limited",
+  "stale",
+]);
 
 function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessionRequest {
   if (request.project !== SHEPHERD_PROJECT_ID) {
@@ -15376,15 +15392,17 @@ export class SessionService {
     return this.enrich(session);
   }
 
-  listAvailableBacklog(): AvailableBacklogItem[] {
+  listAvailableBacklog(project?: string): AvailableBacklogItem[] {
     const { dataDir, projects } = this.config;
-    const blocks = Object.entries(projects).flatMap(([projectId, project]) =>
-      Object.entries(project.backlog).map(([backlogId, binding]) => ({
-        projectId,
-        hideLinked: binding.hideLinkedTasksAfterClose,
-        items: readAvailableBacklogItems(dataDir, projectId, backlogId),
-      })),
-    );
+    const blocks = Object.entries(projects)
+      .filter(([id]) => project === undefined || project === id)
+      .flatMap(([projectId, config]) =>
+        Object.entries(config.backlog).map(([backlogId, binding]) => ({
+          projectId,
+          hideLinked: binding.hideLinkedTasksAfterClose,
+          items: readAvailableBacklogItems(dataDir, projectId, backlogId),
+        })),
+      );
     const linkedUrls = new Map<string, Set<string>>();
     for (const { projectId, hideLinked, items } of blocks) {
       if (hideLinked && items.length && !linkedUrls.has(projectId)) {
@@ -15405,7 +15423,8 @@ export class SessionService {
         if (key) urls.add(key);
       }
     };
-    for (const session of listSessions(dataDir)) collect(session, false);
+    for (const session of listSessions(dataDir, project === undefined ? [] : [project]))
+      collect(session, false);
     for (const session of listArchivedSessions(dataDir, () => true, new Set(linkedUrls.keys()))) {
       collect(session, true);
     }
@@ -15414,6 +15433,44 @@ export class SessionService {
       const urls = hideLinked ? linkedUrls.get(projectId) : undefined;
       return urls?.size ? items.filter(({ url }) => !urls.has(jiraBacklogUrlKey(url))) : items;
     });
+  }
+
+  listUnworkedBacklog(project: string): AvailableBacklogItem[] {
+    const items = this.listAvailableBacklog(project);
+    if (!items.length) return items;
+    const matches = items.map(({ url }) => ({
+      key: jiraBacklogUrlKey(url, false),
+      token: new RegExp(
+        `(?:^|[^A-Za-z0-9-])${url.replace(/[.*+?^$${}()|[\]\\]/g, "\\$&")}(?:$|[^A-Za-z0-9-])`,
+      ),
+    }));
+    const pending = new Set(items.keys());
+    for (const record of listSessions(this.config.dataDir, [project])) {
+      if (record.project !== project || isTerminalSessionStatus(record.status)) continue;
+      const cached =
+        this.dashboardEnrichedRecords.get(record.id) === record
+          ? this.dashboardCache.get(record.id)
+          : undefined;
+      // The backlog read uses the same state as the board when cached.
+      // Cold records use stored status without running lifecycle recovery.
+      const queuedUrl =
+        record.status === "spawning" ? record.spawnIntent?.request.backlogUrl : undefined;
+      if (!queuedUrl && !ACTIVE_BACKLOG_STATES.has(cached?.state ?? statusDerivedState(record)))
+        continue;
+      const keys = new Set(
+        ((cached ? cached.slots : this.displaySlotsForSession(record))?.links ?? [])
+          .filter(({ label }) => label === "tracker" || label === "jira")
+          .map(({ url }) => jiraBacklogUrlKey(url, false)),
+      );
+      if (queuedUrl) keys.add(jiraBacklogUrlKey(queuedUrl, false));
+      for (const index of pending) {
+        const item = matches[index];
+        if (item && ((item.key && keys.has(item.key)) || item.token.test(record.prompt)))
+          pending.delete(index);
+      }
+      if (!pending.size) break;
+    }
+    return items.filter((_item, index) => pending.has(index));
   }
 
   private archivedBacklogSlots(session: SessionRecord): SessionSlots | undefined {
@@ -17016,6 +17073,7 @@ export class SessionService {
     delivery: "foreground" | "background",
   ): Promise<SpawnSessionResponse> {
     const { idempotencyKey, ...rest } = request;
+    if (delivery === "foreground") delete rest.backlogUrl;
     if (idempotencyKey === undefined) {
       return delivery === "foreground"
         ? this.spawn(rest, { acceptQueued: true })
@@ -18388,6 +18446,7 @@ export class SessionService {
     reuseCtx: { workspaceId: string } | null,
     takeAllowed: boolean,
     onWritten: (takenFrom: string[] | null) => void,
+    prepare?: () => void,
   ): Promise<void> {
     const launchRecord = record;
     const writePlaceholder = (): void => {
@@ -18398,11 +18457,13 @@ export class SessionService {
       });
     };
     if (!alertsRequested && !record.prAlertTransfer) {
+      prepare?.();
       writePlaceholder();
       return;
     }
-    record = normalizeSessionPrBinding(record);
     await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+      prepare?.();
+      record = normalizeSessionPrBinding(record);
       const workspaceId = workspaceIdOf(record);
       const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
       const transfer = record.prAlertTransfer;
@@ -18893,47 +18954,7 @@ export class SessionService {
         originalTaskPrompt,
       };
       this.assertReuseAnchorPresent(reuseCtx);
-      const startupAttachments = this.storeAttachments(
-        workspaceIdOf(placeholder),
-        request.attachments,
-      );
-      const {
-        attachments: _attachments,
-        configPath: _configPath,
-        forceQuota: _forceQuota,
-        ...storedRequest
-      } = request;
-      placeholder.spawnReceipt = { version: 1, acceptedAt: createdAt };
-      placeholder.spawnIntent = {
-        version: 1,
-        phase: "queued",
-        request: {
-          ...storedRequest,
-          prompt,
-          agent,
-          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
-          ...(steps ? { steps } : {}),
-          planMode,
-          restrictWrites,
-          ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
-          ...(selfDestruct !== undefined ? { selfDestruct } : {}),
-        },
-        ...(mode ? { mode } : {}),
-        defaultBranch,
-        preflightBatchId,
-        startupAttachments: startupAttachments.map(({ id, name }) => ({ id, name })),
-        launchSelection,
-        submission: { state: "pending" },
-        ...(options.telegramOrigin ? { telegramOrigin: options.telegramOrigin } : {}),
-      };
-      if (startupAttachments.length > 0) {
-        placeholder.startupAttachmentIds = startupAttachments.map(({ id }) => id);
-      }
-      ensureTodoLedger(this.config.dataDir, placeholder);
-      placeholder.todoLedgerVersion = 1;
-      if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
-      this.pendingSpawnIds.add(sessionId);
-      this.spawnsInFlight.add(sessionId);
+      let startupAttachments: StoredImageAttachment[] = [];
       await this.persistSpawnPlaceholder(
         placeholder,
         request.prAlertOwner === true,
@@ -18942,6 +18963,62 @@ export class SessionService {
         (takenFrom) => {
           placeholderState.written = true;
           placeholderState.closeoutTakenFrom = takenFrom;
+        },
+        () => {
+          if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
+          const { backlogUrl } = request;
+          if (backlogUrl !== undefined) {
+            const trackerUrl = URL.parse(backlogUrl)?.href;
+            if (
+              reuseCtx ||
+              !trackerUrl ||
+              !placeholder.slots?.links.some(
+                ({ label, url }) => label === "tracker" && url === trackerUrl,
+              ) ||
+              !this.listUnworkedBacklog(request.project).some(({ url }) => url === backlogUrl)
+            )
+              throw new BacklogTakeConflictError();
+          }
+          startupAttachments = this.storeAttachments(
+            workspaceIdOf(placeholder),
+            request.attachments,
+          );
+          const {
+            attachments: _attachments,
+            configPath: _configPath,
+            forceQuota: _forceQuota,
+            ...storedRequest
+          } = request;
+          placeholder.spawnReceipt = { version: 1, acceptedAt: placeholder.createdAt };
+          placeholder.spawnIntent = {
+            version: 1,
+            phase: "queued",
+            request: {
+              ...storedRequest,
+              prompt,
+              agent: placeholder.agent,
+              ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+              ...(steps ? { steps } : {}),
+              planMode,
+              restrictWrites,
+              ...(allowedTriggers !== undefined ? { allowedTriggers } : {}),
+              ...(selfDestruct !== undefined ? { selfDestruct } : {}),
+            },
+            ...(mode ? { mode } : {}),
+            defaultBranch,
+            preflightBatchId,
+            startupAttachments: startupAttachments.map(({ id, name }) => ({ id, name })),
+            launchSelection,
+            submission: { state: "pending" },
+            ...(options.telegramOrigin ? { telegramOrigin: options.telegramOrigin } : {}),
+          };
+          if (startupAttachments.length > 0) {
+            placeholder.startupAttachmentIds = startupAttachments.map(({ id }) => id);
+          }
+          ensureTodoLedger(this.config.dataDir, placeholder);
+          placeholder.todoLedgerVersion = 1;
+          this.pendingSpawnIds.add(placeholder.id);
+          this.spawnsInFlight.add(placeholder.id);
         },
       );
       ownedClaimBatchId = undefined;
@@ -19023,7 +19100,24 @@ export class SessionService {
           // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
         }
       }
-      if (error instanceof SpawnAdmissionCancelledError) throw error;
+      if (
+        request.backlogUrl !== undefined &&
+        authRegistration &&
+        sessionId &&
+        !placeholderState.written
+      ) {
+        try {
+          if (readSession(this.config.dataDir, sessionId) === null)
+            await this.revokeManagedAuthorization(sessionId, authRegistration);
+        } catch {
+          // Preserve the refusal and any binding whose ownership could not be checked.
+        }
+      }
+      if (
+        error instanceof SpawnAdmissionCancelledError ||
+        error instanceof BacklogTakeConflictError
+      )
+        throw error;
       const message = error instanceof Error ? error.message : String(error);
       if (sessionId && project && placeholderState.written) {
         const erroredWorkspaceId = reuseCtx?.workspaceId ?? sessionId;

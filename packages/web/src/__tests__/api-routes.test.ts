@@ -295,6 +295,8 @@ describe("Spur web API routes", () => {
 
     expect(response.status).toBe(400);
     expect(payload.error).toBe("bad request");
+    expect(response.headers.get("vary")).toBe("X-Spur-Session-Summary");
+    expect(response.headers.get("cache-control")).toBe("no-store");
   });
 
   // ── GET /api/sessions/:id ──────────────────────────────────────────────
@@ -331,6 +333,53 @@ describe("Spur web API routes", () => {
       expect(response.status).toBe(502);
     },
   );
+
+  it("proxies scoped session pages without waiting for projects or backlog", async () => {
+    const sessions = [sessionFixture()];
+    const nextCursor = "next-page";
+    mockedSpurRequest.mockResolvedValue(
+      new Response(JSON.stringify({ sessions, nextCursor }), {
+        headers: { "x-spur-lifecycle-instance-id": sessions[0]!.lifecycle.instanceId },
+      }),
+    );
+    const response = await listSessions(
+      new NextRequest("http://localhost/api/sessions?project=api&scope=history&limit=3", {
+        headers: { "x-spur-session-summary": "1" },
+      }),
+    );
+    expect(mockedSpurRequest).toHaveBeenCalledWith(
+      "/sessions?project=api&scope=history&limit=3&view=summary",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(mockedSpurRequestJson).not.toHaveBeenCalled();
+    expect(response.headers.get("vary")).toContain("X-Spur-Session-Summary");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toMatchObject({ sessions, nextCursor });
+  });
+
+  it("keeps legacy and summary variants distinct at the same URL", async () => {
+    const url = "http://localhost/api/sessions";
+    const headers = { "x-spur-lifecycle-instance-id": "epoch" };
+    mockedSpurRequest
+      .mockResolvedValueOnce(new Response("[]", { headers }))
+      .mockResolvedValueOnce(
+        new Response('{"sessions":[],"nextCursor":"next","historyRevision":"v1"}', { headers }),
+      );
+    mockedSpurRequestJson.mockResolvedValue([]);
+    const legacy = await listSessions(new NextRequest(url));
+    const summary = await listSessions(
+      new NextRequest(url, { headers: { "x-spur-session-summary": "1" } }),
+    );
+    for (const response of [legacy, summary]) {
+      expect(response.headers.get("vary")).toBe("X-Spur-Session-Summary");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+    await expect(legacy.json()).resolves.toHaveProperty("projects", []);
+    await expect(summary.json()).resolves.toMatchObject({
+      nextCursor: "next",
+      historyRevision: "v1",
+    });
+  });
 
   it.each([
     [completeSession, "complete", { operationId: "click-1", scope: "desk", skipPrCheck: true }],
@@ -1606,7 +1655,7 @@ describe("Spur web API routes", () => {
     );
   });
 
-  it("POST /api/spawn forwards slots.links to /sessions/background", async () => {
+  it("POST /api/spawn forwards the Take guard and tracker link to /sessions/background", async () => {
     mockedSpurRequestJson.mockResolvedValue(sessionFixture());
 
     await spawnSession(
@@ -1615,6 +1664,7 @@ describe("Spur web API routes", () => {
         body: JSON.stringify({
           projectId: "api",
           prompt: "Work on WEB-17",
+          backlogUrl: "https://jira.example.com/browse/WEB-17",
           slots: { links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }] },
         }),
       }),
@@ -1626,6 +1676,7 @@ describe("Spur web API routes", () => {
     expect(body.slots).toEqual({
       links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }],
     });
+    expect(body.backlogUrl).toBe("https://jira.example.com/browse/WEB-17");
   });
 
   it("POST /api/spawn omits slots when not provided", async () => {

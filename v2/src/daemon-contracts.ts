@@ -835,7 +835,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
       response:
-        "SessionListView[] or { sessions, nextCursor, historyRevision? } for summary; x-spur-lifecycle-instance-id header",
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
     },
   ),
   operation(
@@ -937,7 +937,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       extraResponses: cronJobValidation,
     },
   ),
-  operation("list_backlog", "GET", "/backlog/available", "List available backlog work."),
+  operation("list_backlog", "GET", "/backlog/available", "List available backlog work.", {
+    query: [
+      field(
+        "project",
+        "string",
+        "Scope to available work without an active owner in this project.",
+      ),
+    ],
+  }),
   operation("list_models", "GET", "/models", "Discover provider model catalog.", {
     query: [{ ...agent, required: true }],
     examples: [{ query: { agent: "codex" } }],
@@ -1263,7 +1271,14 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/background",
     "Spawn session in background; accepts identity before resource recovery and launch.",
     {
-      body: spawn,
+      body: body("SpawnSessionRequest", [
+        ...spawn.fields,
+        field(
+          "backlogUrl",
+          "string",
+          "Require this project backlog item to be unworked. Must match an initial tracker link. Incompatible with reuseWorkspaceSessionId. An unavailable item returns 409 after any preflight-batch conflict.",
+        ),
+      ]),
       examples: [{ body: { project: "example-project", prompt: "Inspect code", agent: "codex" } }],
       status: 201,
       response:

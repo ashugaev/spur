@@ -1,6 +1,17 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { spurJsonInit, spurRequest } from "@/lib/spur-daemon";
-import type { CreateProjectResponse } from "@/lib/types";
+import { spurJsonInit, spurRequest, spurRequestJson } from "@/lib/spur-daemon";
+import { spurErrorResponse } from "@/lib/spur-error-response";
+import type { CreateProjectResponse, ProjectInfo } from "@/lib/types";
+
+export async function GET(request: Request) {
+  try {
+    return NextResponse.json(
+      await spurRequestJson<ProjectInfo[]>("/projects", { signal: request.signal }),
+    );
+  } catch (error) {
+    return spurErrorResponse(error, "Failed to list Spur projects");
+  }
+}
 
 export async function POST(request: NextRequest) {
   let body: unknown;

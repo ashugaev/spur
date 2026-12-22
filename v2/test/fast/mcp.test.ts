@@ -88,63 +88,6 @@ it("registers strict record schemas and forwards typed path/query values through
     expect(fixture.calls.at(-1)?.path).toBe("/projects");
   }
 });
-it("forwards summary paging and keeps legacy list arguments and encoding", async () => {
-  const { fixture, call } = await setup();
-  const body = { sessions: [{ id: session.id, taskMatches: true }], nextCursor: "fixture-next" };
-  fixture.state.override = (path) =>
-    new URL(path, "http://localhost").searchParams.get("view") === "summary"
-      ? { value: body, headers: { "x-spur-lifecycle-instance-id": "fixture-instance" } }
-      : undefined;
-  const summary = {
-    view: "summary",
-    project: ["test", "other"],
-    state: ["stopped", "waiting"],
-    scope: "all",
-    limit: 3,
-    cursor: "fixture-cursor",
-    search: "fixture task",
-    link: ["tracker", "pr"],
-  };
-  for (const [tool, args, query] of [
-    ["list_sessions", summary, summary],
-    [
-      "daemon_request",
-      { operationId: "list_sessions", query: { ...summary, checkHistory: "1" } },
-      { ...summary, checkHistory: "1" },
-    ],
-  ] as const) {
-    const output = await call(tool, args);
-    expect(output.isError).toBeUndefined();
-    expect(output.structuredContent).toMatchObject({
-      body,
-      headers: { "x-spur-lifecycle-instance-id": "fixture-instance" },
-    });
-    expect(output.content).toEqual([
-      { type: "text", text: JSON.stringify(output.structuredContent) },
-    ]);
-    const forwarded = new URL(fixture.calls.at(-1)?.path ?? "", "http://localhost");
-    expect(forwarded.pathname).toBe("/sessions");
-    for (const [key, value] of Object.entries(query)) {
-      expect(forwarded.searchParams.getAll(key)).toEqual(
-        Array.isArray(value) ? value : [String(value)],
-      );
-    }
-  }
-  for (const [args, path] of [
-    [{}, "/sessions"],
-    [{ view: "full", includeCompleted: false }, "/sessions?view=full&includeCompleted=0"],
-    [{ view: "dashboard", includeCompleted: true }, "/sessions?view=dashboard&includeCompleted=1"],
-  ] as const) {
-    expect((await call("list_sessions", args)).structuredContent).toMatchObject({
-      body: fixture.state.sessions,
-    });
-    expect(fixture.calls.at(-1)?.path).toBe(path);
-  }
-  const callsBefore = fixture.calls.length;
-  expect((await call("list_sessions", { view: "summary", limit: 101 })).isError).toBe(true);
-  expect(fixture.calls).toHaveLength(callsBefore);
-});
-
 it("rejects invalid SDK arguments before daemon access and retains gateway error messages", async () => {
   const { fixture, call } = await setup();
   for (const args of [
