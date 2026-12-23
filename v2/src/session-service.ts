@@ -7968,6 +7968,7 @@ export class SessionService {
       includePending: boolean;
       onExhausted: "refuse" | "lastBuild";
       signal?: AbortSignal | undefined;
+      verifySlots?: boolean;
     },
   ): Promise<(T & { lifecycle: SessionLifecycleSnapshot })[]> {
     const rebuildExisting = async (record: SessionRecord, listing: SessionRecord[] | undefined) => {
@@ -7998,11 +7999,13 @@ export class SessionService {
       record: SessionRecord,
       receipt: SessionLifecycleSnapshot,
     ) => {
-      if (receipt.revision === 0 && row.receipt.revision === 0) return false;
+      const hasLifecycleRevision = receipt.revision !== 0 || row.receipt.revision !== 0;
+      if (!hasLifecycleRevision && !options.verifySlots) return false;
       return (
-        receipt.revision !== row.receipt.revision ||
-        (record !== row.source &&
-          (row.identity === true || !isDeepStrictEqual(record, row.source))) ||
+        (hasLifecycleRevision &&
+          (receipt.revision !== row.receipt.revision ||
+            (record !== row.source &&
+              (row.identity === true || !isDeepStrictEqual(record, row.source))))) ||
         !isDeepStrictEqual(row.view.slots, this.displaySlotsForSession(record))
       );
     };
@@ -15051,6 +15054,7 @@ export class SessionService {
           record.status,
           record.createdAt,
           record.updatedAt,
+          record.lastOpenedAt,
           state.slots,
           state.pr,
           this.lifecycle.snapshot(record.id).revision,
@@ -15066,9 +15070,11 @@ export class SessionService {
     signal: AbortSignal,
   ): Promise<SessionSummaryPage> {
     const binding = this.transitionsBinding;
-    const matchesState = (view: Pick<DashboardSessionView, "state" | "slots">) =>
-      (!query.states.length || query.states.includes(view.state)) &&
-      matchesSessionLinks(view.slots?.links ?? [], links);
+    const matchesState = (state: SessionState) =>
+      !query.states.length || query.states.includes(state);
+    const matchesLinks = (slots: SessionSlots | undefined) =>
+      matchesSessionLinks(slots?.links ?? [], links);
+    const filterByLink = links.length > 0;
     const scoped = listSessions(this.config.dataDir, query.projects).filter(
       (record) => !query.projects.length || query.projects.includes(record.project),
     );
@@ -15081,9 +15087,15 @@ export class SessionService {
         )
           return false;
         const cached = this.dashboardCache.get(record.id);
-        return (
-          !cached || this.dashboardEnrichedRecords.get(record.id) !== record || matchesState(cached)
-        );
+        if (
+          cached &&
+          this.dashboardEnrichedRecords.get(record.id) === record &&
+          !matchesState(cached.state)
+        )
+          return false;
+        // A slot update only rewrites the workspace owner, so a sibling's
+        // unchanged record can still have outdated links in the dashboard cache.
+        return !filterByLink || matchesLinks(this.displaySlotsForSession(record));
       })
       .sort(compareSummaryPosition);
     const page = candidates.slice(0, query.limit);
@@ -15116,7 +15128,7 @@ export class SessionService {
     const views = await this.finalizeLifecycleRows(
       rows.filter((row) => row !== undefined),
       (record) => this.assembleDashboard(record),
-      { includePending: false, onExhausted: "lastBuild", signal },
+      { includePending: false, onExhausted: "lastBuild", signal, verifySlots: filterByLink },
     );
     if (this.transitionsBinding !== binding) throw new Error("Session store changed during list");
 
@@ -15129,7 +15141,12 @@ export class SessionService {
     const byId = new Map(views.map((view) => [view.id, view]));
     for (const record of page) {
       const view = byId.get(record.id);
-      if (view && matchesSummaryScope(view, query.scope) && matchesState(view)) {
+      if (
+        view &&
+        matchesSummaryScope(view, query.scope) &&
+        matchesState(view.state) &&
+        matchesLinks(view.slots)
+      ) {
         this.guardSidecarViews(view.id, view.sidecars);
         let row = projectSessionSummary(view, query.search);
         let size = Buffer.byteLength(JSON.stringify(row)) + 1;
