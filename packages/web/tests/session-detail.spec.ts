@@ -835,6 +835,26 @@ test.describe("S1: Session detail header", () => {
     expect(calls).toBe(1);
   });
 
+  test("disables Restart from overflow while cold input is pending", async ({ page }) => {
+    const session = makeWorkingSession({
+      id: "detail-restart-with-cold-input",
+      queuedMessages: { messages: ["held"], awaitingPrompt: true, coldInputPending: true },
+    });
+    await mockSessionDetail(page, session);
+    let calls = 0;
+    await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
+      calls += 1;
+      return route.fulfill({ json: session });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    await page.getByRole("button", { name: "More session actions" }).click();
+    const restart = page.getByRole("menuitem", { name: "Restart session" });
+    await expect(restart).toBeDisabled();
+    await restart.click({ force: true });
+    await expect(restart).toBeVisible();
+    expect(calls).toBe(0);
+  });
+
   test("kebab menu opens Change title on a touch device with no prior hover", async ({
     browser,
   }) => {
@@ -1202,7 +1222,9 @@ test.describe("Spur ToDo audit", () => {
 
     await page.goto(`/sessions/${session.id}`);
     await page.getByText("All tasks & history", { exact: true }).click();
-    const toggle = page.getByRole("button", { name: new RegExp(longToken.slice(0, 30)) });
+    const history = page.getByRole("list", { name: "All Spur ToDo items", exact: true });
+    await expect(history).toBeVisible();
+    const toggle = history.getByRole("button", { name: new RegExp(longToken.slice(0, 30)) });
     await expect(toggle).toBeVisible();
     const textSpan = toggle.getByText(longToken, { exact: true });
     await expect(textSpan).toHaveCount(1);
@@ -1461,6 +1483,132 @@ test.describe("S2: Actions bar", () => {
     await page.goto(`/sessions/${session.id}`);
     await page.getByRole("button", { name: /^restore$/i }).click();
     await expect.poll(() => calls).toBe(1);
+  });
+
+  test("answers the restored pane's question without flushing its cold queue", async ({ page }) => {
+    const session = makeStoppedSession({
+      id: "detail-cold-restore-question",
+      state: "stale",
+      queuedMessages: {
+        messages: ["Retained prompt"],
+        awaitingPrompt: false,
+        coldInputPending: true,
+      },
+    });
+    const answers: unknown[] = [];
+    await mockSessionDetail(page, session);
+    await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
+      const { operationId } = route.request().postDataJSON() as { operationId: string };
+      session.status = "running";
+      session.state = "needs_input";
+      session.runtimeAlive = true;
+      session.request = {
+        kind: "question",
+        id: "restored-question",
+        askedAt: new Date().toISOString(),
+        questions: [
+          {
+            question: "Which target?",
+            options: [{ text: "Fixture", value: "fixture" }],
+            images: [],
+            imageBytes: [],
+          },
+        ],
+        answers: [],
+        current: 0,
+      };
+      session.lifecycle = lifecycleReceipt(operationId, session.id, "restore", "succeeded", 2);
+      return route.fulfill({ json: session });
+    });
+    await page.route(`**/api/sessions/${session.id}/answer`, (route) => {
+      answers.push(route.request().postDataJSON());
+      delete session.request;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await expect(page.getByText("Which target?")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
+    await page
+      .getByRole("region", { name: "Agent questions" })
+      .getByRole("button", { name: "Answer" })
+      .click();
+    await page
+      .getByRole("dialog", { name: "Questions from claude" })
+      .getByRole("button", { name: "Fixture" })
+      .click();
+    await expect
+      .poll(() => answers)
+      .toEqual([{ requestId: "restored-question", questionIndex: 0, value: "fixture" }]);
+    await expect(
+      page.getByRole("list", { name: "Queued messages list" }).getByText("Retained prompt"),
+    ).toBeVisible();
+  });
+
+  test("reviews restored interface consent without flushing the cold queue", async ({ page }) => {
+    const message = "ordinary live queue during consent";
+    const error = "Answer the pending interface consent before queueing a message.";
+    const session = makeStoppedSession({
+      id: "detail-cold-restore-consent",
+      state: "stale",
+      queuedMessages: {
+        messages: ["Retained prompt"],
+        awaitingPrompt: false,
+        coldInputPending: true,
+      },
+    });
+    const decisions: unknown[] = [];
+    const queued: unknown[] = [];
+    await mockSessionDetail(page, session);
+    await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
+      const { operationId } = route.request().postDataJSON() as { operationId: string };
+      session.status = "running";
+      session.state = "needs_input";
+      session.runtimeAlive = true;
+      session.request = {
+        kind: "consent",
+        id: "restored-consent",
+        askedAt: new Date().toISOString(),
+        summary: "Allow the fixture flag?",
+        surfaces: ["CLI run"],
+        manifestArtifact: "interface-manifest.md",
+        images: [],
+        imageBytes: [],
+      };
+      session.lifecycle = lifecycleReceipt(operationId, session.id, "restore", "succeeded", 2);
+      return route.fulfill({ json: session });
+    });
+    await page.route(`**/api/sessions/${session.id}/send`, (route) => {
+      queued.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { error } });
+    });
+    await page.route(`**/api/sessions/${session.id}/answer`, (route) => {
+      decisions.push(route.request().postDataJSON());
+      delete session.request;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
+    const composer = page.getByPlaceholder("Message...");
+    await composer.fill(message);
+    await page.getByRole("button", { name: /^queue$/i }).click();
+    await expect(page.getByRole("alert").filter({ hasText: error })).toBeVisible();
+    expect(queued).toEqual([{ message, queue: true }]);
+    await expect(composer).toHaveValue(message);
+    await expect(page.getByText("Retained prompt")).toBeVisible();
+    await page
+      .getByRole("region", { name: "Interface consent" })
+      .getByRole("button", { name: "Review" })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Interface consent from claude" });
+    await expect(dialog.getByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(decisions).toEqual([]);
+    await dialog.getByRole("button", { name: "Reject" }).click();
+    await expect
+      .poll(() => decisions)
+      .toEqual([{ challenge: "restored-consent", decision: "rejected" }]);
+    await expect(page.getByText("Retained prompt")).toBeVisible();
   });
 
   test("restore failure shows a persistent dismissible toast", async ({ page }) => {
@@ -2721,6 +2869,150 @@ test.describe("S2b: Conversation dialog", () => {
 
 // S3: Message section
 test.describe("S3: Message section", () => {
+  test("adopts a durable queue receipt without clearing an identical recomposed draft", async ({
+    page,
+  }, testInfo) => {
+    const session = makeStoppedSession({
+      id: "detail-cold-prompt",
+      state: "stale",
+      coldPromptAvailable: true,
+    });
+    const requests: unknown[] = [];
+    let admit!: () => void;
+    const admission = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    await mockSessionDetail(page, session);
+    await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
+      requests.push(route.request().postDataJSON());
+      await admission;
+      session.queuedMessages = {
+        messages: ["Continue the task"],
+        awaitingPrompt: true,
+        coldInputPending: true,
+      };
+      await route.fulfill({ json: { sessionId: session.id, queued: true } });
+    });
+    await page.goto(`/sessions/${session.id}`);
+
+    const composer = page.getByPlaceholder("Message...");
+    const queue = page.getByRole("button", { name: /^queue$/i });
+    await expect(composer).toBeVisible();
+    await composer.fill("/status");
+    await expect(queue).toBeDisabled();
+    await composer.fill("Continue the task");
+    await expect(page.getByRole("button", { name: /^send now$/i })).toBeDisabled();
+    await expect(queue).toBeEnabled();
+    if (process.env.SPUR_SESSION_ARTIFACTS_DIR)
+      await page.screenshot({ path: testInfo.outputPath("cold-composer.png") });
+    await queue.click();
+
+    await expect(page.getByRole("button", { name: "Queueing message" })).toBeDisabled();
+    await composer.clear();
+    await composer.fill("Continue the task");
+    admit();
+    await expect(
+      page.getByRole("list", { name: "Queued messages list" }).getByText("Continue the task"),
+    ).toBeVisible();
+    expect(requests).toEqual([{ message: "Continue the task", queue: true, wakeIfStopped: true }]);
+    await expect(composer).toHaveValue("Continue the task");
+    if (process.env.SPUR_SESSION_ARTIFACTS_DIR)
+      await page.screenshot({ path: testInfo.outputPath("cold-queued.png") });
+  });
+
+  for (const acceptedAfterReceipt of [false, true]) {
+    test(`reconciles a cold receipt during oversized attachment validation (later accepted file: ${acceptedAfterReceipt})`, async ({
+      page,
+    }) => {
+      const session = makeStoppedSession({
+        id: "detail-cold-attachment-validation",
+        state: "stale",
+        coldPromptAvailable: true,
+      });
+      let admit!: () => void;
+      const admission = new Promise<void>((resolve) => {
+        admit = resolve;
+      });
+      await mockSessionDetail(page, session);
+      let sends = 0;
+      let restores = 0;
+      const removed: unknown[] = [];
+      await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
+        sends += 1;
+        await admission;
+        session.queuedMessages = {
+          messages: ["Continue the task", "Remove this follower"],
+          awaitingPrompt: true,
+          coldInputPending: true,
+        };
+        await route.fulfill({ json: { sessionId: session.id, queued: true } });
+      });
+      await page.route(`**/api/sessions/${session.id}/queue/remove`, (route) => {
+        removed.push(route.request().postDataJSON());
+        session.queuedMessages = {
+          messages: ["Continue the task"],
+          awaitingPrompt: true,
+          coldInputPending: true,
+        };
+        return route.fulfill({ json: session });
+      });
+      await page.route(`**/api/sessions/${session.id}/restore`, (route) => {
+        restores += 1;
+        return route.fulfill({ json: session });
+      });
+      await page.addInitScript(() => {
+        const read = FileReader.prototype.readAsDataURL;
+        FileReader.prototype.readAsDataURL = function (blob) {
+          if (blob instanceof File && blob.name === "large.txt") {
+            document.addEventListener("release-large-file", () => read.call(this, blob), {
+              once: true,
+            });
+          } else read.call(this, blob);
+        };
+      });
+      await page.goto(`/sessions/${session.id}`);
+      const composer = page.getByPlaceholder("Message...");
+      const dropFile = (oversized: boolean) =>
+        composer.evaluate((element, oversized) => {
+          const file = oversized
+            ? new File([new Uint8Array(6 * 1024 * 1024)], "large.txt", { type: "text/plain" })
+            : new File(["note"], "note.txt", { type: "text/plain" });
+          const dataTransfer = new DataTransfer();
+          dataTransfer.items.add(file);
+          element.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
+        }, oversized);
+
+      await composer.fill("Continue the task");
+      await page.getByRole("button", { name: /^queue$/i }).click();
+      await expect(page.getByRole("button", { name: "Queueing message" })).toBeDisabled();
+      await dropFile(true);
+      admit();
+      await expect(
+        page.getByRole("list", { name: "Queued messages list" }).getByText("Continue the task"),
+      ).toBeVisible();
+      if (!acceptedAfterReceipt) {
+        const remove = page.getByRole("button", { name: "Remove queued message #2" });
+        await expect(remove).toBeEnabled();
+        await expect(page.getByRole("button", { name: /^queue$/i })).toBeDisabled();
+        await composer.press("Meta+Enter");
+        await remove.click();
+        await expect.poll(() => removed).toEqual([{ message: "Remove this follower" }]);
+        const restore = page.getByRole("button", { name: "Restore", exact: true });
+        await expect(restore).toBeEnabled();
+        await restore.click();
+        await expect.poll(() => restores).toBe(1);
+      }
+      if (acceptedAfterReceipt) await dropFile(false);
+      await page.evaluate(() => document.dispatchEvent(new Event("release-large-file")));
+      if (acceptedAfterReceipt) {
+        await expect(page.getByRole("button", { name: "Remove note.txt" })).toBeVisible();
+      }
+      await expect(composer).toHaveValue(acceptedAfterReceipt ? "Continue the task" : "");
+      await expect(page.getByText(/Attachment "large.txt" is too large/)).toBeVisible();
+      expect(sends).toBe(1);
+    });
+  }
+
   test("textarea visible when session accepts input", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s3-1", runtimeAlive: true });
     await mockSessionDetail(page, session);
@@ -5941,52 +6233,75 @@ test.describe("S6: Terminal modal from detail page", () => {
       });
   });
 
-  test("direct-terminal send failing with 409 shows a rate-limited toast", async ({ page }) => {
-    const session = makeWorkingSession({ id: "detail-s6-rate-limited" });
-    await mockSessionDetail(page, session);
-    await mockTerminalWebSocket(page);
-    await page.route("**/api/runtime/terminal**", (route) => {
-      void route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ directTerminalPort: 14801 }),
+  for (const conflict of ["quota", "consent"] as const) {
+    test(`direct-terminal Queue shows the ${conflict} conflict`, async ({ page }) => {
+      const session = makeWorkingSession({ id: `detail-s6-${conflict}` });
+      const consentError = "Answer the pending interface consent before queueing a message.";
+      let submitted: unknown;
+      await mockSessionDetail(page, session);
+      await mockTerminalWebSocket(page);
+      await page.route("**/api/runtime/terminal**", (route) => {
+        void route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ directTerminalPort: 14801 }),
+        });
       });
-    });
-    await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
-      await route.fulfill({
-        status: 409,
-        contentType: "application/json",
-        body: JSON.stringify({ error: `Session ${session.id} is rate limited` }),
+      await page.route(`**/api/sessions/${session.id}/send`, async (route) => {
+        submitted = route.request().postDataJSON();
+        await route.fulfill({
+          status: 409,
+          json:
+            conflict === "quota"
+              ? {
+                  code: "session_rate_limited",
+                  error: `Session ${session.id} is rate limited`,
+                  sessionId: session.id,
+                  resetAt: null,
+                }
+              : { error: consentError },
+        });
       });
-    });
 
-    await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
-    await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
-      "data-ws-status",
-      "connected",
-    );
-
-    await page.locator('[data-testid="direct-terminal-surface"]').evaluate((surface) => {
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(new File(["PNG"], "terminal-paste.png", { type: "image/png" }));
-      surface.dispatchEvent(
-        new ClipboardEvent("paste", {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dataTransfer,
-        }),
+      await page.goto(`/sessions/${session.id}`);
+      await page.getByRole("button", { name: /^terminal$/i }).click();
+      await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+        "data-ws-status",
+        "connected",
       );
+
+      await page.locator('[data-testid="direct-terminal-surface"]').evaluate((surface) => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.items.add(new File(["PNG"], "terminal-paste.png", { type: "image/png" }));
+        surface.dispatchEvent(
+          new ClipboardEvent("paste", {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: dataTransfer,
+          }),
+        );
+      });
+
+      const modal = page.getByRole("dialog", { name: /confirm voice input/i });
+      await expect(modal.getByRole("img", { name: "terminal-paste.png" })).toBeVisible();
+      await modal.getByRole("button", { name: /add to queue/i }).click();
+      const quotaToast = page
+        .getByRole("alert")
+        .filter({ hasText: "this session is currently rate limited" });
+      if (conflict === "quota") {
+        await expect(quotaToast).toBeVisible();
+      } else {
+        await expect(modal.getByText(consentError)).toBeVisible();
+        await expect(page.getByText(consentError)).toHaveCount(1);
+        await expect(quotaToast).toHaveCount(0);
+        await expect(modal.getByRole("img", { name: "terminal-paste.png" })).toBeVisible();
+      }
+      expect(submitted).toMatchObject({
+        queue: true,
+        attachments: [{ name: "terminal-paste.png" }],
+      });
     });
-
-    const modal = page.getByRole("dialog", { name: /confirm voice input/i });
-    await expect(modal.getByRole("img", { name: "terminal-paste.png" })).toBeVisible();
-    await modal.getByRole("button", { name: /insert/i }).click();
-
-    await expect(
-      page.getByRole("alert").filter({ hasText: "this session is currently rate limited" }),
-    ).toBeVisible();
-  });
+  }
 
   test("returning to a visible tab does not reconnect an already-open terminal websocket", async ({
     page,

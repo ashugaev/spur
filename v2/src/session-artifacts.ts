@@ -297,6 +297,7 @@ export function deleteSessionArtifactById(
   dataDir: string,
   sessionId: string,
   artifactId: string,
+  expectedFile?: Pick<Stats, "dev" | "ino">,
 ): boolean {
   const normalizedId = parseArtifactRelativePath(artifactId);
   if (normalizedId === null) {
@@ -318,10 +319,14 @@ export function deleteSessionArtifactById(
     return false;
   }
   try {
-    if (!statSync(resolvedPath).isFile()) {
+    const file = expectedFile ? lstatSync(path) : statSync(resolvedPath);
+    if (
+      !file.isFile() ||
+      (expectedFile && (file.dev !== expectedFile.dev || file.ino !== expectedFile.ino))
+    ) {
       return false;
     }
-    rmSync(resolvedPath, { force: true });
+    rmSync(expectedFile ? path : resolvedPath, { force: true });
   } catch {
     return false;
   }

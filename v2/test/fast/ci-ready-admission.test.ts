@@ -871,13 +871,21 @@ test("required jobs retain admission, fan out after Quality and preserve readonl
   };
   for (const [file, ids] of Object.entries(expected)) {
     const definition = await workflow(file);
+    const executionIds = [...ids, ...(file === "ci.yml" ? ["install-candidate"] : [])];
     expect(
       new Set(
         Object.entries(definition.jobs)
-          .filter(([, job]) => job["runs-on"] === "self-hosted")
+          .filter(([, job]) => job["runs-on"] !== undefined)
           .map(([id]) => id),
       ),
-    ).toEqual(new Set([...ids, ...(file === "ci.yml" ? ["install-candidate"] : [])]));
+    ).toEqual(new Set(executionIds));
+    for (const id of executionIds) {
+      expect(present(definition.jobs[id])["runs-on"]).toBe(
+        file === "ci.yml" && (id === "playwright" || id === "install-candidate")
+          ? "ubuntu-24.04"
+          : "ubuntu-latest",
+      );
+    }
     expect(definition.permissions).toEqual({
       contents: "read",
       "pull-requests": "read",
@@ -950,7 +958,7 @@ test("PR install artifact follows Quality admission and binds the canonical expo
   expect(job.if).toBe("github.event_name == 'pull_request'");
   expect(job.needs).toBe("quality");
   expect(present(definition.jobs.quality).needs).toBe("quality-admission");
-  expect(job["runs-on"]).toBe("self-hosted");
+  expect(job["runs-on"]).toBe("ubuntu-24.04");
   expect(job["timeout-minutes"]).toBe(20);
   expect(job.env).toEqual({ SPUR_BUILD_RESTART: "0" });
   const steps = present(job.steps);

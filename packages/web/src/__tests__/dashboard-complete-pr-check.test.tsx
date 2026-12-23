@@ -516,6 +516,48 @@ describe("Dashboard lifecycle reconciliation", () => {
   const restoreButton = () =>
     screen.queryByRole("button", { name: `Restore session ${source.id}` });
 
+  it("keeps Closed unnumbered when desk reconciliation replaces the first history read", async () => {
+    const fetch = vi.mocked(globalThis.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const firstHistory = deferredResponse();
+    const historyReads: Array<AbortSignal | null | undefined> = [];
+    let historyReady = false;
+    fetch.mockImplementation((input, init) => {
+      if (typeof input !== "string" || !input.includes("scope=all")) return fallback(input, init);
+      historyReads.push(init?.signal);
+      if (historyReads.length === 1) return firstHistory.promise;
+      if (!historyReady) return Promise.resolve(new Response("{}", { status: 502 }));
+      return Promise.resolve(
+        Response.json({
+          ...list,
+          sessions: [...list.sessions, { ...source, id: "older-closed", status: "completed" }],
+          nextCursor: null,
+        }),
+      );
+    });
+
+    const { client } = render(<Dashboard />);
+    await clickDone();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Filters", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Closed", exact: true }));
+    await waitFor(() => expect(historyReads).toHaveLength(1));
+
+    current.set(source.id, { ...source, status: "completed" });
+    await act(async () => {
+      post.resolve(Response.json({ completedIds: [source.id] }));
+    });
+    expect(
+      await screen.findByText("Session list incomplete. Retrying automatically."),
+    ).toBeVisible();
+    expect(historyReads[0]?.aborted).toBe(true);
+    expect(screen.getByRole("button", { name: "Closed", exact: true })).toBeVisible();
+
+    historyReady = true;
+    await refetch(client);
+    expect(screen.getByRole("button", { name: "Closed: 2" })).toBeVisible();
+  });
+
   it.each(["success", "error", "pr-check"] as const)(
     "dismisses leave-open before pending complete and refresh settle: %s",
     async (outcome) => {

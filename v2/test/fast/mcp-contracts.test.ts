@@ -133,20 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "2f39b8eb9786059f13d189232341892bbf5a9eccea044a169fae63ff53b6abde",
-  "types.ts": "9f0477d384f24d35b81920c4a557c8d5c9353e7ed9e392f64c1473f89af86a85",
-  "cron-job-editor.ts": "76b375be2896e7b73de9651696139baee87fc06a23d280afaccfb124b08bb3bc",
-  "session-service.ts": "b22e3528719cb43537013761cf8f9f135342eda71b6320c1b2570d716e06c4c2",
-  "session-transitions.ts": "e4c68bf17e05acda14330424a9fb4ff4e40cc4680de4ddef183147e7b8813003",
-  "session-slots.ts": "7b5627ebba2296a64c6e0c5f073f581291060baa96e4710cf28ebed891abc7cd",
-  "task-status.ts": "0ae568c9b50b2b1214431479b8e09afe39683237c19015056ff4313da3c2944f",
-  "session-lifecycle.ts": "ccfe57b68acdd28ec495f20da3b2b505628f8ec259f7488d774fec48ec7078bc",
-  "session-memory.ts": "4d63c0a4bfb336a0a53e38879219664497c4be613a3a61761294128c8c072f9a",
-  "shared-memory.ts": "36c8f9100fa4f8ad3e9938d16781a923fff276f50d83e13723cc9f7a0965bd57",
+  "server.ts": "b8803d3c08555ca1b65bfee4884e62240a93ce873d7c934a38301f61c0833c61",
+  "types.ts": "5e9838dc9ba383a7334654c5b081b41c4f9086ec8abb22c56eb4e1c438011df5",
+  "cron-job-editor.ts": "cb1ec612bca6c8dbd3553d090275cd222ffdbba6c3de672dfb10d02c191a1fff",
+  "session-service.ts": "59d65544f6d3d45d9ed43e5dc54aff3944c598666e70a4688eaa30c21127fe6c",
+  "session-summary.ts": "602a27144639471f8cbafa90551ee36cb62a0f2fb59b1c00045d514651660d97",
+  "session-transitions.ts": "25a12e51c051dc0c142d19c8e721b4ad053ee3e5f7f286b555232cf3d5c03132",
+  "session-slots.ts": "ac033cff627d721333c81c11eff70639ba0d608f69ba743fab974940ca078c11",
+  "task-status.ts": "b738e599ffe445a4b5333d7bcf3c332838d704c574d94a61a124570b18bfba66",
+  "session-lifecycle.ts": "f27a520c349e9e7f524fa5dc96af6755a267bece4d9132a4e427f3560ab482b8",
+  "session-memory.ts": "ae0394a0157cfd3f23b3771b9330d5854960392278c968287da70bd5bbcbeb71",
+  "shared-memory.ts": "c4e4de5965814050966fa87cc2aa6a7e462d019b89c1497f003978c5c61f1352",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "25e9e5b3b7da9c3a4c4782a98917b3fc3e6ecccd5549e7c7d54be891ed757377",
-  "todo.ts": "660978cc33f8bdd1333150c539c02daaa328bf18c556cf23fb23cef79c7e2deb",
-  "auto-ping.ts": "990ce8cf1c104b0e0f4015e2d61cf9964f72831a28dcb7a601f6148107ef229d",
+  "agents/models.ts": "ed66a659edf2838aa50fecc1163bf8ec0c4af162a0151fbf63d35fa53ded3aef",
+  "todo.ts": "eb874d445fc2913c790144a1c4df31160f9073d26d1c3b929e001e9575ed014f",
+  "auto-ping.ts": "6c9b286d2d8b5cdd4201f7d4ee696eaae383ded8f84da85053d3965fb29b4138",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -212,6 +213,15 @@ describe("daemon MCP operation contracts", () => {
     );
     expect(getDaemonOperation("list_session_transitions")?.path).toBe("/sessions/transitions");
     expect(getDaemonOperation("spawn_background_session")?.path).toBe("/sessions/background");
+    const backlogField = expect.objectContaining({
+      name: "backlogUrl",
+      type: "string",
+      required: false,
+    });
+    expect(getDaemonOperation("spawn_background_session")?.body?.fields).toContainEqual(
+      backlogField,
+    );
+    expect(getDaemonOperation("spawn_session")?.body?.fields).not.toContainEqual(backlogField);
     expect(getDaemonOperation("missing")).toBeUndefined();
     expect(getDaemonOperation("get_source_info")?.query).toContainEqual(
       expect.objectContaining({ name: "diagnostics", type: '"1"', required: false }),
@@ -248,10 +258,14 @@ describe("daemon MCP operation contracts", () => {
     }
     expect(getDaemonOperation("get_session")?.responses[0]?.description).toBe("SessionView");
     expect(getDaemonOperation("list_sessions")?.responses[0]?.description).toBe(
-      "SessionListView[]; x-spur-lifecycle-instance-id header",
+      "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
     );
     expect(getDaemonOperation("list_sessions")?.query).toContainEqual(
-      expect.objectContaining({ name: "view", type: '"full"|"dashboard"', required: false }),
+      expect.objectContaining({
+        name: "view",
+        type: '"full"|"dashboard"|"summary"',
+        required: false,
+      }),
     );
   });
 
@@ -523,6 +537,7 @@ describe("daemon MCP operation contracts", () => {
       ["set_task_status", "TaskStatusRequest"],
     ] as const;
     for (const [id, dto] of mappings) {
+      const expected = interfaceFields(types, dto);
       const actual = getDaemonOperation(id)?.body?.fields.map(({ name, required }) => ({
         name,
         required,
@@ -530,7 +545,11 @@ describe("daemon MCP operation contracts", () => {
       expect(
         actual?.sort((a, b) => a.name.localeCompare(b.name)),
         id,
-      ).toEqual(interfaceFields(types, dto).sort((a, b) => a.name.localeCompare(b.name)));
+      ).toEqual(
+        expected
+          .filter(({ name }) => id !== "spawn_session" || name !== "backlogUrl")
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      );
     }
     for (const id of [
       "spawn_session",

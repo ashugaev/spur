@@ -30,6 +30,7 @@ import {
   type ReviewSnapshot,
   type RuntimeLogCursorState,
   type SessionQueuedMessagesState,
+  type FinalQuestionAnswerBinding,
   type SubmitAckBaseline,
   type ServiceInstanceRecord,
   type ServiceSourceState,
@@ -959,14 +960,87 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
 function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
+  const cold = queuedMessages.coldInput;
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(cold &&
+    typeof cold.agentSessionId === "string" &&
+    Array.isArray(cold.messages) &&
+    cold.messages.every((message) => typeof message === "string")
+      ? {
+          coldInput: {
+            agentSessionId: cold.agentSessionId,
+            messages: cold.messages,
+            ...(cold.restoreAttempted === true ? { restoreAttempted: true as const } : {}),
+            ...(cold.attempt &&
+            typeof cold.attempt.message === "string" &&
+            typeof cold.attempt.typedAt === "string"
+              ? {
+                  attempt: {
+                    ...normalizeQueuedMessageTyped(cold.attempt),
+                    ...(typeof cold.attempt.queueMessage === "string"
+                      ? { queueMessage: cold.attempt.queueMessage }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
-// A malformed ackBaseline drops alone: the marker then re-queues on restart,
-// the same as an unconfirmed ack.
+function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQuestionAnswers"] {
+  if (value === undefined) return undefined;
+  const valid = (entry: unknown): entry is FinalQuestionAnswerBinding => {
+    if (!isRecord(entry) || !isRecord(entry.owner)) return false;
+    const owner = entry.owner;
+    return (
+      typeof entry.message === "string" &&
+      entry.message.length > 0 &&
+      typeof entry.requestId === "string" &&
+      entry.requestId.length > 0 &&
+      typeof entry.revision === "number" &&
+      Number.isSafeInteger(entry.revision) &&
+      entry.revision >= 0 &&
+      typeof owner.agent === "string" &&
+      ["claude", "codex", "cursor", "opencode"].includes(owner.agent) &&
+      [
+        "id",
+        "workspaceId",
+        "agentLaunchId",
+        "tmuxSession",
+        "launchCommand",
+        "worktreePath",
+        "project",
+      ].every((key) => typeof owner[key] === "string" && owner[key].length > 0) &&
+      (owner.agentSessionId === undefined ||
+        (typeof owner.agentSessionId === "string" && owner.agentSessionId.length > 0))
+    );
+  };
+  // Never drop a corrupt fence and expose its text as an ordinary queued send.
+  if (!Array.isArray(value) || value.length === 0 || !value.every(valid)) return null;
+  if (new Set(value.map((entry) => entry.message)).size !== value.length) return null;
+  return value.map(({ message, requestId, revision, owner }) => ({
+    message,
+    requestId,
+    revision,
+    owner: {
+      id: owner.id,
+      agent: owner.agent,
+      agentLaunchId: owner.agentLaunchId,
+      ...(owner.agentSessionId !== undefined ? { agentSessionId: owner.agentSessionId } : {}),
+      tmuxSession: owner.tmuxSession,
+      launchCommand: owner.launchCommand,
+      worktreePath: owner.worktreePath,
+      project: owner.project,
+      workspaceId: owner.workspaceId,
+    },
+  }));
+}
+
+// Drop a malformed baseline while retaining the typed marker and its queue scope.
 function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {
@@ -1347,6 +1421,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "bareSpawnMessage",
       "preflightBatchId",
       "slots",
+      "backlogUrl",
       "selfDestruct",
       "bootstrap",
       "authAccountId",
@@ -1369,6 +1444,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "reuseWorkspaceSessionId",
     "preflightBatchId",
     "claudeAccountId",
+    "backlogUrl",
   ]) {
     durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
   }
@@ -1640,6 +1716,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const preflightTokenUsage = normalizePreflightTokenUsage(normalizedSession.preflightTokenUsage);
   const rateLimitClearFence = normalizeRateLimitClearFence(normalizedSession.rateLimitClearFence);
   const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
+  const finalQuestionAnswers = normalizeFinalQuestionAnswers(
+    normalizedSession.finalQuestionAnswers,
+  );
   const parsedAuth =
     normalizedSession.auth === undefined
       ? undefined
@@ -1786,6 +1865,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
+    ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
       ? { submitRequeuedMessage: normalizedSession.submitRequeuedMessage }
@@ -1988,7 +2068,7 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
   return names;
 }
 
-export function listSessions(dataDir: string): SessionRecord[] {
+export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   if (!existsSync(rootDir)) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
@@ -2001,6 +2081,7 @@ export function listSessions(dataDir: string): SessionRecord[] {
   const visitedDirs = new Set<string>();
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    if (projects.length && !projects.includes(entry.name)) continue;
     const projectDir = join(rootDir, entry.name);
     visitedDirs.add(projectDir);
     for (const fileName of listSessionDirJsonNames(projectDir)) {
@@ -2013,9 +2094,11 @@ export function listSessions(dataDir: string): SessionRecord[] {
     }
   }
 
-  pruneStaleSessionFileCacheEntries(rootDir, visited);
-  pruneInvalidSessionLogEntries(rootDir, visited);
-  pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  if (!projects.length) {
+    pruneStaleSessionFileCacheEntries(rootDir, visited);
+    pruneInvalidSessionLogEntries(rootDir, visited);
+    pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  }
 
   sessions.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   return sessions;

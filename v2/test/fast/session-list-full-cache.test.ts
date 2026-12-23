@@ -77,6 +77,82 @@ afterEach(async () => {
 });
 
 describe("full-view list cache", () => {
+  it.each([
+    ["manual_pause", "stopped"],
+    ["memory_shed", "stopped"],
+    ["token_budget", "error"],
+    ["stale_timeout", "stale"],
+    ["runtime_lost", "error"],
+  ] as const)(
+    "preserves %s lifecycle and historical diagnostics in cached lists",
+    async (stopReason, state) => {
+      const session = stopped("parked", {
+        stopReason,
+        error: "Session status detection failed: tmux probe aborted",
+        errorSource: "runtime_probe",
+      });
+      metadata.writeSession(TEST_DATA_DIR, session);
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: false,
+      });
+      for (const view of ["full", "dashboard", "full", "dashboard"] as const) {
+        if (view === "dashboard") await sessionServiceInternals(service).runDashboardCacheTick();
+        const rows = await service.list({ view });
+        expect(
+          rows.find((row) => row.id === session.id),
+          view,
+        ).toMatchObject({
+          status: stopReason === "token_budget" ? "budget_limited" : "stopped",
+          state,
+          stateSource: "status",
+          error: session.error,
+        });
+        expect(metadata.readSession(TEST_DATA_DIR, session.id)).toMatchObject({
+          error: session.error,
+          errorSource: session.errorSource,
+        });
+      }
+    },
+  );
+
+  it.each(["manual_pause", "stale_timeout"] as const)(
+    "keeps fresh workspace failure on a deliberately stopped dead session in full and dashboard lists: %s",
+    async (stopReason) => {
+      const session = stopped("parked", {
+        stopReason,
+        error: "Session status detection failed: tmux probe aborted",
+        errorSource: "runtime_probe",
+      });
+      metadata.writeSession(TEST_DATA_DIR, session);
+      vi.spyOn(sessionServiceInternals(service), "readRuntimeSnapshot").mockResolvedValue({
+        runtimeAlive: false,
+        paneUsable: false,
+        processAlive: false,
+        probeUnresponsive: false,
+      });
+      probeWorkspaceMock.mockReturnValue({
+        exists: false,
+        missing: false,
+        diagnostic: "workspace stat failed: permission denied",
+      });
+      for (const view of ["full", "dashboard", "full", "dashboard"] as const) {
+        if (view === "dashboard") await sessionServiceInternals(service).runDashboardCacheTick();
+        const rows = await service.list({ view });
+        const result = rows.find((row) => row.id === session.id);
+        const error = "Session status detection failed: workspace stat failed: permission denied";
+        expect(result).toMatchObject({ state: "error", error });
+        expect(result).not.toHaveProperty("workspaceDiagnostic");
+        expect(metadata.readSession(TEST_DATA_DIR, session.id)).toMatchObject({
+          error,
+          errorSource: "other",
+        });
+      }
+    },
+  );
+
   it("serves unchanged non-running rows from the full-view cache and enriches running rows per request", async () => {
     const runningIds = writeFleet(450, 50);
     const first = await service.list();

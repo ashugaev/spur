@@ -44,6 +44,7 @@ Capabilities loaded by description match. Source: .claude/skills/
   design              .claude/skills/design/SKILL.md              Prepare proposed UI screenshots and approval handoff
   code-simplifier     .claude/skills/code-simplifier/SKILL.md     Reduce diff overhead before review
   github              .claude/skills/github/SKILL.md              Use gh CLI for PRs, issues, checks, or releases
+  linear              .claude/skills/linear/SKILL.md              Connect Linear or read/write Linear issues and comments on request
   shallow-scoring     .claude/skills/shallow-scoring/SKILL.md     Route a task to a deliberation tier by ambiguity × blast radius
   self-verify         .claude/skills/self-verify/SKILL.md         Final close-out gate validation
   telegram            .claude/skills/telegram/SKILL.md            Send Telegram notification
