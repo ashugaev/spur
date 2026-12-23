@@ -1,11 +1,18 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { Script, constants } from "node:vm";
 import { expect, test, vi } from "vitest";
 import { parse } from "yaml";
 import { plan, capability } from "./review-feedback.fixture.js";
-import { manifestDigest, baselineDigest, parseAssessment } from "../../src/review-interface.js";
 import {
+  digest,
+  manifestDigest,
+  baselineDigest,
+  parseAssessment,
+} from "../../src/review-interface.js";
+import {
+  assessmentCorrectionBody,
   consentBody,
   stateBody,
   readStateBody,
@@ -149,6 +156,8 @@ function fixture(number = 2, head = H, base = B) {
     id: 201 + index,
     user: users[state.lane],
     body: stateBody(state),
+    created_at: iso(),
+    updated_at: iso(),
     performed_via_github_app: {
       id: state.lane === "code" ? policy.codeAppId : policy.browserAppId,
     },
@@ -170,12 +179,16 @@ function fixture(number = 2, head = H, base = B) {
       decision: "approved",
       generation: 1,
     }),
+    created_at: iso(),
+    updated_at: iso(),
   });
   return {
     pr: {
       number,
       state: "open",
       draft: false,
+      comments: comments.length,
+      changed_files: 1,
       user: { id: 99 },
       head: { sha: head, ref: `feature/pr-${number}`, repo: { id: 1, full_name: repository } },
       base: { sha: base, ref: "main", repo: { id: 1, full_name: repository } },
@@ -197,6 +210,241 @@ test("canonical standalone assessment uses the existing manifest and baseline wi
   expect(actual.manifestDigest).toBe(manifestDigest(present(state.assessment).manifest));
   expect(actual.baselineDigest).toBe(baselineDigest(present(state.assessment).manifest));
   expect(controller.reviewReadiness(policy, actors, fixture()).ready).toBe(true);
+});
+
+function currentNativeBody(state: LaneState) {
+  return nativeReviewBody(
+    parseRequest({
+      ...state,
+      contractDigest: policy.contractDigest,
+      receipt: "r",
+      body: "No blockers. Verdict: APPROVE.",
+      verdict: "APPROVED",
+      rows: [{ status: "passed", evidence: "proof" }],
+    }),
+    state.session,
+  );
+}
+
+function addCorrections(f: ReturnType<typeof fixture>, change: "scope" | "dispositions" = "scope") {
+  const code = present(f.comments[0]);
+  const assessment = structuredClone(present(readStateBody(code.body).assessment));
+  if (change === "scope") present(assessment.manifest.surfaces[0]).after = ["corrected"];
+  else present(assessment.dispositions[0]).evidence = ["corrected caller proof"];
+  const originals = f.comments.slice(0, 2);
+  originals.forEach((row, index) => {
+    const original = readStateBody(row.body);
+    present(f.reviews[index]).body = currentNativeBody(original);
+    f.comments.push({
+      ...row,
+      id: 301 + index,
+      body: assessmentCorrectionBody({
+        ...original,
+        appId: row.performed_via_github_app.id,
+        actor: row.user.login,
+        reviewId: present(original.reviewId),
+        verdict: "APPROVED",
+        contractDigest: policy.contractDigest,
+        originalCommentId: row.id,
+        originalBodyDigest: createHash("sha256").update(row.body, "utf8").digest("hex"),
+        oldAssessmentDigest: digest(original.assessment),
+        assessment,
+      }),
+    });
+  });
+  const consent = present(f.comments[2]);
+  f.comments.push({
+    ...consent,
+    id: 303,
+    body: consentBody({
+      ...readConsentBody(consent.body),
+      manifestDigest: manifestDigest(assessment.manifest),
+      baselineDigest: baselineDigest(assessment.manifest),
+      generation: 2,
+    }),
+  });
+  f.pr.comments = f.comments.length;
+  return assessment;
+}
+
+function ready(f: ReturnType<typeof fixture>) {
+  try {
+    return controller.reviewReadiness(policy, actors, f).ready;
+  } catch {
+    return false;
+  }
+}
+
+test("current App corrections replace assessments while native approval and corrected consent stay required", () => {
+  const f = fixture();
+  expect(ready(f)).toBe(true);
+  addCorrections(f);
+  expect(ready(f)).toBe(true);
+  f.comments.pop();
+  f.pr.comments = f.comments.length;
+  expect(ready(f)).toBe(false);
+});
+
+test("disposition corrections retain prior scope consent and require the bound approvals", () => {
+  const f = fixture();
+  addCorrections(f, "dispositions");
+  f.comments.pop();
+  f.pr.comments = f.comments.length;
+  expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+    ready: true,
+    reviewIds: [101, 102],
+    correctionHistory: true,
+  });
+
+  const prior = present(f.comments[2]);
+  f.comments.push({
+    ...prior,
+    id: 303,
+    body: consentBody({ ...readConsentBody(prior.body), generation: 2, decision: "revoked" }),
+  });
+  f.pr.comments = f.comments.length;
+  expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+    ready: false,
+    reason: "consent-not-approved",
+  });
+
+  f.comments.pop();
+  f.pr.comments = f.comments.length;
+  present(f.reviews[0]).state = "DISMISSED";
+  expect(ready(f)).toBe(false);
+});
+
+test.each(["rejected", "revoked"] as const)(
+  "an unrelated %s scope proposal proves no correction history",
+  (decision) => {
+    const f = fixture();
+    addCorrections(f);
+    f.comments.splice(3, 2);
+    const proposal = present(f.comments[3]);
+    proposal.body = consentBody({ ...readConsentBody(proposal.body), decision });
+    f.pr.comments = f.comments.length;
+    expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+      ready: true,
+      correctionHistory: false,
+    });
+  },
+);
+
+test("withdrawing an approved alternate scope retains evidence after its corrections disappear", () => {
+  const f = fixture();
+  addCorrections(f);
+  f.comments.splice(3, 2);
+  const approval = present(f.comments[3]);
+  f.comments.push({
+    ...approval,
+    id: 304,
+    body: consentBody({
+      ...readConsentBody(approval.body),
+      generation: 3,
+      decision: "revoked",
+    }),
+  });
+  f.pr.comments = f.comments.length;
+  expect(controller.reviewReadiness(policy, actors, f)).toMatchObject({
+    ready: false,
+    reason: "assessment-consent-scope-unconfirmed",
+  });
+});
+
+test.each([
+  "wrong App",
+  "edited original",
+  "edited correction",
+  "tampered correction digest",
+  "duplicate correction",
+  "unknown version",
+  "incomplete comments",
+  "changed paths",
+  "dismissed current review",
+  "removed one correction",
+  "removed both corrections with newer consent retained",
+])("corrections fail closed on %s", (failure) => {
+  const f = fixture();
+  addCorrections(f);
+  const correction = present(f.comments[3]);
+  if (failure === "wrong App") correction.performed_via_github_app = { id: policy.browserAppId };
+  if (failure === "edited original") present(f.comments[0]).updated_at = iso(1000);
+  if (failure === "edited correction") correction.updated_at = iso(1000);
+  if (failure === "tampered correction digest")
+    correction.body = correction.body.replace(
+      /"correctionDigest":"[a-f0-9]{64}"/,
+      `"correctionDigest":"${"f".repeat(64)}"`,
+    );
+  if (failure === "duplicate correction") f.comments.push({ ...correction, id: 305 });
+  if (failure === "unknown version")
+    correction.body = correction.body.replace("state v2", "state v3");
+  if (failure === "incomplete comments") f.comments.pop();
+  if (failure === "changed paths") present(f.files[0]).filename = "unknown.ts";
+  if (failure === "dismissed current review") present(f.reviews[0]).state = "DISMISSED";
+  if (failure === "removed one correction") f.comments.splice(3, 1);
+  if (failure === "removed both corrections with newer consent retained") f.comments.splice(3, 2);
+  if (failure !== "incomplete comments") f.pr.comments = f.comments.length;
+  expect(ready(f)).toBe(false);
+});
+
+test("a corrected lane can agree with the other lane's unchanged v1 assessment", () => {
+  const f = fixture();
+  const assessment = addCorrections(f);
+  f.comments.splice(4, 1);
+  const browser = present(f.comments[1]);
+  browser.body = stateBody({ ...readStateBody(browser.body), assessment });
+  f.pr.comments = f.comments.length;
+  expect(ready(f)).toBe(true);
+});
+
+test("fresh legacy reviews can reuse their scope consent after an intervening scope", () => {
+  const f = fixture();
+  addCorrections(f);
+  f.comments.splice(3, 2);
+  f.pr.comments = f.comments.length;
+  expect(ready(f)).toBe(false);
+
+  f.comments.slice(0, 2).forEach((original, index) => {
+    const old = readStateBody(original.body);
+    const state = { ...old, attempt: `legacy-refresh-${old.lane}`, reviewId: 103 + index };
+    f.reviews.push({
+      ...present(f.reviews[index]),
+      id: state.reviewId,
+      submitted_at: iso(1000),
+      body: currentNativeBody(state),
+    });
+    f.comments.push({ ...original, id: 304 + index, body: stateBody(state) });
+  });
+  f.pr.comments = f.comments.length;
+  expect(ready(f)).toBe(true);
+});
+
+test("superseded dismissed approval supports continuity only and fresh native approval owns readiness", () => {
+  const f = fixture();
+  const assessment = addCorrections(f);
+  const old = present(f.reviews[0]);
+  old.state = "DISMISSED";
+  expect(ready(f)).toBe(false);
+
+  const original = present(f.comments[0]);
+  const replacement = {
+    ...readStateBody(original.body),
+    attempt: "replacement",
+    reviewId: 103,
+    assessment,
+  };
+  f.reviews.push({
+    ...old,
+    id: replacement.reviewId,
+    state: "APPROVED",
+    body: currentNativeBody(replacement),
+    submitted_at: iso(1000),
+  });
+  f.comments.push({ ...original, id: 304, body: stateBody(replacement) });
+  f.pr.comments = f.comments.length;
+  expect(ready(f)).toBe(true);
+  old.body = old.body.replace("Status: APPROVED", "Status: CHANGES_REQUESTED");
+  expect(ready(f)).toBe(false);
 });
 
 const mutations: [string, (value: ReturnType<typeof fixture>) => void][] = [
@@ -583,6 +831,22 @@ function harness(
     },
   };
 }
+
+test("trusted controller admits complete stable corrected history and releases on concurrent edits", async () => {
+  const settled = harness(true);
+  addCorrections(settled.own);
+  expect((await controller.runAdmission(settled.input)).classification).toBe("ready");
+
+  const moved = harness(true, "closed");
+  addCorrections(moved.own);
+  let historyReads = 0;
+  moved.setHook((path) => {
+    if (path.endsWith("/issues/1/comments") && ++historyReads === 2)
+      present(moved.own.comments[3]).updated_at = iso(1000);
+  });
+  expect((await controller.runAdmission(moved.input)).classification).toBe("ordinary");
+  expect(historyReads).toBe(2);
+});
 
 test("genuine ready own PR is admitted immediately after final H/B and trusted target reads", async () => {
   const h = harness(true);

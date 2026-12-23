@@ -147,7 +147,7 @@ const reviewedFingerprints = {
   "todo.ts": "b54a89a63ef91ba0d98c190d2c7253cb28e5b9bd66df35a56ce7e7f62fce3f81",
   "auto-ping.ts": "11ce2c85526d9fad940a4d15cd6564982b2ae34d25ff26bb9138cd81b1f65ccf",
   "review-interface.ts": "3cd868f605946f29e66e96b0721adddebd9b2783a9101924d8ec489a1e37122b",
-  "review-interface-consent.ts": "67ca49850496ab67c9068edbcc44a6746bda1c08f97124619ffb3b5d98d09144",
+  "review-interface-consent.ts": "eb4bc41a2e45a2b1a2733778e16155b52bac702a3fd0dd186bfb32eb5b019556",
 };
 
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".

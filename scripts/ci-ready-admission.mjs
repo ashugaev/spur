@@ -22,6 +22,7 @@ const HASH = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 const STATE = "Spur review state v1\n";
+const CORRECTION = "Spur review state v2\n";
 const CONSENT = "Spur interface consent v1\n";
 const RESERVED = /(?:^|\n)(?:<!--[ \t]*)?Spur (?:review state|interface consent) v/g;
 
@@ -63,6 +64,7 @@ export function parsePolicy(value, repository) {
   };
 }
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const bodyDigest = (body) => createHash("sha256").update(body, "utf8").digest("hex");
 function clauses(value) {
   insist(Array.isArray(value), "invalid-manifest-clauses");
   const rows = value.map((entry) => text(entry).trim());
@@ -145,6 +147,9 @@ function recognizes(body, marker) {
     body.startsWith(prefix) || new RegExp(`(?:^|\\n)[\\t ]*<!--[\\t\\r\\n ]*${prefix}`).test(body)
   );
 }
+function hasVersion(body, marker) {
+  return body.startsWith(marker) || body.includes(`\n\n<!-- ${marker}`);
+}
 export function envelopePayload(body, marker) {
   insist(
     Buffer.byteLength(body, "utf8") <= 256 * 1024 && [...body.matchAll(RESERVED)].length === 1,
@@ -204,6 +209,58 @@ function laneState(value) {
     "invalid-lane-state",
   );
   return { ...state, assessment };
+}
+function assessmentWire({ status, manifest, dispositions }) {
+  return { status, manifest, dispositions };
+}
+function correctionState(value) {
+  const row = record(value);
+  const assessment = canonicalAssessment(row.assessment);
+  const payload = {
+    version: 2,
+    kind: "assessment-correction",
+    repo: text(row.repo),
+    pr: positive(row.pr),
+    lane: row.lane,
+    session: text(row.session),
+    attempt: text(row.attempt),
+    H: text(row.H),
+    B: text(row.B),
+    appId: positive(row.appId),
+    actor: text(row.actor),
+    reviewId: positive(row.reviewId),
+    verdict: "APPROVED",
+    contractDigest: text(row.contractDigest),
+    evidenceDigest: text(row.evidenceDigest),
+    originalCommentId: positive(row.originalCommentId),
+    originalBodyDigest: text(row.originalBodyDigest),
+    oldAssessmentDigest: text(row.oldAssessmentDigest),
+    assessment: assessmentWire(assessment),
+  };
+  const correctionDigest = digest(["Spur review assessment correction v2", payload]);
+  insist(
+    Object.keys(row).length === Object.keys(payload).length + 1 &&
+      Object.keys(payload).every((key) => Object.hasOwn(row, key)) &&
+      row.version === payload.version &&
+      row.kind === payload.kind &&
+      ["code", "browser"].includes(row.lane) &&
+      row.verdict === payload.verdict &&
+      /^[\w.-]+$/.test(payload.session) &&
+      /^[\w.-]+$/.test(payload.attempt) &&
+      HASH.test(payload.H) &&
+      HASH.test(payload.B) &&
+      [
+        payload.contractDigest,
+        payload.evidenceDigest,
+        payload.originalBodyDigest,
+        payload.oldAssessmentDigest,
+      ].every((value) => DIGEST.test(value)) &&
+      assessment.status === "required" &&
+      assessment.manifest.repository === payload.repo &&
+      row.correctionDigest === correctionDigest,
+    "invalid-assessment-correction",
+  );
+  return { ...payload, assessment };
 }
 function consentState(value) {
   const state = record(value);
@@ -267,6 +324,117 @@ function nativeBodyMatches(vote, state, contract) {
   );
 }
 
+function laneAuthorMatches(row, actor, login, appId) {
+  const user = record(row.user);
+  return (
+    user.id === actor &&
+    user.type === "Bot" &&
+    user.login === login &&
+    (!row.performed_via_github_app || record(row.performed_via_github_app).id === appId)
+  );
+}
+function immutableComment(row) {
+  timestamp(row.created_at);
+  insist(row.created_at === row.updated_at, "assessment-history-edited");
+}
+const attemptKeys = ["repo", "pr", "lane", "session", "attempt", "H", "B"];
+function sameLaneAttempt(first, second) {
+  return attemptKeys.every((key) => first[key] === second[key]);
+}
+function sameAssessmentScope(first, second) {
+  return (
+    first.manifestDigest === second.manifestDigest && first.baselineDigest === second.baselineDigest
+  );
+}
+function correctionNativeMatches(review, original, correction, effective) {
+  if (
+    review.commit_id !== original.H ||
+    (review.state !== "APPROVED" && (effective || review.state !== "DISMISSED"))
+  )
+    return false;
+  const trailer = `\n\n<!--\n\nSpur review attempt: ${original.attempt}\nLane: ${original.lane}\nH: ${original.H}\nB: ${original.B}\nContractDigest: ${correction.contractDigest}\nStatus: APPROVED\n-->\n\nWritten by Spur · ${original.session}`;
+  return (
+    text(review.body).endsWith(trailer) &&
+    (review.body.match(/\nSpur review attempt: /g) ?? []).length === 1
+  );
+}
+
+function correctedAssessment(rows, latest, vote, snapshot, identity) {
+  const { actor, login, appId } = identity;
+  let latestOriginal;
+  const originalsByAttempt = new Map();
+  const correctedAttempts = new Map();
+  let selected;
+  for (const row of [...rows].reverse()) {
+    insist(laneAuthorMatches(row, actor, login, appId), "assessment-author-mismatch");
+    if (hasVersion(row.body, STATE)) {
+      const state = laneState(envelopePayload(row.body, STATE));
+      insist(
+        state.repo === latest.repo && state.pr === latest.pr && state.lane === latest.lane,
+        "assessment-scope-mismatch",
+      );
+      latestOriginal = { row, state };
+      const originals = originalsByAttempt.get(state.attempt);
+      if (originals) originals.push(latestOriginal);
+      else originalsByAttempt.set(state.attempt, [latestOriginal]);
+      continue;
+    }
+    const correction = correctionState(envelopePayload(row.body, CORRECTION));
+    const original = latestOriginal;
+    insist(
+      original &&
+        correction.appId === appId &&
+        correction.actor === login &&
+        correction.repo === latest.repo &&
+        correction.pr === latest.pr &&
+        correction.lane === latest.lane &&
+        correction.originalCommentId === original.row.id &&
+        sameLaneAttempt(correction, original.state) &&
+        original.state.status === "APPROVED" &&
+        correction.reviewId === original.state.reviewId &&
+        correction.evidenceDigest === original.state.evidenceDigest &&
+        original.state.assessment?.status === "required" &&
+        original.state.assessment.manifest.repository === correction.repo &&
+        original.state.assessment.manifest.baseBranch ===
+          correction.assessment.manifest.baseBranch &&
+        correction.originalBodyDigest === bodyDigest(original.row.body) &&
+        correction.oldAssessmentDigest === digest(assessmentWire(original.state.assessment)),
+      "assessment-original-mismatch",
+    );
+    immutableComment(row);
+    immutableComment(original.row);
+    insist(!correctedAttempts.has(correction.attempt), "ambiguous-assessment-history");
+    correctedAttempts.set(correction.attempt, original);
+    const reviews = snapshot.reviews.filter((review) => review.id === correction.reviewId);
+    const effective = correction.reviewId === vote.id;
+    insist(
+      reviews.length === 1 &&
+        laneAuthorMatches(reviews[0], actor, login, appId) &&
+        correctionNativeMatches(reviews[0], original.state, correction, effective),
+      "assessment-review-mismatch",
+    );
+    if (effective) selected = { original, correction, commentId: row.id };
+  }
+  for (const [attempt, approved] of correctedAttempts)
+    for (const entry of originalsByAttempt.get(attempt)) {
+      insist(
+        entry === approved ||
+          (entry.row.id < approved.row.id &&
+            entry.state.status === "PENDING" &&
+            sameLaneAttempt(entry.state, approved.state)),
+        "ambiguous-assessment-history",
+      );
+    }
+  if (selected)
+    insist(
+      selected.original === latestOriginal &&
+        sameLaneAttempt(selected.correction, latest) &&
+        selected.correction.contractDigest === identity.contractDigest,
+      "assessment-review-mismatch",
+    );
+  return selected;
+}
+
 // Scheduling classification only. Protected aggregate/thread/CI evaluation is unchanged.
 export function reviewReadiness(policy, actors, snapshot) {
   const pr = record(snapshot.pr),
@@ -293,6 +461,9 @@ export function reviewReadiness(policy, actors, snapshot) {
   const assessments = [],
     states = [],
     logins = [];
+  let correctionHistory = false;
+  let newestLaneStateId = 0;
+  let newestScopeCorrectionId = 0;
   for (const lane of ["code", "browser"]) {
     const actor = actors[lane],
       vote = effective.get(actor);
@@ -315,20 +486,15 @@ export function reviewReadiness(policy, actors, snapshot) {
     const rows = snapshot.comments
       .filter(
         (row) =>
-          record(row.user).id === actor &&
+          (record(row.user).id === actor || row.performed_via_github_app?.id === binding.id) &&
           typeof row.body === "string" &&
-          recognizes(row.body, STATE),
+          (recognizes(row.body, STATE) || /(?:^|\n)[\t ]*Spur review state v/.test(row.body)),
       )
       .sort((a, b) => positive(b.id) - positive(a.id));
-    if (
-      !rows.length ||
-      record(rows[0].user).type !== "Bot" ||
-      rows[0].user.login !== vote.user.login ||
-      (rows[0].performed_via_github_app &&
-        record(rows[0].performed_via_github_app).id !== binding.id)
-    )
+    const original = rows.find((row) => hasVersion(row.body, STATE));
+    if (!original || !laneAuthorMatches(original, actor, vote.user.login, binding.id))
       return no("lane-state-missing");
-    const state = laneState(envelopePayload(rows[0].body, STATE));
+    const state = laneState(envelopePayload(original.body, STATE));
     if (
       state.repo !== policy.repository ||
       state.pr !== pr.number ||
@@ -341,7 +507,30 @@ export function reviewReadiness(policy, actors, snapshot) {
       !nativeBodyMatches(vote, state, policy.contractDigest)
     )
       return no("lane-state-or-contract-mismatch");
-    const assessment = state.assessment;
+    newestLaneStateId = Math.max(newestLaneStateId, positive(original.id));
+    let assessment = state.assessment;
+    if (rows.some((row) => !hasVersion(row.body, STATE))) {
+      correctionHistory = true;
+      insist(
+        pr.comments === snapshot.comments.length &&
+          positive(pr.changed_files) === snapshot.files.length &&
+          new Set(snapshot.comments.map((row) => positive(row.id))).size ===
+            snapshot.comments.length,
+        "incomplete-assessment-history",
+      );
+      const selected = correctedAssessment(rows, state, vote, snapshot, {
+        actor,
+        login: vote.user.login,
+        appId: binding.id,
+        contractDigest: policy.contractDigest,
+      });
+      if (selected) {
+        const corrected = selected.correction.assessment;
+        if (!sameAssessmentScope(assessment, corrected))
+          newestScopeCorrectionId = Math.max(newestScopeCorrectionId, selected.commentId);
+        assessment = corrected;
+      }
+    }
     if (
       assessment.status === "unknown" ||
       assessment.manifest.repository !== policy.repository ||
@@ -359,21 +548,16 @@ export function reviewReadiness(policy, actors, snapshot) {
   }
   if (logins[0] === logins[1]) return no("duplicate-lane-login");
   const [first, second] = assessments;
-  if (
-    first.status !== second.status ||
-    first.manifestDigest !== second.manifestDigest ||
-    first.baselineDigest !== second.baselineDigest
-  )
+  if (first.status !== second.status || !sameAssessmentScope(first, second))
     return no("interface-disagreement");
   if (first.status === "required") {
-    const sameScope = (value) =>
+    const sameBranch = (value) =>
       value.repo === policy.repository &&
       value.pr === pr.number &&
       value.branch === head.ref &&
-      value.baseBranch === base.ref &&
-      value.manifestDigest === first.manifestDigest &&
-      value.baselineDigest === first.baselineDigest;
-    const history = snapshot.comments
+      value.baseBranch === base.ref;
+    const sameScope = (value) => sameAssessmentScope(value, first);
+    const branchHistory = snapshot.comments
       .filter(
         (row) =>
           record(row.user).id === actors.code &&
@@ -381,7 +565,8 @@ export function reviewReadiness(policy, actors, snapshot) {
           recognizes(row.body, CONSENT),
       )
       .map((row) => ({ row, state: consentState(envelopePayload(row.body, CONSENT)) }))
-      .filter((entry) => sameScope(entry.state));
+      .filter((entry) => sameBranch(entry.state));
+    const history = branchHistory.filter((entry) => sameScope(entry.state));
     if (!history.length) return no("consent-missing");
     const latestRow = [...history].sort((a, b) => positive(b.row.id) - positive(a.row.id))[0];
     if (
@@ -393,18 +578,33 @@ export function reviewReadiness(policy, actors, snapshot) {
       return no("consent-author-mismatch");
     const task = history[0].state.task;
     if (history.some((entry) => entry.state.task !== task)) return no("consent-task-conflict");
+    // Only approval of another scope is qualified against both lanes.
+    // Keep that evidence if its correction disappears.
+    if (
+      branchHistory.some(
+        ({ row, state }) =>
+          state.task === task &&
+          state.decision === "approved" &&
+          !sameScope(state) &&
+          positive(row.id) > Math.max(latestRow.row.id, newestLaneStateId) &&
+          laneAuthorMatches(row, actors.code, logins[0], policy.codeAppId),
+      )
+    )
+      return no("assessment-consent-scope-unconfirmed");
     const generation = Math.max(...history.map((entry) => entry.state.generation));
-    const current = history
-      .filter((entry) => entry.state.generation === generation)
-      .map((entry) => entry.state);
+    const current = history.filter((entry) => entry.state.generation === generation);
     if (
       current.some(
-        (entry) =>
-          entry.challenge !== current[0].challenge || entry.decision !== current[0].decision,
+        ({ row, state }) =>
+          !laneAuthorMatches(row, actors.code, logins[0], policy.codeAppId) ||
+          state.challenge !== current[0].state.challenge ||
+          state.decision !== current[0].state.decision,
       ) ||
-      current[0].decision !== "approved"
+      current[0].state.decision !== "approved"
     )
       return no("consent-not-approved");
+    if (Math.max(...current.map(({ row }) => positive(row.id))) <= newestScopeCorrectionId)
+      return no("assessment-consent-scope-unconfirmed");
   }
   return {
     ready: true,
@@ -412,6 +612,7 @@ export function reviewReadiness(policy, actors, snapshot) {
     H: head.sha,
     B: base.sha,
     reviewIds: states.map((state) => state.reviewId),
+    correctionHistory,
   };
 }
 
@@ -542,6 +743,13 @@ async function readReadiness(api, policy, actors, pr, defaultBranch, sourceSha) 
     defaultBranch,
   });
   if (!decision.ready) return decision;
+  if (decision.correctionHistory) {
+    const nextReviews = await api.pages(`${prefix}/pulls/${pr.number}/reviews`);
+    const nextComments = await api.pages(`${prefix}/issues/${pr.number}/comments`);
+    const nextFiles = await api.pages(`${prefix}/pulls/${pr.number}/files`);
+    if (digest([reviews, comments, files]) !== digest([nextReviews, nextComments, nextFiles]))
+      return { ready: false, reason: "assessment-history-changed" };
+  }
   const target = record(await api.get(`${prefix}/commits/${encodeURIComponent(defaultBranch)}`));
   const current = record(await api.get(`${prefix}/pulls/${pr.number}`));
   if (
@@ -549,7 +757,9 @@ async function readReadiness(api, policy, actors, pr, defaultBranch, sourceSha) 
     record(current.head).sha !== record(pr.head).sha ||
     record(current.base).sha !== record(pr.base).sha ||
     current.state !== "open" ||
-    current.draft === true
+    current.draft === true ||
+    (decision.correctionHistory &&
+      (current.comments !== pr.comments || current.changed_files !== pr.changed_files))
   )
     return { ready: false, reason: "review-or-trusted-target-moved" };
   return { ...decision, liveTarget: target.sha };

@@ -4,8 +4,17 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 export class ReviewAppError extends Error {
-  constructor(public readonly category: string) {
-    super(`review-app: ${category}`);
+  constructor(
+    public readonly category: string,
+    detail?: string,
+  ) {
+    super(`review-app: ${category}${detail ? `. ${detail}` : ""}`);
+  }
+}
+
+export class GitHubHttpError extends ReviewAppError {
+  constructor(public readonly status: number) {
+    super(`http-${status}`);
   }
 }
 
@@ -130,7 +139,7 @@ export class GitHubApp {
     } catch {
       throw new ReviewAppError(method === "POST" ? "ambiguous-write" : "network");
     }
-    if (!response.ok) throw new ReviewAppError(`http-${response.status}`);
+    if (!response.ok) throw new GitHubHttpError(response.status);
     try {
       return await response.json();
     } catch {

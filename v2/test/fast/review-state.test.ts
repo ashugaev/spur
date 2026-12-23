@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { afterEach, expect, test, vi } from "vitest";
 import { GitHubApp } from "../../src/github-app.js";
+import { digest, parseAssessment } from "../../src/review-interface.js";
 import { plan, capability, defect } from "./review-feedback.fixture.js";
 import {
   consentMarker,
@@ -14,7 +16,13 @@ import {
   readStateBody,
   stateBody,
   stateMarker,
+  assessmentCorrectionMarker,
+  readAssessmentCorrectionBody,
+  resolveLaneAssessment,
   type ConsentState,
+  type CurrentLaneAssessmentBinding,
+  type LaneAssessmentCorrection,
+  type LaneAssessmentHistory,
   type LaneState,
 } from "../../src/review-state.js";
 afterEach(() => vi.restoreAllMocks());
@@ -391,3 +399,370 @@ test.each(["indent", "tab", "split", "crlf"])(
     expect(isStateBody("Ordinary text quotes `<!-- Spur review state v1`.")).toBe(false);
   },
 );
+
+function assessmentFixture(after: string) {
+  return parseAssessment({
+    status: "required",
+    manifest: {
+      version: 1,
+      repository: state.repo,
+      baseBranch: "main",
+      surfaces: [
+        { kind: "CLI", id: "session send", before: ["old"], after: [after], constraints: [] },
+      ],
+    },
+    dispositions: [
+      {
+        path: "src/send.ts",
+        callers: ["CLI"],
+        surfaceIds: ["session send"],
+        evidence: ["fixture"],
+      },
+    ],
+  });
+}
+const originalAssessment = assessmentFixture("original");
+const replacementAssessment = assessmentFixture("corrected");
+const { feedback: _feedback, ...pending } = state;
+const approved: LaneState = {
+  ...pending,
+  status: "APPROVED",
+  reviewId: 301,
+  assessment: originalAssessment,
+};
+const authority = { appId: 31, actor: "code[bot]" };
+const approval = {
+  ...authority,
+  repo: approved.repo,
+  pr: approved.pr,
+  lane: approved.lane,
+  session: approved.session,
+  attempt: approved.attempt,
+  H: approved.H,
+  B: approved.B,
+  reviewId: 301,
+  verdict: "APPROVED" as const,
+  contractDigest: "1".repeat(64),
+  evidenceDigest: approved.evidenceDigest,
+};
+const binding: CurrentLaneAssessmentBinding = {
+  ...approval,
+  baseBranch: "main",
+  changedPaths: ["src/send.ts"],
+};
+const comment = (id: number, body: string) => ({ id, body, ...authority });
+const original = comment(100, stateBody(approved));
+const bodyDigest = (body: string) => createHash("sha256").update(body, "utf8").digest("hex");
+const correctionPayload: Omit<LaneAssessmentCorrection, "correctionDigest"> = {
+  version: 2,
+  kind: "assessment-correction",
+  repo: approval.repo,
+  pr: approval.pr,
+  lane: approval.lane,
+  session: approval.session,
+  attempt: approval.attempt,
+  H: approval.H,
+  B: approval.B,
+  appId: approval.appId,
+  actor: approval.actor,
+  reviewId: approval.reviewId,
+  verdict: approval.verdict,
+  contractDigest: approval.contractDigest,
+  evidenceDigest: approval.evidenceDigest,
+  originalCommentId: original.id,
+  originalBodyDigest: bodyDigest(original.body),
+  oldAssessmentDigest: digest(originalAssessment),
+  assessment: replacementAssessment,
+};
+const correctionDigest = (payload: typeof correctionPayload) =>
+  digest(["Spur review assessment correction v2", payload]);
+function correctionBody(patch: Partial<LaneAssessmentCorrection> = {}) {
+  const { correctionDigest: providedDigest, ...fields } = patch;
+  const payload = { ...correctionPayload, ...fields };
+  return `Assessment corrected.\n\n<!-- ${assessmentCorrectionMarker}${JSON.stringify({
+    ...payload,
+    correctionDigest: providedDigest ?? correctionDigest(payload),
+  })}\n-->\n\nWritten by Spur · review-a`;
+}
+const correction = comment(200, correctionBody());
+function history(
+  comments: readonly (typeof original)[],
+  proofs: Partial<
+    Pick<
+      Extract<LaneAssessmentHistory, { status: "complete-stable" }>,
+      "historicalApprovals" | "knownCorrections"
+    >
+  > = {},
+): LaneAssessmentHistory {
+  return {
+    status: "complete-stable",
+    comments,
+    historicalApprovals: [],
+    knownCorrections: [],
+    ...proofs,
+  };
+}
+
+test("decodes only v2 correction with its canonical, versioned digest", () => {
+  expect(isStateBody(correction.body)).toBe(true);
+  expect(() => readStateBody(correction.body)).toThrow("invalid-lane-state");
+  expect(() => readAssessmentCorrectionBody(original.body)).toThrow(
+    "invalid-assessment-correction",
+  );
+  const parsed = readAssessmentCorrectionBody(correction.body);
+  expect(parsed).toEqual({
+    ...correctionPayload,
+    correctionDigest: correctionDigest(correctionPayload),
+  });
+  const reordered = {
+    ...parsed,
+    assessment: {
+      ...parsed.assessment,
+      dispositions: [{ ...parsed.assessment.dispositions[0], callers: ["CLI", "CLI"] }],
+    },
+  };
+  expect(
+    readAssessmentCorrectionBody(`${assessmentCorrectionMarker}${JSON.stringify(reordered)}`),
+  ).toEqual(parsed);
+});
+
+test.each([
+  { version: 1 },
+  { kind: "protected-consent" },
+  { challenge: "unsolicited" },
+  { verdict: "CHANGES_REQUESTED" },
+  { verdict: "DISMISSED" },
+  { assessment: { ...replacementAssessment, status: "unknown" } },
+  { assessment: { ...replacementAssessment, status: "N/A" } },
+  { correctionDigest: digest(correctionPayload) },
+])("rejects a v2 correction with malformed fields %j", (patch) => {
+  const value = {
+    ...correctionPayload,
+    correctionDigest: correctionDigest(correctionPayload),
+    ...patch,
+  };
+  expect(() =>
+    readAssessmentCorrectionBody(`${assessmentCorrectionMarker}${JSON.stringify(value)}`),
+  ).toThrow("invalid-assessment-correction");
+});
+
+test("selects legacy evidence without a correction and retains it as history after correction", () => {
+  expect(resolveLaneAssessment(binding, history([original]))).toEqual({
+    original: { id: original.id, bodyDigest: bodyDigest(original.body), state: approved },
+    assessment: originalAssessment,
+    correction: null,
+    hasCorrectionHistory: false,
+    observedCorrections: [],
+  });
+  expect(
+    resolveLaneAssessment(
+      binding,
+      history([correction, original, { ...correction }, { ...original }]),
+    ),
+  ).toEqual({
+    original: { id: original.id, bodyDigest: bodyDigest(original.body), state: approved },
+    assessment: replacementAssessment,
+    correction: { id: correction.id, digest: correctionDigest(correctionPayload) },
+    hasCorrectionHistory: true,
+    observedCorrections: [{ id: correction.id, bodyDigest: bodyDigest(correction.body) }],
+  });
+});
+
+test.each([
+  "H",
+  "B",
+  "attempt",
+  "session",
+  "reviewId",
+  "contractDigest",
+  "evidenceDigest",
+  "verdict",
+] as const)("refuses stale current native binding %s", (key) => {
+  const changed = {
+    H: "9".repeat(40),
+    B: "9".repeat(40),
+    attempt: "attempt-b",
+    session: "review-b",
+    reviewId: 999,
+    contractDigest: "9".repeat(64),
+    evidenceDigest: "9".repeat(64),
+    verdict: "DISMISSED",
+  };
+  expect(() =>
+    resolveLaneAssessment({ ...binding, [key]: changed[key] }, history([original, correction])),
+  ).toThrow("stale-lane-assessment");
+});
+
+test.each([
+  { originalCommentId: 99 },
+  { originalBodyDigest: "7".repeat(64) },
+  { oldAssessmentDigest: digest(originalAssessment.manifest) },
+  { H: "7".repeat(40) },
+  { B: "7".repeat(40) },
+  { session: "review-other" },
+  { attempt: "attempt-other" },
+  { reviewId: 777 },
+  { evidenceDigest: "7".repeat(64) },
+])("rejects a false parent binding %j even when the correction has a valid digest", (patch) => {
+  expect(() =>
+    resolveLaneAssessment(binding, history([original, comment(200, correctionBody(patch))])),
+  ).toThrow("lane-assessment-original-mismatch");
+});
+
+test("rejects altered original body bytes despite an equal parsed assessment", () => {
+  const changed = {
+    ...original,
+    body: original.body.replace("Code review", "Verified code review"),
+  };
+  expect(readStateBody(changed.body)).toEqual(readStateBody(original.body));
+  expect(() => resolveLaneAssessment(binding, history([changed, correction]))).toThrow(
+    "lane-assessment-original-mismatch",
+  );
+});
+
+test.each([
+  ["identical", correction.body],
+  ["divergent", correctionBody({ assessment: assessmentFixture("divergent") })],
+])("rejects %s sibling correction with a distinct physical ID", (_kind, body) => {
+  expect(() =>
+    resolveLaneAssessment(binding, history([comment(201, body), original, correction])),
+  ).toThrow("lane-assessment-correction-conflict");
+});
+
+test.each([
+  ["identical", original.body],
+  ["changed payload", stateBody({ ...approved, assessment: assessmentFixture("rewrite") })],
+])("a later v1 with %s cannot mask the correction", (_kind, body) => {
+  expect(() =>
+    resolveLaneAssessment(binding, history([original, correction, comment(300, body)])),
+  ).toThrow("lane-assessment-correction-conflict");
+});
+
+test("only an older matching PENDING observation is compatible with a corrected final attempt", () => {
+  expect(
+    resolveLaneAssessment(binding, history([original, comment(90, stateBody(state)), correction]))
+      .assessment,
+  ).toEqual(replacementAssessment);
+  for (const alternate of [
+    stateBody({ ...state, session: "review-other" }),
+    stateBody({ ...approved, reviewId: 999 }),
+    stateBody({ ...approved, H: "7".repeat(40) }),
+    original.body,
+  ]) {
+    expect(() =>
+      resolveLaneAssessment(binding, history([original, comment(90, alternate), correction])),
+    ).toThrow("lane-assessment-correction-conflict");
+  }
+});
+
+test.each([{ body: "different bytes" }, { actor: "other[bot]" }, { appId: 999 }])(
+  "rejects conflicting observations of the same physical comment %j",
+  (patch) => {
+    expect(() =>
+      resolveLaneAssessment(binding, history([original, correction, { ...correction, ...patch }])),
+    ).toThrow("lane-assessment-history-conflict");
+  },
+);
+
+test.each([
+  ["bad-body", { body: `${assessmentCorrectionMarker}{bad` }],
+  ["unsupported-version", { body: correction.body.replace("state v2", "state v3") }],
+  ["authenticated-wrong-actor", { actor: "other[bot]" }],
+  ["authenticated-wrong-app", { appId: 999 }],
+  ["claimed-wrong-app", { body: correctionBody({ appId: 999 }) }],
+  ["claimed-wrong-lane", { body: correctionBody({ lane: "browser" }) }],
+  ["claimed-wrong-PR", { body: correctionBody({ pr: 321 }) }],
+] as const)("closes on invalid authenticated evidence %s", (_kind, patch) => {
+  expect(() =>
+    resolveLaneAssessment(
+      binding,
+      history([original, correction, { ...correction, id: 300, ...patch }]),
+    ),
+  ).toThrow();
+});
+
+test.each(["incomplete", "unstable"] as const)("refuses %s history", (status) => {
+  expect(() => resolveLaneAssessment(binding, { status })).toThrow(
+    "lane-assessment-history-unverified",
+  );
+});
+
+test("retains valid superseded correction history without using it to attest a new native attempt", () => {
+  const v1 = { ...approved, H: "5".repeat(40), attempt: "attempt-next", reviewId: 302 };
+  const current = {
+    ...binding,
+    H: v1.H,
+    attempt: v1.attempt,
+    reviewId: v1.reviewId,
+    changedPaths: ["src/different.ts"],
+  };
+  const next = comment(300, stateBody(v1));
+  const knownCorrections = [{ id: correction.id, bodyDigest: bodyDigest(correction.body) }];
+  expect(
+    resolveLaneAssessment(
+      current,
+      history([next, correction, original], {
+        historicalApprovals: [approval],
+        knownCorrections,
+      }),
+    ),
+  ).toMatchObject({
+    original: { id: next.id, state: v1 },
+    assessment: originalAssessment,
+    correction: null,
+    hasCorrectionHistory: true,
+    observedCorrections: knownCorrections,
+  });
+  expect(() => resolveLaneAssessment(current, history([next, correction, original]))).toThrow(
+    "stale-lane-assessment",
+  );
+  expect(() =>
+    resolveLaneAssessment(current, history([next, original], { knownCorrections })),
+  ).toThrow("lane-assessment-history-unverified");
+  expect(() =>
+    resolveLaneAssessment(
+      current,
+      history([original, { ...next, id: 150 }, correction], {
+        historicalApprovals: [approval],
+      }),
+    ),
+  ).toThrow("lane-assessment-original-mismatch");
+  expect(() =>
+    resolveLaneAssessment(
+      current,
+      history([original, correction, next], {
+        historicalApprovals: [{ ...approval, appId: 99, actor: "old[bot]" }],
+      }),
+    ),
+  ).toThrow("lane-assessment-author-mismatch");
+  expect(() =>
+    resolveLaneAssessment(
+      current,
+      history([original, correction, next], {
+        historicalApprovals: [approval, { ...approval, contractDigest: "9".repeat(64) }],
+      }),
+    ),
+  ).toThrow("stale-lane-assessment");
+});
+
+test("reconciliation refuses replacement of an already observed correction's physical bytes", () => {
+  const knownCorrections = [{ id: correction.id, bodyDigest: bodyDigest(correction.body) }];
+  const edited = {
+    ...correction,
+    body: correctionBody({ assessment: assessmentFixture("new edit") }),
+  };
+  expect(() =>
+    resolveLaneAssessment(binding, history([original, edited], { knownCorrections })),
+  ).toThrow("lane-assessment-history-unverified");
+});
+
+test.each([
+  { paths: [] },
+  { paths: ["another.ts"] },
+  { paths: ["src/send.ts", "extra.ts"] },
+  { paths: ["src/send.ts", "src/send.ts"] },
+])("the replacement must cover all and only current changed paths $paths", ({ paths }) => {
+  expect(() =>
+    resolveLaneAssessment({ ...binding, changedPaths: paths }, history([original, correction])),
+  ).toThrow("lane-assessment-coverage-mismatch");
+});

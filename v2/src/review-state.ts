@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { integer, object, string, ReviewAppError, type GitHubApp } from "./github-app.js";
-import { parseAssessment, type InterfaceAssessment } from "./review-interface.js";
+import { digest, parseAssessment, type InterfaceAssessment } from "./review-interface.js";
 
 export const stateMarker = "Spur review state v1\n";
 const BODY_LIMIT = 256 * 1024;
@@ -13,13 +14,16 @@ function recognizesBody(body: string, marker: string): boolean {
 export function isStateBody(body: string): boolean {
   return recognizesBody(body, stateMarker);
 }
+export function isLaneStateV1Body(body: string): boolean {
+  return body.startsWith(stateMarker) || body.includes(`\n\n<!-- ${stateMarker}`);
+}
 export function isConsentBody(body: string): boolean {
   return recognizesBody(body, consentMarker);
 }
 function envelopeBody(
   summary: string,
   marker: string,
-  payload: LaneState | ConsentState,
+  payload: LaneState | LaneAssessmentCorrection | ConsentState,
   session: string,
 ): string {
   const json = JSON.stringify(payload).replace(
@@ -219,6 +223,352 @@ export function readStateBody(body: string): LaneState {
     throw new ReviewAppError("invalid-lane-state");
   }
 }
+
+export const assessmentCorrectionMarker = "Spur review state v2\n";
+type LaneAttempt = Pick<LaneState, "repo" | "pr" | "lane" | "session" | "attempt" | "H" | "B">;
+
+interface LaneReviewBinding extends LaneAttempt {
+  appId: number;
+  actor: string;
+  reviewId: number;
+  verdict: "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED" | "COMMENTED" | "PENDING";
+  contractDigest: string;
+  evidenceDigest: string;
+}
+
+export interface CurrentLaneAssessmentBinding extends LaneReviewBinding {
+  baseBranch: string;
+  changedPaths: readonly string[];
+}
+
+interface HistoricalLaneApproval extends LaneReviewBinding {
+  verdict: "APPROVED";
+}
+
+export interface LaneAssessmentCorrection extends HistoricalLaneApproval {
+  version: 2;
+  kind: "assessment-correction";
+  originalCommentId: number;
+  originalBodyDigest: string;
+  oldAssessmentDigest: string;
+  assessment: InterfaceAssessment;
+  correctionDigest: string;
+}
+
+function assessmentCorrectionPayload(
+  value: unknown,
+): Omit<LaneAssessmentCorrection, "correctionDigest"> {
+  const data = object(value);
+  if (
+    data.version !== 2 ||
+    data.kind !== "assessment-correction" ||
+    (data.lane !== "code" && data.lane !== "browser") ||
+    data.verdict !== "APPROVED"
+  )
+    throw new ReviewAppError("invalid-assessment-correction");
+  const hash = (value: unknown, size: 40 | 64) => {
+    const parsed = string(value);
+    if (parsed.length !== size || !/^[a-f0-9]+$/.test(parsed))
+      throw new ReviewAppError("invalid-assessment-correction");
+    return parsed;
+  };
+  return {
+    version: 2,
+    kind: "assessment-correction",
+    repo: string(data.repo),
+    pr: integer(data.pr),
+    lane: data.lane,
+    session: string(data.session),
+    attempt: string(data.attempt),
+    H: hash(data.H, 40),
+    B: hash(data.B, 40),
+    appId: integer(data.appId),
+    actor: string(data.actor),
+    reviewId: integer(data.reviewId),
+    verdict: data.verdict,
+    contractDigest: hash(data.contractDigest, 64),
+    evidenceDigest: hash(data.evidenceDigest, 64),
+    originalCommentId: integer(data.originalCommentId),
+    originalBodyDigest: hash(data.originalBodyDigest, 64),
+    oldAssessmentDigest: hash(data.oldAssessmentDigest, 64),
+    assessment: parseAssessment(data.assessment),
+  };
+}
+
+function assessmentCorrectionDigest(
+  payload: Omit<LaneAssessmentCorrection, "correctionDigest">,
+): string {
+  return digest(["Spur review assessment correction v2", payload]);
+}
+
+function parseAssessmentCorrection(value: unknown): LaneAssessmentCorrection {
+  const data = object(value);
+  const payload = assessmentCorrectionPayload(data);
+  const correctionDigest = string(data.correctionDigest);
+  const parsed = { ...payload, correctionDigest };
+  if (
+    Object.keys(data).length !== Object.keys(parsed).length ||
+    Object.keys(data).some((key) => !Object.hasOwn(parsed, key)) ||
+    payload.assessment.status !== "required" ||
+    payload.assessment.manifest.repository !== payload.repo ||
+    correctionDigest !== assessmentCorrectionDigest(payload)
+  )
+    throw new ReviewAppError("invalid-assessment-correction");
+  return parsed;
+}
+
+export function assessmentCorrectionBody(
+  correction: Omit<LaneAssessmentCorrection, "version" | "kind" | "correctionDigest">,
+): string {
+  const payload = assessmentCorrectionPayload({
+    ...correction,
+    version: 2,
+    kind: "assessment-correction",
+  });
+  const value = parseAssessmentCorrection({
+    ...payload,
+    correctionDigest: assessmentCorrectionDigest(payload),
+  });
+  return envelopeBody(
+    `${value.lane === "code" ? "Code" : "Browser"} interface assessment corrected.`,
+    assessmentCorrectionMarker,
+    value,
+    value.session,
+  );
+}
+
+export function readAssessmentCorrectionBody(body: string): LaneAssessmentCorrection {
+  try {
+    return parseAssessmentCorrection(envelopePayload(body, assessmentCorrectionMarker));
+  } catch {
+    throw new ReviewAppError("invalid-assessment-correction");
+  }
+}
+
+interface AuthenticatedLaneComment {
+  id: number;
+  body: string;
+  appId: number;
+  actor: string;
+}
+
+interface KnownAssessmentCorrection {
+  id: number;
+  bodyDigest: string;
+}
+
+export type LaneAssessmentHistory =
+  | { status: "incomplete" | "unstable" }
+  | {
+      status: "complete-stable";
+      comments: readonly AuthenticatedLaneComment[];
+      historicalApprovals: readonly HistoricalLaneApproval[];
+      /** Durable continuity from the caller. Empty only with proven initial coverage. */
+      knownCorrections: readonly KnownAssessmentCorrection[];
+    };
+
+type OriginalLaneComment = AuthenticatedLaneComment & { state: LaneState };
+
+export interface ResolvedLaneAssessment {
+  original: { id: number; bodyDigest: string; state: LaneState };
+  assessment: InterfaceAssessment;
+  correction: { id: number; digest: string } | null;
+  hasCorrectionHistory: boolean;
+  observedCorrections: KnownAssessmentCorrection[];
+}
+
+function sameLaneAttempt(a: LaneAttempt, b: LaneAttempt): boolean {
+  return (
+    a.repo === b.repo &&
+    a.pr === b.pr &&
+    a.lane === b.lane &&
+    a.session === b.session &&
+    a.attempt === b.attempt &&
+    a.H === b.H &&
+    a.B === b.B
+  );
+}
+
+function sameLaneReview(a: LaneReviewBinding, b: LaneReviewBinding): boolean {
+  return (
+    sameLaneAttempt(a, b) &&
+    a.appId === b.appId &&
+    a.actor === b.actor &&
+    a.reviewId === b.reviewId &&
+    a.verdict === b.verdict &&
+    a.contractDigest === b.contractDigest &&
+    a.evidenceDigest === b.evidenceDigest
+  );
+}
+
+function originalMatchesReview(state: LaneState, review: LaneReviewBinding): boolean {
+  return (
+    sameLaneAttempt(state, review) &&
+    state.status === "APPROVED" &&
+    review.verdict === "APPROVED" &&
+    state.reviewId === review.reviewId &&
+    state.evidenceDigest === review.evidenceDigest
+  );
+}
+
+function commentBodyDigest(body: string): string {
+  return createHash("sha256").update(body, "utf8").digest("hex");
+}
+
+// This reader only evaluates supplied history. The caller establishes complete,
+// stable collection and supplies authenticated App and effective native evidence.
+export function resolveLaneAssessment(
+  binding: CurrentLaneAssessmentBinding,
+  history: LaneAssessmentHistory,
+): ResolvedLaneAssessment {
+  if (history.status !== "complete-stable")
+    throw new ReviewAppError("lane-assessment-history-unverified");
+  if (binding.verdict !== "APPROVED") throw new ReviewAppError("stale-lane-assessment");
+  const inScope = (attempt: LaneAttempt) =>
+    attempt.repo === binding.repo && attempt.pr === binding.pr && attempt.lane === binding.lane;
+  if (
+    history.historicalApprovals.some(
+      (review) =>
+        inScope(review) && (review.appId !== binding.appId || review.actor !== binding.actor),
+    )
+  )
+    throw new ReviewAppError("lane-assessment-author-mismatch");
+
+  const seen = new Map<number, AuthenticatedLaneComment>();
+  const originals = new Map<number, OriginalLaneComment>();
+  const attempts = new Map<string, OriginalLaneComment[]>();
+  const corrections: {
+    id: number;
+    body: string;
+    previousOriginalId: number | undefined;
+    correction: LaneAssessmentCorrection;
+  }[] = [];
+  let latest: OriginalLaneComment | undefined;
+  for (const row of [...history.comments].sort((a, b) => a.id - b.id)) {
+    integer(row.id);
+    const previous = seen.get(row.id);
+    if (previous) {
+      if (
+        previous.appId !== row.appId ||
+        previous.actor !== row.actor ||
+        previous.body !== row.body
+      )
+        throw new ReviewAppError("lane-assessment-history-conflict");
+      continue;
+    }
+    seen.set(row.id, row);
+    if (!isStateBody(row.body) && !/(?:^|\n)[\t ]*Spur review state v/.test(row.body)) continue;
+    if (row.appId !== binding.appId && row.actor !== binding.actor) continue;
+    if (row.appId !== binding.appId || row.actor !== binding.actor)
+      throw new ReviewAppError("lane-assessment-author-mismatch");
+    const legacy = isLaneStateV1Body(row.body);
+    const state = legacy ? readStateBody(row.body) : readAssessmentCorrectionBody(row.body);
+    if (!inScope(state)) throw new ReviewAppError("lane-assessment-scope-mismatch");
+    if (state.version === 1) {
+      const original = { ...row, state };
+      originals.set(row.id, original);
+      const siblings = attempts.get(state.attempt);
+      if (siblings) siblings.push(original);
+      else attempts.set(state.attempt, [original]);
+      latest = original;
+    } else {
+      if (state.appId !== row.appId || state.actor !== row.actor)
+        throw new ReviewAppError("lane-assessment-author-mismatch");
+      corrections.push({
+        id: row.id,
+        body: row.body,
+        previousOriginalId: latest?.id,
+        correction: state,
+      });
+    }
+  }
+
+  const corrected = new Map<
+    string,
+    { original: OriginalLaneComment; correction: LaneAssessmentCorrection; id: number }
+  >();
+  const observed = new Map<number, string>();
+  for (const { id, body, previousOriginalId, correction } of corrections) {
+    const key = correction.attempt;
+    if (corrected.has(key)) throw new ReviewAppError("lane-assessment-correction-conflict");
+    const original = originals.get(correction.originalCommentId);
+    const oldAssessment = original?.state.assessment;
+    if (
+      !original ||
+      original.id !== previousOriginalId ||
+      !originalMatchesReview(original.state, correction) ||
+      oldAssessment?.status !== "required" ||
+      oldAssessment.manifest.repository !== correction.repo ||
+      oldAssessment.manifest.baseBranch !== correction.assessment.manifest.baseBranch ||
+      commentBodyDigest(original.body) !== correction.originalBodyDigest ||
+      digest(oldAssessment) !== correction.oldAssessmentDigest
+    )
+      throw new ReviewAppError("lane-assessment-original-mismatch");
+    const previousApprovals = history.historicalApprovals.filter(
+      (review) => review.reviewId === correction.reviewId,
+    );
+    if (
+      (!sameLaneReview(correction, binding) && previousApprovals.length === 0) ||
+      previousApprovals.some((review) => !sameLaneReview(correction, review))
+    )
+      throw new ReviewAppError("stale-lane-assessment");
+    for (const other of attempts.get(key) ?? []) {
+      if (other.id === original.id) continue;
+      if (
+        other.id > original.id ||
+        other.state.status !== "PENDING" ||
+        !sameLaneAttempt(other.state, correction)
+      )
+        throw new ReviewAppError("lane-assessment-correction-conflict");
+    }
+    corrected.set(key, { original, correction, id });
+    observed.set(id, commentBodyDigest(body));
+  }
+  for (const known of history.knownCorrections) {
+    if (!observed.has(known.id) || observed.get(known.id) !== known.bodyDigest)
+      throw new ReviewAppError("lane-assessment-history-unverified");
+  }
+
+  const current = corrected.get(binding.attempt);
+  const original = current?.original ?? latest;
+  if (!original || !originalMatchesReview(original.state, binding))
+    throw new ReviewAppError("stale-lane-assessment");
+  if (current) {
+    if (!sameLaneReview(current.correction, binding))
+      throw new ReviewAppError("stale-lane-assessment");
+    if (latest?.id !== original.id) throw new ReviewAppError("lane-assessment-correction-conflict");
+  }
+  const assessment = current?.correction.assessment ?? original.state.assessment;
+  if (
+    !assessment ||
+    assessment.manifest.repository !== binding.repo ||
+    assessment.manifest.baseBranch !== binding.baseBranch
+  )
+    throw new ReviewAppError("lane-assessment-scope-mismatch");
+  if (current) {
+    // Superseded corrections establish continuity only. Current changed paths
+    // qualify the selected replacement, never an assessment from history.
+    const paths = new Set(binding.changedPaths);
+    if (
+      paths.size !== binding.changedPaths.length ||
+      assessment.dispositions.length !== paths.size ||
+      assessment.dispositions.some(({ path }) => !paths.has(path))
+    )
+      throw new ReviewAppError("lane-assessment-coverage-mismatch");
+  }
+  return {
+    original: {
+      id: original.id,
+      bodyDigest: commentBodyDigest(original.body),
+      state: original.state,
+    },
+    assessment,
+    correction: current ? { id: current.id, digest: current.correction.correctionDigest } : null,
+    hasCorrectionHistory: corrected.size > 0,
+    observedCorrections: [...observed].map(([id, bodyDigest]) => ({ id, bodyDigest })),
+  };
+}
+
 export async function publishLaneState(app: GitHubApp, state: LaneState): Promise<void> {
   const body = stateBody(state);
   const access = await app.authenticate();
@@ -243,6 +593,12 @@ export async function publishLaneState(app: GitHubApp, state: LaneState): Promis
         typeof row.body === "string" &&
         isStateBody(row.body),
     )
+    .filter(({ body }) => {
+      const text = string(body);
+      if (isLaneStateV1Body(text)) return true;
+      readAssessmentCorrectionBody(text);
+      return false;
+    })
     .sort((a, b) => integer(b.id) - integer(a.id))[0];
   if (latest && exact(latest)) return;
   const result = object(await app.request(path, "POST", { body }));
@@ -332,6 +688,7 @@ export async function publishConsentState(
   app: GitHubApp,
   value: ConsentState,
   session = value.task,
+  qualify?: () => Promise<void>,
 ): Promise<void> {
   const state = parseConsentState(value);
   const body = consentBody(state, session);
@@ -372,6 +729,7 @@ export async function publishConsentState(
   if (current && current.generation > state.generation)
     throw new ReviewAppError("consent-superseded");
   const previous = history.sort((a, b) => integer(b.row.id) - integer(a.row.id))[0]?.row;
+  await qualify?.();
   if (previous && exact(previous)) return;
   const result = object(await app.request(path, "POST", { body }));
   const readback = await app.request(`/repos/${state.repo}/issues/comments/${integer(result.id)}`);

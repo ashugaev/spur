@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { capability } from "./review-feedback.fixture.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,11 +20,14 @@ import {
 import * as metadata from "../../src/metadata.js";
 import * as github from "../../src/github-app.js";
 import * as state from "../../src/review-state.js";
+import { digest } from "../../src/review-interface.js";
 import type { SessionRecord } from "../../src/types.js";
 
-afterEach(() => {
+const tempRoots: string[] = [];
+afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 const manifest = {
@@ -390,168 +394,247 @@ describe("semantic interface consent", () => {
       expect(record.boundPr).toEqual({ number: 1, headRepository });
     },
   );
-  it.each(["clean", "lost-reply", "revoke", "newer-rejection", "newer-blocked", "moved-head"])(
-    "reconciles actual approved evidence and outbox: %s",
-    async (scenario) => {
-      let record: InterfaceConsent = {
-        ...proposal(),
-        decision: "approved",
-        decidedAt: new Date().toISOString(),
+  it.each([
+    "clean",
+    "lost-reply",
+    "revoke",
+    "newer-rejection",
+    "newer-blocked",
+    "moved-head",
+    "corrected",
+    "missing-correction",
+    "edited-correction",
+    "loss-after-consent",
+  ])("reconciles actual approved evidence and outbox: %s", async (scenario) => {
+    const receiptRoot = await mkdtemp(join(tmpdir(), "spur-assessment-consent-"));
+    tempRoots.push(receiptRoot);
+    await mkdir(join(receiptRoot, "owner", "repo", "1"), { recursive: true });
+    let record: InterfaceConsent = {
+      ...proposal(),
+      decision: "approved",
+      decidedAt: new Date().toISOString(),
+    };
+    vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "fixture");
+    vi.spyOn(metadata, "readInterfaceConsent").mockImplementation(() => record);
+    vi.spyOn(metadata, "writeInterfaceConsent").mockImplementation((_dir, value) => {
+      record = value;
+    });
+    vi.spyOn(metadata, "readSession").mockReturnValue({
+      id: "task",
+      project: "project",
+      branch: "feature/change",
+      pr: { repo: "owner/repo", number: 1, url: "https://github.com/owner/repo/pull/1" },
+    } as SessionRecord);
+    vi.spyOn(github, "readJson").mockResolvedValue({
+      repositories: ["owner/repo"],
+      receiptRoot,
+      code: { appId: 1, keyPath: "unused" },
+      browser: { appId: 2, keyPath: "unused" },
+      consent: { approverUserId: 10 },
+    });
+    vi.spyOn(github.GitHubApp.prototype, "authenticate").mockImplementation(async function (
+      this: github.GitHubApp,
+    ) {
+      const id = (this as unknown as { credentials: { appId: number } }).credentials.appId;
+      return {
+        appId: id,
+        actor: id === 1 ? "code[bot]" : "browser[bot]",
+        installationId: id,
+        repositoryId: 1,
+        permissions: { pull_requests: "write", metadata: "read" },
       };
-      vi.stubEnv("SPUR_REVIEW_APP_CONFIG", "fixture");
-      vi.spyOn(metadata, "readInterfaceConsent").mockImplementation(() => record);
-      vi.spyOn(metadata, "writeInterfaceConsent").mockImplementation((_dir, value) => {
-        record = value;
+    });
+    const H = "a".repeat(40),
+      B = "b".repeat(40);
+    const corrected = [
+      "corrected",
+      "missing-correction",
+      "edited-correction",
+      "loss-after-consent",
+    ].includes(scenario);
+    const time = "2026-10-05T12:00:00Z";
+    const laneComments = (["code", "browser"] as const).map((lane, index) => ({
+      id: index + 1,
+      user: { login: `${lane}[bot]` },
+      created_at: time,
+      updated_at: time,
+      body: state.stateBody({
+        version: 1,
+        lane,
+        repo: "owner/repo",
+        pr: 1,
+        session: `${lane}-session`,
+        attempt: "attempt",
+        H,
+        B,
+        status: "APPROVED",
+        evidenceDigest: "c".repeat(64),
+        reviewId: index + 11,
+        assessment: {
+          status: "required",
+          manifest:
+            corrected && lane === "code"
+              ? {
+                  ...manifest,
+                  surfaces: manifest.surfaces.map((surface) => ({
+                    ...surface,
+                    after: ["Prior assessment."],
+                  })),
+                }
+              : manifest,
+          dispositions: [
+            { path: "cli.ts", callers: [], surfaceIds: ["run"], evidence: ["fixture"] },
+          ],
+        },
+      }),
+    }));
+    if (corrected) {
+      const first = laneComments[0]!;
+      const original = state.readStateBody(first.body);
+      const originalAssessment = original.assessment!;
+      const body = state.assessmentCorrectionBody({
+        repo: "owner/repo",
+        pr: 1,
+        lane: "code",
+        H,
+        B,
+        actor: "code[bot]",
+        appId: 1,
+        session: "code-session",
+        attempt: "attempt",
+        reviewId: 11,
+        verdict: "APPROVED",
+        contractDigest: "e".repeat(64),
+        evidenceDigest: original.evidenceDigest,
+        originalCommentId: first.id,
+        originalBodyDigest: createHash("sha256").update(first.body).digest("hex"),
+        oldAssessmentDigest: digest(originalAssessment),
+        assessment: { ...originalAssessment, manifest },
       });
-      vi.spyOn(metadata, "readSession").mockReturnValue({
-        id: "task",
-        project: "project",
-        branch: "feature/change",
-        pr: { repo: "owner/repo", number: 1, url: "https://github.com/owner/repo/pull/1" },
-      } as SessionRecord);
-      vi.spyOn(github, "readJson").mockResolvedValue({
-        repositories: ["owner/repo"],
-        receiptRoot: "/fixture",
-        code: { appId: 1, keyPath: "unused" },
-        browser: { appId: 2, keyPath: "unused" },
-        consent: { approverUserId: 10 },
-      });
-      vi.spyOn(github.GitHubApp.prototype, "authenticate").mockImplementation(async function (
-        this: github.GitHubApp,
-      ) {
-        const id = (this as unknown as { credentials: { appId: number } }).credentials.appId;
-        return {
-          appId: id,
-          actor: id === 1 ? "code[bot]" : "browser[bot]",
-          installationId: id,
-          repositoryId: 1,
-          permissions: { pull_requests: "write", metadata: "read" },
-        };
-      });
-      const H = "a".repeat(40),
-        B = "b".repeat(40);
-      const laneComments = (["code", "browser"] as const).map((lane, index) => ({
-        id: index + 1,
-        user: { login: `${lane}[bot]` },
-        body: state.stateBody({
-          version: 1,
-          lane,
-          repo: "owner/repo",
-          pr: 1,
-          session: `${lane}-session`,
-          attempt: "attempt",
-          H,
-          B,
-          status: "APPROVED",
-          evidenceDigest: "c".repeat(64),
-          reviewId: index + 11,
-          assessment: {
-            status: "required",
-            manifest,
-            dispositions: [
-              { path: "cli.ts", callers: [], surfaceIds: ["run"], evidence: ["fixture"] },
-            ],
-          },
-        }),
-      }));
-      if (scenario === "newer-blocked") {
-        const first = laneComments[0];
-        if (!first) throw new Error("missing fixture lane");
+      await writeFile(
+        join(receiptRoot, "owner", "repo", "1", "code-assessment-attempt.json"),
+        body,
+      );
+      if (scenario !== "missing-correction")
         laneComments.push({
           ...first,
           id: 3,
-          body: state.stateBody({
-            ...state.readStateBody(first.body),
-            status: "BLOCKED",
-            feedback: capability,
-          }),
+          body,
+          updated_at: scenario === "edited-correction" ? "2026-10-05T12:00:01Z" : time,
         });
-      }
-      const reviews = [
-        {
-          id: 11,
-          user: { login: "code[bot]" },
-          state: "APPROVED",
-          commit_id: H,
-          body: "Code conclusion",
-          submitted_at: "2026-10-05T12:00:00Z",
-        },
-        {
-          id: 12,
-          user: { login: "browser[bot]" },
-          state: "APPROVED",
-          commit_id: H,
-          body: "Browser conclusion",
-          submitted_at: "2026-10-05T12:00:00Z",
-        },
-      ];
-      if (scenario === "newer-rejection")
-        reviews.push({
-          id: 3,
-          user: { login: "code[bot]" },
-          state: "CHANGES_REQUESTED",
-          commit_id: H,
-          body: "New blocker with older numeric ID",
-          submitted_at: "2026-10-05T12:01:00Z",
-        });
-      let publicRecord: { id: number; user: { login: string }; body: string } | undefined;
-      vi.spyOn(github.GitHubApp.prototype, "history").mockImplementation(async (path) =>
-        path.endsWith("/reviews")
-          ? reviews
+    }
+    if (scenario === "newer-blocked") {
+      const first = laneComments[0];
+      if (!first) throw new Error("missing fixture lane");
+      laneComments.push({
+        ...first,
+        id: 3,
+        body: state.stateBody({
+          ...state.readStateBody(first.body),
+          status: "BLOCKED",
+          feedback: capability,
+        }),
+      });
+    }
+    const reviews = [
+      {
+        id: 11,
+        user: { login: "code[bot]" },
+        state: "APPROVED",
+        commit_id: H,
+        body: `Code conclusion\n\n<!--\n\nSpur review attempt: attempt\nLane: code\nH: ${H}\nB: ${B}\nContractDigest: ${"e".repeat(64)}\nStatus: APPROVED\n-->\n\nWritten by Spur · code-session`,
+        submitted_at: "2026-10-05T12:00:00Z",
+      },
+      {
+        id: 12,
+        user: { login: "browser[bot]" },
+        state: "APPROVED",
+        commit_id: H,
+        body: `Browser conclusion\n\n<!--\n\nSpur review attempt: attempt\nLane: browser\nH: ${H}\nB: ${B}\nContractDigest: ${"e".repeat(64)}\nStatus: APPROVED\n-->\n\nWritten by Spur · browser-session`,
+        submitted_at: "2026-10-05T12:00:00Z",
+      },
+    ];
+    if (scenario === "newer-rejection")
+      reviews.push({
+        id: 3,
+        user: { login: "code[bot]" },
+        state: "CHANGES_REQUESTED",
+        commit_id: H,
+        body: "New blocker with older numeric ID",
+        submitted_at: "2026-10-05T12:01:00Z",
+      });
+    let publicRecord: { id: number; user: { login: string }; body: string } | undefined;
+    vi.spyOn(github.GitHubApp.prototype, "history").mockImplementation(async (path) =>
+      path.endsWith("/reviews")
+        ? reviews
+        : path.endsWith("/files")
+          ? [{ filename: "cli.ts" }]
           : [...laneComments, ...(publicRecord ? [publicRecord] : [])],
-      );
-      let reads = 0,
-        posts = 0;
-      vi.spyOn(github.GitHubApp.prototype, "request").mockImplementation(
-        async (path, method, body) => {
-          if (path.endsWith("/pulls/1"))
-            return {
-              state: "open",
-              head: {
-                ref: "feature/change",
-                sha: scenario === "moved-head" && ++reads > 1 ? "d".repeat(40) : H,
-                repo: { full_name: "owner/repo" },
-              },
-              base: { ref: "main", sha: B, repo: { full_name: "owner/repo" } },
-            };
-          if (method === "POST") {
-            posts++;
-            publicRecord = {
-              id: 10,
-              user: { login: "code[bot]" },
-              body: String(github.object(body).body),
-            };
-            if (scenario === "lost-reply") throw new Error("reply lost after commit");
-            return publicRecord;
-          }
-          if (publicRecord && path.endsWith("/comments/10")) return publicRecord;
-          throw new Error("unexpected fixture request");
-        },
-      );
-      if (["newer-rejection", "newer-blocked", "moved-head"].includes(scenario)) {
-        await expect(reconcileInterfaceConsent("unused", "task")).rejects.toThrow();
-        expect(posts).toBe(0);
-        expect(record.outbox).toBe("pending");
-        return;
-      }
-      if (scenario === "lost-reply") {
-        await expect(reconcileInterfaceConsent("unused", "task")).rejects.toThrow("reply lost");
-        expect(record.outbox).toBe("pending");
-        record = parseConsent(JSON.parse(JSON.stringify(record))); // daemon restart
-      }
+    );
+    let reads = 0,
+      posts = 0;
+    vi.spyOn(github.GitHubApp.prototype, "request").mockImplementation(
+      async (path, method, body) => {
+        if (path.endsWith("/pulls/1"))
+          return {
+            state: "open",
+            head: {
+              ref: "feature/change",
+              sha: scenario === "moved-head" && ++reads > 1 ? "d".repeat(40) : H,
+              repo: { full_name: "owner/repo" },
+            },
+            base: { ref: "main", sha: B, repo: { full_name: "owner/repo" } },
+            comments: laneComments.length + (publicRecord ? 1 : 0),
+            changed_files: 1,
+          };
+        if (method === "POST") {
+          posts++;
+          publicRecord = {
+            id: 10,
+            user: { login: "code[bot]" },
+            body: String(github.object(body).body),
+          };
+          if (scenario === "lost-reply") throw new Error("reply lost after commit");
+          if (scenario === "loss-after-consent") laneComments.pop();
+          return publicRecord;
+        }
+        if (path.endsWith("/comments/3")) return laneComments.find(({ id }) => id === 3);
+        if (publicRecord && path.endsWith("/comments/10")) return publicRecord;
+        throw new Error("unexpected fixture request");
+      },
+    );
+    if (
+      [
+        "newer-rejection",
+        "newer-blocked",
+        "moved-head",
+        "missing-correction",
+        "edited-correction",
+        "loss-after-consent",
+      ].includes(scenario)
+    ) {
+      await expect(reconcileInterfaceConsent("unused", "task")).rejects.toThrow();
+      expect(posts).toBe(scenario === "loss-after-consent" ? 1 : 0);
+      expect(record.outbox).toBe("pending");
+      return;
+    }
+    if (scenario === "lost-reply") {
+      await expect(reconcileInterfaceConsent("unused", "task")).rejects.toThrow("reply lost");
+      expect(record.outbox).toBe("pending");
+      record = parseConsent(JSON.parse(JSON.stringify(record))); // daemon restart
+    }
+    await reconcileInterfaceConsent("unused", "task");
+    expect(posts).toBe(1);
+    expect(record.outbox).toBe("published");
+    expect(publicRecord?.body).not.toContain("approverUserId");
+    expect(publicRecord?.body).not.toContain("chatId");
+    if (scenario === "revoke") {
+      const renewed = proposeConsent(record, record);
+      record = decideConsent(renewed, { ...click(renewed.challenge), decision: "revoked" });
       await reconcileInterfaceConsent("unused", "task");
-      expect(posts).toBe(1);
-      expect(record.outbox).toBe("published");
-      expect(publicRecord?.body).not.toContain("approverUserId");
-      expect(publicRecord?.body).not.toContain("chatId");
-      if (scenario === "revoke") {
-        const renewed = proposeConsent(record, record);
-        record = decideConsent(renewed, { ...click(renewed.challenge), decision: "revoked" });
-        await reconcileInterfaceConsent("unused", "task");
-        expect(posts).toBe(2);
-        expect(publicRecord?.body).toContain('"generation":2');
-        expect(publicRecord?.body).toContain('"decision":"revoked"');
-      }
-    },
-  );
+      expect(posts).toBe(2);
+      expect(publicRecord?.body).toContain('"generation":2');
+      expect(publicRecord?.body).toContain('"decision":"revoked"');
+    }
+  });
 });

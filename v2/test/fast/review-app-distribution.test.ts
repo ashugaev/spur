@@ -630,10 +630,16 @@ async function syntheticClosure() {
     [
       "package/dist/review-app.js",
       Buffer.from(
-        'import "./review-interface.js"; import "./review-state.js"; import "./github-app.js";',
+        'import "./review-assessment.js"; import "./review-interface.js"; import "./review-receipt-lock.js"; import "./review-state.js"; import "./github-app.js";',
       ),
     ],
-    ...["review-interface.js", "review-state.js", "github-app.js"].map((name): [string, Buffer] => [
+    ...[
+      "review-assessment.js",
+      "review-interface.js",
+      "review-receipt-lock.js",
+      "review-state.js",
+      "github-app.js",
+    ].map((name): [string, Buffer] => [
       `package/dist/${name}`,
       Buffer.from("export const fixture=true;"),
     ]),
