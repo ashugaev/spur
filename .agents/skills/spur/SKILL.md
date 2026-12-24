@@ -62,7 +62,7 @@ DOCS
   Commands, session tools/variables, list/feed links: docs/commands.md
   Cursor send correlation and retained acknowledgement baselines: docs/commands.md, docs/daemon-api.md.
   Consent with queued sends and native prompts: docs/daemon-api.md#session-routes.
-  Review feedback, partial thread outcomes, recovery, package checks: docs/commands.md
+  Review feedback, partial thread outcomes, accepted reply resolution, recovery, package checks: docs/commands.md
   Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
   Scoped session summary pages, history revisions, unworked backlog and guarded Take: docs/daemon-api.md.
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
