@@ -57,6 +57,11 @@ describe("contract declaration fingerprints", () => {
       "export class Service { read(): string { return ''; } }",
       "export class Service { read(): number { return 1; } }",
     ],
+    [
+      "constructor accessibility",
+      "export class Service {}",
+      "export class Service { private constructor() {} }",
+    ],
   ])("requires review of %s changes", async (_name, before, after) => {
     const root = await createTempDir("contract-surface-change");
     expect(contractFingerprints(root, ["entry.ts"], { "entry.ts": after })).not.toEqual(

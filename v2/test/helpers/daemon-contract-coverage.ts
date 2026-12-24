@@ -50,8 +50,10 @@ export function contractFingerprints(
   const declarations = new Map<string, { text: string; dependencies: string[] }>();
   const withoutPrivate: ts.TransformerFactory<ts.SourceFile> = (context) => {
     const visit: ts.Visitor = (node) => {
+      // Constructor visibility determines whether callers can instantiate the class.
       if (
         ts.isClassElement(node) &&
+        !ts.isConstructorDeclaration(node) &&
         ((node.name && ts.isPrivateIdentifier(node.name)) ||
           (ts.canHaveModifiers(node) &&
             ts
