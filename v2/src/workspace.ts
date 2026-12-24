@@ -302,6 +302,25 @@ export async function readCurrentBranch(repoPath: string): Promise<string> {
   return runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_READ_TIMEOUT_MS);
 }
 
+export async function readGitWorkspaceIdentity(
+  cwd: string,
+): Promise<{ root: string; commonDir: string; branch: string }> {
+  const [root, commonDir, branch] = await Promise.all([
+    runGit(cwd, ["rev-parse", "--show-toplevel"], GIT_READ_TIMEOUT_MS),
+    runGit(cwd, ["rev-parse", "--git-common-dir"], GIT_READ_TIMEOUT_MS),
+    readCurrentBranch(cwd),
+  ]);
+  return { root: realpathSync(root), commonDir: realpathSync(resolve(cwd, commonDir)), branch };
+}
+
+export async function renameWorkspaceBranch(
+  cwd: string,
+  previous: string,
+  name: string,
+): Promise<void> {
+  await git(cwd, "branch", "-m", "--", previous, name);
+}
+
 export interface WorktreeHead {
   branch: string | null;
   headSha: string | null;

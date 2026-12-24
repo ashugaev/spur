@@ -10,6 +10,21 @@ async function readRepoFile(path: string): Promise<string> {
 }
 
 describe("published interface contracts", () => {
+  it("branch binding: documents session rename and repair surfaces", async () => {
+    const [commands, api, skill, mirror] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+    ]);
+    expect(commands).toContain("spur branch rename");
+    expect(commands).toContain("--session");
+    expect(commands).toContain("spur-branch rename");
+    expect(api).toContain("POST /sessions/:id/branch/rename");
+    expect(skill).toContain("docs/commands.md#session-tools-and-environment");
+    expect(skill).toBe(mirror);
+  });
+
   it("links native Telegram call workflow and source-free launcher opt-out", async () => {
     expect(await readRepoFile("README.md")).toContain("docs/telegram-calls.md");
     expect(await readRepoFile("docs/commands.md")).toContain("SPUR_ISOLATED_WITHOUT_TELEGRAM");

@@ -722,6 +722,7 @@ import {
   type SessionStateSubscriptionRecordResponse,
   type SessionDeskMember,
   type SessionView,
+  type SessionBranchRenameRequest,
   type SessionListView,
   type SidecarStartView,
   type SidecarStopReport,
@@ -830,9 +831,11 @@ import {
   hasUnpushedCommits,
   isGitWorktree,
   readCurrentBranch,
+  readGitWorkspaceIdentity,
   readWorktreeHead,
   countCommitsSince,
   removeWorktree,
+  renameWorkspaceBranch,
   workspaceExists,
   probeWorkspace,
   worktreePathFor,
@@ -1318,6 +1321,15 @@ interface PrCheckTracker {
 
 export class SessionResourceNotFoundError extends Error {
   readonly statusCode = 404;
+}
+
+export class SessionBranchRenameError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: 400 | 403 | 409,
+  ) {
+    super(message);
+  }
 }
 
 export class InvalidClearPortError extends Error {
@@ -18449,6 +18461,20 @@ export class SessionService {
     prepare?: () => void,
   ): Promise<void> {
     const launchRecord = record;
+    const preparePlaceholder = (): void => {
+      if (reuseCtx) {
+        const anchor = readSession(this.config.dataDir, reuseCtx.workspaceId);
+        if (
+          !anchor ||
+          anchor.project !== record.project ||
+          workspaceIdOf(anchor) !== workspaceIdOf(record) ||
+          tryRealpath(anchor.worktreePath) !== tryRealpath(record.worktreePath) ||
+          anchor.branch !== record.branch
+        )
+          throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
+      }
+      prepare?.();
+    };
     const writePlaceholder = (): void => {
       this.applyCloseoutTake(record, reuseCtx, takeAllowed, (takenFrom) => {
         if (record.closeoutOwner !== undefined) launchRecord.closeoutOwner = record.closeoutOwner;
@@ -18457,12 +18483,12 @@ export class SessionService {
       });
     };
     if (!alertsRequested && !record.prAlertTransfer) {
-      prepare?.();
+      preparePlaceholder();
       writePlaceholder();
       return;
     }
     await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
-      prepare?.();
+      preparePlaceholder();
       record = normalizeSessionPrBinding(record);
       const workspaceId = workspaceIdOf(record);
       const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
@@ -25170,7 +25196,12 @@ export class SessionService {
     const previous = readInterfaceConsent(this.config.dataDir, session.id);
     let base: InterfaceConsent;
     try {
-      base = consentStillPending(previous, binding) ? previous : proposeConsent(binding, previous);
+      base =
+        previous &&
+        currentConsentChallenge(session) === previous.challenge &&
+        consentStillPending(previous, binding)
+          ? previous
+          : proposeConsent(binding, previous);
     } catch (error) {
       return fail(error);
     }
@@ -25622,6 +25653,157 @@ export class SessionService {
       request.operationId,
       work,
     );
+  }
+
+  async renameBranch(sessionId: string, request: SessionBranchRenameRequest): Promise<SessionView> {
+    const initial = readSession(this.config.dataDir, sessionId);
+    if (!initial) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const project = this.config.projects[initial.project];
+    if (!project || request.project !== initial.project)
+      throw new SessionBranchRenameError("Branch rename project mismatch", 400);
+    try {
+      assertBranchNameMatches(request.name, project.branchNaming, "branch");
+    } catch (error) {
+      throw new SessionBranchRenameError(
+        error instanceof Error ? error.message : String(error),
+        400,
+      );
+    }
+    const conflict = (message: string): never => {
+      throw new SessionBranchRenameError(message, 409);
+    };
+    const members = this.listWorkspaceRuntimeMembers(initial, listSessions(this.config.dataDir));
+    const memberIds = members.map((member) => member.id).join("\0");
+    const lockIds = [...new Set(members.flatMap((member) => this.lifecycleIdsFor(member)))].sort();
+    const assertIdle = (records: readonly SessionRecord[]): void => {
+      for (const member of records) {
+        if (
+          member.status === "spawning" ||
+          this.spawnsInFlight.has(member.id) ||
+          this.launchesInFlight.has(member.id) ||
+          this.handoffsInFlight.has(member.id) ||
+          this.reopensInFlight.has(member.id) ||
+          this.isInRestoreWarmup(member.id) ||
+          this.lifecycle.snapshot(member.id).operation?.phase === "pending"
+        )
+          conflict("Workspace lifecycle operation is in progress");
+      }
+    };
+    assertIdle(members);
+    const updated = await this.withSessionLifecycleLocks(lockIds, async () => {
+      const readMembers = (): SessionRecord[] => {
+        const current = readSession(this.config.dataDir, sessionId);
+        if (
+          this.config.projects[initial.project] !== project ||
+          !current ||
+          current.project !== initial.project ||
+          workspaceIdOf(current) !== workspaceIdOf(initial) ||
+          current.worktreePath !== initial.worktreePath ||
+          current.branch !== initial.branch
+        )
+          return conflict("Session branch binding changed; retry from its current state");
+        const records = this.listWorkspaceRuntimeMembers(
+          current,
+          listSessions(this.config.dataDir),
+        );
+        if (records.map((member) => member.id).join("\0") !== memberIds)
+          return conflict("Workspace membership changed; repeat the same-name repair");
+        if (
+          [...new Set(records.flatMap((member) => this.lifecycleIdsFor(member)))]
+            .sort()
+            .join("\0") !== lockIds.join("\0")
+        )
+          return conflict("Workspace lifecycle ownership changed; retry");
+        assertIdle(records);
+        return records;
+      };
+      const records = readMembers();
+      let identity: Awaited<ReturnType<typeof readGitWorkspaceIdentity>>;
+      try {
+        identity = await readGitWorkspaceIdentity(initial.worktreePath);
+        const configured = await readGitWorkspaceIdentity(project.path);
+        if (
+          identity.commonDir !== configured.commonDir ||
+          realpathSync(request.cwdRoot) !== identity.root
+        )
+          return conflict("Branch rename repository or cwd ownership mismatch");
+      } catch (error) {
+        if (error instanceof SessionBranchRenameError) throw error;
+        return conflict("Branch rename requires a readable owned Git checkout");
+      }
+      if (identity.branch === "HEAD") return conflict("Branch rename requires attached HEAD");
+      const anchor = readSession(this.config.dataDir, workspaceIdOf(initial));
+      if (
+        !anchor ||
+        anchor.project !== initial.project ||
+        workspaceIdOf(anchor) !== workspaceIdOf(initial)
+      )
+        return conflict("Workspace anchor ownership mismatch");
+      const repair = initial.branch !== identity.branch;
+      if (repair && request.name !== identity.branch)
+        return conflict(
+          `Branch metadata differs from HEAD; run spur-branch rename ${identity.branch} to repair`,
+        );
+      const bindings = new Map(records.map((member) => [member.id, member.branch]));
+      const assertBindings = (current: readonly SessionRecord[]): void => {
+        for (const member of current) {
+          let root: string;
+          try {
+            root = realpathSync(member.worktreePath);
+          } catch {
+            return conflict("Workspace checkout is unreadable");
+          }
+          if (
+            root !== identity.root ||
+            member.branch !== bindings.get(member.id) ||
+            (!repair && member.branch !== identity.branch) ||
+            (repair && member.branch !== initial.branch && member.branch !== identity.branch)
+          )
+            return conflict("Conflicting workspace member branch binding");
+        }
+      };
+      assertBindings(records);
+      assertBindings(readMembers());
+      if (!repair && request.name !== identity.branch) {
+        try {
+          await renameWorkspaceBranch(identity.root, identity.branch, request.name);
+        } catch (error) {
+          return conflict(
+            `Git branch rename failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      const finalIdentity = await readGitWorkspaceIdentity(initial.worktreePath).catch(() =>
+        conflict("Git checkout changed; repeat the same-name repair"),
+      );
+      if (
+        finalIdentity.root !== identity.root ||
+        finalIdentity.commonDir !== identity.commonDir ||
+        finalIdentity.branch !== request.name
+      )
+        return conflict("Git checkout changed; repeat the same-name repair");
+      const fresh = readMembers();
+      assertBindings(fresh);
+      const changed: SessionRecord[] = [];
+      // Keep requester stale until siblings persist, allowing same-name retry after a failed write.
+      for (const member of [
+        ...fresh.filter((member) => member.id !== sessionId),
+        ...fresh.filter((member) => member.id === sessionId),
+      ]) {
+        if (member.branch === request.name) continue;
+        const next = {
+          ...(member.taskStatus?.consentChallenge ? clearTaskStatus(member) : member),
+          branch: request.name,
+        };
+        writeSession(this.config.dataDir, next);
+        changed.push(next);
+      }
+      return changed;
+    });
+    for (const record of updated) await this.refreshDashboardCacheEntry(record);
+    const current = readSession(this.config.dataDir, sessionId);
+    if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    return this.enrich(current);
   }
 
   async updateSlots(

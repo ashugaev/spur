@@ -102,6 +102,7 @@
 - `POST /sessions/:id/subscriptions`
 - `POST /sessions/:id/subscriptions/:subId/remove`
 - `POST /sessions/:id/slots` — see [spur-slots](commands.md#spur-slots)
+- `POST /sessions/:id/branch/rename` — CLI-only rename or same-name checkout adoption; `v2/src/server.ts`, `v2/src/session-service.ts`.
 - `POST /sessions/:id/sidecars/:name/start` — `409 sidecar_port_busy`, `503` on an unreadable tmux probe (retry); response gains optional `configRejected: { path, error }` when the session `spur.yaml` is rejected
 - `POST /sessions/:id/sidecars/:name/stop` — see [Sidecars](commands.md#sidecars)
 - `GET /sessions/:id/services`

@@ -104,8 +104,10 @@ import {
   readBranchPushUrl,
   readBranchDestination,
   readCurrentBranch,
+  readGitWorkspaceIdentity,
   readDoctorBranchHint,
   readRemoteUrls,
+  renameWorkspaceBranch,
   resolveDoctorRepoRoot,
   resolveRepoPathFromWorktree,
   workspaceExists,
@@ -218,6 +220,39 @@ function mockCreateWorktreeGit(options: {
 
 beforeEach(() => {
   mockRealpathSync.mockImplementation((path) => mockRealpathValue(path));
+});
+
+describe("branch binding:", () => {
+  it("reads canonical checkout and common Git directory", async () => {
+    mockGitSuccess("/repo/checkout");
+    mockGitSuccess("../shared.git");
+    mockGitSuccess("feature/before");
+    expect(await readGitWorkspaceIdentity("/repo/checkout")).toEqual({
+      root: "/repo/checkout",
+      commonDir: "/repo/shared.git",
+      branch: "feature/before",
+    });
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["rev-parse", "--show-toplevel"],
+      gitProbeOpts("/repo/checkout"),
+    );
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["rev-parse", "--git-common-dir"],
+      gitProbeOpts("/repo/checkout"),
+    );
+  });
+
+  it("renames only the explicit old branch with bounded Git execution", async () => {
+    mockGitSuccess();
+    await renameWorkspaceBranch("/repo/checkout", "feature/before", "feature/after");
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["branch", "-m", "--", "feature/before", "feature/after"],
+      gitOpts("/repo/checkout"),
+    );
+  });
 });
 
 describe("createWorktree", () => {
