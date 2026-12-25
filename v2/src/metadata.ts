@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -3828,6 +3829,16 @@ export function readTelegramReplyTarget(
   return readTelegramReplyTargetFile(
     existsSync(path) ? path : telegramReplyTargetFilePath(dataDir, sessionId, true),
     sessionId,
+  );
+}
+
+export function hasTelegramReplyTargetFile(dataDir: string, sessionId: string): boolean {
+  return [false, true].some((legacy) =>
+    Boolean(
+      lstatSync(telegramReplyTargetFilePath(dataDir, sessionId, legacy), {
+        throwIfNoEntry: false,
+      }),
+    ),
   );
 }
 

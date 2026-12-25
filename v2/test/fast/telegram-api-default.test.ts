@@ -1585,60 +1585,63 @@ describe("global Telegram default real service/store/API", () => {
     },
   );
 
-  it.each(["settled", "rejected"] as const)(
-    "caps %s journal deletions at 20 sessions",
-    async (outcome) => {
-      const f = await fixture();
-      const route = f.route();
-      const topics = Array.from({ length: 21 }, (_, index) => ({
-        sessionId: `sweep-${String(index).padStart(2, "0")}`,
-        chatId: route.chatId,
-        messageThreadId: 100 + index,
-      }));
-      for (const topic of topics) {
-        f.seed(topic.sessionId, "spur-shepherd", { status: "completed" });
-        writeTelegramAllocation(f.dataDir, {
-          sessionId: topic.sessionId,
-          attemptId: topic.sessionId,
-          route,
-          phase: "allocated",
-          messageThreadId: topic.messageThreadId,
-          topicName: "sweep fixture",
-        });
-      }
-      writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, topics);
-      if (outcome === "rejected") {
-        f.setDelete(
-          async () =>
-            new Response(JSON.stringify({ ok: false, description: "Forbidden" }), { status: 403 }),
-        );
-      }
-      writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
-      await (
-        f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
-      ).runTelegramTopicGcSweep();
-      expect(
-        f.calls.map(({ method, body }) => [method, body.chat_id, body.message_thread_id]),
-      ).toEqual(
-        topics
-          .slice(0, 20)
-          .map(({ chatId, messageThreadId }) => ["deleteForumTopic", chatId, messageThreadId]),
-      );
-      for (const { sessionId, messageThreadId } of topics.slice(0, 20)) {
-        const journal = readTelegramAllocation(f.dataDir, sessionId);
-        if (outcome === "settled") expect(journal).toBeNull();
-        else expect(journal).toMatchObject({ phase: "cleanup_pending", messageThreadId });
-      }
-      const remaining = required(topics[20]);
-      expect(readTelegramAllocation(f.dataDir, remaining.sessionId)).toMatchObject({
+  it.each([
+    ["settled", "bound"],
+    ["rejected", "bound"],
+    ["settled", "journal-only"],
+    ["rejected", "journal-only"],
+  ] as const)("caps %s %s journal deletions at 20 sessions", async (outcome, ownership) => {
+    const f = await fixture();
+    const route = f.route();
+    const topics = Array.from({ length: 21 }, (_, index) => ({
+      sessionId: `sweep-${String(index).padStart(2, "0")}`,
+      chatId: route.chatId,
+      messageThreadId: 100 + index,
+    }));
+    for (const topic of topics) {
+      f.seed(topic.sessionId, "spur-shepherd", { status: "completed" });
+      writeTelegramAllocation(f.dataDir, {
+        sessionId: topic.sessionId,
+        attemptId: topic.sessionId,
+        route,
         phase: "allocated",
-        messageThreadId: remaining.messageThreadId,
+        messageThreadId: topic.messageThreadId,
+        topicName: "sweep fixture",
       });
-      expect([
-        ...readTelegramBindings(f.dataDir, route.projectId, route.sourceId).values(),
-      ]).toEqual([...(outcome === "settled" ? [remaining] : topics)]);
-    },
-  );
+    }
+    if (ownership === "bound")
+      writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, topics);
+    if (outcome === "rejected") {
+      f.setDelete(
+        async () =>
+          new Response(JSON.stringify({ ok: false, description: "Forbidden" }), { status: 403 }),
+      );
+    }
+    writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+    await (
+      f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+    ).runTelegramTopicGcSweep();
+    expect(
+      f.calls.map(({ method, body }) => [method, body.chat_id, body.message_thread_id]),
+    ).toEqual(
+      topics
+        .slice(0, 20)
+        .map(({ chatId, messageThreadId }) => ["deleteForumTopic", chatId, messageThreadId]),
+    );
+    for (const { sessionId, messageThreadId } of topics.slice(0, 20)) {
+      const journal = readTelegramAllocation(f.dataDir, sessionId);
+      if (outcome === "settled") expect(journal).toBeNull();
+      else expect(journal).toMatchObject({ phase: "cleanup_pending", messageThreadId });
+    }
+    const remaining = required(topics[20]);
+    expect(readTelegramAllocation(f.dataDir, remaining.sessionId)).toMatchObject({
+      phase: "allocated",
+      messageThreadId: remaining.messageThreadId,
+    });
+    expect([...readTelegramBindings(f.dataDir, route.projectId, route.sourceId).values()]).toEqual(
+      ownership === "journal-only" ? [] : outcome === "settled" ? [remaining] : topics,
+    );
+  });
 
   it("preserves a lost daily delete through cursor persistence and restarted repeat kill", async () => {
     const f = await fixture();
@@ -2127,6 +2130,50 @@ describe("global Telegram default real service/store/API", () => {
       }
     },
   );
+
+  it("holds a journal-only topic after its daily delete loses the response", async () => {
+    const f = await fixture();
+    const sessionId = "shp-1";
+    f.seed(sessionId, "spur-shepherd", { status: "completed" });
+    const allocation = {
+      sessionId,
+      attemptId: "unpublished-topic",
+      route: f.route(),
+      phase: "allocated",
+      messageThreadId: 76,
+      topicName: "terminal known topic",
+    } satisfies TelegramTopicAllocation;
+    writeTelegramAllocation(f.dataDir, allocation);
+    const pending = { ...allocation, phase: "cleanup_pending" };
+    let journalAtDelete: TelegramTopicAllocation | null | undefined;
+    f.setDelete(async () => {
+      journalAtDelete = readTelegramAllocation(f.dataDir, sessionId);
+      throw new Error("fixture lost journal-only delete response");
+    });
+    const sweep = async () => {
+      writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+      await (
+        f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+      ).runTelegramTopicGcSweep();
+    };
+    await sweep();
+    expect(journalAtDelete).toEqual(pending);
+    expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(pending);
+    await f.restart();
+    await sweep();
+    expect(f.calls).toEqual([
+      {
+        method: "deleteForumTopic",
+        token: "fixture-token",
+        body: { chat_id: allocation.route.chatId, message_thread_id: allocation.messageThreadId },
+      },
+    ]);
+    expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(pending);
+    expect(readTelegramReplyTarget(f.dataDir, sessionId)).toBeNull();
+    expect(
+      readTelegramBindings(f.dataDir, allocation.route.projectId, allocation.route.sourceId).size,
+    ).toBe(0);
+  });
 
   it("normal handoff owns a successor topic before native launch and retires only predecessor topic", async () => {
     const f = await fixture();

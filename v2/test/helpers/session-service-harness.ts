@@ -952,6 +952,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
       return new Map([...bindings].map(([key, binding]) => [key, new Set([binding.sessionId])]));
     },
     readTelegramReplyTarget: readTelegramReplyTargetMock,
+    hasTelegramReplyTargetFile: actual.hasTelegramReplyTargetFile,
     readTelegramAllocation: actual.readTelegramAllocation,
     writeTelegramAllocation: actual.writeTelegramAllocation,
     readTelegramHandoffAllocation: actual.readTelegramHandoffAllocation,

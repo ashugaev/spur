@@ -409,6 +409,7 @@ import {
   retireTelegramSessionChoices,
   retireTelegramRequestChoices,
   readTelegramReplyTarget,
+  hasTelegramReplyTargetFile,
   telegramBindingKey,
   writeTelegramBindings,
   writeTelegramReplyTarget,
@@ -11846,14 +11847,12 @@ export class SessionService {
       if (allocation.phase !== "allocated") return false;
       const { projectId, sourceId, chatId, credentialHash } = allocation.route;
       const source = this.config.projects[projectId]?.sources[sourceId];
-      const key = telegramBindingKey(chatId, allocation.messageThreadId);
       if (
         chatId >= 0 ||
         allocation.messageThreadId <= 1 ||
         source?.type !== "telegram" ||
         source.chatId !== chatId ||
-        createHash("sha256").update(source.token).digest("hex") !== credentialHash ||
-        readTelegramBindings(dataDir, projectId, sourceId).get(key)?.sessionId !== owner.id
+        createHash("sha256").update(source.token).digest("hex") !== credentialHash
       )
         return false;
       // The journal cleanup can remove the last binding. Count its result directly.
@@ -21882,6 +21881,17 @@ export class SessionService {
     const key = telegramBindingKey(target.chatId, target.messageThreadId);
     const owners = readTelegramTopicOwners(this.config.dataDir).get(key);
     if (owners && (owners.size !== 1 || !owners.has(owner.id))) return false;
+    // An unpublished allocation can be the only record of a successful create.
+    if (
+      operation?.kind === "daily" &&
+      readTelegramBindings(this.config.dataDir, target.projectId, target.sourceId).get(key)
+        ?.sessionId !== owner.id &&
+      (owners ||
+        allocation.handoffSourceId ||
+        hasTelegramReplyTargetFile(this.config.dataDir, owner.id) ||
+        readTelegramHandoffForSuccessor(this.config.dataDir, owner.id))
+    )
+      return false;
     const configured = this.config.projects[target.projectId]?.sources[target.sourceId];
     const source =
       creationSource ??
