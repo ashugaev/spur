@@ -437,7 +437,7 @@
   }
 
   .paneFullscreenExit::after {
-    inset: -6px;
+    inset: -7px;
   }
 
   .paneBar [role="tab"]::after {

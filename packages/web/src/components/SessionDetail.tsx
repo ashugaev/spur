@@ -3276,6 +3276,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
           {/* Content */}
           <div
+            data-session-workspace
             className={cn(
               styles.workspace,
               "mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start",

@@ -5175,12 +5175,24 @@ test.describe("S4b: Artifacts section", () => {
     }
   });
 
-  test("desktop session page keeps 24px side padding", async ({ page }) => {
+  test("desktop session workspace keeps 24px gutters beside the full-width status strip", async ({
+    page,
+  }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const session = makeWorkingSession({ id: "detail-s4b-desktop-padding" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.locator("main")).toHaveCSS("padding-left", "24px");
+    const workspace = page.locator("[data-session-workspace]");
+    const strip = page.locator("[data-session-strip]");
+    await expect(workspace).toBeVisible();
+    await expect(strip).toBeVisible();
+    const gutters = (target: Locator) =>
+      target.evaluate((element) => {
+        const { left, right } = element.getBoundingClientRect();
+        return { left, right: document.documentElement.clientWidth - right };
+      });
+    expect(await gutters(workspace)).toEqual({ left: 24, right: 24 });
+    expect(await gutters(strip)).toEqual({ left: 0, right: 0 });
   });
 
   test("shows agent artifacts by default and reveals system artifacts only after toggle", async ({
