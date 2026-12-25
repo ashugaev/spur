@@ -28,6 +28,8 @@ import {
   deleteTelegramReplyTarget,
   deleteTelegramSourceStateForSession,
   deleteWorkItemLifecycle,
+  hasHeldStoppedTelegramText,
+  hasStartedTelegramSend,
   hasPendingTelegramSend,
   pendingTriggerSendWorkIds,
   listSessions,
@@ -1407,6 +1409,87 @@ function telegramPendingBatch(
 }
 
 describe("pending send batches", () => {
+  it.each(["append", "update", "delete", "delete by key"])(
+    "preserves an unreadable started Telegram receipt during unrelated %s",
+    async (operation) => {
+      const dataDir = await newDataDir();
+      const path = join(dataDir, "pending-send-batches.json");
+      const quarantined = {
+        ...telegramPendingBatch({ workId: "owner-work", revision: 2 }),
+        stoppedTelegramText: {
+          updateId: 70,
+          agentSessionId: "original",
+          attempt: { launchId: "launch", digest: "malformed", length: 12 },
+        },
+      };
+      const unrelated = reviewPendingBatch({ workId: "other-work", revision: 1 });
+      const next = { ...unrelated, revision: 2 };
+      const expected = { workId: "other-work", revision: 1 };
+      writeFileSync(
+        path,
+        JSON.stringify({
+          records: operation === "append" ? [quarantined] : [quarantined, unrelated],
+        }),
+      );
+
+      if (operation === "append") recordPendingSendBatch(dataDir, unrelated);
+      else if (operation === "update") {
+        expect(updatePendingSendBatchConditional(dataDir, expected, next)).toBe(true);
+      } else if (operation === "delete") {
+        expect(deletePendingSendBatchConditional(dataDir, expected)).toBe(true);
+      } else {
+        deletePendingSendBatch(dataDir, unrelated.queueKey);
+      }
+
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({
+        records: [
+          quarantined,
+          ...(operation === "append" ? [unrelated] : operation === "update" ? [next] : []),
+        ].sort((left, right) => left.queueKey.localeCompare(right.queueKey)),
+      });
+      expect(readPendingSendBatches(dataDir).has(quarantined.queueKey)).toBe(false);
+      expect(hasPendingTelegramSend(dataDir, "api-1")).toBe(true);
+      expect(hasHeldStoppedTelegramText(dataDir, "api-1", "original")).toBe(true);
+      expect(hasHeldStoppedTelegramText(dataDir, "api-2", "original")).toBe(false);
+      expect(hasStartedTelegramSend(dataDir, "launch")).toBe(true);
+      expect(hasStartedTelegramSend(dataDir, "replacement-launch")).toBe(false);
+      expect(() => hasPendingTelegramSend(dataDir, "api-1", { strict: true })).toThrow(
+        "Unreadable pending send state",
+      );
+    },
+  );
+
+  it("rejects a pending send rewrite that would replace a quarantined queue key", async () => {
+    const dataDir = await newDataDir();
+    const path = join(dataDir, "pending-send-batches.json");
+    const pending = reviewPendingBatch({ workId: "existing-work", revision: 1 });
+    const quarantined = { ...telegramPendingBatch(), batch: { kind: "telegram" } };
+    const stored = JSON.stringify({ records: [pending, quarantined] });
+    writeFileSync(path, stored);
+
+    expect(() =>
+      recordPendingSendBatch(dataDir, { ...pending, queueKey: quarantined.queueKey }),
+    ).toThrow("unverified custody");
+    expect(() =>
+      updatePendingSendBatchConditional(
+        dataDir,
+        { workId: "existing-work", revision: 1 },
+        { ...pending, queueKey: quarantined.queueKey, revision: 2 },
+      ),
+    ).toThrow("unverified custody");
+    expect(readFileSync(path, "utf-8")).toBe(stored);
+  });
+
+  it("preserves an unreadable pending send store during append", async () => {
+    const dataDir = await newDataDir();
+    const path = join(dataDir, "pending-send-batches.json");
+    const stored = '{"records":';
+    writeFileSync(path, stored);
+
+    expect(() => recordPendingSendBatch(dataDir, reviewPendingBatch())).toThrow();
+    expect(readFileSync(path, "utf-8")).toBe(stored);
+  });
+
   describe("admission cap metadata", () => {
     it("loads legacy records and round-trips a positive finite deadline", async () => {
       const dataDir = await newDataDir();

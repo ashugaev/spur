@@ -1169,6 +1169,10 @@ const SESSION_TOOLS_ORPHAN_GRACE_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_INTERVAL_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
+const expectedRestoreConversation = Symbol("expectedRestoreConversation");
+type ConversationRestoreRequest = RestoreSessionRequest & {
+  [expectedRestoreConversation]?: { agentSessionId: string; stillAssigned: () => boolean };
+};
 
 function telegramBindingLocator(target: TelegramReplyTarget): string {
   return JSON.stringify([target.projectId, target.sourceId, target.chatId, target.messageThreadId]);
@@ -1830,7 +1834,7 @@ type PreparedTodoNudge = {
 };
 
 type DeliveryIntent =
-  | { kind: "direct"; forceQuota?: true }
+  | { kind: "direct"; forceQuota?: true; requireLiveRuntime?: true }
   | { kind: "queued-drain"; message: string }
   | { kind: "queued-flush"; message: string };
 
@@ -15906,6 +15910,29 @@ export class SessionService {
     return result ?? [];
   }
 
+  async confirmTelegramConversationInput(
+    sessionId: string,
+    agentSessionId: string,
+    attempt: { length: number; digest: string },
+  ): Promise<boolean> {
+    const current = readSession(this.config.dataDir, sessionId);
+    if (current?.agentSessionId !== agentSessionId) return false;
+    const entries =
+      current.agent === "codex"
+        ? ((await readCodexTranscriptEntries(this.codexSessionsDir(sessionId), agentSessionId)) ??
+          [])
+        : await this.readFullConversationEntries(current);
+    if (readSession(this.config.dataDir, sessionId)?.agentSessionId !== agentSessionId)
+      return false;
+    return entries.some(
+      (entry) =>
+        entry.kind === "message" &&
+        entry.role === "user" &&
+        createHash("sha256").update(entry.text.trimEnd().slice(-attempt.length)).digest("hex") ===
+          attempt.digest,
+    );
+  }
+
   async getConversation(
     sessionId: string,
     options?: { from?: number; preserveEnd?: boolean },
@@ -21329,6 +21356,33 @@ export class SessionService {
     );
   }
 
+  restoreTelegramConversation(
+    sessionId: string,
+    agentSessionId: string,
+    stillAssigned: () => boolean,
+  ): Promise<SessionView> {
+    const request: ConversationRestoreRequest = {
+      [expectedRestoreConversation]: { agentSessionId, stillAssigned },
+    };
+    return this.restore(sessionId, request);
+  }
+
+  async deliverTelegramConversationInput(
+    sessionId: string,
+    message: string,
+    options: {
+      allowDelivery: () => boolean;
+      observeDelivery: (stage: "input-started" | "accepted") => void;
+    },
+  ): Promise<void> {
+    await this.runDeliveryTransaction(
+      sessionId,
+      message,
+      { kind: "direct", requireLiveRuntime: true },
+      { ...options, sensitive: true },
+    );
+  }
+
   private telegramAssignmentMatches(
     sessionId: string,
     target: Pick<TelegramReplyTarget, "projectId" | "sourceId" | "chatId" | "messageThreadId">,
@@ -23013,8 +23067,14 @@ export class SessionService {
     if (intent.kind !== "direct" && !queuedMessages(current).includes(intent.message)) {
       return null;
     }
+    const requireLiveRuntime = intent.kind === "direct" && intent.requireLiveRuntime;
+    if (requireLiveRuntime) {
+      if (current.status !== "running") return null;
+      const runtime = await this.readRuntimeSnapshot(current, { fresh: true });
+      if (!runtime.processAlive || runtime.probeUnresponsive) return null;
+    }
     const readyResult =
-      intent.kind === "queued-drain"
+      intent.kind === "queued-drain" || requireLiveRuntime
         ? { session: current, recoveryMessage: null }
         : await this.ensureSessionReadyForSend(current, {
             paneAlreadyOwned: true,
@@ -29034,7 +29094,7 @@ export class SessionService {
 
   private async restoreLocked(
     sessionId: string,
-    request: RestoreSessionRequest,
+    request: ConversationRestoreRequest,
     claim: SessionLifecycleStamp,
     operation?: RestoreOperationContext,
     preparedAuthorization?: RestoreAuthorizationPlan,
@@ -29044,6 +29104,20 @@ export class SessionService {
     let session = readSession(this.config.dataDir, sessionId);
     if (!session) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    }
+    const conversation = request[expectedRestoreConversation];
+    const expectedConversation = conversation?.agentSessionId;
+    const assertTopicAssignment = () => {
+      if (conversation && !conversation.stillAssigned()) {
+        throw new Error("Telegram topic assignment changed before restore");
+      }
+    };
+    assertTopicAssignment();
+    if (
+      expectedConversation &&
+      (session.status !== "stopped" || session.agentSessionId !== expectedConversation)
+    ) {
+      throw new Error("Stopped session conversation changed before restore");
     }
     const reopenInvalidated = (): boolean => {
       operation?.assertActive();
@@ -29233,6 +29307,9 @@ export class SessionService {
       (await this.prepareRestoreAuthorization(current, restoreProjectConfig, operation));
     operation?.assertActive();
     const checkedCodexResumeId = authorization.checkedCodexResumeId;
+    if (expectedConversation && checkedCodexResumeId === null) {
+      throw new Error("Original session conversation is unavailable for restore");
+    }
     const expectedColdConversation = readSession(this.config.dataDir, sessionId)?.queuedMessages
       ?.coldInput?.agentSessionId;
     // Claude only resumes a pinned conversation if its transcript exists.
@@ -29453,11 +29530,18 @@ export class SessionService {
       // because its transcript is missing (both skip the resume plan below).
       const freshLaunchFallback =
         !launchPlan && (!restoredAgentSessionId || Boolean(pinnedClaudeId));
+      if (
+        expectedConversation &&
+        (freshLaunchFallback || restoredAgentSessionId !== expectedConversation)
+      ) {
+        throw new Error("Original session conversation is unavailable for restore");
+      }
       await withLocks(async () => {
         const latest = readSession(this.config.dataDir, sessionId);
         if (!latest || reopenInvalidated() || !this.lifecycleStampMatches(latest, claim)) {
           throw new Error(`Session ${sessionId} changed during restore`);
         }
+        assertTopicAssignment();
         await this.killAgentPaneAndConfirmExit(current, {
           failOnSurvivors: true,
           ...(operation ? { operation } : {}),
@@ -29505,12 +29589,14 @@ export class SessionService {
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
 
+      assertTopicAssignment();
       await createTmuxSession({
         sessionName: current.tmuxSession,
         cwd: current.worktreePath,
         launchCommand: restoreLaunchCommand,
         launchScriptDir: sessionToolDir,
         ...(operation ? { operation } : {}),
+        ...(conversation ? { beforeLaunch: assertTopicAssignment } : {}),
         env,
       });
       operation?.assertActive();

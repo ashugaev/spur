@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,33 +69,48 @@ vi.mock("../../src/event-log.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../../src/metadata.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof metadataModule>()),
-  readPendingSpawnWork: () =>
-    new Map([...pendingSpawnWork].map(([id, work]) => [id, structuredClone(work)])),
-  writePendingSpawnWork: (_dataDir: string, work: PersistedSpawnWork, revision?: number) => {
-    const current = pendingSpawnWork.get(work.workId);
-    if (revision === undefined ? current !== undefined : current?.revision !== revision)
-      return false;
-    pendingSpawnWork.set(work.workId, structuredClone(work));
-    return true;
-  },
-  deletePendingSpawnWork: (_dataDir: string, id: string, revision: number) => {
-    if (pendingSpawnWork.get(id)?.revision !== revision) return false;
-    return pendingSpawnWork.delete(id);
-  },
-  deleteWorkItemLifecycle: deleteWorkItemLifecycleMock,
-  readGitHubSourceSnapshot: readGitHubSourceSnapshotMock,
-  readReviewSourceSnapshot: readReviewSourceSnapshotMock,
-  readWorkItemLifecycles: readWorkItemLifecyclesMock,
-  recordWorkItemLifecycle: recordWorkItemLifecycleMock,
-  readPendingSendBatches: readPendingSendBatchesMock,
-  recordPendingSendBatch: recordPendingSendBatchMock,
-  deletePendingSendBatch: deletePendingSendBatchMock,
-  readPendingSendBatch: readPendingSendBatchMock,
-  updatePendingSendBatchConditional: updatePendingSendBatchConditionalMock,
-  deletePendingSendBatchConditional: deletePendingSendBatchConditionalMock,
-}));
+vi.mock("../../src/metadata.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof metadataModule>();
+  return {
+    ...actual,
+    readPendingSpawnWork: () =>
+      new Map([...pendingSpawnWork].map(([id, work]) => [id, structuredClone(work)])),
+    writePendingSpawnWork: (_dataDir: string, work: PersistedSpawnWork, revision?: number) => {
+      const current = pendingSpawnWork.get(work.workId);
+      if (revision === undefined ? current !== undefined : current?.revision !== revision)
+        return false;
+      pendingSpawnWork.set(work.workId, structuredClone(work));
+      return true;
+    },
+    deletePendingSpawnWork: (_dataDir: string, id: string, revision: number) => {
+      if (pendingSpawnWork.get(id)?.revision !== revision) return false;
+      return pendingSpawnWork.delete(id);
+    },
+    deleteWorkItemLifecycle: deleteWorkItemLifecycleMock,
+    readGitHubSourceSnapshot: readGitHubSourceSnapshotMock,
+    readReviewSourceSnapshot: readReviewSourceSnapshotMock,
+    readWorkItemLifecycles: readWorkItemLifecyclesMock,
+    recordWorkItemLifecycle: recordWorkItemLifecycleMock,
+    readPendingSendBatches: readPendingSendBatchesMock,
+    recordPendingSendBatch: recordPendingSendBatchMock,
+    deletePendingSendBatch: deletePendingSendBatchMock,
+    readPendingSendBatch: readPendingSendBatchMock,
+    hasHeldStoppedTelegramText: (dataDir: string, sessionId: string, agentSessionId?: string) =>
+      [...readPendingSendBatchesMock(dataDir).values()].some(
+        (record: PersistedPendingBatch) =>
+          record.batch.sessionId === sessionId &&
+          record.stoppedTelegramText !== undefined &&
+          record.stoppedTelegramText.agentSessionId === agentSessionId,
+      ) || actual.hasHeldStoppedTelegramText(dataDir, sessionId, agentSessionId),
+    hasStartedTelegramSend: (dataDir: string, launchId: string) =>
+      [...readPendingSendBatchesMock(dataDir).values()].some(
+        (record: PersistedPendingBatch) =>
+          record.stoppedTelegramText?.attempt?.launchId === launchId,
+      ) || actual.hasStartedTelegramSend(dataDir, launchId),
+    updatePendingSendBatchConditional: updatePendingSendBatchConditionalMock,
+    deletePendingSendBatchConditional: deletePendingSendBatchConditionalMock,
+  };
+});
 
 vi.mock("../../src/review-providers/github.js", async (importOriginal) => {
   const actual = await importOriginal<typeof githubProviderModule>();
@@ -792,7 +808,7 @@ async function loadTriggersModule() {
         autoPing,
       } as TriggerDeps);
       return {
-        nudgeSession: controller.nudgeSession,
+        ...controller,
         async stop(): Promise<void> {
           await controller.stop();
           autoPing.dispose();
@@ -7284,6 +7300,108 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  it.each(["duplicate key", "missing owner", "flush refusal"] as const)(
+    "keeps unrelated trigger startup usable with a pending queue %s",
+    async (fault) => {
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-trigger-custody-"));
+      const path = join(dataDir, "pending-send-batches.json");
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      const healthy: PersistedPendingBatch = {
+        queueKey: "api:send:api-1",
+        projectId: "api",
+        triggerId: "send",
+        sourceId: "pr-watch",
+        batch: {
+          kind: "review",
+          providerId: "github",
+          projectId: "api",
+          sourceId: "pr-watch",
+          sessionId: "api-1",
+          prUrl: "https://github.com/acme/api/pull/42",
+          prNumber: 42,
+          prTitle: "Fixture",
+          signals: [{ key: "comment:1", kind: "comment", text: "Unrelated work" }],
+        },
+      };
+      const stale = {
+        ...healthy,
+        queueKey: "retired",
+        triggerId: "retired",
+        batch: { kind: "telegram", sessionId: "stopped-a", messages: [] },
+      };
+      const quarantined =
+        fault === "duplicate key"
+          ? [stale, { ...stale, batch: { ...stale.batch, sessionId: "stopped-b" } }]
+          : fault === "missing owner"
+            ? [{ ...stale, batch: { kind: "telegram", messages: [] } }]
+            : [];
+      writeFileSync(path, JSON.stringify({ records: [healthy, ...quarantined] }));
+      readPendingSendBatchesMock.mockImplementation(metadata.readPendingSendBatches);
+      readPendingSendBatchMock.mockImplementation(metadata.readPendingSendBatch);
+      recordPendingSendBatchMock.mockImplementation(metadata.recordPendingSendBatch);
+      deletePendingSendBatchMock.mockImplementation(metadata.deletePendingSendBatch);
+      deletePendingSendBatchConditionalMock.mockImplementation(
+        metadata.deletePendingSendBatchConditional,
+      );
+      updatePendingSendBatchConditionalMock.mockImplementation(
+        metadata.updatePendingSendBatchConditional,
+      );
+      if (fault === "flush refusal") {
+        const { PendingSendCustodyError } = await import("../../src/metadata.js");
+        updatePendingSendBatchConditionalMock.mockImplementationOnce(() => {
+          throw new PendingSendCustodyError();
+        });
+      }
+      readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
+      const deliver = vi.fn();
+      const warn = vi.fn();
+      const autoPing = new AutoPingService(dataDir);
+      try {
+        const controller = startConfiguredTriggers({
+          config: { ...config(), dataDir } as never,
+          bus: new EventBus(),
+          autoPing,
+          sessionService: {
+            get: async () => ({
+              id: "api-1",
+              status: "running",
+              state: "waiting",
+              lastActivityAt: staleActivity(),
+              workspaceExists: true,
+            }),
+            deliver,
+          } as never,
+          logger: { warn },
+        });
+        try {
+          expect(metadata.readPendingSendBatches(dataDir).get(healthy.queueKey)?.workId).toEqual(
+            expect.any(String),
+          );
+          await advanceSendWindow();
+          if (fault === "flush refusal") {
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("quarantined"));
+            expect(updatePendingSendBatchConditionalMock).toHaveBeenCalledTimes(1);
+            expect(deliver).not.toHaveBeenCalled();
+            expect(metadata.readPendingSendBatches(dataDir).has(healthy.queueKey)).toBe(true);
+          } else {
+            expect(deliver).toHaveBeenCalledTimes(1);
+            expect(deliver.mock.calls[0]?.[0]).toBe("api-1");
+            expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ records: quarantined });
+            expect(() => metadata.readPendingSendBatches(dataDir, { strict: true })).toThrow(
+              "Unreadable pending send state",
+            );
+          }
+        } finally {
+          await controller.stop();
+        }
+      } finally {
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("drops queued send triggers when the session allowlist excludes them", async () => {
     const persisted: PersistedPendingBatch = {
       queueKey: "api:send:api-1",
@@ -8001,6 +8119,225 @@ describe("startConfiguredTriggers", () => {
       });
       return { bus, controller, deliverMock };
     }
+
+    it.each([false, true])("recovers queued text, trigger renamed=%s", async (rename) => {
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-telegram-stopped-"));
+      const config = telegramConfig();
+      config.dataDir = dataDir;
+      Object.assign(config.projects.api.sources.tg, { chatId: -123, allowedUsers: [7] });
+      const {
+        readTelegramLastUpdateId,
+        writeSession,
+        writeTelegramBindings,
+        writeTelegramReplyTarget,
+      } = await import("../../src/metadata.js");
+      const binding = { sessionId: "api-1", chatId: -123, messageThreadId: 22 };
+      const first = { ...binding, updateId: 98, messageId: 98, userId: 7, text: "first payload" };
+      const second = { ...first, updateId: 99, messageId: 99, text: "second payload" };
+      const third = { ...first, updateId: 100, messageId: 100, text: "third payload" };
+      writeTelegramBindings(dataDir, "api", "tg", [binding]);
+      writeTelegramReplyTarget(dataDir, { ...binding, projectId: "api", sourceId: "tg" });
+      const record: SessionRecord = {
+        id: "api-1",
+        project: "api",
+        agent: "codex",
+        agentSessionId: "native-session",
+        prompt: "task",
+        branch: "feature/test",
+        worktree: false,
+        worktreePath: dataDir,
+        tmuxSession: "test",
+        launchCommand: "codex",
+        status: "stopped",
+        createdAt: staleActivity(),
+        updatedAt: staleActivity(),
+      };
+      writeSession(dataDir, record);
+      const running = { ...record, status: "running" as const, agentLaunchId: "launch" };
+      const withQuestion: SessionRecord = {
+        ...running,
+        taskStatus: {
+          state: "needs_input",
+          revision: 0,
+          agentLaunchId: "launch",
+          updatedAt: staleActivity(),
+          request: {
+            id: "question",
+            askedAt: staleActivity(),
+            answers: [],
+            questions: [{ question: "Proceed?", options: [], images: [] }],
+          },
+        },
+      };
+      let session = {
+        ...waitingSession(staleActivity(), "stopped"),
+        status: "stopped",
+        runtimeAlive: false,
+        lifecycle: { operation: null },
+      };
+      const restoreTelegramConversation = vi
+        .fn(async () => {
+          session = { ...session, ...waitingSession(staleActivity()), runtimeAlive: true };
+          writeSession(dataDir, running);
+          expect(await controller.queueStoppedTelegramText("api", "tg", second)).toBe("queued");
+        })
+        .mockRejectedValueOnce(new Error("fixture restore failure"));
+      const deliver = vi.fn(
+        async (
+          _id: string,
+          _text: string,
+          options: {
+            allowDelivery: () => boolean;
+            observeDelivery: (stage: "input-started" | "accepted") => void;
+          },
+        ) => {
+          expect(options.allowDelivery()).toBe(true);
+          writeSession(dataDir, withQuestion);
+          expect(options.allowDelivery()).toBe(false);
+          writeSession(dataDir, running);
+          options.observeDelivery("input-started");
+          options.observeDelivery("accepted");
+          expect(() => options.observeDelivery("input-started")).toThrow("held for confirmation");
+        },
+      );
+      let confirmedDigest: string | undefined;
+      let visibleQuestion = false;
+      const confirmTelegramConversationInput = vi.fn(
+        async (_id: string, nativeId: string, attempt: { digest: string }) =>
+          nativeId === "native-session" && attempt.digest === confirmedDigest,
+      );
+      const autoPing = new AutoPingService(dataDir);
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const start = () =>
+        startConfiguredTriggers({
+          config: config as never,
+          bus: new EventBus(),
+          autoPing,
+          sessionService: {
+            get: async () => ({
+              ...session,
+              ...(visibleQuestion ? { request: { kind: "question" } } : {}),
+            }),
+            restoreTelegramConversation,
+            deliverTelegramConversationInput: deliver,
+            confirmTelegramConversationInput,
+          } as never,
+          logger: { warn: vi.fn() },
+        });
+      let controller = start();
+      try {
+        writeTelegramBindings(dataDir, "former-project", "former-source", [
+          { ...binding, sessionId: "another-owner" },
+        ]);
+        expect(await controller.queueStoppedTelegramText("api", "tg", first)).toBe("unavailable");
+        writeTelegramBindings(dataDir, "former-project", "former-source", []);
+        expect(
+          await Promise.all([
+            controller.queueStoppedTelegramText("api", "tg", first),
+            controller.queueStoppedTelegramText("api", "tg", first),
+          ]),
+        ).toEqual(["queued", "queued"]);
+        expect(readPendingSendBatchesMock().size).toBe(1);
+        expect(readTelegramLastUpdateId(dataDir, "api", "tg")).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(readTelegramLastUpdateId(dataDir, "api", "tg")).toBe(98);
+        expect(restoreTelegramConversation).toHaveBeenCalledExactlyOnceWith(
+          "api-1",
+          "native-session",
+          expect.any(Function),
+        );
+        expect(deliver).not.toHaveBeenCalled();
+        expect(readPendingSendBatchesMock().size).toBe(1);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(restoreTelegramConversation).toHaveBeenCalledTimes(2);
+        expect(deliver).toHaveBeenCalledTimes(1);
+        expect(deliver.mock.calls[0]?.[1]).toContain("first payload");
+        expect(readPendingSendBatchesMock().size).toBe(2);
+
+        writeSession(dataDir, withQuestion);
+        visibleQuestion = true;
+        expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
+        visibleQuestion = false;
+        writeSession(dataDir, running);
+        const durable = readPendingSendBatchesMock() as Map<string, PersistedPendingBatch>;
+        const retained = [...durable];
+        const started = retained.find(([, row]) => row.stoppedTelegramText?.attempt)?.[1];
+        const pendingPath = join(dataDir, "pending-send-batches.json");
+        const stoppedText = started?.stoppedTelegramText;
+        if (!started || !stoppedText?.attempt) throw new Error("Missing started fixture receipt");
+        const malformedNative = {
+          ...started,
+          stoppedTelegramText: { ...stoppedText, agentSessionId: 42 },
+        };
+        const quarantined = rename
+          ? [malformedNative]
+          : [
+              { ...started, batch: { ...started.batch, sessionId: " " } },
+              { ...started, batch: { ...started.batch, sessionId: " " } },
+            ];
+        const rawQueue = JSON.stringify({ records: quarantined });
+        writeFileSync(pendingPath, rawQueue);
+        durable.clear();
+        if (rename) {
+          writeSession(dataDir, { ...running, agentLaunchId: "replacement-launch" });
+          expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
+          writeSession(dataDir, withQuestion);
+          visibleQuestion = true;
+          expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
+          visibleQuestion = false;
+          writeSession(dataDir, running);
+        }
+        expect(await controller.queueStoppedTelegramText("api", "tg", first)).toBe("unavailable");
+        expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("queued");
+        expect(readFileSync(pendingPath, "utf8")).toBe(rawQueue);
+        for (const [key, value] of retained) durable.set(key, value);
+        rmSync(pendingPath);
+
+        await controller.stop();
+        const inFileOrder = [...durable].sort(([left], [right]) => left.localeCompare(right));
+        durable.clear();
+        for (const [key, value] of inFileOrder) durable.set(key, value);
+        if (rename) {
+          Object.assign(config.projects.api.triggers, {
+            renamed: config.projects.api.triggers.chat,
+          });
+          Reflect.deleteProperty(config.projects.api.triggers, "chat");
+        }
+        controller = start();
+        if (rename) {
+          readPendingSendBatchMock.mockImplementationOnce(() => {
+            throw new SyntaxError("fixture queue read failure");
+          });
+        }
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(deliver).toHaveBeenCalledTimes(1);
+        confirmedDigest = createHash("sha256")
+          .update(deliver.mock.calls[0]?.[1] ?? "")
+          .digest("hex");
+        await vi.advanceTimersByTimeAsync(25_000);
+        if (rename) {
+          expect(deliver).toHaveBeenCalledTimes(1);
+          expect(readPendingSendBatchesMock().size).toBe(2);
+          const latest = {
+            ...third,
+            updateId: 101,
+            messageId: 101,
+            text: "renamed trigger payload",
+          };
+          expect(await controller.queueStoppedTelegramText("api", "tg", latest)).toBe("queued");
+          await vi.advanceTimersByTimeAsync(15_000);
+          expect(deliver.mock.calls[1]?.[1]).toContain("renamed trigger payload");
+          return;
+        }
+        expect(deliver).toHaveBeenCalledTimes(2);
+        expect(deliver.mock.calls[1]?.[1]).toContain("second payload");
+        expect(readPendingSendBatchesMock().size).toBe(2);
+      } finally {
+        await controller.stop();
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
 
     it("delivers a telegram message to a waiting agent 2s after it arrives", async () => {
       const getMock = vi.fn().mockResolvedValue(waitingSession(staleActivity()));

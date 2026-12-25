@@ -245,7 +245,7 @@ import {
   agentInterruptKeysMock,
   codexHookHomePathMock,
 } from "../helpers/session-service-harness.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type * as timersPromisesModule from "node:timers/promises";
 import type * as childProcessModule from "node:child_process";
 import type * as fsPromisesModule from "node:fs/promises";
@@ -91698,6 +91698,66 @@ describe("SessionService", () => {
       const { SessionService } = await loadSessionServiceModule();
       return new SessionService("/tmp/spur.yaml", new Date().toISOString());
     }
+
+    it("refuses a stopped Telegram restore for a different native conversation", async () => {
+      seedGc([], {
+        live: [{ ...gcRecord("api-1", "stopped"), agentSessionId: "different-conversation" }],
+      });
+      const service = await startService();
+
+      await expect(
+        service.restoreTelegramConversation("api-1", "retained-conversation", () => true),
+      ).rejects.toThrow("Stopped session conversation changed before restore");
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("refuses stopped Telegram restore after the topic is unassigned", async () => {
+      seedGc([], {
+        live: [{ ...gcRecord("api-1", "stopped"), agentSessionId: "retained-conversation" }],
+      });
+      const service = await startService();
+
+      await expect(
+        service.restoreTelegramConversation("api-1", "retained-conversation", () => false),
+      ).rejects.toThrow("Telegram topic assignment changed before restore");
+      expect(createTmuxSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("confirms Telegram input only from the pinned native conversation's user text", async () => {
+      seedGc([], {
+        live: [{ ...gcRecord("api-1", "running"), agentSessionId: "retained-conversation" }],
+      });
+      const service = await startService();
+      const text = "fixture message and grant";
+      const attempt = {
+        length: text.length,
+        digest: createHash("sha256").update(text).digest("hex"),
+      };
+      readAgentConversationMock.mockResolvedValueOnce([
+        { kind: "message", role: "assistant", text },
+      ]);
+      readAgentConversationMock.mockResolvedValueOnce([
+        { kind: "message", role: "user", text: `Answers\n\n${text}` },
+      ]);
+
+      await expect(
+        service.confirmTelegramConversationInput("api-1", "other", attempt),
+      ).resolves.toBe(false);
+      await expect(
+        service.confirmTelegramConversationInput("api-1", "retained-conversation", attempt),
+      ).resolves.toBe(false);
+      await expect(
+        service.confirmTelegramConversationInput("api-1", "retained-conversation", attempt),
+      ).resolves.toBe(true);
+      expect(readAgentConversationMock).toHaveBeenCalledTimes(2);
+      expect(readAgentConversationMock).toHaveBeenCalledWith(
+        "claude",
+        expect.objectContaining({ agentSessionId: "retained-conversation" }),
+      );
+      service.dispose();
+    });
 
     it("T1 retires the topic of a killed session on a due sweep with one notice", async () => {
       const { state, clock, telegramSource } = seedGc(

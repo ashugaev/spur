@@ -52,9 +52,7 @@ function startConfiguredTriggers(
     });
   const controller = startTriggerController({ ...deps, sessionService, autoPing });
   return {
-    nudgeSession(sessionId: string): void {
-      controller.nudgeSession(sessionId);
-    },
+    ...controller,
     async stop(): Promise<void> {
       await controller.stop();
       autoPing.dispose();
