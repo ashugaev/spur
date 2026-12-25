@@ -299,12 +299,12 @@ function parseLimit(raw: string | null): number {
   return limit;
 }
 
-/** Decodes one URL path segment; malformed escapes name a resource that cannot exist. */
-export function decodeTaskSegment(raw: string): string | null {
+/** Decodes one URL path segment; a malformed escape stays raw and names no existing resource. */
+export function decodeTaskSegment(raw: string): string {
   try {
     return decodeURIComponent(raw);
   } catch {
-    return null;
+    return raw;
   }
 }
 
