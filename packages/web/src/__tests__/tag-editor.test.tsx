@@ -11,7 +11,7 @@ const catalog = [
   { name: "docs", description: "Documentation only", color: "hsl(120 62% 64%)" },
 ];
 
-function renderEditor(tags: string[], variant: "dots" | "chips") {
+function renderEditor(tags: string[], variant: "dots" | "header") {
   const session = { id: "api-a1", tags } as unknown as DashboardSession;
   const value: TagsContextValue = { catalog, applyTags };
   return render(
@@ -90,29 +90,30 @@ describe("TagEditor dots variant", () => {
   });
 });
 
-describe("TagEditor chips variant", () => {
+describe("TagEditor header variant", () => {
   beforeEach(() => {
     applyTags.mockReset();
     applyTags.mockResolvedValue(undefined);
   });
 
   it("renders full-name chips tinted from the catalog color", () => {
-    renderEditor(["bug"], "chips");
+    renderEditor(["bug"], "header");
     const chip = screen.getByText("bug").closest("span[style]");
     expect(chip).toBeTruthy();
-    expect(chip?.getAttribute("style")).toContain("rgb(220, 106, 106)");
-    expect(chip?.getAttribute("style")).toContain("color-mix(in srgb");
+    expect(chip?.getAttribute("style")).toContain("color: var(--color-text-primary)");
+    expect(chip?.getAttribute("style")).toContain("color-mix(in srgb, rgb(220, 106, 106) 10%");
+    expect(chip?.getAttribute("style")).toContain("color-mix(in srgb, rgb(220, 106, 106) 55%");
   });
 
   it("exposes a manage-tags trigger that opens the add/remove popover", () => {
-    renderEditor(["bug"], "chips");
+    renderEditor(["bug"], "header");
     fireEvent.click(screen.getByLabelText("Manage tags"));
     fireEvent.click(screen.getByText("Documentation only"));
     expect(applyTags).toHaveBeenCalledWith("api-a1", { add: ["docs"], remove: [] });
   });
 
   it("stays visible at all widths (not hidden below sm)", () => {
-    const { container } = renderEditor(["bug"], "chips");
+    const { container } = renderEditor(["bug"], "header");
     const cluster = container.querySelector("div.relative");
     expect(cluster?.className).not.toContain("hidden");
   });

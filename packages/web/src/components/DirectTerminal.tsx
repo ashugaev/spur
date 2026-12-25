@@ -5,8 +5,11 @@ import {
   useRef,
   useState,
   useCallback,
+  useLayoutEffect,
   type ClipboardEvent as ReactClipboardEvent,
+  type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { useInputHistory } from "@/hooks/useInputHistory";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
@@ -33,6 +36,7 @@ import { ToastViewport } from "@/components/Toast";
 import { useToasts } from "@/hooks/useToasts";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
 import { useTheme } from "@/lib/theme-context";
+import { resolveTerminalStatus } from "@/lib/terminal-status";
 import { isQuotaBlockedPayload, type SpurSessionState } from "@/lib/types";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import {
@@ -53,10 +57,16 @@ interface DirectTerminalProps {
   activity?: SpurSessionState | null;
   title?: string;
   onClose?: () => void;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
+  closeButtonClassName?: string;
   /** Embedded in a dialog that already carries a title and close button. */
   hideHeader?: boolean;
+  showConnectionStatusInToolbar?: boolean;
   /** Phone-only Esc, up and down keys under the terminal, for native CLI prompts; Enter is in the control row. */
   keyBar?: boolean;
+  visible?: boolean;
+  autoFocus?: boolean;
+  overlayContainer?: HTMLElement | null;
 }
 
 interface TerminalLocation {
@@ -249,14 +259,39 @@ export function DirectTerminal({
   activity,
   title,
   onClose,
+  closeButtonRef,
+  closeButtonClassName,
   hideHeader = false,
+  showConnectionStatusInToolbar = false,
   keyBar = false,
+  visible = true,
+  autoFocus = true,
+  overlayContainer,
 }: DirectTerminalProps) {
   const terminalRef = useRef<HTMLDivElement>(null);
   const terminalInstanceRef = useRef<TerminalType | null>(null);
   const hotkeyMenuRef = useRef<HTMLDivElement>(null);
   const arrowMenuRef = useRef<HTMLDivElement>(null);
   const websocketRef = useRef<WebSocket | null>(null);
+  const fitRef = useRef<FitAddonType | null>(null);
+  const visibleRef = useRef(visible);
+  const autoFocusRef = useRef(autoFocus);
+  visibleRef.current = visible;
+  autoFocusRef.current = autoFocus;
+  const voiceModalOpenRef = useRef(false);
+  const resizeTerminal = useCallback(() => {
+    const container = terminalRef.current;
+    const terminal = terminalInstanceRef.current;
+    const fit = fitRef.current;
+    if (!visibleRef.current || !container || !terminal || !fit) return;
+    const bounds = container.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
+    fit.fit();
+    const socket = websocketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "resize", cols: terminal.cols, rows: terminal.rows }));
+    }
+  }, []);
   const inputSeqRef = useRef(0);
   const pendingAckRef = useRef<PendingInputAck | null>(null);
   const hotkeys = getAgentHotkeys(agent);
@@ -367,13 +402,27 @@ export function DirectTerminal({
     [rejectPendingAck],
   );
 
-  useScreenWakeLock(true);
+  useScreenWakeLock(visible);
   const voice = useVoiceInput({ contextKey: `terminal:${sessionId}` });
+  voiceModalOpenRef.current = voice.voiceModalOpen;
   const terminalError =
     voice.voiceModalOpen && voice.voiceError === queueConflictError
       ? submitError
       : (voice.voiceError ?? submitError);
   const draftHistory = useInputHistory(TERMINAL_DRAFT_HISTORY_STORAGE_KEY);
+
+  useLayoutEffect(() => {
+    if (!visible || !overlayContainer || !voice.voiceModalOpen) return;
+    const previousFocus = document.activeElement;
+    return () => {
+      if (visibleRef.current && previousFocus instanceof HTMLElement && previousFocus.isConnected)
+        previousFocus.focus();
+    };
+  }, [overlayContainer, visible, voice.voiceModalOpen]);
+
+  useEffect(() => {
+    if (visible) resizeTerminal();
+  }, [resizeTerminal, visible]);
 
   const addVoiceImageFiles = useCallback(
     (files: FileList | File[] | null) => {
@@ -658,8 +707,10 @@ export function DirectTerminal({
         });
 
         terminal.open(terminalRef.current);
-        terminal.focus();
-        fit.fit();
+        fitRef.current = fit;
+        if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current)
+          terminal.focus();
+        resizeTerminal();
 
         const scanTerminalLinks = (mode: "merge" | "keep" | "reset") => {
           if (!mounted || !terminal) return;
@@ -775,15 +826,7 @@ export function DirectTerminal({
         };
 
         const sendResize = () => {
-          if (!terminal || !fit || websocket?.readyState !== WebSocket.OPEN) return;
-          fit.fit();
-          websocket.send(
-            JSON.stringify({
-              type: "resize",
-              cols: terminal.cols,
-              rows: terminal.rows,
-            }),
-          );
+          resizeTerminal();
         };
 
         const clearReconnectTimer = () => {
@@ -821,7 +864,8 @@ export function DirectTerminal({
             if (websocket !== nextSocket || !terminal) return;
             setStatus("connected");
             setError(null);
-            terminal.focus();
+            if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current)
+              terminal.focus();
             sendResize();
           };
 
@@ -896,6 +940,9 @@ export function DirectTerminal({
         });
 
         window.addEventListener("resize", resizeHandler);
+        const observer =
+          typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sendResize);
+        observer?.observe(terminalRef.current);
         window.addEventListener("focus", maybeRefreshConnection);
         window.addEventListener("online", maybeRefreshConnection);
         document.addEventListener("visibilitychange", maybeRefreshConnection);
@@ -906,6 +953,7 @@ export function DirectTerminal({
           window.removeEventListener("focus", maybeRefreshConnection);
           window.removeEventListener("online", maybeRefreshConnection);
           document.removeEventListener("visibilitychange", maybeRefreshConnection);
+          observer?.disconnect();
         };
       })
       .catch(() => {
@@ -938,8 +986,9 @@ export function DirectTerminal({
       websocketRef.current = null;
       terminal?.dispose();
       terminalInstanceRef.current = null;
+      fitRef.current = null;
     };
-  }, [clearPendingAckTimers, rejectPendingAck, sendTerminalInput, sessionId]);
+  }, [clearPendingAckTimers, rejectPendingAck, resizeTerminal, sendTerminalInput, sessionId]);
 
   // Swap the live xterm theme when the UI theme changes, without tearing
   // down the websocket connection (that effect intentionally excludes `theme`).
@@ -964,6 +1013,32 @@ export function DirectTerminal({
   );
   const terminalActiveVoiceButtonClass =
     "border-[var(--color-status-error)] bg-[var(--color-status-error)]/12 text-[var(--color-status-error)]";
+
+  const voiceConfirmation = visible ? (
+    <VoiceConfirmModal
+      attachments={voiceAttachments}
+      historyEntries={draftHistory.entries}
+      onAddFiles={agentInputEnabled ? addVoiceImageFiles : undefined}
+      onDismiss={() => setVoiceAttachments([])}
+      onInsert={submitVoiceDraft}
+      onQueue={queueVoiceDraft}
+      onRemoveAttachment={(index) =>
+        setVoiceAttachments((current) =>
+          current.filter((_, currentIndex) => currentIndex !== index),
+        )
+      }
+      voice={voice}
+    />
+  ) : null;
+  const overlays = (
+    <>
+      {voiceConfirmation}
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </>
+  );
+  const toolbarStatus = showConnectionStatusInToolbar
+    ? resolveTerminalStatus(status, activity, error)
+    : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-terminal-bg)] sm:border">
@@ -992,8 +1067,12 @@ export function DirectTerminal({
           </div>
           {onClose ? (
             <button
+              ref={closeButtonRef}
               aria-label="Close terminal"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
+              className={
+                closeButtonClassName ??
+                "inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
+              }
               onClick={onClose}
               type="button"
             >
@@ -1015,6 +1094,7 @@ export function DirectTerminal({
       <div
         className="min-h-0 flex-1 px-1.5 py-0 sm:p-1.5"
         data-testid="direct-terminal-surface"
+        data-ws-status={status}
         onPasteCapture={handleTerminalPaste}
       >
         {/* Touch phones overlay the scrollbar, but FitAddon still reserves its fixed 14px
@@ -1183,6 +1263,16 @@ export function DirectTerminal({
               ) : null}
             </div>
           ) : null}
+          {toolbarStatus ? (
+            <span
+              className={status === "connected" ? "sr-only" : "min-w-0 truncate text-label"}
+              role="status"
+              style={{ color: toolbarStatus.colorVar }}
+              title={status === "connected" ? undefined : toolbarStatus.title}
+            >
+              {status === "connected" ? "Terminal connected" : toolbarStatus.title}
+            </span>
+          ) : null}
           <div className="relative ml-auto" ref={arrowMenuRef}>
             <button
               aria-expanded={arrowsOpen}
@@ -1275,21 +1365,7 @@ export function DirectTerminal({
           </div>
         </div>
       </div>
-      <VoiceConfirmModal
-        attachments={voiceAttachments}
-        historyEntries={draftHistory.entries}
-        onAddFiles={agentInputEnabled ? addVoiceImageFiles : undefined}
-        onDismiss={() => setVoiceAttachments([])}
-        onInsert={submitVoiceDraft}
-        onQueue={queueVoiceDraft}
-        onRemoveAttachment={(index) =>
-          setVoiceAttachments((current) =>
-            current.filter((_, currentIndex) => currentIndex !== index),
-          )
-        }
-        voice={voice}
-      />
-      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+      {overlayContainer ? createPortal(overlays, overlayContainer) : overlays}
     </div>
   );
 }

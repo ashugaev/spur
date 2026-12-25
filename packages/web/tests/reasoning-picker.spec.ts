@@ -100,16 +100,28 @@ async function open(
   if (surface === "Spawn")
     await page.route("**/api/preflight", (route) => route.fulfill({ json: { branch: null } }));
   await page.goto(surface === "Spawn" ? "/" : "/sessions/reasoning-source");
-  const opener =
-    surface === "Spawn"
-      ? /^spawn session$/i
-      : surface === "Respawn"
-        ? /edit & respawn/i
-        : surface === "Desk spawn"
-          ? /^desk agent$/i
-          : /^handoff$/i;
-  if (surface === "Desk spawn" || surface === "Handoff") {
-    await page.getByRole("button", { name: "More session actions" }).click();
+  const opener = surface === "Spawn" ? /^spawn session$/i : /^handoff to another agent$/i;
+  const phoneMenu = page.getByRole("button", { name: "More session actions" });
+  if (surface !== "Spawn" && (await phoneMenu.isVisible())) {
+    await phoneMenu.click();
+    await page
+      .getByRole("menuitem", {
+        name:
+          surface === "Respawn"
+            ? "Edit & Respawn"
+            : surface === "Desk spawn"
+              ? "Add agent to desk"
+              : "Handoff to another agent",
+        exact: true,
+      })
+      .click();
+  } else if (surface === "Desk spawn") {
+    await page.getByRole("button", { name: "Desk actions" }).click();
+    await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).click();
+  } else if (surface === "Respawn") {
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
+  } else if (surface === "Handoff") {
+    await page.getByRole("button", { name: "Agent actions" }).click();
     await page.getByRole("menuitem", { name: opener }).click();
   } else {
     await page.getByRole("button", { name: opener }).click();

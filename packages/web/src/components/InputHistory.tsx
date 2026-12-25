@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
+import { cn } from "@/lib/cn";
 
 function HistoryIcon() {
   return (
@@ -36,17 +38,28 @@ interface InputHistoryButtonProps {
   entries: InputHistoryEntry[];
   onSelect: (value: string) => void;
   className?: string;
+  anchorToViewport?: boolean;
 }
 
 const DEFAULT_BUTTON_CLASS =
   "inline-flex h-8 w-8 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)]";
 
-export function InputHistoryButton({ entries, onSelect, className }: InputHistoryButtonProps) {
+export function InputHistoryButton({
+  entries,
+  onSelect,
+  className,
+  anchorToViewport = false,
+}: InputHistoryButtonProps) {
   const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
+    open: anchorToViewport && open,
+    onClose: () => setOpen(false),
+    contentDeps: [entries],
+    align: "end",
+  });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || anchorToViewport) return;
 
     const handlePointerDown = (event: PointerEvent) => {
       if (containerRef.current?.contains(event.target as Node)) return;
@@ -64,7 +77,7 @@ export function InputHistoryButton({ entries, onSelect, className }: InputHistor
       document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open]);
+  }, [anchorToViewport, containerRef, open]);
 
   return (
     <div className="relative" ref={containerRef}>
@@ -74,6 +87,7 @@ export function InputHistoryButton({ entries, onSelect, className }: InputHistor
         aria-haspopup="dialog"
         className={className ?? DEFAULT_BUTTON_CLASS}
         onClick={() => setOpen((current) => !current)}
+        ref={buttonRef}
         title="History"
         type="button"
       >
@@ -82,8 +96,13 @@ export function InputHistoryButton({ entries, onSelect, className }: InputHistor
       {open ? (
         <div
           aria-label="Input history"
-          className="absolute bottom-full right-0 z-20 mb-2 w-80 max-w-[calc(100vw-2rem)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] shadow-overlay"
+          className={cn(
+            "z-20 w-80 max-w-[calc(100vw-2rem)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] shadow-overlay",
+            anchorToViewport ? "fixed" : "absolute bottom-full right-0 mb-2",
+          )}
+          ref={menuRef}
           role="dialog"
+          style={anchorToViewport ? menuStyle : undefined}
         >
           <div className="border-b border-[var(--color-border-default)] px-3 py-2 font-bold uppercase text-[var(--color-text-primary)]">
             History
