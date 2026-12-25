@@ -81,7 +81,7 @@ function legacyFile(directory: string): DatabaseSync {
       project_id TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
       PRIMARY KEY (project_id, id)
     );
-    INSERT INTO tasks VALUES ('A', 'legacy', 3, 'Old');
+    INSERT INTO tasks VALUES ('A', '1', 3, 'Old');
   `);
   return db;
 }
@@ -321,6 +321,40 @@ it("migrates a v0 file: rows get defaults, backlog status and user_version 1", a
   expect(userVersion(raw)).toBe(1);
   const reopened = openStore(directory);
   expect(read(reopened, "A", "1")).toEqual(task);
+});
+
+it("refuses to migrate a v0 id outside the supported format and leaves the file untouched", async () => {
+  for (const bad of ["abc", "007", "1000000000000000", "-1"]) {
+    const directory = await createTempDir("spur-task-store-");
+    const legacy = legacyFile(directory);
+    legacy.prepare("INSERT INTO tasks VALUES ('B', ?, 1, 'Bad')").run(bad);
+    legacy.close();
+
+    expect(() => new TaskStore(directory)).toThrow(
+      `tasks.sqlite has task id "${bad}" in project "B" outside the supported format; cannot migrate`,
+    );
+    const raw = new DatabaseSync(join(directory, dbFile));
+    expect(userVersion(raw)).toBe(0);
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(4);
+    expect(raw.prepare("SELECT COUNT(*) AS n FROM tasks").get()?.n).toBe(2);
+    raw.close();
+  }
+});
+
+it("migrates canonical v0 ids up to the top of the range, then refuses to allocate past it", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const legacy = legacyFile(directory);
+  legacy.exec("INSERT INTO tasks VALUES ('A', '999999999999999', 1, 'Top')");
+  legacy.close();
+
+  const store = openStore(directory);
+  expect(read(store, "A", "999999999999999")).toMatchObject({ title: "Top", status: "backlog" });
+  expect(() => createSeed(store)).toThrow('Task id range is exhausted in project "A"');
+  expect(store.transaction((tx) => tx.list("A", { limit: 10 }).map((task) => task.id))).toEqual([
+    "999999999999999",
+    "1",
+  ]);
+  expect(createSeed(store, "B").id).toBe("1");
 });
 
 it("refuses a schema newer than this Spur", async () => {

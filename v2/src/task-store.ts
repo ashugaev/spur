@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { nextTaskId, TASK_ID_PATTERN } from "./task-id.js";
+import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
@@ -107,39 +107,20 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 `;
 
-/**
- * v0 rows carried caller-chosen text ids. Keep canonical ids; give every other row the next free
- * number of its project, in rowid order, so one id shape holds for routes, dependencies and paging.
- */
-function renumberLegacyIds(db: DatabaseSync): void {
+/** v0 rows carried caller-chosen ids; the migration keeps only ids the daemon can address. */
+function assertLegacyIdsSupported(db: DatabaseSync): void {
   const rows = db
     .prepare(
-      "SELECT rowid AS rowid, CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
+      "SELECT CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
     )
-    .all() as unknown as { rowid: number; projectId: BlobColumn; id: BlobColumn }[];
-  const taken = new Map<string, Set<number>>();
-  const highest = new Map<string, number>();
-  const legacy: { rowid: number; project: string }[] = [];
+    .all() as unknown as { projectId: BlobColumn; id: BlobColumn }[];
   for (const row of rows) {
-    const project = text(row.projectId);
     const id = text(row.id);
-    if (TASK_ID_PATTERN.test(id)) {
-      const used = taken.get(project) ?? new Set<number>();
-      used.add(Number(id));
-      taken.set(project, used);
-      highest.set(project, Math.max(highest.get(project) ?? 0, Number(id)));
-    } else {
-      legacy.push({ rowid: row.rowid, project });
+    if (!TASK_ID_PATTERN.test(id)) {
+      throw new Error(
+        `tasks.sqlite has task id "${id}" in project "${text(row.projectId)}" outside the supported format; cannot migrate`,
+      );
     }
-  }
-  const update = db.prepare("UPDATE tasks SET id = ? WHERE rowid = ?");
-  for (const { rowid, project } of legacy) {
-    const used = taken.get(project) ?? new Set<number>();
-    taken.set(project, used);
-    const next = nextTaskId(highest.get(project) ?? 0, () => used);
-    used.add(next);
-    highest.set(project, Math.max(highest.get(project) ?? 0, next));
-    update.run(String(next), rowid);
   }
 }
 
@@ -163,7 +144,7 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       now,
       now,
     );
-    renumberLegacyIds(db);
+    assertLegacyIdsSupported(db);
     db.exec(`
       CREATE TABLE task_status_sets (
         project_id TEXT PRIMARY KEY,
@@ -391,17 +372,10 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
           )
           .get(projectId)?.highest,
       );
-      const next = nextTaskId(
-        highest,
-        () =>
-          new Set(
-            (
-              db
-                .prepare("SELECT CAST(id AS INTEGER) AS id FROM tasks WHERE project_id = ?")
-                .all(projectId) as unknown as { id: number }[]
-            ).map((row) => row.id),
-          ),
-      );
+      if (highest >= MAX_TASK_ID) {
+        throw new Error(`Task id range is exhausted in project "${projectId}"`);
+      }
+      const next = highest + 1;
       const [row] = db
         .prepare(
           `INSERT INTO tasks (project_id, id, revision, title, description, status, priority, source,
