@@ -11104,6 +11104,21 @@ describe("SessionDetail functional panes", () => {
     });
   });
 
+  it("keeps the project available in collapsed runtime details below the header breakpoint", async () => {
+    current = sessionFixture({ project: "fixture-project" });
+    render(<SessionDetail sessionId="api-a1" />);
+
+    const summary = await screen.findByText("Runtime & Access", { selector: "summary" });
+    const details = summary.closest("details")!;
+    const projectRow = within(details).getByText("Project", { selector: "dt" }).parentElement!;
+    expect(details).not.toHaveAttribute("open");
+    expect(projectRow).not.toBeVisible();
+    expect(projectRow).toHaveClass("min-[75rem]:hidden");
+
+    fireEvent.click(summary);
+    expect(within(projectRow).getByText("fixture-project", { selector: "span" })).toBeVisible();
+  });
+
   it("keeps all four real panes, empty states, draft and attachments through switching", async () => {
     render(<SessionDetail sessionId="api-a1" />);
     const chat = await screen.findByRole("tab", { name: "Chat" });

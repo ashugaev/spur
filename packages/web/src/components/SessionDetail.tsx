@@ -4062,6 +4062,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 <dl className="space-y-2 text-[var(--color-text-secondary)]">
                   {(
                     [
+                      [
+                        "Project",
+                        <span className={HARD_WRAP_TEXT_CLASS}>{session.projectName}</span>,
+                      ],
                       ["Created", formatAbsoluteTime(session.createdAt)],
                       ["Last activity", formatRelativeTime(session.lastActivityAt)],
                       ["Worktree", session.worktree ? "isolated" : "shared"],
@@ -4099,7 +4103,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   ).map(([label, value]) => (
                     <div
                       key={label}
-                      className={`flex items-center justify-between gap-4 border-b border-[var(--color-border-subtle)] py-1.5${label === "Branch" ? " min-[75rem]:hidden" : ""}`}
+                      className={`flex items-center justify-between gap-4 border-b border-[var(--color-border-subtle)] py-1.5${label === "Project" || label === "Branch" ? " min-[75rem]:hidden" : ""}`}
                     >
                       <dt className="text-[var(--color-text-tertiary)]">{label}</dt>
                       <dd className="min-w-0">{value}</dd>
