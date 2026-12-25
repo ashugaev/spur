@@ -1,4 +1,4 @@
-import { render, waitFor, act, screen, fireEvent } from "@testing-library/react";
+import { render, waitFor, act, screen, fireEvent, within } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 let onBinaryCallback: ((data: string) => void) | null = null;
@@ -346,6 +346,156 @@ function dispatchTouch(
   target.dispatchEvent(event);
   return event;
 }
+
+describe("DirectTerminal embedded lifetime", () => {
+  it("announces inline connection changes in the toolbar without restoring the header", async () => {
+    const { DirectTerminal } = await import("@/components/DirectTerminal");
+    const view = render(
+      <DirectTerminal sessionId="inline-status" hideHeader showConnectionStatusInToolbar />,
+    );
+    const toolbar = within(screen.getByTestId("direct-terminal-controls"));
+    const status = toolbar.getByRole("status");
+    expect(status).toHaveTextContent("Connecting…");
+    expect(screen.queryByTestId("direct-terminal-header")).not.toBeInTheDocument();
+    await waitFor(() => expect(status).toHaveTextContent("Terminal connected"));
+    expect(status).toHaveClass("sr-only");
+
+    const socket = wsInstances[0];
+    act(() => (socket.onerror as () => void)());
+    expect(status).toHaveTextContent("Terminal connection failed. Retrying…");
+    expect(status).not.toHaveClass("sr-only");
+
+    act(() => (socket.onopen as () => void)());
+    expect(status).toHaveTextContent("Terminal connected");
+    expect(status).toHaveClass("sr-only");
+
+    act(() => {
+      socket.readyState = 3;
+      (socket.onclose as (event: { code: number; reason: string }) => void)({
+        code: 1008,
+        reason: "Terminal access denied",
+      });
+    });
+    expect(status).toHaveTextContent("Terminal access denied");
+    expect(status).not.toHaveClass("sr-only");
+
+    view.rerender(<DirectTerminal sessionId="inline-status" hideHeader />);
+    expect(toolbar.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("direct-terminal-header")).not.toBeInTheDocument();
+  });
+
+  it("keeps tab focus through late initialization and embedded terminal reveal", async () => {
+    const { DirectTerminal } = await import("@/components/DirectTerminal");
+    const tab = document.createElement("button");
+    document.body.append(tab);
+    tab.focus();
+    mockTerminal.focus.mockClear();
+    mockTerminal.open.mockClear();
+    const view = render(<DirectTerminal sessionId="late-focus" autoFocus={false} />);
+    try {
+      await waitFor(() => expect(mockTerminal.open).toHaveBeenCalledOnce());
+      expect(tab).toHaveFocus();
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      view.rerender(<DirectTerminal sessionId="late-focus" visible={false} autoFocus={false} />);
+      view.rerender(<DirectTerminal sessionId="late-focus" autoFocus={false} />);
+      expect(tab).toHaveFocus();
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      expect(MockWebSocket).toHaveBeenCalledOnce();
+    } finally {
+      view.unmount();
+      tab.remove();
+    }
+  });
+
+  it("retains socket and xterm through visibility changes and fits container-only resize without stealing focus", async () => {
+    const { DirectTerminal } = await import("@/components/DirectTerminal");
+    let resize = () => {};
+    const disconnected = vi.fn();
+    const originalObserver = globalThis.ResizeObserver;
+    class Observer implements ResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        resize = () => callback([], this);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect = disconnected;
+    }
+    vi.stubGlobal("ResizeObserver", Observer);
+    let width = 800;
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(() => new DOMRect(0, 0, width, width > 0 ? 480 : 0));
+    mockTerminal.focus.mockClear();
+    mockTerminal.dispose.mockClear();
+    mockFit.fit.mockClear();
+    const view = render(
+      <section>
+        <DirectTerminal sessionId="embedded" visible={false} autoFocus={false} />
+      </section>,
+    );
+    try {
+      await waitFor(() => expect(wsInstances).toHaveLength(1));
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      expect(mockFit.fit).not.toHaveBeenCalled();
+      view.rerender(
+        <section>
+          <DirectTerminal sessionId="embedded" visible autoFocus={false} />
+        </section>,
+      );
+      expect(mockFit.fit).toHaveBeenCalledOnce();
+      const sends = wsSend.mock.calls.length;
+      act(() => {
+        width = 500;
+        resize();
+      });
+      expect(wsSend.mock.calls.length).toBeGreaterThan(sends);
+      view.rerender(
+        <section className="fixed">
+          <DirectTerminal sessionId="embedded" visible autoFocus={false} />
+        </section>,
+      );
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      view.rerender(
+        <section className="fixed">
+          <DirectTerminal sessionId="embedded" visible={false} autoFocus={false} />
+        </section>,
+      );
+      const hiddenSends = wsSend.mock.calls.length;
+      act(() => {
+        width = 0;
+        resize();
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(wsSend.mock.calls).toHaveLength(hiddenSends);
+      act(() => (wsInstances[0].onopen as () => void)());
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      width = 800;
+      view.rerender(
+        <section>
+          <DirectTerminal sessionId="embedded" visible autoFocus={false} />
+        </section>,
+      );
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      expect(MockWebSocket).toHaveBeenCalledOnce();
+      expect(mockTerminal.open).toHaveBeenCalledOnce();
+      expect(mockTerminal.dispose).not.toHaveBeenCalled();
+      view.unmount();
+      expect(mockTerminal.dispose).toHaveBeenCalledOnce();
+      expect(disconnected).toHaveBeenCalledOnce();
+      expect(wsInstances[0].close).toHaveBeenCalledOnce();
+    } finally {
+      view.unmount();
+      bounds.mockRestore();
+      vi.stubGlobal("ResizeObserver", originalObserver);
+    }
+  });
+
+  it("keeps legacy embedding autofocus when visibility props are omitted", async () => {
+    mockTerminal.focus.mockClear();
+    await mountTerminal();
+    expect(mockTerminal.focus).toHaveBeenCalled();
+  });
+});
 
 describe("buildDirectTerminalWsUrl", () => {
   it("uses ws on plain HTTP and preserves the host port", async () => {
@@ -1164,5 +1314,22 @@ describe("DirectTerminal scroll integration", () => {
     expect(agentElement.className).toContain("whitespace-nowrap");
     expect(agentElement.className).not.toContain("truncate");
     expect(agentElement.className).toContain("text-[var(--color-text-tertiary)]");
+  });
+
+  it("retains native header metadata and input without an optional close action", async () => {
+    await mountTerminal({ title: "Embedded terminal", model: "claude-model-id" });
+    await waitFor(() =>
+      expect(screen.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+        "data-ws-status",
+        "connected",
+      ),
+    );
+    expect(screen.getByTestId("direct-terminal-header-title")).toHaveTextContent(
+      "Embedded terminal",
+    );
+    expect(screen.getByTestId("direct-terminal-header-agent")).toHaveTextContent("claude-model-id");
+    expect(screen.getByTestId("direct-terminal-surface")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close terminal" })).not.toBeInTheDocument();
   });
 });

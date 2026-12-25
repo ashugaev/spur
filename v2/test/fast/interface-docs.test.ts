@@ -239,4 +239,40 @@ describe("published interface contracts", () => {
     expect(await readRepoFile("docs/commands.md")).toContain("stopCommand");
     expect(await readRepoFile(".agents/skills/spur/SKILL.md")).toContain("stopCommand");
   });
+  it("documents the task surface", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    for (const route of [
+      "GET /tasks",
+      "POST /tasks",
+      "GET /tasks/:project/statuses",
+      "POST /tasks/:project/statuses",
+      "GET /tasks/:project/:taskId",
+      "PATCH /tasks/:project/:taskId",
+      "POST /tasks/:project/:taskId/status",
+    ])
+      expect(daemonApi).toContain(`\`${route}\``);
+    for (const code of ["task_store_busy", "statuses_in_use", "revision_conflict"])
+      expect(daemonApi).toContain(code);
+    expect(daemonApi).toContain("`cursor`");
+    expect(daemonApi).toContain("`limit`");
+    for (const text of [
+      "spur task create",
+      "statuses list",
+      "statuses set",
+      "spur task-status",
+      "SPUR_PROJECT",
+    ])
+      expect(commands).toContain(text);
+    for (const event of ["created", "updated", "status_changed", "statuses_changed"])
+      expect(configuration).toContain(event);
+    expect(configuration).toContain("task.{created,updated,status_changed,statuses_changed}");
+    expect(claudeSkill).toContain("spur task create|list|show|status|update");
+    expect(claudeSkill).toBe(agentSkill);
+  });
 });

@@ -67,7 +67,7 @@ function NeedsInputIndicator({
   useRequestAnswers();
   if (requestAnswers.consumed(session)) return null;
   const label = needsInputLabel(session.request);
-  if (!session.request || !onOpen) {
+  if ((!session.request && !session.requestNeedsDetail) || !onOpen) {
     return (
       <span
         aria-label={label}

@@ -87,6 +87,38 @@ const storeExpectedRev = field(
   "Write only at this revision; 0 = absent.",
 );
 const storeLimit = field("limit", "integer 1..500", "Page size.", false, 100);
+const taskExpectedRevision = field(
+  "expectedRevision",
+  "integer",
+  "Write only at this revision; 409 revision_conflict otherwise.",
+  true,
+);
+const taskPriority = field(
+  "priority",
+  '"low"|"normal"|"high"|"urgent"',
+  "Task priority; create default normal.",
+);
+const taskLinks = field(
+  "links",
+  '({kind:"ticket"|"pr"|"url",url:string}|{kind:"branch",name:string})[]',
+  "At most 20; replaces the list.",
+);
+const taskAssigned = field(
+  "assignedAgent",
+  "string|null",
+  "Agent id ^[a-zA-Z0-9_-]{1,64}$; null clears.",
+);
+const taskDependsOn = field(
+  "dependsOn",
+  "string[]",
+  "Task ids in the same project, at most 50; replaces the list; no self or cycle.",
+);
+const taskPaused = field("paused", "boolean", "Stored pause flag.");
+const taskDescription = field("description", "string", "At most 20000 chars.");
+const taskViewResponse =
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
+const taskStatusSetResponse =
+  "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
 const pageSummaryResponse =
   'PageSummary {id,title,icon?,agent,path,url,source?:{path:string},sync?:{state:"pending"|"syncing"|"synced"|"error",root?:string,lastSyncedAt?:string,error?:string}}. Sync appears only for sourced Pages; lastSyncedAt is the last successful reconciliation ISO time and is retained on errors; error appears only in error state.';
 const taskStatusResponse =
@@ -186,13 +218,20 @@ const send = body("SendMessageRequest", [
     "Requires queue:false; interrupts active work, killing the tool call in flight. Repeats within 5 seconds queue at the tail; waiting sessions receive ordinary delivery.",
   ),
   forceQuota,
+  field(
+    "wakeIfStopped",
+    "boolean",
+    "Operator plain text only. Accept into the queue before native resume. Hold unconfirmed input for acknowledgement.",
+    false,
+    false,
+  ),
 ]);
 const restore = body("RestoreSessionRequest", [
   field("operationId", "string", "Optional lifecycle operation ID for receipt reconciliation."),
   field(
     "restart",
     "boolean",
-    "Restart a running terminal session; restore endpoint only.",
+    "Restart a running terminal session with no queued cold prompts; restore endpoint only.",
     false,
     false,
   ),
@@ -800,11 +839,35 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
           false,
           false,
         ),
-        field("view", '"full"|"dashboard"', "Session detail projection.", false, "full"),
+        field("view", '"full"|"dashboard"|"summary"', "Session detail projection.", false, "full"),
         field("link", "string[]", "Repeatable link label or label=URL; all must match."),
+        field("project", "string[]", "Summary only: repeatable project IDs; any matches."),
+        field("state", "string[]", "Summary only: repeatable classified states; any matches."),
+        field(
+          "scope",
+          '"active"|"history"|"all"',
+          "Summary only: active excludes completed and killed status.",
+        ),
+        field("limit", "integer", "Summary only: maximum row count, 1..100 (default 20)."),
+        field(
+          "checkHistory",
+          '"1"',
+          "Optional history revision on the first active or all summary page.",
+        ),
+        field(
+          "cursor",
+          "string",
+          "Summary only: nextCursor from the preceding page with the same filters.",
+        ),
+        field(
+          "search",
+          "string",
+          "Summary only: annotate task, title, or branch matches, up to 512 characters.",
+        ),
       ],
       examples: [{ query: { includeCompleted: "true", view: "full" } }],
-      response: "SessionListView[]; x-spur-lifecycle-instance-id header",
+      response:
+        "SessionListView[] or { sessions, nextCursor } for summary; x-spur-lifecycle-instance-id header",
     },
   ),
   operation(
@@ -906,7 +969,15 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       extraResponses: cronJobValidation,
     },
   ),
-  operation("list_backlog", "GET", "/backlog/available", "List available backlog work."),
+  operation("list_backlog", "GET", "/backlog/available", "List available backlog work.", {
+    query: [
+      field(
+        "project",
+        "string",
+        "Scope to available work without an active owner in this project.",
+      ),
+    ],
+  }),
   operation("list_models", "GET", "/models", "Discover provider model catalog.", {
     query: [{ ...agent, required: true }],
     examples: [{ query: { agent: "codex" } }],
@@ -1005,7 +1076,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "get_session",
     "GET",
     "/sessions/{sessionId}",
-    "Read complete session state, lifecycle, services and artifacts.",
+    "Read complete session state, lifecycle, services and artifacts. Active interface consent can coexist with nativePrompt.",
     { response: "SessionView" },
   ),
   operation(
@@ -1232,7 +1303,14 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "/sessions/background",
     "Spawn session in background; accepts identity before resource recovery and launch.",
     {
-      body: spawn,
+      body: body("SpawnSessionRequest", [
+        ...spawn.fields,
+        field(
+          "backlogUrl",
+          "string",
+          "Require this project backlog item to be unworked. Must match an initial tracker link. Incompatible with reuseWorkspaceSessionId. An unavailable item returns 409 after any preflight-batch conflict.",
+        ),
+      ]),
       examples: [{ body: { project: "example-project", prompt: "Inspect code", agent: "codex" } }],
       status: 201,
       response:
@@ -1255,7 +1333,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     {
       body: send,
       response:
-        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up.",
+        "SessionView; explicit queue:false + interrupt:true adds sendOutcome: sent with interrupted:boolean, or queued with reason interrupt_guard (tail) / no_interrupt (head). Older queued messages follow a direct send; submitUnconfirmedAt means receipt is unconfirmed. Queued sends return 409 before cancelling a native dialog or storing attachments while interface consent awaits a decision. A human send (origin cli or ui, no caller header) on a Codex MCP permission dialog cancels the dialog and types directly; 409 code native_prompt_active when it stays up. Human wakeIfStopped:true returns {sessionId,queued:true} upon durable admission before native resume. Retry a 409 for an in-flight queue head without a native acknowledgement baseline after that delivery ends.",
       examples: [
         { body: { message: "Continue", queue: true } },
         {
@@ -1273,7 +1351,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "remove_queued_message",
     "POST",
     "/sessions/{sessionId}/queue/remove",
-    "Remove queued message by trimmed text.",
+    "Remove queued message by trimmed text. Messages behind a removed unconfirmed cold head retain native readiness and acknowledgement checks.",
     {
       body: body("QueueMessageRequest", [
         field("message", "string", "Nonblank queued message text, trimmed before lookup.", true),
@@ -1578,6 +1656,134 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       examples: [{ query: { link: "pr=https://example.com/pull/42" } }],
       response: "CloseoutEntry[] {sessionId,status,manifest incl. versions}; no link 400.",
       source: "v2/src/closeout-archive.ts",
+    },
+  ),
+  operation("list_tasks", "GET", "/tasks", "List a project's tasks, newest first, by cursor.", {
+    query: [
+      field("project", "string", "Configured project ID.", true),
+      field("limit", "integer 1..100", "Page size.", false, 50),
+      field("cursor", "string", "nextCursor of the previous page."),
+    ],
+    examples: [{ query: { project: "api", limit: "20" } }],
+    response: `{tasks:TaskView[] newest first,nextCursor?:string}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation("create_task", "POST", "/tasks", "Create a task in the project's initial status.", {
+    body: body("CreateTaskRequest", [
+      field("project", "string", "Configured project ID.", true),
+      field("title", "string", "1..200 chars after trim.", true),
+      taskDescription,
+      taskPriority,
+      taskLinks,
+      taskAssigned,
+      taskDependsOn,
+      taskPaused,
+    ]),
+    status: 201,
+    examples: [{ body: { project: "api", title: "Fix login redirect", priority: "high" } }],
+    response: `{task:TaskView}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation(
+    "list_task_statuses",
+    "GET",
+    "/tasks/{project}/statuses",
+    "Read the project's effective task status set: custom if stored, else the built-in default.",
+    {
+      examples: [{ pathParams: { project: "api" } }],
+      response: taskStatusSetResponse,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "replace_task_statuses",
+    "POST",
+    "/tasks/{project}/statuses",
+    "Replace the project's task status set; rejected while a task uses a removed status.",
+    {
+      body: body("ReplaceTaskStatusesRequest", [
+        field(
+          "expectedRevision",
+          "integer",
+          "Write only at this revision; 0 = no custom set yet.",
+          true,
+        ),
+        field(
+          "statuses",
+          "{id:string,name:string,color?:string,order:number}[]",
+          "1..50; id ^[a-zA-Z0-9_-]{1,64}$ unique; name 1..64; color #rrggbb; order unique integer.",
+          true,
+        ),
+        field("initialStatus", "string", "Status id for new tasks; not final.", true),
+        field("finalStatuses", "string[]", "One or more status ids.", true),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api" },
+          body: {
+            expectedRevision: 0,
+            statuses: [
+              { id: "todo", name: "To do", order: 1 },
+              { id: "done", name: "Done", color: "#22aa55", order: 2 },
+            ],
+            initialStatus: "todo",
+            finalStatuses: ["done"],
+          },
+        },
+      ],
+      response: taskStatusSetResponse,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation("get_task", "GET", "/tasks/{project}/{taskId}", "Read one task.", {
+    examples: [{ pathParams: { project: "api", taskId: "12" } }],
+    response: `{task:TaskView}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation(
+    "update_task",
+    "PATCH",
+    "/tasks/{project}/{taskId}",
+    "Edit task fields under a revision check; status changes use change_task_status.",
+    {
+      body: body("UpdateTaskRequest", [
+        taskExpectedRevision,
+        field("title", "string", "1..200 chars after trim."),
+        taskDescription,
+        taskPriority,
+        taskLinks,
+        taskAssigned,
+        taskDependsOn,
+        taskPaused,
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 3, title: "Fix login redirect on Safari" },
+        },
+      ],
+      response: `{task:TaskView}. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "change_task_status",
+    "POST",
+    "/tasks/{project}/{taskId}/status",
+    "Move a task to any status of the project's effective status set.",
+    {
+      body: body("ChangeTaskStatusRequest", [
+        taskExpectedRevision,
+        field("status", "string", "Status id in the effective set.", true),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 3, status: "review" },
+        },
+      ],
+      response: `{task:TaskView}. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
     },
   ),
   operation(

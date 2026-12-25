@@ -71,11 +71,13 @@ import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
 import { writeStderr } from "./io.js";
 import { readSession } from "./metadata.js";
 import { parseSessionLinkFilters } from "./session-slots.js";
+import { parseSessionSummaryQuery } from "./session-summary.js";
 import {
   parseSessionTransitionsQuery,
   SessionTransitionsCursorError,
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
+import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
 import { StoreActions } from "./store-actions.js";
@@ -95,6 +97,7 @@ import { getReleases } from "./releases-cache.js";
 import { buildUsageReport } from "./usage-report.js";
 import {
   AgentExitedBeforeSendError,
+  BacklogTakeConflictError,
   GithubPrCheckUnavailableError,
   InvalidClearPortError,
   InvalidConfigPathError,
@@ -1044,6 +1047,10 @@ export async function startServer(
     },
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
   });
+  const tasks = new TaskService({
+    getConfig: () => service.config,
+    getDataDir: () => service.config.dataDir,
+  });
   const sseHub = new SseHub();
   const pageSources = new PageSourceSync(() => service.config.dataDir);
   const pageEvents = new PageEvents({
@@ -1793,8 +1800,10 @@ export async function startServer(
         const requestedView = url.searchParams.get("view")?.trim().toLowerCase();
         const view = requestedView === "dashboard" ? "dashboard" : "full";
         let links: { label: string; url?: string }[];
+        let summary: ReturnType<typeof parseSessionSummaryQuery> | undefined;
         try {
           links = parseSessionLinkFilters(url.searchParams.getAll("link"));
+          if (requestedView === "summary") summary = parseSessionSummaryQuery(url.searchParams);
         } catch (error) {
           sendJson(response, 400, {
             error: error instanceof Error ? error.message : String(error),
@@ -1805,9 +1814,11 @@ export async function startServer(
         response.once("close", () => {
           if (!response.writableEnded) abort.abort();
         });
-        let sessions: Awaited<ReturnType<typeof service.list>>;
+        let sessions: Awaited<ReturnType<typeof service.list | typeof service.listSummary>>;
         try {
-          sessions = await service.list({ includeCompleted, view, links, signal: abort.signal });
+          sessions = summary
+            ? await service.listSummary(summary, links, abort.signal)
+            : await service.list({ includeCompleted, view, links, signal: abort.signal });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -1899,7 +1910,12 @@ export async function startServer(
       }
 
       if (method === "GET" && path === "/backlog/available") {
-        sendJson(response, 200, service.listAvailableBacklog());
+        const project = url.searchParams.get("project");
+        sendJson(
+          response,
+          200,
+          project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
+        );
         return;
       }
 
@@ -2588,6 +2604,20 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (
+          body.backlogUrl !== undefined &&
+          (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
+        ) {
+          failRequest(response, 400, "backlogUrl must be a non-empty string", { method, path });
+          return;
+        }
+        if (body.backlogUrl !== undefined && body.reuseWorkspaceSessionId?.trim()) {
+          failRequest(response, 400, "backlogUrl cannot be combined with reuseWorkspaceSessionId", {
+            method,
+            path,
+          });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2619,7 +2649,15 @@ export async function startServer(
 
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
-        const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
+        const body = await readJsonBody<SendMessageRequest | unknown[] | null>(request, 15_000_000);
+        if (!isRecord(body) || Array.isArray(body)) {
+          failRequest(response, 400, "Expected a send request object", { method, path });
+          return;
+        }
+        if (body.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+          failRequest(response, 400, "wakeIfStopped must be a boolean", { method, path });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2631,6 +2669,10 @@ export async function startServer(
         const human =
           (origin === "cli" || origin === "ui") &&
           request.headers["x-spur-caller-session"] === undefined;
+        if (body.wakeIfStopped === true && !human) {
+          failRequest(response, 403, "Cold prompts require operator input", { method, path });
+          return;
+        }
         sendJson(
           response,
           200,
@@ -3196,6 +3238,65 @@ export async function startServer(
         return;
       }
 
+      if (method === "GET" && path === "/tasks") {
+        sendJson(response, 200, await tasks.list(url.searchParams));
+        return;
+      }
+      if (method === "POST" && path === "/tasks") {
+        sendJson(response, 201, await tasks.create(await readJsonBody<unknown>(request)));
+        return;
+      }
+      const taskStatusesMatch = path.match(/^\/tasks\/([^/]+)\/statuses$/);
+      if (method === "GET" && taskStatusesMatch?.[1]) {
+        sendJson(response, 200, await tasks.getStatuses(decodeTaskSegment(taskStatusesMatch[1])));
+        return;
+      }
+      if (method === "POST" && taskStatusesMatch?.[1]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.setStatuses(decodeTaskSegment(taskStatusesMatch[1]), body),
+        );
+        return;
+      }
+      const taskStatusChangeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/status$/);
+      if (method === "POST" && taskStatusChangeMatch?.[1] && taskStatusChangeMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.changeStatus(
+            decodeTaskSegment(taskStatusChangeMatch[1]),
+            decodeTaskSegment(taskStatusChangeMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)$/);
+      if (method === "GET" && taskMatch?.[1] && taskMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.get(decodeTaskSegment(taskMatch[1]), decodeTaskSegment(taskMatch[2])),
+        );
+        return;
+      }
+      if (method === "PATCH" && taskMatch?.[1] && taskMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.update(
+            decodeTaskSegment(taskMatch[1]),
+            decodeTaskSegment(taskMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+
       const storeCollectionMatch = path.match(/^\/stores\/([^/]+)\/docs\/([^/]+)$/);
       if (method === "GET" && storeCollectionMatch?.[1] && storeCollectionMatch[2]) {
         const storeId = decodeURIComponent(storeCollectionMatch[1]);
@@ -3552,6 +3653,7 @@ export async function startServer(
         error instanceof WakeTargetMissingError ||
         error instanceof WakeDispatchConflictError ||
         error instanceof SessionAdmissionDeniedError ||
+        error instanceof BacklogTakeConflictError ||
         error instanceof SessionNotReopenableError ||
         error instanceof QueueDeliveryInFlightError ||
         error instanceof AgentExitedBeforeSendError ||
@@ -3574,7 +3676,8 @@ export async function startServer(
         error instanceof HandoffTargetNotStalledError ||
         error instanceof SpawnBatchConflictError ||
         error instanceof IdempotencyKeyConflictError ||
-        error instanceof PrAlertOwnerRequestError
+        error instanceof PrAlertOwnerRequestError ||
+        error instanceof TaskError
       ) {
         failRequest(response, error.statusCode, message, {
           method,

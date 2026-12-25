@@ -1512,7 +1512,10 @@ describe("SessionService requests", () => {
 
     it("cancels the dialog with option 4, then types the text directly", async () => {
       createSessionStore(codexSession());
-      captureTmuxPaneOrEmptyMock.mockResolvedValueOnce(CODEX_DIALOG).mockResolvedValue("");
+      captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+      sendMenuSelectionKeysMock.mockImplementationOnce(async () => {
+        captureTmuxPaneOrEmptyMock.mockResolvedValue("");
+      });
       mockTimerPromisesSleepWithFakeTimers();
       const service = await createService();
       try {
