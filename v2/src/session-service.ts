@@ -18116,6 +18116,15 @@ export class SessionService {
           // Preserve the registration when cleanup cannot confirm ownership or revoke it.
         }
       }
+      if (preflightBatchId && sessionId && !placeholderState.written) {
+        try {
+          if (readSession(this.config.dataDir, sessionId) === null) {
+            await this.preflightUsageStore.release(preflightBatchId, request.project, sessionId);
+          }
+        } catch {
+          // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
+        }
+      }
       // Handoff copies must not outlive a failed successor: the source keeps the open items.
       const inheritedItems = options?.inheritedTodo;
       const failedLifecycleIds = (failedId: string): string[] =>
@@ -19334,12 +19343,7 @@ export class SessionService {
           // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
         }
       }
-      if (
-        request.backlogUrl !== undefined &&
-        authRegistration &&
-        sessionId &&
-        !placeholderState.written
-      ) {
+      if (authRegistration && sessionId && !placeholderState.written) {
         try {
           if (readSession(this.config.dataDir, sessionId) === null)
             await this.revokeManagedAuthorization(sessionId, authRegistration);

@@ -214,6 +214,54 @@ describe("spawn binding", () => {
     expect(f.tasks()).toHaveLength(1);
   });
 
+  it("S2e a busy store on a background spawn revokes the managed authorization and frees the preflight batch", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    const internals = service as unknown as {
+      prepareSessionAuthorization(): Promise<unknown>;
+      revokeManagedAuthorization(sessionId: string, registration: unknown): Promise<void>;
+    };
+    vi.spyOn(internals, "prepareSessionAuthorization").mockResolvedValueOnce({
+      endpoint: "http://127.0.0.1:1",
+      token: "t",
+    });
+    const revoke = vi.spyOn(internals, "revokeManagedAuthorization").mockResolvedValue();
+    const { preflightBatchId } = await service.createPreflightBatch("test");
+    const release = f.holdLock();
+    const failure: unknown = await service
+      .spawnFromRequest({ ...request, preflightBatchId }, "background")
+      .catch((error: unknown) => error);
+    release();
+    expect(failure).toBeInstanceOf(TaskError);
+    expect(revoke).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(service as unknown as { logUserInput(): void }, "logUserInput").mockImplementation(
+      () => {
+        throw new Error("boom");
+      },
+    );
+    await expect(
+      service.spawnFromRequest({ ...request, preflightBatchId }, "background"),
+    ).rejects.toThrow("boom");
+  });
+
+  it("S2f a busy store on a foreground spawn frees the preflight batch for a retry", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    const { preflightBatchId } = await service.createPreflightBatch("test");
+    const release = f.holdLock();
+    const failure: unknown = await service
+      .spawnFromRequest({ ...request, preflightBatchId }, "foreground")
+      .catch((error: unknown) => error);
+    release();
+    expect(failure).toBeInstanceOf(TaskError);
+
+    failAfterPlaceholder(service);
+    await expect(
+      service.spawnFromRequest({ ...request, preflightBatchId }, "foreground"),
+    ).rejects.toThrow("boom");
+  });
+
   it("S2c a backlog take conflict binds nothing", async () => {
     const f = fixture();
     const service = f.fresh();
