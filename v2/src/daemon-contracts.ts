@@ -87,6 +87,38 @@ const storeExpectedRev = field(
   "Write only at this revision; 0 = absent.",
 );
 const storeLimit = field("limit", "integer 1..500", "Page size.", false, 100);
+const taskExpectedRevision = field(
+  "expectedRevision",
+  "integer",
+  "Write only at this revision; 409 revision_conflict otherwise.",
+  true,
+);
+const taskPriority = field(
+  "priority",
+  '"low"|"normal"|"high"|"urgent"',
+  "Task priority; create default normal.",
+);
+const taskLinks = field(
+  "links",
+  '({kind:"ticket"|"pr"|"url",url:string}|{kind:"branch",name:string})[]',
+  "At most 20; replaces the list.",
+);
+const taskAssigned = field(
+  "assignedAgent",
+  "string|null",
+  "Agent id ^[a-zA-Z0-9_-]{1,64}$; null clears.",
+);
+const taskDependsOn = field(
+  "dependsOn",
+  "string[]",
+  "Task ids in the same project, at most 50; replaces the list; no self or cycle.",
+);
+const taskPaused = field("paused", "boolean", "Stored pause flag.");
+const taskDescription = field("description", "string", "At most 20000 chars.");
+const taskViewResponse =
+  'TaskView {project,id,revision,title,description,status,final:boolean,priority,source:{kind:"manual"}|{kind:"linear",externalId:string,url:string},links,assignedAgent:string|null,dependsOn:string[],paused,createdAt,updatedAt}. 503 task_store_busy when the task store is locked; retry.';
+const taskStatusSetResponse =
+  "StatusSetView {project,custom:boolean,revision (0 when default),statuses:{id,name,color?,order}[] by order,initialStatus,finalStatuses}. 503 task_store_busy when the task store is locked; retry.";
 const pageSummaryResponse =
   'PageSummary {id,title,icon?,agent,path,url,source?:{path:string},sync?:{state:"pending"|"syncing"|"synced"|"error",root?:string,lastSyncedAt?:string,error?:string}}. Sync appears only for sourced Pages; lastSyncedAt is the last successful reconciliation ISO time and is retained on errors; error appears only in error state.';
 const taskStatusResponse =
@@ -1624,6 +1656,134 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       examples: [{ query: { link: "pr=https://example.com/pull/42" } }],
       response: "CloseoutEntry[] {sessionId,status,manifest incl. versions}; no link 400.",
       source: "v2/src/closeout-archive.ts",
+    },
+  ),
+  operation("list_tasks", "GET", "/tasks", "List a project's tasks, newest first, by cursor.", {
+    query: [
+      field("project", "string", "Configured project ID.", true),
+      field("limit", "integer 1..100", "Page size.", false, 50),
+      field("cursor", "string", "nextCursor of the previous page."),
+    ],
+    examples: [{ query: { project: "api", limit: "20" } }],
+    response: `{tasks:TaskView[] newest first,nextCursor?:string}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation("create_task", "POST", "/tasks", "Create a task in the project's initial status.", {
+    body: body("CreateTaskRequest", [
+      field("project", "string", "Configured project ID.", true),
+      field("title", "string", "1..200 chars after trim.", true),
+      taskDescription,
+      taskPriority,
+      taskLinks,
+      taskAssigned,
+      taskDependsOn,
+      taskPaused,
+    ]),
+    status: 201,
+    examples: [{ body: { project: "api", title: "Fix login redirect", priority: "high" } }],
+    response: `{task:TaskView}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation(
+    "list_task_statuses",
+    "GET",
+    "/tasks/{project}/statuses",
+    "Read the project's effective task status set: custom if stored, else the built-in default.",
+    {
+      examples: [{ pathParams: { project: "api" } }],
+      response: taskStatusSetResponse,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "replace_task_statuses",
+    "POST",
+    "/tasks/{project}/statuses",
+    "Replace the project's task status set; rejected while a task uses a removed status.",
+    {
+      body: body("ReplaceTaskStatusesRequest", [
+        field(
+          "expectedRevision",
+          "integer",
+          "Write only at this revision; 0 = no custom set yet.",
+          true,
+        ),
+        field(
+          "statuses",
+          "{id:string,name:string,color?:string,order:number}[]",
+          "1..50; id ^[a-zA-Z0-9_-]{1,64}$ unique; name 1..64; color #rrggbb; order unique integer.",
+          true,
+        ),
+        field("initialStatus", "string", "Status id for new tasks; not final.", true),
+        field("finalStatuses", "string[]", "One or more status ids.", true),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api" },
+          body: {
+            expectedRevision: 0,
+            statuses: [
+              { id: "todo", name: "To do", order: 1 },
+              { id: "done", name: "Done", color: "#22aa55", order: 2 },
+            ],
+            initialStatus: "todo",
+            finalStatuses: ["done"],
+          },
+        },
+      ],
+      response: taskStatusSetResponse,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation("get_task", "GET", "/tasks/{project}/{taskId}", "Read one task.", {
+    examples: [{ pathParams: { project: "api", taskId: "12" } }],
+    response: `{task:TaskView}. ${taskViewResponse}`,
+    source: "v2/src/tasks.ts",
+  }),
+  operation(
+    "update_task",
+    "PATCH",
+    "/tasks/{project}/{taskId}",
+    "Edit task fields under a revision check; status changes use change_task_status.",
+    {
+      body: body("UpdateTaskRequest", [
+        taskExpectedRevision,
+        field("title", "string", "1..200 chars after trim."),
+        taskDescription,
+        taskPriority,
+        taskLinks,
+        taskAssigned,
+        taskDependsOn,
+        taskPaused,
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 3, title: "Fix login redirect on Safari" },
+        },
+      ],
+      response: `{task:TaskView}. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "change_task_status",
+    "POST",
+    "/tasks/{project}/{taskId}/status",
+    "Move a task to any status of the project's effective status set.",
+    {
+      body: body("ChangeTaskStatusRequest", [
+        taskExpectedRevision,
+        field("status", "string", "Status id in the effective set.", true),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 3, status: "review" },
+        },
+      ],
+      response: `{task:TaskView}. ${taskViewResponse}`,
+      source: "v2/src/tasks.ts",
     },
   ),
   operation(

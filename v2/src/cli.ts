@@ -39,7 +39,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
+import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
+import type { TaskLink, TaskStatusDef } from "./task-store.js";
+import type { StatusSetView, TaskView } from "./tasks.js";
 import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
 import {
@@ -1927,6 +1930,27 @@ function parsePositiveIntegerOption(value: string, flag: string): number {
 
 function collectOptionValue(value: string, previous: string[] = []): string[] {
   return [...previous, value];
+}
+
+function parseTaskLink(value: string): TaskLink {
+  const index = value.indexOf("=");
+  const kind = value.slice(0, index);
+  const target = value.slice(index + 1);
+  if (index < 1 || !target) throw new Error(`--link must be <kind>=<value>, got "${value}"`);
+  if (kind === "branch") return { kind, name: target };
+  if (kind === "ticket" || kind === "pr" || kind === "url") return { kind, url: target };
+  throw new Error(`--link kind must be ticket, pr, url or branch, got "${kind}"`);
+}
+
+/** `<id>=<name>[,#rrggbb]`; order comes from flag position. */
+function parseStatusFlag(value: string, position: number): TaskStatusDef {
+  const index = value.indexOf("=");
+  const id = value.slice(0, index);
+  const rest = value.slice(index + 1);
+  if (index < 1 || !rest) throw new Error(`--status must be <id>=<name>[,#rrggbb], got "${value}"`);
+  const color = rest.match(/,(#[0-9a-fA-F]{6})$/)?.[1];
+  const name = color ? rest.slice(0, -(color.length + 1)) : rest;
+  return { id, name, ...(color ? { color } : {}), order: position + 1 };
 }
 
 function parseSlotLink(value: string): SessionLink {
@@ -4594,6 +4618,323 @@ export function createProgram(cliEntrypoint: string): Command {
         request: { action: "resume", itemId },
         configPath: prepareInstanceConfig(command.parent?.parent as Command).configPath,
       });
+    });
+
+  const taskCommand = program
+    .command("task")
+    .description(
+      "Create, read and update project tasks and their statuses. Not `spur task-status`, which declares a session outcome.",
+    );
+  const taskConfigPath = (command: Command): string => {
+    let root = command;
+    while (root.parent) root = root.parent;
+    return prepareInstanceConfig(root).configPath;
+  };
+  const taskProject = (options: { project?: string }): string => {
+    const project = options.project?.trim() || process.env["SPUR_PROJECT"]?.trim();
+    if (!project)
+      throw new Error("Pass --project <id> or run inside a Spur session ($SPUR_PROJECT)");
+    return project;
+  };
+  const taskPath = (project: string, taskId: string, suffix = ""): string => {
+    if (!TASK_ID_PATTERN.test(taskId)) throw new Error(`Invalid task id: ${taskId}`);
+    return `/tasks/${encodeURIComponent(project)}/${taskId}${suffix}`;
+  };
+  const statusesPath = (project: string): string =>
+    `/tasks/${encodeURIComponent(project)}/statuses`;
+  const parseTaskRevision = (value: string | undefined): number | undefined => {
+    if (value === undefined) return undefined;
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      throw new Error("--revision must be a non-negative integer");
+    }
+    return Number(value);
+  };
+  const renderTaskLine = ({ task }: { task: TaskView }): string =>
+    `${task.project}/${task.id} ${task.status} rev ${task.revision}`;
+  const renderStatusSet = (set: StatusSetView): string =>
+    [
+      set.custom ? "custom" : "default",
+      ...set.statuses.map(
+        (status) =>
+          `${status.order} ${status.id} ${status.name}${status.color ? ` ${status.color}` : ""}${
+            status.id === set.initialStatus ? " initial" : ""
+          }${set.finalStatuses.includes(status.id) ? " final" : ""}`,
+      ),
+    ].join("\n");
+  const runTask = async <T>(
+    options: { json?: boolean },
+    label: string,
+    action: () => Promise<T>,
+    render: (value: T) => string,
+  ): Promise<void> => {
+    await outputResult({ json: Boolean(options.json), label, action, render });
+  };
+  const linkOption = [
+    "--link <kind=value>",
+    "Link as ticket=<url>, pr=<url>, url=<url> or branch=<name>; repeatable",
+    collectOptionValue,
+  ] as const;
+  const dependsOption = [
+    "--depends-on <taskId>",
+    "Task id this task depends on; repeatable",
+    collectOptionValue,
+  ] as const;
+  const priorityOption = (description: string): Option =>
+    new Option("--priority <priority>", description).choices(["low", "normal", "high", "urgent"]);
+  const projectOption = "--project <id>";
+  const projectDescription = "Project id; default $SPUR_PROJECT";
+  const revisionDescription = "Expected revision; default the current revision";
+
+  taskCommand
+    .command("create")
+    .requiredOption("--title <text>", "Task title")
+    .option(projectOption, projectDescription)
+    .option("--description <text>", "Task description")
+    .addOption(priorityOption("Task priority; default normal"))
+    .option(...linkOption)
+    .option("--assign <agent>", "Assigned agent id")
+    .option(...dependsOption)
+    .option("--paused", "Create the task paused")
+    .option("--json", "Print raw JSON")
+    .description("Create a task in the project's initial status.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const request = {
+        project: taskProject(options),
+        title: options.title as string,
+        ...(options.description !== undefined
+          ? { description: options.description as string }
+          : {}),
+        ...(options.priority ? { priority: options.priority as string } : {}),
+        ...(options.link ? { links: (options.link as string[]).map(parseTaskLink) } : {}),
+        ...(options.assign !== undefined ? { assignedAgent: options.assign as string } : {}),
+        ...(options.dependsOn ? { dependsOn: options.dependsOn as string[] } : {}),
+        ...(options.paused ? { paused: true } : {}),
+      };
+      await runTask(
+        options,
+        "creating task",
+        () => postJson<{ task: TaskView }>(cliEntrypoint, "/tasks", request, configPath),
+        renderTaskLine,
+      );
+    });
+  taskCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--limit <n>", "Page size 1..100; default 50")
+    .option("--cursor <cursor>", "nextCursor of the previous page")
+    .option("--json", "Print raw JSON")
+    .description("List a project's tasks, newest first.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const query = new URLSearchParams({ project: taskProject(options) });
+      if (options.limit !== undefined) query.set("limit", options.limit as string);
+      if (options.cursor !== undefined) query.set("cursor", options.cursor as string);
+      await runTask(
+        options,
+        "loading tasks",
+        () =>
+          getJson<{ tasks: TaskView[]; nextCursor?: string }>(
+            cliEntrypoint,
+            `/tasks?${query.toString()}`,
+            configPath,
+          ),
+        (page) =>
+          [
+            ...page.tasks.map(
+              (task) =>
+                `${task.id}  ${task.status}  ${task.priority}${task.paused ? "  paused" : ""}  ${task.title}`,
+            ),
+            ...(page.nextCursor ? [`next: ${page.nextCursor}`] : []),
+          ].join("\n") || "No tasks.",
+      );
+    });
+  taskCommand
+    .command("show")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show one task.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading task",
+        () => getJson<{ task: TaskView }>(cliEntrypoint, taskPath(project, taskId), configPath),
+        renderTaskLine,
+      );
+    });
+  taskCommand
+    .command("status")
+    .argument("<taskId>", "Task id")
+    .argument("<statusId>", "Status id in the project's status set")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--json", "Print raw JSON")
+    .description("Move a task to any status of the project's status set.")
+    .action(async (taskId: string, statusId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const expectedRevision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "changing task status",
+        async () =>
+          postJson<{ task: TaskView }>(
+            cliEntrypoint,
+            taskPath(project, taskId, "/status"),
+            {
+              expectedRevision:
+                expectedRevision ??
+                (
+                  await getJson<{ task: TaskView }>(
+                    cliEntrypoint,
+                    taskPath(project, taskId),
+                    configPath,
+                  )
+                ).task.revision,
+              status: statusId,
+            },
+            configPath,
+          ),
+        renderTaskLine,
+      );
+    });
+  taskCommand
+    .command("update")
+    .argument("<taskId>", "Task id")
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", revisionDescription)
+    .option("--title <text>", "New title")
+    .option("--description <text>", "New description")
+    .addOption(priorityOption("New priority"))
+    .option(...linkOption)
+    .option("--clear-links", "Remove all links")
+    .option("--assign <agent>", "Assigned agent id")
+    .option("--unassign", "Clear the assigned agent")
+    .option(...dependsOption)
+    .option("--clear-depends-on", "Remove all dependencies")
+    .option("--pause", "Set the pause flag")
+    .option("--resume", "Clear the pause flag")
+    .option("--json", "Print raw JSON")
+    .description("Edit task fields under a revision check.")
+    .action(async (taskId: string, options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const exclusive: [string, string][] = [
+        ["link", "clearLinks"],
+        ["assign", "unassign"],
+        ["dependsOn", "clearDependsOn"],
+        ["pause", "resume"],
+      ];
+      const flag = (name: string): string =>
+        `--${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+      for (const [first, second] of exclusive) {
+        if (options[first] !== undefined && options[second] !== undefined) {
+          throw new Error(`${flag(first)} and ${flag(second)} cannot be used together`);
+        }
+      }
+      const fields = {
+        ...(options.title !== undefined ? { title: options.title as string } : {}),
+        ...(options.description !== undefined
+          ? { description: options.description as string }
+          : {}),
+        ...(options.priority ? { priority: options.priority as string } : {}),
+        ...(options.link ? { links: (options.link as string[]).map(parseTaskLink) } : {}),
+        ...(options.clearLinks ? { links: [] } : {}),
+        ...(options.assign !== undefined ? { assignedAgent: options.assign as string } : {}),
+        ...(options.unassign ? { assignedAgent: null } : {}),
+        ...(options.dependsOn ? { dependsOn: options.dependsOn as string[] } : {}),
+        ...(options.clearDependsOn ? { dependsOn: [] } : {}),
+        ...(options.pause ? { paused: true } : {}),
+        ...(options.resume ? { paused: false } : {}),
+      };
+      if (Object.keys(fields).length === 0) {
+        throw new Error("Pass at least one field flag, for example --title");
+      }
+      const expectedRevision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "updating task",
+        async () =>
+          patchJson<{ task: TaskView }>(
+            cliEntrypoint,
+            taskPath(project, taskId),
+            {
+              expectedRevision:
+                expectedRevision ??
+                (
+                  await getJson<{ task: TaskView }>(
+                    cliEntrypoint,
+                    taskPath(project, taskId),
+                    configPath,
+                  )
+                ).task.revision,
+              ...fields,
+            },
+            configPath,
+          ),
+        renderTaskLine,
+      );
+    });
+
+  const taskStatusesCommand = taskCommand
+    .command("statuses")
+    .description("Read or replace a project's task status set.");
+  taskStatusesCommand
+    .command("list")
+    .option(projectOption, projectDescription)
+    .option("--json", "Print raw JSON")
+    .description("Show the effective status set: custom if stored, else the default.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      await runTask(
+        options,
+        "loading statuses",
+        () => getJson<StatusSetView>(cliEntrypoint, statusesPath(project), configPath),
+        renderStatusSet,
+      );
+    });
+  taskStatusesCommand
+    .command("set")
+    .requiredOption(
+      "--status <id=name[,#rrggbb]>",
+      "Status; repeatable, order is flag position",
+      collectOptionValue,
+    )
+    .requiredOption("--initial <id>", "Status id for new tasks")
+    .requiredOption("--final <id>", "Final status id; repeatable", collectOptionValue)
+    .option(projectOption, projectDescription)
+    .option("--revision <n>", "Expected revision; default the current revision (0 when default)")
+    .option("--json", "Print raw JSON")
+    .description("Replace the status set; rejected while a task uses a removed status.")
+    .action(async (options, command) => {
+      const configPath = taskConfigPath(command);
+      const project = taskProject(options);
+      const statuses = (options.status as string[]).map(parseStatusFlag);
+      const expectedRevision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "replacing statuses",
+        async () =>
+          postJson<StatusSetView>(
+            cliEntrypoint,
+            statusesPath(project),
+            {
+              expectedRevision:
+                expectedRevision ??
+                (await getJson<StatusSetView>(cliEntrypoint, statusesPath(project), configPath))
+                  .revision,
+              statuses,
+              initialStatus: options.initial as string,
+              finalStatuses: options.final as string[],
+            },
+            configPath,
+          ),
+        renderStatusSet,
+      );
     });
 
   const snapshotCommand = program

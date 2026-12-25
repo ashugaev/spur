@@ -1,16 +1,101 @@
 import { Buffer } from "node:buffer";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { MAX_TASK_ID, TASK_ID_PATTERN } from "./task-id.js";
 
-type Task = {
+export type TaskPriority = "low" | "normal" | "high" | "urgent";
+export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
+export type TaskLink =
+  | { kind: "ticket" | "pr" | "url"; url: string }
+  | { kind: "branch"; name: string };
+export interface TaskStatusDef {
+  id: string;
+  name: string;
+  color?: string;
+  order: number;
+}
+export interface TaskStatusSetInput {
+  statuses: TaskStatusDef[];
+  initialStatus: string;
+  finalStatuses: string[];
+}
+export interface StoredStatusSet extends TaskStatusSetInput {
+  revision: number;
+  updatedAt: string;
+}
+
+export interface TaskInput {
+  title: string;
+  description: string;
+  status: string;
+  priority: TaskPriority;
+  source: TaskSource;
+  links: TaskLink[];
+  assignedAgent: string | null;
+  dependsOn: string[];
+  paused: boolean;
+}
+
+export interface Task extends TaskInput {
   projectId: string;
   id: string;
   revision: number;
-  title: string;
-};
+  createdAt: string;
+  updatedAt: string;
+}
 
-type TaskWriteResult = { status: "ok"; task: Task } | { status: "conflict" };
-type TaskRow = Pick<Task, "revision"> & Record<"projectId" | "id" | "title", Uint8Array>;
+export type TaskWriteResult = { status: "ok"; task: Task } | { status: "conflict" };
+export type StatusSetWriteResult = { status: "ok"; set: StoredStatusSet } | { status: "conflict" };
+
+/** Primitives that run only inside a caller-owned {@link TaskStore.transaction}. */
+export interface TaskTransaction {
+  /** Same connection, for caller-owned rows committed or rolled back with the task rows. */
+  readonly db: DatabaseSync;
+  create(projectId: string, input: TaskInput, now: string): Task;
+  update(
+    projectId: string,
+    id: string,
+    expectedRevision: number,
+    patch: Partial<Omit<TaskInput, "source">>,
+    now: string,
+  ): TaskWriteResult;
+  get(projectId: string, id: string): Task | null;
+  list(projectId: string, options: { limit: number; beforeId?: number }): Task[];
+  statusCounts(projectId: string): { status: string; count: number }[];
+  getStatusSet(projectId: string): StoredStatusSet | null;
+  putStatusSet(
+    projectId: string,
+    expectedRevision: number,
+    set: TaskStatusSetInput,
+    now: string,
+  ): StatusSetWriteResult;
+}
+
+type BlobColumn = Uint8Array;
+interface TaskRow {
+  projectId: BlobColumn;
+  id: BlobColumn;
+  revision: number;
+  title: BlobColumn;
+  description: BlobColumn;
+  status: BlobColumn;
+  priority: BlobColumn;
+  source: BlobColumn;
+  links: BlobColumn;
+  assignedAgent: BlobColumn | null;
+  dependsOn: BlobColumn;
+  paused: number;
+  createdAt: BlobColumn;
+  updatedAt: BlobColumn;
+}
+interface StatusSetRow {
+  revision: number;
+  statuses: BlobColumn;
+  initialStatus: BlobColumn;
+  finalStatuses: BlobColumn;
+  updatedAt: BlobColumn;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -21,17 +106,190 @@ CREATE TABLE IF NOT EXISTS tasks (
   PRIMARY KEY (project_id, id)
 );
 `;
+
+/**
+ * v0 rows carried caller-chosen ids. Keep canonical ids; give every other row the lowest free
+ * canonical id of its project, in rowid order, so each stays addressable and inside the range.
+ */
+function renumberLegacyIds(db: DatabaseSync): void {
+  const rows = db
+    .prepare(
+      "SELECT rowid AS rowid, CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
+    )
+    .all() as unknown as { rowid: number; projectId: BlobColumn; id: BlobColumn }[];
+  const used = new Map<string, Set<number>>();
+  const legacy: { rowid: number; project: string }[] = [];
+  for (const row of rows) {
+    const project = text(row.projectId);
+    const id = text(row.id);
+    if (!used.has(project)) used.set(project, new Set());
+    if (TASK_ID_PATTERN.test(id)) used.get(project)?.add(Number(id));
+    else legacy.push({ rowid: row.rowid, project });
+  }
+  const update = db.prepare("UPDATE tasks SET id = ? WHERE rowid = ?");
+  for (const { rowid, project } of legacy) {
+    const taken = used.get(project) ?? new Set<number>();
+    let next = 1;
+    while (taken.has(next)) next += 1;
+    taken.add(next);
+    update.run(String(next), rowid);
+  }
+}
+
+/** Index i moves user_version i -> i+1. Append only; never edit a shipped step. */
+const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
+  (db) => {
+    db.exec(`
+      ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';
+      ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'backlog';
+      ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
+      ALTER TABLE tasks ADD COLUMN source TEXT NOT NULL DEFAULT '{"kind":"manual"}';
+      ALTER TABLE tasks ADD COLUMN links TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE tasks ADD COLUMN assigned_agent TEXT;
+      ALTER TABLE tasks ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE tasks ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+      ALTER TABLE tasks ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+    `);
+    const now = new Date().toISOString();
+    db.prepare("UPDATE tasks SET created_at = ?, updated_at = ? WHERE created_at = ''").run(
+      now,
+      now,
+    );
+    renumberLegacyIds(db);
+    db.exec(`
+      CREATE TABLE task_status_sets (
+        project_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        statuses TEXT NOT NULL,
+        initial_status TEXT NOT NULL,
+        final_statuses TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  },
+];
+
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.
-const TASK_COLUMNS =
-  "CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id, revision, CAST(title AS BLOB) AS title";
+const TASK_COLUMNS = `CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id, revision,
+  CAST(title AS BLOB) AS title, CAST(description AS BLOB) AS description,
+  CAST(status AS BLOB) AS status, CAST(priority AS BLOB) AS priority,
+  CAST(source AS BLOB) AS source, CAST(links AS BLOB) AS links,
+  CAST(assigned_agent AS BLOB) AS assignedAgent, CAST(depends_on AS BLOB) AS dependsOn,
+  paused, CAST(created_at AS BLOB) AS createdAt, CAST(updated_at AS BLOB) AS updatedAt`;
+const STATUS_SET_COLUMNS = `revision, CAST(statuses AS BLOB) AS statuses,
+  CAST(initial_status AS BLOB) AS initialStatus, CAST(final_statuses AS BLOB) AS finalStatuses,
+  CAST(updated_at AS BLOB) AS updatedAt`;
+const PATCH_COLUMNS = {
+  title: "title",
+  description: "description",
+  status: "status",
+  priority: "priority",
+  links: "links",
+  assignedAgent: "assigned_agent",
+  dependsOn: "depends_on",
+  paused: "paused",
+} as const satisfies Record<keyof Omit<TaskInput, "source">, string>;
 const SQLITE_BUSY = 5;
+const PRIORITIES: readonly string[] = ["low", "normal", "high", "urgent"];
+
+function text(value: BlobColumn): string {
+  return Buffer.from(value).toString("utf8");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isTaskSource(value: unknown): value is TaskSource {
+  if (!isRecord(value)) return false;
+  if (value.kind === "manual") return true;
+  return (
+    value.kind === "linear" && typeof value.externalId === "string" && typeof value.url === "string"
+  );
+}
+
+function isTaskLink(value: unknown): value is TaskLink {
+  if (!isRecord(value)) return false;
+  if (value.kind === "ticket" || value.kind === "pr" || value.kind === "url") {
+    return typeof value.url === "string";
+  }
+  return value.kind === "branch" && typeof value.name === "string";
+}
+
+function isStatusDef(value: unknown): value is TaskStatusDef {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.order === "number" &&
+    (value.color === undefined || typeof value.color === "string")
+  );
+}
+
+function parseJson<T>(
+  raw: BlobColumn,
+  guard: (value: unknown) => value is T,
+  what: string,
+  where: string,
+): T {
+  let value: unknown;
+  try {
+    value = JSON.parse(text(raw));
+  } catch {
+    throw new Error(`Task store ${what} is not valid JSON for ${where}`);
+  }
+  if (!guard(value)) throw new Error(`Task store ${what} has an invalid shape for ${where}`);
+  return value;
+}
 
 function rowToTask(row: TaskRow): Task {
+  const projectId = text(row.projectId);
+  const id = text(row.id);
+  const where = `${projectId}/${id}`;
+  const priority = text(row.priority);
+  if (!PRIORITIES.includes(priority)) {
+    throw new Error(`Task store priority is invalid for ${where}`);
+  }
   return {
-    projectId: Buffer.from(row.projectId).toString("utf8"),
-    id: Buffer.from(row.id).toString("utf8"),
+    projectId,
+    id,
     revision: row.revision,
-    title: Buffer.from(row.title).toString("utf8"),
+    title: text(row.title),
+    description: text(row.description),
+    status: text(row.status),
+    priority: priority as TaskPriority,
+    source: parseJson(row.source, isTaskSource, "source", where),
+    links: parseJson(
+      row.links,
+      (value): value is TaskLink[] => Array.isArray(value) && value.every(isTaskLink),
+      "links",
+      where,
+    ),
+    assignedAgent: row.assignedAgent === null ? null : text(row.assignedAgent),
+    dependsOn: parseJson(row.dependsOn, isStringArray, "dependsOn", where),
+    paused: row.paused !== 0,
+    createdAt: text(row.createdAt),
+    updatedAt: text(row.updatedAt),
+  };
+}
+
+function rowToStatusSet(projectId: string, row: StatusSetRow): StoredStatusSet {
+  return {
+    revision: row.revision,
+    statuses: parseJson(
+      row.statuses,
+      (value): value is TaskStatusDef[] => Array.isArray(value) && value.every(isStatusDef),
+      "statuses",
+      projectId,
+    ),
+    initialStatus: text(row.initialStatus),
+    finalStatuses: parseJson(row.finalStatuses, isStringArray, "finalStatuses", projectId),
+    updatedAt: text(row.updatedAt),
   };
 }
 
@@ -61,9 +319,190 @@ function withBusyError<T>(operation: () => T): T {
   }
 }
 
+function userVersion(db: DatabaseSync): number {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  if (typeof version !== "number") throw new Error("Task store user_version is unreadable");
+  return version;
+}
+
+function assertSchemaKnown(version: number): void {
+  if (version > MIGRATIONS.length) {
+    throw new Error(`Task store schema ${version} is newer than this Spur`);
+  }
+}
+
+/** Forward-only schema steps. Re-reads user_version after taking the write lock. */
+export function migrateTaskDb(db: DatabaseSync): void {
+  const first = userVersion(db);
+  assertSchemaKnown(first);
+  if (first === MIGRATIONS.length) return;
+  withBusyError(() => db.exec("BEGIN IMMEDIATE"));
+  try {
+    const current = userVersion(db);
+    assertSchemaKnown(current);
+    for (const step of MIGRATIONS.slice(current)) step(db);
+    db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+    db.exec("COMMIT");
+  } catch (error) {
+    rollbackQuietly(db);
+    throw error;
+  }
+}
+
+function rollbackQuietly(db: DatabaseSync): void {
+  try {
+    db.exec("ROLLBACK");
+  } catch {
+    // The original error is the one to surface.
+  }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    "then" in value &&
+    typeof value.then === "function"
+  );
+}
+
+function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransaction {
+  const live = (): void => {
+    if (isDone()) throw new Error("Task store transaction is finished");
+  };
+  return {
+    get db() {
+      live();
+      return db;
+    },
+    create(projectId, input, now) {
+      live();
+      const highest = Number(
+        db
+          .prepare(
+            "SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) AS highest FROM tasks WHERE project_id = ?",
+          )
+          .get(projectId)?.highest,
+      );
+      if (highest >= MAX_TASK_ID) {
+        throw new Error(`Task id range is exhausted in project "${projectId}"`);
+      }
+      const next = highest + 1;
+      const [row] = db
+        .prepare(
+          `INSERT INTO tasks (project_id, id, revision, title, description, status, priority, source,
+             links, assigned_agent, depends_on, paused, created_at, updated_at)
+           VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${TASK_COLUMNS}`,
+        )
+        .all(
+          projectId,
+          String(next),
+          input.title,
+          input.description,
+          input.status,
+          input.priority,
+          JSON.stringify(input.source),
+          JSON.stringify(input.links),
+          input.assignedAgent,
+          JSON.stringify(input.dependsOn),
+          input.paused ? 1 : 0,
+          now,
+          now,
+        ) as unknown as TaskRow[];
+      if (!row) throw new Error("Task store insert returned no row");
+      return rowToTask(row);
+    },
+    update(projectId, id, expectedRevision, patch, now) {
+      live();
+      const assignments: string[] = [];
+      const values: (string | number | null)[] = [];
+      for (const key of Object.keys(PATCH_COLUMNS) as (keyof typeof PATCH_COLUMNS)[]) {
+        const value = patch[key];
+        if (value === undefined) continue;
+        assignments.push(`${PATCH_COLUMNS[key]} = ?`);
+        if (typeof value === "boolean") values.push(value ? 1 : 0);
+        else if (Array.isArray(value)) values.push(JSON.stringify(value));
+        else values.push(value);
+      }
+      const [row] = db
+        .prepare(
+          `UPDATE tasks SET ${[...assignments, "updated_at = ?", "revision = revision + 1"].join(", ")}
+           WHERE project_id = ? AND id = ? AND revision = ? RETURNING ${TASK_COLUMNS}`,
+        )
+        .all(...values, now, projectId, id, expectedRevision) as unknown as TaskRow[];
+      return row ? { status: "ok", task: rowToTask(row) } : { status: "conflict" };
+    },
+    get(projectId, id) {
+      live();
+      const row = db
+        .prepare(`SELECT ${TASK_COLUMNS} FROM tasks WHERE project_id = ? AND id = ?`)
+        .get(projectId, id) as unknown as TaskRow | undefined;
+      return row ? rowToTask(row) : null;
+    },
+    list(projectId, { limit, beforeId }) {
+      live();
+      const rows = db
+        .prepare(
+          `SELECT ${TASK_COLUMNS} FROM tasks WHERE project_id = ?
+             AND (? IS NULL OR CAST(id AS INTEGER) < ?)
+           ORDER BY CAST(id AS INTEGER) DESC LIMIT ?`,
+        )
+        .all(projectId, beforeId ?? null, beforeId ?? null, limit) as unknown as TaskRow[];
+      return rows.map(rowToTask);
+    },
+    statusCounts(projectId) {
+      live();
+      const rows = db
+        .prepare(
+          `SELECT CAST(status AS BLOB) AS status, COUNT(*) AS count FROM tasks
+           WHERE project_id = ? GROUP BY status ORDER BY status`,
+        )
+        .all(projectId) as unknown as { status: BlobColumn; count: number }[];
+      return rows.map((row) => ({ status: text(row.status), count: row.count }));
+    },
+    getStatusSet(projectId) {
+      live();
+      const row = db
+        .prepare(`SELECT ${STATUS_SET_COLUMNS} FROM task_status_sets WHERE project_id = ?`)
+        .get(projectId) as unknown as StatusSetRow | undefined;
+      return row ? rowToStatusSet(projectId, row) : null;
+    },
+    putStatusSet(projectId, expectedRevision, set, now) {
+      live();
+      const statuses = JSON.stringify(set.statuses);
+      const finalStatuses = JSON.stringify(set.finalStatuses);
+      const [row] = (expectedRevision === 0
+        ? db
+            .prepare(
+              `INSERT INTO task_status_sets
+                   (project_id, revision, statuses, initial_status, final_statuses, updated_at)
+                 VALUES (?, 1, ?, ?, ?, ?)
+                 ON CONFLICT (project_id) DO NOTHING RETURNING ${STATUS_SET_COLUMNS}`,
+            )
+            .all(projectId, statuses, set.initialStatus, finalStatuses, now)
+        : db
+            .prepare(
+              `UPDATE task_status_sets SET revision = revision + 1, statuses = ?,
+                   initial_status = ?, final_statuses = ?, updated_at = ?
+                 WHERE project_id = ? AND revision = ? RETURNING ${STATUS_SET_COLUMNS}`,
+            )
+            .all(
+              statuses,
+              set.initialStatus,
+              finalStatuses,
+              now,
+              projectId,
+              expectedRevision,
+            )) as unknown as StatusSetRow[];
+      return row ? { status: "ok", set: rowToStatusSet(projectId, row) } : { status: "conflict" };
+    },
+  };
+}
+
 /** Stores tasks under an existing data directory. The caller supplies the authorized project. */
 export class TaskStore {
   private readonly db: DatabaseSync;
+  private active = false;
 
   constructor(dataDir: string) {
     this.db = withBusyError(() => {
@@ -75,6 +514,7 @@ export class TaskStore {
         }
         db.exec("PRAGMA synchronous = FULL");
         db.exec(SCHEMA);
+        migrateTaskDb(db);
         return db;
       } catch (error) {
         db.close();
@@ -83,45 +523,38 @@ export class TaskStore {
     });
   }
 
-  create(projectId: string, id: string, title: string): TaskWriteResult {
-    return this.write(
-      `INSERT INTO tasks (project_id, id, revision, title) VALUES (?, ?, 1, ?)
-       ON CONFLICT (project_id, id) DO NOTHING RETURNING ${TASK_COLUMNS}`,
-      projectId,
-      id,
-      title,
-    );
+  static exists(dataDir: string): boolean {
+    return existsSync(join(dataDir, "tasks.sqlite"));
   }
 
-  get(projectId: string, id: string): Task | null {
-    return withBusyError(() => {
-      const row = this.db
-        .prepare(`SELECT ${TASK_COLUMNS} FROM tasks WHERE project_id = ? AND id = ?`)
-        .get(projectId, id) as TaskRow | undefined;
-      return row ? rowToTask(row) : null;
-    });
-  }
-
-  update(projectId: string, id: string, expectedRevision: number, title: string): TaskWriteResult {
-    return this.write(
-      `UPDATE tasks SET title = ?, revision = revision + 1
-       WHERE project_id = ? AND id = ? AND revision = ? RETURNING ${TASK_COLUMNS}`,
-      title,
-      projectId,
-      id,
-      expectedRevision,
-    );
+  /**
+   * Runs fn in one BEGIN IMMEDIATE transaction; any throw rolls back every write in it.
+   * fn must be synchronous: the transaction ends when it returns.
+   */
+  transaction<T>(fn: (tx: TaskTransaction) => T): T {
+    if (this.active) throw new Error("Task store transaction already active");
+    withBusyError(() => this.db.exec("BEGIN IMMEDIATE"));
+    this.active = true;
+    let done = false;
+    try {
+      const result = fn(buildTransaction(this.db, () => done));
+      if (isThenable(result)) {
+        // Later rejection of the abandoned callback (use after finish) must not crash the daemon.
+        result.then(undefined, () => {});
+        throw new Error("Task store transaction callback must be synchronous");
+      }
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      rollbackQuietly(this.db);
+      throw error;
+    } finally {
+      done = true;
+      this.active = false;
+    }
   }
 
   close(): void {
     this.db.close();
-  }
-
-  private write(sql: string, ...parameters: (string | number)[]): TaskWriteResult {
-    return withBusyError(() => {
-      // Exhaust RETURNING so SQLite finishes the implicit commit before success.
-      const [row] = this.db.prepare(sql).all(...parameters) as TaskRow[];
-      return row ? { status: "ok", task: rowToTask(row) } : { status: "conflict" };
-    });
   }
 }
