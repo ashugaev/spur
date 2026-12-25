@@ -3,6 +3,8 @@
 import {
   lazy,
   Suspense,
+  createContext,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -47,6 +49,7 @@ import {
 const ArtifactLightbox = lazy(() =>
   import("@/components/SessionDetail").then((module) => ({ default: module.ArtifactLightbox })),
 );
+const RequestOverlayContext = createContext<HTMLElement | null>(null);
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), textarea, [tabindex]:not([tabindex="-1"])';
@@ -223,6 +226,7 @@ function RequestImageLightbox({
   onIndex: (index: number) => void;
   onClose: () => void;
 }) {
+  const overlayContainer = useContext(RequestOverlayContext);
   const [previewStates, setPreviewStates] = useState<Record<string, ArtifactPreviewState>>({});
   const canGoPrevious = index > 0;
   const canGoNext = index < images.length - 1;
@@ -270,7 +274,7 @@ function RequestImageLightbox({
         />
       </Suspense>
     </div>,
-    document.body,
+    overlayContainer ?? document.body,
   );
 }
 
@@ -1231,6 +1235,7 @@ export function NeedsInputDialog({
   onClose,
   onAnswered,
   onSent,
+  overlayContainer,
 }: {
   session: DashboardSession;
   onClose: () => void;
@@ -1238,6 +1243,7 @@ export function NeedsInputDialog({
   onAnswered: () => void;
   /** After the last answer of a question request, with the question count. */
   onSent?: (total: number) => void;
+  overlayContainer?: HTMLElement | null;
 }) {
   // The modal works on the request as opened; the live view only feeds progress.
   const [request] = useState(() => requestAnswers.authoritativeRequest(session));
@@ -1292,36 +1298,38 @@ export function NeedsInputDialog({
       : `Questions from ${session.agent}`;
 
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-[var(--color-modal-backdrop)] sm:p-3"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
+    <RequestOverlayContext.Provider value={overlayContainer ?? null}>
       <div
-        aria-label={label}
-        aria-modal="true"
-        className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--color-bg-base)] shadow-modal sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[40rem] sm:border sm:border-[var(--color-border-strong)]"
-        ref={panelRef}
-        role="dialog"
+        className="fixed inset-0 z-[60] flex items-center justify-center bg-[var(--color-modal-backdrop)] sm:p-3"
+        onClick={(event) => {
+          if (event.target === event.currentTarget) onClose();
+        }}
       >
-        {request.kind === "consent" ? (
-          <ConsentStep
-            request={request}
-            session={session}
-            onAnswered={onAnswered}
-            onClose={onClose}
-          />
-        ) : (
-          <QuestionSteps
-            request={request}
-            session={session}
-            onAnswered={onAnswered}
-            onClose={onClose}
-            onSent={onSent}
-          />
-        )}
+        <div
+          aria-label={label}
+          aria-modal="true"
+          className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--color-bg-base)] shadow-modal sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[40rem] sm:border sm:border-[var(--color-border-strong)]"
+          ref={panelRef}
+          role="dialog"
+        >
+          {request.kind === "consent" ? (
+            <ConsentStep
+              request={request}
+              session={session}
+              onAnswered={onAnswered}
+              onClose={onClose}
+            />
+          ) : (
+            <QuestionSteps
+              request={request}
+              session={session}
+              onAnswered={onAnswered}
+              onClose={onClose}
+              onSent={onSent}
+            />
+          )}
+        </div>
       </div>
-    </div>
+    </RequestOverlayContext.Provider>
   );
 }

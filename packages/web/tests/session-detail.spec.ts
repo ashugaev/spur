@@ -59,6 +59,121 @@ function boxesOverlap(first: ElementBox, second: ElementBox): boolean {
   );
 }
 
+async function controlContrastSample(target: Locator, kind: "edge" | "ink") {
+  const state = await target.evaluate((element, sampleKind) => {
+    const style = getComputedStyle(element);
+    const probe = document.createElement("span");
+    probe.style.color =
+      sampleKind === "edge" ? "var(--color-input-border)" : "var(--color-text-primary)";
+    element.parentElement!.appendChild(probe);
+    const tokenColor = getComputedStyle(probe).color;
+    probe.remove();
+    const box = element.getBoundingClientRect();
+    const svg = element.querySelector("svg");
+    return {
+      box: { x: box.x, y: box.y, width: box.width, height: box.height },
+      color: sampleKind === "edge" ? style.borderTopColor : style.color,
+      tokenColor,
+      glyphColor: svg ? getComputedStyle(svg).color : null,
+      paddingLeft: style.paddingLeft,
+      paddingTop: style.paddingTop,
+      borderWidth: style.borderTopWidth,
+    };
+  }, kind);
+  expect(state.color).toBe(state.tokenColor);
+  const clip = {
+    x: Math.max(0, Math.floor(state.box.x) - 2),
+    y: Math.max(0, Math.floor(state.box.y) - 2),
+    width: 0,
+    height: 0,
+  };
+  clip.width = Math.ceil(state.box.x + state.box.width) - clip.x + 2;
+  clip.height = Math.ceil(state.box.y + state.box.height) - clip.y + 2;
+  const raster = await target
+    .page()
+    .screenshot({ clip, scale: "css", animations: "disabled", caret: "hide" });
+  const pixels = await target.page().evaluate(
+    async ({ png, box, origin, sampleKind, tokenColor }) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${png}`;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Screenshot pixel context unavailable");
+      context.drawImage(image, 0, 0);
+      const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      const at = (x: number, y: number) => {
+        if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height)
+          throw new Error("Pixel outside control patch");
+        const index = (y * canvas.width + x) * 4;
+        return [rgba[index], rgba[index + 1], rgba[index + 2]];
+      };
+      const channels = tokenColor.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+      if (!channels) throw new Error(`Unsupported computed ink: ${tokenColor}`);
+      const expected = channels.slice(1).map(Number);
+      let foreground = expected;
+      let backgrounds: number[][];
+      let matchingInkPixels = 0;
+      if (sampleKind === "edge") {
+        const x = Math.round(box.x + box.width / 2) - origin.x;
+        const y = Math.round(box.y) - origin.y;
+        foreground = at(x, y);
+        backgrounds = [at(x, y - 1), at(x, y + 1)];
+        matchingInkPixels = foreground.every((channel, index) => channel === expected[index])
+          ? 1
+          : 0;
+      } else {
+        const counts = new Map<string, { rgb: number[]; count: number }>();
+        for (
+          let y = Math.ceil(box.y - origin.y) + 2;
+          y < Math.floor(box.y + box.height - origin.y) - 2;
+          y += 1
+        ) {
+          for (
+            let x = Math.ceil(box.x - origin.x) + 2;
+            x < Math.floor(box.x + box.width - origin.x) - 2;
+            x += 1
+          ) {
+            const rgb = at(x, y);
+            if (rgb.every((channel, index) => channel === expected[index])) matchingInkPixels += 1;
+            else {
+              const key = rgb.join(",");
+              const previous = counts.get(key);
+              counts.set(key, { rgb, count: (previous?.count ?? 0) + 1 });
+            }
+          }
+        }
+        const ground = [...counts.values()].sort((a, b) => b.count - a.count)[0];
+        if (!ground) throw new Error("No actual control ground in screenshot");
+        backgrounds = [ground.rgb];
+      }
+      const luminance = (rgb: number[]) =>
+        rgb
+          .map((value) => {
+            const channel = value / 255;
+            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+          })
+          .reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+      const ratios = backgrounds.map((background) => {
+        const first = luminance(foreground);
+        const second = luminance(background);
+        return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+      });
+      return { foreground, backgrounds, matchingInkPixels, ratios };
+    },
+    {
+      png: raster.toString("base64"),
+      box: state.box,
+      origin: clip,
+      sampleKind: kind,
+      tokenColor: state.tokenColor,
+    },
+  );
+  return { state, pixels, raster };
+}
+
 // Reads each character's rendered x-center via Range.getBoundingClientRect() and asserts
 // the x-centers are non-decreasing left to right, i.e. the visual order matches the
 // original string order. DOM-text assertions (getByText) are unchanged by bidi reordering
@@ -187,19 +302,65 @@ async function getTerminalSocketCount(page: Page): Promise<number> {
   });
 }
 
-async function openTitleMenu(page: Page): Promise<void> {
-  await page.getByRole("button", { name: /more session actions/i }).click();
-  await page.getByRole("menuitem", { name: /change title/i }).click();
+async function openSessionActions(page: Page): Promise<Locator> {
+  const trigger = page.getByRole("button", { name: /^(Agent actions|More session actions)$/ });
+  if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
+  return page.getByRole("menu", { name: (await trigger.getAttribute("aria-label"))! });
 }
 
-async function secondaryAction(page: Page, name: string | RegExp): Promise<Locator> {
-  const more = page.getByRole("button", { name: "More session actions" });
-  if ((await more.getAttribute("aria-expanded")) !== "true") await more.click();
-  return page.getByRole("menuitem", { name });
+async function clickSessionAction(page: Page, name: string): Promise<void> {
+  if (name === "Add agent to desk") {
+    if (await page.getByRole("button", { name: "More session actions" }).isVisible()) {
+      await (await openSessionActions(page)).getByRole("menuitem", { name, exact: true }).click();
+      return;
+    }
+    const desk = page.getByRole("button", { name: "Desk actions" });
+    await desk.click();
+    await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).click();
+    return;
+  }
+  const strip = page.getByRole("button", { name, exact: true });
+  if (await strip.isVisible()) {
+    await strip.click();
+    return;
+  }
+  await (await openSessionActions(page)).getByRole("menuitem", { name, exact: true }).click();
+}
+
+async function openTitleMenu(page: Page): Promise<void> {
+  await page
+    .getByRole("heading", { level: 1 })
+    .getByRole("button", { name: /^Rename:/ })
+    .click();
 }
 
 async function revealDetails(page: Page, name: "Task & Handoff" | "Runtime & Access") {
   await page.getByText(name, { exact: true }).click();
+}
+
+async function showArtifacts(page: Page) {
+  await page.getByRole("tab", { name: /^Artifacts/ }).click();
+  await expect(page.getByRole("tabpanel", { name: /^Artifacts/ })).toBeVisible();
+}
+
+async function expectTerminalAvailability(page: Page, available: boolean) {
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+  const surface = terminal.getByTestId("direct-terminal-surface");
+  if (available) {
+    await expect(surface).toHaveAttribute("data-ws-status", "connected");
+  } else {
+    await expect(terminal).toContainText("Terminal unavailable");
+    await expect(surface).toHaveCount(0);
+  }
+  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+}
+
+function sessionStatus(page: Page): Locator {
+  return page
+    .getByRole("banner")
+    .filter({ has: page.getByRole("navigation", { name: "Breadcrumb" }) })
+    .getByRole("status");
 }
 
 function mockSessionDetail(page: Page, session: ReturnType<typeof makeWorkingSession>) {
@@ -387,7 +548,7 @@ test.describe("S1: Session detail header", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    const loader = page.getByRole("status", { name: "Loading session" });
+    const loader = page.getByRole("status", { name: "Loading session", exact: true });
     await expect(loader).toBeVisible();
     await expect(loader.locator(".loader-centered-mark > span").first()).toHaveCSS(
       "animation-name",
@@ -400,15 +561,15 @@ test.describe("S1: Session detail header", () => {
       await page.setViewportSize(viewport);
       const center = await page.evaluate(() => {
         const mark = document.querySelector(".loader-centered-mark")?.getBoundingClientRect();
-        const back = document.querySelector("main > a")?.getBoundingClientRect();
+        const header = document.querySelector("main > header")?.getBoundingClientRect();
         const main = document.querySelector("main");
-        if (!mark || !back || !main) return null;
+        if (!mark || !header || !main) return null;
         const paddingBottom = Number.parseFloat(getComputedStyle(main).paddingBottom);
         return {
           actualX: mark.left + mark.width / 2,
           actualY: mark.top + mark.height / 2,
           expectedX: window.innerWidth / 2,
-          expectedY: (back.bottom + window.innerHeight - paddingBottom) / 2,
+          expectedY: (header.bottom + window.innerHeight - paddingBottom) / 2,
         };
       });
       expect(center).not.toBeNull();
@@ -418,7 +579,11 @@ test.describe("S1: Session detail header", () => {
     await page.screenshot({ path: testInfo.outputPath("session-loading.png") });
     releaseSession?.();
     await expect(loader).toHaveCount(0);
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    await expect(
+      page
+        .getByRole("navigation", { name: "Breadcrumb" })
+        .getByRole("link", { name: "Back to dashboard" }),
+    ).toBeVisible();
   });
 
   test("missing session shows an inline error instead of hanging", async ({ page }) => {
@@ -436,7 +601,7 @@ test.describe("S1: Session detail header", () => {
     );
     await expect(page.getByText("Session not found")).toBeVisible();
     await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
-    await expect(page.getByRole("status", { name: "Loading session" })).toHaveCount(0);
+    await expect(page.getByRole("status", { name: "Loading session", exact: true })).toHaveCount(0);
     await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
   });
@@ -468,14 +633,37 @@ test.describe("S1: Session detail header", () => {
 
     ready = true;
     await expect(card).toHaveCount(0, { timeout: 8000 });
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    await expect(
+      page
+        .getByRole("navigation", { name: "Breadcrumb" })
+        .getByRole("link", { name: "Back to dashboard" }),
+    ).toBeVisible();
   });
 
-  test("back link visible", async ({ page }) => {
+  test("project navigation stays visible on desktop and phone", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s1-1" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+    const back = breadcrumb.getByRole("link", { name: "Back to dashboard" });
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute("href", "/");
+    const strip = page.locator("[data-session-strip]");
+    await expect(strip.getByRole("button", { name: "Terminal" })).toHaveCount(0);
+    await expect(strip).not.toContainText(session.prompt);
+    expect(
+      await strip.evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.left === 0 && rect.right === document.documentElement.clientWidth;
+      }),
+    ).toBe(true);
+    await expect(breadcrumb.getByRole("link", { name: session.project })).toHaveAttribute(
+      "href",
+      "/",
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute("href", "/");
   });
 
   test("checkout group hides completed agents until ellipsis and never shows killed agents", async ({
@@ -511,20 +699,27 @@ test.describe("S1: Session detail header", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    const nav = page.getByRole("navigation", { name: "Checkout group" });
-    await expect(nav.getByRole("link", { name: /codex.*detail-s1-desk-active/i })).toBeVisible();
+    const nav = page.getByRole("navigation", { name: "Desk" });
+    await expect(
+      nav
+        .locator('[aria-current="page"]')
+        .filter({ has: page.getByLabel(/codex.*detail-s1-desk-active/i) }),
+    ).toBeVisible();
     await expect(nav.getByRole("link", { name: /claude.*detail-s1-desk-complete/i })).toHaveCount(
       0,
     );
     await expect(nav.getByRole("link", { name: /cursor.*detail-s1-desk-killed/i })).toHaveCount(0);
 
-    await nav.getByRole("button", { name: "Show closed desk agents" }).click();
+    await nav.getByRole("button", { name: "Desk actions" }).click();
+    await nav.getByRole("menuitem", { name: /show closed/i }).click();
 
     await expect(nav.getByRole("link", { name: /claude.*detail-s1-desk-complete/i })).toBeVisible();
     await expect(nav.getByRole("link", { name: /cursor.*detail-s1-desk-killed/i })).toHaveCount(0);
   });
 
-  test("breadcrumb shows project, agent, session id", async ({ page }) => {
+  test("breadcrumb shows the project and the active desk tab identifies the agent", async ({
+    page,
+  }) => {
     const session = makeWorkingSession({
       id: "detail-s1-2",
       project: "my-project",
@@ -533,13 +728,14 @@ test.describe("S1: Session detail header", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    // Wait for session to load — breadcrumb spans are in the header div
-    const breadcrumb = page.locator("header div").filter({ hasText: "my-project" }).first();
-    await expect(breadcrumb).toBeVisible();
-    await expect(breadcrumb).toContainText("my-project");
-    await expect(breadcrumb).toContainText("claude");
-    // Session ID shown as font-mono span in breadcrumb (first font-mono span in header)
-    await expect(page.locator("header span.font-mono").first()).toBeVisible();
+    const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+    await expect(breadcrumb.getByRole("link", { name: "my-project" })).toBeVisible();
+    const desk = page.getByRole("navigation", { name: "Desk" });
+    await expect(
+      desk
+        .locator('[aria-current="page"]')
+        .filter({ has: page.getByLabel(/claude.*detail-s1-2/i) }),
+    ).toHaveAttribute("aria-current", "page");
   });
 
   test("title is shown uppercase bold", async ({ page }) => {
@@ -550,12 +746,38 @@ test.describe("S1: Session detail header", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    const title = page.locator("h1");
+    const title = page.getByRole("button", { name: "Rename: My Session Title" });
     await expect(title).toBeVisible();
-    // Title class includes uppercase and font-bold
-    const classList = await title.getAttribute("class");
-    expect(classList).toContain("uppercase");
-    expect(classList).toContain("font-bold");
+    await expect(title).toHaveCSS("text-transform", "uppercase");
+    await expect(title).toHaveCSS("font-weight", "700");
+  });
+
+  test("a long phone title reveals its full text and leaves Desk clickable", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const title =
+      "Verify the full session title remains readable when it is long enough to span several lines and reaches the adjacent Desk control on a narrow phone screen";
+    const session = makeWorkingSession({
+      id: "detail-phone-title",
+      slots: { title, links: [] },
+    });
+    await mockSessionDetail(page, session);
+    await page.goto(`/sessions/${session.id}`);
+
+    const rename = page.getByRole("button", { name: `Rename: ${title}` });
+    const tooltip = page.getByRole("tooltip");
+    await rename.focus();
+    await expect(tooltip).toHaveText(title);
+    await rename.press("Escape");
+    await expect(tooltip).toBeHidden();
+
+    await rename.hover();
+    await expect(tooltip).toHaveText(title);
+    const desk = page.getByRole("button", { name: "Desk · 1" });
+    const tipBox = (await tooltip.boundingBox())!;
+    const deskBox = (await desk.boundingBox())!;
+    expect(boxesOverlap(tipBox, deskBox)).toBe(true);
+    await desk.click();
+    await expect(page.getByRole("menu", { name: "Desk · 1" })).toBeVisible();
   });
 
   test("tab title shows only the task title", async ({ page }) => {
@@ -736,22 +958,26 @@ test.describe("S1: Session detail header", () => {
 
     await page.goto(`/sessions/${session.id}`);
     const dialog = page.getByRole("dialog", { name: /edit title/i });
+    const origin = page.getByRole("button", { name: "Rename: Agent title", exact: true });
 
     await openTitleMenu(page);
     await expect(dialog).toBeVisible();
     await expect(page.getByLabel("Session title")).toBeFocused();
     await page.getByRole("button", { name: /^cancel$/i }).click();
     await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
 
     await openTitleMenu(page);
     await expect(dialog).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
 
     await openTitleMenu(page);
     await expect(dialog).toBeVisible();
     await page.mouse.click(2, 2);
     await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
   });
 
   test("title save failing with 409 shows a toast and keeps the draft", async ({ page }) => {
@@ -776,6 +1002,11 @@ test.describe("S1: Session detail header", () => {
     await expect(page.getByText("title editing unavailable")).toBeVisible();
     await expect(page.getByLabel("Session title")).toHaveValue("Manual title");
     await expect(page.locator("h1")).toContainText("Agent title");
+    await page.getByRole("button", { name: /^cancel$/i }).click();
+    await expect(page.getByRole("dialog", { name: /edit title/i })).toBeHidden();
+    await expect(
+      page.getByRole("button", { name: "Rename: Agent title", exact: true }),
+    ).toBeFocused();
   });
 
   test("edit title always prefills with the currently displayed title", async ({ page }) => {
@@ -822,15 +1053,18 @@ test.describe("S1: Session detail header", () => {
       });
     });
     await page.goto(`/sessions/${current.id}`);
-    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("button", { name: "Agent actions" }).click();
     await page.getByRole("menuitem", { name: "Restart session" }).click();
     await expect.poll(() => calls).toBe(1);
-    await expect(page.getByRole("menu")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "More session actions" })).toBeDisabled();
+    await expect(page.getByRole("menuitem", { name: "Restarting session" })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    await expect(page.getByRole("button", { name: "Agent actions" })).toBeDisabled();
     finish();
     await expect(page.getByText("Restart failed")).toBeVisible();
     await expect(page.getByRole("button", { name: "Restore", exact: true })).toBeEnabled();
-    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("button", { name: "Agent actions" }).click();
     await expect(page.getByRole("menuitem", { name: "Restart session" })).toHaveCount(0);
     expect(calls).toBe(1);
   });
@@ -847,7 +1081,7 @@ test.describe("S1: Session detail header", () => {
       return route.fulfill({ json: session });
     });
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: "More session actions" }).click();
+    await page.getByRole("button", { name: "Agent actions", exact: true }).click();
     const restart = page.getByRole("menuitem", { name: "Restart session" });
     await expect(restart).toBeDisabled();
     await restart.click({ force: true });
@@ -855,7 +1089,7 @@ test.describe("S1: Session detail header", () => {
     expect(calls).toBe(0);
   });
 
-  test("kebab menu opens Change title on a touch device with no prior hover", async ({
+  test("session actions opens Rename on a touch device with no prior hover", async ({
     browser,
   }) => {
     const context = await browser.newContext({ ...devices["iPhone 13"] });
@@ -870,18 +1104,14 @@ test.describe("S1: Session detail header", () => {
       await page.goto(`/sessions/${session.id}`);
       await expect(page.locator("h1")).toContainText("Agent title");
 
-      // The kebab sits in the normal action row, not a hover-revealed
-      // overlay: a touch device never fires :hover, so both taps below must
-      // land without `force`.
-      await page.getByRole("button", { name: /more session actions/i }).tap();
-      await page.getByRole("menuitem", { name: /change title/i }).tap();
+      await page.getByRole("button", { name: "Rename: Agent title" }).tap();
       await expect(page.getByRole("dialog", { name: /edit title/i })).toBeVisible();
     } finally {
       await context.close();
     }
   });
 
-  test("kebab menu is reachable and operable by keyboard", async ({ page }) => {
+  test("title rename is reachable and operable by keyboard", async ({ page }) => {
     const session = makeWorkingSession({
       id: "detail-s1-keyboard-title",
       slots: { title: "Agent title", titleSource: "agent", links: [] },
@@ -889,26 +1119,18 @@ test.describe("S1: Session detail header", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /more session actions/i }).focus();
-    await page.keyboard.press("Enter");
-    const menuItem = page.getByRole("menuitem", { name: /change title/i });
-    await expect(menuItem).toBeVisible();
-    await menuItem.focus();
+    await page.getByRole("button", { name: "Rename: Agent title" }).focus();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("dialog", { name: /edit title/i })).toBeVisible();
   });
 
-  test("activity dot visible", async ({ page }) => {
+  test("current activity visible in the header strip", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s1-4" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    // ActivityDot renders as part of the header
-    // It's rendered via the ActivityDot component — check it's present
-    await expect(page.locator("header")).toBeVisible();
-    // ActivityDot renders a span/div with colored dot — check session state area has content
-    const header = page.locator("header").first();
-    await expect(header).toContainText("claude");
+    const header = page.getByRole("banner");
+    await expect(header.getByText("working", { exact: true })).toBeVisible();
   });
 
   test("wake timer is visible without opening a dashboard popup", async ({ page }) => {
@@ -925,8 +1147,9 @@ test.describe("S1: Session detail header", () => {
     await mockSessionConversation(page, session.id, "working");
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.locator("header").getByText("interval wake")).toBeVisible();
-    await expect(page.locator("header").getByText(/in \d+m/)).toBeVisible();
+    const wake = page.getByRole("banner").getByRole("button", { name: "Interval wake scheduled" });
+    await expect(wake).toBeVisible();
+    await expect(wake).toContainText(/in \d+m/);
     await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Wake interval")).toBeVisible();
     await expect(page.getByText("5m").first()).toBeVisible();
@@ -948,8 +1171,9 @@ test.describe("S1: Session detail header", () => {
     await mockSessionConversation(page, session.id, "working");
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.locator("header").getByText("daily wake")).toBeVisible();
-    await expect(page.locator("header").getByText(/in \d+m/)).toBeVisible();
+    const wake = page.getByRole("banner").getByRole("button", { name: "Daily wake scheduled" });
+    await expect(wake).toBeVisible();
+    await expect(wake).toContainText(/in \d+m/);
     await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("Wake daily at")).toBeVisible();
     await expect(page.getByText("09:00, 17:00").first()).toBeVisible();
@@ -960,7 +1184,9 @@ test.describe("S1: Session detail header", () => {
   test("wake controls open, save, and wake now", async ({ page }) => {
     const artifactsDir = process.env.SPUR_SESSION_ARTIFACTS_DIR ?? "playwright-artifacts";
     mkdirSync(join(artifactsDir, "wake-ui"), { recursive: true });
+    await page.setViewportSize({ width: 1440, height: 1000 });
 
+    const wakeRequests: Array<{ method: string; body: unknown }> = [];
     let session = makeWorkingSession({
       id: "detail-s1-wake-controls",
       intervalWake: {
@@ -996,6 +1222,7 @@ test.describe("S1: Session detail header", () => {
         message?: string;
         dispatch?: boolean;
       };
+      wakeRequests.push({ method: route.request().method(), body });
       if (body.dispatch) {
         await route.fulfill({
           status: 200,
@@ -1018,26 +1245,57 @@ test.describe("S1: Session detail header", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByRole("button", { name: "3 wakes configured" })).toBeVisible();
-    await page.screenshot({ path: join(artifactsDir, "wake-ui", "closed.png"), fullPage: true });
-
-    await page.getByRole("button", { name: "3 wakes configured" }).click();
-    await expect(page.getByRole("dialog", { name: "Wake controls" })).toBeVisible();
-    await page.screenshot({
-      path: join(artifactsDir, "wake-ui", "open-all-shapes.png"),
-      fullPage: true,
+    const wakeTrigger = page.getByRole("banner").getByRole("button", {
+      name: "3 wakes configured",
+      exact: true,
     });
+    const wakeDialog = page.getByRole("dialog", { name: "Wake controls", exact: true });
+    const intervalRow = wakeDialog.locator("section").filter({
+      has: page.getByRole("textbox", { name: "Interval wake message", exact: true }),
+    });
+    const intervalMessage = intervalRow.getByRole("textbox");
 
-    await page.getByLabel("Interval wake message").fill("Updated CI");
-    await page.getByRole("button", { name: "Save message" }).first().click();
-    await expect(page.getByText("Wake message saved")).toBeVisible();
-    await page.screenshot({ path: join(artifactsDir, "wake-ui", "saving.png"), fullPage: true });
+    await expect(wakeTrigger).toBeVisible();
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "closed.png") });
 
-    await page.getByRole("button", { name: "Wake now" }).first().click();
-    await expect(page.getByText("Wake message sent")).toBeVisible();
+    await wakeTrigger.click();
+    await expect(wakeDialog).toBeVisible();
+    await expect(intervalMessage).toHaveValue("Check CI");
+    await expect(
+      wakeDialog.getByRole("textbox", { name: "Daily wake message", exact: true }),
+    ).toHaveValue("Daily check");
+    await expect(
+      wakeDialog.getByRole("textbox", { name: "Wake message", exact: true }),
+    ).toHaveValue("One-shot check");
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "open-all-shapes.png") });
+
+    await intervalMessage.fill("Updated CI");
+    await intervalRow.getByRole("button", { name: "Save message", exact: true }).click();
+    await expect(page.getByText("Wake message saved", { exact: true })).toBeVisible();
+    const saveRequest = { method: "POST", body: { target: "interval", message: "Updated CI" } };
+    expect(wakeRequests).toEqual([saveRequest]);
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "saving.png") });
+
+    await page.reload();
+    await wakeTrigger.click();
+    await expect(intervalMessage).toHaveValue("Updated CI");
+    await intervalRow.getByRole("button", { name: "Wake now", exact: true }).click();
+    await expect(page.getByText("Wake message sent", { exact: true })).toBeVisible();
+    expect(wakeRequests).toEqual([
+      saveRequest,
+      { method: "POST", body: { target: "interval", dispatch: true } },
+    ]);
+    await expect(wakeDialog.getByRole("alert")).toHaveCount(0);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({ path: join(artifactsDir, "wake-ui", "mobile.png"), fullPage: true });
+    await expect(
+      page.getByRole("button", { name: "More session actions", exact: true }),
+    ).toBeVisible();
+    await expect(wakeDialog).toHaveCount(0);
+    await wakeTrigger.click();
+    await expect(wakeDialog).toBeVisible();
+    await expect(intervalMessage).toHaveValue("Updated CI");
+    await page.screenshot({ path: join(artifactsDir, "wake-ui", "mobile.png") });
   });
 
   test("opening detail marks an unseen needs_input session opened", async ({ page }) => {
@@ -1293,13 +1551,14 @@ test.describe("S2: Actions bar", () => {
         );
       }
       await expect(page.getByRole("button", { name: "Copy task" })).toBeHidden();
-      const more = page.getByRole("button", { name: "More session actions" });
+      const more = page.getByRole("button", { name: /^(Agent actions|More session actions)$/ });
+      const menuName = (await more.getAttribute("aria-label"))!;
       await more.focus();
       await page.keyboard.press("Enter");
-      await expect(page.getByRole("menu", { name: "Session actions" })).toBeVisible();
+      await expect(page.getByRole("menu", { name: menuName })).toBeVisible();
       await expect(page.getByRole("menuitem", { name: "Logs", exact: true })).toBeVisible();
       await page.keyboard.press("Escape");
-      await expect(page.getByRole("menu", { name: "Session actions" })).toHaveCount(0);
+      await expect(page.getByRole("menu", { name: menuName })).toHaveCount(0);
       await expect(more).toBeFocused();
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
@@ -1309,22 +1568,39 @@ test.describe("S2: Actions bar", () => {
       await expect(page.getByRole("button", { name: "Copy task" })).toBeVisible();
       await revealDetails(page, "Runtime & Access");
       await expect(page.getByText("Worktree path")).toBeVisible();
-      await page.getByRole("button", { name: "Terminal", exact: true }).click();
+      if (width === 1440) {
+        await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+        await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        await expect(page).not.toHaveURL(/terminal=/);
+        await page.getByRole("button", { name: "Open pane fullscreen" }).click();
+      } else {
+        await page.getByRole("button", { name: "Terminal", exact: true }).click();
+      }
       await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
-      await page.getByRole("button", { name: /close terminal/i }).click();
+      await page.getByRole("button", { name: "Close terminal", exact: true }).click();
       await expect(page).not.toHaveURL(/terminal=/);
     });
   }
 
-  test("Terminal button visible when session is attachable", async ({ page }) => {
+  test("the Terminal tab opens an attachable session inline", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-1" });
     await mockSessionDetail(page, session);
+    await mockTerminalWebSocket(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByRole("button", { name: /^terminal$/i })).toBeVisible();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+    await expect(terminal.getByTestId("direct-terminal-surface")).toHaveAttribute(
+      "data-ws-status",
+      "connected",
+    );
+    await expect(terminal.getByTestId("direct-terminal-header")).toHaveCount(0);
   });
 
-  test("Pause button visible when session is running", async ({ page }) => {
+  test("Pause action visible when session is running", async ({ page }) => {
     const session = makeWorkingSession({
       id: "detail-s2-2",
       status: "running",
@@ -1333,7 +1609,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(await secondaryAction(page, /^pause$/i)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   });
 
   test("completed task retains artifacts and messaging until Close Session", async ({ page }) => {
@@ -1357,12 +1633,13 @@ test.describe("S2: Actions bar", () => {
     await mockSessionConversation(page, session.id, "waiting");
     await page.goto(`/sessions/${session.id}`);
     await expect(page.locator("header").getByText("completed", { exact: true })).toBeVisible();
-    await expect(page.getByText("proof.zip", { exact: true })).toBeVisible();
     await expect(page.getByPlaceholder("Message...")).toBeEnabled();
-    await expect(await secondaryAction(page, /^close session$/i)).toHaveAttribute(
+    await expect(page.getByRole("button", { name: "Close Session" })).toHaveAttribute(
       "title",
       "Stop the agent and services, delete artifacts, remove the worktree",
     );
+    await showArtifacts(page);
+    await expect(page.getByText("proof.zip", { exact: true })).toBeVisible();
     session.status = "completed";
     session.state = "stopped";
     session.runtimeAlive = false;
@@ -1371,23 +1648,25 @@ test.describe("S2: Actions bar", () => {
     await expect(page.getByRole("button", { name: /^reopen$/i })).toBeVisible();
   });
 
-  test("Close Session button visible when session is closable", async ({ page }) => {
+  test("Close Session action visible when session is closable", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-3" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(await secondaryAction(page, /^close session$/i)).toBeVisible();
+    const actions = await openSessionActions(page);
+    await expect(actions.getByRole("menuitem", { name: "Close Session" })).toBeVisible();
   });
 
-  test("Kill button visible when session not completed/killed", async ({ page }) => {
+  test("Kill action visible for a live session", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-4" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(await secondaryAction(page, /^kill$/i)).toBeVisible();
+    const actions = await openSessionActions(page);
+    await expect(actions.getByRole("menuitem", { name: "Kill", exact: true })).toBeVisible();
   });
 
-  test("Kill button click shows confirm dialog", async ({ page }) => {
+  test("Kill action shows confirm dialog", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-5" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
@@ -1398,7 +1677,7 @@ test.describe("S2: Actions bar", () => {
       void dialog.dismiss();
     });
 
-    await (await secondaryAction(page, /^kill$/i)).click();
+    await clickSessionAction(page, "Kill");
     expect(dialogShown).toBe(true);
   });
 
@@ -1410,6 +1689,7 @@ test.describe("S2: Actions bar", () => {
       });
       await mockSessionDetail(page, session);
       await mockSessionConversation(page, session.id, "waiting");
+      await mockTerminalWebSocket(page);
       let settle!: () => void;
       const pending = new Promise<void>((resolve) => {
         settle = resolve;
@@ -1434,29 +1714,33 @@ test.describe("S2: Actions bar", () => {
         await route.fulfill({ json: session });
       });
       await page.goto(`/sessions/${session.id}`);
+      const status = sessionStatus(page);
       await page.getByRole("button", { name: new RegExp(`^${action}$`, "i") }).click();
-      await expect(page.getByText("starting", { exact: true })).toBeVisible();
-      await expect(page.getByText("working", { exact: true })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "More session actions" })).toBeDisabled();
+      await expect(status).toContainText("starting");
+      await expect(status).not.toContainText("working");
+      await expectTerminalAvailability(page, false);
+      await expect(page.getByRole("button", { name: "Agent actions" })).toBeDisabled();
       await expect(page.getByRole("button", { name: /^send now/i })).toHaveCount(0);
       await expect(page.getByPlaceholder(/^Message\.\.\./)).toHaveCount(0);
       await page.reload();
-      await expect(page.getByText("starting", { exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "More session actions" })).toBeDisabled();
-      settle();
-      await expect(page.getByText("starting", { exact: true })).toHaveCount(0);
+      await expect(status).toContainText("starting");
+      const actions = await openSessionActions(page);
       await expect(
-        page.getByText(action === "restore" ? "waiting" : "error", { exact: true }),
-      ).toBeVisible();
+        actions.getByRole("menuitem", { name: "Handoff to another agent" }),
+      ).toBeDisabled();
+      await expect(actions.getByRole("menuitem", { name: "Logs" })).toBeEnabled();
+      await page.keyboard.press("Escape");
+      settle();
+      await expect(status).toContainText(action === "restore" ? "waiting" : "error");
+      await expect(status).not.toContainText("starting");
       if (action === "restore") {
-        await expect(page.getByRole("button", { name: /^terminal$/i })).toBeEnabled();
-        await expect(await secondaryAction(page, /^pause$/i)).toBeEnabled();
+        await expectTerminalAvailability(page, true);
+        await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeEnabled();
         await page.getByPlaceholder(/^Message\.\.\./).fill("Ready");
         await expect(page.getByRole("button", { name: /^send now/i })).toBeEnabled();
       } else {
         await expect(page.getByRole("button", { name: /^restore$/i })).toBeEnabled();
-        await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
+        await expectTerminalAvailability(page, false);
       }
     });
   }
@@ -1763,7 +2047,7 @@ test.describe("S2: Actions bar", () => {
       });
 
       await page.goto(`/sessions/${session.id}`);
-      await (await secondaryAction(page, /^kill$/i)).click();
+      await clickSessionAction(page, "Kill");
 
       await expect(page.getByRole("dialog", { name: "Open Pull Request" })).toBeVisible();
       await page
@@ -1845,7 +2129,7 @@ test.describe("S2: Actions bar", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^close session$/i)).click();
+    await clickSessionAction(page, "Close Session");
 
     const dialog = page.getByRole("dialog", { name: "GitHub PR Check Unavailable" });
     await expect(dialog).toBeVisible();
@@ -1885,7 +2169,7 @@ test.describe("S2: Actions bar", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^close session$/i)).click();
+    await clickSessionAction(page, "Close Session");
 
     const dialog = page.getByRole("dialog", { name: "GitHub PR Check Unavailable" });
     await expect(dialog).toBeVisible();
@@ -1913,7 +2197,7 @@ test.describe("S2: Actions bar", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^close session$/i)).click();
+    await clickSessionAction(page, "Close Session");
 
     const dialog = page.getByRole("dialog", { name: "GitHub PR Check Unavailable" });
     await expect(dialog).toBeVisible();
@@ -1980,7 +2264,7 @@ test.describe("S2: Actions bar", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^close session$/i)).click();
+    await clickSessionAction(page, "Close Session");
 
     const dialog = page.getByRole("dialog", { name: "GitHub PR Check Unavailable" });
     await expect(dialog).toBeVisible();
@@ -1994,14 +2278,15 @@ test.describe("S2: Actions bar", () => {
     expect(completeBodies[1].operationId).not.toBe(completeBodies[0].operationId);
   });
 
-  test("no Terminal button when session status is completed", async ({ page }) => {
+  test("the Terminal tab shows an unavailable session when completed", async ({ page }) => {
     const session = makeCompletedSession({ id: "detail-s2-6" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    // canAttach = runtimeAlive && !isTerminalSession && tmuxSession
-    // completed → isTerminalSession = true → no terminal button
-    await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+    await expect(terminal).toContainText("Terminal unavailable");
+    await expect(terminal.getByTestId("direct-terminal-surface")).toHaveCount(0);
   });
 
   test("Edit & Respawn accepts pasted images and forwards startup image selections", async ({
@@ -2041,7 +2326,7 @@ test.describe("S2: Actions bar", () => {
     await mockSpawnDefaults(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /edit & respawn/i }).click();
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     const respawnDialog = page.getByRole("dialog", { name: "Edit & Respawn" });
     await expect(respawnDialog.getByRole("button", { name: "Respawn model" })).toContainText(
       "Opus",
@@ -2083,7 +2368,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /edit & respawn/i }).click();
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     const textarea = page.getByPlaceholder("Initial message...");
     await expect(textarea).toHaveValue("Retry with screenshot");
     await page.getByRole("button", { name: "Clear respawn prompt" }).click();
@@ -2102,7 +2387,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /edit & respawn/i }).click();
+    await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
     await expect(page.getByRole("button", { name: "Slash" })).toBeVisible();
     await expect(page.getByRole("button", { name: "History" })).toBeVisible();
     await expect(page.getByRole("button", { name: /^respawn$/i })).toContainText("⌘ + ⏎");
@@ -2115,9 +2400,9 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await (await secondaryAction(page, /^desk agent$/i)).click();
+    await clickSessionAction(page, "Add agent to desk");
     const deskModal = page
-      .getByRole("heading", { name: "Desk agent" })
+      .getByRole("heading", { name: "Spawn agent" })
       .locator("xpath=ancestor::div[contains(@class,'shadow')][1]");
     await expect(deskModal.getByRole("button", { name: "Slash" })).toBeVisible();
     await expect(deskModal.getByRole("button", { name: "History" })).toBeVisible();
@@ -2152,7 +2437,7 @@ test.describe("S2: Actions bar", () => {
     });
     await page.goto(`/sessions/${session.id}`);
 
-    await (await secondaryAction(page, /^handoff$/i)).click();
+    await clickSessionAction(page, "Handoff to another agent");
     const handoffAgent = page.getByRole("combobox", { name: "Handoff agent" });
     await expect(handoffAgent).toHaveValue("claude");
     // Handing off to a different agent (default) never carries the source
@@ -2171,6 +2456,63 @@ test.describe("S2: Actions bar", () => {
       model: "composer-2.5",
       notes: "Continue from codex",
     });
+  });
+
+  test("desktop Handoff Cancel returns focus after one held refusal", async ({ page }) => {
+    await page.setViewportSize({ width: 744, height: 1000 });
+    let calls = 0;
+    let body: Record<string, unknown> | null = null;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const session = makeWorkingSession({ id: "detail-handoff-return-focus", agent: "codex" });
+    await mockSessionDetail(page, session);
+    await mockAgentModels(page, { claude: [{ id: "fixture-target", label: "Fixture target" }] });
+    await mockSpawnDefaults(page);
+    await page.route(`**/api/sessions/${session.id}/handoff`, async (route) => {
+      calls += 1;
+      body = route.request().postDataJSON() as Record<string, unknown>;
+      await held;
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Fixture handoff refusal" }),
+      });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    const origin = page.getByRole("button", { name: "Agent actions", exact: true });
+    await origin.focus();
+    await origin.press("ArrowDown");
+    await page
+      .getByRole("menuitem", { name: "Handoff to another agent", exact: true })
+      .press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Handoff", exact: true });
+    const agent = dialog.getByRole("combobox", { name: "Handoff agent" });
+    await expect(agent).toHaveValue("claude");
+    await expect(dialog.getByRole("button", { name: "Handoff model" })).toHaveText(
+      /Fixture target/,
+    );
+    const notes = dialog.getByRole("textbox", { name: "Handoff notes" });
+    await notes.fill("Retain handoff notes");
+    await dialog.getByRole("button", { name: /^handoff$/i }).click();
+    await expect.poll(() => calls).toBe(1);
+    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+    release();
+    await expect(page.getByText("Fixture handoff refusal")).toBeVisible();
+    await expect(notes).toHaveValue("Retain handoff notes");
+    await expect(agent).toHaveValue("claude");
+    expect(body).toMatchObject({
+      agent: "claude",
+      model: "fixture-target",
+      notes: "Retain handoff notes",
+    });
+    await expect(origin).not.toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
+    await expect(origin).toHaveAttribute("aria-expanded", "false");
+    expect(calls).toBe(1);
   });
 
   test("Desk agent modal sends fixed session context with model, branch, plan, and steps", async ({
@@ -2200,8 +2542,8 @@ test.describe("S2: Actions bar", () => {
     await mockSpawnDefaults(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await (await secondaryAction(page, /^desk agent$/i)).click();
-    const deskDialog = page.getByRole("dialog", { name: "Desk agent" });
+    await clickSessionAction(page, "Add agent to desk");
+    const deskDialog = page.getByRole("dialog", { name: "Spawn agent" });
     await expect(deskDialog.getByRole("combobox", { name: "Spawn project" })).toHaveCount(0);
     await expect(deskDialog.getByRole("combobox", { name: "workspace mode" })).toHaveCount(0);
     await expect(deskDialog.getByRole("combobox", { name: "Desk spawn agent" })).toBeVisible();
@@ -2242,7 +2584,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await (await secondaryAction(page, /^desk agent$/i)).click();
+    await clickSessionAction(page, "Add agent to desk");
     const textarea = page.getByRole("textbox", { name: "Desk agent prompt" });
     await textarea.fill("Prompt to clear");
     await page.getByRole("button", { name: "Clear desk agent prompt" }).click();
@@ -2271,8 +2613,8 @@ test.describe("S2: Actions bar", () => {
     await mockSpawnDefaults(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await (await secondaryAction(page, /^desk agent$/i)).click();
-    const deskDialog = page.getByRole("dialog", { name: "Desk agent" });
+    await clickSessionAction(page, "Add agent to desk");
+    const deskDialog = page.getByRole("dialog", { name: "Spawn agent" });
     await expect(deskDialog.getByRole("button", { name: "Desk spawn model" })).toContainText(
       "Opus",
     );
@@ -2293,7 +2635,7 @@ test.describe("S2: Actions bar", () => {
     await expect(spawnSubmit).toBeEnabled();
     await spawnSubmit.click();
 
-    await expect(page.getByRole("heading", { name: /desk agent/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /spawn agent/i })).toBeVisible();
     await expect(textarea).toHaveValue("");
     await expect(page.locator('img[alt="desk.png"]')).toBeVisible();
     expect(spawnBody).toMatchObject({
@@ -2329,8 +2671,8 @@ test.describe("S2: Actions bar", () => {
     await mockSpawnDefaults(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await (await secondaryAction(page, /^desk agent$/i)).click();
-    const deskDialog = page.getByRole("dialog", { name: "Desk agent" });
+    await clickSessionAction(page, "Add agent to desk");
+    const deskDialog = page.getByRole("dialog", { name: "Spawn agent" });
     await expect(deskDialog.getByRole("button", { name: "Desk spawn model" })).toContainText(
       "Opus",
     );
@@ -2342,6 +2684,55 @@ test.describe("S2: Actions bar", () => {
     await expect.poll(() => spawnCalls).toBe(1);
     releaseSpawn?.();
     await expect(page).toHaveURL(/\/sessions\/detail-s2-desk-single-next/);
+  });
+
+  test("desktop Spawn Cancel returns focus after one held quota refusal", async ({ page }) => {
+    await page.setViewportSize({ width: 744, height: 1000 });
+    let spawnCalls = 0;
+    let releaseSpawn!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseSpawn = resolve;
+    });
+    const session = makeWorkingSession({ id: "detail-desk-return-focus" });
+    await mockSessionDetail(page, session);
+    await mockAgentModels(page, { claude: [{ id: "opus", label: "Opus" }] });
+    await mockSpawnDefaults(page);
+    await page.route("**/api/spawn", async (route) => {
+      spawnCalls += 1;
+      await held;
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: "account_cooldown",
+          provider: "claude",
+          error: "Fixture cooldown",
+          cooldownUntil: null,
+        }),
+      });
+    });
+    await page.goto(`/sessions/${session.id}`);
+    const origin = page.getByRole("button", { name: "Desk actions", exact: true });
+    await origin.focus();
+    await origin.press("ArrowDown");
+    await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Spawn agent" });
+    const prompt = dialog.getByRole("textbox", { name: "Desk agent prompt" });
+    await prompt.fill("Retain fixture draft");
+    const submit = dialog.getByRole("button", { name: /^spawn$/i });
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect.poll(() => spawnCalls).toBe(1);
+    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+    releaseSpawn();
+    await expect(dialog.getByRole("button", { name: "Create anyway" })).toBeVisible();
+    await expect(prompt).toHaveValue("Retain fixture draft");
+    await expect(origin).not.toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(origin).toBeFocused();
+    await expect(origin).toHaveAttribute("aria-expanded", "false");
+    expect(spawnCalls).toBe(1);
   });
 
   test("link workspace access entries are visible when configured", async ({ page }) => {
@@ -2393,7 +2784,7 @@ test.describe("S2a: Logs modal", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
     const dialog = page.getByRole("dialog", { name: `Logs ${session.id}` });
     await expect(dialog.getByText("No Spur log entries yet.")).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("logs-loading.png") });
@@ -2446,7 +2837,7 @@ test.describe("S2a: Logs modal", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
     const dialog = page.getByRole("dialog", { name: `Logs ${session.id}` });
     await expect(dialog.getByRole("alert")).toContainText("Logs unavailable · HTTP 502");
     await expect(dialog.getByRole("alert")).toContainText(
@@ -2488,12 +2879,12 @@ test.describe("S2a: Logs modal", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
     const dialog = page.getByRole("dialog", { name: `Logs ${session.id}` });
     await expect(dialog.getByText("OLD_LOG_ROW")).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("logs-rows.png") });
     await dialog.getByRole("button", { name: "Close logs" }).click();
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
     await expect(dialog.getByRole("alert")).toContainText("No retained pane for runtime api");
     await expect(dialog.getByText("OLD_LOG_ROW")).toHaveCount(0);
   });
@@ -2544,7 +2935,7 @@ test.describe("S2a: Logs modal", () => {
     ]);
 
     await page.goto(`/sessions/${session.id}`);
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
 
     await expect(page.getByRole("dialog", { name: `Logs ${session.id}` })).toBeVisible();
     await expect(
@@ -2607,8 +2998,9 @@ test.describe("S2a: Logs modal", () => {
     ]);
 
     await page.goto(`/sessions/${session.id}`);
+    await showArtifacts(page);
     await page.getByRole("button", { name: "System (1)" }).click();
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
 
     await expect(page.getByRole("dialog", { name: `Logs ${session.id}` })).toBeVisible();
     await expect(page.getByRole("link", { name: /history snapshot/i })).toHaveAttribute(
@@ -2664,8 +3056,9 @@ test.describe("S2a: Logs modal", () => {
     ]);
 
     await page.goto(`/sessions/${session.id}`);
+    await showArtifacts(page);
     await page.getByRole("button", { name: "Attached (1)" }).click();
-    await (await secondaryAction(page, /^logs$/i)).click();
+    await clickSessionAction(page, "Logs");
 
     await expect(page.getByRole("dialog", { name: `Logs ${session.id}` })).toBeVisible();
     await expect(page.getByRole("link", { name: /history snapshot/i })).toHaveCount(0);
@@ -3335,6 +3728,7 @@ test.describe("S3: Message section", () => {
   });
 
   test("history restores a saved message with its timestamp", async ({ page }) => {
+    await page.setViewportSize({ width: 744, height: 800 });
     await page.addInitScript(() => {
       window.localStorage.setItem(
         "spur:input-history:session-message",
@@ -3343,17 +3737,43 @@ test.describe("S3: Message section", () => {
             value: "Saved follow up",
             savedAt: "2026-04-17T08:15:00.000Z",
           },
+          { value: "Earlier follow up", savedAt: "2026-04-17T07:15:00.000Z" },
+          { value: "Saved review note", savedAt: "2026-04-17T06:15:00.000Z" },
+          { value: "Saved test notes", savedAt: "2026-04-17T05:15:00.000Z" },
+          { value: "First saved prompt", savedAt: "2026-04-17T04:15:00.000Z" },
         ]),
       );
     });
-    const session = makeWorkingSession({ id: "detail-s3-history-1", runtimeAlive: true });
+    const session = makeWorkingSession({ id: "detail-s3-history-1", state: "waiting" });
     await mockSessionDetail(page, session);
+    await mockSessionConversation(page, session.id, "waiting");
+    let sendCalls = 0;
+    await page.route(`**/api/sessions/${session.id}/send`, (route) => {
+      sendCalls += 1;
+      return route.fulfill({ json: { ok: true } });
+    });
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /^history$/i }).click();
-    await expect(page.getByText("2026-04-17 08:15 UTC")).toBeVisible();
-    await page.getByRole("button", { name: /saved follow up/i }).click();
-    await expect(page.getByRole("textbox")).toHaveValue("Saved follow up");
+    const chat = page.getByRole("tabpanel", { name: "Chat", exact: true });
+    const draft = chat.getByRole("textbox");
+    await expect(draft).toHaveValue("");
+    await expect(chat.getByTestId("conversation-scroll")).toHaveCount(0);
+    await chat.getByRole("button", { name: "History", exact: true }).click();
+    const history = chat.getByRole("dialog", { name: "Input history", exact: true });
+    const newest = history.getByRole("button", { name: /saved follow up/i });
+    await expect(newest.getByText("2026-04-17 08:15 UTC")).toBeVisible();
+    await expect
+      .poll(() =>
+        newest.evaluate((entry) => {
+          const { x, y, width, height } = entry.getBoundingClientRect();
+          return entry.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        }),
+      )
+      .toBe(true);
+    await newest.click();
+    await expect(draft).toHaveValue("Saved follow up");
+    await expect(history).toHaveCount(0);
+    expect(sendCalls).toBe(0);
   });
 
   test("failed voice transcription keeps playback and retry controls", async ({ page }) => {
@@ -3700,7 +4120,8 @@ test.describe("S4: Links section", () => {
     await expect(page.locator(`a[href="${trackerUrl}"]`)).toHaveCount(1);
     await expect(page.getByRole("link", { name: "docs" })).toBeVisible();
     await expect(page.getByRole("link", { name: "github pr" })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "gitlab mr" })).toHaveCount(0);
+    const links = page.getByRole("heading", { name: "Links", exact: true }).locator("..");
+    await expect(links.locator(`a[href="${gitlabUrl}"]`)).toBeVisible();
   });
 
   test("links open in new tab", async ({ page }) => {
@@ -3783,7 +4204,7 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("Artifacts")).toBeVisible();
+    await showArtifacts(page);
     await expect(page.getByAltText("screenshot.png")).toBeVisible();
     await expect(page.getByLabel("capture.webm preview")).toBeVisible();
     await expect(page.getByText("trace.log")).toBeVisible();
@@ -3869,7 +4290,7 @@ test.describe("S4b: Artifacts section", () => {
     );
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("Artifacts")).toBeVisible();
+    await showArtifacts(page);
     // The card renders the full relative path, not just the basename.
     await expect(page.getByText("design/design-spec.md")).toBeVisible();
     const downloadLink = page.getByRole("link", { name: "Download design/design-spec.md" });
@@ -3907,7 +4328,6 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("Artifacts")).toBeVisible();
     await page
       .getByRole("tablist", { name: "Artifact view" })
       .getByRole("button", { name: "List" })
@@ -3949,6 +4369,7 @@ test.describe("S4b: Artifacts section", () => {
     await page.goto(`/sessions/${session.id}`);
 
     const format = page.getByRole("tablist", { name: "Artifact format" });
+    await showArtifacts(page);
     await format.getByRole("button", { name: "PNG (1)" }).click();
 
     await expect(page.getByText("notes.txt")).toBeHidden();
@@ -4080,7 +4501,7 @@ test.describe("S4b: Artifacts section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByText("Artifacts")).toBeVisible();
+    await showArtifacts(page);
 
     for (const name of names) {
       await assertVisualCharOrder(page.locator(`[title="${name}"]`).first(), name);
@@ -4107,7 +4528,8 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByRole("heading", { name: "Artifacts" })).toBeVisible();
+    await showArtifacts(page);
+    await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
     await expect(page.getByText(/nested artifacts were truncated/i)).toBeVisible();
     // The banner never names a specific count: truncation can fire on the entry budget
     // with zero nested rows emitted, so a stated count would be false in that case.
@@ -4133,7 +4555,7 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("Artifacts")).toBeVisible();
+    await showArtifacts(page);
     await page.getByRole("button", { name: "Preview shot.png" }).click({ force: true });
     const dialog = page.getByRole("dialog", { name: "Artifact preview shot.png" });
     await expect(dialog).toBeVisible();
@@ -4184,7 +4606,7 @@ test.describe("S4b: Artifacts section", () => {
     });
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("Artifacts")).toBeVisible();
+    await showArtifacts(page);
     await page.getByRole("button", { name: "Preview long.txt" }).click({ force: true });
     const dialog = page.getByRole("dialog", { name: "Artifact preview long.txt" });
     await expect(dialog).toBeVisible();
@@ -4232,7 +4654,7 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("Artifacts")).toBeVisible();
+    await showArtifacts(page);
     await page.getByRole("button", { name: "Preview huge-one.txt" }).click({ force: true });
     const dialog = page.getByRole("dialog", { name: "Artifact preview huge-one.txt" });
     await expect(dialog).toBeVisible();
@@ -4284,7 +4706,7 @@ test.describe("S4b: Artifacts section", () => {
         },
       );
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview long.txt" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview long.txt" });
@@ -4346,7 +4768,7 @@ test.describe("S4b: Artifacts section", () => {
         });
       });
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview pinch.png" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview pinch.png" });
@@ -4400,7 +4822,7 @@ test.describe("S4b: Artifacts section", () => {
     try {
       await mockSessionDetail(page, session);
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview first.png" }).click({ force: true });
 
       const firstDialog = page.getByRole("dialog", { name: "Artifact preview first.png" });
@@ -4519,7 +4941,7 @@ test.describe("S4b: Artifacts section", () => {
       );
 
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview wrapped.txt" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview wrapped.txt" });
@@ -4586,7 +5008,7 @@ test.describe("S4b: Artifacts section", () => {
         });
       }
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview portrait.svg" }).click({ force: true });
 
       const firstDialog = page.getByRole("dialog", { name: "Artifact preview portrait.svg" });
@@ -4708,7 +5130,7 @@ test.describe("S4b: Artifacts section", () => {
         });
       });
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await page.getByRole("button", { name: "Preview notes-12.txt" }).click({ force: true });
 
       const dialog = page.getByRole("dialog", { name: "Artifact preview notes-12.txt" });
@@ -4765,7 +5187,7 @@ test.describe("S4b: Artifacts section", () => {
     try {
       await mockSessionDetail(page, session);
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("Artifacts")).toBeVisible();
+      await expect(page.getByRole("heading", { name: /^Artifacts/ })).toBeVisible();
       await expect(page.locator("main")).toHaveCSS("padding-left", "8px");
 
       const first = await page.getByLabel(/artifact one\.png$/).boundingBox();
@@ -4780,12 +5202,24 @@ test.describe("S4b: Artifacts section", () => {
     }
   });
 
-  test("desktop session page keeps 24px side padding", async ({ page }) => {
+  test("desktop session workspace keeps 24px gutters beside the full-width status strip", async ({
+    page,
+  }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const session = makeWorkingSession({ id: "detail-s4b-desktop-padding" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.locator("main")).toHaveCSS("padding-left", "24px");
+    const workspace = page.locator("[data-session-workspace]");
+    const strip = page.locator("[data-session-strip]");
+    await expect(workspace).toBeVisible();
+    await expect(strip).toBeVisible();
+    const gutters = (target: Locator) =>
+      target.evaluate((element) => {
+        const { left, right } = element.getBoundingClientRect();
+        return { left, right: document.documentElement.clientWidth - right };
+      });
+    expect(await gutters(workspace)).toEqual({ left: 24, right: 24 });
+    expect(await gutters(strip)).toEqual({ left: 0, right: 0 });
   });
 
   test("shows agent artifacts by default and reveals system artifacts only after toggle", async ({
@@ -4819,6 +5253,7 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await showArtifacts(page);
     await expect(page.getByRole("button", { name: "Agent (1)" })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -4862,6 +5297,7 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await showArtifacts(page);
     await expect(page.getByText("agent-output.txt")).toBeVisible();
     await expect(page.getByText("later-upload.png")).toHaveCount(0);
 
@@ -4922,10 +5358,12 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, secondSession);
 
     await page.goto(`/sessions/${firstSession.id}`);
+    await showArtifacts(page);
     await page.getByRole("button", { name: "System (1)" }).click();
     await expect(page.getByText("agent-history-first.jsonl")).toBeVisible();
 
     await page.goto(`/sessions/${secondSession.id}`);
+    await showArtifacts(page);
 
     await expect(page.getByText("agent-second.txt")).toBeVisible();
     await expect(page.getByText("agent-history-first.jsonl")).toHaveCount(0);
@@ -4963,6 +5401,7 @@ test.describe("S4b: Artifacts section", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
+    await showArtifacts(page);
     await expect(page.getByAltText("shot.png")).toBeVisible();
     await expect(page.getByRole("table")).toHaveCount(0);
 
@@ -4974,6 +5413,7 @@ test.describe("S4b: Artifacts section", () => {
     await expect(page.getByRole("columnheader", { name: "Updated" })).toBeVisible();
 
     await page.reload();
+    await showArtifacts(page);
     await expect(page.getByRole("table")).toBeVisible();
   });
 
@@ -5063,6 +5503,7 @@ test.describe("S4b: Artifacts section", () => {
     const zeroSession = makeWorkingSession({
       id: "detail-s4b-zero-artifacts",
       artifacts: [],
+      slots: { title: "No artifacts", links: [] },
     });
     await mockSessionDetail(page, fewSession);
     await mockSessionDetail(page, zeroSession);
@@ -5079,6 +5520,7 @@ test.describe("S4b: Artifacts section", () => {
     expect(geometry.clientHeight).toBeLessThan(640 * 0.55);
 
     await page.goto(`/sessions/${zeroSession.id}`);
+    await expect(page.getByRole("heading", { name: "No artifacts", exact: true })).toBeVisible();
     await expect(page.locator("[data-artifact-collection]")).toHaveCount(0);
   });
 
@@ -5123,60 +5565,62 @@ test.describe("S4b: Artifacts section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByRole("table")).toBeVisible();
+    const table = page.getByRole("table");
+    await showArtifacts(page);
+    await expect(table).toBeVisible();
 
     const rowName = (index: number) =>
-      page
-        .locator("tbody tr td")
-        .nth(index * 5)
-        .innerText();
+      table.locator("tbody").getByRole("row").nth(index).getByRole("cell").first().innerText();
+    const sortBy = (name: string) =>
+      table.getByRole("columnheader", { name, exact: true }).getByRole("button").click();
 
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Name" }).click();
+    await sortBy("Name");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "beta.txt", "gamma.png"]);
 
-    await page.getByRole("button", { name: "Name" }).click();
+    await sortBy("Name");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["gamma.png", "beta.txt", "alpha.txt"]);
 
-    await page.getByRole("button", { name: "Size" }).click();
+    await sortBy("Size");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["beta.txt", "gamma.png", "alpha.txt"]);
 
-    await page.getByRole("button", { name: "Size" }).click();
+    await sortBy("Size");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Type" }).click();
+    await sortBy("Type");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Type" }).click();
+    await sortBy("Type");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["beta.txt", "gamma.png", "alpha.txt"]);
 
-    await page.getByRole("button", { name: "Updated" }).click();
+    await sortBy("Updated");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
 
-    await page.getByRole("button", { name: "Updated" }).click();
+    await sortBy("Updated");
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["beta.txt", "gamma.png", "alpha.txt"]);
 
     await page.reload();
-    await expect(page.getByRole("table")).toBeVisible();
+    await showArtifacts(page);
+    await expect(table).toBeVisible();
     await expect
       .poll(async () => [await rowName(0), await rowName(1), await rowName(2)])
       .toEqual(["alpha.txt", "gamma.png", "beta.txt"]);
@@ -5203,6 +5647,7 @@ test.describe("S4b: Artifacts section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await showArtifacts(page);
     await expect(page.getByRole("table")).toBeVisible();
 
     await page.getByRole("button", { name: "Preview shot.png" }).click();
@@ -5579,7 +6024,8 @@ test.describe("S5: Runtime sidebar", () => {
         });
       };
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("BUDGET LIMITED", { exact: true })).toBeVisible();
+      const status = sessionStatus(page);
+      await expect(status).toContainText("BUDGET LIMITED");
       await expect(page.getByText("Not accepting input. Token budget limit hit.")).toBeVisible();
       await capture("limited");
       const pendingRead = page.waitForResponse(async (response) => {
@@ -5600,10 +6046,10 @@ test.describe("S5: Runtime sidebar", () => {
       expect(pendingSession.lifecycle).toEqual(
         lifecycleReceipt(restoreBodies[0].operationId, session.id, "restore", "pending", 1),
       );
-      await expect(page.getByText(/^starting$/i)).toBeVisible();
-      await expect(page.getByText(/^working$/i)).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "More session actions" })).toBeDisabled();
-      for (const name of ["Continue anyway", "Restore", "Close Session"]) {
+      await expect(status).toContainText("starting");
+      await expect(status).not.toContainText("working");
+      await expect(page.getByRole("button", { name: "Agent actions" })).toBeDisabled();
+      for (const name of ["Continue anyway", "Restore"]) {
         await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
       }
       await expect(page.getByText("Not accepting input. Token budget limit hit.")).toBeVisible();
@@ -5633,8 +6079,8 @@ test.describe("S5: Runtime sidebar", () => {
       await page.getByRole("button", { name: "Continue anyway" }).click();
       await expect.poll(() => Boolean(release)).toBe(true);
       release?.();
-      await expect(page.getByText(/^starting$/i)).toHaveCount(0);
-      await expect(page.getByText(/^working$/i)).toBeVisible();
+      await expect(status).toHaveText("working");
+      await expect(status).not.toContainText("starting");
       await revealDetails(page, "Runtime & Access");
       await expect(page.getByText("100 / 100")).toBeVisible();
       await expect(page.getByPlaceholder("Message...")).toBeEnabled();
@@ -5758,7 +6204,7 @@ test.describe("S5: Runtime sidebar", () => {
         await route.fulfill({ status: 200, json: session });
       });
       await page.goto(`/sessions/${session.id}`);
-      await expect(page.getByText("BUDGET LIMITED", { exact: true })).toBeVisible();
+      await expect(sessionStatus(page)).toContainText("BUDGET LIMITED");
       await expect(page.getByRole("button", { name: "Continue anyway" })).toHaveCount(0);
       const artifacts = process.env.SPUR_SESSION_ARTIFACTS_DIR;
       if (artifacts) {
@@ -5819,20 +6265,379 @@ test.describe("S5: Runtime sidebar", () => {
   });
 });
 
+for (const touch of [false, true]) {
+  test.describe(`Desktop session target and focus contract (${touch ? "coarse" : "fine"})`, () => {
+    test.use({ viewport: { width: 744, height: 1000 }, hasTouch: touch });
+
+    for (const theme of ["dark", "light"] as const) {
+      test(`keeps the selected focus accent and independent hit regions in ${theme}`, async ({
+        page,
+      }) => {
+        await page.emulateMedia({ colorScheme: theme });
+        const session = makeWorkingSession({
+          id: `detail-target-${touch ? "touch" : "mouse"}-${theme}`,
+          scheduledWake: {
+            dueAt: new Date(Date.now() + 60_000).toISOString(),
+            message: "Review fixture",
+          },
+        });
+        await mockSessionDetail(page, session);
+        await page.goto(`/sessions/${session.id}`);
+        expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(touch);
+
+        await page.getByRole("tab", { name: "Chat", exact: true }).press("ArrowRight");
+        const selected = page.getByRole("tab", { name: /^Widgets/ });
+        await expect(selected).toBeFocused();
+        await expect(selected).toHaveAttribute("aria-selected", "true");
+        const accent = await selected.evaluate((element) => {
+          const probe = document.createElement("span");
+          probe.style.color = "var(--color-accent)";
+          element.appendChild(probe);
+          const color = getComputedStyle(probe).color;
+          probe.remove();
+          return color;
+        });
+        await expect(selected).toHaveCSS("outline-color", accent);
+        await expect(selected).toHaveCSS("outline-style", "solid");
+        await expect(selected).toHaveCSS("outline-width", "1px");
+
+        const expectHitRegion = async (target: Locator) => {
+          await expect(target).toBeVisible();
+          expect(
+            await target.evaluate(
+              (element, minimum) => {
+                const box = element.getBoundingClientRect();
+                const radius = minimum / 2 - 0.5;
+                return [-radius, 0, radius].every((x) =>
+                  [-radius, 0, radius].every(
+                    (y) =>
+                      document
+                        .elementFromPoint(box.x + box.width / 2 + x, box.y + box.height / 2 + y)
+                        ?.closest("button") === element,
+                  ),
+                );
+              },
+              touch ? 40 : 24,
+            ),
+          ).toBe(true);
+        };
+        const agent = page.getByRole("button", { name: "Agent actions", exact: true });
+        const desk = page.getByRole("button", { name: "Desk actions", exact: true });
+        const colors = await agent.evaluate((element) => {
+          const resolve = (token: string) => {
+            const probe = document.createElement("span");
+            probe.style.color = `var(${token})`;
+            element.appendChild(probe);
+            const color = getComputedStyle(probe).color;
+            probe.remove();
+            return color;
+          };
+          return {
+            working: resolve("--color-status-working"),
+            secondary: resolve("--color-text-secondary"),
+          };
+        });
+        await expect(agent.locator("svg")).toHaveCSS("color", colors.working);
+        const selectedTab = agent.locator("xpath=ancestor::*[@aria-current='page'][1]");
+        await expect(selectedTab.locator("svg").first()).toHaveCSS("color", colors.secondary);
+        await desk.hover();
+        await expect(desk).toHaveCSS("color", accent);
+        await expect(desk).toHaveCSS("border-top-color", accent);
+        for (const target of [
+          agent,
+          desk,
+          page.getByRole("button", { name: "Wake scheduled", exact: true }),
+          ...(await page.getByRole("tab").all()),
+        ]) {
+          await expectHitRegion(target);
+        }
+        const fullscreen = page.getByRole("button", { name: "Open pane fullscreen" });
+        await expectHitRegion(fullscreen);
+
+        for (const target of [agent, desk]) {
+          const box = await target.boundingBox();
+          if (!box) throw new Error("Desktop menu target missing");
+          await page.mouse.click(box.x - (touch ? 8 : 1), box.y + box.height / 2);
+          const name = (await target.getAttribute("aria-label")) ?? "";
+          const menu = page.getByRole("menu", { name });
+          await expect(menu).toBeVisible();
+          await expect
+            .poll(async () => {
+              const bounds = await menu.boundingBox();
+              if (!bounds) return Number.POSITIVE_INFINITY;
+              const anchor =
+                name === "Agent actions"
+                  ? await selectedTab.boundingBox()
+                  : await target.boundingBox();
+              if (!anchor) return Number.POSITIVE_INFINITY;
+              const preferred =
+                name === "Agent actions" ? anchor.x : anchor.x + anchor.width - bounds.width;
+              const expected = Math.min(Math.max(8, preferred), 744 - bounds.width - 8);
+              return Math.abs(bounds.x - expected);
+            })
+            .toBeLessThan(1);
+          await page.keyboard.press("Escape");
+          await expect(target).toBeFocused();
+        }
+        for (const pane of ["Widgets", "Chat", "Artifacts"]) {
+          await page.getByRole("tab", { name: new RegExp(`^${pane}`) }).click();
+          await fullscreen.click();
+          const dialog = page.getByRole("dialog", { name: `${pane.toLowerCase()} ${session.id}` });
+          const close = dialog.getByRole("button", { name: "Exit fullscreen", exact: true });
+          await expectHitRegion(close);
+          await expect(close).toHaveCSS("width", "28px");
+          await expect(close).toHaveCSS("height", "28px");
+          await expect(close).toHaveCSS("border-top-width", "1px");
+          await expect(close.locator("svg")).toHaveCSS("width", "16px");
+          await expect(close.locator("..")).toHaveCSS("padding-bottom", "8px");
+          await close.press("Escape");
+          await expect(fullscreen).toBeFocused();
+        }
+      });
+    }
+  });
+}
+
+test.describe("Desktop Close presentation", () => {
+  test.use({ viewport: { width: 744, height: 1000 } });
+
+  const closeColors = (target: Locator) =>
+    target.evaluate((element) => {
+      const resolve = (token: string) => {
+        const probe = document.createElement("span");
+        probe.style.color = `var(${token})`;
+        element.appendChild(probe);
+        const color = getComputedStyle(probe).color;
+        probe.remove();
+        return color;
+      };
+      return {
+        secondary: resolve("--color-text-secondary"),
+        primary: resolve("--color-text-primary"),
+        ready: resolve("--color-status-ready"),
+        error: resolve("--color-status-error"),
+        working: resolve("--color-status-working"),
+      };
+    });
+
+  for (const theme of ["dark", "light"] as const) {
+    test(`uses primary ink for completed strip Close in ${theme}`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({
+        id: `detail-completed-tone-${theme}`,
+        state: "completed",
+      });
+      await mockSessionDetail(page, session);
+      await mockSessionConversation(page, session.id, "waiting");
+      await page.goto(`/sessions/${session.id}`);
+      const close = page.getByRole("button", { name: "Close Session", exact: true });
+      await expect(close).toBeVisible();
+      const colors = await closeColors(close);
+      await expect(close).toHaveCSS("color", colors.primary);
+      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS(
+        "color",
+        colors.primary,
+      );
+      await expect(close.locator("svg")).toHaveCSS("color", colors.primary);
+      await expect(
+        page.getByRole("button", { name: "Agent actions", exact: true }).locator("svg"),
+      ).toHaveCSS("color", colors.ready);
+    });
+
+    test(`keeps Agent menu Close label secondary and icon ready in ${theme}`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({ id: `detail-menu-close-tone-${theme}` });
+      await mockSessionDetail(page, session);
+      await page.goto(`/sessions/${session.id}`);
+      await page.getByRole("button", { name: "Agent actions", exact: true }).click();
+      const close = page.getByRole("menuitem", { name: "Close Session", exact: true });
+      const colors = await closeColors(close);
+      await expect(close).toHaveCSS("color", colors.secondary);
+      await expect(close.getByText("Close Session", { exact: true })).toHaveCSS(
+        "color",
+        colors.secondary,
+      );
+      await expect(close.locator("svg")).toHaveCSS("color", colors.ready);
+    });
+
+    test(`keeps Agent menu Kill label and filled glyph in error tone in ${theme}`, async ({
+      page,
+    }) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({ id: `detail-menu-kill-tone-${theme}` });
+      await mockSessionDetail(page, session);
+      await page.goto(`/sessions/${session.id}`);
+      const origin = page.getByRole("button", { name: "Agent actions", exact: true });
+      await origin.click();
+      const kill = page.getByRole("menuitem", { name: "Kill", exact: true });
+      const colors = await closeColors(kill);
+      await expect(kill).toHaveCSS("color", colors.error);
+      await expect(kill.getByText("Kill", { exact: true })).toHaveCSS("color", colors.error);
+      await expect(kill.locator("svg")).toHaveCSS("color", colors.error);
+      await expect(kill.locator("svg")).toHaveCSS("fill", colors.error);
+      const close = page.getByRole("menuitem", { name: "Close Session", exact: true });
+      await expect(close).toHaveCSS("color", colors.secondary);
+      await expect(close.locator("svg")).toHaveCSS("color", colors.ready);
+      await expect(
+        page.getByRole("menuitem", { name: "Logs", exact: true }).locator("svg"),
+      ).toHaveCSS("color", colors.secondary);
+      await expect(origin.locator("svg")).toHaveCSS("color", colors.working);
+      await expect(
+        origin.locator("xpath=ancestor::*[@aria-current='page'][1]").locator("svg").first(),
+      ).toHaveCSS("color", colors.secondary);
+    });
+  }
+});
+
+test.describe("Desktop control contrast", () => {
+  test.use({ viewport: { width: 744, height: 1000 } });
+
+  for (const theme of ["light", "dark"] as const) {
+    for (const width of [744, 1440]) {
+      test(`Wake Message edges meet 3:1 at ${width} in ${theme}`, async ({ page }, testInfo) => {
+        await page.setViewportSize({ width, height: 1000 });
+        await page.emulateMedia({ colorScheme: theme });
+        const session = makeWorkingSession({
+          id: `detail-wake-contrast-${width}-${theme}`,
+          intervalWake: {
+            nextDueAt: new Date(Date.now() + 300_000).toISOString(),
+            intervalMs: 300_000,
+            message: "Interval fixture message",
+          },
+          scheduledWake: {
+            dueAt: new Date(Date.now() + 600_000).toISOString(),
+            message: "Scheduled fixture message",
+          },
+        });
+        await mockSessionDetail(page, session);
+        await page.goto(`/sessions/${session.id}`);
+        await page.getByRole("button", { name: "2 wakes configured" }).click();
+        for (const label of ["Interval wake message", "Wake message"]) {
+          const field = page.getByRole("textbox", { name: label, exact: true });
+          await expect(field).toBeEnabled();
+          const sample = await controlContrastSample(field, "edge");
+          expect(sample.state.borderWidth).toBe("1px");
+          expect(sample.state.paddingLeft).toBe("8px");
+          expect(sample.state.paddingTop).toBe("6px");
+          expect(sample.state.box.height).toBeGreaterThanOrEqual(72);
+          expect(sample.pixels.matchingInkPixels).toBe(1);
+          expect(sample.pixels.ratios).toHaveLength(2);
+          for (const ratio of sample.pixels.ratios) expect(ratio).toBeGreaterThanOrEqual(3);
+          await testInfo.attach(`${label}-${width}-${theme}.png`, {
+            body: sample.raster,
+            contentType: "image/png",
+          });
+          await testInfo.attach(`${label}-${width}-${theme}.json`, {
+            body: JSON.stringify({ state: sample.state, pixels: sample.pixels }),
+            contentType: "application/json",
+          });
+        }
+      });
+    }
+
+    test(`Spawn error dismiss meets 4.5:1 on its actual ${theme} ground`, async ({
+      page,
+    }, testInfo) => {
+      await page.emulateMedia({ colorScheme: theme });
+      const session = makeWorkingSession({
+        id: `detail-dismiss-contrast-${theme}`,
+        agent: "claude",
+      });
+      let calls = 0;
+      await mockSessionDetail(page, session);
+      await mockAgentModels(page, { claude: [{ id: "fixture-model", label: "Fixture model" }] });
+      await mockSpawnDefaults(page);
+      await page.route("**/api/spawn", async (route) => {
+        calls += 1;
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({
+            code: "account_cooldown",
+            provider: "claude",
+            error: "Fixture cooldown",
+            cooldownUntil: null,
+          }),
+        });
+      });
+      await page.goto(`/sessions/${session.id}`);
+      await clickSessionAction(page, "Add agent to desk");
+      const dialog = page.getByRole("dialog", { name: "Spawn agent" });
+      const prompt = dialog.getByRole("textbox", { name: "Desk agent prompt" });
+      await prompt.fill("Retain fixture draft");
+      const submit = dialog.getByRole("button", { name: /^spawn$/i });
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      const dismiss = dialog.getByRole("button", { name: "Dismiss spawn error" });
+      await expect(dismiss).toBeEnabled();
+      for (const state of ["idle", "hover", "focus"] as const) {
+        await page.mouse.move(1, 1);
+        if (state === "hover") await dismiss.hover();
+        if (state === "focus") await dismiss.focus();
+        const sample = await controlContrastSample(dismiss, "ink");
+        expect(sample.state.glyphColor).toBe(sample.state.tokenColor);
+        expect(sample.state.box.width).toBe(32);
+        expect(sample.state.box.height).toBe(32);
+        expect(sample.pixels.matchingInkPixels).toBeGreaterThan(0);
+        expect(sample.pixels.ratios[0]).toBeGreaterThanOrEqual(4.5);
+        await testInfo.attach(`spawn-dismiss-${state}-${theme}.png`, {
+          body: sample.raster,
+          contentType: "image/png",
+        });
+        await testInfo.attach(`spawn-dismiss-${state}-${theme}.json`, {
+          body: JSON.stringify({ state: sample.state, pixels: sample.pixels }),
+          contentType: "application/json",
+        });
+      }
+      await expect(prompt).toHaveValue("Retain fixture draft");
+      expect(calls).toBe(1);
+      await dismiss.click();
+      await expect(dialog.getByRole("alert")).toBeHidden();
+      await expect(dialog).toBeVisible();
+      await expect(prompt).toHaveValue("Retain fixture draft");
+      expect(calls).toBe(1);
+    });
+  }
+});
+
 // S6: Terminal modal from detail page
 test.describe("S6: Terminal modal from detail page", () => {
-  test("Terminal button opens terminal modal", async ({ page }) => {
+  test("Terminal tab opens inline without a header, then expands the same terminal", async ({
+    page,
+  }) => {
     const session = makeWorkingSession({ id: "detail-s6-1" });
     await mockSessionDetail(page, session);
 
     await page.goto(`/sessions/${session.id}`);
 
-    const termBtn = page.getByRole("button", { name: /^terminal$/i });
-    await expect(termBtn).toBeVisible();
-    await termBtn.click();
+    const terminalTab = page.getByRole("tab", { name: "Terminal", exact: true });
+    await terminalTab.click();
 
-    // URL should have terminal query param
+    await expect(page).not.toHaveURL(/terminal=/);
+    await expect(terminalTab).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("direct-terminal-surface")).toBeVisible();
+    await expect(page.getByTestId("direct-terminal-header")).toHaveCount(0);
+    await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
+    const dialog = page.getByRole("dialog", { name: `Terminal ${session.id}`, exact: true });
+    const header = dialog.getByTestId("direct-terminal-header");
+    await expect(header).toBeVisible();
+    await expect(header.getByRole("button", { name: "Close terminal", exact: true })).toBeFocused();
+    await expect(dialog.getByRole("button", { name: "Exit fullscreen", exact: true })).toHaveCount(
+      0,
+    );
+
+    await dialog.getByRole("button", { name: "Open arrow controls" }).click();
+    const arrows = dialog.getByRole("menu", { name: "Arrow controls" });
+    await expect(arrows).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(arrows).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(page).not.toHaveURL(/terminal=/);
+    await expect(page.getByRole("button", { name: "Open pane fullscreen" })).toBeFocused();
   });
 
   test("terminal controls inset sideways for safe-area without extra vertical height", async ({
@@ -5908,7 +6713,9 @@ test.describe("S6: Terminal modal from detail page", () => {
     }
   });
 
-  test("desktop terminal modal keeps its border and surface padding", async ({ page }) => {
+  test("desktop fullscreen terminal fills the viewport and keeps its internal gutter", async ({
+    page,
+  }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const session = makeWorkingSession({ id: "detail-s6-desktop" });
     await mockSessionDetail(page, session);
@@ -5917,10 +6724,24 @@ test.describe("S6: Terminal modal from detail page", () => {
 
     const dialog = page.getByRole("dialog", { name: new RegExp(`Terminal ${session.id}`) });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByTestId("direct-terminal-header").locator("..")).toHaveCSS(
-      "border-left-width",
-      "1px",
+    await expect(dialog).toHaveCSS("padding", "0px");
+    const header = dialog.getByTestId("direct-terminal-header");
+    const terminal = header.locator("..");
+    await expect(terminal).toHaveCSS("border-left-width", "1px");
+    await expect
+      .poll(() => terminal.boundingBox())
+      .toEqual({ x: 0, y: 0, width: 1280, height: 800 });
+    await expect(dialog).toHaveCSS(
+      "background-color",
+      await terminal.evaluate((node) => getComputedStyle(node).backgroundColor),
     );
+    const close = dialog.getByRole("button", { name: "Close terminal", exact: true });
+    await expect(close).toHaveCSS("width", "28px");
+    await expect(close).toHaveCSS("height", "28px");
+    await expect(close).toHaveCSS("border-top-width", "1px");
+    await expect(close.locator("svg")).toHaveCSS("width", "16px");
+    await expect(header).toHaveCSS("padding-bottom", "8px");
+    await expect(close).toBeFocused();
     await expect(dialog.getByTestId("direct-terminal-surface")).toHaveCSS("padding-left", "6px");
   });
 
@@ -6061,16 +6882,17 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockSessionDetail(page, session);
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
 
-    // Close the terminal modal via the Close terminal button (aria-label)
-    const closeBtn = page.getByRole("button", { name: /close terminal/i });
+    const closeBtn = page.getByRole("button", { name: "Close terminal", exact: true });
     await expect(closeBtn).toBeVisible({ timeout: 8000 });
     await closeBtn.click();
 
     // URL should no longer contain terminal param
     await expect(page).not.toHaveURL(new RegExp(`terminal=`));
+    await expect(page.getByRole("button", { name: "Open pane fullscreen" })).toBeFocused();
   });
 
   test("opening terminal sets body overflow hidden to block page scroll", async ({ page }) => {
@@ -6078,13 +6900,14 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /^terminal$/i }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=`));
 
     const overflow = await page.evaluate(() => document.body.style.overflow);
     expect(overflow).toBe("hidden");
 
-    await page.getByRole("button", { name: /close terminal/i }).click();
+    await page.getByRole("button", { name: "Close terminal", exact: true }).click();
     const overflowRestored = await page.evaluate(() => document.body.style.overflow);
     expect(overflowRestored).not.toBe("hidden");
   });
@@ -6143,7 +6966,8 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockVoiceTranscribe(page, "stop button transcript");
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
       "data-ws-status",
       "connected",
@@ -6200,8 +7024,8 @@ test.describe("S6: Terminal modal from detail page", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
-    await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await expect(page.getByTestId("direct-terminal-surface")).toHaveAttribute(
       "data-ws-status",
       "connected",
     );
@@ -6264,8 +7088,8 @@ test.describe("S6: Terminal modal from detail page", () => {
       });
 
       await page.goto(`/sessions/${session.id}`);
-      await page.getByRole("button", { name: /^terminal$/i }).click();
-      await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+      await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+      await expect(page.getByTestId("direct-terminal-surface")).toHaveAttribute(
         "data-ws-status",
         "connected",
       );
@@ -6311,8 +7135,8 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockTerminalWebSocket(page);
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
-    await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await expect(page.getByTestId("direct-terminal-surface")).toHaveAttribute(
       "data-ws-status",
       "connected",
     );
@@ -6356,9 +7180,9 @@ test.describe("S7: Display state override", () => {
     await mockSessionConversation(page, session.id, "working");
     await page.goto(`/sessions/${session.id}`);
 
-    const header = page.locator("header").first();
-    await expect(header.getByText("error", { exact: true }).first()).toBeVisible();
-    await expect(header.getByText("working", { exact: true })).toHaveCount(0);
+    const status = sessionStatus(page);
+    await expect(status).toContainText("error");
+    await expect(status).not.toContainText("working");
   });
 
   test("completed session shows closed label, not working", async ({ page }) => {

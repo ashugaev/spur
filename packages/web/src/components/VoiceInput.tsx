@@ -11,6 +11,7 @@ import {
   COMPOSER_TOOL_BUTTON_CLASS,
 } from "@/components/FileAttachmentControls";
 import { INPUT_CLASS } from "@/design/classes";
+import { focusableElements } from "@/hooks/useDialogFocus";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
 import { imageFilesFromDataTransfer, type FileAttachment } from "@/lib/file-attachments";
@@ -336,6 +337,19 @@ export function VoiceConfirmModal({
       aria-modal="true"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-modal-backdrop)] p-4"
       onKeyDown={(event) => {
+        if (event.key === "Tab") {
+          const elements = focusableElements(event.currentTarget);
+          const first = elements[0];
+          const last = elements.at(-1);
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last?.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first?.focus();
+          }
+          return;
+        }
         if (event.key === "Escape") {
           event.preventDefault();
           dismiss();

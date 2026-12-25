@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import { test, expect, makeWorkingSession, mockSessions, type Page } from "./fixtures.js";
 
 // Real-browser proof for interactive snippets: sandbox and CSP, focus and
@@ -280,6 +281,8 @@ async function install(page: Page, rig: Rig): Promise<void> {
 async function open(page: Page, rig: Rig): Promise<void> {
   await install(page, rig);
   await page.goto(`/sessions/${SESSION_ID}`);
+  const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
+  if (!phone) await page.getByRole("tab", { name: /^Widgets/ }).click();
 }
 
 test("host-owned chat voice preserves the draft on denial and explicit Send works in the sandbox", async ({
@@ -349,20 +352,64 @@ for (const touch of [false, true]) {
     const frame = frameOf(page, "Text variants");
     const second = frame.locator("#second textarea");
     await second.scrollIntoViewIfNeeded();
-    const targets = page.locator("[data-voice-target]");
-    const mic = targets.last().getByRole("button", { name: "Start voice recording", exact: true });
+    const targets = page.locator('[data-snippet-panel="candidate-picker"] [data-voice-target]');
+    let previousSample: string | undefined;
+    let match:
+      | {
+          target: string;
+          inputBox: NonNullable<Awaited<ReturnType<typeof second.boundingBox>>>;
+          micBox: NonNullable<Awaited<ReturnType<typeof second.boundingBox>>>;
+        }
+      | undefined;
+    await expect
+      .poll(async () => {
+        const inputBox = await second.boundingBox();
+        const candidates = inputBox
+          ? await targets.evaluateAll((nodes, input) => {
+              return nodes.flatMap((node) => {
+                const target = node.getAttribute("data-voice-target");
+                const button = node.querySelector('button[aria-label="Start voice recording"]');
+                if (!target || !button) return [];
+                const { x, y, width, height } = button.getBoundingClientRect();
+                if (
+                  width <= 0 ||
+                  height <= 0 ||
+                  x <= input.x ||
+                  y <= input.y ||
+                  x + width >= input.x + input.width ||
+                  y + height >= input.y + input.height ||
+                  !button.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+                )
+                  return [];
+                return [{ target, micBox: { x, y, width, height } }];
+              });
+            }, inputBox)
+          : [];
+        const [candidate] = candidates;
+        const sample =
+          candidates.length === 1 && candidate && inputBox ? { ...candidate, inputBox } : undefined;
+        const sampleKey = sample && JSON.stringify(sample);
+        match = sampleKey && sampleKey === previousSample ? sample : undefined;
+        previousSample = sampleKey;
+        return match !== undefined;
+      })
+      .toBe(true);
+    if (!match) throw new Error("Second input microphone geometry was not stable");
+    const { target, inputBox, micBox } = match;
+    const mic = targets
+      .and(page.locator(`[data-voice-target=${JSON.stringify(target)}]`))
+      .getByRole("button", { name: "Start voice recording", exact: true });
     await expect(mic).toBeVisible();
-    const inputBox = await second.boundingBox();
-    const micBox = await mic.boundingBox();
-    expect(micBox!.x).toBeGreaterThan(inputBox!.x);
-    expect(micBox!.x + micBox!.width).toBeLessThan(inputBox!.x + inputBox!.width);
-    expect(micBox!.y + micBox!.height).toBeLessThan(inputBox!.y + inputBox!.height);
+    expect(micBox.x).toBeGreaterThan(inputBox.x);
+    expect(micBox.y).toBeGreaterThan(inputBox.y);
+    expect(micBox.x + micBox.width).toBeLessThan(inputBox.x + inputBox.width);
+    expect(micBox.y + micBox.height).toBeLessThan(inputBox.y + inputBox.height);
     await expect(second).not.toBeFocused();
     if (touch) {
       // Chromium CDP touch input keeps the directly operated host control trusted.
       const cdp = await page.context().newCDPSession(page);
-      const x = micBox!.x + micBox!.width / 2;
-      const y = micBox!.y + micBox!.height / 2;
+      const x = micBox.x + micBox.width / 2;
+      const y = micBox.y + micBox.height / 2;
       await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       await cdp.detach();
@@ -915,18 +962,28 @@ test.describe("snippets: fullscreen", () => {
     const rig = new Rig();
     rig.publishFixture("resizable", { revision: 1 });
     await open(page, rig);
+    await page.getByRole("button", { name: "Open pane fullscreen" }).click();
+    const widgets = page.getByRole("dialog", { name: `widgets ${SESSION_ID}`, exact: true });
+    await expect(widgets).toBeVisible();
     const dialog = page.locator("dialog.snippet-dialog");
     const toggle = page.getByRole("button", { name: "Open Resizable fullscreen" });
-    await expect(iframeLocator(page, "Resizable")).toBeVisible();
+    await expect(frameOf(page, "Resizable").locator("body")).toHaveAttribute("data-ready", "1");
+    await toggle.focus();
+    await page.keyboard.press("Tab");
+    await expect(iframeLocator(page, "Resizable")).toBeFocused();
     await toggle.click();
     await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(true);
     await page.keyboard.press("Escape");
     await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(false);
+    await expect(widgets).toBeVisible();
     await expect(toggle).toBeFocused();
     await toggle.click();
-    await page.getByRole("button", { name: "Exit fullscreen" }).click();
+    await dialog.getByRole("button", { name: "Exit fullscreen" }).click();
     await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(false);
     await expect(toggle).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(widgets).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open pane fullscreen" })).toBeFocused();
   });
 
   test("SDK-triggered fullscreen after a click inside the iframe: focus never lands in the iframe and Escape returns it to the toggle", async ({
@@ -1096,6 +1153,7 @@ test.describe("snippets: revision, state and chat summary", () => {
     ];
     await open(page, rig);
     // two in the Dialog, one in Queued messages
+    await page.getByRole("tab", { name: "Chat", exact: true }).click();
     const summaries = page.locator("[data-spur-action-summary]");
     await expect(summaries).toHaveCount(3);
     for (const index of [0, 1, 2]) {
