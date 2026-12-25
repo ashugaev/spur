@@ -329,6 +329,31 @@ it("validates dependencies: unknown, self, and cycles", async () => {
   expect(ok.task.dependsOn).toEqual(["1", "2"]);
 });
 
+it("accepts a deep dependency chain and reports the full cycle when closed", async () => {
+  const { service, dataDir } = await setup();
+  const store = new TaskStore(dataDir);
+  onTestFinished(() => store.close());
+  const depth = 5000;
+  store.transaction(({ db }) => {
+    const insert = db.prepare(
+      "INSERT INTO tasks (project_id, id, revision, title, depends_on) VALUES ('api', ?, 1, 'task', ?)",
+    );
+    for (let id = 1; id <= depth; id++) {
+      insert.run(String(id), JSON.stringify(id === 1 ? [] : [String(id - 1)]));
+    }
+    insert.run(String(depth + 1), "[]");
+  });
+  const patch = { expectedRevision: 1, dependsOn: [String(depth)] };
+  const { task } = await service.update("api", String(depth + 1), patch);
+  expect(task.dependsOn).toEqual(patch.dependsOn);
+  const cycle = ["1", ...Array.from({ length: depth + 1 }, (_, i) => String(depth + 1 - i))];
+  await expectError(service.update("api", "1", { expectedRevision: 1, dependsOn: [task.id] }), 400, {
+    code: "dependency_cycle",
+    cycle,
+    error: `Dependency cycle: ${cycle.join(" -> ")}`,
+  });
+});
+
 it("replaces the status set with revision CAS and applies it to new tasks", async () => {
   const { service, events } = await setup();
   const view = await service.setStatuses("api", {

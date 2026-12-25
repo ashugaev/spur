@@ -594,26 +594,26 @@ export class TaskService {
     ids: string[],
   ): void {
     this.assertDependenciesExist(tx, project, ids);
-    const seen = new Set<string>();
-    const reach = (id: string, path: string[]): string[] | null => {
-      if (id === taskId) return [...path, id];
-      if (seen.has(id)) return null;
-      seen.add(id);
-      for (const next of tx.get(project, id)?.dependsOn ?? []) {
-        const found = reach(next, [...path, id]);
-        if (found) return found;
-      }
-      return null;
-    };
-    for (const id of ids) {
-      const path = reach(id, []);
-      if (path) {
-        const cycle = [taskId, ...path];
+    const parents = new Map<string, string>();
+    const pending = ids.map((id) => ({ id, parent: taskId }));
+    for (let edge = pending.pop(); edge; edge = pending.pop()) {
+      const { id, parent } = edge;
+      if (id === taskId) {
+        const cycle = [taskId];
+        for (let node: string | undefined = parent; node; node = parents.get(node)) {
+          cycle.push(node);
+        }
+        cycle.reverse();
         throw new TaskError({
           code: "dependency_cycle",
           cycle,
           error: `Dependency cycle: ${cycle.join(" -> ")}`,
         });
+      }
+      if (parents.has(id)) continue;
+      parents.set(id, parent);
+      for (const next of tx.get(project, id)?.dependsOn ?? []) {
+        pending.push({ id: next, parent: id });
       }
     }
   }
