@@ -12,7 +12,11 @@ import {
 } from "./session-lifecycle.js";
 import { parseAgentName } from "./agents/index.js";
 import { z } from "zod";
-import { AuthorizationError, authProviderSchema } from "./auth-accounts.js";
+import {
+  AuthorizationCooldownError,
+  AuthorizationError,
+  authProviderSchema,
+} from "./auth-accounts.js";
 import { authLoginMethodSchema } from "./auth-proxy.js";
 import { agentPaneChildFallbackEnabled } from "./agents/executable.js";
 import {
@@ -67,6 +71,7 @@ import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
 import { writeStderr } from "./io.js";
 import { readSession } from "./metadata.js";
 import { parseSessionLinkFilters } from "./session-slots.js";
+import { parseSessionSummaryQuery } from "./session-summary.js";
 import {
   parseSessionTransitionsQuery,
   SessionTransitionsCursorError,
@@ -91,6 +96,7 @@ import { getReleases } from "./releases-cache.js";
 import { buildUsageReport } from "./usage-report.js";
 import {
   AgentExitedBeforeSendError,
+  BacklogTakeConflictError,
   GithubPrCheckUnavailableError,
   InvalidClearPortError,
   InvalidConfigPathError,
@@ -100,6 +106,7 @@ import {
   isRestorableSession,
   ForeignAgentProcessError,
   LaunchPromptPendingError,
+  NativePromptActiveError,
   OpenPrActionRequiredError,
   PreflightPreviewError,
   isListedSessionView,
@@ -183,6 +190,13 @@ import {
   parseSnapshotListQuery,
 } from "./snapshots.js";
 import { parseTaskStatusRequest, TaskStatusError } from "./task-status.js";
+import {
+  currentQuestion,
+  InvalidRequestAnswerError,
+  parseRequestAnswerBody,
+  RequestSupersededError,
+} from "./session-request.js";
+import { ConsentRejectedError } from "./review-interface-consent.js";
 
 interface JsonError {
   error: string;
@@ -190,6 +204,8 @@ interface JsonError {
 
 export function projectSourceSession(session: SessionListView): SourceWorkSessionItem {
   const pending = session.lifecycle.operation?.phase === "pending";
+  const question =
+    session.request?.kind === "question" ? currentQuestion(session.request) : undefined;
   const candidate =
     session.pr?.url ?? session.slots?.links.find((link) => link.label === "pr")?.url;
   let prUrl: string | undefined;
@@ -222,6 +238,17 @@ export function projectSourceSession(session: SessionListView): SourceWorkSessio
     ...(session.slots?.title ? { title: session.slots.title } : {}),
     ...(dropsQueuedSend(session) ? { inactive: true } : {}),
     ...(prUrl ? { prUrl } : {}),
+    ...(question && session.request?.kind === "question"
+      ? {
+          request: {
+            id: session.request.id,
+            questionIndex: session.request.current,
+            questionCount: session.request.questions.length,
+            optionValues: question.options.map((option) => option.value),
+            multiSelect: question.multiSelect === true,
+          },
+        }
+      : {}),
   };
 }
 
@@ -436,14 +463,14 @@ const SHUTDOWN_DEADLINE_MS = 45_000;
 // when it is working, and far below TimeoutStopSec so systemd never has to SIGKILL.
 const SHUTDOWN_FORCE_EXIT_MS = 60_000;
 
-// Upper bound on how long a reload waits for triggers.stop() to drain in-flight
-// deliveries. A blocked delivery (e.g. one awaiting a submit-ack that never matches)
-// would otherwise hang stop() forever and leave the daemon stuck on 503. The bound
-// exceeds a delivery's own ack timeout (~2 min observed) so natural completion wins
-// the race in the common case; pathological reloads unblock within an operator-
+// Upper bound, per step, on how long a reload waits for sources.stop() and triggers.stop()
+// to drain. A blocked poll, script run or delivery (e.g. one awaiting a submit-ack that
+// never matches) would otherwise hang stop() forever and leave the daemon stuck on 503.
+// The bound exceeds a delivery's own ack timeout (~2 min observed) so natural completion
+// wins the race in the common case; pathological reloads unblock within an operator-
 // tolerable window. Shutdown does NOT use this bound: it exceeds TimeoutStopSec, so
 // shutdown passes its own remaining budget instead.
-const TRIGGERS_STOP_TIMEOUT_MS = 180_000;
+const RELOAD_STOP_TIMEOUT_MS = 180_000;
 
 // Bound the shutdown drain of in-flight background spawns so teardown never hangs
 // on a spawn that fails to settle.
@@ -764,27 +791,52 @@ export function parseRestoreSessionRequest(raw: unknown): RestoreSessionRequest 
   if (!isRecord(raw)) {
     return {};
   }
+  if (hasInvalidForceQuota(raw)) throw new Error("forceQuota must be a boolean");
   const operationId = parseLifecycleOperationId(raw["operationId"]);
   return {
     ...(operationId ? { operationId } : {}),
     ...(raw["restart"] === true ? { restart: true } : {}),
     ...(raw["force"] === true ? { force: true } : {}),
     ...(raw["overrideTokenBudget"] === true ? { overrideTokenBudget: true } : {}),
+    ...(raw["forceQuota"] === true ? { forceQuota: true } : {}),
   };
 }
 
-// Bounds the wait for a trigger controller to drain its in-flight deliveries. Returns
-// normally whether stop() completed, overran the timeout, or rejected — teardown is
-// best-effort and must never block (or fail) a reload. On timeout/rejection the old
-// controller is abandoned and `report` is called with the reason so the daemon can log
-// it; its in-flight promise keeps draining in the background.
-export async function stopTriggersBounded(
-  controller: TriggerGroupController,
+/** forceQuota is a human override: an agent caller (MCP origin or caller-session header) is refused. */
+function agentForcesQuota(
+  body: unknown,
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): boolean {
+  return isAgentCaller(origin, callerHeader) && isRecord(body) && body["forceQuota"] === true;
+}
+
+function hasInvalidForceQuota(body: unknown): boolean {
+  return isRecord(body) && body.forceQuota !== undefined && typeof body.forceQuota !== "boolean";
+}
+
+function isAgentCaller(
+  origin: UserActionOrigin,
+  callerHeader: string | string[] | undefined,
+): boolean {
+  return origin === "mcp" || callerHeader !== undefined;
+}
+
+const AGENT_QUOTA_OVERRIDE_ERROR = "Agent session cannot override a usage limit";
+
+// Bounds the wait for a source or trigger controller to stop. Returns normally whether
+// stop() completed, overran the timeout, or rejected — teardown is best-effort and must
+// never block (or fail) a reload. On timeout/rejection the old controller is abandoned
+// and `report` is called with the reason so the daemon can log it; its in-flight promise
+// keeps draining in the background.
+export async function stopBounded(
+  controller: { stop(): void | Promise<void> },
   timeoutMs: number,
+  label: string,
   report: (message: string) => void,
 ): Promise<void> {
   try {
-    await withTimeout(controller.stop(), timeoutMs, "triggers.stop timeout");
+    await withTimeout(Promise.resolve(controller.stop()), timeoutMs, `${label} timeout`);
   } catch (error) {
     report(error instanceof Error ? error.message : String(error));
   }
@@ -1103,6 +1155,7 @@ export async function startServer(
         getSession: (sessionId) => sourceSessionById(service, sessionId),
         prepareSessionMessage: async (sessionId, request) =>
           service.prepareSourceMessage(sessionId, request),
+        answerRequest: (sessionId, answer) => service.answerRequest(sessionId, answer),
         workbench: createSourceWorkbench(service),
         telegramConversations: {
           ensureTopic: (sessionId, origin) => service.ensureTelegramTopic(sessionId, origin),
@@ -1151,8 +1204,20 @@ export async function startServer(
     const previousConfig = service.config;
     const previousRegistryPaths = service.getRegistryPaths();
 
-    await sources?.stop();
-    sources = null;
+    // One teardown deadline for both stops, so the reload answers a caller (fetch header
+    // timeout 300s) within RELOAD_STOP_TIMEOUT_MS plus startup, never twice that.
+    // Monotonic: a backward wall-clock step must not extend the second wait.
+    const deadline = performance.now() + RELOAD_STOP_TIMEOUT_MS;
+    const remainingBudgetMs = (): number => Math.max(0, deadline - performance.now());
+
+    if (sources) {
+      // Event-source stop() aborts every source before awaiting any, so an abandoned
+      // controller takes no new events; only an in-flight poll or run outlives the bound.
+      await stopBounded(sources, remainingBudgetMs(), "sources.stop", (message) =>
+        logEvent("daemon.reload.sources_stop_timeout", { level: "warn", message }),
+      );
+      sources = null;
+    }
     backlogs?.stop();
     backlogs = null;
     runtimeLogs?.stop();
@@ -1160,11 +1225,12 @@ export async function startServer(
     if (triggers) {
       // A blocked in-flight delivery must never deadlock the reload and leave the daemon
       // permanently stuck on 503. On timeout the old controller is abandoned but its
-      // in-flight promise keeps draining in the background (see stopTriggersBounded), so a
+      // in-flight promise keeps draining in the background (see stopBounded), so a
       // delivery is not dropped — it runs to completion concurrently with the new
       // controller. stop() unsubscribes synchronously first, so the abandoned controller
-      // takes no new events; only its already-started deliveries race the new one.
-      await stopTriggersBounded(triggers, TRIGGERS_STOP_TIMEOUT_MS, (message) =>
+      // takes no new events; only its already-started deliveries race the new one. It
+      // gets only the budget sources left; stop() still runs its synchronous part first.
+      await stopBounded(triggers, remainingBudgetMs(), "triggers.stop", (message) =>
         logEvent("daemon.reload.stop_timeout", { level: "warn", message }),
       );
       triggers = null;
@@ -1210,7 +1276,7 @@ export async function startServer(
   // concurrently, so two overlapping reloads would both snapshot the same previous
   // config and race startAutomation()'s assignment of triggers/sources/runtimeLogs,
   // orphaning a controller (leaked flush/auto-complete timers + bus subscriptions). The
-  // bounded stop can now hold a reload for up to TRIGGERS_STOP_TIMEOUT_MS, widening that
+  // bounded stops can hold a reload for up to RELOAD_STOP_TIMEOUT_MS in total, widening that
   // window, so the gate runs each reload (preview included) strictly after the previous.
   let reloadGate: Promise<unknown> = Promise.resolve();
   const withReloadGate = <T>(run: () => Promise<T>): Promise<T> => {
@@ -1498,6 +1564,33 @@ export async function startServer(
         return;
       }
 
+      if (method === "POST" && path === "/auth-leases") {
+        const body = z
+          .object({ provider: z.literal("codex"), leaseId: z.string(), ownerDir: z.string() })
+          .strict()
+          .safeParse(await readJsonBody(request));
+        if (!body.success) {
+          throw new AuthorizationError("Supply provider codex, leaseId and ownerDir", 400);
+        }
+        sendJson(
+          response,
+          201,
+          await service.leaseAuthorization(
+            body.data.provider,
+            body.data.leaseId,
+            body.data.ownerDir,
+          ),
+        );
+        return;
+      }
+
+      const authLeaseId = path.match(/^\/auth-leases\/([^/]+)$/)?.[1];
+      if (method === "DELETE" && authLeaseId) {
+        await service.releaseAuthorization(authLeaseId);
+        sendJson(response, 200, { released: authLeaseId });
+        return;
+      }
+
       const managedAccountId = path.match(/^\/auth-accounts\/([^/]+)$/)?.[1];
       if (method === "DELETE" && managedAccountId) {
         await service.removeAuthorizationAccount(managedAccountId);
@@ -1518,6 +1611,24 @@ export async function startServer(
           response,
           200,
           await service.startAuthorizationLogin(managedLoginId, body.data.method),
+        );
+        return;
+      }
+      const clearLimitAccountId = path.match(/^\/auth-accounts\/([^/]+)\/clear-limit$/)?.[1];
+      if (method === "POST" && clearLimitAccountId) {
+        if (isAgentCaller(origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
+        const body = z
+          .object({})
+          .strict()
+          .safeParse(await readJsonBody(request));
+        if (!body.success) throw new AuthorizationError("Clear-limit body must be {}", 400);
+        sendJson(
+          response,
+          200,
+          await service.clearAuthorizationAccountLimit(decodeURIComponent(clearLimitAccountId)),
         );
         return;
       }
@@ -1684,8 +1795,10 @@ export async function startServer(
         const requestedView = url.searchParams.get("view")?.trim().toLowerCase();
         const view = requestedView === "dashboard" ? "dashboard" : "full";
         let links: { label: string; url?: string }[];
+        let summary: ReturnType<typeof parseSessionSummaryQuery> | undefined;
         try {
           links = parseSessionLinkFilters(url.searchParams.getAll("link"));
+          if (requestedView === "summary") summary = parseSessionSummaryQuery(url.searchParams);
         } catch (error) {
           sendJson(response, 400, {
             error: error instanceof Error ? error.message : String(error),
@@ -1696,9 +1809,11 @@ export async function startServer(
         response.once("close", () => {
           if (!response.writableEnded) abort.abort();
         });
-        let sessions: Awaited<ReturnType<typeof service.list>>;
+        let sessions: Awaited<ReturnType<typeof service.list | typeof service.listSummary>>;
         try {
-          sessions = await service.list({ includeCompleted, view, links, signal: abort.signal });
+          sessions = summary
+            ? await service.listSummary(summary, links, abort.signal)
+            : await service.list({ includeCompleted, view, links, signal: abort.signal });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -1790,7 +1905,12 @@ export async function startServer(
       }
 
       if (method === "GET" && path === "/backlog/available") {
-        sendJson(response, 200, service.listAvailableBacklog());
+        const project = url.searchParams.get("project");
+        sendJson(
+          response,
+          200,
+          project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
+        );
         return;
       }
 
@@ -2165,11 +2285,21 @@ export async function startServer(
             }
           }
         }
-        if (name && targets.length === 0 && entries.length === 0) {
+        // Exit rows join the merge but never stand in for a retained pane.
+        // Read apart from `entries`: the limit cut must not let exit rows hide archived rows.
+        const hasCountedEntries =
+          readSessionEventLog(info.dataDir, logsSessionId, {
+            limit: 1,
+            excludeSidecarExits: true,
+            ...(scope ? { scope } : {}),
+            ...(name ? { name } : {}),
+          }).length > 0;
+        if (name && targets.length === 0 && !hasCountedEntries) {
           sendError(response, 404, `No retained pane for runtime ${name}`);
           return;
         }
         const sources: SpurLogEntry[][] = entries.length ? [entries] : [];
+        const entrySourceCount = sources.length;
         for (const target of targets) {
           const captured = await captureTmuxPane(target.pane, 200, { fresh: true });
           if (captured === null) {
@@ -2197,7 +2327,7 @@ export async function startServer(
           }
           if (paneRows.length) sources.push(paneRows);
         }
-        if (stoppedServiceId && sources.length === 0) {
+        if (stoppedServiceId && !hasCountedEntries && sources.length === entrySourceCount) {
           sendError(response, 404, `No retained pane for runtime ${stoppedServiceId}`);
           return;
         }
@@ -2451,6 +2581,14 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         sendJson(
           response,
           201,
@@ -2461,6 +2599,28 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (
+          body.backlogUrl !== undefined &&
+          (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
+        ) {
+          failRequest(response, 400, "backlogUrl must be a non-empty string", { method, path });
+          return;
+        }
+        if (body.backlogUrl !== undefined && body.reuseWorkspaceSessionId?.trim()) {
+          failRequest(response, 400, "backlogUrl cannot be combined with reuseWorkspaceSessionId", {
+            method,
+            path,
+          });
+          return;
+        }
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         sendJson(
           response,
           201,
@@ -2484,8 +2644,35 @@ export async function startServer(
 
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
-        const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
-        sendJson(response, 200, await service.send(sendSessionId, body));
+        const body = await readJsonBody<SendMessageRequest | unknown[] | null>(request, 15_000_000);
+        if (!isRecord(body) || Array.isArray(body)) {
+          failRequest(response, 400, "Expected a send request object", { method, path });
+          return;
+        }
+        if (body.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+          failRequest(response, 400, "wakeIfStopped must be a boolean", { method, path });
+          return;
+        }
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
+        const human =
+          (origin === "cli" || origin === "ui") &&
+          request.headers["x-spur-caller-session"] === undefined;
+        if (body.wakeIfStopped === true && !human) {
+          failRequest(response, 403, "Cold prompts require operator input", { method, path });
+          return;
+        }
+        sendJson(
+          response,
+          200,
+          await service.sendFromRequest(sendSessionId, body, human ? { human: true } : undefined),
+        );
         return;
       }
 
@@ -2516,13 +2703,10 @@ export async function startServer(
 
       const answerSessionId = path.match(/^\/sessions\/([^/]+)\/answer$/)?.[1];
       if (method === "POST" && answerSessionId) {
-        const body = await readJsonBody<{ optionIndex?: unknown }>(request);
-        const optionIndex = body.optionIndex;
-        if (typeof optionIndex !== "number" || !Number.isInteger(optionIndex) || optionIndex < 0) {
-          sendError(response, 400, "optionIndex must be a non-negative integer");
-          return;
-        }
-        await service.answerQuestion(answerSessionId, optionIndex);
+        const answer = parseRequestAnswerBody(await readJsonBody<unknown>(request));
+        if (answer.kind === "native")
+          await service.answerQuestion(answerSessionId, answer.optionIndex);
+        else await service.answerRequest(answerSessionId, answer);
         sendJson(response, 200, { ok: true });
         return;
       }
@@ -2875,6 +3059,10 @@ export async function startServer(
           );
           return;
         }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         const controller = new AbortController();
         const abort = (): void => controller.abort();
         const close = (): void => {
@@ -2907,6 +3095,10 @@ export async function startServer(
           );
           return;
         }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         sendJson(response, 200, await service.reopen(reopenSessionId, body));
         return;
       }
@@ -2933,6 +3125,14 @@ export async function startServer(
       const respawnSessionId = path.match(/^\/sessions\/([^/]+)\/respawn$/)?.[1];
       if (method === "POST" && respawnSessionId) {
         const body = await readJsonBody<RespawnSessionRequest>(request, 15_000_000);
+        if (hasInvalidForceQuota(body)) {
+          failRequest(response, 400, "forceQuota must be a boolean", { method, path });
+          return;
+        }
+        if (agentForcesQuota(body, origin, request.headers["x-spur-caller-session"])) {
+          failRequest(response, 403, AGENT_QUOTA_OVERRIDE_ERROR, { method, path });
+          return;
+        }
         const respawned = await service.respawn(respawnSessionId, body);
         sendJson(response, 200, respawned);
         const terminateSessionId = body.terminateSessionId?.trim();
@@ -3365,6 +3565,14 @@ export async function startServer(
         });
         return;
       }
+      if (error instanceof AuthorizationCooldownError || error instanceof SessionRateLimitedError) {
+        failRequest(response, error.statusCode, message, {
+          method,
+          path,
+          payload: error.payload,
+        });
+        return;
+      }
       if (
         error instanceof AuthorizationError ||
         error instanceof AgentReasoningEffortError ||
@@ -3381,7 +3589,7 @@ export async function startServer(
         error instanceof WakeTargetMissingError ||
         error instanceof WakeDispatchConflictError ||
         error instanceof SessionAdmissionDeniedError ||
-        error instanceof SessionRateLimitedError ||
+        error instanceof BacklogTakeConflictError ||
         error instanceof SessionNotReopenableError ||
         error instanceof QueueDeliveryInFlightError ||
         error instanceof AgentExitedBeforeSendError ||
@@ -3397,6 +3605,7 @@ export async function startServer(
       }
       if (
         error instanceof SidecarPortConflictError ||
+        error instanceof NativePromptActiveError ||
         error instanceof OpenPrActionRequiredError ||
         error instanceof GithubPrCheckUnavailableError ||
         error instanceof SessionNotRestorableError ||
@@ -3495,11 +3704,40 @@ export async function startServer(
         });
         return;
       }
-      if (error instanceof TaskStatusError || error instanceof InvalidTodoRequestError) {
+      if (error instanceof ConsentRejectedError && error.reason === "policy-unavailable") {
+        failRequest(response, 503, message, {
+          method,
+          path,
+          payload: {
+            code: "consent_policy_unavailable",
+            reason: error.reason,
+            error: `Interface approval policy unavailable: ${error.message}. Retry the answer.`,
+          },
+        });
+        return;
+      }
+      if (error instanceof ConsentRejectedError) {
+        failRequest(response, 409, message, {
+          method,
+          path,
+          payload: { code: "request_superseded", reason: error.reason, error: error.message },
+        });
+        return;
+      }
+      if (
+        error instanceof TaskStatusError ||
+        error instanceof InvalidTodoRequestError ||
+        error instanceof RequestSupersededError ||
+        error instanceof InvalidRequestAnswerError
+      ) {
         failRequest(response, error.statusCode, message, {
           method,
           path,
-          payload: { code: error.code, error: error.message },
+          payload: {
+            code: error.code,
+            ...(error instanceof RequestSupersededError ? { reason: error.reason } : {}),
+            error: error.message,
+          },
         });
         return;
       }
@@ -3760,7 +3998,7 @@ export async function startServer(
         runtimeLogs?.stop();
         const triggerController = triggers;
         if (triggerController) {
-          await stopTriggersBounded(triggerController, remainingBudgetMs(), (message) =>
+          await stopBounded(triggerController, remainingBudgetMs(), "triggers.stop", (message) =>
             logEvent("daemon.shutdown.stop_timeout", { level: "warn", message }),
           );
         }
@@ -3780,7 +4018,7 @@ export async function startServer(
         // Reached even when a teardown step throws, so a failed cleanup costs the signal
         // path nothing: it still exits here instead of waiting out the backstop or
         // systemd's SIGKILL. Note the awaits above swallow their own failures by design —
-        // awaitBounded and stopTriggersBounded log and continue, because a best-effort
+        // awaitBounded and stopBounded log and continue, because a best-effort
         // teardown must not abandon the steps behind it. Only a synchronous throw
         // (dispose(), the sync stops) escapes, and only programmatic stop() sees it.
         //

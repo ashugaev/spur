@@ -34,9 +34,15 @@ interface RawProjectConfig {
 // isolated/sidecar subagent daemon must not inherit them, or it re-fires the
 // parent's triggers (e.g. a /code-review subagent re-spawning
 // gh-pr-review-spawn). Drop them from every project in the isolated config.
+// `spawn.steps` are the operator's default step pipeline; the isolated daemon
+// takes steps per request only.
 function stripSidecarExcludedFields(project: RawProjectConfig): RawProjectConfig {
-  const { sources: _sources, triggers: _triggers, ...rest } = project;
-  return rest;
+  const { sources: _sources, triggers: _triggers, spawn, ...rest } = project;
+  if (typeof spawn !== "object" || spawn === null || Array.isArray(spawn)) {
+    return spawn === undefined ? rest : { ...rest, spawn };
+  }
+  const { steps: _steps, ...spawnRest } = spawn as Record<string, unknown>;
+  return Object.keys(spawnRest).length > 0 ? { ...rest, spawn: spawnRest } : rest;
 }
 
 interface RawProjectConfigDocument {

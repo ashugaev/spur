@@ -423,6 +423,73 @@ describe("runtime-tmux shared probe cache", () => {
     expect(captureCalls).toBe(2);
   });
 
+  it("joins an in-flight fleet scan past the TTL instead of forking a second list-windows -a", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(0);
+      const releases: Array<() => void> = [];
+      execFileAsyncMock.mockImplementation((file, args) => {
+        if (file === "tmux" && args.includes("list-windows")) {
+          return new Promise((resolve) => {
+            releases.push(() => resolve({ stdout: "api-1 1700000000", stderr: "" }));
+          });
+        }
+        throw new Error(`unexpected exec: ${file} ${args.join(" ")}`);
+      });
+      const { getTmuxSessionPresence } = await import("../../src/runtime-tmux.js");
+      const listWindows = () =>
+        callsFor((file, args) => file === "tmux" && args.includes("list-windows"));
+
+      const first = getTmuxSessionPresence("api-1");
+      vi.setSystemTime(3_000);
+      const second = getTmuxSessionPresence("api-1");
+      expect(listWindows()).toBe(1);
+
+      for (const release of releases) release();
+      await expect(first).resolves.toMatchObject({ present: true });
+      await expect(second).resolves.toMatchObject({ present: true });
+
+      // The entry lives RUNTIME_PROBE_CACHE_TTL_MS past settle (t=3000).
+      vi.setSystemTime(4_500);
+      await getTmuxSessionPresence("api-1");
+      expect(listWindows()).toBe(1);
+
+      vi.setSystemTime(5_001);
+      const third = getTmuxSessionPresence("api-1");
+      for (const release of releases) release();
+      await third;
+      expect(listWindows()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a superseded capture-pane rejection never evicts the newer entry", async () => {
+    let captureCalls = 0;
+    let rejectFirst: (error: Error) => void = () => {};
+    execFileAsyncMock.mockImplementation((file, args) => {
+      if (file === "tmux" && args[0] === "capture-pane") {
+        captureCalls += 1;
+        if (captureCalls === 1) {
+          return new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        return Promise.resolve({ stdout: "new text", stderr: "" });
+      }
+      throw new Error(`unexpected exec: ${file} ${args.join(" ")}`);
+    });
+    const { captureTmuxPane } = await import("../../src/runtime-tmux.js");
+
+    const superseded = captureTmuxPane("api-2");
+    await expect(captureTmuxPane("api-2", 200, { fresh: true })).resolves.toBe("new text");
+    rejectFirst(new Error("capture-pane failed"));
+    await expect(superseded).resolves.toBeNull();
+
+    await expect(captureTmuxPane("api-2")).resolves.toBe("new text");
+    expect(captureCalls).toBe(2);
+  });
+
   it("prunes expired capture-pane cache entries instead of accumulating them forever", async () => {
     vi.useFakeTimers();
     try {

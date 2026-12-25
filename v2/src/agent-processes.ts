@@ -516,7 +516,13 @@ export async function terminateAgentProcesses(
 // process itself carries SPUR_SESSION === sessionId (daemon started from that
 // session's pane) the markers cannot tell it from its own children: unavailable.
 export async function terminateDetachedSessionProcesses(
-  input: { sessionId: string; sessionToolDir: string; tmuxServerPid: number | null },
+  input: {
+    sessionId: string;
+    sessionToolDir: string;
+    tmuxServerPid: number | null;
+    // Set: only processes of that exact launch. Unset: any non-empty launch id.
+    agentLaunchId?: string;
+  },
   options?: Parameters<typeof terminateAgentProcesses>[1],
 ): Promise<DetachedSweepOutcome> {
   const signal = options?.signal;
@@ -537,7 +543,10 @@ export async function terminateDetachedSessionProcesses(
   const excluded = sweepExclusions(snapshot.processes, input.tmuxServerPid);
   const expectation: MarkerExpectation = {
     sessionId: input.sessionId,
-    launch: { kind: "any-nonempty" },
+    launch:
+      input.agentLaunchId === undefined
+        ? { kind: "any-nonempty" }
+        : { kind: "exact", id: input.agentLaunchId },
     toolDir: input.sessionToolDir,
   };
   const refs: AgentProcessRef[] = [];

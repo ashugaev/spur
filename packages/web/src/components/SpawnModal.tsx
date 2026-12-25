@@ -10,7 +10,7 @@ import { IconCloseButton } from "@/components/IconCloseButton";
 import { InputHistoryButton } from "@/components/InputHistory";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
-import { INPUT_CLASS } from "@/design/classes";
+import { DANGER_BUTTON_CLASS, INPUT_CLASS } from "@/design/classes";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
 import type { UseVoiceInput } from "@/hooks/useVoiceInput";
 import type { AgentName } from "@/lib/agents";
@@ -65,6 +65,8 @@ interface ProjectControl {
   value: string;
   onChange: (next: string) => void;
   options: { id: string; label: string }[];
+  disabled?: boolean;
+  placeholder?: string;
 }
 
 export type SpawnModalMode =
@@ -114,7 +116,13 @@ interface SpawnModalProps {
   submitBusyAriaLabel: string;
   submitDisabled: boolean;
   showCancel: boolean;
-  error?: { message: string; onDismiss: () => void };
+  error?: {
+    message: string;
+    onDismiss: () => void;
+    dismissInk?: "primary";
+    /** Retry past the error, e.g. "Create anyway" on a usage-limit refusal. */
+    action?: { label: string; onClick: () => void; busy: boolean };
+  };
   // Agent
   agent: AgentName;
   onAgentChange: (next: AgentName) => void;
@@ -122,6 +130,7 @@ interface SpawnModalProps {
   // Prompt
   prompt: string;
   onPromptChange: (next: string) => void;
+  onPromptClear?: () => void;
   promptRef: RefObject<HTMLTextAreaElement | null>;
   promptPlaceholder: string;
   promptAriaLabel?: string;
@@ -189,10 +198,15 @@ function ModeFields({
           <select
             aria-label="Spawn project"
             className={`flex-1 ${INPUT_CLASS}`}
-            disabled={mode.project.options.length === 0}
+            disabled={mode.project.disabled || mode.project.options.length === 0}
             onChange={(event) => mode.project.onChange(event.target.value)}
             value={mode.project.value}
           >
+            {mode.project.placeholder ? (
+              <option disabled value="">
+                {mode.project.placeholder}
+              </option>
+            ) : null}
             {mode.project.options.map((project) => (
               <option key={project.id} value={project.id}>
                 {project.label}
@@ -376,6 +390,7 @@ export function SpawnModal({
   agentAriaLabel,
   prompt,
   onPromptChange,
+  onPromptClear,
   promptRef,
   promptPlaceholder,
   promptAriaLabel,
@@ -446,6 +461,7 @@ export function SpawnModal({
             clearLabel={clearLabel}
             onAddFiles={onAddFiles}
             onChange={onPromptChange}
+            onClear={onPromptClear}
             onRemoveAttachment={onRemoveAttachment}
             placeholder={voicePlaceholder(promptPlaceholder, voice)}
             textareaRef={promptRef}
@@ -470,7 +486,26 @@ export function SpawnModal({
             role="alert"
           >
             <span className="min-w-0 flex-1 break-words">{error.message}</span>
-            <IconCloseButton label="Dismiss spawn error" onClick={error.onDismiss} />
+            {error.action ? (
+              <button
+                aria-busy={error.action.busy || undefined}
+                aria-label={error.action.busy ? error.action.label : undefined}
+                className={`${DANGER_BUTTON_CLASS} shrink-0`}
+                disabled={submitting}
+                onClick={error.action.onClick}
+                type="button"
+              >
+                <BusyContent busy={error.action.busy}>{error.action.label}</BusyContent>
+              </button>
+            ) : null}
+            <IconCloseButton
+              disabled={submitting}
+              idleTextClass={
+                error.dismissInk === "primary" ? "text-[var(--color-text-primary)]" : undefined
+              }
+              label="Dismiss spawn error"
+              onClick={error.onDismiss}
+            />
           </div>
         ) : null}
         <div className="mt-3 flex shrink-0 items-center justify-between">

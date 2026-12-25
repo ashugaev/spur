@@ -1,19 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { QuotaErrorKind, QuotaSourceResult } from "@/lib/types";
+import type { QuotaErrorKind, QuotaSourceResult, UsageReport } from "@/lib/types";
 import {
   errorKindLabel,
   errorKindTone,
   fetchUsage,
   formatResetIn,
   meterTone,
-  quotaLevel,
+  quotaSummary,
 } from "@/lib/usage";
 
 const NOW = Date.parse("2026-11-06T12:00:00.000Z");
 const at = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
 
 const base = { provider: "claude", source: "s", label: "L", fetchedAt: at(0) } as const;
-const ok: QuotaSourceResult = { ...base, status: "ok", plan: null, windows: [] };
 const failed: QuotaSourceResult = {
   ...base,
   status: "error",
@@ -69,24 +68,71 @@ describe("error kinds", () => {
   });
 });
 
-describe("quotaLevel", () => {
-  it("is ready when all ok, attention when mixed, error when all failed", () => {
-    expect(quotaLevel([ok, ok])).toBe("ready");
-    expect(quotaLevel([ok, failed])).toBe("attention");
-    expect(quotaLevel([failed, failed])).toBe("error");
+describe("quotaSummary", () => {
+  const windowAt = (usedPercent: number) => ({
+    label: `${usedPercent}`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    resetsAt: null,
+  });
+  const okWith = (...used: number[]): QuotaSourceResult => ({
+    ...base,
+    status: "ok",
+    plan: null,
+    windows: used.map(windowAt),
+  });
+  const pending: QuotaSourceResult = {
+    ...base,
+    status: "error",
+    error: "pending",
+    message: "m",
+    httpStatus: null,
+  };
+  const report = (...quotas: QuotaSourceResult[]): UsageReport => ({
+    generatedAt: at(0),
+    quotas,
+    tokens: [],
   });
 
-  it("counts pending as attention, never error", () => {
-    const pending: QuotaSourceResult = {
-      ...base,
-      status: "error",
-      error: "pending",
-      message: "m",
-      httpStatus: null,
-    };
-    expect(quotaLevel([pending])).toBe("attention");
-    expect(quotaLevel([ok, pending])).toBe("attention");
-    expect(quotaLevel([failed, pending])).toBe("attention");
+  it("means each ok source's highest window and rounds", () => {
+    expect(quotaSummary(report(okWith(12, 71), okWith(25)), false)).toEqual({
+      kind: "value",
+      percent: 48,
+      tone: "normal",
+    });
+    expect(quotaSummary(report(okWith(70), okWith(81)), false)).toEqual({
+      kind: "value",
+      percent: 76,
+      tone: "attention",
+    });
+    expect(quotaSummary(report(okWith(95)), false)).toMatchObject({ tone: "error" });
+  });
+
+  it("skips error, pending and zero-window sources in the mean", () => {
+    expect(quotaSummary(report(okWith(40), failed, pending, okWith()), false)).toMatchObject({
+      kind: "value",
+      percent: 40,
+    });
+  });
+
+  it("keeps the cached report when a background poll fails", () => {
+    expect(quotaSummary(report(okWith(10)), true)).toEqual({
+      kind: "value",
+      percent: 10,
+      tone: "normal",
+    });
+  });
+
+  it("is none while loading, with no sources, and when every error is pending", () => {
+    expect(quotaSummary(undefined, false)).toEqual({ kind: "none" });
+    expect(quotaSummary(report(), false)).toEqual({ kind: "none" });
+    expect(quotaSummary(report(pending, pending), false)).toEqual({ kind: "none" });
+    expect(quotaSummary(report(okWith()), false)).toEqual({ kind: "none" });
+  });
+
+  it("is fail on a request error with no cached report, or with no ok source", () => {
+    expect(quotaSummary(undefined, true)).toEqual({ kind: "fail" });
+    expect(quotaSummary(report(failed, pending), false)).toEqual({ kind: "fail" });
   });
 });
 
@@ -99,6 +145,11 @@ describe("fetchUsage", () => {
 
     await expect(fetchUsage(signal)).resolves.toEqual(report);
     expect(fetchMock).toHaveBeenCalledWith("/api/usage", { cache: "no-store", signal });
+  });
+
+  it("rejects a payload without quota and token lists", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
+    await expect(fetchUsage(new AbortController().signal)).rejects.toThrow("shape");
   });
 
   it("throws on a non-ok response", async () => {

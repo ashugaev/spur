@@ -12,6 +12,8 @@ import type { ConversationMessage, TranscriptEntry } from "@/lib/types";
 const SCROLL_EDGE_THRESHOLD_PX = 64;
 
 export interface ConversationViewProps {
+  visible?: boolean;
+  fillAvailableHeight?: boolean;
   entries: TranscriptEntry[];
   messages: ConversationMessage[];
   durationMs: number;
@@ -263,6 +265,8 @@ function ConversationEntryRow({
 }
 
 export function ConversationView({
+  visible = true,
+  fillAvailableHeight = false,
   entries,
   messages,
   durationMs,
@@ -303,6 +307,7 @@ export function ConversationView({
   };
 
   const handleScroll = () => {
+    if (!visible) return;
     const el = scrollRef.current;
     if (!el) return;
     if (el.scrollTop < SCROLL_EDGE_THRESHOLD_PX && hasMore === true && !isLoadingOlder) {
@@ -322,13 +327,13 @@ export function ConversationView({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const anchor = pendingScrollAnchorRef.current;
-    if (!el || anchor === null) return;
+    if (!visible || !el || anchor === null) return;
     pendingScrollAnchorRef.current = null;
     el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
-  }, [startIndex]);
+  }, [startIndex, visible]);
 
   useEffect(() => {
-    if (hasOlderLoaded) return;
+    if (!visible || hasOlderLoaded) return;
     const last = items[items.length - 1];
     const tailKey = isWorking
       ? `pending:${last ? entryTailKey(last) : "none"}`
@@ -346,14 +351,14 @@ export function ConversationView({
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [items, isWorking, hasOlderLoaded]);
+  }, [items, isWorking, hasOlderLoaded, visible]);
 
   if (items.length === 0 && !isWorking) {
     return null;
   }
 
   return (
-    <section>
+    <section className={fillAvailableHeight ? "flex min-h-0 flex-1 flex-col" : undefined}>
       <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
         Dialog
         <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
@@ -367,7 +372,7 @@ export function ConversationView({
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="conversation-scroll"
-        className="flex max-h-80 flex-col gap-2 overflow-y-auto overflow-x-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3"
+        className={`flex flex-col gap-2 overflow-y-auto overflow-x-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3 ${fillAvailableHeight ? "min-h-0 flex-1" : "max-h-[50dvh] lg:max-h-[min(60dvh,40rem)]"}`}
       >
         {isLoadingOlder ? (
           <div

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { spurJsonInit, spurRequestJson } from "@/lib/spur-daemon";
-import { spurErrorResponse } from "@/lib/spur-error-response";
+import { quotaBlockedResponse, spurErrorResponse } from "@/lib/spur-error-response";
 import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import type { SpurSessionView } from "@/lib/types";
 
@@ -17,6 +17,7 @@ interface RespawnBody {
   agent?: AgentName;
   model?: string;
   reasoningEffort?: string | null;
+  forceQuota?: boolean;
 }
 
 export async function POST(request: Request, context: RouteContext) {
@@ -35,6 +36,7 @@ export async function POST(request: Request, context: RouteContext) {
     if (typeof body.forceKillSource === "boolean" && body.forceKillSource) {
       payload.forceKillSource = true;
     }
+    if (body.forceQuota === true) payload.forceQuota = true;
     if (typeof body.terminateSessionId === "string" && body.terminateSessionId.trim().length > 0) {
       payload.terminateSessionId = body.terminateSessionId.trim();
     }
@@ -53,6 +55,8 @@ export async function POST(request: Request, context: RouteContext) {
     );
     return NextResponse.json(result);
   } catch (error) {
-    return spurErrorResponse(error, "Failed to respawn Spur session");
+    return (
+      quotaBlockedResponse(error) ?? spurErrorResponse(error, "Failed to respawn Spur session")
+    );
   }
 }

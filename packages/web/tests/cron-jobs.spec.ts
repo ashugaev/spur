@@ -19,6 +19,7 @@ const CRON: CronJobsResponse = {
         {
           sourceId: "nightly",
           schedule: "0 3 * * *",
+          enabled: true,
           runOnStart: false,
           disk: "changed",
           recentTicks: ["2026-10-27T03:00:00.000Z"],
@@ -80,14 +81,22 @@ async function mockCron(
   return urls;
 }
 
+/** Cron jobs lives in the footer ⋮ menu. */
+async function openCron(page: Page) {
+  await page.getByRole("button", { name: /^More/ }).click();
+  const item = page.getByRole("menuitem", { name: "Cron jobs" });
+  await expect(item).not.toContainText(/\d/);
+  await item.click();
+}
+
 test.describe("Cron jobs modal", () => {
-  test("footer clock opens the cron list, expands a row and closes on Escape", async ({ page }) => {
+  test("⋮ Cron jobs opens the cron list, expands a row and closes on Escape", async ({ page }) => {
     await mockSessions(page, [], PROJECTS);
     await mockCron(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto("/");
 
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     const dialog = page.getByRole("dialog", { name: "Cron" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText("audit")).toBeVisible();
@@ -107,7 +116,7 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     await mockCron(page);
     await page.goto("/");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     const toggle = page.getByRole("button", { name: /audit/ });
     await toggle.focus();
     await page.keyboard.press("Enter");
@@ -120,7 +129,7 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     const urls = await mockCron(page);
     await page.goto("/?project=my-project");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     await expect(page.getByRole("dialog", { name: "Cron" }).getByText("audit")).toBeVisible();
     expect(new URL(urls[0] ?? "http://x").searchParams.get("project")).toBe("my-project");
   });
@@ -129,7 +138,7 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     await mockCron(page, { status: 502, body: { error: "down" } });
     await page.goto("/");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     await expect(page.getByText("Could not load cron jobs")).toBeVisible();
   });
 
@@ -138,7 +147,7 @@ test.describe("Cron jobs modal", () => {
     await mockCron(page);
     await page.setViewportSize({ width: 390, height: 800 });
     await page.goto("/");
-    await page.getByRole("button", { name: "Cron jobs" }).click();
+    await openCron(page);
     const dialog = page.getByRole("dialog", { name: "Cron" });
     await expect(dialog.getByText("audit")).toBeVisible();
     await expect(dialog.getByText(/^0 3 \* \* \* · /)).toBeVisible();
@@ -149,7 +158,8 @@ test.describe("Cron jobs modal", () => {
     await mockSessions(page, [], PROJECTS);
     const urls = await mockCron(page);
     await page.goto("/");
-    await expect(page.getByRole("button", { name: "Cron jobs" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^More/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cron jobs", exact: true })).toHaveCount(0);
     expect(urls).toEqual([]);
   });
 });
@@ -161,6 +171,7 @@ const EDIT_DRAFT: CronJobEditDraft = {
   ownerPath: "/repo/my-project/spur.yaml",
   revision: "a".repeat(64),
   schedule: "0 5 * * *",
+  enabled: true,
   sourceTriggerIds: ["audit", "sibling"],
   blocks: [
     { prompt: "Disk prompt", agent: "claude", model: "custom-unlisted", reasoningEffort: "high" },
@@ -170,7 +181,7 @@ const EDIT_DRAFT: CronJobEditDraft = {
 
 async function openEditor(page: Page) {
   await page.goto("/");
-  await page.getByRole("button", { name: "Cron jobs" }).click();
+  await openCron(page);
   await page.getByRole("button", { name: /audit/ }).click();
   await page.getByRole("button", { name: "Edit YAML" }).click();
   await expect(page.getByLabel("Block 1 prompt")).toBeVisible();
@@ -191,8 +202,8 @@ test.describe("Cron YAML editor", () => {
       } else await route.fulfill({ json: draft });
     });
     await openEditor(page);
-    await expect(page.getByLabel("Schedule")).toHaveValue("0 5 * * *");
-    await expect(page.getByText(/schedule affects: audit, sibling/)).toBeVisible();
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveValue("0 5 * * *");
+    await expect(page.getByText(/schedule and state affect: audit, sibling/)).toBeVisible();
     await page.getByLabel("Block 2 prompt").fill("Saved second prompt");
     await page.getByRole("button", { name: "Save YAML" }).click();
     await expect(page.getByText("Saved and applied.")).toBeVisible();
@@ -263,7 +274,7 @@ test.describe("Cron YAML editor", () => {
     await expect(page.getByLabel("Block 1 prompt")).toHaveValue("Keep conflicted text");
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Reload YAML" }).click();
-    await expect(page.getByLabel("Schedule")).toHaveValue("0 7 * * *");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveValue("0 7 * * *");
     await expect(page.getByLabel("Block 1 prompt")).toHaveValue("Disk prompt");
   });
 
@@ -279,13 +290,16 @@ test.describe("Cron YAML editor", () => {
       );
     });
     await openEditor(page);
-    await page.getByLabel("Schedule").fill("invalid cron");
+    await page.getByLabel("Schedule", { exact: true }).fill("invalid cron");
     await page.getByRole("button", { name: "Save YAML" }).click();
     const alert = page.getByRole("dialog").getByRole("alert");
     await expect(alert).toContainText("Invalid cron schedule.");
     await expect(alert).toBeFocused();
     await expect(alert).toBeInViewport({ ratio: 1 });
-    await expect(page.getByLabel("Schedule")).toHaveAttribute("aria-invalid", "true");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
     const overflow = await page
       .getByRole("dialog")
       .locator("form")
@@ -293,7 +307,7 @@ test.describe("Cron YAML editor", () => {
     expect(overflow).toBe(false);
     page.once("dialog", (dialog) => dialog.dismiss());
     await page.keyboard.press("Escape");
-    await expect(page.getByLabel("Schedule")).toHaveValue("invalid cron");
+    await expect(page.getByLabel("Schedule", { exact: true })).toHaveValue("invalid cron");
     page.once("dialog", (dialog) => dialog.accept());
     await page.keyboard.press("Escape");
     await expect(page.getByRole("button", { name: "Edit YAML" })).toBeFocused();

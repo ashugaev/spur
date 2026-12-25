@@ -20,6 +20,7 @@ import {
   diffOpenCodeSessionIds,
   hasOpenCodeUserMessageAfter,
   isSupportedOpenCodeVersion,
+  openCodeComposerFocused,
   openCodeDatabasePath,
   OPENCODE_EXPORT_MAX_CONCURRENCY,
   OPENCODE_RESTRICT_WRITES_CONFIG,
@@ -36,6 +37,77 @@ import {
   withOpenCodeLaunchIdentityLock,
   assertOpenCodeCompatibility,
 } from "../../src/agents/opencode.js";
+
+it.each(["empty", "draft", "picker over composer", "compact picker", "outside composer"])(
+  "requires OpenCode cursor focus on an input row (%s)",
+  (state) => {
+    const composer = [
+      "  ┃",
+      state === "draft" ? "  ┃  fixture draft" : "  ┃",
+      "  ┃",
+      "  ┃  Build · Big Pickle OpenCode",
+      `  ╹${"▀".repeat(52)}`,
+      "   /tmp                    tab agents  ctrl+p commands",
+    ];
+    const picker = ["     Select model                               esc", "", "     Search"];
+    const pane =
+      state === "picker over composer"
+        ? { x: 49, y: 2, lines: [...picker, ...composer] }
+        : state === "compact picker"
+          ? { x: 5, y: 2, lines: [...picker, ...composer.slice(3)] }
+          : {
+              x: state === "draft" ? 18 : state === "outside composer" ? 55 : 5,
+              y: 1,
+              lines: composer,
+            };
+    expect(openCodeComposerFocused(pane)).toBe(state === "draft" || state === "empty");
+  },
+);
+
+it.each([
+  "wrapped",
+  "joined controls",
+  "sidebar path",
+  "sidebar commands only",
+  "cursor in sidebar",
+  "misaligned",
+  "quoted picker",
+  "focused picker",
+])(
+  "recognizes the aligned wrapped OpenCode footer without mistaking transcript for a picker (%s)",
+  (state) => {
+    const lines = [
+      "",
+      "   Earlier transcript quotation",
+      state === "quoted picker" || state === "focused picker"
+        ? "   Select model                     esc"
+        : "",
+      "  ┃",
+      "  ┃",
+      "  ┃",
+      "  ┃  Build · Big Pickle OpenCode",
+      `  ╹${"▀".repeat(60)}${state.includes("sidebar") ? "    worktree/sidebar-path" : ""}`,
+      state === "joined controls"
+        ? `${"   /worktree/long-path-tab".padEnd(45)}agentsctrl+p`
+        : `${"   /worktree/long-path-tab".padEnd(51)}ctrl+p`,
+      `${"   long-path-continuation agents".padEnd(state === "misaligned" ? 50 : 51)}commands`,
+      "   more-of-the-long-path",
+    ];
+    if (state === "sidebar commands only") {
+      lines[8] = `${"   /worktree/long-path-tab".padEnd(67)}ctrl+p commands`;
+      lines[9] = "   more-of-the-long-path";
+    }
+    if (state === "focused picker") lines.push("   View all providers ctrl+a");
+    expect(
+      openCodeComposerFocused({ lines, x: state === "cursor in sidebar" ? 70 : 5, y: 4 }),
+    ).toBe(
+      state === "wrapped" ||
+        state === "joined controls" ||
+        state === "sidebar path" ||
+        state === "quoted picker",
+    );
+  },
+);
 
 // Any existing directory: the session's working directory the reads run in.
 const SESSION_CWD = tmpdir();
@@ -709,7 +781,7 @@ describe("OpenCode adapter", () => {
         expect(await spawnCountFor(countPath, "ses_silent")).toBe(1);
 
         for (let step = 1; step <= 10; step += 1) {
-          const at = anchor + step * 6_000;
+          const at = Date.now() + 6_000;
           vi.setSystemTime(at);
           await readOpenCodeState("ses_active", at);
           await readOpenCodeState("ses_silent", silent);
@@ -1105,10 +1177,22 @@ describe("OpenCode adapter", () => {
         await expect(
           scanOpenCodeForTypedMessage(baseline, "/review 986", SESSION_CWD),
         ).resolves.toBe(true);
+        insert(database, "msg_u25", "ses_1", "user", 250);
+        addPart("prt_25", "msg_u25", "Earlier I said Marker QA1: reply ok");
+        await expect(
+          scanOpenCodeForTypedMessage(baseline, "Marker QA1: reply ok", SESSION_CWD, {
+            exact: true,
+          }),
+        ).resolves.toBe(false);
         insert(database, "msg_u3", "ses_1", "user", 300);
         addPart("prt_3", "msg_u3", "Marker   QA1:\r\nreply ok");
         await expect(
           scanOpenCodeForTypedMessage(baseline, "Marker QA1: reply ok", SESSION_CWD),
+        ).resolves.toBe(true);
+        await expect(
+          scanOpenCodeForTypedMessage(baseline, "Marker   QA1:\nreply ok", SESSION_CWD, {
+            exact: true,
+          }),
         ).resolves.toBe(true);
       } finally {
         database.close();

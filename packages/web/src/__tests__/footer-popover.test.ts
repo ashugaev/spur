@@ -131,6 +131,53 @@ describe("useFooterPopover", () => {
     act(() => result.current.toggle());
     expect(result.current.open).toBe(true);
   });
+  it("blur into a descendant sheet keeps open", () => {
+    const container = document.createElement("div");
+    const sheet = document.createElement("div");
+    sheet.style.position = "fixed";
+    const close = document.createElement("button");
+    sheet.append(close);
+    container.append(sheet);
+    const { result } = renderHook(() => useFooterPopover());
+    act(() => result.current.toggle());
+    act(() =>
+      result.current.onBlur({
+        currentTarget: container,
+        relatedTarget: close,
+      } as unknown as FocusEvent<HTMLDivElement>),
+    );
+    expect(result.current.open).toBe(true);
+  });
+
+  it("hover false ignores mouseenter and mouseleave", () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useFooterPopover({ hover: false }));
+    act(() => {
+      result.current.onMouseEnter();
+      vi.runAllTimers();
+    });
+    expect(result.current.open).toBe(false);
+    act(() => result.current.toggle());
+    act(() => result.current.onMouseLeave());
+    expect(result.current.open).toBe(true);
+  });
+
+  it("pin opens and survives mouseleave", () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useFooterPopover());
+    act(() => {
+      result.current.onMouseEnter();
+      vi.runAllTimers();
+    });
+    act(() => result.current.pin());
+    act(() => result.current.onMouseLeave());
+    expect(result.current.open).toBe(true);
+    act(() => result.current.dismiss());
+    expect(result.current.open).toBe(false);
+    act(() => result.current.pin());
+    expect(result.current.open).toBe(true);
+  });
+
   describe("closeDelayMs", () => {
     it("keeps the popover open until the grace elapses", () => {
       vi.useFakeTimers();

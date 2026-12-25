@@ -1,19 +1,17 @@
 import type { SpurEvent } from "./event-sources/types.js";
 import { writeStderr } from "./io.js";
 
-type EventListener = (event: SpurEvent) => void;
+export class EventBus<E = SpurEvent> {
+  private readonly listeners = new Set<(event: E) => void>();
 
-export class EventBus {
-  private readonly listeners = new Set<EventListener>();
-
-  subscribe(listener: EventListener): () => void {
+  subscribe(listener: (event: E) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
-  emit(event: SpurEvent): void {
+  emit(event: E): void {
     for (const listener of this.listeners) {
       try {
         listener(event);

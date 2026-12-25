@@ -19,6 +19,7 @@ import {
   managedAuthLaunch,
   publicAuthSession,
   scrubManagedClaudeHome,
+  withoutParentManagedAuth,
 } from "../../src/auth-launch.js";
 import { _buildPaneEnvForTests as buildPaneEnv } from "../../src/runtime-tmux.js";
 import { buildCodexPlan } from "../../src/agents/codex.js";
@@ -54,6 +55,40 @@ describe("managed native authorization launch", () => {
     vi.unstubAllEnvs();
     for (const directory of directories.splice(0))
       rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("drops a parent managed binding from an inherited env and keeps host routing", () => {
+    const toolDir = join(home, "tool");
+    const inherited = {
+      SPUR_SESSION_TOOL_DIR: toolDir,
+      CLAUDE_CONFIG_DIR: join(toolDir, "managed-claude-home"),
+      SPUR_AUTH_PROXY_TOKEN: "SENTINEL_PARENT_CODEX_TOKEN",
+      ANTHROPIC_BASE_URL: "SENTINEL_PARENT_URL",
+      ANTHROPIC_AUTH_TOKEN: "SENTINEL_PARENT_TOKEN_DO_NOT_USE",
+      ANTHROPIC_MODEL: "kept-model",
+      ANTHROPIC_API_KEY: "SENTINEL_HOST_CLAUDE_KEY",
+      OPENAI_API_KEY: "SENTINEL_HOST_OPENAI_KEY",
+      SPUR_ENV_SCRUB_KEEP: "keep",
+    };
+    const original = { ...inherited };
+    const kept = {
+      SPUR_SESSION_TOOL_DIR: toolDir,
+      ANTHROPIC_MODEL: "kept-model",
+      ANTHROPIC_API_KEY: "SENTINEL_HOST_CLAUDE_KEY",
+      OPENAI_API_KEY: "SENTINEL_HOST_OPENAI_KEY",
+      SPUR_ENV_SCRUB_KEEP: "keep",
+    };
+    expect(withoutParentManagedAuth(inherited)).toEqual(kept);
+    expect(inherited).toEqual(original);
+
+    const host = { ...inherited, CLAUDE_CONFIG_DIR: join(home, "host-claude") };
+    expect(withoutParentManagedAuth(host)).toEqual({
+      ...kept,
+      CLAUDE_CONFIG_DIR: host.CLAUDE_CONFIG_DIR,
+      ANTHROPIC_BASE_URL: host.ANTHROPIC_BASE_URL,
+      ANTHROPIC_AUTH_TOKEN: host.ANTHROPIC_AUTH_TOKEN,
+    });
+    expect(host).toEqual({ ...original, CLAUDE_CONFIG_DIR: host.CLAUDE_CONFIG_DIR });
   });
 
   it("shares host Claude user config and user MCP servers without credentials", async () => {

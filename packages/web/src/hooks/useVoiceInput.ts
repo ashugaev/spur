@@ -23,6 +23,7 @@ type VoiceInputContextKey =
   | "spawn"
   | "dashboard-search"
   | `session:${string}`
+  | `needs-input:${string}`
   | `terminal:${string}`
   | `desk-spawn:${string}`
   | `respawn:${string}`

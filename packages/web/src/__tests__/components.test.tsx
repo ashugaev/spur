@@ -8,20 +8,22 @@ import {
   type RenderOptions,
 } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
 import { StatusBar } from "@/components/StatusBar";
 import { SAFE_GAP_X_CLASS } from "@/design/classes";
+import { ThemeProvider } from "@/lib/theme-context";
 import manifest from "@/app/manifest";
 import { metadata } from "@/app/layout";
 import { generateMetadata as generateSessionMetadata } from "@/app/sessions/[id]/page";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
-import { SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
+import { readSpawnDraft, SPAWN_DRAFT_STORAGE_KEY, writeSpawnDraft } from "@/lib/spawn-draft";
 import { spurRequestJson } from "@/lib/spur-daemon";
 import type * as versionSwitchContextModule from "@/lib/version-switch-context";
 import type { VersionSwitchPhase } from "@/lib/version-switch-context";
+import { dashboardReadResponse } from "./fixtures/dashboard-responses";
 
 vi.mock("@/lib/spur-daemon", () => ({
   spurRequestJson: vi.fn(),
@@ -284,7 +286,13 @@ describe("Dashboard", () => {
     expect(screen.getByRole("link", { name: /WEB-17/ })).toBeInTheDocument();
   });
 
-  it("spawns from the prefilled backlog modal with the tracker link in slots.links", async () => {
+  it.each([
+    ["keeps the guard and tracker link when editing a direct Take prompt", "available"],
+    ["keeps a refused Take draft until the ordinary Spawn Clear action detaches it", "removed"],
+    ["keeps the Take project locked until Clear enables ordinary project selection", "project"],
+    ["preserves a lost-response Take batch through prompt corrections until Clear", "retry"],
+    ["reopens an unsubmitted Take in its original project without a saved batch", "unsubmitted"],
+  ] as const)("%s", async (_name, result) => {
     const backlogItem = {
       provider: "jira",
       projectId: "api",
@@ -296,31 +304,87 @@ describe("Dashboard", () => {
       fetchedAt: "2026-06-16T12:00:00.000Z",
       position: 0,
     };
-    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+    let available = true;
+    let submissions = 0;
+    let batchSequence = 0;
+    let holdPreview = false;
+    let resolveStalePreview: ((response: Response) => void) | undefined;
+    const originalPrompt = `Work on WEB-17: Fix checkout\n\n${backlogItem.url}`;
+    const replacementPrompt = "Start an unrelated task";
+    const takePrompt = "Fix chekout";
+    const correctedTakePrompt = "Fix checkout";
+    const committed = {
+      error: "Session api-backlog-1 was already created",
+      code: "spawn_committed",
+      sessionId: "api-backlog-1",
+    };
+    const committedTakeMessage = /Session api-backlog-1 was already created from this Take/;
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
+      if (url === "/api/projects")
+        return Response.json([
+          ...sessionsPayload().projects,
+          { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+        ]);
+      if (url === "/api/backlog?project=api") return Response.json(available ? [backlogItem] : []);
+      if (url === "/api/backlog?project=web") return Response.json([]);
       if (url.startsWith("/api/models"))
         return new Response(JSON.stringify({ models: [{ id: "opus", label: "Opus" }] }));
       if (url.startsWith("/api/projects/") && url.includes("/spawn-defaults"))
-        return new Response(JSON.stringify({ model: null, worktree: true }));
+        return Response.json({ model: null, worktree: result !== "unsubmitted" });
       if (url.endsWith("/preflight-batches"))
-        return new Response(JSON.stringify({ preflightBatchId: "test-batch" }));
-      if (url === "/api/preflight")
-        return new Response(JSON.stringify({ branch: null }), { status: 200 });
+        return Response.json({ preflightBatchId: `test-batch-${++batchSequence}` });
+      if (url === "/api/preflight") {
+        if (result === "retry" && submissions > 0 && batchSequence === 1)
+          return Response.json(committed, { status: 409 });
+        if (holdPreview) {
+          return new Promise<Response>((resolve) => {
+            resolveStalePreview = resolve;
+          });
+        }
+        return Response.json({ branch: null });
+      }
       if (url === "/api/spawn") {
+        submissions++;
         expect(init?.method).toBe("POST");
+        const detached =
+          (submissions === 2 && (result === "removed" || result === "project")) ||
+          (submissions === 4 && result === "retry");
+        let expectedPrompt = originalPrompt;
+        if (result === "available" || (detached && result !== "project")) {
+          expectedPrompt = replacementPrompt;
+        } else if (result === "retry") {
+          expectedPrompt = submissions === 1 ? takePrompt : correctedTakePrompt;
+        }
         expect(JSON.parse(String(init?.body))).toEqual({
-          projectId: "api",
-          prompt: "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
+          projectId: detached && result === "project" ? "web" : "api",
+          prompt: expectedPrompt,
           agent: "claude",
           model: "opus",
-          overrides: { worktree: true },
-          preflightBatchId: "test-batch",
-          slots: { links: [{ label: "tracker", url: "https://jira.example.com/browse/WEB-17" }] },
+          overrides: { worktree: result !== "unsubmitted" },
+          preflightBatchId: detached ? "test-batch-2" : "test-batch-1",
+          ...(!detached && {
+            slots: { links: [{ label: "tracker", url: backlogItem.url }] },
+            backlogUrl: backlogItem.url,
+          }),
         });
+        if ((result === "removed" || result === "project") && !detached) {
+          return Response.json(
+            {
+              error:
+                "Backlog item is no longer available. Close this form and choose another item.",
+            },
+            { status: 409 },
+          );
+        }
+        if (result === "retry" && !detached) {
+          if (submissions === 1) throw new Error("Response lost");
+          return Response.json(committed, { status: 409 });
+        }
         return new Response(
           JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-backlog-1" }),
           { status: 201 },
@@ -330,34 +394,309 @@ describe("Dashboard", () => {
     });
 
     window.history.replaceState(null, "", "/?project=api");
-    render(<Dashboard />);
+    const client = createTestQueryClient();
+    rtlRender(
+      <QueryClientProvider client={client}>
+        <Dashboard />
+      </QueryClientProvider>,
+    );
 
     await expandBacklog();
 
     fireEvent.click(screen.getByRole("button", { name: "Take task" }));
 
     await waitFor(() => {
-      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
-        "Work on WEB-17: Fix checkout\n\nhttps://jira.example.com/browse/WEB-17",
-      );
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(originalPrompt);
     });
+    expect(screen.getByRole("combobox", { name: "Spawn project" })).toBeDisabled();
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
     });
+    if (result === "retry") {
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: takePrompt },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+      expect(await screen.findByText("Response lost")).toBeVisible();
+    }
+    if (result !== "available" && result !== "unsubmitted") {
+      available = false;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["dashboard-backlog", "api"] });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Take task" })).not.toBeInTheDocument(),
+      );
+    }
+    if (result === "retry" || result === "unsubmitted") {
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      if (result === "unsubmitted") {
+        expect(window.localStorage.getItem(SPAWN_DRAFT_STORAGE_KEY)).toContain(
+          '"preflightBatchId":null',
+        );
+      }
+      selectProjectFilter("Web");
+      fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("api");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      if (result === "retry") {
+        expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(takePrompt);
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: correctedTakePrompt },
+        });
+        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+      }
+    }
+    if (result === "available") {
+      fireEvent.click(screen.getByRole("button", { name: "Clear spawn prompt" }));
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: replacementPrompt },
+      });
+    }
     fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
 
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/api/spawn",
-        expect.objectContaining({
-          method: "POST",
-          body: expect.stringContaining(
-            '"slots":{"links":[{"label":"tracker","url":"https://jira.example.com/browse/WEB-17"}]}}',
-          ),
-        }),
+    if (result !== "available" && result !== "unsubmitted") {
+      const message =
+        result === "retry"
+          ? committedTakeMessage
+          : "Backlog item is no longer available. Close this form and choose another item.";
+      expect(await screen.findByText(message)).toBeVisible();
+      await waitFor(() => expect(submissions).toBe(result === "retry" ? 2 : 1));
+      expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(
+        result === "retry" ? correctedTakePrompt : originalPrompt,
       );
+      if (result === "retry") {
+        fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+        await waitFor(() => expect(submissions).toBe(3));
+        expect(await screen.findByText(committedTakeMessage)).toBeVisible();
+        expect(batchSequence).toBe(1);
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        holdPreview = result === "removed";
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      }
+
+      if (result === "project") {
+        const projectSelect = screen.getByRole("combobox", { name: "Spawn project" });
+        expect(projectSelect).toBeDisabled();
+        fireEvent.change(projectSelect, { target: { value: "web" } });
+        expect(projectSelect).toHaveValue("api");
+        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        expect(projectSelect).toBeEnabled();
+        fireEvent.change(projectSelect, { target: { value: "web" } });
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: originalPrompt },
+        });
+      } else {
+        if (holdPreview)
+          await waitFor(() => expect(resolveStalePreview).toBeDefined(), { timeout: 3_000 });
+        // Typing can empty the prompt while retaining the Take. Clear still offers detachment.
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: "" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+        expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveFocus();
+        fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+          target: { value: replacementPrompt },
+        });
+        holdPreview = false;
+        await act(async () => {
+          resolveStalePreview?.(
+            Response.json({ branch: null, preflightBatchId: "obsolete-batch" }),
+          );
+        });
+        // Persist the detached draft even when closed before the next submit.
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+      }
+      await waitFor(() => expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+    }
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+    );
+    expect(submissions).toBe(
+      result === "retry" ? 4 : result === "available" || result === "unsubmitted" ? 1 : 2,
+    );
+  });
+
+  it.each([
+    ["requires a project before submitting an unscoped v3 Take draft", "legacy"],
+    ["leaves an unscoped v4 Take draft only after explicit Clear", "clear"],
+    ["retains the saved Take batch until its project returns", "return"],
+    ["keeps the original Take when another project is attempted during a catalog gap", "alternate"],
+    ["waits for the project catalog before restoring a scoped Take batch", "cold"],
+  ] as const)("%s", async (_name, scenario) => {
+    const url = "https://jira.example.com/browse/WEB-17";
+    const prompt = "Edited task with no tracker URL in its text";
+    const scoped = scenario === "return" || scenario === "alternate" || scenario === "cold";
+    const api = sessionsPayload().projects[0];
+    const web = { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" };
+    let projects = scoped ? [web] : [api, web];
+    const submissions: unknown[] = [];
+    let resolveCatalog: ((response: Response) => void) | undefined;
+    const coldCatalog = new Promise<Response>((resolve) => {
+      resolveCatalog = resolve;
     });
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const path = typeof input === "string" ? input : input.url;
+      if (path === "/api/projects")
+        return scenario === "cold" ? coldCatalog : Response.json(projects);
+      if (path === "/api/runtime/resources" || path === "/api/runtime/voice")
+        return Response.json({ available: false });
+      if (path.startsWith("/api/models"))
+        return Response.json({ models: [{ id: "opus", label: "Opus" }] });
+      if (path.includes("/spawn-defaults")) return Response.json({ model: null, worktree: false });
+      if (path.endsWith("/preflight-batches"))
+        return Response.json({ preflightBatchId: "new-batch" });
+      if (path === "/api/spawn") {
+        submissions.push(JSON.parse(String(init?.body)) as unknown);
+        if (scenario === "clear")
+          return Response.json(sessionsPayload().sessions[0], { status: 201 });
+        return Response.json({ error: "Tracker item unavailable" }, { status: 409 });
+      }
+      if (scenario === "cold") {
+        const { lifecycleInstanceId, sessions } = sessionsPayload();
+        return Response.json({ lifecycleInstanceId, sessions, backlog: [] });
+      }
+      return Response.json({ ...sessionsPayload(), projects, backlog: [] });
+    });
+    window.localStorage.setItem(
+      SPAWN_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        version: scoped ? 5 : scenario === "legacy" ? 3 : 4,
+        savedAt: Date.now(),
+        prompt,
+        agent: "claude",
+        model: null,
+        reasoningIntent: { kind: "default-new" },
+        branch: "",
+        branchIsExplicit: false,
+        workspaceMode: "shared",
+        workspaceModeConfirmedFor: scenario === "cold" ? "api" : null,
+        defaultBranch: "",
+        planMode: false,
+        selfDestruct: false,
+        selfDestructConditions: "",
+        steps: [],
+        trackerUrl: url,
+        sessionMode: null,
+        ...(scoped
+          ? {
+              trackerProjectId: "api",
+              preflightBatchId: "saved-batch",
+              preflightBatchProjectId: "api",
+            }
+          : scenario === "clear"
+            ? { preflightBatchId: null, preflightBatchProjectId: null }
+            : {}),
+      }),
+    );
+    window.history.replaceState(null, "", "/?project=web");
+    const client = createTestQueryClient();
+    rtlRender(
+      <QueryClientProvider client={client}>
+        <Dashboard />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Spawn Session" }));
+    const select = screen.getByRole("combobox", { name: "Spawn project" });
+    if (scenario !== "cold") await screen.findByRole("option", { name: "Web" });
+    expect(select).toHaveValue("");
+    expect(
+      screen.getByRole("option", {
+        name: scoped
+          ? `api (${scenario === "cold" ? "checking" : "unavailable"})`
+          : "Select a project",
+      }),
+    ).toBeDisabled();
+    if (scoped) expect(select).toBeDisabled();
+    expect(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER)).toHaveValue(prompt);
+    expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+      key: "Enter",
+      metaKey: true,
+    });
+    expect(submissions).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/preflight", expect.anything());
+    expect(
+      fetchMock.mock.calls.map(([input]) => (typeof input === "string" ? input : input.url)),
+    ).not.toEqual(expect.arrayContaining([expect.stringContaining("/spawn-defaults")]));
+
+    if (scenario === "alternate") {
+      fireEvent.change(select, { target: { value: "web" } });
+      expect(select).toHaveValue("");
+      expect(screen.getByRole("button", { name: "Spawn" })).toBeDisabled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(readSpawnDraft()).toMatchObject({
+      trackerUrl: url,
+      trackerProjectId: scoped ? "api" : null,
+      preflightBatchId: scoped ? "saved-batch" : null,
+    });
+    if (scenario === "legacy") {
+      selectProjectFilter("API");
+      // A closed draft must not acquire the filtered project through debounced preflight.
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 550)));
+      expect(readSpawnDraft()).toMatchObject({ trackerProjectId: null, preflightBatchId: null });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    expect(screen.getByRole("combobox", { name: "Spawn project" })).toHaveValue("");
+
+    if (scenario === "clear") {
+      fireEvent.click(screen.getByRole("button", { name: "Clear prompt and leave Take" }));
+      fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+        target: { value: "Independent work" },
+      });
+    } else if (scenario === "return" || scenario === "alternate") {
+      projects = [api, web];
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["dashboard-projects"] });
+      });
+    } else if (scenario === "cold") {
+      await act(async () => {
+        resolveCatalog?.(Response.json([api, web]));
+      });
+    } else {
+      fireEvent.change(screen.getByRole("combobox", { name: "Spawn project" }), {
+        target: { value: "api" },
+      });
+    }
+    if (scenario !== "clear") {
+      const confirmed = screen.getByRole("combobox", { name: "Spawn project" });
+      await waitFor(() => expect(confirmed).toHaveValue("api"));
+      expect(confirmed).toBeDisabled();
+      if (scenario === "alternate" || scenario === "legacy") {
+        fireEvent.change(confirmed, { target: { value: "web" } });
+        expect(confirmed).toHaveValue("api");
+      }
+    }
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Spawn model" })).toHaveTextContent("Opus");
+      expect(screen.getByRole("button", { name: "Spawn" })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+    await waitFor(() => expect(submissions).toHaveLength(1));
+    expect(submissions[0]).toMatchObject({
+      projectId: scenario === "clear" ? "web" : "api",
+      prompt: scenario === "clear" ? "Independent work" : prompt,
+      preflightBatchId: scoped ? "saved-batch" : "new-batch",
+    });
+    if (scenario === "clear") {
+      expect(submissions[0]).not.toHaveProperty("backlogUrl");
+      expect(submissions[0]).not.toHaveProperty("slots");
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Spawn" })).not.toBeInTheDocument(),
+      );
+    } else {
+      expect(submissions[0]).toMatchObject({
+        backlogUrl: url,
+        slots: { links: [{ label: "tracker", url }] },
+      });
+      expect(await screen.findByText("Tracker item unavailable")).toBeVisible();
+    }
   });
 
   it("restores edits for the same backlog item and seeds a different item", async () => {
@@ -776,9 +1115,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsPayload());
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -789,7 +1127,11 @@ describe("Dashboard", () => {
     });
 
     expect(screen.getByTestId("project-filter-chevron")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/api/sessions", expect.any(Object));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/sessions?limit=100&project=api",
+      expect.objectContaining({ headers: { "x-spur-session-summary": "1" } }),
+    );
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/sessions", expect.any(Object));
   });
 
   it("preserves the explicit project filter in session links", async () => {
@@ -801,9 +1143,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsPayload());
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -813,36 +1154,34 @@ describe("Dashboard", () => {
     expect(sessionLink).toHaveAttribute("href", "/sessions/api-a1?project=api");
   });
 
-  it("switches project filters without refetching sessions", async () => {
+  it("requests the selected project's sessions when switching filters", async () => {
+    const firstSession = sessionsPayload().sessions[0];
+    const sessionsData = {
+      projects: [
+        { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+        { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
+      ],
+      lifecycleInstanceId: "test-instance",
+      sessions: [
+        firstSession,
+        {
+          ...firstSession,
+          id: "web-a1",
+          project: "web",
+          prompt: "Ship web",
+          tmuxSession: "web-a1",
+          worktreePath: "/tmp/web-a1",
+        },
+      ],
+    };
     const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-              { id: "web", name: "Web", configured: true, prefix: "web", path: "/repo/web" },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [
-              sessionsPayload().sessions[0],
-              {
-                ...sessionsPayload().sessions[0],
-                id: "web-a1",
-                project: "web",
-                prompt: "Ship web",
-                tmuxSession: "web-a1",
-                worktreePath: "/tmp/web-a1",
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -858,10 +1197,11 @@ describe("Dashboard", () => {
       expect(screen.getByRole("link", { name: "Ship web" })).toBeInTheDocument();
     });
 
-    const sessionFetchCalls = fetchMock.mock.calls.filter(
-      ([input]) => (typeof input === "string" ? input : input.url) === "/api/sessions",
-    );
-    expect(sessionFetchCalls).toHaveLength(1);
+    expect(screen.queryByRole("link", { name: "Fix auth" })).not.toBeInTheDocument();
+    const sessionFetchUrls = fetchMock.mock.calls
+      .map(([input]) => (input instanceof Request ? input.url : input.toString()))
+      .filter((url) => url === "/api/sessions" || url.startsWith("/api/sessions?"));
+    expect(sessionFetchUrls).toEqual(["/api/sessions", "/api/sessions?limit=100&project=web"]);
   });
 
   it("collapses the Stopped category by default on mobile until expanded", async () => {
@@ -961,6 +1301,19 @@ describe("Dashboard", () => {
 
   it("resets search and project filters from the empty state action", async () => {
     window.history.replaceState(null, "", "/?project=api");
+    const fixture = {
+      ...sessionsPayload(),
+      sessions: [
+        {
+          ...sessionsPayload().sessions[0],
+          id: "web-a1",
+          project: "web",
+          prompt: "Ship web",
+          tmuxSession: "web-a1",
+          worktreePath: "/tmp/web-a1",
+        },
+      ],
+    };
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -968,26 +1321,8 @@ describe("Dashboard", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
       }
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [
-              {
-                ...sessionsPayload().sessions[0],
-                id: "web-a1",
-                project: "web",
-                prompt: "Ship web",
-                tmuxSession: "web-a1",
-                worktreePath: "/tmp/web-a1",
-              },
-            ],
-          }),
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, fixture);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -1361,7 +1696,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2301,7 +2638,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2336,7 +2675,9 @@ describe("Dashboard", () => {
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      return new Response(JSON.stringify(sessionsData));
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
@@ -2743,7 +3084,7 @@ describe("Dashboard", () => {
       target: { value: "Generate a branch" },
     });
     const branchInput = screen.getByLabelText("branch name");
-    fireEvent.change(branchInput, { target: { value: "!!!" } });
+    fireEvent.change(branchInput, { target: { value: "?*:" } });
     fireEvent.blur(branchInput);
 
     expect(branchInput).toHaveValue("");
@@ -2754,6 +3095,89 @@ describe("Dashboard", () => {
       },
       { timeout: 1_500 },
     );
+  });
+
+  it("posts a preflight branch with its case kept after blur", async () => {
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/preflight-batches"))
+        return new Response(JSON.stringify({ preflightBatchId: "allocated-batch" }));
+      if (url === "/api/runtime/resources")
+        return new Response(JSON.stringify({ available: false }));
+      if (url === "/api/runtime/voice")
+        return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
+      if (url === "/api/sessions")
+        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
+      if (url === "/api/models?agent=claude")
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      if (url.startsWith("/api/projects/") && url.includes("/spawn-defaults"))
+        return new Response(JSON.stringify({ model: null, worktree: true }));
+      if (url === "/api/preflight") {
+        return new Response(JSON.stringify({ branch: "claude-PROJ-5542" }), { status: 200 });
+      }
+      if (url === "/api/spawn")
+        return new Response(JSON.stringify({ ...sessionsPayload().sessions[0], id: "api-9" }), {
+          status: 201,
+        });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("button", { name: "Spawn Session" });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    fireEvent.change(screen.getByPlaceholderText(SPAWN_PROMPT_PLACEHOLDER), {
+      target: { value: "Generate a branch" },
+    });
+    const branchInput = screen.getByLabelText("branch name");
+    await waitFor(
+      () => {
+        expect(branchInput).toHaveValue("claude-PROJ-5542");
+      },
+      { timeout: 1_500 },
+    );
+    fireEvent.blur(branchInput);
+    expect(branchInput).toHaveValue("claude-PROJ-5542");
+    expect(screen.queryByText(/will create/)).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Spawn" })).not.toBeDisabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/spawn", expect.anything());
+    });
+    const spawnCall = fetchMock.mock.calls.find(([url]) => url === "/api/spawn");
+    expect(JSON.parse(String(spawnCall?.[1]?.body)).branch).toBe("claude-PROJ-5542");
+  });
+
+  it("cleans a typed branch on blur without changing its case", async () => {
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/preflight-batches"))
+        return new Response(JSON.stringify({ preflightBatchId: "allocated-batch" }));
+      if (url === "/api/runtime/resources")
+        return new Response(JSON.stringify({ available: false }));
+      if (url === "/api/runtime/voice")
+        return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
+      if (url === "/api/sessions")
+        return new Response(JSON.stringify(sessionsPayload()), { status: 200 });
+      if (url === "/api/models?agent=claude")
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      if (url.startsWith("/api/projects/") && url.includes("/spawn-defaults"))
+        return new Response(JSON.stringify({ model: null, worktree: true }));
+      if (url === "/api/preflight")
+        return new Response(JSON.stringify({ branch: null }), { status: 200 });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<Dashboard />);
+    await screen.findByRole("button", { name: "Spawn Session" });
+    fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
+    const branchInput = screen.getByLabelText("branch name");
+    fireEvent.change(branchInput, { target: { value: "Test 2" } });
+    fireEvent.blur(branchInput);
+
+    expect(branchInput).toHaveValue("Test-2");
   });
 
   it("keeps prompt edits made before projects finish loading", async () => {
@@ -2993,7 +3417,7 @@ describe("Dashboard", () => {
     expect(screen.queryByLabelText("step 1")).not.toBeInTheDocument();
   });
 
-  it("keeps a matching project filter and URL unchanged while showing the new placeholder", async () => {
+  it.each([false, true])("keeps project on spawn (list held: %s)", async (holdSessionRead) => {
     window.history.replaceState(null, "", "/?project=api");
     const sessionsData = {
       projects: [
@@ -3014,6 +3438,7 @@ describe("Dashboard", () => {
       tmuxSession: "api-spawn-1",
       worktreePath: "/tmp/worktrees/api-spawn-1",
     };
+    const heldReads: AbortSignal[] = [];
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
@@ -3032,16 +3457,19 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsData), { status: 200 });
+      if (holdSessionRead && url.startsWith("/api/sessions?")) {
+        if (init?.signal) heldReads.push(init.signal);
+        return new Promise<Response>(() => {});
       }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url} ${JSON.stringify(init)}`);
     });
 
     render(<Dashboard />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Spawn Session" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Project filter: API" })).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Spawn Session" }));
@@ -3060,6 +3488,10 @@ describe("Dashboard", () => {
 
     expect(projectFilterButton()).toHaveTextContent("API");
     expect(window.location.search).toBe("?project=api");
+    if (holdSessionRead) {
+      expect(heldReads[0]?.aborted).toBe(true);
+      expect(heldReads).toHaveLength(2);
+    }
   });
 
   it("keeps a mismatched project filter and URL unchanged without showing the new placeholder", async () => {
@@ -3103,9 +3535,8 @@ describe("Dashboard", () => {
         expect(init?.method).toBe("POST");
         return new Response(JSON.stringify(spawned), { status: 201 });
       }
-      if (url === "/api/sessions") {
-        return new Response(JSON.stringify(sessionsData), { status: 200 });
-      }
+      const dashboardResponse = dashboardReadResponse(url, sessionsData);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url} ${JSON.stringify(init)}`);
     });
 
@@ -3720,19 +4151,52 @@ describe("StatusBar", () => {
     vi.useRealTimers();
   });
 
+  const STATUS_TRIGGER = /^Show aggregated system status/;
+
   function mockStatusBarFetch({
     resources,
     github,
     gitlab,
+    usage,
+    accounts,
   }: {
     resources: Record<string, unknown>;
     github?: Record<string, unknown>;
     gitlab?: Record<string, unknown>;
+    usage?: Record<string, unknown> | "fail";
+    accounts?: Record<string, unknown>;
   }) {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources") {
         return new Response(JSON.stringify(resources));
+      }
+      if (url === "/api/usage") {
+        if (usage === "fail") return new Response("{}", { status: 502 });
+        return new Response(
+          JSON.stringify(
+            usage ?? { generatedAt: "2026-04-28T10:00:00.000Z", quotas: [], tokens: [] },
+          ),
+        );
+      }
+      if (url === "/api/auth-accounts") {
+        return new Response(
+          JSON.stringify(
+            accounts ?? {
+              accounts: [],
+              pools: {
+                claude: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+                codex: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+              },
+            },
+          ),
+        );
+      }
+      if (url === "/api/runtime/info") {
+        return new Response(JSON.stringify({ version: "0.42.1" }));
+      }
+      if (url === "/api/runtime/versions") {
+        return new Response(JSON.stringify({ current: "0.42.1", available: [] }));
       }
       if (url === "/api/github-status") {
         return new Response(
@@ -3752,45 +4216,358 @@ describe("StatusBar", () => {
     });
   }
 
-  function renderStatusBar(
-    onOpenCron: () => void = () => undefined,
-    onOpenUsage: () => void = () => undefined,
-  ) {
+  function renderStatusBar(onOpenCron: () => void = () => undefined) {
     const client = createTestQueryClient();
     client.setQueryData(["sessions"], { sessions: [], projects: [], daemonAlive: true });
     const Wrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      <QueryClientProvider client={client}>
+        <ThemeProvider>{children}</ThemeProvider>
+      </QueryClientProvider>
     );
-    return rtlRender(<StatusBar onOpenCron={onOpenCron} onOpenUsage={onOpenUsage} />, {
-      wrapper: Wrapper,
-    });
+    return rtlRender(<StatusBar onOpenCron={onOpenCron} />, { wrapper: Wrapper });
   }
 
-  it("opens cron jobs from the first button of the right cluster", () => {
-    const onOpenCron = vi.fn();
-    renderStatusBar(onOpenCron);
-    const button = screen.getByRole("button", { name: "Cron jobs" });
-    expect(screen.getByTestId("status-bar-right-cluster").firstElementChild).toBe(button);
-    fireEvent.click(button);
-    expect(onOpenCron).toHaveBeenCalledTimes(1);
+  /** Opens the status popover; platform rows live inside it. */
+  async function openStatus() {
+    fireEvent.click(await screen.findByRole("button", { name: STATUS_TRIGGER }));
+  }
+
+  const okUsageSource = (source: string, ...used: number[]) => ({
+    provider: "claude",
+    source,
+    label: source,
+    fetchedAt: "2026-04-28T10:00:00.000Z",
+    status: "ok",
+    plan: null,
+    windows: used.map((usedPercent, index) => ({
+      label: `w${index}`,
+      usedPercent,
+      remainingPercent: 100 - usedPercent,
+      resetsAt: null,
+    })),
   });
 
-  it("opens usage from the second button of the right cluster", () => {
-    const fetchSpy = vi.spyOn(global, "fetch");
-    const onOpenUsage = vi.fn();
-    renderStatusBar(undefined, onOpenUsage);
-    const button = screen.getByRole("button", { name: "Usage" });
-    const cluster = screen.getByTestId("status-bar-right-cluster");
-    expect(cluster.children[0]).toBe(screen.getByRole("button", { name: "Cron jobs" }));
-    expect(cluster.children[1]).toBe(button);
-    fireEvent.click(button);
-    expect(onOpenUsage).toHaveBeenCalledTimes(1);
-    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes("/api/usage"))).toBe(false);
+  it("StatusBar renders four slots: status, quota, version, more", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    const footer = screen.getByRole("contentinfo");
+    const row = footer.querySelector(":scope > div")!;
+    const buttons = within(row as HTMLElement).getAllByRole("button");
+    expect(buttons.map((button) => button.getAttribute("data-testid"))).toEqual([
+      "status-slot",
+      "quota-slot",
+      "version-slot",
+      "more-slot",
+    ]);
+    expect(row.className).toContain("relative");
+    expect(row.children[2]?.className).toBe("flex-1");
+    for (const name of [/^Cron jobs$/, /^Usage$/, /^Theme$/, /Manage agent accounts/]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(screen.queryByLabelText(/GitHub connection/)).toBeNull();
+  });
+
+  it("keeps the bar one 24px row with no wrap and no filter on the footer", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    const footer = screen.getByRole("contentinfo");
+    const classes = footer.className.split(" ");
+    expect(classes).toEqual(expect.arrayContaining(["h-6", "fixed", "z-40"]));
+    expect(footer.className).not.toMatch(
+      /flex-wrap|min-h-|py-1|backdrop|blur|filter|transform|contain/,
+    );
+    const row = footer.querySelector(":scope > div")!;
+    expect(row.className.split(" ")).toEqual(
+      expect.arrayContaining(["flex", "h-full", "items-start", "gap-0.5", "sm:gap-1"]),
+    );
+    expect(row.className).not.toContain("flex-wrap");
+    // The blur rides a childless fill layer, so it never contains the fixed sheets.
+    const fill = screen.getByTestId("status-bar-fill");
+    expect(fill.className).toContain("backdrop-blur-[8px]");
+    expect(fill.className).toContain("absolute");
+    expect(fill.childElementCount).toBe(0);
+  });
+
+  it("opens cron jobs from the more menu and closes the menu", async () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    const onOpenCron = vi.fn();
+    renderStatusBar(onOpenCron);
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const menu = screen.getByRole("menu", { name: "More" });
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Cron jobs", "Accounts"]);
+    expect(within(menu).getByRole("menuitem", { name: "Cron jobs" }).textContent).not.toMatch(/\d/);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Cron jobs" }));
+    expect(onOpenCron).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("more menu holds only menuitems; separator and theme radiogroup sit beside it", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const menu = screen.getByRole("menu", { name: "More" });
+    expect([...menu.children].map((child) => child.getAttribute("role"))).toEqual([
+      "menuitem",
+      "menuitem",
+    ]);
+    const shell = menu.parentElement!;
+    expect(within(shell).getByRole("separator")).toBeInTheDocument();
+    expect(menu).not.toContainElement(screen.getByRole("radiogroup", { name: "Theme" }));
+    expect(shell).toContainElement(screen.getByRole("radiogroup", { name: "Theme" }));
+  });
+
+  it("more menu: one tab stop, arrows wrap, Home and End jump", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const menu = screen.getByRole("menu", { name: "More" });
+    const [cron, accounts] = within(menu).getAllByRole("menuitem");
+    expect([cron!.tabIndex, accounts!.tabIndex]).toEqual([0, -1]);
+    cron!.focus();
+    fireEvent.keyDown(cron!, { key: "ArrowDown" });
+    expect(accounts).toHaveFocus();
+    fireEvent.keyDown(accounts!, { key: "ArrowDown" });
+    expect(cron).toHaveFocus();
+    fireEvent.keyDown(cron!, { key: "ArrowUp" });
+    expect(accounts).toHaveFocus();
+    fireEvent.keyDown(accounts!, { key: "Home" });
+    expect(cron).toHaveFocus();
+    fireEvent.keyDown(cron!, { key: "End" });
+    expect(accounts).toHaveFocus();
+  });
+
+  it("usage tabs control the usage tabpanel", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    fireEvent.click(screen.getByTestId("quota-slot"));
+    const quota = screen.getByRole("tab", { name: "Quota" });
+    const panel = screen.getByRole("tabpanel");
+    expect(quota).toHaveAttribute("aria-controls", panel.id);
+    expect(panel).toHaveAttribute("aria-labelledby", quota.id);
+    fireEvent.click(screen.getByRole("tab", { name: "Stats" }));
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      screen.getByRole("tab", { name: "Stats" }).id,
+    );
+  });
+
+  it("at phone width a mouseenter on a slot does not open it", () => {
+    setMobileViewport(true);
+    vi.useFakeTimers();
+    try {
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      for (const id of ["status-slot", "quota-slot", "version-slot", "more-slot"]) {
+        fireEvent.mouseEnter(screen.getByTestId(id).parentElement!);
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+        expect(screen.queryByRole("dialog")).toBeNull();
+      }
+    } finally {
+      setMobileViewport(false);
+    }
+  });
+
+  it.each([
+    { id: "quota-slot", name: "Usage" },
+    { id: "more-slot", name: "More" },
+  ])("keeps $name open while the pointer crosses into its separated panel", ({ id, name }) => {
+    vi.useFakeTimers();
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    const container = screen.getByTestId(id).parentElement!;
+    fireEvent.mouseEnter(container);
+    act(() => vi.advanceTimersByTime(100));
+    expect(screen.getByRole("dialog", { name })).toBeInTheDocument();
+    fireEvent.mouseLeave(container);
+    act(() => vi.advanceTimersByTime(100));
+    expect(screen.getByRole("dialog", { name })).toBeInTheDocument();
+    fireEvent.mouseEnter(container);
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.getByRole("dialog", { name })).toBeInTheDocument();
+    fireEvent.mouseLeave(container);
+    act(() => vi.advanceTimersByTime(150));
+    expect(screen.queryByRole("dialog", { name })).toBeNull();
+  });
+
+  it("theme radios: one checked, a click sets the mode and keeps the menu open", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    window.localStorage.removeItem("spur:theme");
+    renderStatusBar();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    const checked = () =>
+      within(group)
+        .getAllByRole("radio")
+        .filter((radio) => radio.getAttribute("aria-checked") === "true")
+        .map((radio) => radio.textContent);
+    expect(checked()).toEqual(["Auto"]);
+    fireEvent.click(within(group).getByRole("radio", { name: "Light" }));
+    expect(checked()).toEqual(["Light"]);
+    expect(window.localStorage.getItem("spur:theme")).toBe("light");
+    fireEvent.click(within(group).getByRole("radio", { name: "Auto" }));
+    expect(window.localStorage.getItem("spur:theme")).toBe("auto");
+    expect(screen.getByRole("menu", { name: "More" })).toBeInTheDocument();
+  });
+
+  it("more dot and Accounts count mark accounts needing sign in", async () => {
+    mockStatusBarFetch({
+      resources: { available: false },
+      accounts: {
+        accounts: [
+          {
+            id: "a1",
+            provider: "claude",
+            displayName: "a@x.com",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            authenticated: false,
+            status: "sign_in_required",
+            limited: false,
+            credential: "oauth",
+          },
+        ],
+        pools: {
+          claude: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+          codex: { defaultAccountId: null, defaultGeneration: 0, autoRotate: false },
+        },
+      },
+    });
+    renderStatusBar();
+    expect(await screen.findByTestId("more-attention-dot")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+    expect(screen.getByRole("menuitem", { name: /Accounts/ })).toHaveTextContent("1 sign in");
+  });
+
+  it("more dot stays hidden when every account is ready", async () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    const fetchSpy = vi.mocked(global.fetch);
+    renderStatusBar();
+    await waitFor(() =>
+      expect(fetchSpy.mock.calls.some(([input]) => String(input) === "/api/auth-accounts")).toBe(
+        true,
+      ),
+    );
+    expect(screen.queryByTestId("more-attention-dot")).toBeNull();
+  });
+
+  it("phone sheets render inside the footer, below the z-60 dialogs of its own context", async () => {
+    setMobileViewport(true);
+    try {
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
+      const sheet = screen.getByRole("dialog", { name: "System status" });
+      expect(sheet).toHaveAttribute("aria-modal", "true");
+      const footer = screen.getByRole("contentinfo");
+      expect(footer).toContainElement(sheet);
+      expect(footer).toContainElement(screen.getByTestId("sheet-scrim"));
+      expect(sheet.className).toContain("z-50");
+      expect(sheet.className).toContain("fixed");
+    } finally {
+      setMobileViewport(false);
+    }
+  });
+
+  describe("accounts panel ownership", () => {
+    async function openAccounts() {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      const more = screen.getByRole("button", { name: /^More/ });
+      const container = more.parentElement!;
+      fireEvent.mouseEnter(container);
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Accounts" }));
+      expect(await screen.findByRole("dialog", { name: "Accounts" })).toBeInTheDocument();
+      return { more, container };
+    }
+
+    it("Accounts from a click-opened menu opens, not closes, the panel", async () => {
+      mockStatusBarFetch({ resources: { available: false } });
+      renderStatusBar();
+      fireEvent.click(screen.getByRole("button", { name: /^More/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Accounts" }));
+      expect(await screen.findByRole("dialog", { name: "Accounts" })).toBeInTheDocument();
+    });
+
+    it("stays open after mouseleave once Accounts is chosen", async () => {
+      const { container } = await openAccounts();
+      fireEvent.mouseLeave(container);
+      expect(screen.getByRole("dialog", { name: "Accounts" })).toBeInTheDocument();
+    });
+
+    it("Escape closes Accounts, focuses more, and reopening shows the menu", async () => {
+      const { more } = await openAccounts();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Accounts" })).toBeNull();
+      expect(document.activeElement).toBe(more);
+      fireEvent.click(more);
+      expect(screen.getByRole("menu", { name: "More" })).toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Accounts" })).toBeNull();
+    });
+
+    it("focus leaving the slot closes Accounts and reopening shows the menu", async () => {
+      const { more, container } = await openAccounts();
+      fireEvent.blur(container, { relatedTarget: document.body });
+      expect(screen.queryByRole("dialog", { name: "Accounts" })).toBeNull();
+      fireEvent.click(more);
+      expect(screen.getByRole("menu", { name: "More" })).toBeInTheDocument();
+    });
+  });
+
+  describe("quota slot states", () => {
+    it.each([
+      ["value", { quotas: [okUsageSource("a", 71, 12), okUsageSource("b", 25)] }, "48%", "normal"],
+      ["attention", { quotas: [okUsageSource("a", 80)] }, "80%", "attention"],
+      ["error", { quotas: [okUsageSource("a", 95)] }, "95%", "error"],
+      ["no sources", { quotas: [] }, "—", "none"],
+    ] as const)("%s", async (_label, report, text, tone) => {
+      mockStatusBarFetch({
+        resources: { available: false },
+        usage: { generatedAt: "2026-04-28T10:00:00.000Z", tokens: [], ...report },
+      });
+      renderStatusBar();
+      const slot = screen.getByTestId("quota-slot");
+      await waitFor(() => expect(slot).toHaveTextContent(text));
+      await waitFor(() => expect(slot).toHaveAttribute("data-tone", tone));
+      expect(screen.getByTestId("quota-battery")).toHaveAttribute("data-tone", tone);
+      if (tone !== "none") {
+        expect(slot).toHaveAccessibleName(`Usage: quota ${text}`);
+      }
+    });
+
+    it("request failure shows a bold error dash", async () => {
+      mockStatusBarFetch({ resources: { available: false }, usage: "fail" });
+      renderStatusBar();
+      const slot = screen.getByTestId("quota-slot");
+      await waitFor(() => expect(slot).toHaveAttribute("data-tone", "fail"));
+      expect(slot).toHaveTextContent("—");
+      expect(slot.querySelector("span.tabular-nums")!.className).toContain("font-bold");
+      expect(slot.querySelector("span.tabular-nums")!.className).toContain(
+        "text-[var(--color-status-error)]",
+      );
+    });
+
+    it("loads usage with the page, before the slot opens", async () => {
+      mockStatusBarFetch({ resources: { available: false } });
+      const fetchSpy = vi.mocked(global.fetch);
+      renderStatusBar();
+      await waitFor(() =>
+        expect(fetchSpy.mock.calls.some(([input]) => String(input) === "/api/usage")).toBe(true),
+      );
+    });
   });
 
   function expectAggregatedStatusButtonHasIcon(): void {
     expect(
-      screen.getByRole("button", { name: "Show aggregated system status" }).querySelector("svg"),
+      screen.getByRole("button", { name: STATUS_TRIGGER }).querySelector("svg"),
     ).not.toBeNull();
   }
 
@@ -3798,34 +4575,55 @@ describe("StatusBar", () => {
     const client = createTestQueryClient();
     const html = renderToString(
       <QueryClientProvider client={client}>
-        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} />
       </QueryClientProvider>,
     );
     expect(html).toContain("Show Spur version information");
   });
 
   it("insets the footer with safe-area padding for rounded/notched screens", () => {
+    mockStatusBarFetch({ resources: { available: false } });
     renderStatusBar();
     const footer = screen.getByRole("contentinfo");
-    expect(footer.className).toContain("py-1");
     expect(footer.className).not.toContain("pb-[");
     expect(footer.className.split(" ")).toEqual(
-      expect.arrayContaining([...SAFE_GAP_X_CLASS.split(" "), "sm:[--safe-gap-min:1rem]"]),
+      expect.arrayContaining([
+        ...SAFE_GAP_X_CLASS.split(" "),
+        "max-sm:[--safe-gap-min:20px]",
+        "sm:[--safe-gap-min:1rem]",
+      ]),
     );
     expect(footer.className).not.toContain("safe-area-inset");
   });
 
-  it("hides the version control below sm and keeps it mounted", () => {
+  it("shows the version slot at every width, shrinking before the other slots", () => {
+    mockStatusBarFetch({ resources: { available: false } });
     renderStatusBar();
     const version = screen.getByTestId("status-bar-version");
-    expect(version.className.split(" ")).toEqual(["hidden", "sm:block"]);
-    expect(screen.getByTestId("status-bar-right-cluster").lastElementChild).toBe(version);
-    expect(
-      within(version).getByRole("button", {
-        name: /Show Spur version information/,
-        hidden: true,
-      }),
-    ).toBeTruthy();
+    expect(version.className).toBe("min-w-0");
+    expect(version.className).not.toContain("hidden");
+    const trigger = within(version).getByRole("button", { name: /Show Spur version information/ });
+    expect(trigger.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "max-w-full"]));
+    for (const id of ["status-slot", "quota-slot", "more-slot"]) {
+      expect(screen.getByTestId(id).parentElement!.className).toContain("shrink-0");
+    }
+  });
+
+  it("slot buttons carry the 44px phone and 40px touch hit areas", () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    renderStatusBar();
+    for (const id of ["status-slot", "quota-slot", "version-slot", "more-slot"]) {
+      const classes = screen.getByTestId(id).className.split(" ");
+      expect(classes).toEqual(
+        expect.arrayContaining([
+          "h-6",
+          "max-sm:after:h-11",
+          "max-sm:after:w-[max(100%,44px)]",
+          "sm:touch:after:h-10",
+          "sm:touch:after:w-[max(100%,40px)]",
+        ]),
+      );
+    }
   });
 
   it("renders resource metrics when runtime resources are available", async () => {
@@ -3841,7 +4639,7 @@ describe("StatusBar", () => {
     renderStatusBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "ready",
       );
@@ -3849,10 +4647,10 @@ describe("StatusBar", () => {
 
     expectAggregatedStatusButtonHasIcon();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
-    expect(screen.getByText("System")).toBeInTheDocument();
-    expect(screen.getByText("Healthy")).toBeInTheDocument();
+    const header = screen.getByText("System").parentElement!;
+    expect(within(header).getByText("Healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("Daemon online healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU 12% healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("RAM 34% healthy")).toBeInTheDocument();
@@ -3872,7 +4670,7 @@ describe("StatusBar", () => {
       expect(screen.queryByText(/DISK \d+%/)).not.toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
     expect(screen.getByLabelText("Daemon online healthy")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU unavailable unavailable")).toBeInTheDocument();
@@ -3893,7 +4691,7 @@ describe("StatusBar", () => {
     renderStatusBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "error",
       );
@@ -3901,7 +4699,7 @@ describe("StatusBar", () => {
 
     expectAggregatedStatusButtonHasIcon();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
     expect(screen.getByText("Critical")).toBeInTheDocument();
     expect(screen.getByLabelText("CPU 88% warning")).toBeInTheDocument();
@@ -3922,7 +4720,7 @@ describe("StatusBar", () => {
     renderStatusBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "attention",
       );
@@ -3930,7 +4728,7 @@ describe("StatusBar", () => {
 
     expectAggregatedStatusButtonHasIcon();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
 
     const tooltipHeader = screen.getByText("System").closest("div");
     expect(tooltipHeader).not.toBeNull();
@@ -3951,7 +4749,7 @@ describe("StatusBar", () => {
       });
       renderStatusBar();
       const trigger = await screen.findByRole("button", {
-        name: "Show aggregated system status",
+        name: STATUS_TRIGGER,
       });
       await waitFor(() => expect(trigger).toHaveAttribute("data-status", "attention"));
       const container = trigger.parentElement!;
@@ -3984,69 +4782,101 @@ describe("StatusBar", () => {
     });
   });
 
-  it("shows a healthy GitHub footer tooltip with the last request timestamp", async () => {
-    mockStatusBarFetch({
-      resources: { available: false },
-      github: { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true },
-    });
-
+  it.each([
+    { id: "status-slot", name: "System status" },
+    { id: "version-slot", name: "Spur version" },
+    { id: "more-slot", name: "More" },
+    { id: "quota-slot", name: "Usage" },
+  ])("uses the opaque surface for the $name footer popup", ({ id, name }) => {
+    mockStatusBarFetch({ resources: { available: false } });
     renderStatusBar();
-
-    const githubStatus = await screen.findByLabelText("GitHub connection healthy");
-    fireEvent.mouseEnter(githubStatus);
-
-    expect(await screen.findByText("GitHub")).toBeInTheDocument();
-    expect(screen.getByText("Healthy")).toBeInTheDocument();
-    expect(screen.getByText(/Last request:/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId(id));
+    const popup = screen.getByRole("dialog", { name });
+    const classes = popup.className.split(" ");
+    expect(classes).toContain("bg-[var(--color-bg-base)]");
+    expect(classes).not.toContain("bg-[var(--color-bg-elevated)]");
+    if (id !== "quota-slot") {
+      expect(classes).toEqual(
+        expect.arrayContaining([
+          "z-50",
+          "shadow-raised",
+          "before:-z-10",
+          "before:pointer-events-none",
+          "before:bg-[var(--color-bg-elevated)]",
+        ]),
+      );
+    }
   });
 
-  it("shows a healthy GitLab footer tooltip with the last request timestamp", async () => {
+  it("status popover rows: verdict, resources, divider, platform rows, no last request", async () => {
     mockStatusBarFetch({
-      resources: { available: false },
-      gitlab: { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true },
+      resources: { available: true, cpuPercent: 23, memoryPercent: 41, diskPercent: 62 },
     });
-
     renderStatusBar();
-
-    const gitlabStatus = await screen.findByLabelText("GitLab connection healthy");
-    fireEvent.mouseEnter(gitlabStatus);
-
-    expect(await screen.findByText("GitLab")).toBeInTheDocument();
-    expect(screen.getByText(/Last request:/)).toBeInTheDocument();
+    await openStatus();
+    const popover = screen.getByRole("dialog", { name: "System status" });
+    expect(popover.className).toContain("w-[256px]");
+    expect(await within(popover).findByLabelText("GitHub connection healthy")).toBeInTheDocument();
+    expect(within(popover).getByLabelText("GitLab connection healthy")).toBeInTheDocument();
+    const rows = popover.querySelectorAll(":scope > div > div");
+    expect([...rows].map((row) => row.textContent)).toEqual([
+      "SystemHealthy",
+      "Daemononline",
+      "CPU23%",
+      "RAM41%",
+      "HDD62%",
+      "",
+      "GitHubHealthy",
+      "GitLabHealthy",
+    ]);
+    expect(popover).not.toHaveTextContent(/Last request/);
   });
 
-  it("keeps the healthy GitHub tooltip open when the icon is clicked and closes it on the next click", async () => {
-    mockStatusBarFetch({
-      resources: { available: false },
-      github: { ok: true, requestedAt: "2026-04-28T10:00:00.000Z", configured: true },
-    });
-
-    renderStatusBar();
-
-    const githubStatus = await screen.findByLabelText("GitHub connection healthy");
-    fireEvent.click(githubStatus);
-    fireEvent.mouseLeave(githubStatus);
-
-    expect(screen.getByText("GitHub")).toBeInTheDocument();
-    expect(screen.getByText(/Last request:/)).toBeInTheDocument();
-
-    fireEvent.click(githubStatus);
-
-    expect(screen.queryByText("GitHub")).not.toBeInTheDocument();
-  });
-
-  it("keeps provider statuses icon-only on the footer bar", async () => {
-    mockStatusBarFetch({
-      resources: { available: false },
-    });
-
-    renderStatusBar();
-
-    const githubStatus = await screen.findByLabelText("GitHub connection healthy");
-    const gitlabStatus = await screen.findByLabelText("GitLab connection healthy");
-    expect(githubStatus).not.toHaveTextContent(/healthy|warning|critical|checking|error/i);
-    expect(gitlabStatus).not.toHaveTextContent(/healthy|warning|critical|checking|error/i);
-  });
+  it.each([
+    ["daemon unknown stays grey", undefined, null, "unknown"],
+    ["platform error raises to error", true, { ok: false, error: "GitHub auth failed" }, "error"],
+    ["platform checking never raises", true, "pending", "ready"],
+  ] as const)(
+    "StatusBar level folds platform errors and ignores checking: %s",
+    async (_label, daemonAlive, github, level) => {
+      vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "/api/github-status") {
+          if (github === "pending") return new Promise<Response>(() => {});
+          return new Response(
+            JSON.stringify({
+              ...(github ?? { ok: true }),
+              requestedAt: null,
+              configured: true,
+            }),
+          );
+        }
+        if (url === "/api/gitlab-status") {
+          return new Response(JSON.stringify({ ok: true, requestedAt: null, configured: true }));
+        }
+        if (url === "/api/runtime/resources") {
+          return new Response(JSON.stringify({ available: false }));
+        }
+        return new Response("{}", { status: 404 });
+      });
+      const client = createTestQueryClient();
+      if (daemonAlive !== undefined) {
+        client.setQueryData(["sessions"], { sessions: [], projects: [], daemonAlive });
+      }
+      rtlRender(
+        <QueryClientProvider client={client}>
+          <StatusBar onOpenCron={() => undefined} />
+        </QueryClientProvider>,
+      );
+      const trigger = screen.getByRole("button", { name: STATUS_TRIGGER });
+      await waitFor(() => expect(trigger).toHaveAttribute("data-status", level));
+      if (level === "error") {
+        fireEvent.click(trigger);
+        expect(screen.getByRole("alert")).toHaveTextContent("GitHub auth failed");
+        expect(screen.getByLabelText("GitHub connection error")).toBeInTheDocument();
+      }
+    },
+  );
 
   it("shows the temporary checking state inside the GitHub tooltip before the request resolves", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
@@ -4071,9 +4901,10 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
     const githubStatus = screen.getByLabelText("GitHub connection checking");
-    fireEvent.mouseEnter(githubStatus);
-    expect(await screen.findByText("Checking")).toBeInTheDocument();
+    expect(githubStatus).toHaveTextContent("Checking");
+    expect(githubStatus).toHaveStyle({ color: "var(--color-text-tertiary)" });
   });
 
   it("shows the GitHub error text in the tooltip when the health check fails", async () => {
@@ -4089,9 +4920,9 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
-    const githubStatus = await screen.findByLabelText("GitHub connection error");
-    fireEvent.click(githubStatus);
-    expect(screen.getByText("GitHub API 503")).toBeInTheDocument();
+    await openStatus();
+    expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("GitHub API 503");
   });
 
   it("shows a synthesized GitHub error in the tooltip when the endpoint returns a non-200 response", async () => {
@@ -4117,8 +4948,8 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
-    const githubStatus = await screen.findByLabelText("GitHub connection error");
-    fireEvent.click(githubStatus);
+    await openStatus();
+    expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
     expect(screen.getByText("GitHub status unavailable (503)")).toBeInTheDocument();
   });
 
@@ -4163,8 +4994,8 @@ describe("StatusBar", () => {
 
     rtlRender(
       <>
-        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
-        <StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} />
+        <StatusBar onOpenCron={() => undefined} />
       </>,
       { wrapper: Wrapper },
     );
@@ -4238,19 +5069,42 @@ describe("StatusBar", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+      expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
         "data-status",
         "error",
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Show aggregated system status" }));
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
     expect(screen.getByLabelText("Daemon offline critical")).toBeInTheDocument();
+  });
+
+  it("leaves the sessions queryFn to its owner so an invalidate refetches", async () => {
+    mockStatusBarFetch({ resources: { available: false } });
+    const client = createTestQueryClient();
+    const queryFn = vi.fn(async () => ({ sessions: [], projects: [], daemonAlive: true }));
+    function Owner() {
+      useQuery({ queryKey: ["sessions"], queryFn });
+      return null;
+    }
+    const tree = () => (
+      <QueryClientProvider client={client}>
+        <Owner />
+        <StatusBar onOpenCron={() => undefined} />
+      </QueryClientProvider>
+    );
+    const view = rtlRender(tree());
+    await waitFor(() => expect(queryFn).toHaveBeenCalledOnce());
+    view.rerender(tree());
+
+    await client.invalidateQueries({ queryKey: ["sessions"] });
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    expect(client.getQueryState(["sessions"])?.status).toBe("success");
   });
 
   it("does not flash daemon offline before the first sessions response", () => {
@@ -4263,11 +5117,11 @@ describe("StatusBar", () => {
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
 
-    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
 
-    expect(screen.getByRole("button", { name: "Show aggregated system status" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
       "data-status",
       "unknown",
     );
@@ -4286,7 +5140,7 @@ describe("StatusBar", () => {
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    return rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    return rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
   }
@@ -4310,10 +5164,16 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
+    expect(screen.getByLabelText("Daemon online healthy")).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.queryByLabelText(/GitHub connection/)).not.toBeInTheDocument();
       expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
     });
+    expect(screen.getByRole("button", { name: STATUS_TRIGGER })).toHaveAttribute(
+      "data-status",
+      "ready",
+    );
   });
 
   it("shows the GitHub badge when unconfigured but a session links to a github.com PR", async () => {
@@ -4337,6 +5197,7 @@ describe("StatusBar", () => {
       { label: "github-pr", url: "https://github.com/acme/repo/pull/12" },
     ]);
 
+    await openStatus();
     expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
     expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
   });
@@ -4360,8 +5221,11 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
     expect(await screen.findByLabelText("GitHub connection error")).toBeInTheDocument();
-    expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument(),
+    );
   });
 
   it("shows the GitHub badge in healthy state when configured and ok", async () => {
@@ -4378,8 +5242,11 @@ describe("StatusBar", () => {
 
     renderStatusBar();
 
+    await openStatus();
     expect(await screen.findByLabelText("GitHub connection healthy")).toBeInTheDocument();
-    expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/GitLab connection/)).not.toBeInTheDocument(),
+    );
   });
 
   it("renders both badges during initial loading even when sessions are unseeded", () => {
@@ -4398,10 +5265,11 @@ describe("StatusBar", () => {
     const Wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    rtlRender(<StatusBar onOpenCron={() => undefined} onOpenUsage={() => undefined} />, {
+    rtlRender(<StatusBar onOpenCron={() => undefined} />, {
       wrapper: Wrapper,
     });
 
+    fireEvent.click(screen.getByRole("button", { name: STATUS_TRIGGER }));
     expect(screen.getByLabelText("GitHub connection checking")).toBeInTheDocument();
     expect(screen.getByLabelText("GitLab connection checking")).toBeInTheDocument();
   });
@@ -4427,7 +5295,10 @@ describe("StatusBar", () => {
       { label: "gitlab-pr", url: "https://gitlab.com/acme/repo/-/merge_requests/5" },
     ]);
 
+    await openStatus();
     expect(await screen.findByLabelText("GitLab connection error")).toBeInTheDocument();
-    expect(screen.queryByLabelText(/GitHub connection/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/GitHub connection/)).not.toBeInTheDocument(),
+    );
   });
 });

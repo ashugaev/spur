@@ -25,7 +25,9 @@ import {
   applyNormalizedSlotsUpdate,
   MANUAL_TITLE_LOCK_MESSAGE,
   normalizeSlotsUpdate,
+  listSessionSlotToolDirs,
   removeSessionSlotTool,
+  sessionSlotToolPrunable,
   withSessionSlotInstructions,
   SNAPSHOT_TOOL_NAME,
   TODO_TOOL_NAME,
@@ -300,6 +302,16 @@ describe("session slots", () => {
     expect(prompt).toContain("spur agent-issue log");
     expect(prompt).toContain("SPUR_STATUS_COMMAND");
     expect(prompt).toContain("--revision <retained-revision>");
+    expect(prompt).toContain(
+      '"$SPUR_STATUS_COMMAND" needs_input --revision <retained-revision> --question "Deploy now?" --option "Yes=deploy"',
+    );
+    expect(prompt).toContain("--request-interface-approval <manifest.json>");
+    expect(prompt).toContain(
+      "Put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.",
+    );
+    expect(prompt).toContain(
+      "Each --option, --option-desc, --multi and --image binds to the preceding --question. The answers arrive together as one user message after the last.",
+    );
     expect(withSessionSlotInstructions(prompt)).toBe(prompt);
   });
 
@@ -420,6 +432,37 @@ describe("session slots", () => {
     const bad = spawnSync(wrapper, ["delete"], { encoding: "utf8" });
     expect(bad.status).toBe(2);
     expect(bad.stderr).toContain("Usage: spur-snapshot");
+  });
+
+  it("self-destruct helper takes no arguments and never forwards --help", async () => {
+    const dataDir = await createTempDir("spur-slots-fast-");
+    tempDirs.push(dataDir);
+    const toolDir = ensureSessionSlotTool({
+      dataDir,
+      sessionId: "api-1",
+      configPath: "/tmp/spur.yaml",
+    });
+    const wrapper = join(toolDir, SELF_DESTRUCT_TOOL_NAME);
+    writeFileSync(join(toolDir, "spur"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', {
+      mode: 0o755,
+    });
+    for (const flag of ["--help", "-h"]) {
+      const help = spawnSync(wrapper, [flag], { encoding: "utf8" });
+      expect(help.status).toBe(0);
+      expect(help.stdout).toContain("Usage: spur-self-destruct");
+      expect(help.stdout).not.toContain("self-destruct\napi-1");
+    }
+    for (const bad of [["--force"], ["extra"], ["--help", "extra"]]) {
+      const res = spawnSync(wrapper, bad, { encoding: "utf8" });
+      expect(res.status).toBe(2);
+      expect(res.stderr).toContain("Usage: spur-self-destruct");
+      expect(res.stdout).toBe("");
+    }
+    expect(execFileSync(wrapper, [], { encoding: "utf8" }).trim().split("\n")).toEqual([
+      "self-destruct",
+      "api-1",
+      "--json",
+    ]);
   });
 
   it("rewrites tool wrappers atomically via rename", async () => {
@@ -1074,6 +1117,62 @@ describe("removeSessionSlotTool", () => {
 
     expect(() => removeSessionSlotTool(dataDir, "api-1", ["codex-home"])).not.toThrow();
   });
+
+  function seedFullCodexHome(dataDir: string): string {
+    const toolDir = seedToolDir(dataDir, true);
+    const home = join(toolDir, "codex-home");
+    mkdirSync(join(home, "plugins"), { recursive: true });
+    writeFileSync(join(home, "plugins", "x"), "x", "utf8");
+    writeFileSync(join(home, "config.toml"), "", "utf8");
+    writeFileSync(join(home, "state_5.sqlite"), "", "utf8");
+    mkdirSync(join(home, "sessions", "2026", "01"), { recursive: true });
+    writeFileSync(join(home, "sessions", "2026", "01", "rollout-1.jsonl"), "{}\n", "utf8");
+    return toolDir;
+  }
+
+  it("keeps only codex-home/sessions under a nested keep path", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    const toolDir = seedFullCodexHome(dataDir);
+
+    removeSessionSlotTool(dataDir, "api-1", ["codex-home/sessions"]);
+
+    expect(readdirSync(toolDir)).toEqual(["codex-home"]);
+    expect(readdirSync(join(toolDir, "codex-home"))).toEqual(["sessions"]);
+    expect(
+      existsSync(join(toolDir, "codex-home", "sessions", "2026", "01", "rollout-1.jsonl")),
+    ).toBe(true);
+  });
+
+  it("removes the whole dir when the nested keep path is absent", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    const toolDir = seedToolDir(dataDir, false);
+    mkdirSync(join(toolDir, "codex-home", "plugins"), { recursive: true });
+
+    removeSessionSlotTool(dataDir, "api-1", ["codex-home/sessions"]);
+
+    expect(existsSync(toolDir)).toBe(false);
+  });
+
+  it("sessionSlotToolPrunable is false for a trimmed dir and true for an untrimmed one", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    const keep = ["codex-home/sessions"];
+    expect(sessionSlotToolPrunable(dataDir, "api-1", keep)).toBe(false);
+    seedFullCodexHome(dataDir);
+    expect(sessionSlotToolPrunable(dataDir, "api-1", keep)).toBe(true);
+    removeSessionSlotTool(dataDir, "api-1", keep);
+    expect(sessionSlotToolPrunable(dataDir, "api-1", keep)).toBe(false);
+  });
+
+  it("listSessionSlotToolDirs lists tool dir ids", async () => {
+    const dataDir = await createTempDir("spur-remove-tool-");
+    tempDirs.push(dataDir);
+    expect(listSessionSlotToolDirs(dataDir)).toEqual([]);
+    seedToolDir(dataDir, false);
+    expect(listSessionSlotToolDirs(dataDir)).toEqual(["api-1"]);
+  });
 });
 
 describe("snapshot hook tool", () => {
@@ -1376,8 +1475,9 @@ describe("snapshot hook tool", () => {
   });
 
   it("writes a no-op hook tool when snapshots are disabled", async () => {
-    const { dataDir, toolDir } = await setup({ snapshotAgoMs: stale });
+    const { dataDir, toolDir, claimPath } = await setup({ snapshotAgoMs: stale });
     expect(runHook(toolDir, { hook_event_name: "Stop" })).not.toBe("");
+    writeFileSync(claimPath(-1), "");
     ensureSessionSlotTool({
       dataDir,
       sessionId: "api-1",
@@ -1385,8 +1485,29 @@ describe("snapshot hook tool", () => {
       agent: "claude",
       snapshotHook: { enabled: false },
     });
+    const readState = () =>
+      readdirSync(dataDir, { recursive: true, encoding: "utf8" })
+        .sort()
+        .map((entry) => {
+          const path = join(dataDir, entry);
+          return [entry, statSync(path).isDirectory() ? null : readFileSync(path)];
+        });
+    const state = readState();
     expect(runHook(toolDir, { hook_event_name: "Stop" })).toBe("");
     expect(runHook(toolDir, { hook_event_name: "PostToolUse", tool_name: "Edit" })).toBe("");
+    const result = spawnSync(join(toolDir, SNAPSHOT_HOOK_TOOL_NAME), {
+      input: JSON.stringify({
+        hook_event_name: "UserPromptSubmit",
+        prompt: "x".repeat(1024 * 1024),
+      }),
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("");
+    expect(readState()).toEqual(state);
   });
 
   it("exits 0 silently on malformed input or unreadable snapshots", async () => {

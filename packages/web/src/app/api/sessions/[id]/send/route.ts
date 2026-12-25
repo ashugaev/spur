@@ -11,12 +11,17 @@ interface SendBody {
   attachments?: Array<{ name: string; data: string }>;
   queue?: boolean;
   interrupt?: boolean;
+  forceQuota?: boolean;
+  wakeIfStopped?: boolean;
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
   const { id } = await context.params;
   try {
     const body = (await request.json()) as SendBody;
+    if (body.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+      return NextResponse.json({ error: "wakeIfStopped must be a boolean" }, { status: 400 });
+    }
     const message = body.message?.trim() ?? "";
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
     if (!message && !hasAttachments) {
@@ -29,6 +34,8 @@ export async function POST(request: NextRequest, context: RouteContext) {
         attachments: body.attachments,
         ...(body.queue !== undefined ? { queue: body.queue } : {}),
         ...(body.interrupt !== undefined ? { interrupt: body.interrupt } : {}),
+        ...(body.forceQuota === true ? { forceQuota: true } : {}),
+        ...(body.wakeIfStopped === true ? { wakeIfStopped: true } : {}),
       }),
     );
     return NextResponse.json(await readResponsePayload(response), { status: response.status });

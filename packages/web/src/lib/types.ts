@@ -108,6 +108,7 @@ export interface CronTriggerView {
 export interface CronSourceView {
   sourceId: string;
   schedule: string;
+  enabled: boolean;
   runOnStart: boolean;
   disk: CronDiskState;
   recentTicks: string[];
@@ -211,14 +212,16 @@ export interface CronJobEditUpdate {
   revision: string;
   schedule: string;
   blocks: CronJobEditBlock[];
+  enabled?: boolean;
 }
 
 export interface CronJobEditDraft extends CronJobEditUpdate {
   projectId: string;
   sourceId: string;
-  triggerId: string;
+  triggerId?: string;
   ownerPath: string;
   sourceTriggerIds: string[];
+  enabled: boolean;
 }
 
 export interface CronJobEditResult extends CronJobEditDraft {
@@ -384,6 +387,74 @@ export interface SpurSessionAuth {
   accountId: string | null;
   effectiveAccountId: string;
   generation: number;
+}
+
+/** One choice of a request question. */
+export interface RequestOption {
+  text: string;
+  value: string;
+  description?: string;
+}
+
+/** One question of a request; mirrors daemon RequestQuestionView. */
+export interface RequestQuestion {
+  question: string;
+  options: RequestOption[];
+  /** Artifact-relative ids. */
+  images: string[];
+  /** Size of each images entry, null once the artifact is gone. */
+  imageBytes: (number | null)[];
+  multiSelect?: true;
+}
+
+/** A stored answer to one question. */
+export type RequestAnswerValue =
+  | { kind: "option"; value: string }
+  | { kind: "options"; values: string[] }
+  | { kind: "text"; text: string };
+
+/** The one pending request a needs_input session shows; mirrors daemon SessionRequestView. */
+export type SessionRequest =
+  | {
+      kind: "question";
+      id: string;
+      askedAt: string;
+      questions: RequestQuestion[];
+      /** answers.length === current: the first unanswered question. */
+      answers: RequestAnswerValue[];
+      current: number;
+    }
+  | {
+      kind: "menu";
+      id: string;
+      question: string;
+      options: { text: string; index: number; description?: string }[];
+    }
+  | {
+      kind: "consent";
+      /** The consent challenge. */
+      id: string;
+      askedAt: string;
+      summary: string;
+      surfaces: string[];
+      manifestArtifact: string;
+      images: string[];
+      /** Size of each images entry, null once the artifact is gone. */
+      imageBytes: (number | null)[];
+    };
+
+/** POST /api/sessions/:id/answer bodies for a request. */
+export type SessionRequestAnswer =
+  | { menuId: string; optionIndex: number }
+  | { requestId: string; questionIndex: number; value: string }
+  | { requestId: string; questionIndex: number; values: string[] }
+  | { requestId: string; questionIndex: number; text: string }
+  | { challenge: string; decision: "approved" | "rejected" };
+
+/** Open questions of a request: unanswered questions, or 1 for a menu or consent. */
+export function pendingQuestionCount(request: SessionRequest | undefined): number {
+  if (!request) return 0;
+  return request.kind === "question" ? request.questions.length - request.answers.length : 1;
 }
 
 export interface SpurSessionArtifact {
@@ -589,6 +660,45 @@ export function isSessionNotRestorablePayload(
   );
 }
 
+/** 409 from spawn, restore, reopen, respawn: every candidate account is in quota cooldown. */
+export interface AccountCooldownPayload {
+  code: "account_cooldown";
+  error: string;
+  provider: "claude" | "codex" | null;
+  cooldownUntil: string | null;
+}
+
+/** 409 from send: the session is latched on a usage limit. */
+export interface SessionRateLimitedPayload {
+  code: "session_rate_limited";
+  error: string;
+  sessionId: string;
+  resetAt: string | null;
+}
+
+export type QuotaBlockedPayload = AccountCooldownPayload | SessionRateLimitedPayload;
+
+export function isQuotaBlockedPayload(value: unknown): value is QuotaBlockedPayload {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record["error"] !== "string") return false;
+  if (record["code"] === "account_cooldown") {
+    return record["cooldownUntil"] === null || typeof record["cooldownUntil"] === "string";
+  }
+  return (
+    record["code"] === "session_rate_limited" &&
+    typeof record["sessionId"] === "string" &&
+    (record["resetAt"] === null || typeof record["resetAt"] === "string")
+  );
+}
+
+/** The instant a quota-blocked payload names: cooldown end or session reset, when known. */
+export function quotaBlockedUntil(payload: QuotaBlockedPayload): string | null {
+  return payload.code === "account_cooldown" ? payload.cooldownUntil : payload.resetAt;
+}
+
 export interface SessionDeskMember {
   id: string;
   agent: AgentName;
@@ -720,6 +830,10 @@ export interface SpurSessionView {
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
   prompt: string;
+  taskMatches?: boolean;
+  taskMatchQuery?: string;
+  bootstrapTask?: boolean;
+  requestNeedsDetail?: boolean;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
   branch: string;
@@ -728,11 +842,13 @@ export interface SpurSessionView {
   status: SpurSessionStatus;
   state: SpurSessionState;
   hasUnseenAttention?: boolean;
+  request?: SessionRequest;
   createdAt: string;
   updatedAt: string;
   lastOpenedAt?: string;
   lastActivityAt: string;
   runtimeAlive: boolean;
+  coldPromptAvailable?: true;
   workspaceExists: boolean;
   worktreePath: string;
   services?: SpurServiceView[];
@@ -740,6 +856,8 @@ export interface SpurSessionView {
     messages: string[];
     awaitingPrompt: boolean;
     pipelineMessages?: string[];
+    coldInputPending?: true;
+    coldInputUnconfirmed?: true;
   };
   /** Set while the agent has not confirmed the last prompt; sends are held. */
   submitUnconfirmedAt?: string;
@@ -794,7 +912,7 @@ export interface SpurUpdateSessionSlotsResponse extends SpurSessionView {
 
 export type SpurTodoActor =
   | { kind: "agent"; agent: AgentName; sessionId: string }
-  | { kind: "human"; origin: "cli" | "ui" }
+  | { kind: "human"; origin: "cli" | "ui" | "mcp" | "telegram" }
   | { kind: "system"; source: "spawn" | "legacy_migration" | "handoff" };
 
 export interface SpurTodoHistoryEvent {
@@ -856,7 +974,13 @@ function todoActor(value: unknown): value is SpurTodoActor {
       typeof value.sessionId === "string"
     );
   }
-  if (value.kind === "human") return value.origin === "cli" || value.origin === "ui";
+  if (value.kind === "human")
+    return (
+      value.origin === "cli" ||
+      value.origin === "ui" ||
+      value.origin === "mcp" ||
+      value.origin === "telegram"
+    );
   return (
     value.kind === "system" &&
     (value.source === "spawn" || value.source === "legacy_migration" || value.source === "handoff")
@@ -1080,6 +1204,8 @@ export interface AgentSuggestionsResponse {
 export interface SpurSessionsResponse {
   lifecycleInstanceId: string;
   sessions: SpurSessionView[];
+  nextCursor?: string | null;
+  historyRevision?: string;
   projects?: ProjectInfo[];
   backlog?: AvailableBacklogItem[];
   daemonAlive?: boolean;
@@ -1172,6 +1298,10 @@ export interface DashboardSession {
   reasoningEffort?: ProviderReasoningEffort;
   title: string | null;
   prompt: string;
+  taskMatches?: boolean;
+  taskMatchQuery?: string;
+  bootstrapTask?: boolean;
+  requestNeedsDetail?: boolean;
   originalTaskPrompt: string | null;
   startupAttachmentIds: string[];
   branch: string | null;
@@ -1180,6 +1310,7 @@ export interface DashboardSession {
   status: SpurSessionStatus;
   state: SpurSessionState;
   hasUnseenAttention?: boolean;
+  request?: SessionRequest;
   createdAt: string;
   updatedAt: string;
   lastOpenedAt?: string;
@@ -1188,6 +1319,7 @@ export interface DashboardSession {
   workspaceExists: boolean;
   worktreePath: string;
   services: SpurServiceView[];
+  coldPromptAvailable?: true;
   artifacts: SpurSessionArtifact[];
   /** True only when a nested-artifact budget cut the daemon's walk short. */
   artifactsTruncated?: boolean;
@@ -1195,6 +1327,8 @@ export interface DashboardSession {
     messages: string[];
     awaitingPrompt: boolean;
     pipelineMessages?: string[];
+    coldInputPending?: true;
+    coldInputUnconfirmed?: true;
   };
   submitUnconfirmedAt?: string;
   submitFailedMessage?: { message: string; at: string };
@@ -1253,6 +1387,10 @@ export function toDashboardSession(
   const queuedMessages = {
     messages: session.queuedMessages?.messages ?? [],
     awaitingPrompt: session.queuedMessages?.awaitingPrompt ?? false,
+    ...(session.queuedMessages?.coldInputPending ? { coldInputPending: true as const } : {}),
+    ...(session.queuedMessages?.coldInputUnconfirmed
+      ? { coldInputUnconfirmed: true as const }
+      : {}),
     ...(session.queuedMessages?.pipelineMessages !== undefined
       ? { pipelineMessages: session.queuedMessages.pipelineMessages }
       : {}),
@@ -1268,6 +1406,10 @@ export function toDashboardSession(
     ...(session.reasoningEffort !== undefined ? { reasoningEffort: session.reasoningEffort } : {}),
     title: session.slots?.title?.trim() || null,
     prompt: session.prompt,
+    taskMatches: session.taskMatches,
+    taskMatchQuery: session.taskMatchQuery,
+    bootstrapTask: session.bootstrapTask,
+    requestNeedsDetail: session.requestNeedsDetail,
     originalTaskPrompt: session.originalTaskPrompt?.trim() || null,
     startupAttachmentIds: session.startupAttachmentIds ?? [],
     branch: session.branch?.trim() || null,
@@ -1276,11 +1418,13 @@ export function toDashboardSession(
     status: session.status,
     state: session.state,
     hasUnseenAttention: session.hasUnseenAttention,
+    ...(session.request ? { request: session.request } : {}),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     lastOpenedAt: session.lastOpenedAt,
     lastActivityAt: session.lastActivityAt,
     runtimeAlive: session.runtimeAlive,
+    ...(session.coldPromptAvailable ? { coldPromptAvailable: true as const } : {}),
     workspaceExists: session.workspaceExists,
     worktreePath: session.worktreePath,
     services: session.services ?? [],
@@ -1456,7 +1600,20 @@ export function getAttentionLevel(session: DashboardSession): AttentionLevel {
     return "done";
   }
 
-  if (hasSessionErrorEvidence(session) || hasServiceProblems(session)) {
+  if (hasServiceProblems(session)) {
+    return "error";
+  }
+
+  if (
+    !session.runtimeAlive &&
+    session.workspaceExists &&
+    (session.status === "paused" || session.status === "stopped") &&
+    (session.state === "stopped" || session.state === "stale")
+  ) {
+    return "stopped";
+  }
+
+  if (hasSessionErrorEvidence(session)) {
     return "error";
   }
 

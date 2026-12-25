@@ -1,5 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
-import { constants, createReadStream, existsSync } from "node:fs";
+import { constants, createReadStream, existsSync, type Stats } from "node:fs";
 import {
   cp,
   lstat,
@@ -35,6 +35,8 @@ const SESSION_INDEX_TTL_MS = 30_000;
 const CODEX_HOOKS_FILE = "hooks.json";
 const CODEX_HOOK_COMMAND = "$SPUR_AGENT_STATE_COMMAND";
 export const CODEX_HOME_DIR = "codex-home";
+// Everything `codex resume <thread>` needs; the rest of codex-home is regenerated on reopen.
+export const CODEX_RESUME_KEEP = [`${CODEX_HOME_DIR}/sessions`] as const;
 const CODEX_RESTRICT_WRITES_MATCHER = "apply_patch";
 const CODEX_RESTRICT_WRITES_DENY_COMMAND =
   "echo 'restrictWrites: file edits are disabled for this session' >&2; exit 2";
@@ -956,6 +958,10 @@ export async function ensureCodexHooksConfig(
 
 export type RolloutBaseline = Map<string, number>;
 
+export function isCodexSubmitAckOffset(offset: number): boolean {
+  return Number.isSafeInteger(offset) && offset > 0;
+}
+
 export async function captureCodexRolloutBaseline(sessionsDir: string): Promise<RolloutBaseline> {
   const baseline: RolloutBaseline = new Map();
   let files: string[];
@@ -1082,6 +1088,91 @@ function extractAssistantText(parsed: Record<string, unknown>): string | null {
   return null;
 }
 
+async function openOwnedCodexRollout(
+  sessionsDir: string,
+  filePath: string,
+  offset: number,
+  scope: CodexSubmitAckScope,
+): Promise<{ handle: FileHandle; observed: Stats } | null> {
+  if (
+    !scope.nativeSessionId ||
+    !isCodexSubmitAckOffset(offset) ||
+    (await realpath(sessionsDir)) !== resolve(sessionsDir) ||
+    (await realpath(filePath)) !== resolve(filePath)
+  )
+    return null;
+  const handle = await open(
+    filePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  let owned = false;
+  try {
+    const observed = await handle.stat();
+    if (!observed.isFile() || observed.size < offset) return null;
+    const boundary = Buffer.alloc(1);
+    await handle.read(boundary, 0, 1, offset - 1);
+    if (boundary[0] !== 10) return null;
+    const ending = Buffer.alloc(1);
+    await handle.read(ending, 0, 1, observed.size - 1);
+    if (ending[0] !== 10) return null;
+    const meta = await readSessionMeta(filePath, { handle, end: offset });
+    if (
+      !meta ||
+      meta.threadId !== scope.nativeSessionId ||
+      meta.isSubagent ||
+      meta.cwd !== scope.worktreePath
+    )
+      return null;
+    owned = true;
+    return { handle, observed };
+  } finally {
+    if (!owned) await handle.close().catch(() => {});
+  }
+}
+
+async function codexRolloutUnchanged(
+  filePath: string,
+  handle: FileHandle,
+  observed: Stats,
+): Promise<boolean> {
+  const current = await lstat(filePath);
+  const held = await handle.stat();
+  return [current, held].every(
+    (entry) =>
+      entry.dev === observed.dev &&
+      entry.ino === observed.ino &&
+      entry.size === observed.size &&
+      entry.mtimeMs === observed.mtimeMs &&
+      entry.ctimeMs === observed.ctimeMs,
+  );
+}
+
+export async function hasOwnedCodexSubmitAckBaseline(
+  sessionsDir: string,
+  offsets: Record<string, number>,
+  scope: CodexSubmitAckScope,
+): Promise<boolean> {
+  for (const filePath of await collectJsonlFiles(sessionsDir)) {
+    try {
+      const rollout = await openOwnedCodexRollout(
+        sessionsDir,
+        filePath,
+        offsets[filePath] ?? 0,
+        scope,
+      );
+      if (!rollout) continue;
+      try {
+        if (await codexRolloutUnchanged(filePath, rollout.handle, rollout.observed)) return true;
+      } finally {
+        await rollout.handle.close().catch(() => {});
+      }
+    } catch {
+      // A missing or unreadable rollout cannot prove ownership.
+    }
+  }
+  return false;
+}
+
 export async function scanCodexRolloutForMessage(
   sessionsDir: string,
   messageText: string,
@@ -1102,37 +1193,12 @@ export async function scanCodexRolloutForMessage(
     const offset = baseline.get(filePath) ?? 0;
     let original: FileHandle | undefined;
     try {
-      if (
-        strict &&
-        (!strict.nativeSessionId ||
-          !baseline.has(filePath) ||
-          !Number.isSafeInteger(offset) ||
-          offset <= 0 ||
-          (await realpath(sessionsDir)) !== resolve(sessionsDir) ||
-          (await realpath(filePath)) !== resolve(filePath))
-      )
-        continue;
-      original = strict
-        ? await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-        : undefined;
-      const observed = original ? await original.stat() : undefined;
-      if (observed && (!observed.isFile() || observed.size < offset)) continue;
-      if (strict && original && observed) {
-        const boundary = Buffer.alloc(1);
-        await original.read(boundary, 0, 1, offset - 1);
-        if (boundary[0] !== 10) continue;
-        const ending = Buffer.alloc(1);
-        await original.read(ending, 0, 1, observed.size - 1);
-        if (ending[0] !== 10) continue;
-        const meta = await readSessionMeta(filePath, { handle: original, end: offset });
-        if (
-          !meta ||
-          meta.threadId !== strict.nativeSessionId ||
-          meta.isSubagent ||
-          meta.cwd !== strict.worktreePath
-        )
-          continue;
-      }
+      const owned = strict
+        ? await openOwnedCodexRollout(sessionsDir, filePath, offset, strict)
+        : null;
+      if (strict && !owned) continue;
+      original = owned?.handle;
+      const observed = owned?.observed;
       let found = false;
       if (!observed || observed.size > offset) {
         for await (const rawLine of readRolloutLines(
@@ -1157,21 +1223,7 @@ export async function scanCodexRolloutForMessage(
         if (currentFiles.length !== 1 || !currentFiles.every((file) => baseline.has(file)))
           continue;
       }
-      if (original && observed) {
-        const current = await lstat(filePath);
-        const held = await original.stat();
-        if (
-          [current, held].some(
-            (entry) =>
-              entry.dev !== observed.dev ||
-              entry.ino !== observed.ino ||
-              entry.size !== observed.size ||
-              entry.mtimeMs !== observed.mtimeMs ||
-              entry.ctimeMs !== observed.ctimeMs,
-          )
-        )
-          continue;
-      }
+      if (owned && !(await codexRolloutUnchanged(filePath, owned.handle, owned.observed))) continue;
       if (strict && baseline.size === 1 && files.length === 1) qualifiedNoMatch = true;
       if (found) return { found: true, lastScannedFile: filePath };
     } catch {

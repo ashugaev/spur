@@ -10,6 +10,9 @@ OWNERS
   packages/web/src/components/DataRow.tsx  row shell and actions
   packages/web/src/design/tag.ts           tag chips
   packages/web/src/components/             primitive APIs and state behavior
+  packages/web/src/components/Sheet.tsx        phone bottom sheet; renders in place, no portal
+  packages/web/src/components/Segmented.tsx    three-way radios or tabs; sizes menu, sheet, panel
+  packages/web/src/components/FooterPanel.tsx  footer surface: popover from sm, Sheet below sm
 
 
 ADDING A PRIMITIVE

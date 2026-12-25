@@ -128,6 +128,7 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
         const restoreBody = vi
           .spyOn(seam, "restoreLocked")
           .mockResolvedValue({ id: session.id } as SessionView);
+        const restoreCall = vi.spyOn(server, "restore");
         let release!: () => void;
         const predecessor = seam.withPaneWriteLock(
           session.tmuxSession,
@@ -158,6 +159,9 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
           await vi.waitFor(() =>
             expect(seam.lifecycle.snapshot(session.id).operation?.phase).toBe("pending"),
           );
+          // The server sees the disconnect on its own socket after the client
+          // rejects; await the cancelled call itself, not a wall-clock poll.
+          const cancelled = restoreCall.mock.results[0]?.value;
           if (cause === "disconnect") {
             controller.abort();
             await failedFetch;
@@ -170,9 +174,8 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
             });
           }
           deadline?.mockRestore();
-          await vi.waitFor(() =>
-            expect(seam.lifecycle.snapshot(session.id).operation?.phase).toBe("failed"),
-          );
+          await expect(cancelled).rejects.toThrow();
+          expect(seam.lifecycle.snapshot(session.id).operation?.phase).toBe("failed");
           const successor = fetch(`http://127.0.0.1:${port}/sessions/demo-1/restore`, {
             method: "POST",
             body: JSON.stringify({ operationId: "successor" }),
@@ -194,6 +197,7 @@ describe("POST /sessions/:id/restore and /reopen forward the force override", ()
           release();
           await predecessor;
           restoreBody.mockRestore();
+          restoreCall.mockRestore();
         }
       });
     },

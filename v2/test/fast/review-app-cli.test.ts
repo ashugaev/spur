@@ -378,10 +378,14 @@ test("registers daemon-free required status and publish inputs", () => {
     "block",
     "recover",
     "status",
+    "reply",
+    "resolve",
     "publish",
   ]);
   for (const child of command.commands)
     expect(child.options.find((option) => option.long === "--app-config")?.mandatory).toBe(true);
+  const resolve = command.commands.find((child) => child.name() === "resolve");
+  expect(resolve?.options.find((option) => option.long === "--request")?.mandatory).toBe(true);
   const recover = command.commands.find((child) => child.name() === "recover");
   expect(recover?.options.find((option) => option.long === "--request")?.mandatory).toBe(true);
   expect(recover?.options.find((option) => option.long === "--legacy-sha256")?.mandatory).toBe(
@@ -734,6 +738,8 @@ test("dedicated import/program construction registers only inert review handlers
         "block",
         "recover",
         "status",
+        "reply",
+        "resolve",
         "publish",
       ]);
       const inspect = (command: Command) => {

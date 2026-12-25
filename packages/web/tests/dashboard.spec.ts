@@ -479,7 +479,7 @@ test("loads local JetBrains Mono faces in both dashboard themes", async ({ page 
   await page.goto("/");
   for (const theme of ["dark", "light"] as const) {
     if (theme === "light") {
-      await page.getByRole("button", { name: "Theme" }).click();
+      await page.getByRole("button", { name: /^More/ }).click();
       await page.getByRole("radio", { name: "Light" }).click();
     }
     const typography = await page.evaluate(async () => {
@@ -624,7 +624,7 @@ async function closeFilters(page: Page) {
 }
 
 function statusChip(page: Page, label: string) {
-  return page.getByRole("button", { name: new RegExp(`^${label}:`) });
+  return page.getByRole("button", { name: new RegExp(`^${label}(?::|$)`) });
 }
 
 async function selectStatus(page: Page, label: string) {
@@ -870,7 +870,7 @@ test.describe("D1: Header renders correctly", () => {
 
     for (const theme of ["dark", "light"] as const) {
       if (theme === "light") {
-        await page.getByRole("button", { name: "Theme" }).click();
+        await page.getByRole("button", { name: /^More/ }).click();
         await page.getByRole("radio", { name: "Light" }).click();
         await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
       }
@@ -1201,42 +1201,60 @@ test.describe("D2: Filters modal status counts are correct", () => {
     await expectStatusCount(page, "Stopped", 1);
   });
 
-  test("Closed shows 1 with one closed session", async ({ page }) => {
+  test("Closed shows a count after history loads", async ({ page }) => {
     const session = makeCompletedSession({ prompt: "Completed session" });
     await mockSessions(page, [session]);
     await page.goto("/");
+    await openFilters(page);
+    await expect(statusChip(page, "Closed")).toHaveAccessibleName("Closed");
+    await closeFilters(page);
+    await selectStatus(page, "Closed");
     await expectStatusCount(page, "Closed", 1);
   });
 
-  test("Closed count updates after polling when a session closes", async ({ page }) => {
+  test("Closed refreshes when an active poll reports a new history revision", async ({ page }) => {
     const working = makeWorkingSession({
-      id: "wk-complete-1",
-      prompt: "Completes after poll",
+      id: "history-active",
+      prompt: "Remains active",
     });
-    let sessions = [working];
-    await mockSessions(page, () => sessions);
+    const closed = makeCompletedSession({
+      id: "history-closed",
+      prompt: "Newly closed session",
+    });
+    let completionRecorded = false;
+    let historyReads = 0;
+    await mockSessions(page, [working]);
+    await page.route(
+      (url) => url.pathname === "/api/sessions",
+      (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const { searchParams } = new URL(route.request().url());
+        const all = searchParams.get("scope") === "all";
+        if (all) historyReads += 1;
+        return route.fulfill({
+          json: {
+            lifecycleInstanceId: "test-instance",
+            sessions: all && completionRecorded ? [working, closed] : [working],
+            nextCursor: null,
+            ...(searchParams.get("checkHistory") === "1"
+              ? { historyRevision: completionRecorded ? "after" : "before" }
+              : {}),
+          },
+        });
+      },
+    );
     await page.goto("/");
 
-    await expect(page.getByText("Completes after poll")).toBeVisible();
-    await expectStatusCount(page, "Closed", 0);
-
-    sessions = [
-      {
-        ...working,
-        status: "completed",
-        state: "stopped",
-        runtimeAlive: false,
-        tmuxSession: null,
-      },
-    ];
-
-    await page.waitForTimeout(5500);
-
-    await expectStatusCount(page, "Closed", 1);
-    await expect(page.getByText("Completes after poll")).not.toBeVisible();
-
+    await expect(page.getByRole("link", { name: working.prompt })).toBeVisible();
     await selectStatus(page, "Closed");
-    await expect(page.getByText("Completes after poll")).toBeVisible();
+    await expectStatusCount(page, "Closed", 0);
+    expect(historyReads).toBe(1);
+
+    completionRecorded = true;
+
+    await expect.poll(() => historyReads, { timeout: 10_000 }).toBe(2);
+    await expect(page.getByRole("link", { name: closed.prompt })).toBeVisible();
+    await expectStatusCount(page, "Closed", 1);
   });
 
   test("clicking Needs Input stat filters to only that session", async ({ page }) => {
@@ -1876,7 +1894,6 @@ test.describe("D4b: Merged/closed-PR done button", () => {
     await expect(page.getByText("Closed session history")).not.toBeVisible();
     await expect(page.locator("section").getByText("Completed", { exact: true })).toBeVisible();
     await expectStatusCount(page, "Completed", 1);
-    await expectStatusCount(page, "Closed", 1);
     await page.getByRole("button", { name: "Actions for task-completed" }).click();
     await expect(page.getByRole("menuitem", { name: "Close Session" })).toHaveAttribute(
       "title",
@@ -1884,6 +1901,7 @@ test.describe("D4b: Merged/closed-PR done button", () => {
     );
     await page.keyboard.press("Escape");
     await selectStatus(page, "Closed");
+    await expectStatusCount(page, "Closed", 1);
     await expect(page.getByText("Closed session history")).toBeVisible();
     await expect(page.getByText("Completed task stays live")).not.toBeVisible();
   });
@@ -1976,9 +1994,9 @@ test.describe("D4b: Merged/closed-PR done button", () => {
 
     await expect.poll(() => completeRequestSeen).toBe(true);
     await expect(page.getByText("Optimistic done row")).not.toBeVisible();
-    await expectStatusCount(page, "Closed", 1);
 
     await selectStatus(page, "Closed");
+    await expectStatusCount(page, "Closed", 1);
     await expect(page.getByText("Optimistic done row")).toBeVisible();
 
     releaseComplete();
@@ -2275,7 +2293,8 @@ test.describe("D5: Tracker and PR links", () => {
     await expect(
       page.locator("a[href='https://github.com/test/repo/pull/999']").first(),
     ).toBeVisible();
-    await expect(page.getByRole("button", { name: "GitHub connection healthy" })).toBeVisible();
+    await page.getByRole("button", { name: /^Show aggregated system status/ }).click();
+    await expect(page.getByLabel("GitHub connection healthy")).toBeVisible();
   });
 
   test("soft PR status errors do not replace the footer GitHub connection status", async ({
@@ -2292,7 +2311,8 @@ test.describe("D5: Tracker and PR links", () => {
     }));
     await page.goto("/");
 
-    await expect(page.getByRole("button", { name: "GitHub connection healthy" })).toBeVisible();
+    await page.getByRole("button", { name: /^Show aggregated system status/ }).click();
+    await expect(page.getByLabel("GitHub connection healthy")).toBeVisible();
   });
 
   test("PR row keeps real status data when the payload also carries a soft error", async ({
@@ -2597,7 +2617,7 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
     ).toBeVisible();
   });
 
-  test("footer shows healthy GitHub status with the last request timestamp in a tooltip", async ({
+  test("status popover lists healthy GitHub and GitLab rows, no last request line", async ({
     page,
   }) => {
     await mockSessions(page, []);
@@ -2607,20 +2627,6 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
       requestedAt: "2026-04-28T10:00:00.000Z",
       configured: true,
     });
-    await page.goto("/");
-
-    const githubStatus = page.getByRole("button", { name: "GitHub connection healthy" });
-    await expect(githubStatus).toBeVisible();
-    await githubStatus.hover();
-
-    await expect(page.getByText("GitHub")).toBeVisible();
-    await expect(page.getByText(/Last request:/)).toBeVisible();
-  });
-
-  test("footer shows healthy GitLab status with the last request timestamp in a tooltip", async ({
-    page,
-  }) => {
-    await mockSessions(page, []);
     await page.unroute("/api/gitlab-status");
     await mockGitLabStatus(page, {
       ok: true,
@@ -2629,44 +2635,30 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
     });
     await page.goto("/");
 
-    const gitlabStatus = page.getByRole("button", { name: "GitLab connection healthy" });
-    await expect(gitlabStatus).toBeVisible();
-    await gitlabStatus.hover();
+    const status = page.getByRole("button", { name: /^Show aggregated system status/ });
+    await status.click();
+    await page.mouse.move(1200, 40);
+    const popover = page.getByRole("dialog", { name: "System status" });
+    await expect(popover.getByLabel("GitHub connection healthy")).toHaveText("Healthy");
+    await expect(popover.getByLabel("GitLab connection healthy")).toHaveText("Healthy");
+    await expect(popover).not.toContainText(/Last request/);
 
-    await expect(page.getByText("GitLab")).toBeVisible();
-    await expect(page.getByText(/Last request:/)).toBeVisible();
+    await status.click();
+    await expect(popover).toBeHidden();
   });
 
-  test("footer keeps the GitHub tooltip pinned after clicking the healthy icon", async ({
+  test("footer bar has no GitHub, GitLab, cron, usage, theme or accounts buttons", async ({
     page,
   }) => {
     await mockSessions(page, []);
-    await page.unroute("/api/github-status");
-    await mockGitHubStatus(page, {
-      ok: true,
-      requestedAt: "2026-04-28T10:00:00.000Z",
-      configured: true,
-    });
     await page.goto("/");
 
-    const githubStatus = page.getByRole("button", { name: "GitHub connection healthy" });
-    await githubStatus.click();
-    await page.mouse.move(1200, 40);
-
-    await expect(page.getByText("GitHub")).toBeVisible();
-    await expect(page.getByText(/Last request:/)).toBeVisible();
-
-    await githubStatus.click();
-    await page.mouse.move(1200, 40);
-    await expect(page.getByText(/Last request:/)).not.toBeVisible();
-  });
-
-  test("footer keeps GitHub and GitLab status buttons icon-only", async ({ page }) => {
-    await mockSessions(page, []);
-    await page.goto("/");
-
-    await expect(page.getByRole("button", { name: "GitHub connection healthy" })).toHaveText("");
-    await expect(page.getByRole("button", { name: "GitLab connection healthy" })).toHaveText("");
+    const footer = page.locator("footer");
+    await expect(footer.getByRole("button")).toHaveCount(4);
+    for (const name of [/GitHub connection/, /GitLab connection/, /^Cron jobs$/, /^Theme$/]) {
+      await expect(footer.getByRole("button", { name })).toHaveCount(0);
+    }
+    await expect(footer.getByRole("button", { name: "Manage agent accounts" })).toHaveCount(0);
   });
 
   test("footer shows the GitHub error text in a tooltip when the health check fails", async ({
@@ -2682,8 +2674,11 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
     });
     await page.goto("/");
 
-    await page.getByRole("button", { name: "GitHub connection error" }).click();
-    await expect(page.getByText("GitHub API 503")).toBeVisible();
+    const status = page.getByRole("button", { name: /^Show aggregated system status/ });
+    await expect(status).toHaveAttribute("data-status", "error");
+    await status.click();
+    await expect(page.getByLabel("GitHub connection error")).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "GitHub API 503" })).toBeVisible();
   });
 
   test("footer shows auth and unavailable GitHub errors in a tooltip from mocked responses", async ({
@@ -2706,14 +2701,16 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
     });
     await page.goto("/");
 
-    await page.getByRole("button", { name: "GitHub connection error" }).click();
+    const status = page.getByRole("button", { name: /^Show aggregated system status/ });
+    await status.click();
+    await expect(page.getByLabel("GitHub connection error")).toBeVisible();
     await expect(page.getByText("GitHub auth unavailable")).toBeVisible();
 
     await page.unroute("/api/github-status");
     await mockGitHubStatus(page, { error: "ignored" }, { status: 503 });
     await page.reload();
 
-    await page.getByRole("button", { name: "GitHub connection error" }).click();
+    await status.click();
     await expect(page.getByText("GitHub status unavailable (503)")).toBeVisible();
   });
 
@@ -2821,9 +2818,7 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
     await expect(page.getByText("System")).not.toBeVisible();
   });
 
-  test("footer right side shows an agent accounts trigger next to the version menu with Claude and Codex sections", async ({
-    page,
-  }) => {
+  test("footer ⋮ › Accounts opens the Claude and Codex sections", async ({ page }) => {
     await mockSessions(page, []);
     await page.route("/api/auth-accounts", (route) => {
       void route.fulfill({
@@ -2861,15 +2856,15 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
     await page.goto("/");
 
     const footer = page.locator("footer");
-    const trigger = footer.getByRole("button", { name: "Manage agent accounts" });
-    const rightGroup = footer.locator("div.ml-auto");
-    await expect(rightGroup.getByRole("button", { name: "Manage agent accounts" })).toBeVisible();
+    const trigger = footer.getByRole("button", { name: /^More/ });
     await expect(
-      rightGroup.getByRole("button", { name: "Show Spur version information" }),
+      footer.getByRole("button", { name: /Show Spur version information/ }),
     ).toBeVisible();
     await expect(trigger.locator("svg")).toBeVisible();
+    await expect(page.getByTestId("more-attention-dot")).toBeVisible();
 
     await trigger.click();
+    await page.getByRole("menuitem", { name: /Accounts/ }).click();
     const claude = page.getByTestId("auth-section-claude");
     const codex = page.getByTestId("auth-section-codex");
     await expect(claude).toContainText("Claude");
@@ -2950,7 +2945,8 @@ test.describe("D6b: Footer clock hydrates cleanly", () => {
 
     await page.goto("/");
 
-    await page.getByRole("button", { name: "Manage agent accounts" }).click();
+    await page.getByRole("button", { name: /^More/ }).click();
+    await page.getByRole("menuitem", { name: /Accounts/ }).click();
     await page.getByTestId("add-account-codex").click();
 
     const loginDialog = page.getByRole("dialog", { name: "Add Codex account" });
@@ -3002,35 +2998,30 @@ test.describe("D6c: Footer touch tooltip dismissal", () => {
     await expect(page.getByText("System")).not.toBeVisible();
   });
 
-  test("touch tap outside tooltip closes it", async ({ page }) => {
+  test("the status surface is a bottom sheet; a scrim tap outside closes it", async ({ page }) => {
     await page.getByRole("button", { name: "Show aggregated system status" }).tap();
+    const sheet = page.getByRole("dialog", { name: "System status" });
+    await expect(sheet).toHaveAttribute("aria-modal", "true");
     await expect(page.getByText("System")).toBeVisible();
-    await page.getByPlaceholder("Filter...").tap();
-    await expect(page.getByText("System")).not.toBeVisible();
+    // The scrim covers the page: tapping where the filter sits lands on it.
+    await page.touchscreen.tap(195, 120);
+    await expect(sheet).toBeHidden();
   });
 
-  test("touch tap on the GitHub icon opens the tooltip and tapping outside closes it", async ({
-    page,
-  }) => {
+  test("the sheet X closes the status sheet", async ({ page }) => {
+    await page.getByRole("button", { name: "Show aggregated system status" }).tap();
+    const sheet = page.getByRole("dialog", { name: "System status" });
+    await sheet.getByRole("button", { name: "Close status" }).tap();
+    await expect(sheet).toBeHidden();
+  });
+
+  test("GitHub and GitLab rows show in the status sheet", async ({ page }) => {
     await page.unroute("/api/github-status");
     await mockGitHubStatus(page, {
       ok: true,
       requestedAt: "2026-04-28T10:00:00.000Z",
       configured: true,
     });
-    await page.reload();
-
-    await page.getByRole("button", { name: "GitHub connection healthy" }).tap();
-    await expect(page.getByText("GitHub")).toBeVisible();
-    await expect(page.getByText(/Last request:/)).toBeVisible();
-
-    await page.getByPlaceholder("Filter...").tap();
-    await expect(page.getByText("GitHub")).not.toBeVisible();
-  });
-
-  test("touch tap on the GitLab icon opens the tooltip and tapping outside closes it", async ({
-    page,
-  }) => {
     await page.unroute("/api/gitlab-status");
     await mockGitLabStatus(page, {
       ok: true,
@@ -3039,12 +3030,11 @@ test.describe("D6c: Footer touch tooltip dismissal", () => {
     });
     await page.reload();
 
-    await page.getByRole("button", { name: "GitLab connection healthy" }).tap();
-    await expect(page.getByText("GitLab")).toBeVisible();
-    await expect(page.getByText(/Last request:/)).toBeVisible();
-
-    await page.getByPlaceholder("Filter...").tap();
-    await expect(page.getByText("GitLab")).not.toBeVisible();
+    await page.getByRole("button", { name: "Show aggregated system status" }).tap();
+    const sheet = page.getByRole("dialog", { name: "System status" });
+    await expect(sheet.getByLabel("GitHub connection healthy")).toBeVisible();
+    await expect(sheet.getByLabel("GitLab connection healthy")).toBeVisible();
+    await expect(sheet).not.toContainText(/Last request/);
   });
 });
 
@@ -3949,7 +3939,7 @@ test.describe("D7d: Branch name normalization", () => {
     await page.getByRole("combobox", { name: "Spawn project" }).selectOption("my-project");
     await page.getByLabel("branch name").fill("Test 2");
 
-    await expect(page.getByText("will create test-2")).toBeVisible();
+    await expect(page.getByText("will create Test-2", { exact: true })).toBeVisible();
   });
 
   test("existing local branch shows the attach hint", async ({ page }) => {
@@ -4035,7 +4025,7 @@ test.describe("D7d: Branch name normalization", () => {
     await openSpawnModal(page, sessions);
 
     await fillSpawnForm(page, { project: "my-project", prompt: "Spawn without branch" });
-    await page.getByLabel("branch name").fill("!!!");
+    await page.getByLabel("branch name").fill("?*:");
     await page.getByPlaceholder("Prompt...").click();
     await expect(page.getByLabel("branch name")).toHaveValue("");
 
@@ -4057,7 +4047,7 @@ test.describe("D7d: Branch name normalization", () => {
     await page.getByLabel("branch name").fill("feature/X Y Z");
     await page.getByPlaceholder("Prompt...").click();
 
-    await expect(page.getByLabel("branch name")).toHaveValue("feature/x-y-z");
+    await expect(page.getByLabel("branch name")).toHaveValue("feature/X-Y-Z");
   });
 });
 
@@ -4702,9 +4692,12 @@ test.describe("D7d: Sessions list cache on revisit", () => {
       page.waitForURL((url) => url.pathname === `/sessions/${session.id}`),
       page.getByRole("link", { name: session.prompt }).first().click(),
     ]);
-    await expect(page.getByRole("link", { name: /back/i })).toBeVisible();
+    const dashboardLink = page
+      .getByRole("navigation", { name: "Breadcrumb" })
+      .getByRole("link", { name: session.project, exact: true });
+    await expect(dashboardLink).toBeVisible();
 
-    await Promise.all([page.waitForURL("/"), page.getByRole("link", { name: /back/i }).click()]);
+    await Promise.all([page.waitForURL("/"), dashboardLink.click()]);
 
     await expect(page.getByRole("status", { name: "Loading dashboard" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: session.prompt })).toBeVisible();
@@ -4713,22 +4706,14 @@ test.describe("D7d: Sessions list cache on revisit", () => {
 
 test.describe("D8: Loading feedback", () => {
   test("maps dashboard and model waits to animated loaders", async ({ page }, testInfo) => {
+    await mockSessions(page, [], DEFAULT_PROJECTS);
     let releaseSessions: (() => void) | undefined;
     const sessionsReady = new Promise<void>((resolve) => {
       releaseSessions = resolve;
     });
     await page.route(/\/api\/sessions(\?.*)?$/, async (route) => {
       await sessionsReady;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          lifecycleInstanceId: "test-instance",
-          sessions: [],
-          projects: [{ id: "my-project", name: "my-project", configured: true }],
-          backlog: [],
-        }),
-      });
+      await route.fallback();
     });
 
     await page.goto("/");

@@ -495,7 +495,6 @@ async function editTelegramMessage(
 
 interface TelegramReplyOptions {
   buttons?: TelegramInlineButton[];
-  preformatted?: string;
   sessionLabel?: string;
   lifecycle?: boolean;
   images?: TelegramPhoto[];
@@ -537,19 +536,6 @@ async function sendTelegramReplyWithTransport(
     const signature = length ? `<b>${escapeTelegramHtml(plain.slice(0, length))}</b>` : "";
     return { plain, html: signature + (htmlChunks[index] as string) };
   });
-  // A pane tail is shown verbatim in <pre>, never parsed as markdown.
-  const tail = options.preformatted;
-  if (tail) {
-    const last = chunks.at(-1);
-    if (last && last.plain.length + 1 + tail.length <= TELEGRAM_MESSAGE_LIMIT) {
-      last.plain += `\n${tail}`;
-      last.html += `\n<pre>${escapeTelegramHtml(tail)}</pre>`;
-    } else {
-      for (const part of splitTelegramText(tail)) {
-        chunks.push({ plain: part.text, html: `<pre>${escapeTelegramHtml(part.text)}</pre>` });
-      }
-    }
-  }
   const firstChunk = chunks[0] ?? { plain: "", html: "" };
   // The keyboard rides the last chunk, so the buttons sit under the full message.
   const keyboard = inlineKeyboard(options.buttons ?? []);

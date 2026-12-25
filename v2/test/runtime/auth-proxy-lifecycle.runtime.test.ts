@@ -73,6 +73,7 @@ describe("native companion control lifecycle", () => {
         }),
         () => process.env["SPUR_AUTH_PROXY_TEST_BINARY"] ?? authProxyBinaryPath(),
         () => {},
+        () => {},
       );
       proxies.push(proxy);
       return proxy;

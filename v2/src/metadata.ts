@@ -30,6 +30,7 @@ import {
   type ReviewSnapshot,
   type RuntimeLogCursorState,
   type SessionQueuedMessagesState,
+  type FinalQuestionAnswerBinding,
   type SubmitAckBaseline,
   type ServiceInstanceRecord,
   type ServiceSourceState,
@@ -174,14 +175,14 @@ function telegramMessageFilePath(dataDir: string, projectId: string, sourceId: s
   return join(dataDir, "source-state", "telegram", projectId, "messages", `${sourceId}.json`);
 }
 
-function telegramReplyTargetFilePath(dataDir: string, sessionId: string): string {
-  return join(
-    dataDir,
-    "source-state",
-    "telegram",
-    "reply-targets",
-    `${encodeURIComponent(sessionId)}.json`,
-  );
+function telegramReplyTargetDir(dataDir: string, legacy = false): string {
+  return legacy
+    ? join(dataDir, "source-state", "telegram", "reply-targets")
+    : join(dataDir, "source-state", "telegram-reply-targets");
+}
+
+function telegramReplyTargetFilePath(dataDir: string, sessionId: string, legacy = false): string {
+  return join(telegramReplyTargetDir(dataDir, legacy), `${encodeURIComponent(sessionId)}.json`);
 }
 
 function runtimeLogCursorDir(dataDir: string, sessionId: string): string {
@@ -463,7 +464,7 @@ const sessionIndexCache = new Map<string, CachedSessionIndex>();
 const EMPTY_INDEX: Readonly<Record<string, string>> = Object.freeze({});
 
 /** Cap on pending inline-button choices kept per Telegram source. */
-const MAX_TELEGRAM_CHOICES = 200;
+const MAX_TELEGRAM_CHOICES = 1000;
 
 /** Cap on bot-message owners kept per Telegram source; oldest evicted first. */
 const MAX_TELEGRAM_MESSAGES = 1000;
@@ -552,7 +553,8 @@ function isTelegramMessageOwner(value: unknown): value is TelegramMessageOwner {
     typeof owner.messageId === "number" &&
     Number.isInteger(owner.messageId) &&
     typeof owner.sessionId === "string" &&
-    owner.sessionId.length > 0
+    owner.sessionId.length > 0 &&
+    (owner.question === undefined || typeof owner.question === "string")
   );
 }
 
@@ -560,7 +562,34 @@ function isTelegramChoice(value: unknown): value is TelegramChoice {
   if (!value || typeof value !== "object") return false;
   const choice = value as Partial<TelegramChoice>;
   const purpose = (value as Record<string, unknown>).interfaceConsent;
+  const menu = (value as Record<string, unknown>).menu;
+  const voice = (value as Record<string, unknown>).voiceRetry;
+  const bindings = [purpose, choice.requestId, menu, voice].filter((entry) => entry !== undefined);
   return (
+    bindings.length <= 1 &&
+    (voice === undefined ||
+      (isRecord(voice) &&
+        (voice.stage === "download" || voice.stage === "transcription") &&
+        typeof voice.fileId === "string" &&
+        voice.fileId.length > 0 &&
+        typeof voice.messageId === "number" &&
+        Number.isSafeInteger(voice.messageId) &&
+        (voice.fileSize === undefined ||
+          (typeof voice.fileSize === "number" && Number.isSafeInteger(voice.fileSize))))) &&
+    (choice.requestId === undefined
+      ? choice.questionIndex === undefined
+      : typeof choice.requestId === "string" &&
+        choice.requestId.length > 0 &&
+        typeof choice.questionIndex === "number" &&
+        Number.isSafeInteger(choice.questionIndex) &&
+        choice.questionIndex >= 0) &&
+    (menu === undefined ||
+      (isRecord(menu) &&
+        typeof menu.id === "string" &&
+        menu.id.length > 0 &&
+        typeof menu.optionIndex === "number" &&
+        Number.isSafeInteger(menu.optionIndex) &&
+        menu.optionIndex >= 0)) &&
     typeof choice.token === "string" &&
     choice.token.length > 0 &&
     typeof choice.offerId === "string" &&
@@ -593,6 +622,7 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
     (target.statusMessageId === undefined ||
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
+    (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
     (target.lastInboundAt === undefined || typeof target.lastInboundAt === "string") &&
     (target.lastReplyAt === undefined || typeof target.lastReplyAt === "string") &&
     typeof target.updatedAt === "string"
@@ -786,15 +816,33 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
   return value === "pending" || value === "running" || value === "failed" || value === "completed";
 }
 
-function readPendingSendBatchesFile(path: string): Map<string, PersistedPendingBatch> {
+function readPendingSendBatchesFile(
+  path: string,
+  strict = false,
+): Map<string, PersistedPendingBatch> {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    if (!isRecord(parsed)) return new Map();
-    const records = parsed["records"];
-    if (!Array.isArray(records)) return new Map();
+    const records = isRecord(parsed) ? parsed["records"] : undefined;
+    if (!Array.isArray(records)) {
+      if (strict) throw new Error("Invalid pending send batches");
+      return new Map();
+    }
     const result = new Map<string, PersistedPendingBatch>();
     for (const record of records) {
-      if (!isPersistedPendingBatch(record)) continue;
+      if (!isPersistedPendingBatch(record)) {
+        if (strict) throw new Error("Invalid pending send batch");
+        continue;
+      }
+      if (strict && result.has(record.queueKey)) {
+        throw new Error("Duplicate pending send batch key");
+      }
+      if (
+        strict &&
+        record.batch.kind === "telegram" &&
+        (typeof record.batch.sessionId !== "string" || !record.batch.sessionId.trim())
+      ) {
+        throw new Error("Pending Telegram input has no session owner");
+      }
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
       }
@@ -802,6 +850,8 @@ function readPendingSendBatchesFile(path: string): Map<string, PersistedPendingB
     }
     return result;
   } catch {
+    if (strict)
+      throw new Error("Unreadable pending send state; repair it before reconciling topics");
     return new Map();
   }
 }
@@ -912,6 +962,16 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
     ...(pipeline.nextStepNotBefore !== undefined
       ? { nextStepNotBefore: pipeline.nextStepNotBefore }
       : {}),
+    ...(pipeline.stepNotLanded !== undefined
+      ? {
+          stepNotLanded: {
+            attempts: pipeline.stepNotLanded.attempts,
+            since: pipeline.stepNotLanded.since,
+            fingerprint: pipeline.stepNotLanded.fingerprint,
+            signalAtMiss: pipeline.stepNotLanded.signalAtMiss,
+          },
+        }
+      : {}),
     status: pipeline.status,
     ...(pipeline.error !== undefined ? { error: pipeline.error } : {}),
   };
@@ -920,14 +980,87 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
 function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
+  const cold = queuedMessages.coldInput;
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(cold &&
+    typeof cold.agentSessionId === "string" &&
+    Array.isArray(cold.messages) &&
+    cold.messages.every((message) => typeof message === "string")
+      ? {
+          coldInput: {
+            agentSessionId: cold.agentSessionId,
+            messages: cold.messages,
+            ...(cold.restoreAttempted === true ? { restoreAttempted: true as const } : {}),
+            ...(cold.attempt &&
+            typeof cold.attempt.message === "string" &&
+            typeof cold.attempt.typedAt === "string"
+              ? {
+                  attempt: {
+                    ...normalizeQueuedMessageTyped(cold.attempt),
+                    ...(typeof cold.attempt.queueMessage === "string"
+                      ? { queueMessage: cold.attempt.queueMessage }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
-// A malformed ackBaseline drops alone: the marker then re-queues on restart,
-// the same as an unconfirmed ack.
+function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQuestionAnswers"] {
+  if (value === undefined) return undefined;
+  const valid = (entry: unknown): entry is FinalQuestionAnswerBinding => {
+    if (!isRecord(entry) || !isRecord(entry.owner)) return false;
+    const owner = entry.owner;
+    return (
+      typeof entry.message === "string" &&
+      entry.message.length > 0 &&
+      typeof entry.requestId === "string" &&
+      entry.requestId.length > 0 &&
+      typeof entry.revision === "number" &&
+      Number.isSafeInteger(entry.revision) &&
+      entry.revision >= 0 &&
+      typeof owner.agent === "string" &&
+      ["claude", "codex", "cursor", "opencode"].includes(owner.agent) &&
+      [
+        "id",
+        "workspaceId",
+        "agentLaunchId",
+        "tmuxSession",
+        "launchCommand",
+        "worktreePath",
+        "project",
+      ].every((key) => typeof owner[key] === "string" && owner[key].length > 0) &&
+      (owner.agentSessionId === undefined ||
+        (typeof owner.agentSessionId === "string" && owner.agentSessionId.length > 0))
+    );
+  };
+  // Never drop a corrupt fence and expose its text as an ordinary queued send.
+  if (!Array.isArray(value) || value.length === 0 || !value.every(valid)) return null;
+  if (new Set(value.map((entry) => entry.message)).size !== value.length) return null;
+  return value.map(({ message, requestId, revision, owner }) => ({
+    message,
+    requestId,
+    revision,
+    owner: {
+      id: owner.id,
+      agent: owner.agent,
+      agentLaunchId: owner.agentLaunchId,
+      ...(owner.agentSessionId !== undefined ? { agentSessionId: owner.agentSessionId } : {}),
+      tmuxSession: owner.tmuxSession,
+      launchCommand: owner.launchCommand,
+      worktreePath: owner.worktreePath,
+      project: owner.project,
+      workspaceId: owner.workspaceId,
+    },
+  }));
+}
+
+// Drop a malformed baseline while retaining the typed marker and its queue scope.
 function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {
@@ -1308,14 +1441,22 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "bareSpawnMessage",
       "preflightBatchId",
       "slots",
+      "backlogUrl",
       "selfDestruct",
       "bootstrap",
+      "authAccountId",
       "claudeAccountId",
       "subscriptions",
     ],
     "request",
   );
   durableCheck(request["project"] === session.project, "request project");
+  durableCheck(
+    request["authAccountId"] === undefined ||
+      request["authAccountId"] === null ||
+      durableString(request["authAccountId"]),
+    "request authAccountId",
+  );
   for (const key of [
     "model",
     "mode",
@@ -1323,6 +1464,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "reuseWorkspaceSessionId",
     "preflightBatchId",
     "claudeAccountId",
+    "backlogUrl",
   ]) {
     durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
   }
@@ -1572,6 +1714,11 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     receipt.movedTodoItems >= 0
       ? { handoffIdempotency: receipt }
       : {};
+  const handoffSourceId =
+    typeof normalizedSession.handoffSourceId === "string" &&
+    normalizedSession.handoffSourceId.length > 0
+      ? { handoffSourceId: normalizedSession.handoffSourceId }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
@@ -1589,6 +1736,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
   const preflightTokenUsage = normalizePreflightTokenUsage(normalizedSession.preflightTokenUsage);
   const rateLimitClearFence = normalizeRateLimitClearFence(normalizedSession.rateLimitClearFence);
   const claudeStatusOwner = normalizeClaudeStatusOwner(normalizedSession.claudeStatusOwner);
+  const finalQuestionAnswers = normalizeFinalQuestionAnswers(
+    normalizedSession.finalQuestionAnswers,
+  );
   const parsedAuth =
     normalizedSession.auth === undefined
       ? undefined
@@ -1636,6 +1786,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     project: normalizedSession.project,
     ...triggerBirth,
     ...handoffIdempotency,
+    ...handoffSourceId,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself
@@ -1734,6 +1885,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(normalizedSession.queuedMessages
       ? { queuedMessages: normalizeQueuedMessagesState(normalizedSession.queuedMessages) }
       : {}),
+    ...(finalQuestionAnswers !== undefined ? { finalQuestionAnswers } : {}),
     ...(submitUnconfirmedAt ? { submitUnconfirmedAt } : {}),
     ...(typeof normalizedSession.submitRequeuedMessage === "string"
       ? { submitRequeuedMessage: normalizedSession.submitRequeuedMessage }
@@ -1936,7 +2088,7 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
   return names;
 }
 
-export function listSessions(dataDir: string): SessionRecord[] {
+export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   if (!existsSync(rootDir)) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
@@ -1949,6 +2101,7 @@ export function listSessions(dataDir: string): SessionRecord[] {
   const visitedDirs = new Set<string>();
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    if (projects.length && !projects.includes(entry.name)) continue;
     const projectDir = join(rootDir, entry.name);
     visitedDirs.add(projectDir);
     for (const fileName of listSessionDirJsonNames(projectDir)) {
@@ -1961,9 +2114,11 @@ export function listSessions(dataDir: string): SessionRecord[] {
     }
   }
 
-  pruneStaleSessionFileCacheEntries(rootDir, visited);
-  pruneInvalidSessionLogEntries(rootDir, visited);
-  pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  if (!projects.length) {
+    pruneStaleSessionFileCacheEntries(rootDir, visited);
+    pruneInvalidSessionLogEntries(rootDir, visited);
+    pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  }
 
   sessions.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   return sessions;
@@ -1987,28 +2142,35 @@ export function readArchivedSession(dataDir: string, sessionId: string): Session
   return null;
 }
 
-// Archived records whose (project, id) pass `include`, uncached. The predicate runs before the
-// file is parsed, so callers pay only for the sessions they want. Invalid files are skipped.
+// Scope projects before listing directories and apply the predicate before reading records.
 export function listArchivedSessions(
   dataDir: string,
   include: (projectId: string, sessionId: string) => boolean,
+  projects?: ReadonlySet<string>,
 ): SessionRecord[] {
   const root = join(dataDir, "sessions-archive");
-  if (!existsSync(root)) return [];
   const sessions: SessionRecord[] = [];
-  for (const projectEntry of readdirSync(root, { withFileTypes: true })) {
+  const visited = new Set<string>();
+  const visitedDirs = new Set<string>();
+  for (const projectEntry of readUnlessVanished(() => readdirSync(root, { withFileTypes: true })) ??
+    []) {
     if (!projectEntry.isDirectory()) continue;
+    if (projects && !projects.has(projectEntry.name)) continue;
     const projectDir = join(root, projectEntry.name);
-    for (const fileName of readdirSync(projectDir)) {
-      if (!fileName.endsWith(".json")) continue;
+    visitedDirs.add(projectDir);
+    for (const fileName of listSessionDirJsonNames(projectDir)) {
+      const filePath = join(projectDir, fileName);
+      visited.add(filePath);
       if (!include(projectEntry.name, fileName.slice(0, -".json".length))) continue;
       try {
-        sessions.push(readSessionFile(join(projectDir, fileName)));
+        sessions.push(readSessionFileCached(filePath));
       } catch (error) {
-        if (!(error instanceof InvalidSessionMetadataError)) throw error;
+        if (!(error instanceof InvalidSessionMetadataError) && !isEnoentCause(error)) throw error;
       }
     }
   }
+  pruneStaleSessionFileCacheEntries(root, visited);
+  pruneStaleSessionDirListingEntries(root, visitedDirs);
   return sessions;
 }
 
@@ -2028,16 +2190,34 @@ export function listArchivedSessions(
 export function archiveSessions(
   dataDir: string,
   members: readonly Pick<SessionRecord, "id" | "project">[],
+  resolveSlots?: (record: SessionRecord) => Pick<SessionRecord, "slots"> | null,
 ): { archivedIds: string[]; retainedAnchorIds: string[]; archiveDir: string } {
   const archiveDir = join(dataDir, "sessions-archive");
   const archivedIds: string[] = [];
   const retainedAnchorIds: string[] = [];
-  const memberIds = new Set(members.map((member) => member.id));
+  const memberProjects = new Map(members.map(({ id, project }) => [id, project]));
+  const current = listSessions(dataDir);
   const heldAnchorIds = new Set(
-    listSessions(dataDir)
-      .filter((record) => !memberIds.has(record.id))
-      .map(workspaceIdOf),
+    current.filter((record) => !memberProjects.has(record.id)).map(workspaceIdOf),
   );
+  if (resolveSlots) {
+    // Resolve before renaming so siblings can still read legacy anchors.
+    for (const record of current) {
+      if (
+        memberProjects.get(record.id) !== record.project ||
+        heldAnchorIds.has(record.id) ||
+        record.status !== "stopped" ||
+        !record.launchCommand.trim()
+      )
+        continue;
+      const snapshot = resolveSlots(record);
+      if (!snapshot) continue;
+      const captured = { ...record, terminalSlotsCaptured: true };
+      if (snapshot.slots) captured.slots = snapshot.slots;
+      else delete captured.slots;
+      writeJsonFile(sessionFilePath(dataDir, record.project, record.id), captured);
+    }
+  }
   for (const member of members) {
     if (heldAnchorIds.has(member.id)) {
       retainedAnchorIds.push(member.id);
@@ -2770,9 +2950,12 @@ export function deleteWorkItemLifecycle(
   writeWorkItemLifecycles(dataDir, projectId, sourceId, records);
 }
 
-export function readPendingSendBatches(dataDir: string): Map<string, PersistedPendingBatch> {
+export function readPendingSendBatches(
+  dataDir: string,
+  options?: { strict?: true },
+): Map<string, PersistedPendingBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
-  return existsSync(path) ? readPendingSendBatchesFile(path) : new Map();
+  return existsSync(path) ? readPendingSendBatchesFile(path, options?.strict) : new Map();
 }
 
 export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpawnWork> {
@@ -2890,9 +3073,9 @@ export function deletePendingSpawnWork(dataDir: string, workId: string, revision
 export function hasPendingTelegramSend(
   dataDir: string,
   sessionId: string,
-  options: { unclaimedOnly?: true } = {},
+  options: { unclaimedOnly?: true; strict?: true } = {},
 ): boolean {
-  for (const record of readPendingSendBatches(dataDir).values()) {
+  for (const record of readPendingSendBatches(dataDir, options).values()) {
     if (record.batch.kind !== "telegram" || record.batch.sessionId !== sessionId) continue;
     if (options.unclaimedOnly && record.claim) continue;
     return true;
@@ -3119,7 +3302,7 @@ export function recordTelegramMessages(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  owner: { sessionId: string; chatId: number },
+  owner: { sessionId: string; chatId: number; question?: string },
   messageIds: number[],
 ): void {
   if (messageIds.length === 0) return;
@@ -3131,6 +3314,7 @@ export function recordTelegramMessages(
     chatId: owner.chatId,
     messageId,
     sessionId: owner.sessionId,
+    ...(owner.question !== undefined ? { question: owner.question } : {}),
   }));
   writeJsonFile(telegramMessageFilePath(dataDir, projectId, sourceId), {
     messages: [...kept, ...added].slice(-MAX_TELEGRAM_MESSAGES),
@@ -3149,6 +3333,33 @@ export function findTelegramMessageSession(
     (message) => message.chatId === chatId && message.messageId === messageId,
   );
   return found?.sessionId ?? null;
+}
+
+/** The declared-question marker of one bot message, or null when it posted none. */
+export function findTelegramMessageQuestion(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  chatId: number,
+  messageId: number,
+): string | null {
+  const found = readTelegramMessages(dataDir, projectId, sourceId).find(
+    (message) => message.chatId === chatId && message.messageId === messageId,
+  );
+  return found?.question ?? null;
+}
+
+/** Ids of the bot messages that posted one declared question, in send order. */
+export function findTelegramQuestionMessages(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  chatId: number,
+  question: string,
+): number[] {
+  return readTelegramMessages(dataDir, projectId, sourceId)
+    .filter((message) => message.chatId === chatId && message.question === question)
+    .map((message) => message.messageId);
 }
 
 /** Newest-last, expired entries dropped. */
@@ -3175,9 +3386,18 @@ export function readTelegramChoices(
   );
 }
 
+function isRequestBoundChoice(choice: TelegramChoice): boolean {
+  return (
+    choice.interfaceConsent !== undefined ||
+    choice.requestId !== undefined ||
+    choice.menu !== undefined
+  );
+}
+
 /**
  * Evicts whole offers, oldest first: half an offer would leave live buttons
- * beside dead ones in the same Telegram message.
+ * beside dead ones in the same Telegram message. Plain agent offers go first;
+ * request-bound offers only once no plain offer remains. The newest offer stays.
  */
 function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   if (choices.length <= MAX_TELEGRAM_CHOICES) return choices;
@@ -3185,15 +3405,17 @@ function capTelegramChoices(choices: TelegramChoice[]): TelegramChoice[] {
   for (const choice of choices) {
     sizes.set(choice.offerId, (sizes.get(choice.offerId) ?? 0) + 1);
   }
+  const newest = choices[choices.length - 1]?.offerId;
   const evicted = new Set<string>();
   let remaining = choices.length;
-  for (const choice of choices) {
-    if (remaining <= MAX_TELEGRAM_CHOICES) break;
-    if (evicted.has(choice.offerId)) continue;
-    // Never evict the newest offer: it is the one the user is looking at.
-    if (sizes.size - evicted.size === 1) break;
-    evicted.add(choice.offerId);
-    remaining -= sizes.get(choice.offerId) ?? 0;
+  for (const requestBound of [false, true]) {
+    for (const choice of choices) {
+      if (remaining <= MAX_TELEGRAM_CHOICES) break;
+      if (evicted.has(choice.offerId) || choice.offerId === newest) continue;
+      if (isRequestBoundChoice(choice) !== requestBound) continue;
+      evicted.add(choice.offerId);
+      remaining -= sizes.get(choice.offerId) ?? 0;
+    }
   }
   return choices.filter((choice) => !evicted.has(choice.offerId));
 }
@@ -3210,30 +3432,57 @@ function writeTelegramChoices(
 }
 
 /**
- * Records one offer for a session in a chat, retiring that session's previous
- * offer there. Empty `choices` retires without recording: two live questions
- * would let a click answer the wrong one, since the reply carries the value
- * alone. `keepInterfaceConsent` spares interface-approval choices: their click
- * is bound to a challenge, not to the latest question.
+ * Appends one offer (the choices of one Telegram message). Earlier offers stay
+ * clickable; a click spends only its own offer.
  */
 export function writeTelegramOffer(
   dataDir: string,
   projectId: string,
   sourceId: string,
-  offer: {
-    sessionId: string;
-    chatId: number;
-    choices: TelegramChoice[];
-    keepInterfaceConsent: boolean;
-  },
+  choices: TelegramChoice[],
 ): void {
-  const kept = readTelegramChoices(dataDir, projectId, sourceId).filter(
-    (choice) =>
-      choice.sessionId !== offer.sessionId ||
-      choice.chatId !== offer.chatId ||
-      (offer.keepInterfaceConsent && choice.interfaceConsent !== undefined),
+  writeTelegramChoices(dataDir, projectId, sourceId, [
+    ...readTelegramChoices(dataDir, projectId, sourceId),
+    ...choices,
+  ]);
+}
+
+/** Retires every choice of one session in one chat, request-bound included. */
+export function retireTelegramSessionChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  chatId: number,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) => choice.sessionId !== sessionId || choice.chatId !== chatId,
   );
-  writeTelegramChoices(dataDir, projectId, sourceId, [...kept, ...offer.choices]);
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
+}
+
+/**
+ * Retires the choices bound to one request (request id, menu id or challenge);
+ * with questionIndex, only that question's choices of the request.
+ */
+export function retireTelegramRequestChoices(
+  dataDir: string,
+  projectId: string,
+  sourceId: string,
+  sessionId: string,
+  requestId: string,
+  questionIndex?: number,
+): void {
+  const choices = readTelegramChoices(dataDir, projectId, sourceId);
+  const kept = choices.filter(
+    (choice) =>
+      choice.sessionId !== sessionId ||
+      (choice.requestId === requestId
+        ? questionIndex !== undefined && choice.questionIndex !== questionIndex
+        : choice.menu?.id !== requestId && choice.interfaceConsent?.challenge !== requestId),
+  );
+  if (kept.length !== choices.length) writeTelegramChoices(dataDir, projectId, sourceId, kept);
 }
 
 /** Looks up one pending choice without consuming it. */
@@ -3302,10 +3551,21 @@ export function readTelegramReplyTarget(
   sessionId: string,
 ): TelegramReplyTarget | null {
   const path = telegramReplyTargetFilePath(dataDir, sessionId);
+  return readTelegramReplyTargetFile(
+    existsSync(path) ? path : telegramReplyTargetFilePath(dataDir, sessionId, true),
+    sessionId,
+  );
+}
+
+function readTelegramReplyTargetFile(path: string, sessionId: string): TelegramReplyTarget | null {
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    return isTelegramReplyTarget(parsed) ? parsed : null;
+    return isTelegramReplyTarget(parsed) &&
+      !Object.hasOwn(parsed, "bindings") &&
+      parsed.sessionId === sessionId
+      ? parsed
+      : null;
   } catch {
     return null;
   }
@@ -3329,18 +3589,128 @@ export function listTelegramTopicSessionIds(
       }
     }
   }
-  const targetDir = join(dataDir, "source-state", "telegram", "reply-targets");
-  if (existsSync(targetDir)) {
+  for (const legacy of [false, true]) {
+    const targetDir = telegramReplyTargetDir(dataDir, legacy);
+    if (!existsSync(targetDir)) continue;
     for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {
-        ids.add(decodeURIComponent(entry.name.slice(0, -".json".length)));
+        const id = decodeURIComponent(entry.name.slice(0, -".json".length));
+        if (!legacy || readTelegramReplyTargetFile(join(targetDir, entry.name), id)) ids.add(id);
       } catch {
         continue;
       }
     }
   }
   return ids;
+}
+
+export type ManagedTelegramTopic = Pick<
+  TelegramReplyTarget,
+  "projectId" | "sourceId" | "sessionId" | "chatId"
+> & { messageThreadId: number };
+
+function managedTelegramTopicDir(dataDir: string): string {
+  return join(dataDir, "source-state", "telegram-managed-topics");
+}
+
+export function recordManagedTelegramTopic(dataDir: string, topic: ManagedTelegramTopic): void {
+  const key = telegramBindingKey(topic.chatId, topic.messageThreadId);
+  writePrivateJsonFile(join(managedTelegramTopicDir(dataDir), `${key}.json`), topic);
+}
+
+export function forgetManagedTelegramTopic(
+  dataDir: string,
+  chatId: number,
+  threadId: number,
+): void {
+  rmSync(join(managedTelegramTopicDir(dataDir), `${telegramBindingKey(chatId, threadId)}.json`), {
+    force: true,
+  });
+}
+
+export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string>> {
+  const bindingRoot = join(dataDir, "source-state", "telegram");
+  const topics = new Map<string, Set<string>>();
+  if (!existsSync(bindingRoot)) return topics;
+  for (const project of readdirSync(bindingRoot, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue;
+    const projectDir = join(bindingRoot, project.name);
+    for (const source of readdirSync(projectDir, { withFileTypes: true })) {
+      if (!source.isFile() || !source.name.endsWith(".json")) continue;
+      const invalidState = () =>
+        new Error(
+          `Invalid Telegram binding state in ${project.name}/${source.name}; repair it before reconciling topics`,
+        );
+      let state: unknown;
+      try {
+        state = readTelegramStateFile(join(projectDir, source.name));
+      } catch {
+        throw invalidState();
+      }
+      if (!isRecord(state)) throw invalidState();
+      if (
+        !Object.hasOwn(state, "bindings") &&
+        project.name === "reply-targets" &&
+        isTelegramReplyTarget(state) &&
+        source.name === `${encodeURIComponent(state.sessionId)}.json`
+      )
+        continue;
+      const bindings = state["bindings"];
+      if (!Array.isArray(bindings) || !bindings.every(isTelegramBinding)) {
+        throw invalidState();
+      }
+      for (const binding of bindings) {
+        if (binding.chatId >= 0 || (binding.messageThreadId ?? 0) <= 1) continue;
+        const key = telegramBindingKey(binding.chatId, binding.messageThreadId);
+        const owners = topics.get(key) ?? new Set<string>();
+        owners.add(binding.sessionId);
+        topics.set(key, owners);
+      }
+    }
+  }
+  return topics;
+}
+
+export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
+  const dir = managedTelegramTopicDir(dataDir);
+  if (!existsSync(dir)) return [];
+  const bound = readTelegramTopicOwners(dataDir);
+  const candidates: ManagedTelegramTopic[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(join(dir, entry.name), "utf8"));
+    } catch {
+      throw new Error("Unreadable managed Telegram topic receipt");
+    }
+    if (
+      !isRecord(raw) ||
+      !isTelegramBinding(raw) ||
+      typeof raw["projectId"] !== "string" ||
+      typeof raw["sourceId"] !== "string" ||
+      raw.chatId >= 0 ||
+      raw.messageThreadId === undefined ||
+      raw.messageThreadId <= 1
+    ) {
+      throw new Error(
+        "Invalid managed Telegram topic receipt; repair it before reconciling topics",
+      );
+    }
+    const key = telegramBindingKey(raw.chatId, raw.messageThreadId);
+    if (entry.name !== `${key}.json`)
+      throw new Error("Managed Telegram topic receipt key mismatch");
+    if (!bound.has(key))
+      candidates.push({
+        projectId: raw["projectId"],
+        sourceId: raw["sourceId"],
+        sessionId: raw.sessionId,
+        chatId: raw.chatId,
+        messageThreadId: raw.messageThreadId,
+      });
+  }
+  return candidates;
 }
 
 function telegramTopicGcClockPath(dataDir: string): string {
@@ -3401,10 +3771,17 @@ export function writeTelegramReplyTarget(
     ...target,
     updatedAt: new Date().toISOString(),
   });
+  deleteLegacyTelegramReplyTarget(dataDir, target.sessionId);
 }
 
 export function deleteTelegramReplyTarget(dataDir: string, sessionId: string): void {
+  deleteLegacyTelegramReplyTarget(dataDir, sessionId);
   rmSync(telegramReplyTargetFilePath(dataDir, sessionId), { force: true });
+}
+
+function deleteLegacyTelegramReplyTarget(dataDir: string, sessionId: string): void {
+  const path = telegramReplyTargetFilePath(dataDir, sessionId, true);
+  if (readTelegramReplyTargetFile(path, sessionId)) rmSync(path, { force: true });
 }
 
 export function retireTelegramLegacyState(

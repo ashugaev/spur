@@ -29,12 +29,16 @@ export function getSessionSubtitle(_session: DashboardSession): string | null {
   return null;
 }
 
-export function formatRelativeTime(iso: string): string {
+/** `seconds`: under a minute reads "12s ago" in place of "just now". */
+export function formatRelativeTime(iso: string, options: { seconds?: boolean } = {}): string {
   const timestamp = Date.parse(iso);
   if (Number.isNaN(timestamp)) return "unknown";
 
-  const diffMinutes = Math.floor((Date.now() - timestamp) / 60_000);
-  if (diffMinutes < 1) return "just now";
+  const diffMs = Date.now() - timestamp;
+  const diffMinutes = Math.floor(diffMs / 60_000);
+  if (diffMinutes < 1) {
+    return options.seconds ? `${Math.max(0, Math.floor(diffMs / 1000))}s ago` : "just now";
+  }
   if (diffMinutes < 60) return `${diffMinutes}m ago`;
 
   const diffHours = Math.floor(diffMinutes / 60);

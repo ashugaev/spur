@@ -4,6 +4,7 @@ import { chmod, link, lstat, open, rename, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { withoutParentManagedAuth } from "./auth-launch.js";
 import {
   isCompatibleRuntimeInfo,
   type RestartDaemonResult,
@@ -413,7 +414,7 @@ export async function serveIsolatedDaemon(options: IsolatedOwnerOptions): Promis
     const owned = spawn(
       process.execPath,
       [options.cliPath, "--config", configPath, "daemon", "start"],
-      { detached: false, stdio: "inherit" },
+      { detached: false, stdio: "inherit", env: withoutParentManagedAuth(process.env) },
     );
     child = owned;
     childGeneration = null;

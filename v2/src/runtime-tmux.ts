@@ -1,12 +1,12 @@
 import { execFile, spawn } from "node:child_process";
 import type { RestoreOperationContext } from "./session-lifecycle.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agentInterruptKeys, agentSendMode } from "./agents/index.js";
+import { agentInterruptKeys, agentPastePlacement, agentSendMode } from "./agents/index.js";
 import { claudeStartupDialog } from "./agents/claude.js";
 import type { ClaudeLaunchRegistration } from "./agents/types.js";
 import { readClaudeLaunchRegistration } from "./claude-session-status.js";
@@ -79,12 +79,19 @@ interface ProbeCacheEntry<T> {
 // so each cache self-bounds to only the keys actually live within the TTL.
 // The single-key fleet caches (one entry each) pay a trivial sweep cost.
 //
+// The TTL runs from fetch SETTLE: an in-flight entry never expires, so a
+// slow fork (up to TMUX_COMMAND_TIMEOUT_MS) is joined by every later caller
+// instead of being swept and re-forked alongside itself. Every fetch carries
+// a deadline signal, so every entry settles.
+//
 // A rejected fetch is evicted immediately rather than cached for the rest of
 // the TTL: a transient tmux/ps failure must not be replayed as "still
 // failing" to every caller in the window (e.g. a rate-limit pane scan would
 // silently miss a banner for up to 2s). Callers whose fetch always resolves
 // (the fleet snapshots swallow their own errors into safe empty defaults)
-// are unaffected; only a fetch that actually throws hits this path.
+// are unaffected; only a fetch that actually throws hits this path. Eviction
+// removes only the rejected fetch's own entry, never a newer one a fresh
+// read put in its place.
 function memoizedProbe<T>(
   cache: Map<string, ProbeCacheEntry<T>>,
   key: string,
@@ -100,12 +107,21 @@ function memoizedProbe<T>(
   if (cached) {
     return cached.promise;
   }
-  const promise = fetch().catch((error: unknown) => {
-    cache.delete(key);
-    throw error;
-  });
-  cache.set(key, { promise, expiresAt: now + RUNTIME_PROBE_CACHE_TTL_MS });
-  return promise;
+  const entry: ProbeCacheEntry<T> = {
+    promise: fetch().then(
+      (value) => {
+        entry.expiresAt = Date.now() + RUNTIME_PROBE_CACHE_TTL_MS;
+        return value;
+      },
+      (error: unknown) => {
+        if (cache.get(key) === entry) cache.delete(key);
+        throw error;
+      },
+    ),
+    expiresAt: Number.POSITIVE_INFINITY,
+  };
+  cache.set(key, entry);
+  return entry.promise;
 }
 
 interface FleetSessionSnapshot {
@@ -235,12 +251,10 @@ export async function tmuxSessionExists(
 
 // Combined presence+unresponsiveness read off ONE fleet-snapshot fetch.
 // Deliberately not two separate readers (one for `present`, a second for
-// `unresponsive`): memoizedProbe's cache entry expires RUNTIME_PROBE_CACHE_TTL_MS
-// (2s) after the fetch STARTS, and a timeout-killed `list-windows` takes
-// TMUX_COMMAND_TIMEOUT_MS (5s) — by the time a caller awaits this read and
-// then makes a SECOND top-level call for the other field, the entry is
-// already expired, gets swept, and re-forks a second 5s probe. Reading the
-// snapshot once and deriving both fields from it has no such gap.
+// `unresponsive`): two top-level calls can land on two different fetches (a
+// fresh read or an expiry between them evicts the first), so the fields could
+// describe two different instants. Reading the snapshot once and deriving
+// both fields from it has no such gap.
 export async function getTmuxSessionPresence(
   sessionName: string,
   options?: { fresh?: boolean },
@@ -269,6 +283,8 @@ interface FleetPaneEntry {
   // what `=name:` with no window/pane index resolves to, i.e. what
   // tmuxPaneDead/getTmuxPanePid targeted per-session before batching.
   activePaneDead: boolean;
+  // Exit status of a dead active pane; null when alive or killed by a signal.
+  activePaneDeadStatus: number | null;
   activePanePid: number | null;
   // Every pane's tty across the whole session (what `=name` with no window
   // targeted before batching) — isProcessRunningInTmux needs all of them
@@ -316,12 +332,19 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
         "list-panes",
         "-a",
         "-F",
-        "#{session_name} #{window_active} #{pane_active} #{pane_dead} #{pane_pid} #{pane_tty}",
+        "#{session_name} #{window_active} #{pane_active} #{pane_dead} #{pane_pid} #{pane_tty} #{pane_dead_status}",
       );
       for (const line of out.trim().split("\n")) {
-        const [sessionName, windowActive, paneActive, paneDead, panePid, paneTty, extra] = line
-          .trim()
-          .split(/\s+/);
+        const [
+          sessionName,
+          windowActive,
+          paneActive,
+          paneDead,
+          panePid,
+          paneTty,
+          deadStatus,
+          extra,
+        ] = line.trim().split(/\s+/);
         if (!sessionName) {
           continue;
         }
@@ -329,12 +352,14 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
           ![windowActive, paneActive, paneDead].every((value) => value === "0" || value === "1") ||
           !/^[1-9]\d*$/.test(panePid ?? "") ||
           !paneTty ||
+          (deadStatus !== undefined && (paneDead !== "1" || !/^\d+$/.test(deadStatus))) ||
           extra !== undefined
         ) {
           throw new Error("malformed list-panes output");
         }
         const entry = panes.get(sessionName) ?? {
           activePaneDead: true,
+          activePaneDeadStatus: null,
           activePanePid: null,
           allTtys: [],
           allPanePids: [],
@@ -356,6 +381,7 @@ function getFleetPaneSnapshot(): Promise<FleetPaneSnapshot> {
         // no-window/no-pane target (`=name:`) resolves to.
         if (windowActive === "1" && paneActive === "1") {
           entry.activePaneDead = paneDead === "1";
+          entry.activePaneDeadStatus = deadStatus === undefined ? null : Number(deadStatus);
           entry.activePanePid = panePidValue;
         }
         panes.set(sessionName, entry);
@@ -380,6 +406,13 @@ export async function tmuxPaneDead(
   const result = await getTmuxPanePresence(sessionName, options);
   if (result.diagnostic) throw new TmuxProbeUnknownError(result.diagnostic);
   return result.dead;
+}
+
+// Exit status of a dead pane off the shared fleet snapshot; null when the pane
+// is alive, was killed by a signal, or is unknown.
+export async function tmuxPaneDeadStatus(sessionName: string): Promise<number | null> {
+  const snapshot = await getFleetPaneSnapshot();
+  return snapshot.panes.get(sessionName)?.activePaneDeadStatus ?? null;
 }
 
 // Combined pane-dead+unresponsiveness read off ONE fleet-pane-snapshot fetch —
@@ -618,6 +651,24 @@ export class SensitiveTmuxCleanupError extends Error {
   }
 }
 
+/**
+ * A verified send pasted text and the pane's bottom rows never changed, so the
+ * paste went nowhere visible (an open dialog swallowed it). Enter was not sent.
+ */
+export class PasteNotInComposerError extends Error {
+  readonly sessionName: string;
+  readonly fingerprint: string;
+  readonly signalAtMiss: boolean;
+
+  constructor(args: { sessionName: string; fingerprint: string; signalAtMiss: boolean }) {
+    super(`Pasted text did not reach the agent composer in ${args.sessionName}; Enter not sent`);
+    this.name = "PasteNotInComposerError";
+    this.sessionName = args.sessionName;
+    this.fingerprint = args.fingerprint;
+    this.signalAtMiss = args.signalAtMiss;
+  }
+}
+
 // A probe deadline is either execFile's `timeout` (tmux writes: SIGTERM,
 // `killed: true`, `signal: "SIGTERM"` on the rejected error) or a deadline
 // `AbortSignal.timeout` (tmux reads, ps: AbortError with cause TimeoutError).
@@ -852,6 +903,36 @@ export function captureTmuxPane(
     const target = exactPaneTarget(sessionName);
     return tmuxRead("capture-pane", "-t", target, "-p", "-J", "-S", `-${lines}`);
   }).catch(() => null);
+}
+
+export async function captureTmuxPaneWithCursor(
+  sessionName: string,
+): Promise<{ lines: string[]; x: number; y: number } | null> {
+  const target = exactPaneTarget(sessionName);
+  try {
+    // Cursor coordinates are relative to visible, physical rows, without scrollback.
+    const [position = "", ...lines] = (
+      await tmuxRead(
+        "display-message",
+        "-t",
+        target,
+        "-p",
+        "#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}",
+        ";",
+        "capture-pane",
+        "-t",
+        target,
+        "-p",
+      )
+    ).split("\n");
+    const match = position.match(/^(\d+) (\d+) 1 0$/);
+    if (!match) return null;
+    const x = Number(match[1]);
+    const y = Number(match[2]);
+    return y < lines.length ? { lines, x, y } : null;
+  } catch {
+    return null;
+  }
 }
 
 // Display-only convenience: collapses "could not look" into "", the same
@@ -1093,10 +1174,9 @@ export async function getFleetSessionRssBytes(
 // Typed result of a single pane/ps fetch, so a caller that needs to know
 // WHICH pass answered ALIVE (session-service's probeAgentProcess, issue #871
 // P2) can read it off one snapshot instead of issuing a second, separately
-// memoized call: memoizedProbe's TTL runs from fetch START (:78, :92), so a
-// probe that itself takes >2s (getPsSnapshot's own deadline is 5s, :696)
-// leaves the cache already expired by the time a second top-level call
-// checks it, forking again and comparing two different instants.
+// memoized call: a second top-level call can land on a later fetch (a fresh
+// read or an expiry in between evicts the first), comparing two different
+// instants.
 export interface TmuxProcessMatch {
   alive: boolean;
   matchedByName: boolean;
@@ -1388,6 +1468,15 @@ export function buildCommandSessionShellCommand(launchCommand: string): string {
   return `env ${unsetFlags.join(" ")} sh -lc ${shellEscape(launchCommand)}`;
 }
 
+// The env a non-agent command pane ends up with: buildPaneEnv minus the keys
+// buildCommandSessionShellCommand strips with `env -u`.
+export function buildCommandSessionEnv(env?: Record<string, string>): Record<string, string> {
+  const stripped: ReadonlySet<string> = new Set(NPM_PIN_SANITIZE_ENV_KEYS);
+  return Object.fromEntries(
+    Object.entries(buildPaneEnv(env)).filter(([key]) => !stripped.has(key)),
+  );
+}
+
 export async function createTmuxCommandSession(input: {
   sessionName: string;
   cwd: string;
@@ -1495,7 +1584,11 @@ async function sendLiteral(
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   if (message.includes("\n") || message.length > 200) {
-    await pasteLiteral(sessionName, message, false, operation);
+    // Multiline and single-line over 200 chars both paste bracketed (-p): a pane
+    // that enabled bracketed paste gets one paste event, so an embedded newline
+    // never submits a partial turn; tmux sends plain text to panes that did not
+    // enable it.
+    await pasteLiteral(sessionName, message, true, operation);
     return;
   }
 
@@ -1664,7 +1757,8 @@ export async function sendSensitiveMessageToTmux(
       operation: "load-buffer",
     });
     const args = ["paste-buffer", "-b", bufferName, "-t", target, "-d"];
-    if (useBracketedPaste) {
+    // Multiline always bracketed, as in sendLiteral: a newline never submits early.
+    if (useBracketedPaste || message.includes("\n")) {
       args.splice(1, 0, "-p");
     }
     try {
@@ -1736,10 +1830,119 @@ export async function sendInterruptKeysToTmux(
   return true;
 }
 
+const PLACEMENT_POLL_INTERVAL_MS = 100;
+const PLACEMENT_POLL_ATTEMPTS = 10;
+const PLACEMENT_TAIL_ROWS = 8;
+const PLACEMENT_NEEDLE_CHARS = 32;
+
+// TUIs wrap and indent the composer text themselves, so compare with all
+// whitespace and the box-drawing border removed.
+function stripPaneText(text: string): string {
+  return text.replace(/[\s│]/gu, "");
+}
+
+function paneTailRows(screen: string): string[] {
+  return screen
+    .split("\n")
+    .filter((row) => row.trim() !== "")
+    .slice(-PLACEMENT_TAIL_ROWS);
+}
+
+function paneTailText(screen: string): string {
+  return stripPaneText(paneTailRows(screen).join(""));
+}
+
+export function paneTailFingerprint(screen: string): string {
+  return createHash("sha256").update(paneTailText(screen)).digest("hex");
+}
+
+function tailShowsPayloadText(tail: string, payload: string): boolean {
+  return tail.includes(stripPaneText(payload).slice(-PLACEMENT_NEEDLE_CHARS));
+}
+
+function tailShowsPaste(tail: string, payload: string, placeholder: RegExp): boolean {
+  return tailShowsPayloadText(tail, payload) || placeholder.test(tail);
+}
+
+async function waitMs(ms: number, operation: RestoreOperationContext | undefined): Promise<void> {
+  const pending = sleep(ms);
+  if (operation) await operation.wait(pending);
+  else await pending;
+}
+
+// Throws PasteNotInComposerError only when the pane's bottom rows stay
+// byte-identical to `before` (taken after C-u) for every poll: a paste that
+// reaches the composer always alters them. Rows that change without showing
+// the text or a placeholder are a shape Spur cannot read; those send Enter as
+// before. A failed capture sends Enter too.
+async function assertPasteLanded(
+  sessionName: string,
+  payload: string,
+  placeholder: RegExp,
+  before: string,
+  operation: RestoreOperationContext | undefined,
+): Promise<void> {
+  const beforeTail = paneTailText(before);
+  let sawChange = false;
+  let lastScreen = before;
+  for (let poll = 0; poll < PLACEMENT_POLL_ATTEMPTS; poll += 1) {
+    await waitMs(PLACEMENT_POLL_INTERVAL_MS, operation);
+    const after = await captureTmuxPane(sessionName, 0, { fresh: true });
+    if (after === null) return;
+    lastScreen = after;
+    const tail = paneTailText(after);
+    if (tail === beforeTail) continue;
+    if (tailShowsPaste(tail, payload, placeholder)) return;
+    sawChange = true;
+  }
+  if (sawChange) return;
+  throw new PasteNotInComposerError({
+    sessionName,
+    fingerprint: paneTailFingerprint(lastScreen),
+    signalAtMiss: tailShowsPaste(paneTailText(lastScreen), payload, placeholder),
+  });
+}
+
+export type MissedPasteState = "unchanged" | "landed" | "collapsed" | "changed";
+
+/**
+ * Re-reads the pane after a missed paste; `fingerprint` is the current bottom
+ * rows. "unchanged": rows still match the miss fingerprint. "landed": the step
+ * text is newly in the bottom rows (a late render), so only Enter is missing.
+ * "collapsed": only a paste placeholder is newly there; it may be the step or
+ * an operator draft, so neither Enter nor a re-paste is safe.
+ * "changed": anything else. Null when the capture failed.
+ */
+export async function inspectMissedPaste(
+  sessionName: string,
+  agent: AgentName,
+  payload: string,
+  fingerprint: string,
+  signalAtMiss: boolean,
+): Promise<{ state: MissedPasteState; fingerprint: string } | null> {
+  const screen = await captureTmuxPane(sessionName, 0, { fresh: true });
+  if (screen === null) return null;
+  const current = paneTailFingerprint(screen);
+  if (current === fingerprint) return { state: "unchanged", fingerprint: current };
+  const placement = agentPastePlacement(agent);
+  if (placement === undefined || signalAtMiss) return { state: "changed", fingerprint: current };
+  const tail = paneTailText(screen);
+  if (tailShowsPayloadText(tail, payload)) return { state: "landed", fingerprint: current };
+  if (placement.placeholder.test(tail)) return { state: "collapsed", fingerprint: current };
+  return { state: "changed", fingerprint: current };
+}
+
 export async function sendMessageToTmux(
   sessionName: string,
   message: string,
-  options?: { agent?: AgentName; interrupt?: false; operation?: RestoreOperationContext },
+  options?: {
+    agent?: AgentName;
+    interrupt?: false;
+    operation?: RestoreOperationContext;
+    // Pipeline steps only: look at the pane after the paste and send no Enter
+    // when the text did not reach the composer.
+    verifyPlacement?: true;
+  },
 ): Promise<void> {
   const target = exactPaneTarget(sessionName);
   const useBracketedPaste =
@@ -1747,8 +1950,18 @@ export async function sendMessageToTmux(
     agentSendMode(options.agent) === "bracketed_paste" &&
     !process.env["SPUR_SKIP_CODEX_SUBMIT_ACK"];
   const operation = options?.operation;
+  const placeholder =
+    options?.verifyPlacement && options.agent !== undefined
+      ? agentPastePlacement(options.agent)?.placeholder
+      : undefined;
   await cancelCopyMode(target, operation);
   await mutateTmux(operation, "send-keys", "-t", target, "C-u");
+  let before: string | null = null;
+  if (placeholder !== undefined) {
+    // Let the C-u side effects render before the baseline capture.
+    await waitMs(PLACEMENT_POLL_INTERVAL_MS, operation);
+    before = await captureTmuxPane(sessionName, 0, { fresh: true });
+  }
   if (useBracketedPaste) {
     // Codex TUI enables bracketed paste and handles it as a distinct paste event.
     // The bash-based fake Codex runtime used in tests does not, so keep those
@@ -1756,13 +1969,17 @@ export async function sendMessageToTmux(
     // Submit with a real Enter key so delivery does not depend on newline characters
     // inside the pasted payload or on Codex's paste-burst heuristics.
     await pasteLiteral(sessionName, message, true, operation);
+    if (placeholder !== undefined && before !== null) {
+      await assertPasteLanded(sessionName, message, placeholder, before, operation);
+    }
     await mutateTmux(operation, "send-keys", "-t", target, "Enter");
     return;
   }
   await sendLiteral(sessionName, message, operation);
-  const settle = sleep(DEFAULT_SUBMIT_DELAY_MS);
-  if (operation) await operation.wait(settle);
-  else await settle;
+  await waitMs(DEFAULT_SUBMIT_DELAY_MS, operation);
+  if (placeholder !== undefined && before !== null) {
+    await assertPasteLanded(sessionName, message, placeholder, before, operation);
+  }
   await mutateTmux(operation, "send-keys", "-t", target, "Enter");
 }
 

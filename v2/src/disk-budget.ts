@@ -24,6 +24,7 @@ export type DiskBudgetOwner =
   | "opencode-gc"
   | "spur gc"
   | "artifacts-gc"
+  | "daemon"
   | "none";
 
 export interface DiskBudgetRoot {
@@ -68,7 +69,7 @@ const ROOT_ORDER: readonly {
 }[] = [
   { id: "session-artifacts", reclaimedByDiskGc: false, reclaimedBy: "artifacts-gc" },
   { id: "worktrees", reclaimedByDiskGc: false, reclaimedBy: "spur gc" },
-  { id: "session-tools", reclaimedByDiskGc: false, reclaimedBy: "none" },
+  { id: "session-tools", reclaimedByDiskGc: false, reclaimedBy: "daemon" },
   { id: "opencode-store", reclaimedByDiskGc: false, reclaimedBy: "none" },
   { id: "npm-cacache", reclaimedByDiskGc: false, reclaimedBy: "spur cache" },
   { id: "npm-npx", reclaimedByDiskGc: false, reclaimedBy: "spur cache" },

@@ -148,6 +148,11 @@ test.describe("D6e: Backend-connection gate", () => {
         body: JSON.stringify({ error: "Backend unavailable" }),
       });
     });
+    await page.route("/api/sessions/recovery-session", (route) =>
+      state.alive
+        ? route.fulfill({ json: sessions[0] })
+        : route.fulfill({ status: 502, json: { error: "Backend unavailable" } }),
+    );
     await routeRuntimeInfo(page, () => state);
 
     await page.goto("/");
@@ -163,8 +168,7 @@ test.describe("D6e: Backend-connection gate", () => {
     await expect(page.locator("[inert]")).toHaveCount(0);
     await expect.poll(() => state.healthyServed, { timeout: 10_000 }).toBeGreaterThan(0);
 
-    // The footer version control is mounted but hidden below sm; read its text
-    // without interacting behind the open terminal modal.
+    // Read the footer version label without interacting behind the open terminal modal.
     const versionTrigger = page
       .locator("footer")
       .getByRole("button", { name: /Show Spur version information/, includeHidden: true });
