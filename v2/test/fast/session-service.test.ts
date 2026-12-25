@@ -92298,17 +92298,18 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("T20 leaves the failure file alone when nothing is stale", async () => {
-      const { failures } = seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
+    it("T20 starts a fresh Telegram topic budget for an unattributed legacy count", async () => {
+      const { failures, state } = seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
         live: [gcRecord("api-1", "killed")],
         clockAgeMs: 25 * 60 * 60_000,
       });
-      failures.value = { "api-1": 1 };
+      failures.value = { "api-1": 2 };
       deleteTelegramTopicMock.mockRejectedValue(new Error("Telegram 500"));
       const service = await startService();
       await tick();
 
-      expect(failures.value).toEqual({ "api-1/-1001:22": 2 });
+      expect(failures.value).toEqual({ "api-1/-1001:22": 1 });
+      expect(state.get("api-1")).toMatchObject({ binding: true, target: true });
       expect(writeTelegramTopicGcFailuresMock).toHaveBeenCalledTimes(1);
       service.dispose();
     });

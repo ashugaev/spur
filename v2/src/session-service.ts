@@ -11851,12 +11851,8 @@ export class SessionService {
         message: `Telegram topic GC found an unbound reply target for ${owner.id}; retained for ownership verification`,
       });
     }
-    const topicKeys = new Set(
-      targets.map(({ target }) => telegramBindingKey(target.chatId, target.messageThreadId)),
-    );
-    // The old counter can only be attributed when one topic remains.
-    const previousCount = (key: string): number =>
-      failures[`${failurePrefix}${key}`] ?? (topicKeys.size === 1 ? (failures[owner.id] ?? 0) : 0);
+    // Old session-wide counts cannot identify the topic that failed.
+    const previousCount = (key: string): number => failures[`${failurePrefix}${key}`] ?? 0;
     const eligible = targets.filter(
       ({ target }) =>
         previousCount(telegramBindingKey(target.chatId, target.messageThreadId)) <
@@ -11869,9 +11865,7 @@ export class SessionService {
     );
     const nextFailures = { ...failures };
     const exhausted = new Set<string>();
-    if (topicKeys.size !== 1 || outcome.unverified.size === 0) {
-      delete nextFailures[owner.id];
-    }
+    delete nextFailures[owner.id];
     for (const key of failedKeys) {
       const failedSweeps = previousCount(key) + 1;
       nextFailures[`${failurePrefix}${key}`] = failedSweeps;
