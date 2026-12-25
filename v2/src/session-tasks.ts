@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { extractBareUserTask } from "./handoff-prompt.js";
 import { listSessions, readSession, writeSession } from "./metadata.js";
 import { workspaceIdOf } from "./session-desk.js";
+import type * as TaskStoreModule from "./task-store.js";
 import type { Task, TaskInput, TaskTransaction } from "./task-store.js";
 import {
   effectiveStatusSet,
@@ -18,7 +19,7 @@ import type { SessionRecord, SpawnSessionRequest } from "./types.js";
 /** Desks per project handled by one startup-sweep transaction. */
 export const TASK_BACKFILL_BATCH_DESKS = 50;
 
-type StoreModule = typeof import("./task-store.js");
+type StoreModule = typeof TaskStoreModule;
 export type TaskBindTrigger = "read" | "startup";
 export type BinderLogEvent = (
   event: "session.task.bind_failed",

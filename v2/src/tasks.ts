@@ -3,6 +3,7 @@ import { z } from "zod";
 import { PROJECT_ID_PATTERN } from "./config.js";
 import { logSpurEvent } from "./event-log.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
+import type * as TaskStoreModule from "./task-store.js";
 import type {
   StoredStatusSet,
   Task,
@@ -353,7 +354,7 @@ export function logTaskCreated(
 
 /** Opens the store, runs fn in one transaction, closes. Busy maps to TaskError task_store_busy. */
 export function runTaskTransaction<T>(
-  storeModule: Pick<typeof import("./task-store.js"), "TaskStore" | "TaskStoreBusyError">,
+  storeModule: Pick<typeof TaskStoreModule, "TaskStore" | "TaskStoreBusyError">,
   dataDir: string,
   fn: (tx: TaskTransaction) => T,
 ): T {

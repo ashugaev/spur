@@ -12,11 +12,12 @@ import {
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
 import type { SessionRecord } from "../../src/types.js";
+import type * as MetadataModule from "../../src/metadata.js";
 import { createTempDir } from "../helpers/common.js";
 
 // ESM spies cannot replace these exports; the mock passes through unless a test overrides it.
 vi.mock("../../src/metadata.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../src/metadata.js")>();
+  const actual = await importOriginal<typeof MetadataModule>();
   return {
     ...actual,
     readSession: vi.fn(actual.readSession),
@@ -75,7 +76,7 @@ async function setup() {
     }
   };
   const holdLock = (directory = dataDir) => {
-    taskStore.TaskStore.exists(directory) || new taskStore.TaskStore(directory).close();
+    if (!taskStore.TaskStore.exists(directory)) new taskStore.TaskStore(directory).close();
     const raw = new DatabaseSync(join(directory, "tasks.sqlite"));
     raw.exec("PRAGMA busy_timeout = 0");
     raw.exec("BEGIN IMMEDIATE");

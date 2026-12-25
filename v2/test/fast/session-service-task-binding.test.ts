@@ -9,11 +9,12 @@ import { IdempotencyKeyConflictError, SessionService } from "../../src/session-s
 import { parseSessionSummaryQuery } from "../../src/session-summary.js";
 import * as taskStore from "../../src/task-store.js";
 import { runTaskTransaction, TaskError } from "../../src/tasks.js";
+import type * as MetadataModule from "../../src/metadata.js";
 import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
 
 // ESM spies cannot replace this export; the mock passes through unless a test overrides it.
 vi.mock("../../src/metadata.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../src/metadata.js")>();
+  const actual = await importOriginal<typeof MetadataModule>();
   return { ...actual, listSessions: vi.fn(actual.listSessions) };
 });
 
@@ -105,7 +106,7 @@ function fixture(projects: string[] = ["test"]) {
     });
   };
   const holdLock = () => {
-    taskStore.TaskStore.exists(dataDir) || new taskStore.TaskStore(dataDir).close();
+    if (!taskStore.TaskStore.exists(dataDir)) new taskStore.TaskStore(dataDir).close();
     const lock = new DatabaseSync(join(dataDir, "tasks.sqlite"));
     lock.exec("PRAGMA busy_timeout = 0");
     lock.exec("BEGIN IMMEDIATE");
