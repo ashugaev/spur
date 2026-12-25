@@ -79,9 +79,28 @@ async function fixture() {
   vi.stubEnv("SPUR_REVIEW_APP_CONFIG", policyPath);
   const service = new SessionService(configPath, undefined, { deferBackgroundLoops: true });
   fixtures.push({ dir, service });
-  vi.spyOn(internals(service), "enrich").mockImplementation(
-    async (record) => ({ ...record, state: "idle" }) as SessionView,
-  );
+  vi.spyOn(internals(service), "enrich").mockImplementation(async (record) => ({
+    id: record.id,
+    project: record.project,
+    agent: record.agent,
+    prompt: record.prompt,
+    branch: record.branch,
+    worktree: record.worktree,
+    worktreePath: record.worktreePath,
+    tmuxSession: record.tmuxSession,
+    launchCommand: record.launchCommand,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    lifecycle: { instanceId: "fixture", revision: 0, operation: null },
+    state: "waiting",
+    runtimeAlive: true,
+    workspaceExists: true,
+    lastActivityAt: record.updatedAt,
+    artifacts: [],
+    services: [],
+    sidecars: [],
+  }));
   vi.spyOn(internals(service), "refreshDashboardCacheEntry").mockResolvedValue();
   const record: SessionRecord = {
     id: "fixture-owner",
@@ -350,7 +369,9 @@ it("branch binding: A to B to A never revives old consent and fresh proposal bin
   await f.propose();
   const first = metadata.readInterfaceConsent(f.dataDir, f.record.id);
   if (!first) throw new Error("Missing fixture consent");
-  f.sibling({ taskStatus: f.read()?.taskStatus });
+  const taskStatus = f.read()?.taskStatus;
+  if (!taskStatus) throw new Error("Missing fixture task status");
+  f.sibling({ taskStatus });
   const consentPath = join(f.dataDir, "interface-consent", `${f.record.id}.json`);
   const consentBytes = readFileSync(consentPath);
   await f.rename("feature/after");
