@@ -8262,14 +8262,34 @@ describe("startConfiguredTriggers", () => {
         const durable = readPendingSendBatchesMock() as Map<string, PersistedPendingBatch>;
         const retained = [...durable];
         const started = retained.find(([, row]) => row.stoppedTelegramText?.attempt)?.[1];
-        expect(started).toBeDefined();
         const pendingPath = join(dataDir, "pending-send-batches.json");
-        expect(started?.batch.kind).toBe("telegram");
-        const blankOwner = { ...started, batch: { ...started?.batch, sessionId: " " } };
-        writeFileSync(pendingPath, JSON.stringify({ records: [blankOwner, blankOwner] }));
+        const stoppedText = started?.stoppedTelegramText;
+        if (!started || !stoppedText?.attempt) throw new Error("Missing started fixture receipt");
+        const malformedNative = {
+          ...started,
+          stoppedTelegramText: { ...stoppedText, agentSessionId: 42 },
+        };
+        const quarantined = rename
+          ? [malformedNative]
+          : [
+              { ...started, batch: { ...started.batch, sessionId: " " } },
+              { ...started, batch: { ...started.batch, sessionId: " " } },
+            ];
+        const rawQueue = JSON.stringify({ records: quarantined });
+        writeFileSync(pendingPath, rawQueue);
         durable.clear();
+        if (rename) {
+          writeSession(dataDir, { ...running, agentLaunchId: "replacement-launch" });
+          expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
+          writeSession(dataDir, withQuestion);
+          visibleQuestion = true;
+          expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
+          visibleQuestion = false;
+          writeSession(dataDir, running);
+        }
         expect(await controller.queueStoppedTelegramText("api", "tg", first)).toBe("unavailable");
         expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("queued");
+        expect(readFileSync(pendingPath, "utf8")).toBe(rawQueue);
         for (const [key, value] of retained) durable.set(key, value);
         rmSync(pendingPath);
 

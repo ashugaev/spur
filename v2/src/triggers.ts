@@ -2643,8 +2643,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       ) {
         return "pass";
       }
-      const held = hasHeldStoppedTelegramText(config.dataDir, session.id, session.agentSessionId);
-      if (session.status !== "stopped" && !(session.status === "running" && held)) return "pass";
+      const held =
+        session.status === "running" &&
+        (hasHeldStoppedTelegramText(config.dataDir, session.id, session.agentSessionId) ||
+          (session.agentLaunchId && hasStartedTelegramSend(config.dataDir, session.agentLaunchId)));
+      if (session.status !== "stopped" && !held) return "pass";
       if (!ownsTelegramTextTopic(config, projectId, sourceId, message)) return "unavailable";
       const route = Object.entries(config.projects[projectId]?.triggers ?? {}).find(
         ([id, trigger]) =>
