@@ -141,7 +141,10 @@ function failAfterPlaceholder(service: SessionService): void {
 }
 
 function bindEvents(service: SessionService) {
-  return vi.spyOn(service as unknown as { logEvent(event: string): void }, "logEvent");
+  return vi.spyOn(
+    service as unknown as { logEvent(event: string, entry: Record<string, unknown>): void },
+    "logEvent",
+  );
 }
 
 function bindFailures(spy: ReturnType<typeof bindEvents>) {
@@ -220,6 +223,21 @@ describe("spawn binding", () => {
         "background",
       ),
     ).rejects.toThrow();
+    expect(f.tasks()).toHaveLength(0);
+    expect(listSessions(f.dataDir)).toHaveLength(0);
+  });
+
+  it("S2d an invalid startup attachment binds nothing, foreground and background", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    for (const delivery of ["foreground", "background"] as const) {
+      await expect(
+        service.spawnFromRequest(
+          { ...request, attachments: [{ name: "a.txt", data: "not base64!" }] },
+          delivery,
+        ),
+      ).rejects.toThrow("Attachment data must be non-empty valid base64");
+    }
     expect(f.tasks()).toHaveLength(0);
     expect(listSessions(f.dataDir)).toHaveLength(0);
   });
@@ -357,7 +375,11 @@ describe("startup sweep", () => {
   }
   const bindSpy = (service: SessionService) =>
     vi.spyOn(
-      (service as unknown as { taskBinder: { bindRecords(): unknown } }).taskBinder,
+      (
+        service as unknown as {
+          taskBinder: { bindRecords(...args: unknown[]): unknown };
+        }
+      ).taskBinder,
       "bindRecords",
     );
 
@@ -404,7 +426,7 @@ describe("startup sweep", () => {
     const first = f.fresh();
     const spy = bindSpy(first);
     const original = spy.getMockImplementation();
-    spy.mockImplementation(function (this: unknown, ...args: never[]) {
+    spy.mockImplementation(function (this: unknown, ...args: unknown[]) {
       const result = (original ?? Reflect.get(Object.getPrototypeOf(this), "bindRecords")).apply(
         this,
         args,
@@ -442,7 +464,7 @@ describe("startup sweep", () => {
     const spy = bindSpy(service);
     const original = spy.getMockImplementation();
     let injected = false;
-    spy.mockImplementation(function (this: unknown, ...args: never[]) {
+    spy.mockImplementation(function (this: unknown, ...args: unknown[]) {
       const result = (original ?? Reflect.get(Object.getPrototypeOf(this), "bindRecords")).apply(
         this,
         args,
@@ -551,7 +573,7 @@ describe("startup sweep", () => {
     const service = f.fresh();
     const spy = bindSpy(service);
     const original = spy.getMockImplementation();
-    spy.mockImplementation(function (this: unknown, ...args: never[]) {
+    spy.mockImplementation(function (this: unknown, ...args: unknown[]) {
       const result = (original ?? Reflect.get(Object.getPrototypeOf(this), "bindRecords")).apply(
         this,
         args,
