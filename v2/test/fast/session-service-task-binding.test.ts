@@ -568,3 +568,21 @@ describe("startup sweep", () => {
     expect(listSessions(f.dataDir).filter((record) => record.taskId)).toHaveLength(50);
   });
 });
+
+describe("session env", () => {
+  it("S9 SPUR_TASK is always set, the bound id or empty, and agent env cannot override it", async () => {
+    const { _sessionEnvBaseForTests } = await import("../../src/session-service.js");
+    const args = {
+      agent: "claude" as const,
+      projectId: "test",
+      sessionId: "test-aaaa",
+      artifactsSessionId: "test-aaaa",
+      dataDir: join(tmpdir(), "spur-task-env-unused"),
+      repoPath: "/tmp/repo",
+      symlinks: [],
+      extraEnv: { SPUR_TASK: "9" },
+    };
+    expect(_sessionEnvBaseForTests({ ...args, taskId: "7" })["SPUR_TASK"]).toBe("7");
+    expect(_sessionEnvBaseForTests(args)["SPUR_TASK"]).toBe("");
+  });
+});
