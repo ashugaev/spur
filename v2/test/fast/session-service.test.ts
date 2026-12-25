@@ -4062,14 +4062,16 @@ describe("SessionService", () => {
 
       it("handoff keeps a live Codex source's codex-home", async () => {
         mockClaudeJsonlState("waiting");
+        const anchor = sessionRecord({ id: "api-1" });
         const source = sessionRecord({
           id: "api-2",
           status: "running",
-          workspaceId: "api-1",
-          worktreePath: "/tmp/spur-worktrees/api/api-1",
+          workspaceId: anchor.id,
+          branch: anchor.branch,
+          worktreePath: anchor.worktreePath,
         });
         const { sessions, service } = await gatedService(true, source);
-        sessions.set("api-1", sessionRecord({ id: "api-1", status: "running" }));
+        sessions.set(anchor.id, anchor);
         workspaceExistsMock.mockReturnValue(true);
         reserveNextSessionIdMock.mockResolvedValue("api-3");
 
@@ -16461,14 +16463,20 @@ describe("SessionService", () => {
       "preserves sibling %s while target acknowledgement waits (issue #907 R9)",
       async (operation) => {
         const sessions = createSessionStore();
-        sessions.set("api-1", runningSession({ id: "api-1", prompt: "owner sentinel" }));
+        const owner = runningSession({ id: "api-1", prompt: "owner sentinel" });
+        const sharedWorkspace = {
+          workspaceId: owner.id,
+          branch: owner.branch,
+          worktreePath: owner.worktreePath,
+        };
+        sessions.set(owner.id, owner);
         sessions.set(
           "api-2",
-          runningSession({ id: "api-2", workspaceId: "api-1", prompt: "target" }),
+          runningSession({ ...sharedWorkspace, id: "api-2", prompt: "target" }),
         );
         sessions.set(
           "api-3",
-          runningSession({ id: "api-3", workspaceId: "api-1", prompt: "sibling sentinel" }),
+          runningSession({ ...sharedWorkspace, id: "api-3", prompt: "sibling sentinel" }),
         );
         createAgentSubmitAckBindingMock.mockResolvedValue({ scan: vi.fn() });
         lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
