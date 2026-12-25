@@ -107,20 +107,32 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 `;
 
-/** v0 rows carried caller-chosen ids; the migration keeps only ids the daemon can address. */
-function assertLegacyIdsSupported(db: DatabaseSync): void {
+/**
+ * v0 rows carried caller-chosen ids. Keep canonical ids; give every other row the lowest free
+ * canonical id of its project, in rowid order, so each stays addressable and inside the range.
+ */
+function renumberLegacyIds(db: DatabaseSync): void {
   const rows = db
     .prepare(
-      "SELECT CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
+      "SELECT rowid AS rowid, CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
     )
-    .all() as unknown as { projectId: BlobColumn; id: BlobColumn }[];
+    .all() as unknown as { rowid: number; projectId: BlobColumn; id: BlobColumn }[];
+  const used = new Map<string, Set<number>>();
+  const legacy: { rowid: number; project: string }[] = [];
   for (const row of rows) {
+    const project = text(row.projectId);
     const id = text(row.id);
-    if (!TASK_ID_PATTERN.test(id)) {
-      throw new Error(
-        `tasks.sqlite has task id "${id}" in project "${text(row.projectId)}" outside the supported format; cannot migrate`,
-      );
-    }
+    if (!used.has(project)) used.set(project, new Set());
+    if (TASK_ID_PATTERN.test(id)) used.get(project)?.add(Number(id));
+    else legacy.push({ rowid: row.rowid, project });
+  }
+  const update = db.prepare("UPDATE tasks SET id = ? WHERE rowid = ?");
+  for (const { rowid, project } of legacy) {
+    const taken = used.get(project) ?? new Set<number>();
+    let next = 1;
+    while (taken.has(next)) next += 1;
+    taken.add(next);
+    update.run(String(next), rowid);
   }
 }
 
@@ -144,7 +156,7 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       now,
       now,
     );
-    assertLegacyIdsSupported(db);
+    renumberLegacyIds(db);
     db.exec(`
       CREATE TABLE task_status_sets (
         project_id TEXT PRIMARY KEY,

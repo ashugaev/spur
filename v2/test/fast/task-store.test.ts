@@ -12,6 +12,7 @@ import {
   type TaskInput,
   type TaskTransaction,
 } from "../../src/task-store.js";
+import { TASK_ID_PATTERN } from "../../src/task-id.js";
 import { createTempDir } from "../helpers/common.js";
 
 const NOW = "2026-01-02T03:04:05.000Z";
@@ -323,22 +324,38 @@ it("migrates a v0 file: rows get defaults, backlog status and user_version 1", a
   expect(read(reopened, "A", "1")).toEqual(task);
 });
 
-it("refuses to migrate a v0 id outside the supported format and leaves the file untouched", async () => {
-  for (const bad of ["abc", "007", "1000000000000000", "-1"]) {
-    const directory = await createTempDir("spur-task-store-");
-    const legacy = legacyFile(directory);
-    legacy.prepare("INSERT INTO tasks VALUES ('B', ?, 1, 'Bad')").run(bad);
-    legacy.close();
-
-    expect(() => new TaskStore(directory)).toThrow(
-      `tasks.sqlite has task id "${bad}" in project "B" outside the supported format; cannot migrate`,
-    );
-    const raw = new DatabaseSync(join(directory, dbFile));
-    expect(userVersion(raw)).toBe(0);
-    expect(raw.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(4);
-    expect(raw.prepare("SELECT COUNT(*) AS n FROM tasks").get()?.n).toBe(2);
-    raw.close();
+it("migrates caller-chosen v0 ids to the lowest free canonical ids per project", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const legacy = legacyFile(directory);
+  legacy.exec("DELETE FROM tasks");
+  const insert = legacy.prepare("INSERT INTO tasks VALUES (?, ?, 1, ?)");
+  for (const [project, id] of [
+    ["A", "shared"],
+    ["A", "007"],
+    ["A", "1000000000000000"],
+    ["A", "3"],
+    ["A", "999999999999999"],
+    ["B", "abc"],
+  ] as const) {
+    insert.run(project, id, `${project}:${id}`);
   }
+  legacy.close();
+
+  const store = openStore(directory);
+  const migrated = store.transaction((tx) =>
+    ["A", "B"].flatMap((project) =>
+      tx.list(project, { limit: 100 }).map((task) => [project, task.id, task.title] as const),
+    ),
+  );
+  expect(migrated).toEqual([
+    ["A", "999999999999999", "A:999999999999999"],
+    ["A", "4", "A:1000000000000000"],
+    ["A", "3", "A:3"],
+    ["A", "2", "A:007"],
+    ["A", "1", "A:shared"],
+    ["B", "1", "B:abc"],
+  ]);
+  for (const [, id] of migrated) expect(id).toMatch(TASK_ID_PATTERN);
 });
 
 it("migrates canonical v0 ids up to the top of the range, then refuses to allocate past it", async () => {

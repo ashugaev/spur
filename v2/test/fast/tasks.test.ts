@@ -1,4 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import { eventLogPath } from "../../src/event-log.js";
 import {
@@ -479,4 +481,45 @@ it("reads a linear-source task created through a store transaction unchanged", a
   expect((await service.list(new URLSearchParams({ project: "api" }))).tasks[0]?.source).toEqual(
     source,
   );
+});
+
+it("serves migrated caller-chosen v0 ids: paging, lookup, dependencies, other projects intact", async () => {
+  const { service, dataDir } = await setup();
+  const legacy = new DatabaseSync(join(dataDir, "tasks.sqlite"));
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE tasks (
+      project_id TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+    INSERT INTO tasks VALUES ('api', 'shared', 1, 'shared'), ('api', '7', 1, 'seven'),
+      ('api', '007', 1, 'bond'), ('api', 'abc', 1, 'abc'),
+      ('api', '1000000000000000', 1, 'big'), ('api', '3', 1, 'three'),
+      ('api', '999999999999999', 1, 'top'), ('web', 'abc', 1, 'abc');
+  `);
+  legacy.close();
+
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const query = new URLSearchParams({ project: "api", limit: "1" });
+    if (cursor) query.set("cursor", cursor);
+    const page: { tasks: TaskView[]; nextCursor?: string } = await service.list(query);
+    seen.push(...page.tasks.map((task) => `${task.id}:${task.title}`));
+    cursor = page.nextCursor;
+  } while (cursor && seen.length < 20);
+  expect(seen).toEqual([
+    "999999999999999:top",
+    "7:seven",
+    "5:big",
+    "4:abc",
+    "3:three",
+    "2:bond",
+    "1:shared",
+  ]);
+  expect((await service.get("api", "2")).task.title).toBe("bond");
+  expect((await service.get("web", "1")).task.title).toBe("abc");
+  const created = await service.create({ project: "web", title: "next", dependsOn: ["1"] });
+  expect(created.task).toMatchObject({ id: "2", dependsOn: ["1"] });
+  await service.update("api", "4", { expectedRevision: 1, dependsOn: ["1", "2"] });
 });
