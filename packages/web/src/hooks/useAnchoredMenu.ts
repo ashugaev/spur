@@ -50,13 +50,13 @@ export function useAnchoredMenu({
   onCloseRef.current = onClose;
 
   useEffect(() => {
+    if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!open) return;
       if (containerRef.current?.contains(event.target as Node)) return;
       onCloseRef.current();
     };
     const onEscape = (event: KeyboardEvent) => {
-      if (open && closeOnEscape && !event.defaultPrevented && event.key === "Escape") {
+      if (closeOnEscape && !event.defaultPrevented && event.key === "Escape") {
         onCloseRef.current();
       }
     };

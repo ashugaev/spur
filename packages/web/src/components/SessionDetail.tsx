@@ -3701,6 +3701,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                               }
                             />
                             <InputHistoryButton
+                              anchorToViewport={!phone}
                               entries={messageHistory.entries}
                               onSelect={editMessage}
                             />

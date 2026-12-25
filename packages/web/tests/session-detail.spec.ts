@@ -3728,6 +3728,7 @@ test.describe("S3: Message section", () => {
   });
 
   test("history restores a saved message with its timestamp", async ({ page }) => {
+    await page.setViewportSize({ width: 744, height: 800 });
     await page.addInitScript(() => {
       window.localStorage.setItem(
         "spur:input-history:session-message",
@@ -3736,17 +3737,43 @@ test.describe("S3: Message section", () => {
             value: "Saved follow up",
             savedAt: "2026-04-17T08:15:00.000Z",
           },
+          { value: "Earlier follow up", savedAt: "2026-04-17T07:15:00.000Z" },
+          { value: "Saved review note", savedAt: "2026-04-17T06:15:00.000Z" },
+          { value: "Saved test notes", savedAt: "2026-04-17T05:15:00.000Z" },
+          { value: "First saved prompt", savedAt: "2026-04-17T04:15:00.000Z" },
         ]),
       );
     });
-    const session = makeWorkingSession({ id: "detail-s3-history-1", runtimeAlive: true });
+    const session = makeWorkingSession({ id: "detail-s3-history-1", state: "waiting" });
     await mockSessionDetail(page, session);
+    await mockSessionConversation(page, session.id, "waiting");
+    let sendCalls = 0;
+    await page.route(`**/api/sessions/${session.id}/send`, (route) => {
+      sendCalls += 1;
+      return route.fulfill({ json: { ok: true } });
+    });
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /^history$/i }).click();
-    await expect(page.getByText("2026-04-17 08:15 UTC")).toBeVisible();
-    await page.getByRole("button", { name: /saved follow up/i }).click();
-    await expect(page.getByRole("textbox")).toHaveValue("Saved follow up");
+    const chat = page.getByRole("tabpanel", { name: "Chat", exact: true });
+    const draft = chat.getByRole("textbox");
+    await expect(draft).toHaveValue("");
+    await expect(chat.getByTestId("conversation-scroll")).toHaveCount(0);
+    await chat.getByRole("button", { name: "History", exact: true }).click();
+    const history = chat.getByRole("dialog", { name: "Input history", exact: true });
+    const newest = history.getByRole("button", { name: /saved follow up/i });
+    await expect(newest.getByText("2026-04-17 08:15 UTC")).toBeVisible();
+    await expect
+      .poll(() =>
+        newest.evaluate((entry) => {
+          const { x, y, width, height } = entry.getBoundingClientRect();
+          return entry.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        }),
+      )
+      .toBe(true);
+    await newest.click();
+    await expect(draft).toHaveValue("Saved follow up");
+    await expect(history).toHaveCount(0);
+    expect(sendCalls).toBe(0);
   });
 
   test("failed voice transcription keeps playback and retry controls", async ({ page }) => {
