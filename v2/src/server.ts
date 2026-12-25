@@ -78,6 +78,7 @@ import {
   SessionTransitionsCursorError,
 } from "./session-transitions.js";
 import { ACTIONS_COLLECTION, StoreError, StoreService, type StoreQuery } from "./stores.js";
+import { decodeTaskSegment, TaskError, TaskService } from "./tasks.js";
 import { SseHub, acceptsEventStream } from "./sse.js";
 import { StoreAgent, parseAgentMessage } from "./store-agent.js";
 import { StoreActions } from "./store-actions.js";
@@ -1046,6 +1047,10 @@ export async function startServer(
       return service.config.dataDir;
     },
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
+  });
+  const tasks = new TaskService({
+    getConfig: () => service.config,
+    getDataDir: () => service.config.dataDir,
   });
   const sseHub = new SseHub();
   const pageSources = new PageSourceSync(() => service.config.dataDir);
@@ -3234,6 +3239,65 @@ export async function startServer(
         return;
       }
 
+      if (method === "GET" && path === "/tasks") {
+        sendJson(response, 200, await tasks.list(url.searchParams));
+        return;
+      }
+      if (method === "POST" && path === "/tasks") {
+        sendJson(response, 201, await tasks.create(await readJsonBody<unknown>(request)));
+        return;
+      }
+      const taskStatusesMatch = path.match(/^\/tasks\/([^/]+)\/statuses$/);
+      if (method === "GET" && taskStatusesMatch?.[1]) {
+        sendJson(response, 200, await tasks.getStatuses(decodeTaskSegment(taskStatusesMatch[1])));
+        return;
+      }
+      if (method === "POST" && taskStatusesMatch?.[1]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.setStatuses(decodeTaskSegment(taskStatusesMatch[1]), body),
+        );
+        return;
+      }
+      const taskStatusChangeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/status$/);
+      if (method === "POST" && taskStatusChangeMatch?.[1] && taskStatusChangeMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.changeStatus(
+            decodeTaskSegment(taskStatusChangeMatch[1]),
+            decodeTaskSegment(taskStatusChangeMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)$/);
+      if (method === "GET" && taskMatch?.[1] && taskMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.get(decodeTaskSegment(taskMatch[1]), decodeTaskSegment(taskMatch[2])),
+        );
+        return;
+      }
+      if (method === "PATCH" && taskMatch?.[1] && taskMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.update(
+            decodeTaskSegment(taskMatch[1]),
+            decodeTaskSegment(taskMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+
       const storeCollectionMatch = path.match(/^\/stores\/([^/]+)\/docs\/([^/]+)$/);
       if (method === "GET" && storeCollectionMatch?.[1] && storeCollectionMatch[2]) {
         const storeId = decodeURIComponent(storeCollectionMatch[1]);
@@ -3614,7 +3678,8 @@ export async function startServer(
         error instanceof HandoffTargetNotStalledError ||
         error instanceof SpawnBatchConflictError ||
         error instanceof IdempotencyKeyConflictError ||
-        error instanceof PrAlertOwnerRequestError
+        error instanceof PrAlertOwnerRequestError ||
+        error instanceof TaskError
       ) {
         failRequest(response, error.statusCode, message, {
           method,
