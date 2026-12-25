@@ -72,14 +72,17 @@ export function placeVoiceSlots(
     !frame.offsetHeight
   )
     return [];
+  const { clientWidth, clientHeight } = frame;
+  // A resize may arrive before the child reports slots for its new viewport.
+  if (layout.viewport.width !== clientWidth || layout.viewport.height !== clientHeight) return [];
   const bounds = frame.getBoundingClientRect();
   const sx = bounds.width / frame.offsetWidth;
   const sy = bounds.height / frame.offsetHeight;
   const content = {
     x: bounds.left + frame.clientLeft * sx,
     y: bounds.top + frame.clientTop * sy,
-    width: frame.clientWidth * sx,
-    height: frame.clientHeight * sy,
+    width: clientWidth * sx,
+    height: clientHeight * sy,
   };
   const visual = window.visualViewport;
   const clips: VoiceRect[] = [
