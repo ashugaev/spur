@@ -63,6 +63,7 @@ export function placeVoiceSlots(
   region: HTMLElement,
   layout: ChatLayout | null,
   now = Date.now(),
+  purpose: "placement" | "existing-claim" = "placement",
 ): Array<{ target: string; rect: VoiceRect }> {
   if (
     !layout ||
@@ -74,7 +75,12 @@ export function placeVoiceSlots(
     return [];
   const { clientWidth, clientHeight } = frame;
   // A resize may arrive before the child reports slots for its new viewport.
-  if (layout.viewport.width !== clientWidth || layout.viewport.height !== clientHeight) return [];
+  // It blocks placement, while an existing claim still uses the original geometry guards.
+  if (
+    purpose === "placement" &&
+    (layout.viewport.width !== clientWidth || layout.viewport.height !== clientHeight)
+  )
+    return [];
   const bounds = frame.getBoundingClientRect();
   const sx = bounds.width / frame.offsetWidth;
   const sy = bounds.height / frame.offsetHeight;
