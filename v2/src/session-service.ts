@@ -380,8 +380,12 @@ import {
   listServiceInstancesForSession,
   listSessions,
   readTelegramBindings,
+  readTelegramTopicOwners,
   readArchivedSession,
   listTelegramTopicSessionIds,
+  listUnboundManagedTelegramTopics,
+  recordManagedTelegramTopic,
+  forgetManagedTelegramTopic,
   readTelegramTopicGcClock,
   writeTelegramTopicGcClock,
   readTelegramTopicGcFailures,
@@ -1165,6 +1169,10 @@ const SESSION_TOOLS_ORPHAN_GRACE_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_INTERVAL_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
+
+function telegramBindingLocator(target: TelegramReplyTarget): string {
+  return JSON.stringify([target.projectId, target.sourceId, target.chatId, target.messageThreadId]);
+}
 
 // Session-like owner of Telegram topic state; "missing" = no record on disk.
 type TelegramTopicOwner = Pick<SessionRecord, "id" | "project" | "slots"> & {
@@ -11664,19 +11672,46 @@ export class SessionService {
     notice: "terminal" | "gc" = "terminal",
   ): Promise<{
     failed: TelegramReplyTarget[];
+    verifiedBindings: Set<string>;
     removed: { source: TelegramSourceConfig; topicId: number }[];
   }> {
     const outcome = {
       failed: [] as TelegramReplyTarget[],
+      verifiedBindings: new Set<string>(),
       removed: [] as { source: TelegramSourceConfig; topicId: number }[],
     };
     const groups = new Map<number, { source: TelegramSourceConfig; results: string[] }>();
     const seen = new Set<string>();
     for (const { target, owned } of targets) {
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
+      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
+      const topicId = target.messageThreadId;
+      const forumTopic = target.chatId < 0 && topicId !== undefined && topicId > 1;
+      const currentOwners =
+        notice === "gc" && forumTopic
+          ? readTelegramTopicOwners(this.config.dataDir).get(key)
+          : undefined;
+      if (
+        notice === "gc" &&
+        (source?.type !== "telegram" ||
+          (forumTopic &&
+            (source.chatId !== target.chatId ||
+              currentOwners?.size !== 1 ||
+              !currentOwners.has(session.id) ||
+              readTelegramBindings(this.config.dataDir, target.projectId, target.sourceId).get(key)
+                ?.sessionId !== session.id ||
+              !this.classifyTelegramTopicOwner(session.id))))
+      ) {
+        this.logEvent("source.telegram.topic_gc.unbound_target", {
+          level: "info",
+          sessionId: session.id,
+          message: `Telegram topic GC skipped a changed binding or source for ${session.id}`,
+        });
+        continue;
+      }
+      if (notice === "gc") outcome.verifiedBindings.add(telegramBindingLocator(target));
       if (seen.has(key)) continue;
       seen.add(key);
-      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
       if (!source || source.type !== "telegram") {
         this.logTelegramNoticeFailure(
           session.id,
@@ -11690,8 +11725,7 @@ export class SessionService {
           ? (groups.get(source.chatId) ?? { source, results: [] as string[] })
           : undefined;
       if (group && source.chatId !== undefined) groups.set(source.chatId, group);
-      const topicId = target.messageThreadId;
-      if (target.chatId > 0 || topicId === undefined || topicId === 1) continue;
+      if (!forumTopic) continue;
       if (!owned || this.telegramTopicHasOtherOwner(session, target)) {
         group?.results.push(
           `Topic ${topicId} retained: ${owned ? "another agent owns it" : "no longer bound to this agent"}.`,
@@ -11702,6 +11736,7 @@ export class SessionService {
       if (!release) continue;
       try {
         const result = await deleteTelegramTopic(source, target.chatId, topicId);
+        this.forgetTelegramTopicReceipt(session.id, target.chatId, topicId);
         group?.results.push(
           `Topic ${topicId} ${result === "deleted" ? "deleted with the agent" : "already deleted"}.`,
         );
@@ -11733,6 +11768,14 @@ export class SessionService {
       }
     }
     return outcome;
+  }
+
+  private forgetTelegramTopicReceipt(sessionId: string, chatId: number, topicId: number): void {
+    try {
+      forgetManagedTelegramTopic(this.config.dataDir, chatId, topicId);
+    } catch (error) {
+      this.logTelegramNoticeFailure(sessionId, "managed topic receipt removal", error);
+    }
   }
 
   private async cleanupTerminalTelegram(session: SessionRecord): Promise<void> {
@@ -11768,12 +11811,12 @@ export class SessionService {
     await this.retireTelegramTopics(session, targets);
   }
 
-  // GC variant of the terminal cleanup: Telegram state is the retry locator,
-  // so it is removed only after every topic delete is confirmed (or the retry
-  // budget is spent). An orphaned reply-target topic counts as owned;
-  // retireTelegramTopics still retains it when another session's binding holds it.
-  private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<void> {
+  // GC variant of terminal cleanup. A reply target is routing history. When
+  // its binding is gone, keep it as evidence and report it for reconciliation.
+  private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<boolean> {
     const dataDir = this.config.dataDir;
+    const failures = readTelegramTopicGcFailures(dataDir);
+    const failurePrefix = `${encodeURIComponent(owner.id)}/`;
     const latest = readTelegramReplyTarget(dataDir, owner.id);
     const projectIds = new Set([
       ...Object.keys(this.config.projects),
@@ -11796,24 +11839,80 @@ export class SessionService {
         }
       }
     }
-    if (latest) targets.push({ target: latest, owned: true });
-    const bound = targets.filter(({ target }) => target !== latest).map(({ target }) => target);
-    const outcome = await this.retireTelegramTopics(owner, targets, false, "gc");
-    // Each topic settles on its own: its locator goes once the topic is gone
-    // (or retained by another owner); a failed topic keeps its locator.
+    const latestLocator = latest ? telegramBindingLocator(latest) : null;
+    const latestIsBound = targets.some(
+      ({ target }) => telegramBindingLocator(target) === latestLocator,
+    );
+    if (latest && !latestIsBound && latest.chatId < 0 && (latest.messageThreadId ?? 0) > 1) {
+      this.logEvent("source.telegram.topic_gc.unbound_target", {
+        level: "info",
+        sessionId: owner.id,
+        message: `Telegram topic GC found an unbound reply target for ${owner.id}; retained for ownership verification`,
+      });
+    }
+    // Old session-wide counts cannot identify the topic that failed.
+    const previousCount = (key: string): number => failures[`${failurePrefix}${key}`] ?? 0;
+    const eligible = targets.filter(
+      ({ target }) =>
+        previousCount(telegramBindingKey(target.chatId, target.messageThreadId)) <
+        TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS,
+    );
+    if (eligible.length === 0) return false;
+    const outcome = await this.retireTelegramTopics(owner, eligible, false, "gc");
     const failedKeys = new Set(
       outcome.failed.map((target) => telegramBindingKey(target.chatId, target.messageThreadId)),
     );
-    for (const target of bound) {
+    const nextFailures = new Map(Object.entries(failures));
+    const exhausted = new Set<string>();
+    nextFailures.delete(owner.id);
+    for (const key of failedKeys) {
+      const failedSweeps = previousCount(key) + 1;
+      nextFailures.set(`${failurePrefix}${key}`, failedSweeps);
+      if (failedSweeps === TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS) {
+        if (
+          (latest === null || latestIsBound) &&
+          eligible.every(
+            ({ target }) =>
+              telegramBindingKey(target.chatId, target.messageThreadId) !== key ||
+              outcome.verifiedBindings.has(telegramBindingLocator(target)),
+          )
+        )
+          exhausted.add(key);
+        this.logEvent("source.telegram.topic_gc.gave_up", {
+          level: "warn",
+          sessionId: owner.id,
+          message: `Telegram topic GC gave up on ${key} after ${failedSweeps} failed sweeps`,
+        });
+      }
+    }
+    let settled = false;
+    for (const { target } of eligible) {
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
-      if (failedKeys.has(key)) continue;
+      const locator = telegramBindingLocator(target);
+      if ((failedKeys.has(key) && !exhausted.has(key)) || !outcome.verifiedBindings.has(locator))
+        continue;
+      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
+      if (
+        source?.type !== "telegram" ||
+        (target.chatId < 0 && (target.messageThreadId ?? 0) > 1 && source.chatId !== target.chatId)
+      )
+        continue;
+      const binding = readTelegramBindings(dataDir, target.projectId, target.sourceId).get(key);
+      if (binding?.sessionId !== owner.id) continue;
       writeTelegramBindings(dataDir, target.projectId, target.sourceId, [], {
         preserveExisting: true,
         removeKeys: [key],
       });
-    }
-    if (latest && !failedKeys.has(telegramBindingKey(latest.chatId, latest.messageThreadId))) {
-      deleteTelegramReplyTarget(dataDir, owner.id);
+      retireTelegramSessionChoices(
+        dataDir,
+        target.projectId,
+        target.sourceId,
+        owner.id,
+        target.chatId,
+      );
+      if (locator === latestLocator) deleteTelegramReplyTarget(dataDir, owner.id);
+      nextFailures.delete(`${failurePrefix}${key}`);
+      settled = true;
     }
     for (const { source, topicId } of outcome.removed) {
       if (source.chatId === undefined || source.chatId > 0) continue;
@@ -11832,43 +11931,41 @@ export class SessionService {
         );
       }
     }
-    const failures = readTelegramTopicGcFailures(dataDir);
-    const failedSweeps = (failures[owner.id] ?? 0) + 1;
-    if (outcome.failed.length > 0 && failedSweeps < TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS) {
-      writeTelegramTopicGcFailures(dataDir, { ...failures, [owner.id]: failedSweeps });
-      return;
+    if (
+      nextFailures.size !== Object.keys(failures).length ||
+      [...nextFailures].some(([key, count]) => failures[key] !== count)
+    ) {
+      writeTelegramTopicGcFailures(dataDir, Object.fromEntries(nextFailures));
     }
-    for (const projectId of projectIds) {
-      deleteTelegramSourceStateForSession(dataDir, projectId, owner.id);
-    }
-    if (owner.id in failures) {
-      const { [owner.id]: _cleared, ...rest } = failures;
-      writeTelegramTopicGcFailures(dataDir, rest);
-    }
-    if (outcome.failed.length > 0) {
-      this.logEvent("source.telegram.topic_gc.gave_up", {
-        level: "warn",
-        sessionId: owner.id,
-        message: `Telegram topic GC gave up on ${owner.id} after ${failedSweeps} failed sweeps`,
-      });
-    }
+    return settled || outcome.removed.length > 0 || outcome.failed.length > 0;
   }
 
   // Dead = completed | killed (live or archived record) | missing. A read
   // failure throws: unknown is never dead.
   private classifyTelegramTopicOwner(sessionId: string): TelegramTopicOwner | null {
+    if (
+      this.handoffsInFlight.has(sessionId) ||
+      this.handoffSuccessors.has(sessionId) ||
+      this.reopensInFlight.has(sessionId)
+    ) {
+      return null;
+    }
     const record =
       readSession(this.config.dataDir, sessionId) ??
       readArchivedSession(this.config.dataDir, sessionId);
+    if (
+      record &&
+      (record.retainInList || (record.status !== "completed" && record.status !== "killed"))
+    )
+      return null;
+    if (hasPendingTelegramSend(this.config.dataDir, sessionId, { strict: true })) return null;
     if (record) {
-      return record.status === "completed" || record.status === "killed"
-        ? {
-            id: record.id,
-            project: record.project,
-            ...(record.slots ? { slots: record.slots } : {}),
-            status: record.status,
-          }
-        : null;
+      return {
+        id: record.id,
+        project: record.project,
+        ...(record.slots ? { slots: record.slots } : {}),
+        status: record.status,
+      };
     }
     const project = Object.keys(this.config.projects)[0];
     return project ? { id: sessionId, project, status: "missing" } : null;
@@ -11880,14 +11977,17 @@ export class SessionService {
     const dataDir = this.config.dataDir;
     const failures = readTelegramTopicGcFailures(dataDir);
     const kept: Record<string, number> = {};
-    for (const [id, count] of Object.entries(failures)) {
-      if (!scanned.has(id)) continue;
+    const encodedIds = new Map([...scanned].map((id) => [encodeURIComponent(id), id]));
+    for (const [key, count] of Object.entries(failures)) {
+      const separator = key.indexOf("/");
+      const id = separator === -1 ? key : encodedIds.get(key.slice(0, separator));
+      if (!id || !scanned.has(id)) continue;
       try {
         if (!this.classifyTelegramTopicOwner(id)) continue;
       } catch {
         // unknown: keep
       }
-      kept[id] = count;
+      kept[key] = count;
     }
     if (Object.keys(kept).length !== Object.keys(failures).length) {
       writeTelegramTopicGcFailures(dataDir, kept);
@@ -11913,12 +12013,51 @@ export class SessionService {
       if (now - last < TELEGRAM_TOPIC_GC_INTERVAL_MS) return;
       this.telegramTopicGcClaimAt = now;
       writeTelegramTopicGcClock(dataDir, now);
+      const pendingHandoffSources = new Set(
+        listSessions(dataDir)
+          .filter((record) => record.status === "spawning" || record.spawnIntent !== undefined)
+          .flatMap((record) => (record.handoffSourceId ? [record.handoffSourceId] : [])),
+      );
+      try {
+        for (const topic of listUnboundManagedTelegramTopics(dataDir)) {
+          const source = this.config.projects[topic.projectId]?.sources[topic.sourceId];
+          if (
+            source?.type !== "telegram" ||
+            source.chatId !== topic.chatId ||
+            pendingHandoffSources.has(topic.sessionId) ||
+            telegramTopicIsDeleting(dataDir, topic.chatId, topic.messageThreadId)
+          )
+            continue;
+          try {
+            if (!this.classifyTelegramTopicOwner(topic.sessionId)) continue;
+          } catch {
+            this.logEvent("source.telegram.topic_gc.failed", {
+              level: "warn",
+              sessionId: topic.sessionId,
+              message: "Telegram orphan candidate skipped because its owner could not be read",
+            });
+            continue;
+          }
+          this.logEvent("source.telegram.topic_gc.managed_orphan_candidate", {
+            level: "info",
+            sessionId: topic.sessionId,
+            message:
+              "Spur created this topic and found no retained binding. Telegram presence is unknown.",
+            details: { chatId: topic.chatId, messageThreadId: topic.messageThreadId },
+          });
+        }
+      } catch (error) {
+        this.logEvent("source.telegram.topic_gc.failed", {
+          level: "warn",
+          message: `Telegram orphan report skipped: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
       const candidates: string[] = [];
       const skipped: string[] = [];
       const scanned = listTelegramTopicSessionIds(dataDir, Object.keys(this.config.projects));
       this.pruneTelegramTopicGcFailures(scanned);
       for (const id of [...scanned].sort()) {
-        if (candidates.length >= TELEGRAM_TOPIC_GC_MAX_SESSIONS) break;
+        if (pendingHandoffSources.has(id)) continue;
         try {
           if (this.classifyTelegramTopicOwner(id)) candidates.push(id);
         } catch {
@@ -11927,12 +12066,12 @@ export class SessionService {
       }
       const retired: string[] = [];
       for (const id of candidates) {
+        if (retired.length >= TELEGRAM_TOPIC_GC_MAX_SESSIONS) break;
         try {
           await this.withWorkspaceLifecycleLocks(id, async () => {
             const owner = this.classifyTelegramTopicOwner(id);
             if (!owner) return;
-            await this.cleanupOrphanedTelegram(owner);
-            retired.push(id);
+            if (await this.cleanupOrphanedTelegram(owner)) retired.push(id);
           });
         } catch {
           skipped.push(id);
@@ -21284,6 +21423,17 @@ export class SessionService {
       updatedAt: nowIso(),
     };
     try {
+      recordManagedTelegramTopic(this.config.dataDir, {
+        sessionId,
+        projectId,
+        sourceId,
+        chatId,
+        messageThreadId: topicId,
+      });
+    } catch (error) {
+      this.logTelegramNoticeFailure(sessionId, "managed topic receipt creation", error);
+    }
+    try {
       const current = readSession(this.config.dataDir, sessionId);
       const currentSource = this.config.projects[projectId]?.sources[sourceId];
       if (
@@ -21321,8 +21471,10 @@ export class SessionService {
         this.logTelegramNoticeFailure(sessionId, "unpublished topic metadata", cleanupError);
       }
       try {
-        if (!this.telegramTopicHasOtherOwner(session, target))
+        if (!this.telegramTopicHasOtherOwner(session, target)) {
           await deleteTelegramTopic(creationSource, target.chatId, topicId);
+          this.forgetTelegramTopicReceipt(sessionId, target.chatId, topicId);
+        }
       } catch (cleanupError) {
         this.logTelegramNoticeFailure(sessionId, "unpublished topic deletion", cleanupError);
       }
