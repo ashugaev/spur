@@ -92066,7 +92066,7 @@ describe("SessionService", () => {
       expect(failures.value).toEqual({ "api-1/-1001:22": 3 });
       expect(bindings.has("restored")).toBe(true);
 
-      config.projects.api.sources.restored = telegramSource;
+      Object.assign(config.projects.api.sources, { restored: telegramSource });
       await nextDaySweep();
       expect(deleteTelegramTopicMock.mock.calls.map(([, , thread]) => thread)).toEqual([
         22, 22, 22, 23,
