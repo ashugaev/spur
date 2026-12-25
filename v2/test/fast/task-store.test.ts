@@ -335,12 +335,27 @@ it("lets a second migrator re-read user_version after the lock and skip", async 
   onTestFinished(() => second.close());
   second.exec("PRAGMA busy_timeout = 0");
 
-  // Both observed version 0; the first migrator wins, the second must not re-apply ALTERs.
-  migrateTaskDb(first);
-  expect(userVersion(first)).toBe(1);
-  expect(() => migrateTaskDb(second)).not.toThrow();
+  // The second migrator reads version 0, then the first commits its migration just before the
+  // second takes the lock. The second must re-read 1 after BEGIN IMMEDIATE and skip the ALTERs.
+  let interleaved = false;
+  const racing = new Proxy(second, {
+    get(target, property) {
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (property !== "exec") return value.bind(target);
+      return (sql: string) => {
+        if (sql === "BEGIN IMMEDIATE") {
+          interleaved = true;
+          migrateTaskDb(first);
+        }
+        return value.call(target, sql);
+      };
+    },
+  });
+  expect(userVersion(second)).toBe(0);
+  expect(() => migrateTaskDb(racing)).not.toThrow();
+  expect(interleaved).toBe(true);
   expect(userVersion(second)).toBe(1);
-  migrateTaskDb(second);
   expect(second.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(14);
 });
 
@@ -413,19 +428,25 @@ it("refuses async callbacks, nested transactions and leaked transactions without
     expect(claims()).toBe(0);
   };
 
-  let settled: Promise<unknown> = Promise.resolve();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  onTestFinished(() => void process.off("unhandledRejection", onUnhandled));
+  let reachedCreate = false;
   expect(() =>
-    store.transaction((tx) => {
-      settled = (async () => {
+    store.transaction((tx) =>
+      (async () => {
         tx.db.prepare("INSERT INTO claims (task_id) VALUES (?)").run("1");
         await Promise.resolve();
+        reachedCreate = true;
         tx.create("A", input("After await"), NOW);
-      })();
-      return settled;
-    }),
+      })(),
+    ),
   ).toThrow("Task store transaction callback must be synchronous");
-  await expect(settled).rejects.toThrow("Task store transaction is finished");
   await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(reachedCreate).toBe(true);
+  expect(unhandled).toEqual([]);
   noWrites();
 
   const nested = new Error("sentinel");
