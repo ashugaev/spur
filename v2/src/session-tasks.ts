@@ -49,7 +49,7 @@ function seedText(record: SessionRecord): string {
 }
 
 /** Title: first non-blank line, whitespace collapsed, cut to the task limit. */
-export function deriveTaskSeed(text: string, workspaceId: string): TaskSeed {
+function deriveTaskSeed(text: string, workspaceId: string): TaskSeed {
   const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
   const title = firstLine.replace(/\s+/g, " ").trim().slice(0, TASK_TITLE_MAX).trimEnd();
   return {
