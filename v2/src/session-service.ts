@@ -11838,12 +11838,25 @@ export class SessionService {
   private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<boolean> {
     const dataDir = this.config.dataDir;
     const allocation = readTelegramAllocation(dataDir, owner.id);
-    if (
-      allocation
-        ? !(await this.cleanupTelegramAllocation(owner, allocation))
-        : !this.canCleanTelegramWithoutJournal(owner.id)
-    )
-      return false;
+    if (allocation) {
+      // A pending delete might already have reached Telegram.
+      if (allocation.phase !== "allocated") return false;
+      const { projectId, sourceId, chatId, credentialHash } = allocation.route;
+      const source = this.config.projects[projectId]?.sources[sourceId];
+      const key = telegramBindingKey(chatId, allocation.messageThreadId);
+      if (
+        chatId >= 0 ||
+        allocation.messageThreadId <= 1 ||
+        source?.type !== "telegram" ||
+        source.chatId !== chatId ||
+        createHash("sha256").update(source.token).digest("hex") !== credentialHash ||
+        readTelegramBindings(dataDir, projectId, sourceId).get(key)?.sessionId !== owner.id
+      )
+        return false;
+      // The journal cleanup can remove the last binding. Count its result directly.
+      return this.cleanupTelegramAllocation(owner, allocation);
+    }
+    if (!this.canCleanTelegramWithoutJournal(owner.id)) return false;
     const failures = readTelegramTopicGcFailures(dataDir);
     const failurePrefix = `${encodeURIComponent(owner.id)}/`;
     const latest = readTelegramReplyTarget(dataDir, owner.id);

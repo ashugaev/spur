@@ -1533,6 +1533,101 @@ describe("global Telegram default real service/store/API", () => {
     expect(f.calls).toHaveLength(0);
   });
 
+  it.each(["switched forum", "missing exact binding", "pending deletion"] as const)(
+    "daily GC preserves a journal with %s",
+    async (scenario) => {
+      const f = await fixture();
+      const sessionId = "shp-1";
+      const route = f.route();
+      const allocation = {
+        sessionId,
+        attemptId: "sweep-attempt",
+        route,
+        phase: scenario === "pending deletion" ? "cleanup_pending" : "allocated",
+        messageThreadId: 76,
+        topicName: "sweep fixture",
+      } satisfies TelegramTopicAllocation;
+      const target = {
+        sessionId,
+        projectId: route.projectId,
+        sourceId: route.sourceId,
+        chatId: route.chatId,
+        messageThreadId: allocation.messageThreadId,
+      };
+      f.seed(sessionId, "spur-shepherd", { status: "completed" });
+      writeTelegramAllocation(f.dataDir, allocation);
+      writeTelegramReplyTarget(f.dataDir, target);
+      writeTelegramBindings(
+        f.dataDir,
+        route.projectId,
+        route.sourceId,
+        scenario === "missing exact binding" ? [] : [target],
+      );
+      const bindingsBefore = readTelegramBindings(f.dataDir, route.projectId, route.sourceId);
+      if (scenario === "switched forum") {
+        const source = required(
+          f.service().config.projects[route.projectId]?.sources[route.sourceId],
+        );
+        if (source.type !== "telegram") throw new Error("Expected Telegram fixture source");
+        source.chatId = -2002;
+      }
+      writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+      await (
+        f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+      ).runTelegramTopicGcSweep();
+      expect(f.calls).toHaveLength(0);
+      expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(allocation);
+      expect(readTelegramReplyTarget(f.dataDir, sessionId)).toMatchObject(target);
+      expect(readTelegramBindings(f.dataDir, route.projectId, route.sourceId)).toEqual(
+        bindingsBefore,
+      );
+    },
+  );
+
+  it("counts journal-only retirements toward the daily 20-session cap", async () => {
+    const f = await fixture();
+    const route = f.route();
+    const topics = Array.from({ length: 21 }, (_, index) => ({
+      sessionId: `sweep-${String(index).padStart(2, "0")}`,
+      chatId: route.chatId,
+      messageThreadId: 100 + index,
+    }));
+    for (const topic of topics) {
+      f.seed(topic.sessionId, "spur-shepherd", { status: "completed" });
+      writeTelegramAllocation(f.dataDir, {
+        sessionId: topic.sessionId,
+        attemptId: topic.sessionId,
+        route,
+        phase: "allocated",
+        messageThreadId: topic.messageThreadId,
+        topicName: "sweep fixture",
+      });
+    }
+    writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, topics);
+    writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+    await (
+      f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+    ).runTelegramTopicGcSweep();
+    expect(
+      f.calls.map(({ method, body }) => [method, body.chat_id, body.message_thread_id]),
+    ).toEqual(
+      topics
+        .slice(0, 20)
+        .map(({ chatId, messageThreadId }) => ["deleteForumTopic", chatId, messageThreadId]),
+    );
+    for (const { sessionId } of topics.slice(0, 20)) {
+      expect(readTelegramAllocation(f.dataDir, sessionId)).toBeNull();
+    }
+    const remaining = required(topics[20]);
+    expect(readTelegramAllocation(f.dataDir, remaining.sessionId)).toMatchObject({
+      phase: "allocated",
+      messageThreadId: remaining.messageThreadId,
+    });
+    expect([...readTelegramBindings(f.dataDir, route.projectId, route.sourceId).values()]).toEqual([
+      remaining,
+    ]);
+  });
+
   it.each(["before outbound effect", "during photo upload"] as const)(
     "settles the old question placeholder when a web answer lands %s",
     async (when) => {
