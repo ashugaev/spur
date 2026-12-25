@@ -270,7 +270,7 @@ func TestDeviceStagingNeverInAuthDir(t *testing.T) {
 
 // A sign-in cancelled after the credential registered never gets its verified mark.
 func TestCancelBeforeVerifiedMarkNeverBecomesReady(t *testing.T) {
-	f := newLoginFixture(t)
+	f := newLoginFixtureIn(t, t.TempDir(), false)
 	if _, err := f.l.setAPIKey(context.Background(), "account-a", claude, strings.Repeat("key", 8)); err != nil {
 		t.Fatal(err)
 	}
@@ -278,17 +278,19 @@ func TestCancelBeforeVerifiedMarkNeverBecomesReady(t *testing.T) {
 		stored, err := f.l.store.List(context.Background())
 		return err == nil && len(stored) == 1
 	})
-	// Hold the router lock so the attempt, once registered, waits to write its mark; cancel meanwhile.
-	f.r.mu.Lock()
-	waitFor(t, "credential registered", func() bool {
-		auth, ok := f.l.manager.GetByID("account-a.json")
-		return ok && usableAuth(auth) && len(cliproxy.GlobalModelRegistry().GetModelsForClient(auth.ID)) > 0
-	})
-	time.Sleep(300 * time.Millisecond)
-	f.l.mu.Lock()
-	f.l.attempts["account-a"].cancel()
-	f.l.mu.Unlock()
-	f.r.mu.Unlock()
+	// Start registration under the router lock so the mark cannot be written before cancellation.
+	func() {
+		f.r.mu.Lock()
+		defer f.r.mu.Unlock()
+		f.watch(t)
+		waitFor(t, "credential registered", func() bool {
+			auth, ok := f.l.manager.GetByID("account-a.json")
+			return ok && usableAuth(auth) && len(cliproxy.GlobalModelRegistry().GetModelsForClient(auth.ID)) > 0
+		})
+		f.l.mu.Lock()
+		f.l.attempts["account-a"].cancel()
+		f.l.mu.Unlock()
+	}()
 	final := f.await(t, "account-a")
 	if final.Status == "ready" {
 		t.Fatalf("cancelled sign-in finished ready: %+v", final)
