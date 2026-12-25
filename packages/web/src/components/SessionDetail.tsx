@@ -55,7 +55,7 @@ import { SpurActionSummary } from "@/components/snippets/SpurActionSummary";
 import { browserSnippetStorage } from "@/components/snippets/SnippetPanel";
 import { SnippetsSection } from "@/components/snippets/SnippetsSection";
 import { pruneSnippetRecords } from "@/lib/snippets/snippet-store";
-import { TerminalModal } from "@/components/TerminalModal";
+import { TERMINAL_MODAL_CLASS, TerminalModal } from "@/components/TerminalModal";
 import { DirectTerminal } from "@/components/DirectTerminal";
 import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
 import { TerminalIcon } from "@/components/icons/TerminalIcon";
@@ -3035,6 +3035,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       document.body.style.overflow = previousOverflow;
       if (
         previousFocus instanceof HTMLElement &&
+        previousFocus !== document.body &&
+        previousFocus !== document.documentElement &&
         previousFocus.isConnected &&
         previousFocus.getClientRects().length
       ) {
@@ -3287,11 +3289,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               }
               aria-modal={fullscreen || undefined}
               className={
-                fullscreen
-                  ? styles.fullscreenPane
-                  : phone
-                    ? "order-2 min-w-0 space-y-4 lg:order-1"
-                    : "order-2 min-w-0 lg:order-1"
+                mainTerminalOpen
+                  ? TERMINAL_MODAL_CLASS
+                  : fullscreen
+                    ? styles.fullscreenPane
+                    : phone
+                      ? "order-2 min-w-0 space-y-4 lg:order-1"
+                      : "order-2 min-w-0 lg:order-1"
               }
               ref={paneRef}
               role={fullscreen ? "dialog" : undefined}
@@ -3299,15 +3303,27 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 if (!fullscreen || !(event.target instanceof HTMLElement)) return;
                 if (
                   event.target.closest(".xterm, iframe") ||
-                  event.target.closest('[role="dialog"]') !== event.currentTarget
+                  event.target.closest('dialog:modal, [role="dialog"]') !== event.currentTarget
                 )
                   return;
                 if (event.key === "Escape") {
+                  const expandedDisclosure =
+                    'button[aria-expanded="true"]:is([aria-haspopup="menu"], [aria-haspopup="dialog"], [aria-controls="terminal-links-panel"])';
+                  if (
+                    event.defaultPrevented ||
+                    event.target.closest(`[role="menu"], ${expandedDisclosure}`) ||
+                    (mainTerminalOpen &&
+                      event.target.closest('[role="tabpanel"]')?.querySelector(expandedDisclosure))
+                  ) {
+                    return;
+                  }
                   event.preventDefault();
                   closeFullscreen();
                 }
                 if (event.key === "Tab") {
-                  const elements = focusableElements(event.currentTarget);
+                  const elements = focusableElements(event.currentTarget, {
+                    includeFrames: activePane === "widgets",
+                  });
                   const first = elements[0];
                   const last = elements.at(-1);
                   if (event.shiftKey && document.activeElement === first) {
@@ -3320,7 +3336,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 }
               }}
             >
-              {!phone ? (
+              {!phone && !mainTerminalOpen ? (
                 <div className={styles.paneBar}>
                   {fullscreen ? (
                     <span className="font-bold uppercase">{activePane}</span>
@@ -3381,9 +3397,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 id={segmentedPanelId(paneId, "terminal")}
                 aria-label={fullscreen ? "Terminal" : undefined}
                 aria-labelledby={fullscreen ? undefined : segmentedTabId(paneId, "terminal")}
-                className={styles.terminalPane}
+                className={mainTerminalOpen ? "h-full min-h-0" : styles.terminalPane}
               >
-                {!phone && canAttach && terminalOpenedFor === terminalIdentity ? (
+                {!phone &&
+                canAttach &&
+                (mainTerminalOpen || terminalOpenedFor === terminalIdentity) ? (
                   <DirectTerminal
                     key={terminalIdentity}
                     sessionId={session.tmuxSession!}
@@ -3392,6 +3410,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     model={session.model}
                     activity={session.state}
                     title={title}
+                    onClose={mainTerminalOpen ? closeFullscreen : undefined}
+                    closeButtonRef={mainTerminalOpen ? exitFullscreenRef : undefined}
                     visible={activePane === "terminal" && !sidecarTerminalOpen}
                     autoFocus={false}
                     focusRequest={terminalFocus}

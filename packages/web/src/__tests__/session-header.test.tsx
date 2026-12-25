@@ -330,10 +330,14 @@ describe("session header", () => {
     const onTerminal = vi.fn();
     const onPause = vi.fn(asyncNoop);
     renderHeader(undefined, { terminalEligible: true, onTerminal, onPause });
-    const strip = screen.getByRole("status").closest("[data-session-strip]")!;
-    fireEvent.click(within(strip as HTMLElement).getByRole("button", { name: "Terminal" }));
+    const strip = screen.getByRole("status").closest<HTMLElement>("[data-session-strip]")!;
+    const terminal = within(strip).getByRole("button", { name: "Terminal" });
+    const pause = within(strip).getByRole("button", { name: "Pause" });
+    expect(terminal).toHaveClass("enabled:text-[var(--color-text-primary)]");
+    expect(pause).toHaveClass("enabled:text-[var(--color-text-primary)]");
+    fireEvent.click(terminal);
     expect(onTerminal).toHaveBeenCalledOnce();
-    fireEvent.click(within(strip as HTMLElement).getByRole("button", { name: "Pause" }));
+    fireEvent.click(pause);
     expect(onPause).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
     expect(screen.queryByRole("menuitem", { name: "Pause" })).not.toBeInTheDocument();
@@ -370,6 +374,7 @@ describe("session header", () => {
       if (!inStrip) fireEvent.click(trigger);
       const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: "Close Session" });
       expect(close).toBeEnabled();
+      expect(close).not.toHaveClass("enabled:text-[var(--color-text-primary)]");
       await act(async () => {
         fireEvent.click(close);
       });

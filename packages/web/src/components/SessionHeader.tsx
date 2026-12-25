@@ -120,6 +120,7 @@ const STRIP_BUSY_LABELS: Record<StripAction["id"], string> = {
   complete: "Closing session",
   pause: "Pausing session",
 };
+const ENABLED_STRIP_FOREGROUND = "enabled:text-[var(--color-text-primary)]";
 
 function stripActions(props: SessionHeaderProps): StripAction[] {
   const { session, activity, busyAction } = props;
@@ -502,7 +503,7 @@ export function SessionHeader(props: SessionHeaderProps) {
       {props.terminalEligible ? (
         <button
           aria-label="Terminal"
-          className={cn(SECONDARY_BUTTON_CLASS, styles.stripControl)}
+          className={cn(SECONDARY_BUTTON_CLASS, ENABLED_STRIP_FOREGROUND, styles.stripControl)}
           onClick={props.onTerminal}
           type="button"
         >
@@ -529,6 +530,7 @@ export function SessionHeader(props: SessionHeaderProps) {
           aria-busy={busyAction === action.id || undefined}
           className={cn(
             action.primary ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS,
+            action.id === "pause" && !action.primary && ENABLED_STRIP_FOREGROUND,
             styles.stripControl,
           )}
           disabled={mutationDisabled}

@@ -1554,12 +1554,7 @@ test.describe("S2: Actions bar", () => {
         await page.getByRole("button", { name: "Open pane fullscreen" }).click();
       }
       await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
-      await page
-        .getByRole("button", {
-          name: desktopPane ? "Exit fullscreen" : "Close terminal",
-          exact: true,
-        })
-        .click();
+      await page.getByRole("button", { name: "Close terminal", exact: true }).click();
       await expect(page).not.toHaveURL(/terminal=/);
     });
   }
@@ -6536,9 +6531,25 @@ test.describe("S6: Terminal modal from detail page", () => {
     );
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
-    await expect(page.getByTestId("direct-terminal-header")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Exit fullscreen", exact: true })).toHaveCount(1);
-    await expect(page.getByRole("button", { name: "Close terminal", exact: true })).toHaveCount(0);
+    const dialog = page.getByRole("dialog", { name: `Terminal ${session.id}`, exact: true });
+    const header = dialog.getByTestId("direct-terminal-header");
+    await expect(header).toBeVisible();
+    await expect(header.getByRole("button", { name: "Close terminal", exact: true })).toBeFocused();
+    await expect(dialog.getByRole("button", { name: "Exit fullscreen", exact: true })).toHaveCount(
+      0,
+    );
+
+    await dialog.getByRole("button", { name: "Open arrow controls" }).click();
+    const arrows = dialog.getByRole("menu", { name: "Arrow controls" });
+    await expect(arrows).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(arrows).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(page).not.toHaveURL(/terminal=/);
+    await expect(page.getByRole("button", { name: "Open pane fullscreen" })).toBeFocused();
   });
 
   test("terminal controls inset sideways for safe-area without extra vertical height", async ({
@@ -6623,10 +6634,16 @@ test.describe("S6: Terminal modal from detail page", () => {
 
     const dialog = page.getByRole("dialog", { name: new RegExp(`Terminal ${session.id}`) });
     await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveCSS("padding-left", "12px");
+    await expect(dialog).toHaveCSS("padding-top", "12px");
     await expect(dialog.getByTestId("direct-terminal-header").locator("..")).toHaveCSS(
       "border-left-width",
       "1px",
     );
+    const close = dialog.getByRole("button", { name: "Close terminal", exact: true });
+    await expect(close).toHaveCSS("width", "28px");
+    await expect(close).toHaveCSS("height", "28px");
+    await expect(close).toBeFocused();
     await expect(dialog.getByTestId("direct-terminal-surface")).toHaveCSS("padding-left", "6px");
   });
 
@@ -6771,12 +6788,13 @@ test.describe("S6: Terminal modal from detail page", () => {
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
 
-    const closeBtn = page.getByRole("button", { name: "Exit fullscreen", exact: true });
+    const closeBtn = page.getByRole("button", { name: "Close terminal", exact: true });
     await expect(closeBtn).toBeVisible({ timeout: 8000 });
     await closeBtn.click();
 
     // URL should no longer contain terminal param
     await expect(page).not.toHaveURL(new RegExp(`terminal=`));
+    await expect(page.getByRole("button", { name: "Open pane fullscreen" })).toBeFocused();
   });
 
   test("opening terminal sets body overflow hidden to block page scroll", async ({ page }) => {
@@ -6791,7 +6809,7 @@ test.describe("S6: Terminal modal from detail page", () => {
     const overflow = await page.evaluate(() => document.body.style.overflow);
     expect(overflow).toBe("hidden");
 
-    await page.getByRole("button", { name: "Exit fullscreen", exact: true }).click();
+    await page.getByRole("button", { name: "Close terminal", exact: true }).click();
     const overflowRestored = await page.evaluate(() => document.body.style.overflow);
     expect(overflowRestored).not.toBe("hidden");
   });

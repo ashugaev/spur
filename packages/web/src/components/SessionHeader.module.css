@@ -24,7 +24,8 @@
   text-decoration: none;
 }
 
-.menu a[href="#session-services"] {
+.menu a[href="#session-services"],
+.strip a[href="#session-services"] {
   color: var(--color-status-attention);
 }
 

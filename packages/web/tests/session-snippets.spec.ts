@@ -918,18 +918,28 @@ test.describe("snippets: fullscreen", () => {
     const rig = new Rig();
     rig.publishFixture("resizable", { revision: 1 });
     await open(page, rig);
+    await page.getByRole("button", { name: "Open pane fullscreen" }).click();
+    const widgets = page.getByRole("dialog", { name: `widgets ${SESSION_ID}`, exact: true });
+    await expect(widgets).toBeVisible();
     const dialog = page.locator("dialog.snippet-dialog");
     const toggle = page.getByRole("button", { name: "Open Resizable fullscreen" });
-    await expect(iframeLocator(page, "Resizable")).toBeVisible();
+    await expect(frameOf(page, "Resizable").locator("body")).toHaveAttribute("data-ready", "1");
+    await toggle.focus();
+    await page.keyboard.press("Tab");
+    await expect(iframeLocator(page, "Resizable")).toBeFocused();
     await toggle.click();
     await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(true);
     await page.keyboard.press("Escape");
     await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(false);
+    await expect(widgets).toBeVisible();
     await expect(toggle).toBeFocused();
     await toggle.click();
-    await page.getByRole("button", { name: "Exit fullscreen" }).click();
+    await dialog.getByRole("button", { name: "Exit fullscreen" }).click();
     await expect.poll(() => dialog.evaluate((node) => node.matches(":modal"))).toBe(false);
     await expect(toggle).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(widgets).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open pane fullscreen" })).toBeFocused();
   });
 
   test("SDK-triggered fullscreen after a click inside the iframe: focus never lands in the iframe and Escape returns it to the toggle", async ({

@@ -7,6 +7,7 @@ import {
   useCallback,
   useLayoutEffect,
   type ClipboardEvent as ReactClipboardEvent,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
@@ -55,6 +56,7 @@ interface DirectTerminalProps {
   activity?: SpurSessionState | null;
   title?: string;
   onClose?: () => void;
+  closeButtonRef?: RefObject<HTMLButtonElement | null>;
   /** Embedded in a dialog that already carries a title and close button. */
   hideHeader?: boolean;
   /** Phone-only Esc, up and down keys under the terminal, for native CLI prompts; Enter is in the control row. */
@@ -256,6 +258,7 @@ export function DirectTerminal({
   activity,
   title,
   onClose,
+  closeButtonRef,
   hideHeader = false,
   keyBar = false,
   visible = true,
@@ -1106,6 +1109,7 @@ export function DirectTerminal({
           </div>
           {onClose ? (
             <button
+              ref={closeButtonRef}
               aria-label="Close terminal"
               className="inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
               onClick={onClose}

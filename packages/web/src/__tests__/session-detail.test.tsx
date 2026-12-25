@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useState, type ReactElement, type ReactNode, type RefObject } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SessionDetail } from "@/components/SessionDetail";
 import { requestAnswers } from "@/lib/request-answers";
@@ -75,10 +75,12 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/components/DirectTerminal", () => ({
   DirectTerminal: ({
     onClose,
+    closeButtonRef,
     sessionId,
     title,
   }: {
     onClose?: () => void;
+    closeButtonRef?: RefObject<HTMLButtonElement | null>;
     sessionId: string;
     title?: string;
   }) => {
@@ -94,7 +96,7 @@ vi.mock("@/components/DirectTerminal", () => ({
           <input aria-label="Native terminal draft" />
         </div>
         {onClose ? (
-          <button onClick={onClose} type="button">
+          <button ref={closeButtonRef} onClick={onClose} type="button">
             Close terminal
           </button>
         ) : null}
@@ -11140,15 +11142,18 @@ describe("SessionDetail functional panes", () => {
     expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toBe(draft);
     fireEvent.click(screen.getByRole("button", { name: "Open pane fullscreen" }));
     expect(window.location.search).toBe("?terminal=api-a1");
-    expect(screen.getByRole("dialog", { name: "Terminal api-a1" })).toContainElement(draft);
-    expect(screen.queryByRole("button", { name: "Close terminal" })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Exit fullscreen" })).toHaveLength(1);
+    const dialog = screen.getByRole("dialog", { name: "Terminal api-a1" });
+    const close = within(dialog).getByRole("button", { name: "Close terminal", exact: true });
+    expect(dialog).toContainElement(draft);
+    expect(close).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Exit fullscreen" })).not.toBeInTheDocument();
     expect(screen.getByText(/^Direct terminal title /)).toBeVisible();
     fireEvent.keyDown(draft, { key: "Escape" });
     fireEvent.keyDown(draft, { key: "f" });
     expect(screen.getByRole("dialog", { name: "Terminal api-a1" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Exit fullscreen" }));
+    fireEvent.click(close);
     expect(window.location.search).toBe("");
+    expect(screen.getByRole("button", { name: "Open pane fullscreen" })).toHaveFocus();
     expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toHaveValue(
       "native input",
     );
@@ -11289,12 +11294,15 @@ describe("SessionDetail functional panes", () => {
     window.history.replaceState(null, "", "/sessions/api-a1?project=api&terminal=api-a1#context");
     const push = vi.spyOn(window.history, "pushState");
     render(<SessionDetail sessionId="api-a1" />);
-    await screen.findByRole("dialog", { name: "Terminal api-a1" });
+    const dialog = await screen.findByRole("dialog", { name: "Terminal api-a1" });
+    const close = within(dialog).getByRole("button", { name: "Close terminal", exact: true });
+    expect(close).toHaveFocus();
     expect(push).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Exit fullscreen" }));
+    fireEvent.click(close);
     expect(window.location.search).toBe("?project=api");
     expect(window.location.hash).toBe("#context");
     expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "Open pane fullscreen" })).toHaveFocus();
     const count = push.mock.calls.length;
     act(() => {
       window.history.replaceState(null, "", "/sessions/api-a1?project=api&terminal=api-a1#context");
@@ -11313,6 +11321,14 @@ describe("SessionDetail functional panes", () => {
       "Terminal unavailable",
     );
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Open pane fullscreen" }));
+    const dialog = screen.getByRole("dialog", { name: "Terminal api-a1" });
+    expect(dialog).toHaveTextContent("Terminal unavailable");
+    expect(
+      within(dialog).queryByRole("button", { name: "Close terminal" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
+    expect(screen.queryByRole("dialog", { name: "Terminal api-a1" })).not.toBeInTheDocument();
     expect(terminalMounted).not.toHaveBeenCalled();
   });
 });
