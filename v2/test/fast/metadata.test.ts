@@ -199,6 +199,28 @@ it("rejects an unknown Telegram input owner during strict reconciliation", async
   );
 });
 
+it("rejects duplicate pending keys that could hide a Telegram input owner", async () => {
+  const dataDir = await newDataDir();
+  const row = {
+    queueKey: "key",
+    projectId: "api",
+    sourceId: "tg",
+    triggerId: "send",
+  };
+  writeFileSync(
+    join(dataDir, "pending-send-batches.json"),
+    JSON.stringify({
+      records: [
+        { ...row, batch: { kind: "telegram", sessionId: "api-1" } },
+        { ...row, batch: { kind: "telegram", sessionId: "api-2" } },
+      ],
+    }),
+  );
+  expect(() => hasPendingTelegramSend(dataDir, "api-1", { strict: true })).toThrow(
+    "Unreadable pending send state",
+  );
+});
+
 it("round-trips pending spawn ownership and rejects stale checkpoints and malformed births", async () => {
   const dataDir = await newDataDir();
   const work: PersistedSpawnWork = {

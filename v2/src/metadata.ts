@@ -858,6 +858,9 @@ function readPendingSendBatchesFile(
         if (strict) throw new Error("Invalid pending send batch");
         continue;
       }
+      if (strict && result.has(record.queueKey)) {
+        throw new Error("Duplicate pending send batch key");
+      }
       if (
         strict &&
         record.batch.kind === "telegram" &&
