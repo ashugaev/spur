@@ -78,7 +78,7 @@ afterEach(() => {
   expect(externalEffects.calls).toEqual([]);
 });
 
-it("branch binding: route validates caller origin body and conflict statuses", async () => {
+it("branch binding: route validates callers and preserves exact branch and checkout strings", async () => {
   const dir = await createTempDir("spur-branch-route-");
   const port = await findFreePort();
   const configPath = join(dir, "spur.yaml");
@@ -119,6 +119,7 @@ it("branch binding: route validates caller origin body and conflict statuses", a
       { ...body, name: " " },
       { ...body, project: 1 },
       { ...body, cwdRoot: [] },
+      { ...body, cwdRoot: " " },
       { ...body, extra: true },
     ])
       expect((await post(invalid)).status).toBe(400);
@@ -126,6 +127,9 @@ it("branch binding: route validates caller origin body and conflict statuses", a
     expect((await post(body, "cli", "fixture")).status).toBe(200);
     expect(rename).toHaveBeenLastCalledWith("fixture", body);
     expect((await post(body)).status).toBe(200);
+    const exact = { ...body, name: "feature/after\u00a0", cwdRoot: `${dir}\u00a0` };
+    expect((await post(exact, "cli", "fixture")).status).toBe(200);
+    expect(rename).toHaveBeenLastCalledWith("fixture", exact);
     rename.mockRejectedValueOnce(new SessionResourceNotFoundError("Missing session"));
     expect((await post(body)).status).toBe(404);
     rename.mockRejectedValueOnce(new SessionBranchRenameError("Conflicting checkout", 409));

@@ -106,6 +106,7 @@ import {
   readCurrentBranch,
   readGitWorkspaceIdentity,
   readDoctorBranchHint,
+  readInPlaceCheckout,
   readRemoteUrls,
   renameWorkspaceBranch,
   resolveDoctorRepoRoot,
@@ -226,7 +227,7 @@ describe("branch binding:", () => {
   it("reads canonical checkout and common Git directory", async () => {
     mockGitSuccess("/repo/checkout");
     mockGitSuccess("../shared.git");
-    mockGitSuccess("feature/before");
+    mockGitSuccess("refs/heads/feature/before");
     expect(await readGitWorkspaceIdentity("/repo/checkout")).toEqual({
       root: "/repo/checkout",
       commonDir: "/repo/shared.git",
@@ -241,6 +242,54 @@ describe("branch binding:", () => {
       "git",
       ["rev-parse", "--git-common-dir"],
       gitProbeOpts("/repo/checkout"),
+    );
+    expect(mockExecFileAsync).toHaveBeenCalledWith(
+      "git",
+      ["symbolic-ref", "--quiet", "HEAD"],
+      gitProbeOpts("/repo/checkout"),
+    );
+  });
+
+  it("keeps a checkout and common directory distinct from siblings without trailing space", async () => {
+    const repo = "/repo/checkout\u00a0";
+    const commonDir = "/repo/shared.git\u00a0";
+    const existingPaths = new Set([repo, commonDir, repo.trimEnd(), commonDir.trimEnd()]);
+    mockRealpathSync.mockImplementation((path) => {
+      if (typeof path === "string" && existingPaths.has(path)) return path;
+      throw fsError("ENOENT");
+    });
+    mockGitSuccess(repo);
+    mockGitSuccess(commonDir);
+    mockGitSuccess("refs/heads/feature/before");
+    await expect(readGitWorkspaceIdentity(repo)).resolves.toEqual({
+      root: repo,
+      commonDir,
+      branch: "feature/before",
+    });
+    mockGitSuccess(repo);
+    mockGitSuccess(repo);
+    mockGitSuccess(commonDir);
+    mockGitSuccess("refs/heads/feature/before");
+    mockGitSuccess("refs/heads/feature/before commit");
+    await expect(readInPlaceCheckout(repo)).resolves.toEqual({
+      cwd: repo,
+      root: repo,
+      branch: "feature/before",
+    });
+  });
+
+  it("reports detached HEAD without accepting a non-branch symbolic ref", async () => {
+    mockGitSuccess("/repo/checkout");
+    mockGitSuccess(".git");
+    mockGitFailure("not a symbolic ref");
+    await expect(readGitWorkspaceIdentity("/repo/checkout")).resolves.toMatchObject({
+      branch: "HEAD",
+    });
+    mockGitSuccess("/repo/checkout");
+    mockGitSuccess(".git");
+    mockGitSuccess("refs/tags/feature/before");
+    await expect(readGitWorkspaceIdentity("/repo/checkout")).rejects.toThrow(
+      "HEAD does not reference a local branch",
     );
   });
 

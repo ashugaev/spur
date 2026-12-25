@@ -101,7 +101,7 @@ import {
   type AuthRotation,
 } from "./auth-proxy.js";
 import { managedAuthLaunch, publicAuthSession, scrubManagedClaudeHome } from "./auth-launch.js";
-import { basename, isAbsolute, join, resolve as resolvePath } from "node:path";
+import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
   agentBusyQueuedSendAwaitsPrompt,
@@ -380,8 +380,12 @@ import {
   listServiceInstancesForSession,
   listSessions,
   readTelegramBindings,
+  readTelegramTopicOwners,
   readArchivedSession,
   listTelegramTopicSessionIds,
+  listUnboundManagedTelegramTopics,
+  recordManagedTelegramTopic,
+  forgetManagedTelegramTopic,
   readTelegramTopicGcClock,
   writeTelegramTopicGcClock,
   readTelegramTopicGcFailures,
@@ -825,13 +829,16 @@ import {
 import {
   branchRefsExist,
   branchStatus,
+  canonicalPathIfPresent,
   createWorktree,
   findWorktreePathForBranch,
   hasUncommittedChanges,
   hasUnpushedCommits,
   isGitWorktree,
-  readCurrentBranch,
+  readAttachedBranchAtCommit,
   readGitWorkspaceIdentity,
+  readGitWorkspaceRoot,
+  readInPlaceCheckout,
   readWorktreeHead,
   countCommitsSince,
   removeWorktree,
@@ -1168,6 +1175,10 @@ const SESSION_TOOLS_ORPHAN_GRACE_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_INTERVAL_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
+
+function telegramBindingLocator(target: TelegramReplyTarget): string {
+  return JSON.stringify([target.projectId, target.sourceId, target.chatId, target.messageThreadId]);
+}
 
 // Session-like owner of Telegram topic state; "missing" = no record on disk.
 type TelegramTopicOwner = Pick<SessionRecord, "id" | "project" | "slots"> & {
@@ -2604,6 +2615,10 @@ function tryRealpath(path: string): string {
   } catch {
     return path;
   }
+}
+
+function checkoutLifecycleId(root: string): string {
+  return `\0checkout:${root}`;
 }
 
 // A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
@@ -4125,6 +4140,7 @@ function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessi
 interface ResolvedSpawnBranch {
   branch: string;
   branchSource?: BranchSource;
+  checkout?: { cwd: string; root: string | null };
 }
 
 type SpawnPreflightSelection =
@@ -4449,15 +4465,14 @@ async function resolveSpawnBranch(args: {
     return fallback();
   }
 
-  let currentBranch: string;
-  try {
-    currentBranch = await readCurrentBranch(args.repoPath);
-  } catch {
+  const checkout = await readInPlaceCheckout(args.repoPath);
+  if (checkout.root === null || checkout.branch === null) {
     if (requestedBranch) {
       throw new Error(`branch override requires a git repository at ${args.repoPath}`);
     }
-    return fallback();
+    return { ...fallback(), checkout };
   }
+  const currentBranch = checkout.branch;
   if (requestedBranch) {
     assertBranchNameMatches(requestedBranch, args.project.branchNaming, "branch");
   }
@@ -4466,7 +4481,7 @@ async function resolveSpawnBranch(args: {
       `branch override requires worktree=true; shared workspace is on branch ${currentBranch}`,
     );
   }
-  return { branch: currentBranch, branchSource: "shared_workspace" };
+  return { branch: currentBranch, branchSource: "shared_workspace", checkout };
 }
 
 async function runSpawnPreflightForSpawn(args: {
@@ -11676,19 +11691,46 @@ export class SessionService {
     notice: "terminal" | "gc" = "terminal",
   ): Promise<{
     failed: TelegramReplyTarget[];
+    verifiedBindings: Set<string>;
     removed: { source: TelegramSourceConfig; topicId: number }[];
   }> {
     const outcome = {
       failed: [] as TelegramReplyTarget[],
+      verifiedBindings: new Set<string>(),
       removed: [] as { source: TelegramSourceConfig; topicId: number }[],
     };
     const groups = new Map<number, { source: TelegramSourceConfig; results: string[] }>();
     const seen = new Set<string>();
     for (const { target, owned } of targets) {
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
+      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
+      const topicId = target.messageThreadId;
+      const forumTopic = target.chatId < 0 && topicId !== undefined && topicId > 1;
+      const currentOwners =
+        notice === "gc" && forumTopic
+          ? readTelegramTopicOwners(this.config.dataDir).get(key)
+          : undefined;
+      if (
+        notice === "gc" &&
+        (source?.type !== "telegram" ||
+          (forumTopic &&
+            (source.chatId !== target.chatId ||
+              currentOwners?.size !== 1 ||
+              !currentOwners.has(session.id) ||
+              readTelegramBindings(this.config.dataDir, target.projectId, target.sourceId).get(key)
+                ?.sessionId !== session.id ||
+              !this.classifyTelegramTopicOwner(session.id))))
+      ) {
+        this.logEvent("source.telegram.topic_gc.unbound_target", {
+          level: "info",
+          sessionId: session.id,
+          message: `Telegram topic GC skipped a changed binding or source for ${session.id}`,
+        });
+        continue;
+      }
+      if (notice === "gc") outcome.verifiedBindings.add(telegramBindingLocator(target));
       if (seen.has(key)) continue;
       seen.add(key);
-      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
       if (!source || source.type !== "telegram") {
         this.logTelegramNoticeFailure(
           session.id,
@@ -11702,8 +11744,7 @@ export class SessionService {
           ? (groups.get(source.chatId) ?? { source, results: [] as string[] })
           : undefined;
       if (group && source.chatId !== undefined) groups.set(source.chatId, group);
-      const topicId = target.messageThreadId;
-      if (target.chatId > 0 || topicId === undefined || topicId === 1) continue;
+      if (!forumTopic) continue;
       if (!owned || this.telegramTopicHasOtherOwner(session, target)) {
         group?.results.push(
           `Topic ${topicId} retained: ${owned ? "another agent owns it" : "no longer bound to this agent"}.`,
@@ -11714,6 +11755,7 @@ export class SessionService {
       if (!release) continue;
       try {
         const result = await deleteTelegramTopic(source, target.chatId, topicId);
+        this.forgetTelegramTopicReceipt(session.id, target.chatId, topicId);
         group?.results.push(
           `Topic ${topicId} ${result === "deleted" ? "deleted with the agent" : "already deleted"}.`,
         );
@@ -11745,6 +11787,14 @@ export class SessionService {
       }
     }
     return outcome;
+  }
+
+  private forgetTelegramTopicReceipt(sessionId: string, chatId: number, topicId: number): void {
+    try {
+      forgetManagedTelegramTopic(this.config.dataDir, chatId, topicId);
+    } catch (error) {
+      this.logTelegramNoticeFailure(sessionId, "managed topic receipt removal", error);
+    }
   }
 
   private async cleanupTerminalTelegram(session: SessionRecord): Promise<void> {
@@ -11780,12 +11830,12 @@ export class SessionService {
     await this.retireTelegramTopics(session, targets);
   }
 
-  // GC variant of the terminal cleanup: Telegram state is the retry locator,
-  // so it is removed only after every topic delete is confirmed (or the retry
-  // budget is spent). An orphaned reply-target topic counts as owned;
-  // retireTelegramTopics still retains it when another session's binding holds it.
-  private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<void> {
+  // GC variant of terminal cleanup. A reply target is routing history. When
+  // its binding is gone, keep it as evidence and report it for reconciliation.
+  private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<boolean> {
     const dataDir = this.config.dataDir;
+    const failures = readTelegramTopicGcFailures(dataDir);
+    const failurePrefix = `${encodeURIComponent(owner.id)}/`;
     const latest = readTelegramReplyTarget(dataDir, owner.id);
     const projectIds = new Set([
       ...Object.keys(this.config.projects),
@@ -11808,24 +11858,80 @@ export class SessionService {
         }
       }
     }
-    if (latest) targets.push({ target: latest, owned: true });
-    const bound = targets.filter(({ target }) => target !== latest).map(({ target }) => target);
-    const outcome = await this.retireTelegramTopics(owner, targets, false, "gc");
-    // Each topic settles on its own: its locator goes once the topic is gone
-    // (or retained by another owner); a failed topic keeps its locator.
+    const latestLocator = latest ? telegramBindingLocator(latest) : null;
+    const latestIsBound = targets.some(
+      ({ target }) => telegramBindingLocator(target) === latestLocator,
+    );
+    if (latest && !latestIsBound && latest.chatId < 0 && (latest.messageThreadId ?? 0) > 1) {
+      this.logEvent("source.telegram.topic_gc.unbound_target", {
+        level: "info",
+        sessionId: owner.id,
+        message: `Telegram topic GC found an unbound reply target for ${owner.id}; retained for ownership verification`,
+      });
+    }
+    // Old session-wide counts cannot identify the topic that failed.
+    const previousCount = (key: string): number => failures[`${failurePrefix}${key}`] ?? 0;
+    const eligible = targets.filter(
+      ({ target }) =>
+        previousCount(telegramBindingKey(target.chatId, target.messageThreadId)) <
+        TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS,
+    );
+    if (eligible.length === 0) return false;
+    const outcome = await this.retireTelegramTopics(owner, eligible, false, "gc");
     const failedKeys = new Set(
       outcome.failed.map((target) => telegramBindingKey(target.chatId, target.messageThreadId)),
     );
-    for (const target of bound) {
+    const nextFailures = new Map(Object.entries(failures));
+    const exhausted = new Set<string>();
+    nextFailures.delete(owner.id);
+    for (const key of failedKeys) {
+      const failedSweeps = previousCount(key) + 1;
+      nextFailures.set(`${failurePrefix}${key}`, failedSweeps);
+      if (failedSweeps === TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS) {
+        if (
+          (latest === null || latestIsBound) &&
+          eligible.every(
+            ({ target }) =>
+              telegramBindingKey(target.chatId, target.messageThreadId) !== key ||
+              outcome.verifiedBindings.has(telegramBindingLocator(target)),
+          )
+        )
+          exhausted.add(key);
+        this.logEvent("source.telegram.topic_gc.gave_up", {
+          level: "warn",
+          sessionId: owner.id,
+          message: `Telegram topic GC gave up on ${key} after ${failedSweeps} failed sweeps`,
+        });
+      }
+    }
+    let settled = false;
+    for (const { target } of eligible) {
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
-      if (failedKeys.has(key)) continue;
+      const locator = telegramBindingLocator(target);
+      if ((failedKeys.has(key) && !exhausted.has(key)) || !outcome.verifiedBindings.has(locator))
+        continue;
+      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
+      if (
+        source?.type !== "telegram" ||
+        (target.chatId < 0 && (target.messageThreadId ?? 0) > 1 && source.chatId !== target.chatId)
+      )
+        continue;
+      const binding = readTelegramBindings(dataDir, target.projectId, target.sourceId).get(key);
+      if (binding?.sessionId !== owner.id) continue;
       writeTelegramBindings(dataDir, target.projectId, target.sourceId, [], {
         preserveExisting: true,
         removeKeys: [key],
       });
-    }
-    if (latest && !failedKeys.has(telegramBindingKey(latest.chatId, latest.messageThreadId))) {
-      deleteTelegramReplyTarget(dataDir, owner.id);
+      retireTelegramSessionChoices(
+        dataDir,
+        target.projectId,
+        target.sourceId,
+        owner.id,
+        target.chatId,
+      );
+      if (locator === latestLocator) deleteTelegramReplyTarget(dataDir, owner.id);
+      nextFailures.delete(`${failurePrefix}${key}`);
+      settled = true;
     }
     for (const { source, topicId } of outcome.removed) {
       if (source.chatId === undefined || source.chatId > 0) continue;
@@ -11844,43 +11950,41 @@ export class SessionService {
         );
       }
     }
-    const failures = readTelegramTopicGcFailures(dataDir);
-    const failedSweeps = (failures[owner.id] ?? 0) + 1;
-    if (outcome.failed.length > 0 && failedSweeps < TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS) {
-      writeTelegramTopicGcFailures(dataDir, { ...failures, [owner.id]: failedSweeps });
-      return;
+    if (
+      nextFailures.size !== Object.keys(failures).length ||
+      [...nextFailures].some(([key, count]) => failures[key] !== count)
+    ) {
+      writeTelegramTopicGcFailures(dataDir, Object.fromEntries(nextFailures));
     }
-    for (const projectId of projectIds) {
-      deleteTelegramSourceStateForSession(dataDir, projectId, owner.id);
-    }
-    if (owner.id in failures) {
-      const { [owner.id]: _cleared, ...rest } = failures;
-      writeTelegramTopicGcFailures(dataDir, rest);
-    }
-    if (outcome.failed.length > 0) {
-      this.logEvent("source.telegram.topic_gc.gave_up", {
-        level: "warn",
-        sessionId: owner.id,
-        message: `Telegram topic GC gave up on ${owner.id} after ${failedSweeps} failed sweeps`,
-      });
-    }
+    return settled || outcome.removed.length > 0 || outcome.failed.length > 0;
   }
 
   // Dead = completed | killed (live or archived record) | missing. A read
   // failure throws: unknown is never dead.
   private classifyTelegramTopicOwner(sessionId: string): TelegramTopicOwner | null {
+    if (
+      this.handoffsInFlight.has(sessionId) ||
+      this.handoffSuccessors.has(sessionId) ||
+      this.reopensInFlight.has(sessionId)
+    ) {
+      return null;
+    }
     const record =
       readSession(this.config.dataDir, sessionId) ??
       readArchivedSession(this.config.dataDir, sessionId);
+    if (
+      record &&
+      (record.retainInList || (record.status !== "completed" && record.status !== "killed"))
+    )
+      return null;
+    if (hasPendingTelegramSend(this.config.dataDir, sessionId, { strict: true })) return null;
     if (record) {
-      return record.status === "completed" || record.status === "killed"
-        ? {
-            id: record.id,
-            project: record.project,
-            ...(record.slots ? { slots: record.slots } : {}),
-            status: record.status,
-          }
-        : null;
+      return {
+        id: record.id,
+        project: record.project,
+        ...(record.slots ? { slots: record.slots } : {}),
+        status: record.status,
+      };
     }
     const project = Object.keys(this.config.projects)[0];
     return project ? { id: sessionId, project, status: "missing" } : null;
@@ -11892,14 +11996,17 @@ export class SessionService {
     const dataDir = this.config.dataDir;
     const failures = readTelegramTopicGcFailures(dataDir);
     const kept: Record<string, number> = {};
-    for (const [id, count] of Object.entries(failures)) {
-      if (!scanned.has(id)) continue;
+    const encodedIds = new Map([...scanned].map((id) => [encodeURIComponent(id), id]));
+    for (const [key, count] of Object.entries(failures)) {
+      const separator = key.indexOf("/");
+      const id = separator === -1 ? key : encodedIds.get(key.slice(0, separator));
+      if (!id || !scanned.has(id)) continue;
       try {
         if (!this.classifyTelegramTopicOwner(id)) continue;
       } catch {
         // unknown: keep
       }
-      kept[id] = count;
+      kept[key] = count;
     }
     if (Object.keys(kept).length !== Object.keys(failures).length) {
       writeTelegramTopicGcFailures(dataDir, kept);
@@ -11925,12 +12032,51 @@ export class SessionService {
       if (now - last < TELEGRAM_TOPIC_GC_INTERVAL_MS) return;
       this.telegramTopicGcClaimAt = now;
       writeTelegramTopicGcClock(dataDir, now);
+      const pendingHandoffSources = new Set(
+        listSessions(dataDir)
+          .filter((record) => record.status === "spawning" || record.spawnIntent !== undefined)
+          .flatMap((record) => (record.handoffSourceId ? [record.handoffSourceId] : [])),
+      );
+      try {
+        for (const topic of listUnboundManagedTelegramTopics(dataDir)) {
+          const source = this.config.projects[topic.projectId]?.sources[topic.sourceId];
+          if (
+            source?.type !== "telegram" ||
+            source.chatId !== topic.chatId ||
+            pendingHandoffSources.has(topic.sessionId) ||
+            telegramTopicIsDeleting(dataDir, topic.chatId, topic.messageThreadId)
+          )
+            continue;
+          try {
+            if (!this.classifyTelegramTopicOwner(topic.sessionId)) continue;
+          } catch {
+            this.logEvent("source.telegram.topic_gc.failed", {
+              level: "warn",
+              sessionId: topic.sessionId,
+              message: "Telegram orphan candidate skipped because its owner could not be read",
+            });
+            continue;
+          }
+          this.logEvent("source.telegram.topic_gc.managed_orphan_candidate", {
+            level: "info",
+            sessionId: topic.sessionId,
+            message:
+              "Spur created this topic and found no retained binding. Telegram presence is unknown.",
+            details: { chatId: topic.chatId, messageThreadId: topic.messageThreadId },
+          });
+        }
+      } catch (error) {
+        this.logEvent("source.telegram.topic_gc.failed", {
+          level: "warn",
+          message: `Telegram orphan report skipped: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
       const candidates: string[] = [];
       const skipped: string[] = [];
       const scanned = listTelegramTopicSessionIds(dataDir, Object.keys(this.config.projects));
       this.pruneTelegramTopicGcFailures(scanned);
       for (const id of [...scanned].sort()) {
-        if (candidates.length >= TELEGRAM_TOPIC_GC_MAX_SESSIONS) break;
+        if (pendingHandoffSources.has(id)) continue;
         try {
           if (this.classifyTelegramTopicOwner(id)) candidates.push(id);
         } catch {
@@ -11939,12 +12085,12 @@ export class SessionService {
       }
       const retired: string[] = [];
       for (const id of candidates) {
+        if (retired.length >= TELEGRAM_TOPIC_GC_MAX_SESSIONS) break;
         try {
           await this.withWorkspaceLifecycleLocks(id, async () => {
             const owner = this.classifyTelegramTopicOwner(id);
             if (!owner) return;
-            await this.cleanupOrphanedTelegram(owner);
-            retired.push(id);
+            if (await this.cleanupOrphanedTelegram(owner)) retired.push(id);
           });
         } catch {
           skipped.push(id);
@@ -17345,16 +17491,17 @@ export class SessionService {
           },
         });
       }
+      const branchInput = {
+        repoPath: project.path,
+        requestBranch: effectiveBranch,
+        ...(effectiveBranchSource ? { requestBranchSource: effectiveBranchSource } : {}),
+        worktree,
+        fallbackBranch: sessionId,
+        project,
+        preflightOutcome,
+      };
       if (!reuseCtx) {
-        resolvedBranch = await resolveSpawnBranch({
-          repoPath: project.path,
-          requestBranch: effectiveBranch,
-          ...(effectiveBranchSource ? { requestBranchSource: effectiveBranchSource } : {}),
-          worktree,
-          fallbackBranch: sessionId,
-          project,
-          preflightOutcome,
-        });
+        resolvedBranch = await resolveSpawnBranch(branchInput);
         if (worktree && resolvedBranch.branch !== sessionId) {
           const branchConflictPath = await findWorktreePathForBranch(
             project.path,
@@ -17400,21 +17547,6 @@ export class SessionService {
         ...(options?.closeoutOwnerTransfer !== undefined
           ? { transferredOwner: options.closeoutOwnerTransfer }
           : {}),
-      });
-
-      this.logEvent("session.spawn.started", {
-        level: "info",
-        sessionId,
-        projectId: request.project,
-        message: `Spawning ${sessionId}`,
-        details: {
-          agent,
-          branch: resolvedBranch.branch,
-          worktree,
-          defaultBranch,
-          branchSource: resolvedBranch.branchSource ?? null,
-          ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
-        },
       });
 
       const placeholder: SessionRecord = {
@@ -17466,8 +17598,33 @@ export class SessionService {
         (takenFrom) => {
           placeholderState.written = true;
           closeoutTakenFrom = takenFrom;
+          workspacePath = placeholder.worktreePath;
         },
+        undefined,
+        resolvedBranch.checkout
+          ? {
+              checkout: resolvedBranch.checkout,
+              resolve: async () => {
+                resolvedBranch = await resolveSpawnBranch(branchInput);
+                return resolvedBranch;
+              },
+            }
+          : undefined,
       );
+      this.logEvent("session.spawn.started", {
+        level: "info",
+        sessionId,
+        projectId: request.project,
+        message: `Spawning ${sessionId}`,
+        details: {
+          agent,
+          branch: placeholder.branch,
+          worktree,
+          defaultBranch,
+          branchSource: placeholder.branchSource ?? null,
+          ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
+        },
+      });
       ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
       if (options?.inheritedTodo?.length) {
@@ -17490,7 +17647,6 @@ export class SessionService {
       }
       this.admissionReservations.delete(admissionReservation);
       admissionReserved = false;
-      workspacePath = placeholder.worktreePath;
 
       stage = "tools.setup";
       const sessionToolDir = this.prepareSessionTools(sessionId, agent, request.project);
@@ -17684,7 +17840,7 @@ export class SessionService {
         artifactsSessionId: workspaceIdOf(runningRecord),
         sessionToolDir,
         dataDir: this.config.dataDir,
-        repoPath: project.path,
+        repoPath: !worktree && !reuseCtx ? workspacePath : project.path,
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
@@ -18459,8 +18615,29 @@ export class SessionService {
     takeAllowed: boolean,
     onWritten: (takenFrom: string[] | null) => void,
     prepare?: () => void,
+    inPlace?: {
+      checkout: NonNullable<ResolvedSpawnBranch["checkout"]>;
+      resolve: () => Promise<ResolvedSpawnBranch>;
+    },
   ): Promise<void> {
     const launchRecord = record;
+    const checkoutRoot = inPlace?.checkout.root ?? null;
+    const lockIds = this.lifecycleIdsFor(record);
+    if (checkoutRoot !== null) lockIds.push(checkoutLifecycleId(checkoutRoot));
+    const refreshBranch = async (): Promise<void> => {
+      if (!inPlace) return;
+      const resolved = await inPlace.resolve();
+      if (
+        !resolved.checkout ||
+        resolved.checkout.cwd !== inPlace.checkout.cwd ||
+        resolved.checkout.root !== checkoutRoot
+      )
+        throw new Error("In-place checkout changed before spawn");
+      launchRecord.worktreePath = resolved.checkout.cwd;
+      launchRecord.branch = resolved.branch;
+      if (resolved.branchSource) launchRecord.branchSource = resolved.branchSource;
+      else delete launchRecord.branchSource;
+    };
     const preparePlaceholder = (): void => {
       if (reuseCtx) {
         const anchor = readSession(this.config.dataDir, reuseCtx.workspaceId);
@@ -18483,11 +18660,17 @@ export class SessionService {
       });
     };
     if (!alertsRequested && !record.prAlertTransfer) {
-      preparePlaceholder();
-      writePlaceholder();
+      const persist = async (): Promise<void> => {
+        if (inPlace) await refreshBranch();
+        preparePlaceholder();
+        writePlaceholder();
+      };
+      if (reuseCtx || checkoutRoot !== null) await this.withSessionLifecycleLocks(lockIds, persist);
+      else await persist();
       return;
     }
-    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
+    await this.withSessionLifecycleLocks(lockIds, async () => {
+      if (inPlace) await refreshBranch();
       preparePlaceholder();
       record = normalizeSessionPrBinding(record);
       const workspaceId = workspaceIdOf(record);
@@ -18903,18 +19086,19 @@ export class SessionService {
         request.project,
         request.preflightBatchId,
       );
+      const branchInput = {
+        repoPath: project.path,
+        requestBranch: request.branch,
+        ...(request.branch ? { requestBranchSource: "explicit" as const } : {}),
+        worktree,
+        fallbackBranch: sessionId,
+        project,
+      };
       if (reuseCtx) {
         resolvedBranch = reuseCtx.resolvedBranch;
       } else if (!worktree) {
         stage = "branch.resolve";
-        resolvedBranch = await resolveSpawnBranch({
-          repoPath: project.path,
-          requestBranch: request.branch,
-          ...(request.branch ? { requestBranchSource: "explicit" as const } : {}),
-          worktree,
-          fallbackBranch: sessionId,
-          project,
-        });
+        resolvedBranch = await resolveSpawnBranch(branchInput);
       }
       createdAt = nowIso();
       const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
@@ -19046,6 +19230,15 @@ export class SessionService {
           this.pendingSpawnIds.add(placeholder.id);
           this.spawnsInFlight.add(placeholder.id);
         },
+        resolvedBranch?.checkout
+          ? {
+              checkout: resolvedBranch.checkout,
+              resolve: async () => {
+                resolvedBranch = await resolveSpawnBranch(branchInput);
+                return resolvedBranch;
+              },
+            }
+          : undefined,
       );
       ownedClaimBatchId = undefined;
       if (options.telegramOrigin) {
@@ -19071,10 +19264,10 @@ export class SessionService {
         message: `Spawning ${sessionId}`,
         details: {
           agent,
-          branch: placeholderBranch,
+          branch: placeholder.branch,
           worktree,
           defaultBranch,
-          branchSource: placeholderBranchSource ?? null,
+          branchSource: placeholder.branchSource ?? null,
           mode: "background",
           ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
         },
@@ -19147,10 +19340,8 @@ export class SessionService {
       const message = error instanceof Error ? error.message : String(error);
       if (sessionId && project && placeholderState.written) {
         const erroredWorkspaceId = reuseCtx?.workspaceId ?? sessionId;
-        const claimedPreflightUsage = readSession(
-          this.config.dataDir,
-          sessionId,
-        )?.preflightTokenUsage;
+        const persisted = readSession(this.config.dataDir, sessionId);
+        const claimedPreflightUsage = persisted?.preflightTokenUsage;
         this.removeSessionArtifacts({
           id: sessionId,
           project: request.project,
@@ -19177,7 +19368,7 @@ export class SessionService {
             ? reuseCtx.workspacePath
             : worktree
               ? join(this.config.worktreeDir, request.project, sessionId)
-              : project.path,
+              : (resolvedBranch?.checkout?.cwd ?? persisted?.worktreePath ?? project.path),
           tmuxSession: sessionId,
           launchCommand: "",
           status: "errored",
@@ -19235,7 +19426,12 @@ export class SessionService {
       sessionId,
     } = prepared;
     let stage = attempt > 1 ? `retry.${attempt}.preflight` : "preflight";
-    let workspacePath = prepared.worktree ? "" : project.path;
+    const freshInPlace = !prepared.worktree && !request.reuseWorkspaceSessionId;
+    let workspacePath = prepared.worktree
+      ? ""
+      : freshInPlace
+        ? prepared.placeholder.worktreePath
+        : project.path;
     let initialPromptSent = false;
     let launchedRecord: SessionRecord | undefined;
     let launchCandidate: SessionRecord | undefined;
@@ -19244,6 +19440,7 @@ export class SessionService {
       const current = readSession(this.config.dataDir, sessionId);
       if (current?.spawnIntent) {
         prepared.placeholder = { ...current };
+        if (freshInPlace) workspacePath = current.worktreePath;
         if (current.error !== undefined) {
           delete prepared.placeholder.error;
           delete prepared.placeholder.errorSource;
@@ -19582,7 +19779,7 @@ export class SessionService {
         artifactsSessionId: workspaceIdOf(runningRecord),
         sessionToolDir,
         dataDir: this.config.dataDir,
-        repoPath: project.path,
+        repoPath: freshInPlace ? workspacePath : project.path,
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
@@ -20040,11 +20237,19 @@ export class SessionService {
               });
               try {
                 await this.withWorkspaceLifecycleLocks(prepared.sessionId, async () => {
-                  this.consumeSpawnAdmission(reservation);
                   const current = readSession(this.config.dataDir, prepared.sessionId);
                   if (!current || current.status !== "spawning") {
                     throw new SpawnAdmissionCancelledError("killed");
                   }
+                  if (!current.worktree && !prepared.request.reuseWorkspaceSessionId) {
+                    const project = prepared.request.bootstrap
+                      ? this.resolveSpawnTarget(prepared.request, "carried").project
+                      : this.getProject(current.project);
+                    await this.assertReservedInPlaceCheckout(current, project);
+                    if (realpathSync(prepared.project.path) !== current.worktreePath)
+                      throw new Error("Accepted in-place spawn project directory changed");
+                  }
+                  this.consumeSpawnAdmission(reservation);
                   if (prepared.request.prAlertOwner === true || current.prAlertTransfer) {
                     if (
                       prepared.request.prAlertOwner === true ||
@@ -20059,6 +20264,7 @@ export class SessionService {
                   this.pendingSpawnIds.delete(prepared.sessionId);
                 });
               } finally {
+                this.removeSpawnAdmissionWaiter(reservation);
                 this.admissionReservations.delete(reservation);
               }
               const result = await this.runBackgroundSpawnAttempt(prepared, attempt);
@@ -20160,6 +20366,8 @@ export class SessionService {
     const project = intent.request.bootstrap
       ? this.resolveSpawnTarget(intent.request, "carried").project
       : this.getProject(record.project);
+    const freshInPlace = !record.worktree && !intent.request.reuseWorkspaceSessionId;
+    if (freshInPlace) await this.assertReservedInPlaceCheckout(record, project);
     if (intent.request.prAlertOwner === true || record.prAlertTransfer) {
       if (intent.request.prAlertOwner === true || record.prAlertTransfer?.kind === "owner")
         assertPrAlertRoutes(project, record.allowedTriggers);
@@ -20201,7 +20409,7 @@ export class SessionService {
       defaultBranch: intent.defaultBranch,
       sessionId: record.id,
       ...(reuseWorkspacePath ? { reuseWorkspacePath } : {}),
-      ...(reuseWorkspacePath
+      ...(reuseWorkspacePath || freshInPlace
         ? {
             resolvedBranch: {
               branch: record.branch,
@@ -20214,6 +20422,21 @@ export class SessionService {
       preflightBatchId: intent.preflightBatchId,
       ...(intent.closeoutTakenFrom ? { closeoutTakenFrom: intent.closeoutTakenFrom } : {}),
     };
+  }
+
+  private async assertReservedInPlaceCheckout(
+    record: SessionRecord,
+    project: ProjectConfig,
+  ): Promise<void> {
+    const checkout = await readInPlaceCheckout(project.path);
+    if (checkout.cwd !== record.worktreePath)
+      throw new Error("Accepted in-place spawn project directory changed or was not canonical");
+    const branch = checkout.root === null ? null : checkout.branch;
+    if (
+      (branch !== null) !== (record.branchSource === "shared_workspace") ||
+      (branch !== null && branch !== record.branch)
+    )
+      throw new Error("Accepted in-place spawn branch changed");
   }
 
   private checkpointSpawn(
@@ -20370,6 +20593,13 @@ export class SessionService {
             return;
           }
           throw new Error(`Startup submission remains uncertain for ${record.id}`);
+        }
+        if (!current.worktree && !current.spawnIntent.request.reuseWorkspaceSessionId) {
+          const request = current.spawnIntent.request;
+          const project = request.bootstrap
+            ? this.resolveSpawnTarget(request, "carried").project
+            : this.getProject(current.project);
+          await this.assertReservedInPlaceCheckout(current, project);
         }
         const { agentLaunchId: _launch, agentSessionId: _provider, ...unlaunched } = current;
         const { pane: _pane, ...baseIntent } = current.spawnIntent;
@@ -21310,6 +21540,17 @@ export class SessionService {
       updatedAt: nowIso(),
     };
     try {
+      recordManagedTelegramTopic(this.config.dataDir, {
+        sessionId,
+        projectId,
+        sourceId,
+        chatId,
+        messageThreadId: topicId,
+      });
+    } catch (error) {
+      this.logTelegramNoticeFailure(sessionId, "managed topic receipt creation", error);
+    }
+    try {
       const current = readSession(this.config.dataDir, sessionId);
       const currentSource = this.config.projects[projectId]?.sources[sourceId];
       if (
@@ -21347,8 +21588,10 @@ export class SessionService {
         this.logTelegramNoticeFailure(sessionId, "unpublished topic metadata", cleanupError);
       }
       try {
-        if (!this.telegramTopicHasOtherOwner(session, target))
+        if (!this.telegramTopicHasOtherOwner(session, target)) {
           await deleteTelegramTopic(creationSource, target.chatId, topicId);
+          this.forgetTelegramTopicReceipt(sessionId, target.chatId, topicId);
+        }
       } catch (cleanupError) {
         this.logTelegramNoticeFailure(sessionId, "unpublished topic deletion", cleanupError);
       }
@@ -22587,7 +22830,7 @@ export class SessionService {
       session.project !== record.projectId ||
       session.branch !== record.branch ||
       workspaceIdOf(session) !== record.authority ||
-      (await readCurrentBranch(session.worktreePath)) !== record.branch ||
+      (await readAttachedBranchAtCommit(session.worktreePath)) !== record.branch ||
       (await repositoryOf(session.worktreePath)) !== record.repository
     )
       throw new ConsentRejectedError("task-changed", "Interface approval task changed");
@@ -25181,8 +25424,8 @@ export class SessionService {
     if (!project) return fail("Interface approval needs a configured project");
     const policy = await consentPolicy().catch(fail);
     const repository = await repositoryOf(session.worktreePath).catch(fail);
-    const branch = await readCurrentBranch(session.worktreePath);
-    if (!policy.repositories.includes(repository) || branch !== session.branch)
+    const branch = await readAttachedBranchAtCommit(session.worktreePath);
+    if (!policy.repositories.includes(repository) || branch === null || branch !== session.branch)
       return fail("Interface approval repository/branch mismatch");
     const binding = {
       session: session.id,
@@ -25690,7 +25933,10 @@ export class SessionService {
       }
     };
     assertIdle(members);
-    const updated = await this.withSessionLifecycleLocks(lockIds, async () => {
+    const checkoutRoot = await readGitWorkspaceRoot(initial.worktreePath).catch(() =>
+      conflict("Branch rename requires a readable owned Git checkout"),
+    );
+    const rename = async () => {
       const readMembers = (): SessionRecord[] => {
         const current = readSession(this.config.dataDir, sessionId);
         if (
@@ -25724,6 +25970,7 @@ export class SessionService {
         const configured = await readGitWorkspaceIdentity(project.path);
         if (
           identity.commonDir !== configured.commonDir ||
+          checkoutRoot !== identity.root ||
           realpathSync(request.cwdRoot) !== identity.root
         )
           return conflict("Branch rename repository or cwd ownership mismatch");
@@ -25739,32 +25986,88 @@ export class SessionService {
         workspaceIdOf(anchor) !== workspaceIdOf(initial)
       )
         return conflict("Workspace anchor ownership mismatch");
-      const repair = initial.branch !== identity.branch;
-      if (repair && request.name !== identity.branch)
+      const staleBranches = new Set(
+        records
+          .filter((member) => member.branch !== identity.branch)
+          .map((member) => member.branch),
+      );
+      if (staleBranches.size > 1) return conflict("Conflicting workspace member branch binding");
+      const sameName = request.name === identity.branch;
+      if (staleBranches.size && !sameName)
         return conflict(
           `Branch metadata differs from HEAD; run spur-branch rename ${identity.branch} to repair`,
         );
-      const bindings = new Map(records.map((member) => [member.id, member.branch]));
+      const bindings = new Map(records.map((member) => [member.id, member]));
       const assertBindings = (current: readonly SessionRecord[]): void => {
         for (const member of current) {
-          let root: string;
-          try {
-            root = realpathSync(member.worktreePath);
-          } catch {
-            return conflict("Workspace checkout is unreadable");
-          }
+          const binding = bindings.get(member.id);
           if (
-            root !== identity.root ||
-            member.branch !== bindings.get(member.id) ||
-            (!repair && member.branch !== identity.branch) ||
-            (repair && member.branch !== initial.branch && member.branch !== identity.branch)
+            !binding ||
+            member.worktreePath !== binding.worktreePath ||
+            member.branch !== binding.branch
           )
             return conflict("Conflicting workspace member branch binding");
         }
       };
-      assertBindings(records);
-      assertBindings(readMembers());
-      if (!repair && request.name !== identity.branch) {
+      const assertCheckoutRoots = async (): Promise<void> => {
+        const paths = new Set(records.map((member) => member.worktreePath));
+        paths.delete(initial.worktreePath);
+        for (const path of paths) {
+          const root = await readGitWorkspaceRoot(path).catch(() =>
+            conflict("Workspace checkout is unreadable"),
+          );
+          if (root !== identity.root) conflict("Conflicting workspace member checkout");
+        }
+      };
+      const readCheckout = () =>
+        readGitWorkspaceIdentity(initial.worktreePath).catch(() =>
+          conflict("Git checkout changed; repeat the same-name repair"),
+        );
+      if (!sameName) {
+        await assertCheckoutRoots();
+        // Any retained peer here can still be reopened or used as a reuse source.
+        const peerPaths = new Set(
+          listSessions(this.config.dataDir)
+            .filter(
+              (peer) =>
+                peer.worktreePath &&
+                (peer.project !== initial.project ||
+                  workspaceIdOf(peer) !== workspaceIdOf(initial)),
+            )
+            .map((peer) => peer.worktreePath),
+        );
+        const presentPath = (path: string): string | null => {
+          try {
+            return canonicalPathIfPresent(path);
+          } catch {
+            return conflict("Cannot verify another workspace checkout");
+          }
+        };
+        for (const peerPath of peerPaths) {
+          const path = presentPath(peerPath);
+          if (path === null) continue;
+          const relativePath = relative(checkoutRoot, path);
+          if (
+            relativePath === ".." ||
+            relativePath.startsWith(`..${sep}`) ||
+            isAbsolute(relativePath)
+          )
+            continue;
+          if (relativePath === "") return conflict("Another workspace reserves this checkout");
+          const root = await readGitWorkspaceRoot(path).catch(() => {
+            if (presentPath(path) === null) return null;
+            return conflict("Cannot verify another workspace checkout");
+          });
+          if (root === checkoutRoot) return conflict("Another workspace reserves this checkout");
+        }
+        const beforeRename = await readCheckout();
+        if (
+          beforeRename.root !== identity.root ||
+          beforeRename.commonDir !== identity.commonDir ||
+          beforeRename.branch !== identity.branch
+        )
+          return conflict("Git checkout changed before branch rename");
+        assertBindings(readMembers());
         try {
           await renameWorkspaceBranch(identity.root, identity.branch, request.name);
         } catch (error) {
@@ -25773,9 +26076,8 @@ export class SessionService {
           );
         }
       }
-      const finalIdentity = await readGitWorkspaceIdentity(initial.worktreePath).catch(() =>
-        conflict("Git checkout changed; repeat the same-name repair"),
-      );
+      await assertCheckoutRoots();
+      const finalIdentity = await readCheckout();
       if (
         finalIdentity.root !== identity.root ||
         finalIdentity.commonDir !== identity.commonDir ||
@@ -25785,7 +26087,7 @@ export class SessionService {
       const fresh = readMembers();
       assertBindings(fresh);
       const changed: SessionRecord[] = [];
-      // Keep requester stale until siblings persist, allowing same-name retry after a failed write.
+      // Write the requester last; after a partial write, any member can retry repair.
       for (const member of [
         ...fresh.filter((member) => member.id !== sessionId),
         ...fresh.filter((member) => member.id === sessionId),
@@ -25799,7 +26101,11 @@ export class SessionService {
         changed.push(next);
       }
       return changed;
-    });
+    };
+    const updated = await this.withSessionLifecycleLocks(
+      [...lockIds, checkoutLifecycleId(checkoutRoot)],
+      rename,
+    );
     for (const record of updated) await this.refreshDashboardCacheEntry(record);
     const current = readSession(this.config.dataDir, sessionId);
     if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
@@ -33395,12 +33701,16 @@ export class SessionService {
     }
   }
 
-  private consumeSpawnAdmission(reservation: symbol): void {
+  private removeSpawnAdmissionWaiter(reservation: symbol): void {
     for (const waiter of this.spawnAdmissionWaiters) {
       if (waiter.reservation !== reservation) continue;
       this.spawnAdmissionWaiters.delete(waiter);
-      break;
+      return;
     }
+  }
+
+  private consumeSpawnAdmission(reservation: symbol): void {
+    this.removeSpawnAdmissionWaiter(reservation);
     if (this.admissionStopped || !this.admissionReservations.has(reservation)) {
       throw new SpawnAdmissionCancelledError(this.admissionStopped ? "disposed" : "killed");
     }

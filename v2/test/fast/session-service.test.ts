@@ -210,6 +210,9 @@ import {
   readWorktreeHeadMock,
   listTelegramTopicSessionIdsMock,
   readTelegramTopicGcClockMock,
+  listUnboundManagedTelegramTopicsMock,
+  recordManagedTelegramTopicMock,
+  forgetManagedTelegramTopicMock,
   writeTelegramTopicGcClockMock,
   readTelegramTopicGcFailuresMock,
   writeTelegramTopicGcFailuresMock,
@@ -13008,6 +13011,21 @@ describe("SessionService", () => {
           (call) => call[1].chatId === -1001 && call[1].messageThreadId === 55,
         ),
       ).toBe(true);
+    });
+
+    it("publishes a Telegram topic when the report receipt cannot be written", async () => {
+      const { service } = await serviceWithTelegramSession();
+      createTelegramTopicMock.mockResolvedValueOnce(55);
+      recordManagedTelegramTopicMock.mockImplementationOnce(() => {
+        throw new Error("fixture receipt write failed");
+      });
+
+      await expect(service.ensureTelegramTopic("api-1")).resolves.toMatchObject({
+        kind: "topic",
+        messageThreadId: 55,
+      });
+      expect(writeTelegramBindingsMock).toHaveBeenCalled();
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
     });
 
     it.each(["complete", "kill"] as const)(
@@ -91672,7 +91690,7 @@ describe("SessionService", () => {
       readArchivedSessionMock.mockImplementation(
         (_dir: string, id: string) => archived.get(id) ?? null,
       );
-      return { state, clock, failures, telegramSource };
+      return { state, clock, failures, telegramSource, config };
     }
 
     const gcNotices = () =>
@@ -91867,7 +91885,7 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("T9 retires a reply-target-only topic of a completed session", async () => {
+    it("reports an unbound reply target without deleting it on repeated sweeps", async () => {
       const { state } = seedGc([{ id: "api-1", thread: 22, binding: false, target: true }], {
         live: [gcRecord("api-1", "completed")],
         clockAgeMs: 25 * 60 * 60_000,
@@ -91875,16 +91893,21 @@ describe("SessionService", () => {
       const service = await startService();
       await tick();
 
-      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(1);
-      expect(state.get("api-1")?.target).toBe(false);
-      expect(gcNotices()).toHaveLength(1);
-      expect(gcNotices()[0]?.[2]).toBe(
-        "Session api-1 topic 22 removed by daily cleanup (status: completed).",
+      await nextDaySweep();
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
+      expect(state.get("api-1")?.target).toBe(true);
+      expect(gcNotices()).toHaveLength(0);
+      expect(logSpurEventMock).toHaveBeenCalledWith(
+        TEST_DATA_DIR,
+        expect.objectContaining({
+          event: "source.telegram.topic_gc.unbound_target",
+          sessionId: "api-1",
+        }),
       );
       service.dispose();
     });
 
-    it("T10 drops a reply target without deleting a topic another session owns", async () => {
+    it("retains routing history and the topic when another session owns it", async () => {
       const { state } = seedGc([{ id: "api-1", thread: 22, binding: false, target: true }], {
         live: [gcRecord("api-1", "completed"), gcRecord("api-2", "running")],
         clockAgeMs: 25 * 60 * 60_000,
@@ -91894,8 +91917,242 @@ describe("SessionService", () => {
       await tick();
 
       expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
-      expect(state.get("api-1")?.target).toBe(false);
+      expect(state.get("api-1")?.target).toBe(true);
       expect(gcNotices()).toHaveLength(0);
+      service.dispose();
+    });
+
+    it("reports verified unbound topics while preserving stopped and pending handoff owners", async () => {
+      seedGc([], {
+        live: [
+          gcRecord("api-2", "stopped"),
+          {
+            ...gcRecord("api-4", "spawning"),
+            handoffSourceId: "api-3",
+          },
+        ],
+        archived: [gcRecord("api-1", "completed"), gcRecord("api-3", "completed")],
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      const readArchive = readArchivedSessionMock.getMockImplementation();
+      readArchivedSessionMock.mockImplementation((dataDir: string, id: string) => {
+        if (id === "api-5") throw new Error("fixture unreadable owner");
+        return readArchive?.(dataDir, id);
+      });
+      listUnboundManagedTelegramTopicsMock.mockReturnValue(
+        [5, 1, 2, 3].map((id) => ({
+          sessionId: `api-${id}`,
+          projectId: "api",
+          sourceId: "agentChat",
+          chatId: -1001,
+          messageThreadId: 20 + id,
+        })),
+      );
+      const service = await startService();
+      await tick();
+
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
+      expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      expect(
+        logSpurEventMock.mock.calls
+          .map(([, entry]) => entry)
+          .filter((entry) => entry.event === "source.telegram.topic_gc.managed_orphan_candidate"),
+      ).toEqual([
+        expect.objectContaining({
+          sessionId: "api-1",
+          message: expect.stringContaining("Telegram presence is unknown"),
+        }),
+      ]);
+      service.dispose();
+    });
+
+    it("continues verified bound cleanup when the managed receipt report fails", async () => {
+      seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
+        live: [gcRecord("api-1", "completed")],
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      listUnboundManagedTelegramTopicsMock.mockImplementation(() => {
+        throw new Error("fixture receipt is unreadable");
+      });
+      const service = await startService();
+      await tick();
+
+      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(1);
+      service.dispose();
+    });
+
+    it("retires a deleted Telegram binding when receipt removal fails", async () => {
+      const { state } = seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
+        live: [gcRecord("api-1", "completed")],
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      forgetManagedTelegramTopicMock.mockImplementationOnce(() => {
+        throw new Error("fixture receipt unlink failed");
+      });
+      const service = await startService();
+
+      await tick();
+      await nextDaySweep();
+      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(state.get("api-1")?.binding).toBeFalsy();
+      service.dispose();
+    });
+
+    it("caps retries when a separate unbound reply target needs to stay on disk", async () => {
+      const { state, failures } = seedGc(
+        [{ id: "api-1", thread: 23, binding: false, target: true }],
+        {
+          live: [gcRecord("api-1", "completed")],
+          clockAgeMs: 25 * 60 * 60_000,
+        },
+      );
+      readTelegramBindingsMock.mockReturnValue(
+        new Map([["-1001:22", { sessionId: "api-1", chatId: -1001, messageThreadId: 22 }]]),
+      );
+      deleteTelegramTopicMock.mockRejectedValue(new Error("fixture request failed"));
+      const service = await startService();
+
+      await tick();
+      await nextDaySweep();
+      await nextDaySweep();
+      await nextDaySweep();
+      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(3);
+      expect(failures.value).toEqual({ "api-1/-1001:22": 3 });
+      expect(state.get("api-1")?.target).toBe(true);
+      service.dispose();
+    });
+
+    it("retires a stale Telegram General binding without a remote delete", async () => {
+      const { state } = seedGc([{ id: "api-1", thread: 1, binding: true, target: true }], {
+        live: [gcRecord("api-1", "completed")],
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      const service = await startService();
+      await tick();
+
+      expect(state.get("api-1")).toMatchObject({ binding: false, target: false });
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("cleans a restored Telegram source after a sibling's retries are exhausted", async () => {
+      const { config, failures, telegramSource } = seedGc(
+        [{ id: "api-1", thread: 24, binding: false, target: true }],
+        {
+          live: [gcRecord("api-1", "completed")],
+          clockAgeMs: 25 * 60 * 60_000,
+        },
+      );
+      const bindings = new Map([
+        ["agentChat", { chatId: -1001, messageThreadId: 22, sessionId: "api-1" }],
+        ["restored", { chatId: -1001, messageThreadId: 23, sessionId: "api-1" }],
+      ]);
+      readTelegramBindingsMock.mockImplementation(
+        (_dataDir: string, _projectId?: string, sourceId?: string) =>
+          new Map(
+            [...bindings]
+              .filter(([id]) => sourceId === undefined || id === sourceId)
+              .map(([, binding]) => [`-1001:${binding.messageThreadId}`, binding]),
+          ),
+      );
+      writeTelegramBindingsMock.mockImplementation(
+        (_dataDir, _projectId, sourceId, _bindings, options) => {
+          const binding = bindings.get(sourceId);
+          if (binding && options.removeKeys.includes(`-1001:${binding.messageThreadId}`)) {
+            bindings.delete(sourceId);
+          }
+        },
+      );
+      deleteTelegramTopicMock.mockImplementation(async (_source, _chat, thread) => {
+        if (thread === 22) throw new Error("fixture request failed");
+        return "deleted";
+      });
+      const service = await startService();
+      await tick();
+      await nextDaySweep();
+      await nextDaySweep();
+      expect(failures.value).toEqual({ "api-1/-1001:22": 3 });
+      expect(bindings.has("restored")).toBe(true);
+
+      Object.assign(config.projects.api.sources, { restored: telegramSource });
+      await nextDaySweep();
+      expect(deleteTelegramTopicMock.mock.calls.map(([, , thread]) => thread)).toEqual([
+        22, 22, 22, 23,
+      ]);
+      expect(bindings.has("restored")).toBe(false);
+      expect(deleteTelegramSourceStateForSessionMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it.each(["agentChat", "aliasChat"] as const)(
+      "preserves Telegram locator %s when its shared topic is removed through another source",
+      async (mismatched) => {
+        const { config, telegramSource } = seedGc(
+          [{ id: "api-1", thread: 22, binding: true, target: true }],
+          {
+            live: [gcRecord("api-1", "completed")],
+            clockAgeMs: 25 * 60 * 60_000,
+          },
+        );
+        Object.assign(config.projects.api.sources, {
+          aliasChat: telegramSource,
+          [mismatched]: { ...telegramSource, chatId: -1002 },
+        });
+        readTelegramReplyTargetMock.mockReturnValue({
+          sessionId: "api-1",
+          projectId: "api",
+          sourceId: mismatched,
+          chatId: -1001,
+          messageThreadId: 22,
+          updatedAt: "2026-03-18T10:02:00.000Z",
+        });
+        const service = await startService();
+        await tick();
+
+        expect(deleteTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(telegramSource, -1001, 22);
+        expect(writeTelegramBindingsMock.mock.calls.map(([, , sourceId]) => sourceId)).toEqual([
+          mismatched === "agentChat" ? "aliasChat" : "agentChat",
+        ]);
+        expect(deleteTelegramReplyTargetMock).not.toHaveBeenCalled();
+        service.dispose();
+      },
+    );
+
+    it("rechecks the binding after a previous topic deletion awaits Telegram", async () => {
+      const { state } = seedGc([{ id: "api-1", thread: 23, binding: true, target: true }], {
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      let secondOwner = "api-1";
+      readTelegramBindingsMock.mockImplementation(
+        () =>
+          new Map([
+            ["-1001:22", { chatId: -1001, messageThreadId: 22, sessionId: "api-1" }],
+            ["-1001:23", { chatId: -1001, messageThreadId: 23, sessionId: secondOwner }],
+          ]),
+      );
+      deleteTelegramTopicMock.mockImplementationOnce(async () => {
+        secondOwner = "api-2";
+        return "deleted";
+      });
+      const service = await startService();
+      await tick();
+
+      expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(state.get("api-1")).toMatchObject({ binding: true, target: true });
+      service.dispose();
+    });
+
+    it("keeps a completed session's binding while Telegram input is unresolved", async () => {
+      const { state } = seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
+        live: [gcRecord("api-1", "completed")],
+        clockAgeMs: 25 * 60 * 60_000,
+      });
+      hasPendingTelegramSendMock.mockReturnValue(true);
+      const service = await startService();
+      await tick();
+
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
+      expect(state.get("api-1")).toMatchObject({ binding: true, target: true });
       service.dispose();
     });
 
@@ -92003,7 +92260,7 @@ describe("SessionService", () => {
 
       expect(deleteTelegramTopicMock).toHaveBeenCalledTimes(1);
       expect(state.get("api-missing")).toMatchObject({ binding: true, target: true });
-      expect(failures.value).toEqual({ "api-missing": 1 });
+      expect(failures.value).toEqual({ "api-missing/-1001:22": 1 });
       expect(gcNotices()).toHaveLength(0);
 
       await nextDaySweep();
@@ -92083,17 +92340,21 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("T20 leaves the failure file alone when nothing is stale", async () => {
-      const { failures } = seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
-        live: [gcRecord("api-1", "killed")],
-        clockAgeMs: 25 * 60 * 60_000,
-      });
-      failures.value = { "api-1": 1 };
+    it("T20 starts a fresh Telegram topic budget for an unattributed legacy count", async () => {
+      const { failures, state } = seedGc(
+        [{ id: "api-1", thread: 22, binding: true, target: true }],
+        {
+          live: [gcRecord("api-1", "killed")],
+          clockAgeMs: 25 * 60 * 60_000,
+        },
+      );
+      failures.value = { "api-1": 2 };
       deleteTelegramTopicMock.mockRejectedValue(new Error("Telegram 500"));
       const service = await startService();
       await tick();
 
-      expect(failures.value).toEqual({ "api-1": 2 });
+      expect(failures.value).toEqual({ "api-1/-1001:22": 1 });
+      expect(state.get("api-1")).toMatchObject({ binding: true, target: true });
       expect(writeTelegramTopicGcFailuresMock).toHaveBeenCalledTimes(1);
       service.dispose();
     });

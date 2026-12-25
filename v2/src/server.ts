@@ -3182,9 +3182,9 @@ export async function startServer(
           throw new SessionBranchRenameError("Branch rename requires the target CLI caller", 403);
         const parsed = z
           .object({
-            name: z.string().trim().min(1),
+            name: z.string().refine((name) => name.trim().length > 0),
             project: z.string().trim().min(1),
-            cwdRoot: z.string().trim().min(1),
+            cwdRoot: z.string().refine((cwdRoot) => cwdRoot.trim().length > 0),
           })
           .strict()
           .safeParse(await readJsonBody<unknown>(request));

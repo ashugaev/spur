@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -74,6 +75,18 @@ const DEFAULT_BRANCH_HINT = "main";
 async function runGit(cwd: string, args: string[], timeoutMs: number): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd, timeout: timeoutMs });
   return stdout.trimEnd();
+}
+
+function removeGitLineEnding(stdout: string): string {
+  return stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+}
+
+async function readGitPath(cwd: string, flag: "--show-toplevel" | "--git-common-dir") {
+  const { stdout } = await execFileAsync("git", ["rev-parse", flag], {
+    cwd,
+    timeout: GIT_READ_TIMEOUT_MS,
+  });
+  return removeGitLineEnding(stdout);
 }
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
@@ -302,15 +315,55 @@ export async function readCurrentBranch(repoPath: string): Promise<string> {
   return runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_READ_TIMEOUT_MS);
 }
 
+export async function readGitWorkspaceRoot(cwd: string): Promise<string> {
+  return realpathSync(await readGitPath(cwd, "--show-toplevel"));
+}
+
+export async function readAttachedBranch(cwd: string): Promise<string | null> {
+  const result = await execFileAsync("git", ["symbolic-ref", "--quiet", "HEAD"], {
+    cwd,
+    timeout: GIT_READ_TIMEOUT_MS,
+  }).catch((error) => {
+    if (errorExitCode(error) === 1) return null;
+    throw error;
+  });
+  if (result === null) return null;
+  const ref = result.stdout.replace(/\r?\n$/, "");
+  const heads = "refs/heads/";
+  if (!ref.startsWith(heads) || ref.length === heads.length)
+    throw new Error("HEAD does not reference a local branch");
+  return ref.slice(heads.length);
+}
+
+export async function readAttachedBranchAtCommit(cwd: string): Promise<string | null> {
+  const branch = await readAttachedBranch(cwd);
+  if (branch === null) return null;
+  const ref = `refs/heads/${branch}`;
+  const { stdout } = await readLocalBranchRef(cwd, ref);
+  return stdout.trimEnd() === `${ref} commit` ? branch : null;
+}
+
+function readLocalBranchRef(cwd: string, ref: string) {
+  return execFileAsync(
+    "git",
+    ["for-each-ref", "--count=1", "--format=%(refname) %(objecttype)", ref],
+    { cwd, timeout: GIT_READ_TIMEOUT_MS },
+  );
+}
+
 export async function readGitWorkspaceIdentity(
   cwd: string,
 ): Promise<{ root: string; commonDir: string; branch: string }> {
   const [root, commonDir, branch] = await Promise.all([
-    runGit(cwd, ["rev-parse", "--show-toplevel"], GIT_READ_TIMEOUT_MS),
-    runGit(cwd, ["rev-parse", "--git-common-dir"], GIT_READ_TIMEOUT_MS),
-    readCurrentBranch(cwd),
+    readGitWorkspaceRoot(cwd),
+    readGitPath(cwd, "--git-common-dir"),
+    readAttachedBranch(cwd),
   ]);
-  return { root: realpathSync(root), commonDir: realpathSync(resolve(cwd, commonDir)), branch };
+  return {
+    root,
+    commonDir: realpathSync(resolve(cwd, commonDir)),
+    branch: branch ?? "HEAD",
+  };
 }
 
 export async function renameWorkspaceBranch(
@@ -319,6 +372,65 @@ export async function renameWorkspaceBranch(
   name: string,
 ): Promise<void> {
   await git(cwd, "branch", "-m", "--", previous, name);
+}
+
+export function canonicalPathIfPresent(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(errorCode(error) ?? "")) return null;
+    throw error;
+  }
+}
+
+export async function readInPlaceCheckout(
+  path: string,
+): Promise<{ cwd: string; root: null } | { cwd: string; root: string; branch: string | null }> {
+  const cwd = realpathSync(path);
+  let topLevel: string;
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      timeout: GIT_READ_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    topLevel = realpathSync(removeGitLineEnding(stdout));
+  } catch (error) {
+    if (
+      errorExitCode(error) !== 128 ||
+      !objectRecord(error) ||
+      typeof error.stderr !== "string" ||
+      error.stderr.trim() !==
+        "fatal: not a git repository (or any of the parent directories): .git" ||
+      ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"].some(
+        (name) => process.env[name] !== undefined,
+      )
+    )
+      throw error;
+    for (let directory = cwd; ; directory = dirname(directory)) {
+      let hasGitEntry = true;
+      try {
+        lstatSync(join(directory, ".git"));
+      } catch (probeError) {
+        if (errorCode(probeError) !== "ENOENT") throw probeError;
+        hasGitEntry = false;
+      }
+      if (hasGitEntry) throw error;
+      if (directory === dirname(directory)) return { cwd, root: null };
+    }
+  }
+  const identity = await readGitWorkspaceIdentity(cwd);
+  if (identity.root !== topLevel) throw new Error("In-place checkout changed during branch read");
+  const { root, branch } = identity;
+  if (branch === "HEAD") return { cwd, root, branch };
+  const ref = `refs/heads/${branch}`;
+  const { stdout, stderr } = await readLocalBranchRef(cwd, ref);
+  const tip = stdout.trimEnd();
+  if (!stderr.trim()) {
+    if (tip === `${ref} commit`) return { cwd, root, branch };
+    if (!tip || tip.startsWith(`${ref}/`)) return { cwd, root, branch: null };
+  }
+  throw new Error("Cannot verify the in-place checkout branch");
 }
 
 export interface WorktreeHead {
