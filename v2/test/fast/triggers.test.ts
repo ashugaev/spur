@@ -69,33 +69,48 @@ vi.mock("../../src/event-log.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../../src/metadata.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof metadataModule>()),
-  readPendingSpawnWork: () =>
-    new Map([...pendingSpawnWork].map(([id, work]) => [id, structuredClone(work)])),
-  writePendingSpawnWork: (_dataDir: string, work: PersistedSpawnWork, revision?: number) => {
-    const current = pendingSpawnWork.get(work.workId);
-    if (revision === undefined ? current !== undefined : current?.revision !== revision)
-      return false;
-    pendingSpawnWork.set(work.workId, structuredClone(work));
-    return true;
-  },
-  deletePendingSpawnWork: (_dataDir: string, id: string, revision: number) => {
-    if (pendingSpawnWork.get(id)?.revision !== revision) return false;
-    return pendingSpawnWork.delete(id);
-  },
-  deleteWorkItemLifecycle: deleteWorkItemLifecycleMock,
-  readGitHubSourceSnapshot: readGitHubSourceSnapshotMock,
-  readReviewSourceSnapshot: readReviewSourceSnapshotMock,
-  readWorkItemLifecycles: readWorkItemLifecyclesMock,
-  recordWorkItemLifecycle: recordWorkItemLifecycleMock,
-  readPendingSendBatches: readPendingSendBatchesMock,
-  recordPendingSendBatch: recordPendingSendBatchMock,
-  deletePendingSendBatch: deletePendingSendBatchMock,
-  readPendingSendBatch: readPendingSendBatchMock,
-  updatePendingSendBatchConditional: updatePendingSendBatchConditionalMock,
-  deletePendingSendBatchConditional: deletePendingSendBatchConditionalMock,
-}));
+vi.mock("../../src/metadata.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof metadataModule>();
+  return {
+    ...actual,
+    readPendingSpawnWork: () =>
+      new Map([...pendingSpawnWork].map(([id, work]) => [id, structuredClone(work)])),
+    writePendingSpawnWork: (_dataDir: string, work: PersistedSpawnWork, revision?: number) => {
+      const current = pendingSpawnWork.get(work.workId);
+      if (revision === undefined ? current !== undefined : current?.revision !== revision)
+        return false;
+      pendingSpawnWork.set(work.workId, structuredClone(work));
+      return true;
+    },
+    deletePendingSpawnWork: (_dataDir: string, id: string, revision: number) => {
+      if (pendingSpawnWork.get(id)?.revision !== revision) return false;
+      return pendingSpawnWork.delete(id);
+    },
+    deleteWorkItemLifecycle: deleteWorkItemLifecycleMock,
+    readGitHubSourceSnapshot: readGitHubSourceSnapshotMock,
+    readReviewSourceSnapshot: readReviewSourceSnapshotMock,
+    readWorkItemLifecycles: readWorkItemLifecyclesMock,
+    recordWorkItemLifecycle: recordWorkItemLifecycleMock,
+    readPendingSendBatches: readPendingSendBatchesMock,
+    recordPendingSendBatch: recordPendingSendBatchMock,
+    deletePendingSendBatch: deletePendingSendBatchMock,
+    readPendingSendBatch: readPendingSendBatchMock,
+    hasHeldStoppedTelegramText: (dataDir: string, sessionId: string, agentSessionId?: string) =>
+      [...readPendingSendBatchesMock(dataDir).values()].some(
+        (record: PersistedPendingBatch) =>
+          record.batch.sessionId === sessionId &&
+          record.stoppedTelegramText !== undefined &&
+          record.stoppedTelegramText.agentSessionId === agentSessionId,
+      ) || actual.hasHeldStoppedTelegramText(dataDir, sessionId, agentSessionId),
+    hasStartedTelegramSend: (dataDir: string, launchId: string) =>
+      [...readPendingSendBatchesMock(dataDir).values()].some(
+        (record: PersistedPendingBatch) =>
+          record.stoppedTelegramText?.attempt?.launchId === launchId,
+      ) || actual.hasStartedTelegramSend(dataDir, launchId),
+    updatePendingSendBatchConditional: updatePendingSendBatchConditionalMock,
+    deletePendingSendBatchConditional: deletePendingSendBatchConditionalMock,
+  };
+});
 
 vi.mock("../../src/review-providers/github.js", async (importOriginal) => {
   const actual = await importOriginal<typeof githubProviderModule>();
@@ -7285,6 +7300,108 @@ describe("startConfiguredTriggers", () => {
     }
   });
 
+  it.each(["duplicate key", "missing owner", "flush refusal"] as const)(
+    "keeps unrelated trigger startup usable with a pending queue %s",
+    async (fault) => {
+      const dataDir = mkdtempSync(join(tmpdir(), "spur-trigger-custody-"));
+      const path = join(dataDir, "pending-send-batches.json");
+      const { startConfiguredTriggers } = await loadTriggersModule();
+      const metadata = await vi.importActual<typeof metadataModule>("../../src/metadata.js");
+      const healthy: PersistedPendingBatch = {
+        queueKey: "api:send:api-1",
+        projectId: "api",
+        triggerId: "send",
+        sourceId: "pr-watch",
+        batch: {
+          kind: "review",
+          providerId: "github",
+          projectId: "api",
+          sourceId: "pr-watch",
+          sessionId: "api-1",
+          prUrl: "https://github.com/acme/api/pull/42",
+          prNumber: 42,
+          prTitle: "Fixture",
+          signals: [{ key: "comment:1", kind: "comment", text: "Unrelated work" }],
+        },
+      };
+      const stale = {
+        ...healthy,
+        queueKey: "retired",
+        triggerId: "retired",
+        batch: { kind: "telegram", sessionId: "stopped-a", messages: [] },
+      };
+      const quarantined =
+        fault === "duplicate key"
+          ? [stale, { ...stale, batch: { ...stale.batch, sessionId: "stopped-b" } }]
+          : fault === "missing owner"
+            ? [{ ...stale, batch: { kind: "telegram", messages: [] } }]
+            : [];
+      writeFileSync(path, JSON.stringify({ records: [healthy, ...quarantined] }));
+      readPendingSendBatchesMock.mockImplementation(metadata.readPendingSendBatches);
+      readPendingSendBatchMock.mockImplementation(metadata.readPendingSendBatch);
+      recordPendingSendBatchMock.mockImplementation(metadata.recordPendingSendBatch);
+      deletePendingSendBatchMock.mockImplementation(metadata.deletePendingSendBatch);
+      deletePendingSendBatchConditionalMock.mockImplementation(
+        metadata.deletePendingSendBatchConditional,
+      );
+      updatePendingSendBatchConditionalMock.mockImplementation(
+        metadata.updatePendingSendBatchConditional,
+      );
+      if (fault === "flush refusal") {
+        const { PendingSendCustodyError } = await import("../../src/metadata.js");
+        updatePendingSendBatchConditionalMock.mockImplementationOnce(() => {
+          throw new PendingSendCustodyError();
+        });
+      }
+      readGitHubSourceSnapshotMock.mockReturnValue(commentSnapshot());
+      const deliver = vi.fn();
+      const warn = vi.fn();
+      const autoPing = new AutoPingService(dataDir);
+      try {
+        const controller = startConfiguredTriggers({
+          config: { ...config(), dataDir } as never,
+          bus: new EventBus(),
+          autoPing,
+          sessionService: {
+            get: async () => ({
+              id: "api-1",
+              status: "running",
+              state: "waiting",
+              lastActivityAt: staleActivity(),
+              workspaceExists: true,
+            }),
+            deliver,
+          } as never,
+          logger: { warn },
+        });
+        try {
+          expect(metadata.readPendingSendBatches(dataDir).get(healthy.queueKey)?.workId).toEqual(
+            expect.any(String),
+          );
+          await advanceSendWindow();
+          if (fault === "flush refusal") {
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining("quarantined"));
+            expect(updatePendingSendBatchConditionalMock).toHaveBeenCalledTimes(1);
+            expect(deliver).not.toHaveBeenCalled();
+            expect(metadata.readPendingSendBatches(dataDir).has(healthy.queueKey)).toBe(true);
+          } else {
+            expect(deliver).toHaveBeenCalledTimes(1);
+            expect(deliver.mock.calls[0]?.[0]).toBe("api-1");
+            expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ records: quarantined });
+            expect(() => metadata.readPendingSendBatches(dataDir, { strict: true })).toThrow(
+              "Unreadable pending send state",
+            );
+          }
+        } finally {
+          await controller.stop();
+        }
+      } finally {
+        autoPing.dispose();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("drops queued send triggers when the session allowlist excludes them", async () => {
     const persisted: PersistedPendingBatch = {
       queueKey: "api:send:api-1",
@@ -8142,10 +8259,21 @@ describe("startConfiguredTriggers", () => {
         expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("pass");
         visibleQuestion = false;
         writeSession(dataDir, running);
+        const durable = readPendingSendBatchesMock() as Map<string, PersistedPendingBatch>;
+        const retained = [...durable];
+        const started = retained.find(([, row]) => row.stoppedTelegramText?.attempt)?.[1];
+        expect(started).toBeDefined();
+        const pendingPath = join(dataDir, "pending-send-batches.json");
+        expect(started?.batch.kind).toBe("telegram");
+        const blankOwner = { ...started, batch: { ...started?.batch, sessionId: " " } };
+        writeFileSync(pendingPath, JSON.stringify({ records: [blankOwner, blankOwner] }));
+        durable.clear();
+        expect(await controller.queueStoppedTelegramText("api", "tg", first)).toBe("unavailable");
         expect(await controller.queueStoppedTelegramText("api", "tg", third)).toBe("queued");
+        for (const [key, value] of retained) durable.set(key, value);
+        rmSync(pendingPath);
 
         await controller.stop();
-        const durable = readPendingSendBatchesMock() as Map<string, PersistedPendingBatch>;
         const inFileOrder = [...durable].sort(([left], [right]) => left.localeCompare(right));
         durable.clear();
         for (const [key, value] of inFileOrder) durable.set(key, value);
@@ -8156,6 +8284,11 @@ describe("startConfiguredTriggers", () => {
           Reflect.deleteProperty(config.projects.api.triggers, "chat");
         }
         controller = start();
+        if (rename) {
+          readPendingSendBatchMock.mockImplementationOnce(() => {
+            throw new SyntaxError("fixture queue read failure");
+          });
+        }
         await vi.advanceTimersByTimeAsync(20_000);
         expect(deliver).toHaveBeenCalledTimes(1);
         confirmedDigest = createHash("sha256")

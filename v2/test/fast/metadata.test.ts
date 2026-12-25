@@ -28,6 +28,8 @@ import {
   deleteTelegramReplyTarget,
   deleteTelegramSourceStateForSession,
   deleteWorkItemLifecycle,
+  hasHeldStoppedTelegramText,
+  hasStartedTelegramSend,
   hasPendingTelegramSend,
   pendingTriggerSendWorkIds,
   listSessions,
@@ -1446,6 +1448,11 @@ describe("pending send batches", () => {
         ].sort((left, right) => left.queueKey.localeCompare(right.queueKey)),
       });
       expect(readPendingSendBatches(dataDir).has(quarantined.queueKey)).toBe(false);
+      expect(hasPendingTelegramSend(dataDir, "api-1")).toBe(true);
+      expect(hasHeldStoppedTelegramText(dataDir, "api-1", "original")).toBe(true);
+      expect(hasHeldStoppedTelegramText(dataDir, "api-2", "original")).toBe(false);
+      expect(hasStartedTelegramSend(dataDir, "launch")).toBe(true);
+      expect(hasStartedTelegramSend(dataDir, "replacement-launch")).toBe(false);
       expect(() => hasPendingTelegramSend(dataDir, "api-1", { strict: true })).toThrow(
         "Unreadable pending send state",
       );

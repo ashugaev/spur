@@ -21,7 +21,11 @@ import {
   writePendingSpawnWork,
   deletePendingSpawnWork,
   deletePendingSendBatchConditional,
+  hasHeldStoppedTelegramText,
+  hasStartedTelegramSend,
+  PendingSendCustodyError,
   readPendingSendBatch,
+  readPendingSendBatchByQueueKey,
   readTelegramBindings,
   readTelegramReplyTarget,
   readTelegramTopicOwners,
@@ -1496,6 +1500,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
               return { status: "delivered" };
             });
           } catch (error) {
+            if (error instanceof PendingSendCustodyError) throw error;
             return autoPing.withRouteLock(batch.routeFingerprint, async () => {
               const latest = readPendingSendBatch(deps.config.dataDir, batch.workId);
               if (latest?.claim?.claimId !== claimId) return { status: "suppressed" };
@@ -1643,10 +1648,11 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         tickFlushQueued.add(workId);
         enqueue(workId, async () => {
           try {
-            const record = readPendingSendBatch(deps.config.dataDir, workId, { strict: true });
+            const record = readPendingSendBatch(deps.config.dataDir, workId);
             if (!record || (await settleTelegramAttempt(record)))
               telegramConfirmations.delete(workId);
           } catch (error) {
+            if (error instanceof PendingSendCustodyError) telegramConfirmations.delete(workId);
             logger.warn(
               `Could not confirm retained Telegram input: ${error instanceof Error ? error.message : String(error)}`,
             );
@@ -1665,13 +1671,26 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         tickFlushQueued.add(queueKey);
         enqueue(sendWorkKey(queueKey, batch), async () => {
           try {
-            await flushPending(queueKey, batch);
+            await flushPendingWithCustody(queueKey, batch);
           } finally {
             tickFlushQueued.delete(queueKey);
           }
         });
       }
     }, 5_000);
+  };
+
+  const trackTask = (task: Promise<void>): void => {
+    inFlight.add(task);
+    void task.then(
+      () => inFlight.delete(task),
+      (error) => {
+        inFlight.delete(task);
+        logger.warn(
+          `Trigger task failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    );
   };
 
   const enqueue = (queueKey: string, task: () => Promise<void>): void => {
@@ -1686,10 +1705,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         }
       });
     serialByKey.set(queueKey, next);
-    inFlight.add(next);
-    void next.finally(() => {
-      inFlight.delete(next);
-    });
+    trackTask(next);
   };
 
   const spawnQueueKey = (work: PersistedSpawnWork): string => {
@@ -1809,7 +1825,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const current = pendingBatches.get(queueKey);
       if (current?.workId !== workId) return;
       enqueue(sendWorkKey(queueKey, current), async () => {
-        await flushPending(queueKey, current);
+        await flushPendingWithCustody(queueKey, current);
       });
     }, delayMs);
     timer.unref();
@@ -1949,13 +1965,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         dismissesNativePrompt(view)
       )
         return;
-      for (const item of readPendingSendBatches(config.dataDir).values()) {
-        if (
-          item.batch.sessionId === sessionId &&
-          item.stoppedTelegramText?.attempt?.launchId === launchId
-        )
-          return;
-      }
+      if (hasStartedTelegramSend(config.dataDir, launchId)) return;
       batch.batch.attachHandle(
         autoPing.createGrant({
           routeFingerprint: batch.routeFingerprint,
@@ -2014,6 +2024,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         );
       }
     } catch (error) {
+      if (error instanceof PendingSendCustodyError) throw error;
       logger.warn(
         `[trigger:${batch.projectId}/${batch.triggerId}] Telegram input retained for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -2026,6 +2037,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       try {
         await flushStoppedTelegramText(queueKey, batch);
       } catch (error) {
+        if (error instanceof PendingSendCustodyError) throw error;
         logger.warn(
           `[trigger:${batch.projectId}/${batch.triggerId}] Could not inspect retained Telegram input: ${error instanceof Error ? error.message : String(error)}`,
         );
@@ -2114,6 +2126,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     // here means the prior deliverBatch threw.
     if (session.state === "working" && interruptedKeys.has(queueKey)) {
       await deliverBatch(queueKey, batch, true, session);
+    }
+  };
+
+  const flushPendingWithCustody = async (queueKey: string, batch: PendingBatch): Promise<void> => {
+    try {
+      await flushPending(queueKey, batch);
+    } catch (error) {
+      if (!(error instanceof PendingSendCustodyError)) throw error;
+      clearBatch(queueKey, batch, { deletePersisted: false });
+      logger.warn(`Pending trigger update quarantined: ${error.message}`);
     }
   };
 
@@ -2317,7 +2339,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
 
     if (dropWrongPrAlertTarget(queueKey, batch, session)) return;
     if (batch.eventName.endsWith(":ci_failed")) {
-      await flushPending(queueKey, batch);
+      await flushPendingWithCustody(queueKey, batch);
       return;
     }
 
@@ -2347,6 +2369,16 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
     const persisted = readPendingSendBatches(deps.config.dataDir);
     if (persisted.size === 0) return;
 
+    const mutate = (run: () => void): boolean => {
+      try {
+        run();
+        return true;
+      } catch (error) {
+        if (!(error instanceof PendingSendCustodyError)) throw error;
+        logger.warn(`Skipped restoring a pending trigger update: ${error.message}`);
+        return false;
+      }
+    };
     const records = [...persisted.values()].sort(
       (left, right) =>
         (left.stoppedTelegramText?.updateId ?? 0) - (right.stoppedTelegramText?.updateId ?? 0),
@@ -2365,7 +2397,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       if (!sendTrigger || !batch) {
         if (record.stoppedTelegramText) continue;
         const reason = sendTrigger ? "invalid_payload" : "trigger_missing_or_changed";
-        deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        if (!mutate(() => deletePendingSendBatch(deps.config.dataDir, record.queueKey))) continue;
         logTriggerEvent(deps.config.dataDir, "trigger.send.restore_skipped", {
           level: "warn",
           sessionId: record.batch.sessionId,
@@ -2391,13 +2423,13 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       );
       if (!route) {
         if (record.stoppedTelegramText) continue;
-        deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        mutate(() => deletePendingSendBatch(deps.config.dataDir, record.queueKey));
         continue;
       }
       const routeFingerprint = autoPingRouteFingerprint(route);
       if (record.routeFingerprint !== undefined && record.routeFingerprint !== routeFingerprint) {
         if (record.stoppedTelegramText) continue;
-        deletePendingSendBatch(deps.config.dataDir, record.queueKey);
+        if (!mutate(() => deletePendingSendBatch(deps.config.dataDir, record.queueKey))) continue;
         logTriggerEvent(deps.config.dataDir, "trigger.send.restore_skipped", {
           level: "warn",
           sessionId: batch.sessionId,
@@ -2421,14 +2453,18 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         record.workId === undefined || record.revision === undefined
           ? (record.revision ?? 0) + 1
           : record.revision;
-      if (needsMigration) {
-        recordPendingSendBatch(deps.config.dataDir, {
-          ...current,
-          workId,
-          revision,
-          batch: batch.serialize(),
-        });
-      }
+      if (
+        needsMigration &&
+        !mutate(() =>
+          recordPendingSendBatch(deps.config.dataDir, {
+            ...current,
+            workId,
+            revision,
+            batch: batch.serialize(),
+          }),
+        )
+      )
+        continue;
 
       pendingBatches.set(record.queueKey, {
         projectId: record.projectId,
@@ -2515,12 +2551,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
             );
             return;
           }
-          const task = handleSendEvent(projectId, triggerId, event.name, trigger, sendBatch);
-          inFlight.add(task);
-          void task.then(
-            () => inFlight.delete(task),
-            () => inFlight.delete(task),
-          );
+          trackTask(handleSendEvent(projectId, triggerId, event.name, trigger, sendBatch));
           return;
         }
 
@@ -2595,6 +2626,15 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       const config = deps.config;
       const pending = readPendingSendBatches(config.dataDir);
       if (pending.get(queueKey)?.stoppedTelegramText) return "queued";
+      if (!pending.has(queueKey)) {
+        try {
+          if (readPendingSendBatchByQueueKey(config.dataDir, queueKey)?.stoppedTelegramText)
+            return "queued";
+        } catch (error) {
+          if (!(error instanceof PendingSendCustodyError)) throw error;
+          return "unavailable";
+        }
+      }
       const session = readSession(config.dataDir, message.sessionId);
       if (!session) return "pass";
       if (
@@ -2603,12 +2643,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       ) {
         return "pass";
       }
-      const held = [...pending.values()].some(
-        (record) =>
-          record.batch.sessionId === session.id &&
-          record.stoppedTelegramText !== undefined &&
-          record.stoppedTelegramText.agentSessionId === session.agentSessionId,
-      );
+      const held = hasHeldStoppedTelegramText(config.dataDir, session.id, session.agentSessionId);
       if (session.status !== "stopped" && !(session.status === "running" && held)) return "pass";
       if (!ownsTelegramTextTopic(config, projectId, sourceId, message)) return "unavailable";
       const route = Object.entries(config.projects[projectId]?.triggers ?? {}).find(
@@ -2633,14 +2668,19 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
         metadata: { updateId: message.updateId, agentSessionId: session.agentSessionId ?? null },
         admitted: false,
       };
-      await handleSendEvent(
-        projectId,
-        triggerId,
-        TELEGRAM_MESSAGE_EVENT,
-        trigger,
-        sendBatch,
-        receipt,
-      );
+      try {
+        await handleSendEvent(
+          projectId,
+          triggerId,
+          TELEGRAM_MESSAGE_EVENT,
+          trigger,
+          sendBatch,
+          receipt,
+        );
+      } catch (error) {
+        if (!(error instanceof PendingSendCustodyError)) throw error;
+        return "unavailable";
+      }
       if (receipt.admitted && !session.agentSessionId) {
         logger.warn(
           `[trigger:${projectId}/${triggerId}] Telegram input retained for ${session.id}: original conversation ID is unavailable`,
@@ -2652,7 +2692,7 @@ export function startConfiguredTriggers(deps: StartConfiguredTriggersDeps): Trig
       if (stopped) return;
       for (const [queueKey, batch] of pendingBatches) {
         if (batch.batch.sessionId === sessionId)
-          enqueue(sendWorkKey(queueKey, batch), () => flushPending(queueKey, batch));
+          enqueue(sendWorkKey(queueKey, batch), () => flushPendingWithCustody(queueKey, batch));
       }
     },
     async stop(): Promise<void> {

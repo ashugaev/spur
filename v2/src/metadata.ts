@@ -849,10 +849,35 @@ function readPendingSendBatchRows(path: string): unknown[] {
 }
 
 function hasPendingSendBatchOwner(record: PersistedPendingBatch): boolean {
-  return (
-    record.batch.kind !== "telegram" ||
-    (typeof record.batch.sessionId === "string" && Boolean(record.batch.sessionId.trim()))
-  );
+  return record.batch.kind !== "telegram" || hasPendingSendSessionId(record.batch.sessionId);
+}
+
+function hasPendingSendSessionId(value: unknown): boolean {
+  return typeof value === "string" && Boolean(value.trim());
+}
+
+type PendingSendIdentity = "queueKey" | "workId";
+
+export class PendingSendCustodyError extends Error {
+  constructor() {
+    super("Cannot change pending send batch with unverified custody");
+    this.name = "PendingSendCustodyError";
+  }
+}
+
+function duplicatePendingSendIdentities(
+  rows: readonly unknown[],
+  field: PendingSendIdentity,
+): ReadonlySet<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const row of rows) {
+    const id = isRecord(row) ? row[field] : undefined;
+    if (typeof id !== "string") continue;
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+  }
+  return duplicates;
 }
 
 function readPendingSendBatchesFile(
@@ -861,17 +886,18 @@ function readPendingSendBatchesFile(
 ): Map<string, PersistedPendingBatch> {
   try {
     const records = readPendingSendBatchRows(path);
+    const duplicateKeys = duplicatePendingSendIdentities(records, "queueKey");
+    const duplicateWork = duplicatePendingSendIdentities(records, "workId");
     const result = new Map<string, PersistedPendingBatch>();
     for (const record of records) {
-      if (!isPersistedPendingBatch(record)) {
-        if (strict) throw new Error("Invalid pending send batch");
+      if (
+        !isPersistedPendingBatch(record) ||
+        !hasPendingSendBatchOwner(record) ||
+        duplicateKeys.has(record.queueKey) ||
+        (record.workId !== undefined && duplicateWork.has(record.workId))
+      ) {
+        if (strict) throw new PendingSendCustodyError();
         continue;
-      }
-      if (strict && result.has(record.queueKey)) {
-        throw new Error("Duplicate pending send batch key");
-      }
-      if (strict && !hasPendingSendBatchOwner(record)) {
-        throw new Error("Pending Telegram input has no session owner");
       }
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
@@ -3105,12 +3131,18 @@ export function hasPendingTelegramSend(
   sessionId: string,
   options: { unclaimedOnly?: true; strict?: true } = {},
 ): boolean {
-  for (const record of readPendingSendBatches(dataDir, options).values()) {
-    if (record.batch.kind !== "telegram" || record.batch.sessionId !== sessionId) continue;
-    if (options.unclaimedOnly && record.claim) continue;
-    return true;
+  const owns = (row: unknown) =>
+    isRecord(row) &&
+    isRecord(row.batch) &&
+    row.batch.kind === "telegram" &&
+    row.batch.sessionId === sessionId &&
+    !(options.unclaimedOnly && row.claim);
+  if (options.strict) return [...readPendingSendBatches(dataDir, options).values()].some(owns);
+  try {
+    return readCurrentPendingSendRows(dataDir).some(owns);
+  } catch {
+    return false;
   }
-  return false;
 }
 
 /**
@@ -3132,7 +3164,7 @@ function pendingSendBatchQueueKey(row: unknown): string {
 
 function findPendingSendBatchRow(
   rows: unknown[],
-  field: "queueKey" | "workId",
+  field: PendingSendIdentity,
   id: string,
 ): { index: number; record: PersistedPendingBatch } | null {
   const matches = (row: unknown) => isRecord(row) && row[field] === id;
@@ -3142,11 +3174,58 @@ function findPendingSendBatchRow(
   if (
     !isPersistedPendingBatch(record) ||
     !hasPendingSendBatchOwner(record) ||
-    rows.some((row, position) => position !== index && matches(row))
+    rows.some(
+      (row, position) =>
+        position !== index &&
+        isRecord(row) &&
+        (row.queueKey === record.queueKey ||
+          (record.workId !== undefined && row.workId === record.workId)),
+    )
   ) {
-    throw new Error("Cannot change pending send batch with unverified custody");
+    throw new PendingSendCustodyError();
   }
   return { index, record };
+}
+
+export function readPendingSendBatchByQueueKey(
+  dataDir: string,
+  queueKey: string,
+): PersistedPendingBatch | null {
+  return (
+    findPendingSendBatchRow(readCurrentPendingSendRows(dataDir), "queueKey", queueKey)?.record ??
+    null
+  );
+}
+
+function readCurrentPendingSendRows(dataDir: string): unknown[] {
+  return (
+    readUnlessVanished(() => readPendingSendBatchRows(pendingSendBatchesFilePath(dataDir))) ?? []
+  );
+}
+
+export function hasHeldStoppedTelegramText(
+  dataDir: string,
+  sessionId: string,
+  agentSessionId: string | undefined,
+): boolean {
+  return readCurrentPendingSendRows(dataDir).some(
+    (row) =>
+      isRecord(row) &&
+      isRecord(row.batch) &&
+      isRecord(row.stoppedTelegramText) &&
+      (row.batch.sessionId === sessionId ||
+        (!hasPendingSendSessionId(row.batch.sessionId) && Boolean(agentSessionId))) &&
+      row.stoppedTelegramText.agentSessionId === agentSessionId,
+  );
+}
+
+export function hasStartedTelegramSend(dataDir: string, launchId: string): boolean {
+  // Quarantined receipts can still establish that input started on this launch.
+  return readCurrentPendingSendRows(dataDir).some((row) => {
+    if (!isRecord(row) || !isRecord(row.stoppedTelegramText)) return false;
+    const { attempt } = row.stoppedTelegramText;
+    return isRecord(attempt) && attempt.launchId === launchId;
+  });
 }
 
 function editPendingSendBatchRows(dataDir: string, edit: (rows: unknown[]) => boolean): boolean {
@@ -3184,13 +3263,16 @@ export function deletePendingSendBatch(dataDir: string, queueKey: string): void 
 export function readPendingSendBatch(
   dataDir: string,
   workId: string,
-  options?: { strict?: true },
 ): PersistedPendingBatch | null {
-  return (
-    [...readPendingSendBatches(dataDir, options).values()].find(
-      (record) => record.workId === workId,
-    ) ?? null
-  );
+  const record = findPendingSendBatchRow(
+    readCurrentPendingSendRows(dataDir),
+    "workId",
+    workId,
+  )?.record;
+  if (record?.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
+    record.admissionCapDenials = 1;
+  }
+  return record ?? null;
 }
 
 export function updatePendingSendBatchConditional(
@@ -3207,7 +3289,6 @@ export function updatePendingSendBatchConditional(
     ) {
       return false;
     }
-    findPendingSendBatchRow(rows, "queueKey", current.record.queueKey);
     const destination = findPendingSendBatchRow(rows, "queueKey", next.queueKey);
     if (destination) rows[destination.index] = next;
     else rows.push(next);
@@ -3233,7 +3314,6 @@ export function deletePendingSendBatchConditional(
     ) {
       return false;
     }
-    findPendingSendBatchRow(rows, "queueKey", current.record.queueKey);
     rows.splice(current.index, 1);
     return true;
   });
