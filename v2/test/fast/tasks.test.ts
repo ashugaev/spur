@@ -347,11 +347,15 @@ it("accepts a deep dependency chain and reports the full cycle when closed", asy
   const { task } = await service.update("api", String(depth + 1), patch);
   expect(task.dependsOn).toEqual(patch.dependsOn);
   const cycle = ["1", ...Array.from({ length: depth + 1 }, (_, i) => String(depth + 1 - i))];
-  await expectError(service.update("api", "1", { expectedRevision: 1, dependsOn: [task.id] }), 400, {
-    code: "dependency_cycle",
-    cycle,
-    error: `Dependency cycle: ${cycle.join(" -> ")}`,
-  });
+  await expectError(
+    service.update("api", "1", { expectedRevision: 1, dependsOn: [task.id] }),
+    400,
+    {
+      code: "dependency_cycle",
+      cycle,
+      error: `Dependency cycle: ${cycle.join(" -> ")}`,
+    },
+  );
 });
 
 it("replaces the status set with revision CAS and applies it to new tasks", async () => {
