@@ -39,6 +39,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
+import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
 import type { TaskLink, TaskStatusDef } from "./task-store.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
@@ -4634,8 +4635,10 @@ export function createProgram(cliEntrypoint: string): Command {
       throw new Error("Pass --project <id> or run inside a Spur session ($SPUR_PROJECT)");
     return project;
   };
-  const taskPath = (project: string, taskId: string, suffix = ""): string =>
-    `/tasks/${encodeURIComponent(project)}/${encodeURIComponent(taskId)}${suffix}`;
+  const taskPath = (project: string, taskId: string, suffix = ""): string => {
+    if (!TASK_ID_PATTERN.test(taskId)) throw new Error(`Invalid task id: ${taskId}`);
+    return `/tasks/${encodeURIComponent(project)}/${taskId}${suffix}`;
+  };
   const statusesPath = (project: string): string =>
     `/tasks/${encodeURIComponent(project)}/statuses`;
   const parseTaskRevision = (value: string | undefined): number | undefined => {

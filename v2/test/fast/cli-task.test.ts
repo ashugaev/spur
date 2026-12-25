@@ -243,6 +243,21 @@ describe("task CLI", { timeout: 30_000 }, () => {
     expect(output()).toBe("api/7 review rev 3");
   });
 
+  it("rejects noncanonical task ids before issuing a request", async () => {
+    for (const args of [
+      ["show", "statuses"],
+      ["status", "..", "done"],
+      ["update", "007", "--title", "Fix"],
+    ]) {
+      await expect(run(["task", ...args, "--project", "api", "--json"])).rejects.toThrow(
+        "Invalid task id",
+      );
+    }
+    expect(getJsonMock).not.toHaveBeenCalled();
+    expect(postJsonMock).not.toHaveBeenCalled();
+    expect(patchJsonMock).not.toHaveBeenCalled();
+  });
+
   const set = {
     project: "api",
     custom: false,
