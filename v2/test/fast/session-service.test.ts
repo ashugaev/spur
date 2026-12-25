@@ -128,6 +128,7 @@ import {
   isGitWorktreeMock,
   hasUnpushedCommitsMock,
   readCurrentBranchMock,
+  readInPlaceCheckoutMock,
   readBranchDestinationMock,
   removeWorktreeMock,
   pruneRepoWorktreesMock,
@@ -1625,6 +1626,7 @@ describe("SessionService", () => {
 
     it("retains [] suppression through queued respawn and native restart recovery", async () => {
       const config = configurePrAlerts();
+      config.projects.api.path = TEST_DATA_DIR;
       config.admission.maxLiveSessions = 2;
       const sessions = createSessionStore();
       sessions.set(
@@ -1633,6 +1635,7 @@ describe("SessionService", () => {
           id: "api-1",
           status: "completed",
           allowedTriggers: [],
+          worktreePath: TEST_DATA_DIR,
         }),
       );
       sessions.set("api-active", sessionRecord({ id: "api-active" }));
@@ -7734,7 +7737,7 @@ describe("SessionService", () => {
       expect(sessions.get("api-1")?.closeoutOwner).toBe(false);
     });
 
-    it("takes closeout while a member operation holds the anchor lifecycle lock", async () => {
+    it("takes closeout after a member operation releases the anchor lifecycle lock", async () => {
       const sessions = seedWorkspace();
       reserveNextSessionIdMock.mockResolvedValue("api-3");
       const service = await newService();
@@ -7746,25 +7749,30 @@ describe("SessionService", () => {
       const lockTaken = new Promise<void>((resolve) => {
         locked = resolve;
       });
-      const internals = sessionServiceInternals(service) as unknown as {
-        withWorkspaceLifecycleLocks(id: string, fn: () => Promise<void>): Promise<void>;
-      };
+      const internals = sessionServiceInternals(service);
       const holding = internals.withWorkspaceLifecycleLocks("api-2", async () => {
         locked();
         await held;
       });
       await lockTaken;
+      const locks = vi.spyOn(internals, "withSessionLifecycleLocks");
       const spawning = reuseSpawn(service, "spawn");
       try {
-        await vi.waitFor(() => {
-          expect(sessions.get("api-3")?.closeoutOwner).toBe(true);
-          expect(sessions.get("api-1")?.closeoutOwner).toBe(false);
-        });
+        await vi.waitFor(() =>
+          expect(locks).toHaveBeenCalledWith(
+            expect.arrayContaining(["api-1", "api-3"]),
+            expect.any(Function),
+          ),
+        );
+        expect(sessions.get("api-3")).toBeUndefined();
+        expect(sessions.get("api-1")?.closeoutOwner).toBe(true);
       } finally {
         release();
         await holding;
         await spawning;
       }
+      expect(sessions.get("api-3")?.closeoutOwner).toBe(true);
+      expect(sessions.get("api-1")?.closeoutOwner).toBe(false);
     });
 
     function deferredTakingLaunch(sessions: Map<string, SessionRecord>) {
@@ -8097,6 +8105,10 @@ describe("SessionService", () => {
         const held = new Promise<void>((resolve) => {
           release = resolve;
         });
+        let locked: () => void = () => {};
+        const lockTaken = new Promise<void>((resolve) => {
+          locked = resolve;
+        });
         let holding: Promise<void> = Promise.resolve();
         let refused: Promise<unknown> = Promise.resolve();
         let internals:
@@ -8114,24 +8126,34 @@ describe("SessionService", () => {
           // taker's launch queues too, so it is not settled here.
           locks.config.admission = { ...locks.config.admission, maxLiveSessions: 1 };
           holding = locks.withWorkspaceLifecycleLocks("api-2", async () => {
+            locked();
             await held;
           });
-          refused = svc.handoff("api-1", { agent: "cursor" });
-          refused.catch(() => undefined);
+          await lockTaken;
+          const takingLocks = vi.spyOn(sessionServiceInternals(svc), "withSessionLifecycleLocks");
           const taking = svc.spawnInBackground({
             project: "api",
             prompt: "continue the task",
             reuseWorkspaceSessionId: "api-1",
           });
           try {
-            await vi.waitFor(() => {
-              expect(sessions.get("api-1")?.closeoutOwner).toBe(false);
-            });
+            await vi.waitFor(() =>
+              expect(takingLocks).toHaveBeenCalledWith(
+                expect.arrayContaining(["api-1", "api-3"]),
+                expect.any(Function),
+              ),
+            );
+            const handoffLocks = vi.spyOn(locks, "withWorkspaceLifecycleLocks");
+            refused = svc.handoff("api-1", { agent: "cursor" });
+            void refused.catch(() => undefined);
+            expect(handoffLocks).toHaveBeenCalledWith("api-1", expect.any(Function));
+            expect(sessions.get("api-1")?.closeoutOwner).toBe(true);
           } finally {
             release();
             await holding;
             await taking;
           }
+          expect(sessions.get("api-1")?.closeoutOwner).toBe(false);
         });
 
         const abort = new AbortController();
@@ -9606,6 +9628,7 @@ describe("SessionService", () => {
     async ({ action, queued }) => {
       const { config } = telegramProjectConfig();
       config.projects.api.worktree = false;
+      config.projects.api.path = TEST_DATA_DIR;
       loadConfigMock.mockReturnValue(config);
       const sessions = createSessionStore();
       tmuxSessionExistsMock.mockResolvedValue(false);
@@ -9719,6 +9742,7 @@ describe("SessionService", () => {
       const sources: ProjectConfig["sources"] = config.projects.api.sources;
       const projects: Record<string, typeof config.projects.api> = config.projects;
       config.projects.api.worktree = false;
+      config.projects.api.path = TEST_DATA_DIR;
       if (kind === "same-project") {
         sources["disabled"] = { type: "telegram", token: "control-token", runOnStart: false };
       } else {
@@ -9763,6 +9787,7 @@ describe("SessionService", () => {
     async (queued) => {
       const { config } = telegramProjectConfig();
       config.projects.api.worktree = false;
+      config.projects.api.path = TEST_DATA_DIR;
       loadConfigMock.mockReturnValue(config);
       const sessions = createSessionStore();
       const { SessionService } = await loadSessionServiceModule();
@@ -33921,6 +33946,7 @@ describe("SessionService", () => {
     it("preserves transferred successor ownership through queued replay after respawn completion cleared predecessor", async () => {
       mockClaudeJsonlState("waiting");
       const config = baseConfig();
+      config.projects.api.path = TEST_DATA_DIR;
       config.admission.maxLiveSessions = 2;
       config.admission.memoryGuard.shedEnabled = false;
       loadConfigMock.mockReturnValue(config);
@@ -33930,7 +33956,7 @@ describe("SessionService", () => {
         status: "completed",
         closeoutOwner: true,
         worktree: false,
-        worktreePath: "/repo/api",
+        worktreePath: TEST_DATA_DIR,
       });
       const sessions = createSessionStore(source);
       const { SessionService } = await loadSessionServiceModule();
@@ -74791,7 +74817,7 @@ describe("SessionService", () => {
     it("bootstrap spawn falls back to defaultBranch when the path is not a git repo", async () => {
       seedUnconfigured([{ id: "nogit", displayName: "No Git", prefix: "nogit", path: projectDir }]);
       mockClaudeJsonlState("waiting");
-      readCurrentBranchMock.mockReset().mockRejectedValue(new Error("fatal: not a git repository"));
+      readInPlaceCheckoutMock.mockResolvedValue({ cwd: projectDir, root: null });
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
       reserveNextSessionIdMock.mockResolvedValue("nogit-1");
