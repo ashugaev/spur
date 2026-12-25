@@ -53,7 +53,7 @@ Project is a configured project id; unknown or prototype name: `404 project_not_
 
 - `GET /tasks` — query `project` (required), `limit` (1..100, default 50), `cursor` (`nextCursor` of the previous page); `{tasks, nextCursor?}` newest first.
 - `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status.
-- `GET /tasks/:project/statuses` — effective set: custom if stored, else default `backlog`, `todo`, `in_progress`, `review`, `done`.
+- `GET /tasks/:project/statuses` — effective set: custom if stored, else [default](commands.md#task).
 - `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set.
 - `GET /tasks/:project/:taskId`
 - `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded.
