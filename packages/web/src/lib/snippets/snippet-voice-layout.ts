@@ -74,11 +74,11 @@ export function placeVoiceSlots(
   )
     return [];
   const { clientWidth, clientHeight } = frame;
-  // A resize may arrive before the child reports slots for its new viewport.
-  // It blocks placement, while an existing claim still uses the original geometry guards.
+  // Allow one CSS pixel of browser rounding while the child and host agree on the viewport.
   if (
     purpose === "placement" &&
-    (layout.viewport.width !== clientWidth || layout.viewport.height !== clientHeight)
+    (Math.abs(layout.viewport.width - clientWidth) > 1 ||
+      Math.abs(layout.viewport.height - clientHeight) > 1)
   )
     return [];
   const bounds = frame.getBoundingClientRect();
@@ -99,6 +99,7 @@ export function placeVoiceSlots(
       height: visual?.height ?? window.innerHeight,
     },
   ];
+  let collectOverflowClips = true;
   for (let node: HTMLElement | null = frame; node; node = node.parentElement) {
     const style = getComputedStyle(node);
     if (
@@ -107,6 +108,7 @@ export function placeVoiceSlots(
     )
       return [];
     if (
+      collectOverflowClips &&
       node !== frame &&
       /(hidden|clip|scroll|auto)/.test(style.overflow + style.overflowX + style.overflowY)
     ) {
@@ -120,6 +122,13 @@ export function placeVoiceSlots(
         height: node.clientHeight * scaleY,
       });
     }
+    // The top layer escapes ancestor overflow but other style guards still apply.
+    if (
+      node instanceof HTMLDialogElement &&
+      globalThis.CSS?.supports?.("selector(:modal)") &&
+      node.matches(":modal")
+    )
+      collectOverflowClips = false;
   }
   const origin = region.getBoundingClientRect();
   const scaleX = region.offsetWidth ? origin.width / region.offsetWidth : sx;

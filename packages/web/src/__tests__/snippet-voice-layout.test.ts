@@ -1,13 +1,29 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   mapVoiceRect,
   placeVoiceSlots,
   supportedVoiceStyle,
 } from "@/lib/snippets/snippet-voice-layout";
 
+function setGeometry(node: HTMLElement, width: number, height: number, scale = 1) {
+  Object.defineProperties(node, {
+    clientWidth: { configurable: true, value: width },
+    clientHeight: { configurable: true, value: height },
+    offsetWidth: { configurable: true, value: width },
+    offsetHeight: { configurable: true, value: height },
+  });
+  node.getBoundingClientRect = () => new DOMRect(0, 0, width * scale, height * scale);
+}
+
 describe("trusted voice placement", () => {
   const viewport = { width: 400, height: 300 };
   const rail = { x: 350, y: 150, width: 32, height: 108 };
+  const layout = {
+    sequence: 1,
+    viewport,
+    slots: [{ target: "composer", rect: rail }],
+    receivedAt: 100,
+  };
   it("maps frame content coordinates through borders and axis-aligned scale", () => {
     const content = { x: 12, y: 22, width: 320, height: 240 };
     expect(mapVoiceRect(rail, viewport, content, [])).toEqual({
@@ -17,38 +33,71 @@ describe("trusted voice placement", () => {
       height: 86.4,
     });
   });
-  it("waits for a matching viewport after either dimension changes before placing scaled slots", () => {
+  it("tolerates one pixel of rounding and rejects larger viewport mismatches on either axis", () => {
     const region = document.createElement("div");
     const frame = document.createElement("iframe");
     region.append(frame);
     document.body.append(region);
-    Object.defineProperties(frame, {
-      clientWidth: { value: 400 },
-      clientHeight: { value: 300 },
-      offsetWidth: { value: 400 },
-      offsetHeight: { value: 300 },
-    });
+    setGeometry(frame, 400, 300, 0.8);
     frame.style.transform = "matrix(0.8, 0, 0, 0.8, 0, 0)";
-    frame.getBoundingClientRect = () => new DOMRect(0, 0, 320, 240);
-    const layout = {
-      sequence: 1,
-      viewport,
-      slots: [{ target: "composer", rect: rail }],
-      receivedAt: 100,
-    };
 
     try {
-      expect(
-        placeVoiceSlots(frame, region, { ...layout, viewport: { ...viewport, width: 399 } }, 100),
-      ).toEqual([]);
-      expect(
-        placeVoiceSlots(frame, region, { ...layout, viewport: { ...viewport, height: 299 } }, 100),
-      ).toEqual([]);
+      for (const axis of ["width", "height"] as const) {
+        for (const delta of [-1, 1]) {
+          const rounded = { ...layout, viewport: { ...viewport, [axis]: viewport[axis] + delta } };
+          expect(placeVoiceSlots(frame, region, rounded, 100)).toHaveLength(1);
+          const stale = {
+            ...layout,
+            viewport: { ...viewport, [axis]: viewport[axis] + delta * 2 },
+          };
+          expect(placeVoiceSlots(frame, region, stale, 100)).toEqual([]);
+        }
+      }
       expect(placeVoiceSlots(frame, region, layout, 100)).toEqual([
         { target: "composer", rect: rail },
       ]);
     } finally {
       region.remove();
+    }
+  });
+  it("clips at the modal and its descendants while escaping only ancestor overflow", () => {
+    const ancestor = document.createElement("div");
+    const dialog = document.createElement("dialog");
+    const region = document.createElement("div");
+    const frame = document.createElement("iframe");
+    ancestor.append(dialog);
+    dialog.append(region);
+    region.append(frame);
+    document.body.append(ancestor);
+    dialog.open = true;
+    for (const node of [ancestor, dialog, region]) node.style.overflow = "hidden";
+    setGeometry(ancestor, 400, 200);
+    for (const node of [dialog, region, frame]) setGeometry(node, 400, 300);
+
+    let modal = false;
+    const matches = dialog.matches.bind(dialog);
+    const modalSelector = vi
+      .spyOn(dialog, "matches")
+      .mockImplementation((selector) => (selector === ":modal" ? modal : matches(selector)));
+    try {
+      expect(placeVoiceSlots(frame, region, layout, 100)).toEqual([]);
+      vi.stubGlobal("CSS", { supports: (condition: string) => condition === "selector(:modal)" });
+      expect(placeVoiceSlots(frame, region, layout, 100)).toEqual([]);
+      modal = true;
+      expect(placeVoiceSlots(frame, region, layout, 100)).toEqual([
+        { target: "composer", rect: rail },
+      ]);
+      for (const node of [region, dialog]) {
+        setGeometry(node, 400, 200);
+        expect(placeVoiceSlots(frame, region, layout, 100)).toEqual([]);
+        setGeometry(node, 400, 300);
+      }
+      ancestor.style.transform = "matrix(1, 0.1, 0, 1, 0, 0)";
+      expect(placeVoiceSlots(frame, region, layout, 100)).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      modalSelector.mockRestore();
+      ancestor.remove();
     }
   });
   it("hides partial rails at visual viewport and ancestor clips", () => {
