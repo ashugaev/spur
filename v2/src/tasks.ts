@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { PROJECT_ID_PATTERN } from "./config.js";
 import { logSpurEvent } from "./event-log.js";
+import { TASK_ID_PATTERN } from "./task-id.js";
 import type {
   StoredStatusSet,
   Task,
@@ -91,7 +92,6 @@ const TASK_LIST_MAX_LIMIT = 100;
 const MAX_STATUSES = 50;
 const MAX_LINKS = 20;
 const MAX_DEPENDENCIES = 50;
-const TASK_ID_PATTERN = /^[1-9]\d{0,14}$/;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 // Checked at parse time, not module load: CLI tests mock ./config.js without this export.

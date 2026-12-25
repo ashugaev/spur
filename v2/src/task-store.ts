@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { TASK_ID_PATTERN } from "./task-id.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
@@ -106,9 +107,6 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 `;
 
-/** Canonical task id: positive decimal without leading zeros, the only shape the daemon accepts. */
-const CANONICAL_TASK_ID = /^[1-9]\d{0,14}$/;
-
 /**
  * v0 rows carried caller-chosen text ids. Keep canonical ids; give every other row the next free
  * number of its project, in rowid order, so one id shape holds for routes, dependencies and paging.
@@ -124,7 +122,7 @@ function renumberLegacyIds(db: DatabaseSync): void {
   for (const row of rows) {
     const project = text(row.projectId);
     const id = text(row.id);
-    if (CANONICAL_TASK_ID.test(id)) {
+    if (TASK_ID_PATTERN.test(id)) {
       highest.set(project, Math.max(highest.get(project) ?? 0, Number(id)));
     } else {
       legacy.push({ rowid: row.rowid, project });

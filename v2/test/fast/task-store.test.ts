@@ -246,6 +246,8 @@ function crash(directory: string, phase: "before" | "after"): void {
     new URL("../../src/task-store.ts", import.meta.url),
     join(directory, "task-store.mts"),
   );
+  // The store imports this import-free leaf as ./task-id.js; its body is plain JS.
+  copyFileSync(new URL("../../src/task-id.ts", import.meta.url), join(directory, "task-id.js"));
   const result = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "--input-type=module", "--eval", crashWriter, phase],
