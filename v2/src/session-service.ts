@@ -17666,6 +17666,9 @@ export class SessionService {
           closeoutTakenFrom = takenFrom;
         },
         request.taskId,
+        () => {
+          this.decodeAttachments(request.attachments);
+        },
       );
       ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
@@ -19195,6 +19198,7 @@ export class SessionService {
         request.taskId,
         () => {
           if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
+          this.decodeAttachments(request.attachments);
           const { backlogUrl } = request;
           if (backlogUrl !== undefined) {
             const trackerUrl = URL.parse(backlogUrl)?.href;
@@ -24247,19 +24251,17 @@ export class SessionService {
     };
   }
 
-  private storeAttachments(
-    sessionId: string,
+  // Pure input check: spawn runs it before binding a task, storeAttachments reuses it.
+  private decodeAttachments(
     attachments: SendMessageAttachment[] | undefined,
-    defer?: (persist: PersistStagedAttachments) => void,
-  ): StoredImageAttachment[] {
+  ): Array<{ name: string; buf: Buffer }> {
     if (!attachments || attachments.length === 0) {
       return [];
     }
     if (attachments.length > MAX_ATTACHMENTS) {
       throw new Error(`Too many attachments (max ${MAX_ATTACHMENTS})`);
     }
-
-    const decoded = attachments.map((att) => {
+    return attachments.map((att) => {
       if (typeof att.name !== "string" || !NAME_RE.test(att.name)) {
         throw new Error(`Invalid attachment name: ${String(att.name)}`);
       }
@@ -24275,6 +24277,18 @@ export class SessionService {
       }
       return { name: att.name, buf };
     });
+  }
+
+  private storeAttachments(
+    sessionId: string,
+    attachments: SendMessageAttachment[] | undefined,
+    defer?: (persist: PersistStagedAttachments) => void,
+  ): StoredImageAttachment[] {
+    if (!attachments || attachments.length === 0) {
+      return [];
+    }
+
+    const decoded = this.decodeAttachments(attachments);
     const attachDir = sessionArtifactsDir(this.config.dataDir, sessionId);
     const planned = new Set<string>();
     const files = decoded.map(({ name, buf }, index) => {
