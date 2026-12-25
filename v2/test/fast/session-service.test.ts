@@ -91943,8 +91943,13 @@ describe("SessionService", () => {
       expect(
         logSpurEventMock.mock.calls
           .map(([, entry]) => entry)
-          .filter((entry) => entry.event === "source.telegram.topic_gc.managed_orphan"),
-      ).toEqual([expect.objectContaining({ sessionId: "api-1" })]);
+          .filter((entry) => entry.event === "source.telegram.topic_gc.managed_orphan_candidate"),
+      ).toEqual([
+        expect.objectContaining({
+          sessionId: "api-1",
+          message: expect.stringContaining("Telegram presence is unknown"),
+        }),
+      ]);
       service.dispose();
     });
 

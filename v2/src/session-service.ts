@@ -12005,11 +12005,11 @@ export class SessionService {
             telegramTopicIsDeleting(dataDir, topic.chatId, topic.messageThreadId)
           )
             continue;
-          this.logEvent("source.telegram.topic_gc.managed_orphan", {
+          this.logEvent("source.telegram.topic_gc.managed_orphan_candidate", {
             level: "info",
             sessionId: topic.sessionId,
             message:
-              "Verified managed Telegram topic has no retained binding; cleanup is report-only",
+              "Spur created this topic and found no retained binding; Telegram presence is unknown",
             details: { chatId: topic.chatId, messageThreadId: topic.messageThreadId },
           });
         }
