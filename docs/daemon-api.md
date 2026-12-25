@@ -47,6 +47,18 @@
 - `POST /projects/:id/preflight-batches`
 - `POST /projects/:id/preflight` — same `409` as `POST /sessions/background` when `preflightBatchId` is already claimed.
 
+## Task routes
+
+Project is a configured project id; unknown or prototype name: `404 project_not_found`. Error bodies `{code, error, ...}`: `400 invalid_task|invalid_status|invalid_statuses|statuses_in_use|unknown_dependency|dependency_cycle|no_changes_requested|missing_project`, `404 task_not_found`, `409 revision_conflict` (`revision` = current), `503 task_store_busy` (retry). `v2/src/tasks.ts`.
+
+- `GET /tasks` — query `project` (required), `limit` (1..100, default 50), `cursor` (`nextCursor` of the previous page); `{tasks, nextCursor?}` newest first.
+- `POST /tasks` — body `project`, `title`, optional `description`, `priority`, `links`, `assignedAgent`, `dependsOn`, `paused`; `201 {task}` in the project's initial status.
+- `GET /tasks/:project/statuses` — effective set: custom if stored, else default `backlog`, `todo`, `in_progress`, `review`, `done`.
+- `POST /tasks/:project/statuses` — body `expectedRevision` (0 = none yet), `statuses`, `initialStatus`, `finalStatuses`; replaces the set.
+- `GET /tasks/:project/:taskId`
+- `PATCH /tasks/:project/:taskId` — body `expectedRevision` plus editable fields; status excluded.
+- `POST /tasks/:project/:taskId/status` — body `expectedRevision`, `status`.
+
 ## Session routes
 
 - `GET /sessions` — default `view=full` or `view=dashboard` array; `includeCompleted=1|true` adds completed; repeated `link=<label[=URL]>` uses AND (`label`: any URL, `URL`: normalized; invalid: 400); optional `rateLimitResetAt` ISO UTC; full-list `lastActivityAt` never moves backward within one daemon run; stopped and terminal runtime fields can lag an attention sweep; sidecar URLs require a ready endpoint; `sidecars[].ports[].listening` is true, false, or null; lifecycle instance header and row receipts; moving rows carry their last build and receipt — `v2/src/server.ts`, `v2/src/session-lifecycle.ts`.
