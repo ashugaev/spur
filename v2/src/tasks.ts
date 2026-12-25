@@ -87,6 +87,8 @@ export const DEFAULT_TASK_STATUSES: TaskStatusSetInput = {
   finalStatuses: ["done"],
 };
 
+export const TASK_TITLE_MAX = 200;
+export const TASK_DESCRIPTION_MAX = 20_000;
 const TASK_LIST_DEFAULT_LIMIT = 50;
 const TASK_LIST_MAX_LIMIT = 100;
 const MAX_STATUSES = 50;
@@ -116,8 +118,8 @@ const linkSchema = z.union([
   z.object({ kind: z.literal("branch"), name: z.string().min(1).max(255).regex(/^\S+$/) }).strict(),
 ]);
 const fieldShape = {
-  title: z.string().trim().min(1).max(200),
-  description: z.string().max(20_000),
+  title: z.string().trim().min(1).max(TASK_TITLE_MAX),
+  description: z.string().max(TASK_DESCRIPTION_MAX),
   priority: z.enum(["low", "normal", "high", "urgent"]),
   links: z.array(linkSchema).max(MAX_LINKS),
   assignedAgent: idSchema.nullable(),
@@ -323,6 +325,56 @@ interface Outcome<T> {
   event?: TaskEvent;
 }
 
+export function effectiveStatusSet(tx: TaskTransaction, project: string): TaskStatusSetInput {
+  return tx.getStatusSet(project) ?? DEFAULT_TASK_STATUSES;
+}
+
+export function taskNotFoundError(project: string, taskId: string): TaskError {
+  return new TaskError({
+    code: "task_not_found",
+    project,
+    taskId,
+    error: `Task ${taskId} not found in project "${project}"`,
+  });
+}
+
+export function logTaskCreated(
+  dataDir: string,
+  project: string,
+  task: { id: string; status: string },
+): void {
+  logSpurEvent(dataDir, {
+    event: "task.created",
+    level: "info",
+    projectId: project,
+    details: { taskId: task.id, revision: 1, status: task.status },
+  });
+}
+
+/** Opens the store, runs fn in one transaction, closes. Busy maps to TaskError task_store_busy. */
+export function runTaskTransaction<T>(
+  storeModule: Pick<typeof import("./task-store.js"), "TaskStore" | "TaskStoreBusyError">,
+  dataDir: string,
+  fn: (tx: TaskTransaction) => T,
+): T {
+  try {
+    const store = new storeModule.TaskStore(dataDir);
+    try {
+      return store.transaction(fn);
+    } finally {
+      store.close();
+    }
+  } catch (error) {
+    if (error instanceof storeModule.TaskStoreBusyError) {
+      throw new TaskError({
+        code: "task_store_busy",
+        error: "Task store is locked; retry",
+      });
+    }
+    throw error;
+  }
+}
+
 /** Owns task semantics. Persistence stays in task-store.ts; routes stay in server.ts. */
 export class TaskService {
   private readonly deps: TaskServiceDeps;
@@ -349,7 +401,7 @@ export class TaskService {
         ...(beforeId !== undefined ? { beforeId } : {}),
       });
       const page = rows.slice(0, limit);
-      const set = this.effectiveSet(tx, project);
+      const set = effectiveStatusSet(tx, project);
       const last = page.at(-1);
       return {
         tasks: page.map((task) => taskView(task, set)),
@@ -362,9 +414,9 @@ export class TaskService {
     this.assertProject(project);
     const found = await this.read<{ task: TaskView } | null>(null, (tx) => {
       const task = tx.get(project, taskId);
-      return task ? { task: taskView(task, this.effectiveSet(tx, project)) } : null;
+      return task ? { task: taskView(task, effectiveStatusSet(tx, project)) } : null;
     });
-    if (!found) throw this.taskNotFound(project, taskId);
+    if (!found) throw taskNotFoundError(project, taskId);
     return found;
   }
 
@@ -374,8 +426,8 @@ export class TaskService {
     this.assertProject(project);
     const fields = definedFields(request);
     const now = new Date().toISOString();
-    const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
-      const set = this.effectiveSet(tx, project);
+    const result = await this.write((tx): { task: TaskView } => {
+      const set = effectiveStatusSet(tx, project);
       const dependsOn = fields.dependsOn ?? [];
       this.assertDependenciesExist(tx, project, dependsOn);
       const task = tx.create(
@@ -393,15 +445,10 @@ export class TaskService {
         },
         now,
       );
-      return {
-        result: { task: taskView(task, set) },
-        event: {
-          event: "task.created",
-          details: { taskId: task.id, revision: 1, status: task.status },
-        },
-      };
+      return { task: taskView(task, set) };
     });
-    return this.finish(project, outcome);
+    logTaskCreated(this.deps.getDataDir(), project, result.task);
+    return result;
   }
 
   async update(project: string, taskId: string, body: unknown): Promise<{ task: TaskView }> {
@@ -416,7 +463,7 @@ export class TaskService {
     }
     const now = new Date().toISOString();
     const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
-      const set = this.effectiveSet(tx, project);
+      const set = effectiveStatusSet(tx, project);
       const current = this.requireTask(tx, project, taskId);
       this.assertRevision(current, request.expectedRevision);
       if (fields.dependsOn) this.assertDependencies(tx, project, taskId, fields.dependsOn);
@@ -442,7 +489,7 @@ export class TaskService {
     const request = parseBody(statusChangeSchema, body, "invalid_task");
     const now = new Date().toISOString();
     const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
-      const set = this.effectiveSet(tx, project);
+      const set = effectiveStatusSet(tx, project);
       const current = this.requireTask(tx, project, taskId);
       const allowed = set.statuses.map((status) => status.id);
       if (!allowed.includes(request.status)) {
@@ -538,23 +585,10 @@ export class TaskService {
     }
   }
 
-  private taskNotFound(project: string, taskId: string): TaskError {
-    return new TaskError({
-      code: "task_not_found",
-      project,
-      taskId,
-      error: `Task ${taskId} not found in project "${project}"`,
-    });
-  }
-
   private requireTask(tx: TaskTransaction, project: string, taskId: string): Task {
     const task = tx.get(project, taskId);
-    if (!task) throw this.taskNotFound(project, taskId);
+    if (!task) throw taskNotFoundError(project, taskId);
     return task;
-  }
-
-  private effectiveSet(tx: TaskTransaction, project: string): TaskStatusSetInput {
-    return tx.getStatusSet(project) ?? DEFAULT_TASK_STATUSES;
   }
 
   private revisionConflict(revision: number, error: string): TaskError {
@@ -646,23 +680,8 @@ export class TaskService {
     fn: (tx: TaskTransaction) => T,
   ): Promise<T> {
     const dataDir = this.deps.getDataDir();
-    const { TaskStore, TaskStoreBusyError } = await import("./task-store.js");
-    if (!create && !TaskStore.exists(dataDir)) return empty as T;
-    try {
-      const store = new TaskStore(dataDir);
-      try {
-        return store.transaction(fn);
-      } finally {
-        store.close();
-      }
-    } catch (error) {
-      if (error instanceof TaskStoreBusyError) {
-        throw new TaskError({
-          code: "task_store_busy",
-          error: "Task store is locked; retry",
-        });
-      }
-      throw error;
-    }
+    const storeModule = await import("./task-store.js");
+    if (!create && !storeModule.TaskStore.exists(dataDir)) return empty as T;
+    return runTaskTransaction(storeModule, dataDir, fn);
   }
 }

@@ -7,6 +7,7 @@ import {
   DEFAULT_TASK_STATUSES,
   TaskError,
   TaskService,
+  runTaskTransaction,
   type TaskErrorPayload,
   type TaskView,
 } from "../../src/tasks.js";
@@ -551,4 +552,50 @@ it("serves migrated caller-chosen v0 ids: paging, lookup, dependencies, other pr
   const created = await service.create({ project: "web", title: "next", dependsOn: ["1"] });
   expect(created.task).toMatchObject({ id: "2", dependsOn: ["1"] });
   await service.update("api", "4", { expectedRevision: 1, dependsOn: ["1", "2"] });
+});
+
+it("runTaskTransaction maps a locked store to task_store_busy and closes after success and throw", async () => {
+  const dataDir = await createTempDir("spur-tasks-");
+  const storeModule = await import("../../src/task-store.js");
+  const created = runTaskTransaction(storeModule, dataDir, (tx) =>
+    tx.create(
+      "api",
+      {
+        title: "t",
+        description: "",
+        status: "backlog",
+        priority: "normal",
+        source: { kind: "manual" },
+        links: [],
+        assignedAgent: null,
+        dependsOn: [],
+        paused: false,
+      },
+      new Date().toISOString(),
+    ),
+  );
+  expect(created.id).toBe("1");
+  expect(() =>
+    runTaskTransaction(storeModule, dataDir, () => {
+      throw new Error("boom");
+    }),
+  ).toThrow("boom");
+
+  const holder = new DatabaseSync(join(dataDir, "tasks.sqlite"));
+  onTestFinished(() => holder.close());
+  holder.exec("BEGIN IMMEDIATE");
+  let busy: unknown;
+  try {
+    runTaskTransaction(storeModule, dataDir, () => undefined);
+  } catch (error) {
+    busy = error;
+  }
+  expect(busy).toBeInstanceOf(TaskError);
+  expect((busy as TaskError).statusCode).toBe(503);
+  expect((busy as TaskError).payload.code).toBe("task_store_busy");
+  holder.exec("ROLLBACK");
+
+  // Closed after success and after throw: a raw writer takes the lock at once.
+  holder.exec("BEGIN IMMEDIATE");
+  holder.exec("ROLLBACK");
 });

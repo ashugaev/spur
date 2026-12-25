@@ -292,7 +292,7 @@ it("recovers a committed update from WAL after the writer dies", async () => {
   });
 });
 
-it("migrates a v0 file: rows get defaults, backlog status and user_version 1", async () => {
+it("migrates a v0 file: rows get defaults, backlog status and the current user_version", async () => {
   const directory = await createTempDir("spur-task-store-");
   const legacy = legacyFile(directory);
   expect(userVersion(legacy)).toBe(0);
@@ -319,7 +319,7 @@ it("migrates a v0 file: rows get defaults, backlog status and user_version 1", a
 
   const raw = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => raw.close());
-  expect(userVersion(raw)).toBe(1);
+  expect(userVersion(raw)).toBe(2);
   const reopened = openStore(directory);
   expect(read(reopened, "A", "1")).toEqual(task);
 });
@@ -378,9 +378,33 @@ it("refuses a schema newer than this Spur", async () => {
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   const raw = new DatabaseSync(join(directory, dbFile));
-  raw.exec("PRAGMA user_version = 2");
+  raw.exec("PRAGMA user_version = 3");
   raw.close();
-  expect(() => new TaskStore(directory)).toThrow("Task store schema 2 is newer than this Spur");
+  expect(() => new TaskStore(directory)).toThrow("Task store schema 3 is newer than this Spur");
+});
+
+it("migrates a user_version 1 file to 2 with task_bindings keyed per project", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  seedAndClose(directory);
+  const raw = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => raw.close());
+  raw.exec("DROP TABLE task_bindings; PRAGMA user_version = 1");
+
+  const store = openStore(directory);
+  expect(userVersion(raw)).toBe(2);
+  const insert =
+    "INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)";
+  store.transaction((tx) => {
+    tx.db.prepare(insert).run("A", "desk:x", "1", NOW);
+    tx.db.prepare(insert).run("B", "desk:x", "1", NOW);
+    expect(() => tx.db.prepare(insert).run("A", "desk:x", "2", NOW)).toThrow(/UNIQUE|PRIMARY/);
+  });
+  expect(read(store, "A", "1")).toEqual(seed);
+  const reopened = openStore(directory);
+  expect(
+    reopened.transaction((tx) => tx.db.prepare("SELECT COUNT(*) AS n FROM task_bindings").get()?.n),
+  ).toBe(2);
+  expect(userVersion(raw)).toBe(2);
 });
 
 it("lets a second migrator re-read user_version after the lock and skip", async () => {
@@ -410,8 +434,11 @@ it("lets a second migrator re-read user_version after the lock and skip", async 
   expect(userVersion(second)).toBe(0);
   expect(() => migrateTaskDb(racing)).not.toThrow();
   expect(interleaved).toBe(true);
-  expect(userVersion(second)).toBe(1);
+  expect(userVersion(second)).toBe(2);
   expect(second.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(14);
+  expect(
+    second.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'task_bindings'").get()?.n,
+  ).toBe(1);
 });
 
 it("rolls back task and caller rows together on a throw, commits both otherwise", async () => {
