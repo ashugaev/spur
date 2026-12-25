@@ -94,7 +94,11 @@ const MAX_DEPENDENCIES = 50;
 const TASK_ID_PATTERN = /^[1-9]\d{0,14}$/;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
-const idSchema = z.string().regex(PROJECT_ID_PATTERN).max(64);
+// Checked at parse time, not module load: CLI tests mock ./config.js without this export.
+const idSchema = z
+  .string()
+  .max(64)
+  .refine((value) => PROJECT_ID_PATTERN.test(value), "must match ^[a-zA-Z0-9_-]+$");
 const taskIdSchema = z.string().regex(TASK_ID_PATTERN);
 const absoluteHttpUrl = z
   .string()
