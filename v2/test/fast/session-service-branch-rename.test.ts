@@ -52,7 +52,7 @@ function sessionView(record: SessionRecord): SessionView {
     status: record.status,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
-    state: "idle",
+    state: "waiting",
     lifecycle: { instanceId: "fixture", revision: 0, operation: null },
     runtimeAlive: false,
     workspaceExists: true,
