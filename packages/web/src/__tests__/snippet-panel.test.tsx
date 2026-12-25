@@ -185,7 +185,7 @@ afterEach(() => {
 });
 
 describe("projected per-input voice", () => {
-  function geometry(frame: HTMLIFrameElement) {
+  function geometry(frame: HTMLIFrameElement, height = 300) {
     const region = frame.parentElement!;
     const rect = {
       x: 0,
@@ -193,18 +193,18 @@ describe("projected per-input voice", () => {
       left: 0,
       top: 0,
       right: 400,
-      bottom: 300,
+      bottom: height,
       width: 400,
-      height: 300,
+      height,
       toJSON() {},
     };
     for (const node of [frame, region]) {
       node.getBoundingClientRect = () => rect;
       Object.defineProperties(node, {
         offsetWidth: { configurable: true, value: 400 },
-        offsetHeight: { configurable: true, value: 300 },
+        offsetHeight: { configurable: true, value: height },
         clientWidth: { configurable: true, value: 400 },
-        clientHeight: { configurable: true, value: 300 },
+        clientHeight: { configurable: true, value: height },
       });
     }
   }
@@ -217,7 +217,7 @@ describe("projected per-input voice", () => {
       rect: { x: 20 + index * 200, y: 100, width: 32, height: 108 },
     })),
   });
-  it("starts the unfocused second input, freezes its take through focus and rejects late insertion after placement loss", async () => {
+  it("keeps a pending mic claim through a stale resize and rejects late insertion after target loss", async () => {
     const s = setup();
     s.props.bridge = { ...s.props.bridge, now: () => Date.now() };
     const cancel = vi.fn();
@@ -242,12 +242,30 @@ describe("projected per-input voice", () => {
     const buttons = screen.getAllByRole("button", { name: "Start voice recording", exact: true });
     expect(buttons).toHaveLength(2);
     expect(frame.parentElement?.querySelectorAll("[data-voice-target]")).toHaveLength(2);
+    geometry(frame, 320);
+    fireEvent.click(buttons[1]!);
+    expect(toggle).not.toHaveBeenCalled();
+
+    geometry(frame);
     fireEvent.click(buttons[1]!);
     expect(toggle).toHaveBeenCalledOnce();
+    expect(port.toFrame).toContainEqual({
+      type: "chat-voice-state",
+      target: "two",
+      starting: true,
+      unavailable: false,
+      error: null,
+    });
     act(() => port.emit({ type: "chat-focus", target: "one" }));
     expect(
       screen.getAllByRole("button", { name: "Start voice recording", exact: true })[0],
     ).toBeDisabled();
+
+    geometry(frame, 320);
+    act(() => port.emit(snapshot(1)));
+    expect(frame.parentElement?.querySelectorAll("[data-voice-target]")).toHaveLength(0);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
     const callback = vi.mocked(useVoiceInput).mock.calls.at(-1)?.[0].onTranscribed;
     act(() => callback?.("second target"));
     expect(port.toFrame).toContainEqual({
@@ -257,7 +275,7 @@ describe("projected per-input voice", () => {
     });
     act(() =>
       port.emit({
-        ...snapshot(1),
+        ...snapshot(2),
         slots: [{ target: "one", rect: { x: 20, y: 100, width: 32, height: 108 } }],
       }),
     );

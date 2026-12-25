@@ -177,14 +177,14 @@ function telegramMessageFilePath(dataDir: string, projectId: string, sourceId: s
   return join(dataDir, "source-state", "telegram", projectId, "messages", `${sourceId}.json`);
 }
 
-function telegramReplyTargetFilePath(dataDir: string, sessionId: string): string {
-  return join(
-    dataDir,
-    "source-state",
-    "telegram",
-    "reply-targets",
-    `${encodeURIComponent(sessionId)}.json`,
-  );
+function telegramReplyTargetDir(dataDir: string, legacy = false): string {
+  return legacy
+    ? join(dataDir, "source-state", "telegram", "reply-targets")
+    : join(dataDir, "source-state", "telegram-reply-targets");
+}
+
+function telegramReplyTargetFilePath(dataDir: string, sessionId: string, legacy = false): string {
+  return join(telegramReplyTargetDir(dataDir, legacy), `${encodeURIComponent(sessionId)}.json`);
 }
 
 function telegramAllocationFilePath(dataDir: string, sessionId: string): string {
@@ -1069,15 +1069,33 @@ function isWorkItemLifecycleState(value: unknown): value is WorkItemLifecycleSta
   return value === "pending" || value === "running" || value === "failed" || value === "completed";
 }
 
-function readPendingSendBatchesFile(path: string): Map<string, PersistedPendingBatch> {
+function readPendingSendBatchesFile(
+  path: string,
+  strict = false,
+): Map<string, PersistedPendingBatch> {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    if (!isRecord(parsed)) return new Map();
-    const records = parsed["records"];
-    if (!Array.isArray(records)) return new Map();
+    const records = isRecord(parsed) ? parsed["records"] : undefined;
+    if (!Array.isArray(records)) {
+      if (strict) throw new Error("Invalid pending send batches");
+      return new Map();
+    }
     const result = new Map<string, PersistedPendingBatch>();
     for (const record of records) {
-      if (!isPersistedPendingBatch(record)) continue;
+      if (!isPersistedPendingBatch(record)) {
+        if (strict) throw new Error("Invalid pending send batch");
+        continue;
+      }
+      if (strict && result.has(record.queueKey)) {
+        throw new Error("Duplicate pending send batch key");
+      }
+      if (
+        strict &&
+        record.batch.kind === "telegram" &&
+        (typeof record.batch.sessionId !== "string" || !record.batch.sessionId.trim())
+      ) {
+        throw new Error("Pending Telegram input has no session owner");
+      }
       if (record.admissionCapRetryAt !== undefined && record.admissionCapDenials === undefined) {
         record.admissionCapDenials = 1;
       }
@@ -1085,6 +1103,8 @@ function readPendingSendBatchesFile(path: string): Map<string, PersistedPendingB
     }
     return result;
   } catch {
+    if (strict)
+      throw new Error("Unreadable pending send state; repair it before reconciling topics");
     return new Map();
   }
 }
@@ -1213,9 +1233,34 @@ function normalizePipelineState(pipeline: SessionPipelineState): SessionPipeline
 function normalizeQueuedMessagesState(
   queuedMessages: SessionQueuedMessagesState,
 ): SessionQueuedMessagesState {
+  const cold = queuedMessages.coldInput;
   return {
     messages: queuedMessages.messages,
     awaitingPrompt: queuedMessages.awaitingPrompt,
+    ...(cold &&
+    typeof cold.agentSessionId === "string" &&
+    Array.isArray(cold.messages) &&
+    cold.messages.every((message) => typeof message === "string")
+      ? {
+          coldInput: {
+            agentSessionId: cold.agentSessionId,
+            messages: cold.messages,
+            ...(cold.restoreAttempted === true ? { restoreAttempted: true as const } : {}),
+            ...(cold.attempt &&
+            typeof cold.attempt.message === "string" &&
+            typeof cold.attempt.typedAt === "string"
+              ? {
+                  attempt: {
+                    ...normalizeQueuedMessageTyped(cold.attempt),
+                    ...(typeof cold.attempt.queueMessage === "string"
+                      ? { queueMessage: cold.attempt.queueMessage }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1268,8 +1313,7 @@ function normalizeFinalQuestionAnswers(value: unknown): SessionRecord["finalQues
   }));
 }
 
-// A malformed ackBaseline drops alone: the marker then re-queues on restart,
-// the same as an unconfirmed ack.
+// Drop a malformed baseline while retaining the typed marker and its queue scope.
 function normalizeQueuedMessageTyped(
   typed: NonNullable<SessionRecord["queuedMessageTyped"]>,
 ): NonNullable<SessionRecord["queuedMessageTyped"]> {
@@ -1651,6 +1695,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "bareSpawnMessage",
       "preflightBatchId",
       "slots",
+      "backlogUrl",
       "selfDestruct",
       "bootstrap",
       "authAccountId",
@@ -1673,6 +1718,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "reuseWorkspaceSessionId",
     "preflightBatchId",
     "claudeAccountId",
+    "backlogUrl",
   ]) {
     durableCheck(request[key] === undefined || durableString(request[key]), `request ${key}`);
   }
@@ -2316,7 +2362,7 @@ function listSessionDirJsonNames(dir: string): readonly string[] {
   return names;
 }
 
-export function listSessions(dataDir: string): SessionRecord[] {
+export function listSessions(dataDir: string, projects: readonly string[] = []): SessionRecord[] {
   const rootDir = join(dataDir, "sessions");
   if (!existsSync(rootDir)) {
     pruneStaleSessionFileCacheEntries(rootDir, new Set());
@@ -2329,6 +2375,7 @@ export function listSessions(dataDir: string): SessionRecord[] {
   const visitedDirs = new Set<string>();
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    if (projects.length && !projects.includes(entry.name)) continue;
     const projectDir = join(rootDir, entry.name);
     visitedDirs.add(projectDir);
     for (const fileName of listSessionDirJsonNames(projectDir)) {
@@ -2341,9 +2388,11 @@ export function listSessions(dataDir: string): SessionRecord[] {
     }
   }
 
-  pruneStaleSessionFileCacheEntries(rootDir, visited);
-  pruneInvalidSessionLogEntries(rootDir, visited);
-  pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  if (!projects.length) {
+    pruneStaleSessionFileCacheEntries(rootDir, visited);
+    pruneInvalidSessionLogEntries(rootDir, visited);
+    pruneStaleSessionDirListingEntries(rootDir, visitedDirs);
+  }
 
   sessions.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   return sessions;
@@ -3175,9 +3224,12 @@ export function deleteWorkItemLifecycle(
   writeWorkItemLifecycles(dataDir, projectId, sourceId, records);
 }
 
-export function readPendingSendBatches(dataDir: string): Map<string, PersistedPendingBatch> {
+export function readPendingSendBatches(
+  dataDir: string,
+  options?: { strict?: true },
+): Map<string, PersistedPendingBatch> {
   const path = pendingSendBatchesFilePath(dataDir);
-  return existsSync(path) ? readPendingSendBatchesFile(path) : new Map();
+  return existsSync(path) ? readPendingSendBatchesFile(path, options?.strict) : new Map();
 }
 
 export function readPendingSpawnWork(dataDir: string): Map<string, PersistedSpawnWork> {
@@ -3295,9 +3347,9 @@ export function deletePendingSpawnWork(dataDir: string, workId: string, revision
 export function hasPendingTelegramSend(
   dataDir: string,
   sessionId: string,
-  options: { unclaimedOnly?: true } = {},
+  options: { unclaimedOnly?: true; strict?: true } = {},
 ): boolean {
-  for (const record of readPendingSendBatches(dataDir).values()) {
+  for (const record of readPendingSendBatches(dataDir, options).values()) {
     if (record.batch.kind !== "telegram" || record.batch.sessionId !== sessionId) continue;
     if (options.unclaimedOnly && record.claim) continue;
     return true;
@@ -3773,10 +3825,21 @@ export function readTelegramReplyTarget(
   sessionId: string,
 ): TelegramReplyTarget | null {
   const path = telegramReplyTargetFilePath(dataDir, sessionId);
+  return readTelegramReplyTargetFile(
+    existsSync(path) ? path : telegramReplyTargetFilePath(dataDir, sessionId, true),
+    sessionId,
+  );
+}
+
+function readTelegramReplyTargetFile(path: string, sessionId: string): TelegramReplyTarget | null {
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
-    return isTelegramReplyTarget(parsed) ? parsed : null;
+    return isTelegramReplyTarget(parsed) &&
+      !Object.hasOwn(parsed, "bindings") &&
+      parsed.sessionId === sessionId
+      ? parsed
+      : null;
   } catch {
     return null;
   }
@@ -3800,21 +3863,131 @@ export function listTelegramTopicSessionIds(
       }
     }
   }
-  for (const targetDir of [
-    join(dataDir, "source-state", "telegram", "reply-targets"),
-    join(dataDir, "source-state", "telegram-topic-allocations"),
-  ]) {
+  for (const [targetDir, legacy] of [
+    [telegramReplyTargetDir(dataDir), false],
+    [telegramReplyTargetDir(dataDir, true), true],
+    [dirname(telegramAllocationFilePath(dataDir, "")), false],
+  ] as const) {
     if (!existsSync(targetDir)) continue;
     for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {
-        ids.add(decodeURIComponent(entry.name.slice(0, -".json".length)));
+        const id = decodeURIComponent(entry.name.slice(0, -".json".length));
+        if (!legacy || readTelegramReplyTargetFile(join(targetDir, entry.name), id)) ids.add(id);
       } catch {
         continue;
       }
     }
   }
   return ids;
+}
+
+export type ManagedTelegramTopic = Pick<
+  TelegramReplyTarget,
+  "projectId" | "sourceId" | "sessionId" | "chatId"
+> & { messageThreadId: number };
+
+function managedTelegramTopicDir(dataDir: string): string {
+  return join(dataDir, "source-state", "telegram-managed-topics");
+}
+
+export function recordManagedTelegramTopic(dataDir: string, topic: ManagedTelegramTopic): void {
+  const key = telegramBindingKey(topic.chatId, topic.messageThreadId);
+  writePrivateJsonFile(join(managedTelegramTopicDir(dataDir), `${key}.json`), topic);
+}
+
+export function forgetManagedTelegramTopic(
+  dataDir: string,
+  chatId: number,
+  threadId: number,
+): void {
+  rmSync(join(managedTelegramTopicDir(dataDir), `${telegramBindingKey(chatId, threadId)}.json`), {
+    force: true,
+  });
+}
+
+export function readTelegramTopicOwners(dataDir: string): Map<string, Set<string>> {
+  const bindingRoot = join(dataDir, "source-state", "telegram");
+  const topics = new Map<string, Set<string>>();
+  if (!existsSync(bindingRoot)) return topics;
+  for (const project of readdirSync(bindingRoot, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue;
+    const projectDir = join(bindingRoot, project.name);
+    for (const source of readdirSync(projectDir, { withFileTypes: true })) {
+      if (!source.isFile() || !source.name.endsWith(".json")) continue;
+      const invalidState = () =>
+        new Error(
+          `Invalid Telegram binding state in ${project.name}/${source.name}; repair it before reconciling topics`,
+        );
+      let state: unknown;
+      try {
+        state = readTelegramStateFile(join(projectDir, source.name));
+      } catch {
+        throw invalidState();
+      }
+      if (!isRecord(state)) throw invalidState();
+      if (
+        !Object.hasOwn(state, "bindings") &&
+        project.name === "reply-targets" &&
+        isTelegramReplyTarget(state) &&
+        source.name === `${encodeURIComponent(state.sessionId)}.json`
+      )
+        continue;
+      const bindings = state["bindings"];
+      if (!Array.isArray(bindings) || !bindings.every(isTelegramBinding)) {
+        throw invalidState();
+      }
+      for (const binding of bindings) {
+        if (binding.chatId >= 0 || (binding.messageThreadId ?? 0) <= 1) continue;
+        const key = telegramBindingKey(binding.chatId, binding.messageThreadId);
+        const owners = topics.get(key) ?? new Set<string>();
+        owners.add(binding.sessionId);
+        topics.set(key, owners);
+      }
+    }
+  }
+  return topics;
+}
+
+export function listUnboundManagedTelegramTopics(dataDir: string): ManagedTelegramTopic[] {
+  const dir = managedTelegramTopicDir(dataDir);
+  if (!existsSync(dir)) return [];
+  const bound = readTelegramTopicOwners(dataDir);
+  const candidates: ManagedTelegramTopic[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(join(dir, entry.name), "utf8"));
+    } catch {
+      throw new Error("Unreadable managed Telegram topic receipt");
+    }
+    if (
+      !isRecord(raw) ||
+      !isTelegramBinding(raw) ||
+      typeof raw["projectId"] !== "string" ||
+      typeof raw["sourceId"] !== "string" ||
+      raw.chatId >= 0 ||
+      raw.messageThreadId === undefined ||
+      raw.messageThreadId <= 1
+    ) {
+      throw new Error(
+        "Invalid managed Telegram topic receipt; repair it before reconciling topics",
+      );
+    }
+    const key = telegramBindingKey(raw.chatId, raw.messageThreadId);
+    if (entry.name !== `${key}.json`)
+      throw new Error("Managed Telegram topic receipt key mismatch");
+    if (!bound.has(key))
+      candidates.push({
+        projectId: raw["projectId"],
+        sourceId: raw["sourceId"],
+        sessionId: raw.sessionId,
+        chatId: raw.chatId,
+        messageThreadId: raw.messageThreadId,
+      });
+  }
+  return candidates;
 }
 
 function telegramTopicGcClockPath(dataDir: string): string {
@@ -3875,10 +4048,17 @@ export function writeTelegramReplyTarget(
     ...target,
     updatedAt: new Date().toISOString(),
   });
+  deleteLegacyTelegramReplyTarget(dataDir, target.sessionId);
 }
 
 export function deleteTelegramReplyTarget(dataDir: string, sessionId: string): void {
+  deleteLegacyTelegramReplyTarget(dataDir, sessionId);
   rmSync(telegramReplyTargetFilePath(dataDir, sessionId), { force: true });
+}
+
+function deleteLegacyTelegramReplyTarget(dataDir: string, sessionId: string): void {
+  const path = telegramReplyTargetFilePath(dataDir, sessionId, true);
+  if (readTelegramReplyTargetFile(path, sessionId)) rmSync(path, { force: true });
 }
 
 export function retireTelegramLegacyState(

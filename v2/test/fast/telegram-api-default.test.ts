@@ -1719,6 +1719,48 @@ describe("global Telegram default real service/store/API", () => {
     );
   });
 
+  it("reports a lazily created unbound topic without deleting it or a stopped topic", async () => {
+    const f = await fixture();
+    for (const sessionId of ["shp-1", "dst-1"]) {
+      expect((await f.api(sessionId, "source-reply", { message: "prepare topic" })).status).toBe(
+        200,
+      );
+    }
+    const target = required(readTelegramReplyTarget(f.dataDir, "shp-1"));
+    const stoppedTarget = required(readTelegramReplyTarget(f.dataDir, "dst-1"));
+    const key = `${target.chatId}:${target.messageThreadId}`;
+    writeSession(f.dataDir, { ...required(readSession(f.dataDir, "shp-1")), status: "completed" });
+    writeSession(f.dataDir, { ...required(readSession(f.dataDir, "dst-1")), status: "stopped" });
+    writeTelegramBindings(f.dataDir, target.projectId, target.sourceId, [], {
+      preserveExisting: true,
+      removeKeys: [key],
+    });
+    await f.restart();
+    const callsBeforeSweep = f.calls.length;
+    writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+    await (
+      f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+    ).runTelegramTopicGcSweep();
+    expect(f.calls).toHaveLength(callsBeforeSweep);
+    expect(
+      readEventLog(f.dataDir)
+        .filter(({ event }) => event === "source.telegram.topic_gc.managed_orphan_candidate")
+        .map(({ sessionId, details }) => ({ sessionId, details })),
+    ).toEqual([
+      {
+        sessionId: "shp-1",
+        details: { chatId: target.chatId, messageThreadId: target.messageThreadId },
+      },
+    ]);
+    expect(readTelegramReplyTarget(f.dataDir, "shp-1")).toEqual(target);
+    expect(readTelegramReplyTarget(f.dataDir, "dst-1")).toEqual(stoppedTarget);
+    expect(
+      readTelegramBindings(f.dataDir, stoppedTarget.projectId, stoppedTarget.sourceId).get(
+        `${stoppedTarget.chatId}:${stoppedTarget.messageThreadId}`,
+      )?.sessionId,
+    ).toBe("dst-1");
+  });
+
   it("concurrent reply and declared attention share one allocation", async () => {
     const f = await fixture();
     let release: (topic: number) => void = () => {

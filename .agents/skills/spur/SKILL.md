@@ -22,6 +22,7 @@ INTERFACES
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
   Manual-wake response fields: `docs/daemon-api.md`.
+  Cold composer admission, readiness, and queue removal safeguards: `docs/daemon-api.md#session-routes`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.
   Ask a human: `"$SPUR_STATUS_COMMAND" needs_input --revision <rev> --question "<text>" [--multi] [--option <label[=value]> [--option-desc <text>]]... [--image <path>]...`; put every open question in one request (repeat --question; flags bind to the preceding --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input. Add `--request-interface-approval <manifest-file>` for interface consent; policy prerequisite: docs/configuration.md. Web UI, `spur answer` or Telegram answers through one route, no source required; all answers arrive as one user message after the last. Contract: `docs/commands.md#todo-snapshot`.
   Closeout archive (`complete` only, never `kill`; one version per complete), `spur closeout show|get|list --link`: `docs/commands.md#todo-snapshot`.
@@ -30,7 +31,7 @@ INTERFACES
   Edit, pause or resume scheduled jobs through footer Cron or MCP; docs/configuration.md, docs/daemon-api.md.
   Spur ToDo: ledger starts empty unless a handoff moved open/held items in; the agent adds one item per step, before the step, and resolves it after. Empty or open/held work refuses an agent's own completion and self-destruct, an empty ledger its own handoff — `todo_ledger_empty`/`todo_open_work` (409); open/held work never refuses handoff, it moves to the successor; agent handoff of another session requires a stalled target (`403 handoff_target_not_stalled`); a human `complete`/`handoff` from the CLI or UI is never blocked. Contract: `docs/commands.md#todo-snapshot`.
   Work snapshots: `"$SPUR_SNAPSHOT_COMMAND" write --file <path|-> [--final]` stores full Markdown snapshot as next version; with `projects.<id>.snapshots.requireFinal`, agent complete/self-destruct need `--final` snapshot, self-handoff of a running source any snapshot, newer than last ToDo change — `work_snapshot_required` (409). Agent working over `projects.<id>.snapshots.freshnessMinutes` past latest snapshot gets snapshot request, ahead of ToDo reminders; `projects.<id>.snapshots.enabled: false` stops requests. Read any session's, archived too: `spur snapshot show|list|latest --link`; carries freshness, never wakes. Contract: `docs/commands.md#todo-snapshot`, `docs/snapshots.md`.
-  Telegram: instance default reaches unbound agents, including Shepherd; valid bindings retained. Default/migration: `docs/configuration.md#field-reference`; owned topics, automatic requests and handoff: `docs/configuration.md#telegram-binding`; observational identity/diagnostics: `docs/commands.md#source`; sends and uncertain outcomes: `docs/commands.md#source-reply`.
+  Telegram: bot DM for commands/spawn, agent communication in owned forum topics. Instance default reaches unbound agents, including Shepherd, on first reply or attention. Default: `docs/configuration.md#field-reference`. Binding, handoff and orphan reports: `docs/configuration.md#telegram-binding`. Diagnostics and sends: `docs/commands.md#source`.
   Native Telegram calls to sandbox Shepherd: docs/telegram-calls.md.
   Provider quota windows and session token totals: `spur usage`; docs/commands.md#usage.
   Manual rate-limit clear, human-only usage-limit override: docs/commands.md#usage, docs/commands.md#spawn; docs/daemon-api.md#session-routes.
@@ -60,8 +61,10 @@ DOCS
   Any path under `docs/` resolves as https://raw.githubusercontent.com/ashugaev/spur/main/<path>
   Commands, session tools/variables, list/feed links: docs/commands.md
   Cursor send correlation and retained acknowledgement baselines: docs/commands.md, docs/daemon-api.md.
-  Review feedback, recovery, package checks: docs/commands.md
-  Routes, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
+  Consent with queued sends and native prompts: docs/daemon-api.md#session-routes.
+  Review feedback, partial thread outcomes, accepted reply resolution, recovery, package checks: docs/commands.md
+  Routes, Shepherd reuse, session transitions/reset times, PR reviewer metadata, bounded conversation pages, pre-flight batches, lifecycle receipts, terminal restart, restore cancellation, idempotent spawn/handoff retries: docs/daemon-api.md
+  Scoped session summary pages, history revisions, unworked backlog and guarded Take: docs/daemon-api.md.
   Config, admission, trigger-spawn retry, reviewer App/consent, pane-child fallback, OpenCode heartbeat: docs/configuration.md; events: docs/configuration.md#events
   GitHub PR feedback attribution, ownership and custom markers: docs/configuration.md#field-reference
   Jira backlog linked-issue visibility: docs/configuration.md#field-reference

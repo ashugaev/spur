@@ -150,6 +150,7 @@ const readServiceInstanceMock: Mock = vi.fn();
 const writeServiceInstanceMock: Mock = vi.fn();
 const serviceRecords = new Map<string, ServiceInstanceRecord>();
 const captureTmuxPaneMock = vi.fn((): Promise<string | null> => Promise.resolve(""));
+const captureTmuxPaneWithCursorMock = vi.fn<typeof runtimeTmuxModule.captureTmuxPaneWithCursor>();
 const captureTmuxPaneOrEmptyMock = vi.fn(() => Promise.resolve(""));
 const createTmuxSessionMock: Mock = vi.fn();
 const createTmuxCommandSessionMock: Mock = vi.fn();
@@ -570,6 +571,9 @@ const readTelegramReplyTargetMock: Mock = vi.fn();
 const readArchivedSessionMock: Mock = vi.fn();
 const listTelegramTopicSessionIdsMock: Mock = vi.fn();
 const readTelegramTopicGcClockMock: Mock = vi.fn();
+const listUnboundManagedTelegramTopicsMock: Mock = vi.fn();
+const recordManagedTelegramTopicMock: Mock = vi.fn();
+const forgetManagedTelegramTopicMock: Mock = vi.fn();
 const writeTelegramTopicGcClockMock: Mock = vi.fn();
 const readTelegramTopicGcFailuresMock: Mock = vi.fn();
 const writeTelegramTopicGcFailuresMock: Mock = vi.fn();
@@ -941,6 +945,12 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readServiceInstance: readServiceInstanceMock,
     readSession: readSessionMock,
     readTelegramBindings: readTelegramBindingsMock,
+    readTelegramTopicOwners: (dataDir: string) => {
+      const bindings = readTelegramBindingsMock(dataDir) as ReturnType<
+        typeof actual.readTelegramBindings
+      >;
+      return new Map([...bindings].map(([key, binding]) => [key, new Set([binding.sessionId])]));
+    },
     readTelegramReplyTarget: readTelegramReplyTargetMock,
     readTelegramAllocation: actual.readTelegramAllocation,
     writeTelegramAllocation: actual.writeTelegramAllocation,
@@ -951,6 +961,9 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     finishTelegramAllocation: actual.finishTelegramAllocation,
     readArchivedSession: readArchivedSessionMock,
     listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
+    listUnboundManagedTelegramTopics: listUnboundManagedTelegramTopicsMock,
+    recordManagedTelegramTopic: recordManagedTelegramTopicMock,
+    forgetManagedTelegramTopic: forgetManagedTelegramTopicMock,
     readTelegramTopicGcClock: readTelegramTopicGcClockMock,
     writeTelegramTopicGcClock: writeTelegramTopicGcClockMock,
     readTelegramTopicGcFailures: readTelegramTopicGcFailuresMock,
@@ -1101,6 +1114,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
     TmuxProbeUnknownError: actual.TmuxProbeUnknownError,
     isHistoricalPsProbeDiagnostic: actual.isHistoricalPsProbeDiagnostic,
     captureTmuxPane: captureTmuxPaneMock,
+    captureTmuxPaneWithCursor: captureTmuxPaneWithCursorMock,
     captureTmuxPaneOrEmpty: captureTmuxPaneOrEmptyMock,
     createTmuxSession: createTmuxSessionMock,
     buildCommandSessionEnv: actual.buildCommandSessionEnv,
@@ -1596,6 +1610,7 @@ type SessionServiceInternals = {
   admissionReservations: Map<symbol, string>;
   foregroundSpawnReceipts: Map<symbol, unknown>;
   reopensInFlight: Map<string, unknown>;
+  launchesInFlight: Set<string>;
   deliveryRuns: Map<string, Promise<void>>;
   runDeliveryLoop(sessionId: string): Promise<void>;
   tokenBudgetActivationError(session: SessionRecord): string | undefined;
@@ -1938,6 +1953,9 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   readArchivedSessionMock.mockReset().mockReturnValue(null);
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
   readTelegramTopicGcClockMock.mockReset().mockReturnValue(null);
+  listUnboundManagedTelegramTopicsMock.mockReset().mockReturnValue([]);
+  recordManagedTelegramTopicMock.mockReset();
+  forgetManagedTelegramTopicMock.mockReset();
   writeTelegramTopicGcClockMock.mockReset();
   readTelegramTopicGcFailuresMock.mockReset().mockReturnValue({});
   writeTelegramTopicGcFailuresMock.mockReset();
@@ -2065,6 +2083,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
     .mockImplementation((id: string, name: string) => `${id}--${name}`);
   listTmuxSessionNamesMock.mockReset().mockResolvedValue(new Set());
   captureTmuxPaneMock.mockReset().mockResolvedValue("");
+  captureTmuxPaneWithCursorMock.mockReset().mockResolvedValue(null);
   captureTmuxPaneOrEmptyMock.mockReset().mockResolvedValue("");
   getTmuxSessionActivityMock.mockReset().mockResolvedValue(new Date("2026-03-18T10:04:30.000Z"));
   getTmuxPanePidMock.mockReset().mockResolvedValue(null);
@@ -2430,6 +2449,7 @@ export {
   writeServiceInstanceMock,
   serviceRecords,
   captureTmuxPaneMock,
+  captureTmuxPaneWithCursorMock,
   captureTmuxPaneOrEmptyMock,
   createTmuxSessionMock,
   createTmuxCommandSessionMock,
@@ -2583,6 +2603,9 @@ export {
   readArchivedSessionMock,
   listTelegramTopicSessionIdsMock,
   readTelegramTopicGcClockMock,
+  listUnboundManagedTelegramTopicsMock,
+  recordManagedTelegramTopicMock,
+  forgetManagedTelegramTopicMock,
   writeTelegramTopicGcClockMock,
   readTelegramTopicGcFailuresMock,
   writeTelegramTopicGcFailuresMock,

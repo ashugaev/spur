@@ -1545,6 +1545,17 @@ describe("terminateDetachedSessionProcesses", () => {
     expect(signalled()).toEqual([5001, 5002, 5003]);
   });
 
+  it("with agentLaunchId signals only that exact launch", async () => {
+    setTable([proc(5001, 1201, markers("L1")), proc(5002, 1201, markers("L2"))]);
+    expect(
+      await terminateDetachedSessionProcesses(
+        { sessionId: "api-1", sessionToolDir: TOOL_DIR, tmuxServerPid: 4844, agentLaunchId: "L1" },
+        { hupGraceMs: 0, termGraceMs: 0, killGraceMs: 0 },
+      ),
+    ).toEqual({ status: "clear", matched: 1 });
+    expect(signalled()).toEqual([5001]);
+  });
+
   it.each([
     ["sidecar with empty launch id", markers("")],
     ["other instance tool dir", markers("L1", "/other/session-tools/api-1")],

@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { test, type Page, makeWorkingSession } from "./fixtures.js";
+import { test, type Page, makeWorkingSession, mockSessions } from "./fixtures.js";
 
 const ARTIFACTS_DIR = process.env.SPUR_SESSION_ARTIFACTS_DIR ?? "screenshots";
 
@@ -72,20 +72,8 @@ async function stubCommon(page: Page) {
 }
 
 async function stubDashboard(page: Page) {
+  await mockSessions(page, SESSIONS, [PROJECT]);
   await stubCommon(page);
-  await page.route(/\/api\/sessions(\?.*)?$/, (route) => {
-    void route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        sessions: SESSIONS,
-        lifecycleInstanceId: "test-instance",
-        projects: [PROJECT],
-        tags: CATALOG,
-        daemonAlive: true,
-      }),
-    });
-  });
 }
 
 function shot(page: Page, name: string) {

@@ -44,6 +44,7 @@ Capabilities loaded by description match. Source: .claude/skills/
   design              .claude/skills/design/SKILL.md              Prepare proposed UI screenshots and approval handoff
   code-simplifier     .claude/skills/code-simplifier/SKILL.md     Reduce diff overhead before review
   github              .claude/skills/github/SKILL.md              Use gh CLI for PRs, issues, checks, or releases
+  linear              .claude/skills/linear/SKILL.md              Connect Linear or read/write Linear issues and comments on request
   shallow-scoring     .claude/skills/shallow-scoring/SKILL.md     Route a task to a deliberation tier by ambiguity × blast radius
   self-verify         .claude/skills/self-verify/SKILL.md         Final close-out gate validation
   telegram            .claude/skills/telegram/SKILL.md            Send Telegram notification
@@ -108,7 +109,7 @@ ALWAYS-ON RULES
   Absolute local filesystem paths in docs and comments are an antipattern. Use relative paths or `~/`-style placeholders.
   Never publish operator environment detail to GitHub — issue and PR titles, bodies, comments, commit messages, CI logs. Banned: IP addresses, hostnames, VM and machine names, OS usernames, internal URLs and ports, tokens, absolute home paths, names of the operator's personal skills, agents, or unrelated projects and repos. Say `the host`, `a dev box`, `a local daemon` instead. Real names stay in session artifacts and local notes. Redact before posting, never after.
   Run only named test files for changed modules/direct callers, plus the required named checks below, locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers; consume automatic CI notifications.
-  Change to a file listed in `reviewedFingerprints` (`v2/test/fast/mcp-contracts.test.ts`): that test is a required named check. Review `v2/src/daemon-contracts.ts` against the change, never regenerate blindly, re-pin each changed hash in the same push. Moved listed file: update its key. Deleted: remove its key.
+  Change to a file listed in `reviewedFingerprints` (`v2/test/fast/mcp-contracts.test.ts`): run that named check. Pins cover public declarations and referenced local DTOs; implementation-only edits need no re-pin. Review `v2/src/daemon-contracts.ts` before re-pinning changed surfaces in the same push; never regenerate blindly. Moved listed file: update its key. Deleted: remove its key.
   Start reviewers immediately on available diff; never inspect, query or wait for CI in review lanes. Owner alone checks required green CI at authorized merge gate. Require live/browser proof only for actual runtime/UI-flow changes.
   For every code change, write or update tests at the cheapest tier that crosses the changed boundary.
   Branch names: `feature/<short-description>` (1-4 lowercase hyphen-separated words).

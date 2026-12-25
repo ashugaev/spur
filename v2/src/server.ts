@@ -72,6 +72,7 @@ import { flushGhPollCycles, initializeGhPath, setGhEventSink } from "./gh.js";
 import { writeStderr } from "./io.js";
 import { readSession } from "./metadata.js";
 import { parseSessionLinkFilters } from "./session-slots.js";
+import { parseSessionSummaryQuery } from "./session-summary.js";
 import {
   parseSessionTransitionsQuery,
   SessionTransitionsCursorError,
@@ -96,6 +97,7 @@ import { getReleases } from "./releases-cache.js";
 import { buildUsageReport } from "./usage-report.js";
 import {
   AgentExitedBeforeSendError,
+  BacklogTakeConflictError,
   GithubPrCheckUnavailableError,
   InvalidClearPortError,
   InvalidConfigPathError,
@@ -1794,8 +1796,10 @@ export async function startServer(
         const requestedView = url.searchParams.get("view")?.trim().toLowerCase();
         const view = requestedView === "dashboard" ? "dashboard" : "full";
         let links: { label: string; url?: string }[];
+        let summary: ReturnType<typeof parseSessionSummaryQuery> | undefined;
         try {
           links = parseSessionLinkFilters(url.searchParams.getAll("link"));
+          if (requestedView === "summary") summary = parseSessionSummaryQuery(url.searchParams);
         } catch (error) {
           sendJson(response, 400, {
             error: error instanceof Error ? error.message : String(error),
@@ -1806,9 +1810,11 @@ export async function startServer(
         response.once("close", () => {
           if (!response.writableEnded) abort.abort();
         });
-        let sessions: Awaited<ReturnType<typeof service.list>>;
+        let sessions: Awaited<ReturnType<typeof service.list | typeof service.listSummary>>;
         try {
-          sessions = await service.list({ includeCompleted, view, links, signal: abort.signal });
+          sessions = summary
+            ? await service.listSummary(summary, links, abort.signal)
+            : await service.list({ includeCompleted, view, links, signal: abort.signal });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -1900,7 +1906,12 @@ export async function startServer(
       }
 
       if (method === "GET" && path === "/backlog/available") {
-        sendJson(response, 200, service.listAvailableBacklog());
+        const project = url.searchParams.get("project");
+        sendJson(
+          response,
+          200,
+          project ? service.listUnworkedBacklog(project) : service.listAvailableBacklog(),
+        );
         return;
       }
 
@@ -2589,6 +2600,20 @@ export async function startServer(
 
       if (method === "POST" && path === "/sessions/background") {
         const body = await readJsonBody<SpawnSessionRequest>(request, 15_000_000);
+        if (
+          body.backlogUrl !== undefined &&
+          (typeof body.backlogUrl !== "string" || !body.backlogUrl.trim())
+        ) {
+          failRequest(response, 400, "backlogUrl must be a non-empty string", { method, path });
+          return;
+        }
+        if (body.backlogUrl !== undefined && body.reuseWorkspaceSessionId?.trim()) {
+          failRequest(response, 400, "backlogUrl cannot be combined with reuseWorkspaceSessionId", {
+            method,
+            path,
+          });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2620,7 +2645,15 @@ export async function startServer(
 
       const sendSessionId = path.match(/^\/sessions\/([^/]+)\/send$/)?.[1];
       if (method === "POST" && sendSessionId) {
-        const body = await readJsonBody<SendMessageRequest>(request, 15_000_000);
+        const body = await readJsonBody<SendMessageRequest | unknown[] | null>(request, 15_000_000);
+        if (!isRecord(body) || Array.isArray(body)) {
+          failRequest(response, 400, "Expected a send request object", { method, path });
+          return;
+        }
+        if (body.wakeIfStopped !== undefined && typeof body.wakeIfStopped !== "boolean") {
+          failRequest(response, 400, "wakeIfStopped must be a boolean", { method, path });
+          return;
+        }
         if (hasInvalidForceQuota(body)) {
           failRequest(response, 400, "forceQuota must be a boolean", { method, path });
           return;
@@ -2632,6 +2665,10 @@ export async function startServer(
         const human =
           (origin === "cli" || origin === "ui") &&
           request.headers["x-spur-caller-session"] === undefined;
+        if (body.wakeIfStopped === true && !human) {
+          failRequest(response, 403, "Cold prompts require operator input", { method, path });
+          return;
+        }
         sendJson(
           response,
           200,
@@ -3554,6 +3591,7 @@ export async function startServer(
         error instanceof WakeTargetMissingError ||
         error instanceof WakeDispatchConflictError ||
         error instanceof SessionAdmissionDeniedError ||
+        error instanceof BacklogTakeConflictError ||
         error instanceof SessionNotReopenableError ||
         error instanceof QueueDeliveryInFlightError ||
         error instanceof AgentExitedBeforeSendError ||
