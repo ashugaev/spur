@@ -73,7 +73,7 @@ async function prepare() {
   };
   const raw = (id: string) =>
     JSON.parse(readFileSync(sessionFilePath(dataDir, "demo", id), "utf8")) as SessionRecord;
-  return { configPath, dataDir, port, seedDesks, raw };
+  return { configPath, dataDir, port, legacy, seedDesks, raw };
 }
 
 async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
@@ -196,4 +196,22 @@ it("H5 daemon start sweeps legacy desks before any /sessions read", async () => 
   for (const id of ["demo-aaaa", "demo-bbbb", "demo-cccc"])
     expect(setup.raw(id).taskId).toBeTruthy();
   expect(await demoTaskCount(call)).toBe(2);
+});
+
+it("H6 task routes accept the built-in Shepherd project; unknown projects stay 404", async () => {
+  vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
+  const setup = await prepare();
+  setup.legacy("spur-shepherd-0001", { project: "spur-shepherd" });
+  const { call } = await boot(setup);
+
+  const session = await call("GET", "/sessions/spur-shepherd-0001");
+  expect(session.status).toBe(200);
+  const taskId = session.body["taskId"] as string;
+  expect(taskId).toBeTruthy();
+  const task = await call("GET", `/tasks/spur-shepherd/${taskId}`);
+  expect(task.status).toBe(200);
+  expect(task.body).toMatchObject({ task: { id: taskId } });
+  const unknown = await call("GET", `/tasks/not-a-project/${taskId}`);
+  expect(unknown.status).toBe(404);
+  expect(unknown.body).toMatchObject({ code: "project_not_found" });
 });

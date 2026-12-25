@@ -133,10 +133,10 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "07b64d0322ae7ae1ae6215b9beb5bf7a9f901cdde56210a30ac283a6677a02bc",
+  "server.ts": "f7b71e2fe0d97104bf218d8247c1dba07bac20cb63ac8921f23a4201964152f6",
   "types.ts": "80294138bbd78ffda788a4e894457e2ec6d35f5a7f296a30e07fa35c21620942",
   "cron-job-editor.ts": "d9ca80944e4df49fe3dd7e7ac1a6dd4caf48fb0b0f945f8cfe0919eea539aa5d",
-  "session-service.ts": "34cb0cf0e69957704e4133f07cbc4f294fc71228326bdd05693b28634bcc67e4",
+  "session-service.ts": "18d632bee8a85bdb87aa8807ce04883f1a8b81ed978d4abdd4d8f3381559dc36",
   "session-summary.ts": "0328e7f43f64fe6a8ceaf23485c73263936dfa69cf34392f017e81d865e02ddf",
   "session-transitions.ts": "50f8b1d30af858c9f70c8ee7bafed96a3f20160646cb2f3e3337445467c2c9aa",
   "session-slots.ts": "c5972af942c104cbb3ebe6948468b1b0f977c9c994344dcf76de1fe06aaf8db2",
@@ -153,7 +153,6 @@ const reviewedFingerprints = {
 };
 // Keep the same ordered review batch for baseline and source overrides.
 const fingerprints = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints));
-
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
 const sourceGate = vi.hoisted(() => ({
   path: undefined as string | undefined,

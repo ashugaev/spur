@@ -1048,7 +1048,7 @@ export async function startServer(
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
   });
   const tasks = new TaskService({
-    getConfig: () => service.config,
+    hasProject: (project) => service.hasProject(project),
     getDataDir: () => service.config.dataDir,
   });
   const sseHub = new SseHub();

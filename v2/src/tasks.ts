@@ -15,7 +15,6 @@ import type {
   TaskStatusSetInput,
   TaskTransaction,
 } from "./task-store.js";
-import type { AppConfig } from "./types.js";
 
 export type TaskErrorPayload =
   | { code: "project_not_found"; project: string; error: string }
@@ -316,7 +315,7 @@ export function decodeTaskSegment(raw: string): string {
 }
 
 export interface TaskServiceDeps {
-  getConfig: () => Pick<AppConfig, "projects">;
+  hasProject: (project: string) => boolean;
   getDataDir: () => string;
 }
 
@@ -577,7 +576,7 @@ export class TaskService {
   }
 
   private assertProject(project: string): void {
-    if (!Object.hasOwn(this.deps.getConfig().projects, project)) {
+    if (!this.deps.hasProject(project)) {
       throw new TaskError({
         code: "project_not_found",
         project,

@@ -12,13 +12,15 @@ import {
   type TaskView,
 } from "../../src/tasks.js";
 import { TaskStore } from "../../src/task-store.js";
-import type { AppConfig } from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
 
 async function setup() {
   const dataDir = await createTempDir("spur-tasks-");
-  const config = { projects: { api: {}, web: {} } } as unknown as AppConfig;
-  const service = new TaskService({ getConfig: () => config, getDataDir: () => dataDir });
+  const projects = ["api", "web"];
+  const service = new TaskService({
+    hasProject: (project) => projects.includes(project),
+    getDataDir: () => dataDir,
+  });
   const files = () => readdirSync(dataDir).filter((name) => name.startsWith("tasks.sqlite"));
   const events = () => {
     try {

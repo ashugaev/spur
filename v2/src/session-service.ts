@@ -12871,6 +12871,16 @@ export class SessionService {
     );
   }
 
+  /** Same resolution as spawn: configured, Shepherd and page projects; task routes share it. */
+  hasProject(projectId: string): boolean {
+    try {
+      this.getProject(projectId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private getProject(projectId: string): ProjectConfig {
     if (projectId === SHEPHERD_PROJECT_ID) {
       return buildShepherdProject(this.config.dataDir);
@@ -12883,7 +12893,9 @@ export class SessionService {
         throw new SessionResourceNotFoundError(`Unknown project: ${projectId}`);
       }
     }
-    const project = this.config.projects[projectId];
+    const project = Object.hasOwn(this.config.projects, projectId)
+      ? this.config.projects[projectId]
+      : undefined;
     if (!project) {
       throw new SessionResourceNotFoundError(`Unknown project: ${projectId}`);
     }
