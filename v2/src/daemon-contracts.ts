@@ -1665,7 +1665,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   ),
   operation("list_tasks", "GET", "/tasks", "List a project's tasks, newest first, by cursor.", {
     query: [
-      field("project", "string", "Configured project ID.", true),
+      field("project", "string", "Configured, Shepherd or page project ID.", true),
       field("limit", "integer 1..100", "Page size.", false, 50),
       field("cursor", "string", "nextCursor of the previous page."),
     ],
@@ -1675,7 +1675,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   }),
   operation("create_task", "POST", "/tasks", "Create a task in the project's initial status.", {
     body: body("CreateTaskRequest", [
-      field("project", "string", "Configured project ID.", true),
+      field("project", "string", "Configured, Shepherd or page project ID.", true),
       field("title", "string", "1..200 chars after trim.", true),
       taskDescription,
       taskPriority,
