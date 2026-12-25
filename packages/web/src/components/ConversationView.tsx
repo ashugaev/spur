@@ -13,6 +13,7 @@ const SCROLL_EDGE_THRESHOLD_PX = 64;
 
 export interface ConversationViewProps {
   visible?: boolean;
+  fillAvailableHeight?: boolean;
   entries: TranscriptEntry[];
   messages: ConversationMessage[];
   durationMs: number;
@@ -265,6 +266,7 @@ function ConversationEntryRow({
 
 export function ConversationView({
   visible = true,
+  fillAvailableHeight = false,
   entries,
   messages,
   durationMs,
@@ -356,7 +358,7 @@ export function ConversationView({
   }
 
   return (
-    <section>
+    <section className={fillAvailableHeight ? "flex min-h-0 flex-1 flex-col" : undefined}>
       <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
         Dialog
         <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
@@ -370,7 +372,7 @@ export function ConversationView({
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="conversation-scroll"
-        className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto overflow-x-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3 lg:max-h-[min(60dvh,40rem)]"
+        className={`flex flex-col gap-2 overflow-y-auto overflow-x-hidden border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3 ${fillAvailableHeight ? "min-h-0 flex-1" : "max-h-[50dvh] lg:max-h-[min(60dvh,40rem)]"}`}
       >
         {isLoadingOlder ? (
           <div

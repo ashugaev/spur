@@ -256,7 +256,6 @@ export function SessionDesk({
   session,
   agentMenu,
   stripControls,
-  detail,
 }: {
   activity: string | null;
   busy: boolean;
@@ -265,7 +264,6 @@ export function SessionDesk({
   session: DashboardSession;
   agentMenu?: ReactNode;
   stripControls?: ReactNode;
-  detail?: string;
 }) {
   const [showClosed, setShowClosed] = useState(false);
   const [visibleIds, setVisibleIds] = useState<Set<string> | null>(null);
@@ -367,7 +365,7 @@ export function SessionDesk({
             : cn(
                 styles.desktopMenuTarget,
                 styles.deskMoreTarget,
-                "ml-1 size-5 border-[var(--color-border-default)] text-[var(--color-text-secondary)]",
+                "ml-1 size-5 text-[var(--color-text-primary)]",
               ),
           "aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]",
         )}
@@ -462,11 +460,6 @@ export function SessionDesk({
             <span className="text-[var(--color-status-error)]">offline</span>
           ) : null}
         </span>
-        {!phone && detail ? (
-          <span className={styles.stripDetail} title={detail}>
-            {detail}
-          </span>
-        ) : null}
         {!phone ? <div className={styles.stripActions}>{stripControls}</div> : null}
         {deskMenu(true)}
       </div>

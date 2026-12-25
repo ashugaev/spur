@@ -210,7 +210,6 @@ describe("DirectTerminal voice confirm", () => {
           sessionId="voice-hidden"
           visible
           autoFocus={false}
-          focusRequest={1}
           overlayContainer={overlay}
         />,
       );

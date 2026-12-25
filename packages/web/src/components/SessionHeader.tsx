@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useId, useState, type ReactNode } from "react";
 import { BusyContent } from "@/components/BusyContent";
-import { TerminalIcon } from "@/components/icons/TerminalIcon";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { SessionSidecarShortcuts } from "@/components/SessionSidecars";
@@ -84,7 +83,6 @@ interface SessionHeaderProps {
   onComplete: () => Promise<unknown>;
   onKill: () => Promise<unknown>;
   terminalEligible?: boolean;
-  onTerminal?: () => void;
   onRestore?: () => Promise<unknown>;
   onReopen?: () => Promise<unknown>;
   onRecover?: () => void;
@@ -120,7 +118,6 @@ const STRIP_BUSY_LABELS: Record<StripAction["id"], string> = {
   complete: "Closing session",
   pause: "Pausing session",
 };
-const ENABLED_STRIP_FOREGROUND = "enabled:text-[var(--color-text-primary)]";
 
 function stripActions(props: SessionHeaderProps): StripAction[] {
   const { session, activity, busyAction } = props;
@@ -478,6 +475,21 @@ function SessionActions({
   );
 }
 
+export function SessionBackLink({ projectId }: { projectId?: string }) {
+  return (
+    <Link
+      aria-label="Back to dashboard"
+      title="Back to dashboard"
+      className={cn(ICON_BUTTON_CLASS, styles.back)}
+      href={buildDashboardPath(projectId)}
+    >
+      <SessionHeaderIcon>
+        <path d="m15 18-6-6 6-6" />
+      </SessionHeaderIcon>
+    </Link>
+  );
+}
+
 export function SessionHeader(props: SessionHeaderProps) {
   const {
     activity,
@@ -500,17 +512,6 @@ export function SessionHeader(props: SessionHeaderProps) {
   const agentMenu = <SessionActions {...props} hiddenActions={hiddenActions} phone={phone} />;
   const stripControls = (
     <>
-      {props.terminalEligible ? (
-        <button
-          aria-label="Terminal"
-          className={cn(SECONDARY_BUTTON_CLASS, ENABLED_STRIP_FOREGROUND, styles.stripControl)}
-          onClick={props.onTerminal}
-          type="button"
-        >
-          <TerminalIcon />
-          <span className="max-sm:hidden">Terminal</span>
-        </button>
-      ) : null}
       {wake}
       <ServiceIssue session={session} onReveal={props.onServices} />
       {props.onSidecarTerminal && props.onSidecarAction ? (
@@ -530,7 +531,7 @@ export function SessionHeader(props: SessionHeaderProps) {
           aria-busy={busyAction === action.id || undefined}
           className={cn(
             action.primary ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS,
-            action.id === "pause" && !action.primary && ENABLED_STRIP_FOREGROUND,
+            !action.primary && styles.stripAction,
             styles.stripControl,
           )}
           disabled={mutationDisabled}
@@ -562,6 +563,7 @@ export function SessionHeader(props: SessionHeaderProps) {
     <header role="banner">
       <div className={styles.row}>
         <nav aria-label="Breadcrumb" className={styles.crumb}>
+          <SessionBackLink projectId={projectId} />
           <Link
             className={cn(
               styles.project,
@@ -578,19 +580,6 @@ export function SessionHeader(props: SessionHeaderProps) {
           >
             /
           </span>
-          <Link
-            aria-label="Back to project"
-            className={cn(
-              styles.back,
-              "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]",
-              FOCUS_RING_CLASS,
-            )}
-            href={buildDashboardPath(projectId)}
-          >
-            <SessionHeaderIcon>
-              <path d="m15 18-6-6 6-6" />
-            </SessionHeaderIcon>
-          </Link>
           <SessionTitle
             disabled={Boolean(session.lifecyclePending) || busyAction !== null}
             title={title}
@@ -634,7 +623,6 @@ export function SessionHeader(props: SessionHeaderProps) {
         session={session}
         agentMenu={phone ? null : agentMenu}
         stripControls={stripControls}
-        detail={title}
       />
     </header>
   );
@@ -644,13 +632,8 @@ export function SessionHeaderSkeleton({ projectId }: { projectId?: string }) {
   return (
     <header aria-busy="true" role="banner">
       <div className={styles.row}>
-        <Link
-          aria-label="Back to project"
-          className={cn("shrink-0", FOCUS_RING_CLASS)}
-          href={buildDashboardPath(projectId)}
-        >
-          <Skeleton className="h-2.5 w-20" label="Loading project" />
-        </Link>
+        <SessionBackLink projectId={projectId} />
+        <Skeleton className="h-2.5 w-20" label="Loading project" />
         <Skeleton className="h-2.5 w-64 max-w-1/2" label="Loading session title" />
       </div>
       <div className={cn(styles.desk, "items-center")}>

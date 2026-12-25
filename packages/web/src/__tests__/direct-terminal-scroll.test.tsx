@@ -1,4 +1,4 @@
-import { render, waitFor, act, screen, fireEvent } from "@testing-library/react";
+import { render, waitFor, act, screen, fireEvent, within } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 let onBinaryCallback: ((data: string) => void) | null = null;
@@ -348,57 +348,61 @@ function dispatchTouch(
 }
 
 describe("DirectTerminal embedded lifetime", () => {
-  it("cancels a late initialization focus request after a newer focus choice and consumes reveal requests once", async () => {
+  it("announces inline connection changes in the toolbar without restoring the header", async () => {
     const { DirectTerminal } = await import("@/components/DirectTerminal");
-    const shortcut = document.createElement("button");
+    const view = render(
+      <DirectTerminal sessionId="inline-status" hideHeader showConnectionStatusInToolbar />,
+    );
+    const toolbar = within(screen.getByTestId("direct-terminal-controls"));
+    const status = toolbar.getByRole("status");
+    expect(status).toHaveTextContent("Connecting…");
+    expect(screen.queryByTestId("direct-terminal-header")).not.toBeInTheDocument();
+    await waitFor(() => expect(status).toHaveTextContent("Terminal connected"));
+    expect(status).toHaveClass("sr-only");
+
+    const socket = wsInstances[0];
+    act(() => (socket.onerror as () => void)());
+    expect(status).toHaveTextContent("Terminal connection failed. Retrying…");
+    expect(status).not.toHaveClass("sr-only");
+
+    act(() => (socket.onopen as () => void)());
+    expect(status).toHaveTextContent("Terminal connected");
+    expect(status).toHaveClass("sr-only");
+
+    act(() => {
+      socket.readyState = 3;
+      (socket.onclose as (event: { code: number; reason: string }) => void)({
+        code: 1008,
+        reason: "Terminal access denied",
+      });
+    });
+    expect(status).toHaveTextContent("Terminal access denied");
+    expect(status).not.toHaveClass("sr-only");
+
+    view.rerender(<DirectTerminal sessionId="inline-status" hideHeader />);
+    expect(toolbar.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("direct-terminal-header")).not.toBeInTheDocument();
+  });
+
+  it("keeps tab focus through late initialization and embedded terminal reveal", async () => {
+    const { DirectTerminal } = await import("@/components/DirectTerminal");
     const tab = document.createElement("button");
-    document.body.append(shortcut, tab);
-    shortcut.focus();
+    document.body.append(tab);
+    tab.focus();
     mockTerminal.focus.mockClear();
     mockTerminal.open.mockClear();
-    const view = render(
-      <DirectTerminal sessionId="late-focus" autoFocus={false} focusRequest={1} />,
-    );
+    const view = render(<DirectTerminal sessionId="late-focus" autoFocus={false} />);
     try {
-      tab.focus();
-      shortcut.focus();
       await waitFor(() => expect(mockTerminal.open).toHaveBeenCalledOnce());
+      expect(tab).toHaveFocus();
       expect(mockTerminal.focus).not.toHaveBeenCalled();
-      tab.focus();
-      view.rerender(<DirectTerminal sessionId="late-focus" autoFocus={false} focusRequest={2} />);
-      expect(mockTerminal.focus).toHaveBeenCalledOnce();
-      view.rerender(
-        <DirectTerminal
-          sessionId="late-focus"
-          visible={false}
-          autoFocus={false}
-          focusRequest={2}
-        />,
-      );
-      tab.focus();
-      view.rerender(
-        <DirectTerminal sessionId="late-focus" visible autoFocus={false} focusRequest={2} />,
-      );
+      view.rerender(<DirectTerminal sessionId="late-focus" visible={false} autoFocus={false} />);
+      view.rerender(<DirectTerminal sessionId="late-focus" autoFocus={false} />);
       expect(tab).toHaveFocus();
-      expect(mockTerminal.focus).toHaveBeenCalledOnce();
-      // A sidecar overlays the main terminal with the same visibility transition.
-      view.rerender(
-        <DirectTerminal
-          sessionId="late-focus"
-          visible={false}
-          autoFocus={false}
-          focusRequest={2}
-        />,
-      );
-      view.rerender(
-        <DirectTerminal sessionId="late-focus" visible autoFocus={false} focusRequest={2} />,
-      );
-      expect(tab).toHaveFocus();
-      expect(mockTerminal.focus).toHaveBeenCalledOnce();
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
       expect(MockWebSocket).toHaveBeenCalledOnce();
     } finally {
       view.unmount();
-      shortcut.remove();
       tab.remove();
     }
   });
@@ -447,13 +451,13 @@ describe("DirectTerminal embedded lifetime", () => {
       expect(wsSend.mock.calls.length).toBeGreaterThan(sends);
       view.rerender(
         <section className="fixed">
-          <DirectTerminal sessionId="embedded" visible autoFocus={false} focusRequest={1} />
+          <DirectTerminal sessionId="embedded" visible autoFocus={false} />
         </section>,
       );
-      expect(mockTerminal.focus).toHaveBeenCalledOnce();
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
       view.rerender(
         <section className="fixed">
-          <DirectTerminal sessionId="embedded" visible={false} autoFocus={false} focusRequest={1} />
+          <DirectTerminal sessionId="embedded" visible={false} autoFocus={false} />
         </section>,
       );
       const hiddenSends = wsSend.mock.calls.length;
@@ -464,14 +468,14 @@ describe("DirectTerminal embedded lifetime", () => {
       });
       expect(wsSend.mock.calls).toHaveLength(hiddenSends);
       act(() => (wsInstances[0].onopen as () => void)());
-      expect(mockTerminal.focus).toHaveBeenCalledOnce();
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
       width = 800;
       view.rerender(
         <section>
-          <DirectTerminal sessionId="embedded" visible autoFocus={false} focusRequest={1} />
+          <DirectTerminal sessionId="embedded" visible autoFocus={false} />
         </section>,
       );
-      expect(mockTerminal.focus).toHaveBeenCalledOnce();
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
       expect(MockWebSocket).toHaveBeenCalledOnce();
       expect(mockTerminal.open).toHaveBeenCalledOnce();
       expect(mockTerminal.dispose).not.toHaveBeenCalled();

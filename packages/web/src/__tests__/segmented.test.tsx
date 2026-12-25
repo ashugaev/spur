@@ -162,6 +162,8 @@ describe("Segmented", () => {
       ),
     );
     expect(tabs.map((tab) => tab.tabIndex)).toEqual([-1, 0, -1, -1]);
+    expect(tabs[0]).toHaveClass("text-[var(--color-text-primary)]");
+    expect(tabs[1]).toHaveClass("border-b-2", "border-b-[var(--color-accent)]");
     fireEvent.keyDown(tabs[1], { key: "ArrowRight" });
     expect(onChange).toHaveBeenCalledWith("widgets");
     expect(tabs[2]).toHaveFocus();

@@ -343,6 +343,19 @@ async function showArtifacts(page: Page) {
   await expect(page.getByRole("tabpanel", { name: /^Artifacts/ })).toBeVisible();
 }
 
+async function expectTerminalAvailability(page: Page, available: boolean) {
+  await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+  const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+  const surface = terminal.getByTestId("direct-terminal-surface");
+  if (available) {
+    await expect(surface).toHaveAttribute("data-ws-status", "connected");
+  } else {
+    await expect(terminal).toContainText("Terminal unavailable");
+    await expect(surface).toHaveCount(0);
+  }
+  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+}
+
 function sessionStatus(page: Page): Locator {
   return page
     .getByRole("banner")
@@ -567,7 +580,9 @@ test.describe("S1: Session detail header", () => {
     releaseSession?.();
     await expect(loader).toHaveCount(0);
     await expect(
-      page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link"),
+      page
+        .getByRole("navigation", { name: "Breadcrumb" })
+        .getByRole("link", { name: "Back to dashboard" }),
     ).toBeVisible();
   });
 
@@ -619,7 +634,9 @@ test.describe("S1: Session detail header", () => {
     ready = true;
     await expect(card).toHaveCount(0, { timeout: 8000 });
     await expect(
-      page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link"),
+      page
+        .getByRole("navigation", { name: "Breadcrumb" })
+        .getByRole("link", { name: "Back to dashboard" }),
     ).toBeVisible();
   });
 
@@ -628,15 +645,25 @@ test.describe("S1: Session detail header", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
     const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+    const back = breadcrumb.getByRole("link", { name: "Back to dashboard" });
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute("href", "/");
+    const strip = page.locator("[data-session-strip]");
+    await expect(strip.getByRole("button", { name: "Terminal" })).toHaveCount(0);
+    await expect(strip).not.toContainText(session.prompt);
+    expect(
+      await strip.evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.left === 0 && rect.right === document.documentElement.clientWidth;
+      }),
+    ).toBe(true);
     await expect(breadcrumb.getByRole("link", { name: session.project })).toHaveAttribute(
       "href",
       "/",
     );
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(breadcrumb.getByRole("link", { name: "Back to project" })).toHaveAttribute(
-      "href",
-      "/",
-    );
+    await expect(back).toBeVisible();
+    await expect(back).toHaveAttribute("href", "/");
   });
 
   test("checkout group hides completed agents until ellipsis and never shows killed agents", async ({
@@ -1541,17 +1568,16 @@ test.describe("S2: Actions bar", () => {
       await expect(page.getByRole("button", { name: "Copy task" })).toBeVisible();
       await revealDetails(page, "Runtime & Access");
       await expect(page.getByText("Worktree path")).toBeVisible();
-      await page.getByRole("button", { name: "Terminal", exact: true }).click();
-      const desktopPane = await page
-        .getByRole("tab", { name: "Terminal", exact: true })
-        .isVisible();
-      if (desktopPane) {
+      if (width === 1440) {
+        await page.getByRole("tab", { name: "Terminal", exact: true }).click();
         await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute(
           "aria-selected",
           "true",
         );
         await expect(page).not.toHaveURL(/terminal=/);
         await page.getByRole("button", { name: "Open pane fullscreen" }).click();
+      } else {
+        await page.getByRole("button", { name: "Terminal", exact: true }).click();
       }
       await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
       await page.getByRole("button", { name: "Close terminal", exact: true }).click();
@@ -1559,12 +1585,19 @@ test.describe("S2: Actions bar", () => {
     });
   }
 
-  test("Terminal button visible when session is attachable", async ({ page }) => {
+  test("the Terminal tab opens an attachable session inline", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-1" });
     await mockSessionDetail(page, session);
+    await mockTerminalWebSocket(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByRole("button", { name: /^terminal$/i })).toBeVisible();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+    await expect(terminal.getByTestId("direct-terminal-surface")).toHaveAttribute(
+      "data-ws-status",
+      "connected",
+    );
+    await expect(terminal.getByTestId("direct-terminal-header")).toHaveCount(0);
   });
 
   test("Pause action visible when session is running", async ({ page }) => {
@@ -1656,6 +1689,7 @@ test.describe("S2: Actions bar", () => {
       });
       await mockSessionDetail(page, session);
       await mockSessionConversation(page, session.id, "waiting");
+      await mockTerminalWebSocket(page);
       let settle!: () => void;
       const pending = new Promise<void>((resolve) => {
         settle = resolve;
@@ -1684,7 +1718,7 @@ test.describe("S2: Actions bar", () => {
       await page.getByRole("button", { name: new RegExp(`^${action}$`, "i") }).click();
       await expect(status).toContainText("starting");
       await expect(status).not.toContainText("working");
-      await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
+      await expectTerminalAvailability(page, false);
       await expect(page.getByRole("button", { name: "Agent actions" })).toBeDisabled();
       await expect(page.getByRole("button", { name: /^send now/i })).toHaveCount(0);
       await expect(page.getByPlaceholder(/^Message\.\.\./)).toHaveCount(0);
@@ -1695,17 +1729,18 @@ test.describe("S2: Actions bar", () => {
         actions.getByRole("menuitem", { name: "Handoff to another agent" }),
       ).toBeDisabled();
       await expect(actions.getByRole("menuitem", { name: "Logs" })).toBeEnabled();
+      await page.keyboard.press("Escape");
       settle();
       await expect(status).toContainText(action === "restore" ? "waiting" : "error");
       await expect(status).not.toContainText("starting");
       if (action === "restore") {
-        await expect(page.getByRole("button", { name: /^terminal$/i })).toBeEnabled();
+        await expectTerminalAvailability(page, true);
         await expect(page.getByRole("button", { name: "Pause", exact: true })).toBeEnabled();
         await page.getByPlaceholder(/^Message\.\.\./).fill("Ready");
         await expect(page.getByRole("button", { name: /^send now/i })).toBeEnabled();
       } else {
         await expect(page.getByRole("button", { name: /^restore$/i })).toBeEnabled();
-        await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
+        await expectTerminalAvailability(page, false);
       }
     });
   }
@@ -2243,14 +2278,15 @@ test.describe("S2: Actions bar", () => {
     expect(completeBodies[1].operationId).not.toBe(completeBodies[0].operationId);
   });
 
-  test("no Terminal button when session status is completed", async ({ page }) => {
+  test("the Terminal tab shows an unavailable session when completed", async ({ page }) => {
     const session = makeCompletedSession({ id: "detail-s2-6" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    // canAttach = runtimeAlive && !isTerminalSession && tmuxSession
-    // completed → isTerminalSession = true → no terminal button
-    await expect(page.getByRole("button", { name: /^terminal$/i })).toHaveCount(0);
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+    await expect(terminal).toContainText("Terminal unavailable");
+    await expect(terminal.getByTestId("direct-terminal-surface")).toHaveCount(0);
   });
 
   test("Edit & Respawn accepts pasted images and forwards startup image selections", async ({
@@ -6304,8 +6340,20 @@ for (const touch of [false, true]) {
           await page.keyboard.press("Escape");
           await expect(target).toBeFocused();
         }
-        await fullscreen.click();
-        await expectHitRegion(page.getByRole("button", { name: "Exit fullscreen" }));
+        for (const pane of ["Widgets", "Chat", "Artifacts"]) {
+          await page.getByRole("tab", { name: new RegExp(`^${pane}`) }).click();
+          await fullscreen.click();
+          const dialog = page.getByRole("dialog", { name: `${pane.toLowerCase()} ${session.id}` });
+          const close = dialog.getByRole("button", { name: "Exit fullscreen", exact: true });
+          await expectHitRegion(close);
+          await expect(close).toHaveCSS("width", "28px");
+          await expect(close).toHaveCSS("height", "28px");
+          await expect(close).toHaveCSS("border-top-width", "1px");
+          await expect(close.locator("svg")).toHaveCSS("width", "16px");
+          await expect(close.locator("..")).toHaveCSS("padding-bottom", "8px");
+          await close.press("Escape");
+          await expect(fullscreen).toBeFocused();
+        }
       });
     }
   });
@@ -6326,6 +6374,7 @@ test.describe("Desktop Close presentation", () => {
       };
       return {
         secondary: resolve("--color-text-secondary"),
+        primary: resolve("--color-text-primary"),
         ready: resolve("--color-status-ready"),
         error: resolve("--color-status-error"),
         working: resolve("--color-status-working"),
@@ -6333,7 +6382,7 @@ test.describe("Desktop Close presentation", () => {
     });
 
   for (const theme of ["dark", "light"] as const) {
-    test(`keeps completed strip Close label and icon secondary in ${theme}`, async ({ page }) => {
+    test(`uses primary ink for completed strip Close in ${theme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: theme });
       const session = makeWorkingSession({
         id: `detail-completed-tone-${theme}`,
@@ -6345,12 +6394,12 @@ test.describe("Desktop Close presentation", () => {
       const close = page.getByRole("button", { name: "Close Session", exact: true });
       await expect(close).toBeVisible();
       const colors = await closeColors(close);
-      await expect(close).toHaveCSS("color", colors.secondary);
+      await expect(close).toHaveCSS("color", colors.primary);
       await expect(close.getByText("Close Session", { exact: true })).toHaveCSS(
         "color",
-        colors.secondary,
+        colors.primary,
       );
-      await expect(close.locator("svg")).toHaveCSS("color", colors.secondary);
+      await expect(close.locator("svg")).toHaveCSS("color", colors.primary);
       await expect(
         page.getByRole("button", { name: "Agent actions", exact: true }).locator("svg"),
       ).toHaveCSS("color", colors.ready);
@@ -6514,21 +6563,21 @@ test.describe("Desktop control contrast", () => {
 
 // S6: Terminal modal from detail page
 test.describe("S6: Terminal modal from detail page", () => {
-  test("Terminal shortcut opens inline, then expands the same terminal", async ({ page }) => {
+  test("Terminal tab opens inline without a header, then expands the same terminal", async ({
+    page,
+  }) => {
     const session = makeWorkingSession({ id: "detail-s6-1" });
     await mockSessionDetail(page, session);
 
     await page.goto(`/sessions/${session.id}`);
 
-    const termBtn = page.getByRole("button", { name: /^terminal$/i });
-    await expect(termBtn).toBeVisible();
-    await termBtn.click();
+    const terminalTab = page.getByRole("tab", { name: "Terminal", exact: true });
+    await terminalTab.click();
 
     await expect(page).not.toHaveURL(/terminal=/);
-    await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    await expect(terminalTab).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("direct-terminal-surface")).toBeVisible();
+    await expect(page.getByTestId("direct-terminal-header")).toHaveCount(0);
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
     const dialog = page.getByRole("dialog", { name: `Terminal ${session.id}`, exact: true });
@@ -6625,7 +6674,9 @@ test.describe("S6: Terminal modal from detail page", () => {
     }
   });
 
-  test("desktop terminal modal keeps its border and surface padding", async ({ page }) => {
+  test("desktop fullscreen terminal fills the viewport and keeps its internal gutter", async ({
+    page,
+  }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const session = makeWorkingSession({ id: "detail-s6-desktop" });
     await mockSessionDetail(page, session);
@@ -6634,15 +6685,23 @@ test.describe("S6: Terminal modal from detail page", () => {
 
     const dialog = page.getByRole("dialog", { name: new RegExp(`Terminal ${session.id}`) });
     await expect(dialog).toBeVisible();
-    await expect(dialog).toHaveCSS("padding-left", "12px");
-    await expect(dialog).toHaveCSS("padding-top", "12px");
-    await expect(dialog.getByTestId("direct-terminal-header").locator("..")).toHaveCSS(
-      "border-left-width",
-      "1px",
+    await expect(dialog).toHaveCSS("padding", "0px");
+    const header = dialog.getByTestId("direct-terminal-header");
+    const terminal = header.locator("..");
+    await expect(terminal).toHaveCSS("border-left-width", "1px");
+    await expect
+      .poll(() => terminal.boundingBox())
+      .toEqual({ x: 0, y: 0, width: 1280, height: 800 });
+    await expect(dialog).toHaveCSS(
+      "background-color",
+      await terminal.evaluate((node) => getComputedStyle(node).backgroundColor),
     );
     const close = dialog.getByRole("button", { name: "Close terminal", exact: true });
     await expect(close).toHaveCSS("width", "28px");
     await expect(close).toHaveCSS("height", "28px");
+    await expect(close).toHaveCSS("border-top-width", "1px");
+    await expect(close.locator("svg")).toHaveCSS("width", "16px");
+    await expect(header).toHaveCSS("padding-bottom", "8px");
     await expect(close).toBeFocused();
     await expect(dialog.getByTestId("direct-terminal-surface")).toHaveCSS("padding-left", "6px");
   });
@@ -6784,7 +6843,7 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockSessionDetail(page, session);
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=${session.id}`));
 
@@ -6802,7 +6861,7 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("button", { name: /^terminal$/i }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page).toHaveURL(new RegExp(`terminal=`));
 
@@ -6868,7 +6927,7 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockVoiceTranscribe(page, "stop button transcript");
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
     await page.getByRole("button", { name: "Open pane fullscreen" }).click();
     await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
       "data-ws-status",
@@ -6926,8 +6985,8 @@ test.describe("S6: Terminal modal from detail page", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
-    await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await expect(page.getByTestId("direct-terminal-surface")).toHaveAttribute(
       "data-ws-status",
       "connected",
     );
@@ -6990,8 +7049,8 @@ test.describe("S6: Terminal modal from detail page", () => {
       });
 
       await page.goto(`/sessions/${session.id}`);
-      await page.getByRole("button", { name: /^terminal$/i }).click();
-      await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+      await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+      await expect(page.getByTestId("direct-terminal-surface")).toHaveAttribute(
         "data-ws-status",
         "connected",
       );
@@ -7037,8 +7096,8 @@ test.describe("S6: Terminal modal from detail page", () => {
     await mockTerminalWebSocket(page);
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: /^terminal$/i }).click();
-    await expect(page.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await expect(page.getByTestId("direct-terminal-surface")).toHaveAttribute(
       "data-ws-status",
       "connected",
     );

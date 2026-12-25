@@ -29,9 +29,31 @@
   color: var(--color-status-attention);
 }
 
-.project,
-.back {
+.project {
   color: var(--color-text-tertiary);
+}
+
+.back {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  color: var(--color-text-primary);
+}
+
+.back::after {
+  position: absolute;
+  inset: -5px;
+  content: "";
+}
+
+.back svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2;
+}
+
+.crumb .back {
+  margin-inline-end: 6px;
 }
 
 .project:hover,
@@ -76,7 +98,6 @@
   margin-inline-start: auto;
 }
 
-.back,
 .tabletTagCount {
   display: none;
 }
@@ -176,14 +197,15 @@
   content: "";
 }
 
-.stripDetail {
-  min-width: 0;
-  overflow: hidden;
+.stripAction:enabled {
+  border-color: var(--color-text-secondary);
+  background: var(--color-bg-base);
   color: var(--color-text-primary);
-  font-weight: 400;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-transform: none;
+}
+
+.stripAction:enabled:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 .stripActions {
@@ -214,9 +236,99 @@
   background: var(--color-bg-surface);
 }
 
-.terminalPane {
-  height: min(65dvh, 48rem);
-  min-height: 24rem;
+.paneBarFullscreen {
+  padding-block: 8px;
+}
+
+.paneFullscreenExit {
+  width: 28px;
+  height: 28px;
+  border-color: var(--color-input-border);
+}
+
+.paneFullscreenExit > svg {
+  width: 16px;
+  height: 16px;
+  stroke-linecap: butt;
+  stroke-width: 2;
+}
+
+.inlinePanePage {
+  /* Leave the footer space reserved by the body outside the pane grid. */
+  min-height: 0;
+  height: calc(100dvh - 1.5rem);
+  padding-bottom: 0;
+}
+
+.inlinePaneGrid {
+  min-height: 0;
+  flex: 1 1 0;
+  grid-template-rows: auto minmax(16rem, 1fr);
+}
+
+@media (width >= 64rem) {
+  .inlinePaneGrid {
+    grid-template-rows: minmax(16rem, 1fr);
+  }
+}
+
+.inlinePane {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  align-self: stretch;
+}
+
+.terminalPane,
+.chatPane,
+.widgetsPane {
+  min-height: 0;
+  flex: 1;
+}
+
+.chatPane:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.chatPane,
+.widgetsPane {
+  overflow-y: auto;
+}
+
+/* Let a single widget grow from its reported height. Stacks and native
+   fullscreen dialogs keep their own sizing and scroll behavior. */
+.singleWidget:not([hidden]) {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+}
+
+.singleWidget > section,
+.singleWidget > section > div,
+.singleWidget > section > div > div,
+.singleWidget [data-snippet-panel],
+.singleWidget dialog[open]:not(:modal),
+.singleWidget dialog:not(:modal) :global(.snippet-frame-region) {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.singleWidget dialog:not(:modal) iframe {
+  flex: 1 0 auto;
+}
+
+.chatTranscript:not([hidden], :empty) {
+  display: flex;
+  min-height: min(10rem, 60%);
+  flex: 1 1 0;
+  flex-direction: column;
+}
+
+.chatTranscript:empty {
+  display: none;
 }
 
 .fullscreenPane {
@@ -232,10 +344,15 @@
   background: var(--color-bg-base);
 }
 
-.fullscreenPane > .terminalPane {
-  height: auto;
-  min-height: 0;
-  flex: 1;
+.terminalFullscreenPane {
+  overflow: hidden;
+  padding: 0;
+  background: var(--color-terminal-bg);
+}
+
+.inlinePane > .paneBar,
+.fullscreenPane > .paneBar {
+  flex-shrink: 0;
 }
 
 .sidecarPopover {
@@ -249,6 +366,27 @@
 }
 
 @media (width >= 40rem) {
+  /* Keep the workspace centered, but let the status strip paint edge to edge. */
+  .sessionPage {
+    --session-inset: 1.25rem;
+    padding-inline: 0;
+  }
+
+  .sessionPage .row,
+  .sessionPage .desk,
+  .workspace {
+    margin-inline: var(--session-inset);
+  }
+
+  .sessionPage .row,
+  .sessionPage .desk {
+    padding-inline: 0;
+  }
+
+  .sessionPage .strip {
+    padding-inline: var(--session-inset);
+  }
+
   .desktopMenuTarget {
     position: relative;
   }
@@ -271,6 +409,12 @@
   }
 }
 
+@media (width >= 64rem) {
+  .sessionPage {
+    --session-inset: max(1.5rem, (100% - 1500px) / 2 + 1.5rem);
+  }
+}
+
 @media (pointer: coarse) and (width >= 40rem) {
   .deskMoreTarget {
     margin-inline-start: 8px;
@@ -290,6 +434,10 @@
     position: absolute;
     inset: -5px;
     content: "";
+  }
+
+  .paneFullscreenExit::after {
+    inset: -6px;
   }
 
   .paneBar [role="tab"]::after {
@@ -316,14 +464,6 @@
   .extraTag,
   .desktopTagCount {
     display: none;
-  }
-
-  .back {
-    display: grid;
-    width: 40px;
-    height: 40px;
-    flex: none;
-    place-items: center;
   }
 
   .tabletTagCount {
@@ -354,9 +494,12 @@
     gap: 3px;
   }
 
-  .back {
-    width: 44px;
-    height: 44px;
+  .crumb .back {
+    margin-inline: 6px 9px;
+  }
+
+  .back::after {
+    inset: -7px;
   }
 
   .title {

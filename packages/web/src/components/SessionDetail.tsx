@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { requestAnswers } from "@/lib/request-answers";
@@ -28,7 +27,7 @@ import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOve
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { artifactUrl, useSessionActionDialogs } from "@/components/SessionActionDialogs";
 import { TitleEditDialog } from "@/components/TitleEditDialog";
-import { SessionHeader, SessionHeaderSkeleton } from "@/components/SessionHeader";
+import { SessionBackLink, SessionHeader, SessionHeaderSkeleton } from "@/components/SessionHeader";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { Skeleton } from "@/components/Skeleton";
@@ -55,7 +54,7 @@ import { SpurActionSummary } from "@/components/snippets/SpurActionSummary";
 import { browserSnippetStorage } from "@/components/snippets/SnippetPanel";
 import { SnippetsSection } from "@/components/snippets/SnippetsSection";
 import { pruneSnippetRecords } from "@/lib/snippets/snippet-store";
-import { TERMINAL_MODAL_CLASS, TerminalModal } from "@/components/TerminalModal";
+import { TerminalModal } from "@/components/TerminalModal";
 import { DirectTerminal } from "@/components/DirectTerminal";
 import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
 import { TerminalIcon } from "@/components/icons/TerminalIcon";
@@ -86,12 +85,12 @@ import {
   INPUT_CLASS,
 } from "@/design/classes";
 import { BG_BASE_HEX, SPARK_GLYPH_PATH } from "@/design/colors";
+import { cn } from "@/lib/cn";
 import { formatAbsoluteTime, formatBytes, formatRelativeTime, getSessionTitle } from "@/lib/format";
 import { ARTIFACT_HTML_SANDBOX, isHtmlMimeType } from "@/lib/artifact-html";
 import { parseSessionPromptView } from "@/lib/session-prompt";
 import { isReviewLinkLabel, isTrackerLinkLabel, reviewProviderFromUrl } from "@/lib/link-icons";
 import {
-  buildDashboardPath,
   buildSessionPath,
   getTerminalQuerySessionId,
   withTerminalQuery,
@@ -1756,6 +1755,8 @@ async function readSidecarPortConflict(
 
 type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
 
+const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
+
 export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
   const phone = useMediaQuery(PHONE_QUERY);
@@ -1775,7 +1776,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const [pane, setPane] = useState<SessionPane>("chat");
   const [expandedPane, setExpandedPane] = useState<SessionPane | null>(null);
   const [terminalOpenedFor, setTerminalOpenedFor] = useState<string | null>(null);
-  const [terminalFocus, setTerminalFocus] = useState(0);
   const [overlayContainer, setOverlayContainer] = useState<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLDivElement>(null);
   const fullscreenButtonRef = useRef<HTMLButtonElement>(null);
@@ -1905,7 +1905,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     setPane("chat");
     setExpandedPane(null);
     setTerminalOpenedFor(null);
-    setTerminalFocus(0);
     setPendingSidecars(new Set());
     setAskOpen(false);
     setMessage("");
@@ -3008,17 +3007,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const sidecarTerminalOpen = terminalOpen && !mainTerminalOpen;
   const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
   const fullscreen = !phone && (mainTerminalOpen || expandedPane !== null);
+  const fluidInlinePane = !phone && !fullscreen && activePane !== "artifacts";
   const paneId = `session-${sessionId}-view`;
   const terminalIdentity = session?.tmuxSession ? `${session.id}:${session.tmuxSession}` : null;
 
   useEffect(() => {
-    setTerminalFocus(0);
-  }, [terminalIdentity]);
-
-  useEffect(() => {
     if (phone || !canAttach || !terminalIdentity) {
       setTerminalOpenedFor(null);
-      setTerminalFocus(0);
       if (phone) setExpandedPane(null);
     } else if (activePane === "terminal") {
       setTerminalOpenedFor(terminalIdentity);
@@ -3077,11 +3072,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     else setExpandedPane(null);
   };
 
-  const openTerminalPane = () => {
-    setPane("terminal");
-    setTerminalFocus((current) => current + 1);
-  };
-
   const revealServices = () => {
     setPane("chat");
     window.requestAnimationFrame(() => {
@@ -3122,7 +3112,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const copyBranch = (value: string) => void copyLabeledValue("Branch", value);
 
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-[1500px] flex-col px-2 py-4 sm:px-5 lg:px-6">
+    <main
+      className={cn(
+        "mx-auto flex min-h-dvh w-full flex-col px-2 py-4",
+        session ? styles.sessionPage : "max-w-[1500px] sm:px-5 lg:px-6",
+        fluidInlinePane && styles.inlinePanePage,
+      )}
+    >
       {session ? (
         <>
           <div inert={fullscreen || undefined}>
@@ -3154,7 +3150,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 onRestart={() => handleAction("restore", { restart: true })}
                 onSwitchAccount={() => actionDialogs.openSwitchAuth(session)}
                 terminalEligible={Boolean(canAttach)}
-                onTerminal={openTerminalPane}
                 onRestore={() =>
                   handleAction(
                     "restore",
@@ -3273,14 +3268,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           {session.error ? (
             <div
               role="alert"
-              className={`mt-3 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-2 text-[var(--color-status-error)] ${HARD_WRAP_TEXT_CLASS}`}
+              className={`${styles.workspace} mt-3 border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2.5 py-2 text-[var(--color-status-error)] ${HARD_WRAP_TEXT_CLASS}`}
             >
               {session.error}
             </div>
           ) : null}
 
           {/* Content */}
-          <div className="mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start">
+          <div
+            className={cn(
+              styles.workspace,
+              "mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start",
+              fluidInlinePane && styles.inlinePaneGrid,
+            )}
+          >
             <div
               aria-label={
                 fullscreen
@@ -3290,12 +3291,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               aria-modal={fullscreen || undefined}
               className={
                 mainTerminalOpen
-                  ? TERMINAL_MODAL_CLASS
+                  ? `${styles.fullscreenPane} ${styles.terminalFullscreenPane}`
                   : fullscreen
                     ? styles.fullscreenPane
-                    : phone
-                      ? "order-2 min-w-0 space-y-4 lg:order-1"
-                      : "order-2 min-w-0 lg:order-1"
+                    : cn(
+                        "order-2 min-w-0 lg:order-1",
+                        phone && "space-y-4",
+                        fluidInlinePane && styles.inlinePane,
+                      )
               }
               ref={paneRef}
               role={fullscreen ? "dialog" : undefined}
@@ -3337,7 +3340,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               }}
             >
               {!phone && !mainTerminalOpen ? (
-                <div className={styles.paneBar}>
+                <div
+                  className={
+                    fullscreen ? `${styles.paneBar} ${styles.paneBarFullscreen}` : styles.paneBar
+                  }
+                >
                   {fullscreen ? (
                     <span className="font-bold uppercase">{activePane}</span>
                   ) : (
@@ -3369,7 +3376,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   )}
                   <button
                     aria-label={fullscreen ? "Exit fullscreen" : "Open pane fullscreen"}
-                    className={`${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`}
+                    className={
+                      fullscreen
+                        ? `${PANE_FULLSCREEN_EXIT_CLASS} ml-auto`
+                        : `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`
+                    }
                     onClick={() => {
                       if (fullscreen) closeFullscreen();
                       else if (activePane === "terminal" && canAttach)
@@ -3412,9 +3423,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     title={title}
                     onClose={mainTerminalOpen ? closeFullscreen : undefined}
                     closeButtonRef={mainTerminalOpen ? exitFullscreenRef : undefined}
+                    closeButtonClassName={
+                      mainTerminalOpen ? `${PANE_FULLSCREEN_EXIT_CLASS} ms-1` : undefined
+                    }
+                    hideHeader={!mainTerminalOpen}
+                    showConnectionStatusInToolbar={!mainTerminalOpen}
                     visible={activePane === "terminal" && !sidecarTerminalOpen}
                     autoFocus={false}
-                    focusRequest={terminalFocus}
                     overlayContainer={overlayContainer}
                   />
                 ) : (
@@ -3435,11 +3450,17 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     ? undefined
                     : segmentedTabId(paneId, "chat")
                 }
-                className="space-y-4"
+                className={
+                  phone ? "space-y-4" : activePane === "chat" ? styles.chatPane : styles.widgetsPane
+                }
               >
-                <div hidden={!phone && activePane !== "chat"}>
+                <div
+                  hidden={!phone && activePane !== "chat"}
+                  className={phone ? undefined : styles.chatTranscript}
+                >
                   {/* Conversation dialog - all agents */}
                   <ConversationView
+                    fillAvailableHeight={!phone}
                     visible={phone || activePane === "chat"}
                     entries={conversation?.entries ?? []}
                     messages={conversation?.messages ?? []}
@@ -3457,6 +3478,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </div>
                 <div
                   hidden={phone ? snippetPartition.owned.length === 0 : activePane !== "widgets"}
+                  className={
+                    !phone && snippetPartition.owned.length === 1 ? styles.singleWidget : undefined
+                  }
                   role={phone ? undefined : "tabpanel"}
                   id={segmentedPanelId(paneId, "widgets")}
                   aria-label={fullscreen ? "Widgets" : undefined}
@@ -3474,7 +3498,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     <p className="p-4 text-[var(--color-text-secondary)]">No widgets.</p>
                   )}
                 </div>
-                <div hidden={!phone && activePane !== "chat"} className="space-y-4">
+                <div
+                  hidden={!phone && activePane !== "chat"}
+                  className={phone ? "space-y-4" : "shrink-0 space-y-4"}
+                >
                   {/* Queued messages */}
                   {session.queuedMessages.messages.length > 0 ||
                   (session.queuedMessages.pipelineMessages?.length ?? 0) > 0 ? (
@@ -4494,9 +4521,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         </>
       ) : error ? (
         <>
-          <Link className="self-start" href={buildDashboardPath(projectId)}>
-            ← Back
-          </Link>
+          <SessionBackLink projectId={projectId} />
           <SessionLoadState failure={error} onRetry={loadSession} />
         </>
       ) : (

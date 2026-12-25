@@ -37,9 +37,11 @@ const OFF_CLASS: Record<SegmentedSize, string> = {
   menu: "text-[var(--color-text-tertiary)]",
   sheet: "text-[var(--color-text-tertiary)]",
   panel: "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]",
-  session:
-    "text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-hover-overlay)]",
+  session: "text-[var(--color-text-primary)] hover:bg-[var(--color-hover-overlay)]",
 };
+
+const SESSION_SELECTED_CLASS =
+  "border-[var(--color-border-strong)] border-b-2 border-b-[var(--color-accent)] bg-[var(--color-bg-base)] text-[var(--color-accent)]";
 
 const ON_CLASS =
   "bg-[var(--color-accent)] text-[var(--color-text-inverse)] focus-visible:outline-[var(--color-text-inverse)]";
@@ -126,7 +128,7 @@ export function Segmented<T extends string>({
             tabIndex={on || (current === -1 && index === 0) ? 0 : -1}
             className={`${CELL_CLASS[size]} font-bold uppercase tracking-meta outline-hidden transition-colors focus-visible:outline-1 focus-visible:outline-solid focus-visible:-outline-offset-2 ${
               index > 0 ? DIVIDER_CLASS[size] : ""
-            } ${on ? (size === "session" ? "border-[var(--color-border-default)] border-b-[var(--color-bg-base)] bg-[var(--color-bg-base)] text-[var(--color-text-primary)]" : ON_CLASS) : `${OFF_CLASS[size]} focus-visible:outline-[var(--color-accent)]`}`}
+            } ${on ? (size === "session" ? SESSION_SELECTED_CLASS : ON_CLASS) : `${OFF_CLASS[size]} focus-visible:outline-[var(--color-accent)]`}`}
             data-on={on || undefined}
             role={role}
             type="button"
@@ -139,7 +141,9 @@ export function Segmented<T extends string>({
             ) : null}
             {option.label}
             {option.count !== undefined ? (
-              <span className="hidden font-normal text-[var(--color-text-tertiary)] sm:inline">
+              <span
+                className={`hidden font-normal sm:inline ${size === "session" ? "text-[var(--color-text-secondary)]" : "text-[var(--color-text-tertiary)]"}`}
+              >
                 {option.count}
               </span>
             ) : null}

@@ -5,7 +5,7 @@ import { DirectTerminal } from "@/components/DirectTerminal";
 import { getSessionTitle } from "@/lib/format";
 import type { DashboardSession } from "@/lib/types";
 
-export const TERMINAL_MODAL_CLASS =
+const TERMINAL_MODAL_CLASS =
   "fixed inset-0 z-[90] overflow-hidden bg-[var(--color-modal-backdrop)] px-0 pb-2 pt-[max(0.5rem,var(--safe-top))] backdrop-blur-sm sm:px-3 sm:pb-3 sm:pt-3";
 
 interface TerminalModalProps {

@@ -240,15 +240,11 @@ async function openTerminal(page: Page, session: WorkingSession) {
 
 async function openTerminalPresentation(page: Page, sessionId: string) {
   const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
-  const terminalButton = page.getByRole("button", { name: "Terminal", exact: true });
-  const presentationButton = page.locator(
-    phone ? "button:not([data-session-strip] button)" : "[data-session-strip] button",
-  );
-  await terminalButton.and(presentationButton).click();
+  await page.getByRole(phone ? "button" : "tab", { name: "Terminal", exact: true }).click();
   const terminal = phone
     ? page.getByRole("dialog", { name: `Terminal ${sessionId}`, exact: true })
     : page.getByRole("tabpanel", { name: "Terminal", exact: true });
-  await expect(terminal.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+  await expect(terminal.getByTestId("direct-terminal-surface")).toHaveAttribute(
     "data-ws-status",
     "connected",
   );
@@ -898,7 +894,7 @@ test.describe("scenario migration E2E: terminal links", () => {
     await expect(trigger).toBeFocused();
 
     await trigger.click();
-    await terminal.getByTestId("direct-terminal-header").click();
+    await terminal.getByTestId("direct-terminal-surface").click();
     await expect(panel).toHaveCount(0);
 
     await trigger.click();

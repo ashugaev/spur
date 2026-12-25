@@ -326,17 +326,14 @@ describe("session header", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
-  it("places native Terminal and state actions inside the tint and deduplicates the agent menu", () => {
-    const onTerminal = vi.fn();
+  it("keeps one title, a dashboard link and only the state action in the strip", () => {
     const onPause = vi.fn(asyncNoop);
-    renderHeader(undefined, { terminalEligible: true, onTerminal, onPause });
+    renderHeader(undefined, { terminalEligible: true, onPause });
+    expect(screen.getByRole("link", { name: "Back to dashboard" })).toHaveAttribute("href", "/");
     const strip = screen.getByRole("status").closest<HTMLElement>("[data-session-strip]")!;
-    const terminal = within(strip).getByRole("button", { name: "Terminal" });
+    expect(strip).not.toHaveTextContent(longTitle);
+    expect(within(strip).queryByRole("button", { name: "Terminal" })).toBeNull();
     const pause = within(strip).getByRole("button", { name: "Pause" });
-    expect(terminal).toHaveClass("enabled:text-[var(--color-text-primary)]");
-    expect(pause).toHaveClass("enabled:text-[var(--color-text-primary)]");
-    fireEvent.click(terminal);
-    expect(onTerminal).toHaveBeenCalledOnce();
     fireEvent.click(pause);
     expect(onPause).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "Agent actions" }));
@@ -374,7 +371,6 @@ describe("session header", () => {
       if (!inStrip) fireEvent.click(trigger);
       const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: "Close Session" });
       expect(close).toBeEnabled();
-      expect(close).not.toHaveClass("enabled:text-[var(--color-text-primary)]");
       await act(async () => {
         fireEvent.click(close);
       });

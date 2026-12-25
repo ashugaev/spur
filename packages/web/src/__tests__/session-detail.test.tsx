@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect, useState, type ReactElement, type ReactNode, type RefObject } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SessionDetail } from "@/components/SessionDetail";
+import styles from "@/components/SessionHeader.module.css";
 import { requestAnswers } from "@/lib/request-answers";
 import type { SpurSessionView } from "@/lib/types";
 import { DEFAULT_SELF_DESTRUCT_CONDITION } from "@/lib/self-destruct";
@@ -39,6 +40,19 @@ function openSessionActions() {
   const trigger = sessionActionsTrigger();
   if (trigger.getAttribute("aria-expanded") !== "true") fireEvent.click(trigger);
   return within(screen.getByRole("menu", { name: trigger.getAttribute("aria-label")! }));
+}
+
+function expectTerminalAvailability(available: boolean) {
+  fireEvent.click(screen.getByRole("tab", { name: "Terminal", exact: true }));
+  const pane = screen.getByRole("tabpanel", { name: "Terminal", exact: true });
+  const terminal = within(pane).queryByRole("textbox", { name: "Native terminal draft" });
+  if (available) {
+    expect(terminal).toBeVisible();
+  } else {
+    expect(terminal).not.toBeInTheDocument();
+    expect(pane).toHaveTextContent("Terminal unavailable");
+  }
+  fireEvent.click(screen.getByRole("tab", { name: "Chat", exact: true }));
 }
 
 async function clickSessionAction(name: string) {
@@ -76,11 +90,15 @@ vi.mock("@/components/DirectTerminal", () => ({
   DirectTerminal: ({
     onClose,
     closeButtonRef,
+    closeButtonClassName,
+    hideHeader,
     sessionId,
     title,
   }: {
     onClose?: () => void;
     closeButtonRef?: RefObject<HTMLButtonElement | null>;
+    closeButtonClassName?: string;
+    hideHeader?: boolean;
     sessionId: string;
     title?: string;
   }) => {
@@ -91,12 +109,17 @@ vi.mock("@/components/DirectTerminal", () => ({
     return (
       <div>
         <div>{`Direct terminal ${sessionId}`}</div>
-        {title ? <div>{`Direct terminal title ${title}`}</div> : null}
+        {title && !hideHeader ? <div>{`Direct terminal title ${title}`}</div> : null}
         <div className="xterm">
           <input aria-label="Native terminal draft" />
         </div>
         {onClose ? (
-          <button ref={closeButtonRef} onClick={onClose} type="button">
+          <button
+            ref={closeButtonRef}
+            className={closeButtonClassName}
+            onClick={onClose}
+            type="button"
+          >
             Close terminal
           </button>
         ) : null}
@@ -10454,7 +10477,7 @@ describe("SessionDetail lifecycle operation", () => {
       expect(
         screen.getByText("Session is starting. Queued messages send after launch."),
       ).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Terminal" })).toBeEnabled();
+      expectTerminalAvailability(true);
     },
   );
 
@@ -10536,7 +10559,7 @@ describe("SessionDetail lifecycle operation", () => {
     expect(operationId).toMatch(/^[\da-f-]{36}$/);
     expect(screen.getByText("starting")).toBeInTheDocument();
     expect(screen.queryByText("working")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+    expectTerminalAvailability(false);
     expect(sessionActionsTrigger()).toBeDisabled();
     expect(screen.queryByRole("button", { name: /Send now/ })).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/^Message\.\.\./)).not.toBeInTheDocument();
@@ -10544,7 +10567,7 @@ describe("SessionDetail lifecycle operation", () => {
     await advance(4_000);
     expect(screen.queryByText("starting")).not.toBeInTheDocument();
     expect(screen.getByText("waiting")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Terminal" })).toBeEnabled();
+    expectTerminalAvailability(true);
     fireEvent.change(screen.getByPlaceholderText(/^Message\.\.\./), {
       target: { value: "Ready" },
     });
@@ -10616,7 +10639,7 @@ describe("SessionDetail lifecycle operation", () => {
     expect(pendingActions.getByRole("menuitem", { name: "Logs" })).toBeEnabled();
     expect(screen.getByText("starting")).toBeInTheDocument();
     expect(screen.queryByText("working")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+    expectTerminalAvailability(false);
     current = sessionFixture({
       status: "errored",
       state: "error",
@@ -10669,7 +10692,7 @@ describe("SessionDetail lifecycle operation", () => {
       if (action === "reopen") {
         expect(screen.getByText("starting")).toBeInTheDocument();
         expect(screen.queryByText("working")).not.toBeInTheDocument();
-        expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+        expectTerminalAvailability(false);
         expect(sessionActionsTrigger()).toBeDisabled();
         expect(screen.queryByRole("button", { name: /Send now/ })).not.toBeInTheDocument();
       } else {
@@ -10683,7 +10706,7 @@ describe("SessionDetail lifecycle operation", () => {
       expect(screen.getByRole("button", { name: "Pause" })).toBeEnabled();
       expect(screen.queryByText("starting")).not.toBeInTheDocument();
       expect(screen.getByText("waiting")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Terminal" })).toBeEnabled();
+      expectTerminalAvailability(true);
       current = sessionFixture({ lifecycle: receipt(operationId, "pending", 1, action) });
       await advance(4_000);
       expect(screen.getByRole("button", { name: "Pause" })).toBeEnabled();
@@ -10936,6 +10959,7 @@ describe("SessionDetail snippets", () => {
     const queued = screen.getByRole("heading", { name: /queued messages/i });
     fireEvent.click(screen.getByRole("tab", { name: /^Widgets/ }));
     const snippets = await screen.findByRole("heading", { name: /^Snippets/ });
+    expect(screen.getByRole("tabpanel", { name: /^Widgets/ })).toHaveClass(styles.singleWidget);
     expect(screen.getByRole("tabpanel", { name: /^Widgets/ })).toContainElement(snippets);
     expect(queued).not.toBeVisible();
     expect(snippets.className).toBe(dialogHeading.className);
@@ -11018,6 +11042,7 @@ describe("SessionDetail snippets", () => {
     await screen.findByTitle("Alpha");
     expect(screen.getByTitle("Delta")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /^Snippets/ })).toHaveTextContent("7");
+    expect(screen.getByRole("tabpanel", { name: /^Widgets/ })).not.toHaveClass(styles.singleWidget);
     expect(screen.getByText(/Not mounted · limit 4/)).toBeInTheDocument();
     expect(screen.getByText(/snippet\.api-a1b2\.big\.html · updated/)).toBeInTheDocument();
     expect(screen.queryByTitle("Echo")).not.toBeInTheDocument();
@@ -11147,10 +11172,27 @@ describe("SessionDetail functional panes", () => {
     expect(window.location.pathname).toBe("/sessions/api-a1");
   });
 
+  it("keeps the transcript scroll container and composer mounted in fluid desktop Chat", async () => {
+    render(<SessionDetail sessionId="api-a1" />);
+    const transcript = await screen.findByTestId("conversation-scroll");
+    const composer = screen.getByPlaceholderText(/^Message/);
+    expect(transcript).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+    expect(transcript).not.toHaveClass("max-h-[50dvh]");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open pane fullscreen" }));
+    const dialog = screen.getByRole("dialog", { name: /^chat api-a1$/i });
+    expect(within(dialog).getByTestId("conversation-scroll")).toBe(transcript);
+    expect(within(dialog).getByPlaceholderText(/^Message/)).toBe(composer);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
+    expect(screen.getByTestId("conversation-scroll")).toBe(transcript);
+    expect(screen.getByPlaceholderText(/^Message/)).toBe(composer);
+  });
+
   it("retains one main terminal and its draft through pane changes and same-instance fullscreen", async () => {
     render(<SessionDetail sessionId="api-a1" />);
     fireEvent.click(await screen.findByRole("tab", { name: "Terminal" }));
     const draft = await screen.findByRole("textbox", { name: "Native terminal draft" });
+    expect(screen.queryByText(/^Direct terminal title /)).not.toBeInTheDocument();
     fireEvent.change(draft, { target: { value: "native input" } });
     fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
@@ -11159,6 +11201,8 @@ describe("SessionDetail functional panes", () => {
     expect(window.location.search).toBe("?terminal=api-a1");
     const dialog = screen.getByRole("dialog", { name: "Terminal api-a1" });
     const close = within(dialog).getByRole("button", { name: "Close terminal", exact: true });
+    expect(dialog).toHaveClass(styles.terminalFullscreenPane);
+    expect(close).toHaveClass(styles.paneFullscreenExit);
     expect(dialog).toContainElement(draft);
     expect(close).toHaveFocus();
     expect(screen.queryByRole("button", { name: "Exit fullscreen" })).not.toBeInTheDocument();
@@ -11168,6 +11212,7 @@ describe("SessionDetail functional panes", () => {
     expect(screen.getByRole("dialog", { name: "Terminal api-a1" })).toBeInTheDocument();
     fireEvent.click(close);
     expect(window.location.search).toBe("");
+    expect(screen.queryByText(/^Direct terminal title /)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open pane fullscreen" })).toHaveFocus();
     expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toHaveValue(
       "native input",
@@ -11214,6 +11259,7 @@ describe("SessionDetail functional panes", () => {
       ).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Desk · 1" })).toBeInTheDocument();
       expect(screen.getByPlaceholderText(/^Message/)).toBeVisible();
+      expect(await screen.findByTestId("conversation-scroll")).toHaveClass("max-h-[50dvh]");
       expect(screen.queryByText("No widgets.")).not.toBeVisible();
       expect(screen.queryByText("No artifacts.")).not.toBeInTheDocument();
       const menu = openSessionActions();
@@ -11342,7 +11388,9 @@ describe("SessionDetail functional panes", () => {
     expect(
       within(dialog).queryByRole("button", { name: "Close terminal" }),
     ).not.toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
+    const close = within(dialog).getByRole("button", { name: "Exit fullscreen" });
+    expect(close).toHaveClass(styles.paneFullscreenExit);
+    fireEvent.click(close);
     expect(screen.queryByRole("dialog", { name: "Terminal api-a1" })).not.toBeInTheDocument();
     expect(terminalMounted).not.toHaveBeenCalled();
   });

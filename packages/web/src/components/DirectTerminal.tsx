@@ -36,6 +36,7 @@ import { ToastViewport } from "@/components/Toast";
 import { useToasts } from "@/hooks/useToasts";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
 import { useTheme } from "@/lib/theme-context";
+import { resolveTerminalStatus } from "@/lib/terminal-status";
 import { isQuotaBlockedPayload, type SpurSessionState } from "@/lib/types";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import {
@@ -57,14 +58,14 @@ interface DirectTerminalProps {
   title?: string;
   onClose?: () => void;
   closeButtonRef?: RefObject<HTMLButtonElement | null>;
+  closeButtonClassName?: string;
   /** Embedded in a dialog that already carries a title and close button. */
   hideHeader?: boolean;
+  showConnectionStatusInToolbar?: boolean;
   /** Phone-only Esc, up and down keys under the terminal, for native CLI prompts; Enter is in the control row. */
   keyBar?: boolean;
   visible?: boolean;
   autoFocus?: boolean;
-  /** Explicit focus intent; unlike reconnect, a new value can request focus. */
-  focusRequest?: number;
   overlayContainer?: HTMLElement | null;
 }
 
@@ -259,11 +260,12 @@ export function DirectTerminal({
   title,
   onClose,
   closeButtonRef,
+  closeButtonClassName,
   hideHeader = false,
+  showConnectionStatusInToolbar = false,
   keyBar = false,
   visible = true,
   autoFocus = true,
-  focusRequest = 0,
   overlayContainer,
 }: DirectTerminalProps) {
   const terminalRef = useRef<HTMLDivElement>(null);
@@ -276,23 +278,7 @@ export function DirectTerminal({
   const autoFocusRef = useRef(autoFocus);
   visibleRef.current = visible;
   autoFocusRef.current = autoFocus;
-  const pendingFocusRef = useRef<Element | null>(null);
-  const lastFocusRequestRef = useRef(0);
   const voiceModalOpenRef = useRef(false);
-  const focusTerminal = useCallback(() => {
-    if (!visibleRef.current) return;
-    const modal = document.activeElement?.closest('[aria-modal="true"]');
-    if (voiceModalOpenRef.current || (modal && !modal.contains(terminalRef.current))) {
-      pendingFocusRef.current = null;
-      return;
-    }
-    const origin = pendingFocusRef.current;
-    if (!origin || document.activeElement !== origin) return;
-    const terminal = terminalInstanceRef.current;
-    if (!terminal) return;
-    pendingFocusRef.current = null;
-    terminal.focus();
-  }, []);
   const resizeTerminal = useCallback(() => {
     const container = terminalRef.current;
     const terminal = terminalInstanceRef.current;
@@ -435,30 +421,8 @@ export function DirectTerminal({
   }, [overlayContainer, visible, voice.voiceModalOpen]);
 
   useEffect(() => {
-    if (!visible) {
-      pendingFocusRef.current = null;
-      return;
-    }
-    resizeTerminal();
+    if (visible) resizeTerminal();
   }, [resizeTerminal, visible]);
-
-  useEffect(() => {
-    if (focusRequest === lastFocusRequestRef.current) return;
-    lastFocusRequestRef.current = focusRequest;
-    if (!visible || focusRequest === 0) return;
-    pendingFocusRef.current = document.activeElement;
-    focusTerminal();
-  }, [focusRequest, focusTerminal, visible]);
-
-  useEffect(() => {
-    const cancelPendingFocus = (event: FocusEvent) => {
-      if (pendingFocusRef.current && event.target !== pendingFocusRef.current) {
-        pendingFocusRef.current = null;
-      }
-    };
-    document.addEventListener("focusin", cancelPendingFocus);
-    return () => document.removeEventListener("focusin", cancelPendingFocus);
-  }, []);
 
   const addVoiceImageFiles = useCallback(
     (files: FileList | File[] | null) => {
@@ -746,7 +710,6 @@ export function DirectTerminal({
         fitRef.current = fit;
         if (visibleRef.current && autoFocusRef.current && !voiceModalOpenRef.current)
           terminal.focus();
-        focusTerminal();
         resizeTerminal();
 
         const scanTerminalLinks = (mode: "merge" | "keep" | "reset") => {
@@ -1024,16 +987,8 @@ export function DirectTerminal({
       terminal?.dispose();
       terminalInstanceRef.current = null;
       fitRef.current = null;
-      pendingFocusRef.current = null;
     };
-  }, [
-    clearPendingAckTimers,
-    focusTerminal,
-    rejectPendingAck,
-    resizeTerminal,
-    sendTerminalInput,
-    sessionId,
-  ]);
+  }, [clearPendingAckTimers, rejectPendingAck, resizeTerminal, sendTerminalInput, sessionId]);
 
   // Swap the live xterm theme when the UI theme changes, without tearing
   // down the websocket connection (that effect intentionally excludes `theme`).
@@ -1081,6 +1036,9 @@ export function DirectTerminal({
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </>
   );
+  const toolbarStatus = showConnectionStatusInToolbar
+    ? resolveTerminalStatus(status, activity, error)
+    : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-terminal-bg)] sm:border">
@@ -1111,7 +1069,10 @@ export function DirectTerminal({
             <button
               ref={closeButtonRef}
               aria-label="Close terminal"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
+              className={
+                closeButtonClassName ??
+                "inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
+              }
               onClick={onClose}
               type="button"
             >
@@ -1133,6 +1094,7 @@ export function DirectTerminal({
       <div
         className="min-h-0 flex-1 px-1.5 py-0 sm:p-1.5"
         data-testid="direct-terminal-surface"
+        data-ws-status={status}
         onPasteCapture={handleTerminalPaste}
       >
         {/* Touch phones overlay the scrollbar, but FitAddon still reserves its fixed 14px
@@ -1300,6 +1262,16 @@ export function DirectTerminal({
                 </div>
               ) : null}
             </div>
+          ) : null}
+          {toolbarStatus ? (
+            <span
+              className={status === "connected" ? "sr-only" : "min-w-0 truncate text-label"}
+              role="status"
+              style={{ color: toolbarStatus.colorVar }}
+              title={status === "connected" ? undefined : toolbarStatus.title}
+            >
+              {status === "connected" ? "Terminal connected" : toolbarStatus.title}
+            </span>
           ) : null}
           <div className="relative ml-auto" ref={arrowMenuRef}>
             <button

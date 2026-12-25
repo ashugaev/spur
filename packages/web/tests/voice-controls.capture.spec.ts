@@ -139,9 +139,9 @@ test.describe("voice controls capture", () => {
     await mockVoiceTranscribe(page, "Sample transcribed message for the screenshot");
 
     await page.goto(`/sessions/${session.id}`);
-    await page.getByRole("button", { name: "Terminal", exact: true }).click();
+    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
     const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
-    await expect(terminal.getByTestId("direct-terminal-header-status-dot")).toHaveAttribute(
+    await expect(terminal.getByTestId("direct-terminal-surface")).toHaveAttribute(
       "data-ws-status",
       "connected",
     );

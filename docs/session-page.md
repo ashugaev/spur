@@ -1,6 +1,7 @@
 # Agent page
 
 Select an agent through its route tabs or the phone Desk menu.
+Use Back to dashboard to return to the selected project.
 Desktop Spawn agent opens another agent in the same checkout with the existing branch defaults.
 
 On desktop, select Terminal, Chat, Widgets or Artifacts beneath the status strip.
@@ -8,7 +9,7 @@ Chat opens by default; empty panes remain available.
 Pane changes preserve the selected agent's drafts, files and interactive state.
 Agent navigation retains the existing route reset behavior; pane selection has no global preference.
 
-- Terminal: live native input/output; the tinted-strip shortcut opens it inline.
+- Terminal opens inline with live native input and output. Fullscreen adds the title bar.
 - Chat: dialogue, questions, queued messages and composer; secondary links and Services follow the composer.
 - Widgets: owned [session snippets](snippets.md), including their actions and fullscreen view.
 - Artifacts: categories, formats, grid/list and preview controls.
