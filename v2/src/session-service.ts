@@ -15170,16 +15170,15 @@ export class SessionService {
     links: readonly { label: string; url?: string }[],
     signal: AbortSignal,
   ): Promise<SessionSummaryPage> {
-    await this.taskBinder.ready();
     const binding = this.transitionsBinding;
     const matchesState = (state: SessionState) =>
       !query.states.length || query.states.includes(state);
     const matchesLinks = (slots: SessionSlots | undefined) =>
       matchesSessionLinks(slots?.links ?? [], links);
     const filterByLink = links.length > 0;
-    const scoped = this.taskBinder
-      .bindRecords(listSessions(this.config.dataDir, query.projects))
-      .filter((record) => !query.projects.length || query.projects.includes(record.project));
+    const scoped = listSessions(this.config.dataDir, query.projects).filter(
+      (record) => !query.projects.length || query.projects.includes(record.project),
+    );
     const historyRevision = query.checkHistory ? this.summaryHistoryRevision(scoped) : undefined;
     const candidates = scoped
       .filter((record) => {

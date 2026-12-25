@@ -131,7 +131,7 @@ it("H1 reads backfill legacy sessions once per desk across concurrent routes and
   expect((await call("GET", "/sessions/demo-bbbb")).body["taskId"]).toBe(byId.get("demo-aaaa"));
 });
 
-it("H1b the summary view alone backfills the record files without adding taskId to its rows", async () => {
+it("H1b the summary view binds nothing and adds no taskId to its rows", async () => {
   vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
   const setup = await prepare();
   setup.seedDesks();
@@ -141,8 +141,8 @@ it("H1b the summary view alone backfills the record files without adding taskId 
   expect(summary.status).toBe(200);
   expect(JSON.stringify(summary.body)).not.toContain("taskId");
   for (const id of ["demo-aaaa", "demo-bbbb", "demo-cccc"])
-    expect(setup.raw(id).taskId).toBeTruthy();
-  expect(await demoTaskCount(call)).toBe(2);
+    expect(setup.raw(id).taskId).toBeUndefined();
+  expect(await demoTaskCount(call)).toBe(0);
 });
 
 it("H2 a restart keeps the task ids and creates no new tasks", async () => {

@@ -352,18 +352,19 @@ describe("read backfill", () => {
     expect(again.every((record) => record === readSession(f.dataDir, record.id))).toBe(true);
   });
 
-  it("S8 listSummary backfills the record files without adding taskId to the rows", async () => {
+  it("S8 listSummary binds nothing and adds no taskId to the rows", async () => {
     const f = fixture();
     const service = f.fresh();
     writeSession(f.dataDir, f.legacy("test-aaaa"));
     const page = await service.listSummary(
-      parseSessionSummaryQuery(new URLSearchParams()),
+      parseSessionSummaryQuery(new URLSearchParams({ scope: "all" })),
       [],
       new AbortController().signal,
     );
-    expect(f.raw("test", "test-aaaa").taskId).toBe("1");
+    expect(page.sessions).toHaveLength(1);
+    expect(f.raw("test", "test-aaaa").taskId).toBeUndefined();
     expect(JSON.stringify(page)).not.toContain("taskId");
-    expect(f.tasks()).toHaveLength(1);
+    expect(f.tasks()).toHaveLength(0);
   });
 });
 
