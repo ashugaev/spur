@@ -3829,6 +3829,7 @@ export function createProgram(cliEntrypoint: string): Command {
       [],
     )
     .option("--prompt-file <path|->", "Read the task prompt from a file, or stdin with -")
+    .option("--task <id>", "Start the session on an existing task of the project")
     .option(
       "--idempotency-key <key>",
       "Retry-safe key: a repeat with the same key and request returns the existing session",
@@ -3932,6 +3933,7 @@ export function createProgram(cliEntrypoint: string): Command {
         ...(overrides !== undefined ? { overrides } : {}),
         ...(subscriptions ? { subscriptions } : {}),
         ...(links.length > 0 ? { slots: { links } } : {}),
+        ...(options.task !== undefined ? { taskId: options.task as string } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         ...(options.force || options.forceQuota ? { forceQuota: true } : {}),
       };

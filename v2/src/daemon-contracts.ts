@@ -187,6 +187,11 @@ const spawn = body("SpawnSessionRequest", [
     "string",
     "Reuse the named session workspace. Takes closeout from a completed, killed, errored, budget-limited, token-budget-stopped or manually paused owner.",
   ),
+  field(
+    "taskId",
+    "string",
+    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found.",
+  ),
   field("originalTaskPrompt", "string", "Original task retained across task handoffs."),
   field("bareSpawnMessage", "boolean", "Use the supplied task without normal spawn wrapping."),
   field("configPath", "string", "Project configuration path."),
