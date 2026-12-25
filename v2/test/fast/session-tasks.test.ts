@@ -1,0 +1,506 @@
+import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { eventLogPath } from "../../src/event-log.js";
+import { listSessions, readSession, sessionFilePath, writeSession } from "../../src/metadata.js";
+import {
+  SessionTaskBinder,
+  TASK_BACKFILL_BATCH_DESKS,
+  type BinderLogEvent,
+} from "../../src/session-tasks.js";
+import * as taskStore from "../../src/task-store.js";
+import { runTaskTransaction, TaskError } from "../../src/tasks.js";
+import type { SessionRecord } from "../../src/types.js";
+import { createTempDir } from "../helpers/common.js";
+
+// ESM spies cannot replace these exports; the mock passes through unless a test overrides it.
+vi.mock("../../src/metadata.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/metadata.js")>();
+  return {
+    ...actual,
+    readSession: vi.fn(actual.readSession),
+    writeSession: vi.fn(actual.writeSession),
+  };
+});
+
+let clock = Date.parse("2026-01-01T00:00:00.000Z");
+
+function rec(id: string, overrides: Partial<SessionRecord> = {}): SessionRecord {
+  clock += 1000;
+  const at = new Date(clock).toISOString();
+  return {
+    id,
+    project: "demo",
+    agent: "claude",
+    prompt: `prompt of ${id}`,
+    branch: "main",
+    worktree: false,
+    worktreePath: "/tmp/spur-session-tasks",
+    tmuxSession: id,
+    launchCommand: "claude",
+    status: "completed",
+    createdAt: at,
+    updatedAt: at,
+    ...overrides,
+  };
+}
+
+async function setup() {
+  const dataDir = await createTempDir("spur-session-tasks-");
+  const log = vi.fn<BinderLogEvent>();
+  const dirs = { current: dataDir };
+  const binder = new SessionTaskBinder(() => dirs.current, log);
+  await binder.ready();
+  const write = (...records: SessionRecord[]) => {
+    for (const record of records) writeSession(dataDir, record);
+  };
+  const tasks = (project = "demo", directory = dataDir) =>
+    runTaskTransaction(taskStore, directory, (tx) => tx.list(project, { limit: 100 }));
+  const bindings = () =>
+    runTaskTransaction(taskStore, dataDir, (tx) =>
+      (
+        tx.db
+          .prepare("SELECT project_id, binding_key, task_id FROM task_bindings ORDER BY 1, 2")
+          .all() as unknown as { project_id: string; binding_key: string; task_id: string }[]
+      ).map((row) => `${row.project_id}/${row.binding_key}=${row.task_id}`),
+    );
+  const createdEvents = () => {
+    try {
+      return readFileSync(eventLogPath(dataDir), "utf8")
+        .split("\n")
+        .filter((line) => line.includes('"event":"task.created"')).length;
+    } catch {
+      return 0;
+    }
+  };
+  const holdLock = (directory = dataDir) => {
+    taskStore.TaskStore.exists(directory) || new taskStore.TaskStore(directory).close();
+    const raw = new DatabaseSync(join(directory, "tasks.sqlite"));
+    raw.exec("PRAGMA busy_timeout = 0");
+    raw.exec("BEGIN IMMEDIATE");
+    let held = true;
+    const release = () => {
+      if (!held) return;
+      held = false;
+      raw.exec("ROLLBACK");
+      raw.close();
+    };
+    onTestFinished(release);
+    return release;
+  };
+  return { dataDir, dirs, log, binder, write, tasks, bindings, createdEvents, holdLock };
+}
+
+it("B1 bindPlaceholder on a new desk creates one task with derived title, description and initial status", async () => {
+  const { dataDir, binder, tasks, createdEvents } = await setup();
+  const long = "x".repeat(300);
+  const id = binder.bindPlaceholder(
+    rec("demo-ab12", {
+      workspaceId: "demo-ab12",
+      originalTaskPrompt: `\n  \n  ${long}   tail\nsecond`,
+    }),
+    {},
+  );
+  expect(id).toBe("1");
+  const [task] = tasks();
+  expect(task?.title).toBe(long.slice(0, 200));
+  expect(task?.description).toBe(`\n  \n  ${long}   tail\nsecond`);
+  expect(task).toMatchObject({ status: "backlog", priority: "normal", source: { kind: "manual" } });
+  expect(createdEvents()).toBe(1);
+
+  const big = binder.bindPlaceholder(
+    rec("demo-cd34", { workspaceId: "demo-cd34", originalTaskPrompt: "y".repeat(25_000) }),
+    {},
+  );
+  expect(tasks().find((entry) => entry.id === big)?.description).toHaveLength(20_000);
+
+  const empty = binder.bindPlaceholder(
+    rec("demo-ef56", { workspaceId: "demo-ef56", prompt: "", originalTaskPrompt: "  \n " }),
+    {},
+  );
+  expect(tasks().find((entry) => entry.id === empty)?.title).toBe("Session demo-ef56");
+
+  runTaskTransaction(taskStore, dataDir, (tx) =>
+    tx.putStatusSet(
+      "other",
+      0,
+      {
+        statuses: [
+          { id: "queued", name: "Queued", order: 1 },
+          { id: "closed", name: "Closed", order: 2 },
+        ],
+        initialStatus: "queued",
+        finalStatuses: ["closed"],
+      },
+      new Date().toISOString(),
+    ),
+  );
+  binder.bindPlaceholder(
+    rec("other-ab12", { project: "other", workspaceId: "other-ab12", originalTaskPrompt: "t" }),
+    {},
+  );
+  expect(tasks("other")[0]?.status).toBe("queued");
+  expect(createdEvents()).toBe(4);
+});
+
+it("B2 a second placeholder of the same desk joins its task", async () => {
+  const { write, binder, tasks, createdEvents } = await setup();
+  const anchor = rec("demo-ab12", { workspaceId: "demo-ab12", originalTaskPrompt: "anchor" });
+  const first = binder.bindPlaceholder(anchor, {});
+  write({ ...anchor, taskId: first });
+  const second = binder.bindPlaceholder(
+    rec("demo-cd34", { workspaceId: "demo-ab12", originalTaskPrompt: "sibling" }),
+    {},
+  );
+  expect(second).toBe(first);
+  expect(tasks()).toHaveLength(1);
+  expect(createdEvents()).toBe(1);
+});
+
+it("B3 request taskId: existing binds, unknown 404, other project 404, bad shape 400, early check never creates the file", async () => {
+  const { dataDir, binder, tasks } = await setup();
+  const fresh = rec("demo-ab12", { workspaceId: "demo-ab12" });
+  const missing = (call: () => unknown) => {
+    try {
+      call();
+    } catch (error) {
+      if (error instanceof TaskError) return error;
+      throw error;
+    }
+    throw new Error("expected TaskError");
+  };
+
+  const early = missing(() => binder.assertSpawnTask({ project: "demo", taskId: "1" }));
+  expect(early.statusCode).toBe(404);
+  expect(existsSync(join(dataDir, "tasks.sqlite"))).toBe(false);
+  expect(() => binder.assertSpawnTask({ project: "demo" })).not.toThrow();
+
+  const base = binder.bindPlaceholder(rec("demo-aa00", { workspaceId: "demo-aa00" }), {});
+  const revision = tasks()[0]?.revision;
+  expect(binder.bindPlaceholder(fresh, { taskId: base })).toBe(base);
+  expect(tasks()).toHaveLength(1);
+  expect(tasks()[0]?.revision).toBe(revision);
+  expect(() => binder.assertSpawnTask({ project: "demo", taskId: base })).not.toThrow();
+
+  const unknown = missing(() => binder.bindPlaceholder(fresh, { taskId: "99" }));
+  expect(unknown.statusCode).toBe(404);
+  expect(unknown.payload).toMatchObject({
+    code: "task_not_found",
+    project: "demo",
+    taskId: "99",
+  });
+  const otherProject = missing(() =>
+    binder.bindPlaceholder(rec("web-ab12", { project: "web", workspaceId: "web-ab12" }), {
+      taskId: base,
+    }),
+  );
+  expect(otherProject.statusCode).toBe(404);
+  expect(missing(() => binder.assertSpawnTask({ project: "web", taskId: base })).statusCode).toBe(
+    404,
+  );
+
+  for (const bad of [5, "", null]) {
+    const error = missing(() =>
+      binder.bindPlaceholder(fresh, { taskId: bad as unknown as string }),
+    );
+    expect(error.statusCode).toBe(400);
+    expect(error.payload.code).toBe("invalid_task");
+  }
+  const combined = missing(() =>
+    binder.bindPlaceholder(rec("demo-cd34", { workspaceId: "demo-aa00" }), { taskId: base }),
+  );
+  expect(combined.statusCode).toBe(400);
+  expect(
+    missing(() =>
+      binder.assertSpawnTask({
+        project: "demo",
+        taskId: base,
+        reuseWorkspaceSessionId: "demo-aa00",
+      }),
+    ).statusCode,
+  ).toBe(400);
+});
+
+it("B4 existing-desk seed comes from the anchor, else the earliest member, never the reading route", async () => {
+  const { write, binder, tasks, bindings } = await setup();
+  const anchor = rec("demo-aaaa", { originalTaskPrompt: "anchor task" });
+  const sibling = rec("demo-bbbb", { workspaceId: "demo-aaaa", originalTaskPrompt: "later" });
+  const first = rec("demo-c1c1", { workspaceId: "demo-cccc", originalTaskPrompt: "first" });
+  const second = rec("demo-c2c2", { workspaceId: "demo-cccc", originalTaskPrompt: "second" });
+  write(anchor, sibling, first, second);
+
+  binder.bindRecords([sibling]);
+  binder.bindRecords([second]);
+  expect(
+    tasks()
+      .map((task) => task.title)
+      .sort(),
+  ).toEqual(["anchor task", "first"]);
+  expect((await bindings()).every((row) => row.includes("/desk:"))).toBe(true);
+});
+
+it("B5 bindRecords backfills legacy desks, returns readSession objects and the input array when nothing is unbound", async () => {
+  const { dataDir, binder, write, tasks, createdEvents } = await setup();
+  const anchor = rec("demo-aaaa");
+  const sibling = rec("demo-bbbb", { workspaceId: "demo-aaaa" });
+  const legacy = rec("demo-cccc");
+  Object.assign(legacy, { deskId: "demo-aaaa" });
+  const single = rec("demo-dddd");
+  const other = rec("web-eeee", { project: "web" });
+  write(anchor, sibling, legacy, single, other);
+
+  const input = listSessions(dataDir);
+  const output = binder.bindRecords(input);
+  expect(output).toHaveLength(5);
+  expect(tasks()).toHaveLength(2);
+  expect(tasks("web")).toHaveLength(1);
+  for (const record of output) {
+    const raw = JSON.parse(
+      readFileSync(sessionFilePath(dataDir, record.project, record.id), "utf8"),
+    );
+    expect(raw.taskId).toBeTruthy();
+    expect(record).toBe(readSession(dataDir, record.id));
+  }
+  const ids = new Map(output.map((record) => [record.id, record.taskId]));
+  expect(ids.get("demo-aaaa")).toBe(ids.get("demo-bbbb"));
+  expect(ids.get("demo-aaaa")).toBe(ids.get("demo-cccc"));
+  expect(ids.get("demo-dddd")).not.toBe(ids.get("demo-aaaa"));
+  expect(createdEvents()).toBe(3);
+
+  const bound = listSessions(dataDir);
+  const again = binder.bindRecords(bound);
+  expect(again).toBe(bound);
+  expect(createdEvents()).toBe(3);
+  expect(binder.bindRecords([bound[0] as SessionRecord])[0]).toBe(bound[0]);
+});
+
+it("B6 25 interleaved callers create one task per desk", async () => {
+  const { dataDir, binder, write, tasks } = await setup();
+  const records: SessionRecord[] = [];
+  for (let desk = 0; desk < 5; desk += 1) {
+    const anchor = rec(`demo-a${desk}a${desk}`);
+    records.push(
+      anchor,
+      ...[1, 2, 3, 4].map((n) => rec(`demo-s${desk}${n}${n}${n}`, { workspaceId: anchor.id })),
+    );
+  }
+  write(...records);
+  await Promise.all(
+    records.map((record, index) =>
+      binder.ready().then(() => {
+        if (index % 2 === 0) binder.bindRecords(listSessions(dataDir));
+        else binder.bindRecords([readSession(dataDir, record.id) as SessionRecord]);
+      }),
+    ),
+  );
+  expect(tasks()).toHaveLength(5);
+  expect(listSessions(dataDir).every((record) => record.taskId)).toBe(true);
+});
+
+it("B7 a restart mid-backfill reuses committed bindings", async () => {
+  const { dataDir, dirs, log, binder, write, tasks } = await setup();
+  write(rec("demo-aaaa"), rec("demo-bbbb", { workspaceId: "demo-aaaa" }), rec("demo-cccc"));
+  const first = new Map(binder.bindRecords(listSessions(dataDir)).map((r) => [r.id, r.taskId]));
+  for (const record of listSessions(dataDir)) {
+    const { taskId: _dropped, ...rest } = record;
+    writeSession(dataDir, rest);
+  }
+  const restarted = new SessionTaskBinder(() => dirs.current, log);
+  await restarted.ready();
+  const second = new Map(restarted.bindRecords(listSessions(dataDir)).map((r) => [r.id, r.taskId]));
+  expect(second).toEqual(first);
+  expect(tasks()).toHaveLength(2);
+});
+
+it("B8 a busy store leaves records unbound, logs once per streak and recovers", async () => {
+  const { dataDir, binder, write, log, holdLock, tasks } = await setup();
+  write(rec("demo-aaaa"));
+  const release = holdLock();
+  for (let call = 0; call < 3; call += 1) {
+    const input = listSessions(dataDir);
+    const output = binder.bindRecords(input);
+    expect(output[0]).toBe(input[0]);
+  }
+  expect(listSessions(dataDir)[0]?.taskId).toBeUndefined();
+  expect(log).toHaveBeenCalledTimes(1);
+  expect(log.mock.calls[0]?.[1]).toMatchObject({
+    level: "warn",
+    details: { trigger: "read", workspaceIds: 1 },
+  });
+  expect(() => binder.bindPlaceholder(rec("demo-ab12", { workspaceId: "demo-ab12" }), {})).toThrow(
+    TaskError,
+  );
+  try {
+    binder.bindPlaceholder(rec("demo-ab12", { workspaceId: "demo-ab12" }), {});
+  } catch (error) {
+    expect((error as TaskError).statusCode).toBe(503);
+  }
+  release();
+  expect(binder.bindRecords(listSessions(dataDir))[0]?.taskId).toBe("1");
+  expect(tasks()).toHaveLength(1);
+});
+
+it("B8b the read path catches range exhaustion per project; seed and post-commit errors propagate", async () => {
+  const { dataDir, binder, write, log, bindings } = await setup();
+  runTaskTransaction(taskStore, dataDir, (tx) =>
+    tx.db
+      .prepare(
+        "INSERT INTO tasks (project_id, id, revision, title) VALUES ('x', '999999999999999', 1, 'top')",
+      )
+      .run(),
+  );
+  write(rec("x-aaaa", { project: "x" }), rec("demo-aaaa"));
+  const output = binder.bindRecords(listSessions(dataDir));
+  expect(output.find((record) => record.project === "x")?.taskId).toBeUndefined();
+  expect(output.find((record) => record.project === "demo")?.taskId).toBe("1");
+  expect(log).toHaveBeenCalledTimes(1);
+  expect(log.mock.calls[0]?.[1].projectId).toBe("x");
+  expect(String(log.mock.calls[0]?.[1].details["error"])).toContain("range is exhausted");
+  expect((await bindings()).length).toBe(1);
+});
+
+it("B8c phase A drops records archived after listing", async () => {
+  const { dataDir, binder, write, tasks } = await setup();
+  write(rec("demo-aaaa"));
+  const input = listSessions(dataDir);
+  const archive = join(dataDir, "sessions-archive", "demo");
+  mkdirSync(archive, { recursive: true });
+  renameSync(sessionFilePath(dataDir, "demo", "demo-aaaa"), join(archive, "demo-aaaa.json"));
+  expect(binder.bindRecords(input)).toEqual(input);
+  expect(existsSync(join(dataDir, "tasks.sqlite")) ? tasks() : []).toHaveLength(0);
+});
+
+it("B14 startup failures always log with trigger startup; read failures dedupe", async () => {
+  const { dataDir, binder, write, log, holdLock } = await setup();
+  write(rec("demo-aaaa"));
+  holdLock();
+  for (let call = 0; call < 3; call += 1) {
+    binder.bindRecords(listSessions(dataDir), "startup");
+  }
+  expect(log).toHaveBeenCalledTimes(3);
+  expect(log.mock.calls.every(([, entry]) => entry.details["trigger"] === "startup")).toBe(true);
+});
+
+it("B9 taskIdFor resolves a legacy record without writing it and answers repeats from the cache", async () => {
+  const { dataDir, binder, write, tasks } = await setup();
+  write(rec("demo-aaaa"));
+  const before = readFileSync(sessionFilePath(dataDir, "demo", "demo-aaaa"), "utf8");
+  const record = readSession(dataDir, "demo-aaaa") as SessionRecord;
+  const id = await binder.taskIdFor(record);
+  expect(id).toBe("1");
+  expect(readFileSync(sessionFilePath(dataDir, "demo", "demo-aaaa"), "utf8")).toBe(before);
+  expect(await binder.taskIdFor(record)).toBe("1");
+  expect(tasks()).toHaveLength(1);
+  expect(await binder.taskIdFor({ ...record, taskId: "9" })).toBe("9");
+});
+
+it("B10 nothing unbound never creates tasks.sqlite", async () => {
+  const { dataDir, binder, write } = await setup();
+  write(rec("demo-aaaa", { taskId: "4" }));
+  const input = listSessions(dataDir);
+  expect(binder.bindRecords(input)).toBe(input);
+  expect(existsSync(join(dataDir, "tasks.sqlite"))).toBe(false);
+});
+
+it("B11 every operation uses the current data dir and leaves no open handle", async () => {
+  const { dataDir, dirs, binder, write, tasks } = await setup();
+  const second = await createTempDir("spur-session-tasks-");
+  write(rec("demo-aaaa"));
+  expect(binder.bindRecords(listSessions(dataDir))[0]?.taskId).toBe("1");
+  dirs.current = second;
+  writeSession(second, rec("demo-bbbb"));
+  expect(binder.bindRecords(listSessions(second))[0]?.taskId).toBe("1");
+  expect(tasks("demo", dataDir)).toHaveLength(1);
+  expect(tasks("demo", second)).toHaveLength(1);
+  for (const directory of [dataDir, second]) {
+    const raw = new DatabaseSync(join(directory, "tasks.sqlite"));
+    raw.exec("PRAGMA busy_timeout = 0");
+    raw.exec("BEGIN IMMEDIATE");
+    raw.exec("ROLLBACK");
+    raw.close();
+  }
+});
+
+it("B12 a reissued archived desk id never inherits the archived desk's task", async () => {
+  const { dataDir, binder, write, tasks, bindings } = await setup();
+  runTaskTransaction(taskStore, dataDir, (tx) => {
+    const now = new Date().toISOString();
+    tx.create(
+      "demo",
+      {
+        title: "old",
+        description: "",
+        status: "backlog",
+        priority: "normal",
+        source: { kind: "manual" },
+        links: [],
+        assignedAgent: null,
+        dependsOn: [],
+        paused: false,
+      },
+      now,
+    );
+    tx.db.prepare("INSERT INTO task_bindings VALUES ('demo', 'desk:demo-ab12', '1', ?)").run(now);
+  });
+  const placeholder = rec("demo-ab12", { workspaceId: "demo-ab12", originalTaskPrompt: "new" });
+  expect(binder.bindPlaceholder(placeholder, {})).toBe("2");
+  expect(await bindings()).toEqual(["demo/desk:demo-ab12=2"]);
+  expect(tasks()).toHaveLength(2);
+
+  runTaskTransaction(taskStore, dataDir, (tx) =>
+    tx.db.prepare("UPDATE task_bindings SET task_id = '1'").run(),
+  );
+  const fresh = new SessionTaskBinder(() => dataDir, vi.fn());
+  await fresh.ready();
+  expect(fresh.bindPlaceholder(placeholder, { taskId: "1" })).toBe("1");
+  runTaskTransaction(taskStore, dataDir, (tx) =>
+    tx.db.prepare("UPDATE task_bindings SET task_id = '2'").run(),
+  );
+  expect(fresh.bindPlaceholder(placeholder, { taskId: "2" })).toBe("2");
+  write(placeholder);
+  const sibling = rec("demo-cd34", { workspaceId: "demo-ab12" });
+  expect(fresh.bindPlaceholder(sibling, {})).toBe("2");
+  expect(tasks()).toHaveLength(2);
+});
+
+it("B13 taskIdFor owns the store import on a fresh binder", async () => {
+  const dataDir = await createTempDir("spur-session-tasks-");
+  writeSession(dataDir, rec("demo-aaaa"));
+  const binder = new SessionTaskBinder(() => dataDir, vi.fn());
+  expect(await binder.taskIdFor(readSession(dataDir, "demo-aaaa") as SessionRecord)).toBe("1");
+});
+
+it("exposes the startup batch size", () => {
+  expect(TASK_BACKFILL_BATCH_DESKS).toBe(50);
+});
+
+it("B8d seed derivation and post-commit write errors propagate; the committed row is reused", async () => {
+  const { dataDir, binder, write, tasks } = await setup();
+  write(rec("demo-aaaa"), rec("demo-bbbb", { workspaceId: "demo-aaaa" }));
+  const actualRead = vi.mocked(readSession).getMockImplementation();
+  vi.mocked(readSession).mockImplementation((directory, id) => {
+    if (id === "demo-aaaa") throw new Error("seed read failed");
+    return (actualRead as typeof readSession)(directory, id);
+  });
+  try {
+    expect(() => binder.bindRecords([readSession(dataDir, "demo-bbbb") as SessionRecord])).toThrow(
+      "seed read failed",
+    );
+  } finally {
+    vi.mocked(readSession).mockImplementation(actualRead as typeof readSession);
+  }
+  expect(existsSync(join(dataDir, "tasks.sqlite"))).toBe(false);
+
+  const actualWrite = vi.mocked(writeSession).getMockImplementation();
+  vi.mocked(writeSession).mockImplementationOnce(() => {
+    throw new Error("write failed");
+  });
+  expect(() => binder.bindRecords(listSessions(dataDir))).toThrow("write failed");
+  const restarted = new SessionTaskBinder(() => dataDir, vi.fn());
+  await restarted.ready();
+  vi.mocked(writeSession).mockImplementation(actualWrite as typeof writeSession);
+  const bound = restarted.bindRecords(listSessions(dataDir));
+  expect(bound.map((record) => record.taskId)).toEqual(["1", "1"]);
+  expect(tasks()).toHaveLength(1);
+});
