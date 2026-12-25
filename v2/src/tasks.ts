@@ -1,0 +1,664 @@
+import { Buffer } from "node:buffer";
+import { z } from "zod";
+import { PROJECT_ID_PATTERN } from "./config.js";
+import { logSpurEvent } from "./event-log.js";
+import type {
+  StoredStatusSet,
+  Task,
+  TaskInput,
+  TaskLink,
+  TaskPriority,
+  TaskSource,
+  TaskStatusDef,
+  TaskStatusSetInput,
+  TaskTransaction,
+} from "./task-store.js";
+import type { AppConfig } from "./types.js";
+
+export type TaskErrorPayload =
+  | { code: "project_not_found"; project: string; error: string }
+  | { code: "missing_project"; error: string }
+  | { code: "task_not_found"; project: string; taskId: string; error: string }
+  | { code: "invalid_task" | "no_changes_requested"; error: string }
+  | { code: "invalid_status"; status: string; allowed: string[]; error: string }
+  | { code: "invalid_statuses"; reason: string; error: string }
+  | { code: "statuses_in_use"; inUse: { status: string; count: number }[]; error: string }
+  | { code: "unknown_dependency"; missing: string[]; error: string }
+  | { code: "dependency_cycle"; cycle: string[]; error: string }
+  | { code: "revision_conflict"; revision: number; error: string }
+  | { code: "task_store_busy"; error: string };
+
+export class TaskError extends Error {
+  readonly statusCode: 400 | 404 | 409 | 503;
+  readonly payload: TaskErrorPayload;
+
+  constructor(payload: TaskErrorPayload) {
+    super(payload.error);
+    this.name = "TaskError";
+    this.payload = payload;
+    this.statusCode =
+      payload.code === "project_not_found" || payload.code === "task_not_found"
+        ? 404
+        : payload.code === "revision_conflict"
+          ? 409
+          : payload.code === "task_store_busy"
+            ? 503
+            : 400;
+  }
+}
+
+export interface TaskView {
+  project: string;
+  id: string;
+  revision: number;
+  title: string;
+  description: string;
+  status: string;
+  final: boolean;
+  priority: TaskPriority;
+  source: TaskSource;
+  links: TaskLink[];
+  assignedAgent: string | null;
+  dependsOn: string[];
+  paused: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StatusSetView {
+  project: string;
+  custom: boolean;
+  revision: number;
+  statuses: TaskStatusDef[];
+  initialStatus: string;
+  finalStatuses: string[];
+}
+
+export const DEFAULT_TASK_STATUSES: TaskStatusSetInput = {
+  statuses: [
+    { id: "backlog", name: "Backlog", order: 1 },
+    { id: "todo", name: "To do", order: 2 },
+    { id: "in_progress", name: "In progress", order: 3 },
+    { id: "review", name: "Review", order: 4 },
+    { id: "done", name: "Done", order: 5 },
+  ],
+  initialStatus: "backlog",
+  finalStatuses: ["done"],
+};
+
+const TASK_LIST_DEFAULT_LIMIT = 50;
+const TASK_LIST_MAX_LIMIT = 100;
+const MAX_STATUSES = 50;
+const MAX_LINKS = 20;
+const MAX_DEPENDENCIES = 50;
+const TASK_ID_PATTERN = /^[1-9]\d{0,14}$/;
+const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+
+const idSchema = z.string().regex(PROJECT_ID_PATTERN).max(64);
+const taskIdSchema = z.string().regex(TASK_ID_PATTERN);
+const absoluteHttpUrl = z
+  .string()
+  .max(2048)
+  .refine((value) => {
+    try {
+      const { protocol } = new URL(value);
+      return protocol === "http:" || protocol === "https:";
+    } catch {
+      return false;
+    }
+  }, "must be an absolute http(s) URL");
+const linkSchema = z.union([
+  z.object({ kind: z.enum(["ticket", "pr", "url"]), url: absoluteHttpUrl }).strict(),
+  z.object({ kind: z.literal("branch"), name: z.string().min(1).max(255).regex(/^\S+$/) }).strict(),
+]);
+const fieldShape = {
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(20_000),
+  priority: z.enum(["low", "normal", "high", "urgent"]),
+  links: z.array(linkSchema).max(MAX_LINKS),
+  assignedAgent: idSchema.nullable(),
+  dependsOn: z
+    .array(taskIdSchema)
+    .max(MAX_DEPENDENCIES)
+    .refine((ids) => new Set(ids).size === ids.length, "must be unique"),
+  paused: z.boolean(),
+};
+const revisionSchema = z.number().int().safe();
+const optionalFields = {
+  title: fieldShape.title.optional(),
+  description: fieldShape.description.optional(),
+  priority: fieldShape.priority.optional(),
+  links: fieldShape.links.optional(),
+  assignedAgent: fieldShape.assignedAgent.optional(),
+  dependsOn: fieldShape.dependsOn.optional(),
+  paused: fieldShape.paused.optional(),
+};
+const createSchema = z
+  .object({ project: z.string().min(1), ...optionalFields, title: fieldShape.title })
+  .strict();
+const updateSchema = z
+  .object({ expectedRevision: revisionSchema.min(1), ...optionalFields })
+  .strict();
+const statusChangeSchema = z
+  .object({ expectedRevision: revisionSchema.min(1), status: z.string().min(1) })
+  .strict();
+const statusSetSchema = z
+  .object({
+    expectedRevision: revisionSchema.min(0),
+    statuses: z.array(
+      z
+        .object({
+          id: z.string(),
+          name: z.string(),
+          color: z.string().optional(),
+          order: z.number().int().safe(),
+        })
+        .strict(),
+    ),
+    initialStatus: z.string(),
+    finalStatuses: z.array(z.string()),
+  })
+  .strict();
+
+type Editable = Partial<Omit<TaskInput, "source" | "status">>;
+
+function definedFields(body: {
+  title?: string | undefined;
+  description?: string | undefined;
+  priority?: TaskPriority | undefined;
+  links?: TaskLink[] | undefined;
+  assignedAgent?: string | null | undefined;
+  dependsOn?: string[] | undefined;
+  paused?: boolean | undefined;
+}): Editable {
+  const patch: Editable = {};
+  if (body.title !== undefined) patch.title = body.title;
+  if (body.description !== undefined) patch.description = body.description;
+  if (body.priority !== undefined) patch.priority = body.priority;
+  if (body.links !== undefined) patch.links = body.links;
+  if (body.assignedAgent !== undefined) patch.assignedAgent = body.assignedAgent;
+  if (body.dependsOn !== undefined) patch.dependsOn = body.dependsOn;
+  if (body.paused !== undefined) patch.paused = body.paused;
+  return patch;
+}
+
+function parseBody<T>(
+  schema: z.ZodType<T>,
+  body: unknown,
+  code: "invalid_task" | "invalid_statuses",
+): T {
+  const parsed = schema.safeParse(body);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const reason = issue ? `${issue.path.join(".") || "body"}: ${issue.message}` : "invalid body";
+  throw code === "invalid_statuses"
+    ? new TaskError({ code, reason, error: `Invalid statuses: ${reason}` })
+    : new TaskError({ code, error: `Invalid task request: ${reason}` });
+}
+
+function invalidStatuses(reason: string): TaskError {
+  return new TaskError({ code: "invalid_statuses", reason, error: `Invalid statuses: ${reason}` });
+}
+
+/** Semantic validation of a replacement status set; returns it sorted by order. */
+function validateStatusSet(input: TaskStatusSetInput): TaskStatusSetInput {
+  const { statuses, initialStatus, finalStatuses } = input;
+  if (statuses.length < 1 || statuses.length > MAX_STATUSES) {
+    throw invalidStatuses(`statuses must have 1..${MAX_STATUSES} entries`);
+  }
+  const ids = new Set<string>();
+  const orders = new Set<number>();
+  for (const status of statuses) {
+    if (!PROJECT_ID_PATTERN.test(status.id) || status.id.length > 64) {
+      throw invalidStatuses(`status id "${status.id}" must match ^[a-zA-Z0-9_-]{1,64}$`);
+    }
+    if (ids.has(status.id)) throw invalidStatuses(`duplicate status id "${status.id}"`);
+    ids.add(status.id);
+    if (!status.name.trim() || status.name.length > 64) {
+      throw invalidStatuses(`status "${status.id}" name must be 1..64 non-blank characters`);
+    }
+    if (status.color !== undefined && !COLOR_PATTERN.test(status.color)) {
+      throw invalidStatuses(`status "${status.id}" color must match #rrggbb`);
+    }
+    if (orders.has(status.order)) throw invalidStatuses(`duplicate order ${status.order}`);
+    orders.add(status.order);
+  }
+  if (!ids.has(initialStatus)) {
+    throw invalidStatuses(`initialStatus "${initialStatus}" is not in statuses`);
+  }
+  if (finalStatuses.length < 1) throw invalidStatuses("finalStatuses must have 1+ entries");
+  if (new Set(finalStatuses).size !== finalStatuses.length) {
+    throw invalidStatuses("finalStatuses must be unique");
+  }
+  for (const id of finalStatuses) {
+    if (!ids.has(id)) throw invalidStatuses(`final status "${id}" is not in statuses`);
+  }
+  if (finalStatuses.includes(initialStatus)) {
+    throw invalidStatuses("initialStatus must not be a final status");
+  }
+  return {
+    statuses: [...statuses].sort((a, b) => a.order - b.order),
+    initialStatus,
+    finalStatuses,
+  };
+}
+
+function setView(project: string, stored: StoredStatusSet | null): StatusSetView {
+  const set = stored ?? DEFAULT_TASK_STATUSES;
+  return {
+    project,
+    custom: stored !== null,
+    revision: stored?.revision ?? 0,
+    statuses: [...set.statuses].sort((a, b) => a.order - b.order),
+    initialStatus: set.initialStatus,
+    finalStatuses: set.finalStatuses,
+  };
+}
+
+function taskView(task: Task, set: TaskStatusSetInput): TaskView {
+  return {
+    project: task.projectId,
+    id: task.id,
+    revision: task.revision,
+    title: task.title,
+    description: task.description,
+    status: task.status,
+    final: set.finalStatuses.includes(task.status),
+    priority: task.priority,
+    source: task.source,
+    links: task.links,
+    assignedAgent: task.assignedAgent,
+    dependsOn: task.dependsOn,
+    paused: task.paused,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+  };
+}
+
+function encodeCursor(id: string): string {
+  return Buffer.from(id, "utf8").toString("base64url");
+}
+
+function decodeCursor(cursor: string): number {
+  const id = /^[\w-]{1,32}$/.test(cursor) ? Buffer.from(cursor, "base64url").toString("utf8") : "";
+  if (!TASK_ID_PATTERN.test(id) || encodeCursor(id) !== cursor) {
+    throw new TaskError({ code: "invalid_task", error: "Invalid task list cursor" });
+  }
+  return Number(id);
+}
+
+function parseLimit(raw: string | null): number {
+  if (raw === null) return TASK_LIST_DEFAULT_LIMIT;
+  const limit = Number(raw);
+  if (!/^\d+$/.test(raw) || limit < 1 || limit > TASK_LIST_MAX_LIMIT) {
+    throw new TaskError({
+      code: "invalid_task",
+      error: `limit must be 1-${TASK_LIST_MAX_LIMIT}`,
+    });
+  }
+  return limit;
+}
+
+/** Decodes one URL path segment; malformed escapes name a resource that cannot exist. */
+export function decodeTaskSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export interface TaskServiceDeps {
+  getConfig: () => Pick<AppConfig, "projects">;
+  getDataDir: () => string;
+}
+
+type TaskEvent = { event: string; details: Record<string, unknown> };
+interface Outcome<T> {
+  result: T;
+  event?: TaskEvent;
+}
+
+/** Owns task semantics. Persistence stays in task-store.ts; routes stay in server.ts. */
+export class TaskService {
+  private readonly deps: TaskServiceDeps;
+
+  constructor(deps: TaskServiceDeps) {
+    this.deps = deps;
+  }
+
+  async list(params: URLSearchParams): Promise<{ tasks: TaskView[]; nextCursor?: string }> {
+    const project = params.get("project");
+    if (!project) {
+      throw new TaskError({
+        code: "missing_project",
+        error: "project query parameter is required",
+      });
+    }
+    this.assertProject(project);
+    const limit = parseLimit(params.get("limit"));
+    const cursor = params.get("cursor");
+    const beforeId = cursor === null ? undefined : decodeCursor(cursor);
+    return this.read<{ tasks: TaskView[]; nextCursor?: string }>({ tasks: [] }, (tx) => {
+      const rows = tx.list(project, {
+        limit: limit + 1,
+        ...(beforeId !== undefined ? { beforeId } : {}),
+      });
+      const page = rows.slice(0, limit);
+      const set = this.effectiveSet(tx, project);
+      const last = page.at(-1);
+      return {
+        tasks: page.map((task) => taskView(task, set)),
+        ...(rows.length > limit && last ? { nextCursor: encodeCursor(last.id) } : {}),
+      };
+    });
+  }
+
+  async get(project: string, taskId: string): Promise<{ task: TaskView }> {
+    this.assertProject(project);
+    const found = await this.read<{ task: TaskView } | null>(null, (tx) => {
+      const task = tx.get(project, taskId);
+      return task ? { task: taskView(task, this.effectiveSet(tx, project)) } : null;
+    });
+    if (!found) throw this.taskNotFound(project, taskId);
+    return found;
+  }
+
+  async create(body: unknown): Promise<{ task: TaskView }> {
+    const request = parseBody(createSchema, body, "invalid_task");
+    const project = request.project;
+    this.assertProject(project);
+    const fields = definedFields(request);
+    const now = new Date().toISOString();
+    const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
+      const set = this.effectiveSet(tx, project);
+      const dependsOn = fields.dependsOn ?? [];
+      this.assertDependenciesExist(tx, project, dependsOn);
+      const task = tx.create(
+        project,
+        {
+          title: request.title,
+          description: fields.description ?? "",
+          status: set.initialStatus,
+          priority: fields.priority ?? "normal",
+          source: { kind: "manual" },
+          links: fields.links ?? [],
+          assignedAgent: fields.assignedAgent ?? null,
+          dependsOn,
+          paused: fields.paused ?? false,
+        },
+        now,
+      );
+      return {
+        result: { task: taskView(task, set) },
+        event: {
+          event: "task.created",
+          details: { taskId: task.id, revision: 1, status: task.status },
+        },
+      };
+    });
+    return this.finish(project, outcome);
+  }
+
+  async update(project: string, taskId: string, body: unknown): Promise<{ task: TaskView }> {
+    this.assertProject(project);
+    const request = parseBody(updateSchema, body, "invalid_task");
+    const fields = definedFields(request);
+    if (Object.keys(fields).length === 0) {
+      throw new TaskError({
+        code: "no_changes_requested",
+        error: "Supply at least one editable field",
+      });
+    }
+    const now = new Date().toISOString();
+    const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
+      const set = this.effectiveSet(tx, project);
+      const current = this.requireTask(tx, project, taskId);
+      this.assertRevision(current, request.expectedRevision);
+      if (fields.dependsOn) this.assertDependencies(tx, project, taskId, fields.dependsOn);
+      const changed = (Object.keys(fields) as (keyof Editable)[])
+        .filter((key) => JSON.stringify(current[key]) !== JSON.stringify(fields[key]))
+        .sort();
+      if (changed.length === 0) return { result: { task: taskView(current, set) } };
+      const written = tx.update(project, taskId, current.revision, fields, now);
+      if (written.status === "conflict") throw this.conflict(tx, project, taskId);
+      return {
+        result: { task: taskView(written.task, set) },
+        event: {
+          event: "task.updated",
+          details: { taskId, revision: written.task.revision, fields: changed },
+        },
+      };
+    });
+    return this.finish(project, outcome);
+  }
+
+  async changeStatus(project: string, taskId: string, body: unknown): Promise<{ task: TaskView }> {
+    this.assertProject(project);
+    const request = parseBody(statusChangeSchema, body, "invalid_task");
+    const now = new Date().toISOString();
+    const outcome = await this.write((tx): Outcome<{ task: TaskView }> => {
+      const set = this.effectiveSet(tx, project);
+      const current = this.requireTask(tx, project, taskId);
+      const allowed = set.statuses.map((status) => status.id);
+      if (!allowed.includes(request.status)) {
+        throw new TaskError({
+          code: "invalid_status",
+          status: request.status,
+          allowed,
+          error: `Unknown status "${request.status}"; allowed: ${allowed.join(", ")}`,
+        });
+      }
+      this.assertRevision(current, request.expectedRevision);
+      if (current.status === request.status) return { result: { task: taskView(current, set) } };
+      const written = tx.update(project, taskId, current.revision, { status: request.status }, now);
+      if (written.status === "conflict") throw this.conflict(tx, project, taskId);
+      return {
+        result: { task: taskView(written.task, set) },
+        event: {
+          event: "task.status_changed",
+          details: {
+            taskId,
+            revision: written.task.revision,
+            from: current.status,
+            to: request.status,
+            final: set.finalStatuses.includes(request.status),
+          },
+        },
+      };
+    });
+    return this.finish(project, outcome);
+  }
+
+  async getStatuses(project: string): Promise<StatusSetView> {
+    this.assertProject(project);
+    return this.read(setView(project, null), (tx) => setView(project, tx.getStatusSet(project)));
+  }
+
+  async setStatuses(project: string, body: unknown): Promise<StatusSetView> {
+    this.assertProject(project);
+    const request = parseBody(statusSetSchema, body, "invalid_statuses");
+    const next = validateStatusSet({
+      statuses: request.statuses.map(({ id, name, color, order }) => ({
+        id,
+        name,
+        ...(color !== undefined ? { color } : {}),
+        order,
+      })),
+      initialStatus: request.initialStatus,
+      finalStatuses: request.finalStatuses,
+    });
+    const now = new Date().toISOString();
+    const outcome = await this.write((tx): Outcome<StatusSetView> => {
+      const current = tx.getStatusSet(project);
+      const revision = current?.revision ?? 0;
+      if (revision !== request.expectedRevision) {
+        throw this.revisionConflict(revision, `Status set is at revision ${revision}`);
+      }
+      const kept = new Set(next.statuses.map((status) => status.id));
+      const inUse = tx.statusCounts(project).filter(({ status }) => !kept.has(status));
+      if (inUse.length > 0) {
+        throw new TaskError({
+          code: "statuses_in_use",
+          inUse,
+          error: `Statuses in use by tasks: ${inUse.map((entry) => `${entry.status} (${entry.count})`).join(", ")}`,
+        });
+      }
+      const written = tx.putStatusSet(project, request.expectedRevision, next, now);
+      if (written.status === "conflict") {
+        throw this.revisionConflict(revision, `Status set is at revision ${revision}`);
+      }
+      return {
+        result: setView(project, written.set),
+        event: {
+          event: "task.statuses_changed",
+          details: {
+            revision: written.set.revision,
+            statusIds: next.statuses.map((status) => status.id),
+            initialStatus: next.initialStatus,
+            finalStatuses: next.finalStatuses,
+          },
+        },
+      };
+    });
+    return this.finish(project, outcome);
+  }
+
+  private assertProject(project: string): void {
+    if (!Object.hasOwn(this.deps.getConfig().projects, project)) {
+      throw new TaskError({
+        code: "project_not_found",
+        project,
+        error: `Project "${project}" is not configured`,
+      });
+    }
+  }
+
+  private taskNotFound(project: string, taskId: string): TaskError {
+    return new TaskError({
+      code: "task_not_found",
+      project,
+      taskId,
+      error: `Task ${taskId} not found in project "${project}"`,
+    });
+  }
+
+  private requireTask(tx: TaskTransaction, project: string, taskId: string): Task {
+    const task = tx.get(project, taskId);
+    if (!task) throw this.taskNotFound(project, taskId);
+    return task;
+  }
+
+  private effectiveSet(tx: TaskTransaction, project: string): TaskStatusSetInput {
+    return tx.getStatusSet(project) ?? DEFAULT_TASK_STATUSES;
+  }
+
+  private revisionConflict(revision: number, error: string): TaskError {
+    return new TaskError({ code: "revision_conflict", revision, error });
+  }
+
+  private assertRevision(task: Task, expectedRevision: number): void {
+    if (task.revision !== expectedRevision) {
+      throw this.revisionConflict(
+        task.revision,
+        `Task ${task.id} is at revision ${task.revision}, not ${expectedRevision}`,
+      );
+    }
+  }
+
+  private conflict(tx: TaskTransaction, project: string, taskId: string): TaskError {
+    const task = this.requireTask(tx, project, taskId);
+    return this.revisionConflict(task.revision, `Task ${taskId} is at revision ${task.revision}`);
+  }
+
+  private assertDependenciesExist(tx: TaskTransaction, project: string, ids: string[]): void {
+    const missing = ids.filter((id) => !tx.get(project, id));
+    if (missing.length > 0) {
+      throw new TaskError({
+        code: "unknown_dependency",
+        missing,
+        error: `Unknown dependencies: ${missing.join(", ")}`,
+      });
+    }
+  }
+
+  /** Existence plus acyclicity: no dependency may reach taskId through dependsOn edges. */
+  private assertDependencies(
+    tx: TaskTransaction,
+    project: string,
+    taskId: string,
+    ids: string[],
+  ): void {
+    this.assertDependenciesExist(tx, project, ids);
+    const seen = new Set<string>();
+    const reach = (id: string, path: string[]): string[] | null => {
+      if (id === taskId) return [...path, id];
+      if (seen.has(id)) return null;
+      seen.add(id);
+      for (const next of tx.get(project, id)?.dependsOn ?? []) {
+        const found = reach(next, [...path, id]);
+        if (found) return found;
+      }
+      return null;
+    };
+    for (const id of ids) {
+      const path = reach(id, []);
+      if (path) {
+        const cycle = [taskId, ...path];
+        throw new TaskError({
+          code: "dependency_cycle",
+          cycle,
+          error: `Dependency cycle: ${cycle.join(" -> ")}`,
+        });
+      }
+    }
+  }
+
+  private finish<T>(project: string, outcome: Outcome<T>): T {
+    if (outcome.event) {
+      logSpurEvent(this.deps.getDataDir(), {
+        event: outcome.event.event,
+        level: "info",
+        projectId: project,
+        details: outcome.event.details,
+      });
+    }
+    return outcome.result;
+  }
+
+  /** Reads never create the file: when it is absent they return `empty`. */
+  private read<T>(empty: T, fn: (tx: TaskTransaction) => T): Promise<T> {
+    return this.transact(false, empty, fn);
+  }
+
+  private write<T>(fn: (tx: TaskTransaction) => T): Promise<T> {
+    return this.transact(true, undefined, fn);
+  }
+
+  /** One store transaction per request; the store module loads on first use. */
+  private async transact<T>(
+    create: boolean,
+    empty: T | undefined,
+    fn: (tx: TaskTransaction) => T,
+  ): Promise<T> {
+    const dataDir = this.deps.getDataDir();
+    const { TaskStore, TaskStoreBusyError } = await import("./task-store.js");
+    if (!create && !TaskStore.exists(dataDir)) return empty as T;
+    try {
+      const store = new TaskStore(dataDir);
+      try {
+        return store.transaction(fn);
+      } finally {
+        store.close();
+      }
+    } catch (error) {
+      if (error instanceof TaskStoreBusyError) {
+        throw new TaskError({
+          code: "task_store_busy",
+          error: "Task store is locked; retry",
+        });
+      }
+      throw error;
+    }
+  }
+}
