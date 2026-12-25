@@ -11863,12 +11863,12 @@ export class SessionService {
     const failedKeys = new Set(
       outcome.failed.map((target) => telegramBindingKey(target.chatId, target.messageThreadId)),
     );
-    const nextFailures = { ...failures };
+    const nextFailures = new Map(Object.entries(failures));
     const exhausted = new Set<string>();
-    delete nextFailures[owner.id];
+    nextFailures.delete(owner.id);
     for (const key of failedKeys) {
       const failedSweeps = previousCount(key) + 1;
-      nextFailures[`${failurePrefix}${key}`] = failedSweeps;
+      nextFailures.set(`${failurePrefix}${key}`, failedSweeps);
       if (failedSweeps === TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS) {
         if (latest === null || latestIsBound) exhausted.add(key);
         this.logEvent("source.telegram.topic_gc.gave_up", {
@@ -11895,7 +11895,7 @@ export class SessionService {
         owner.id,
         target.chatId,
       );
-      delete nextFailures[`${failurePrefix}${key}`];
+      nextFailures.delete(`${failurePrefix}${key}`);
       settled = true;
     }
     const latestKey = latest ? telegramBindingKey(latest.chatId, latest.messageThreadId) : null;
@@ -11931,10 +11931,10 @@ export class SessionService {
       }
     }
     if (
-      Object.keys(nextFailures).length !== Object.keys(failures).length ||
-      Object.entries(nextFailures).some(([key, count]) => failures[key] !== count)
+      nextFailures.size !== Object.keys(failures).length ||
+      [...nextFailures].some(([key, count]) => failures[key] !== count)
     ) {
-      writeTelegramTopicGcFailures(dataDir, nextFailures);
+      writeTelegramTopicGcFailures(dataDir, Object.fromEntries(nextFailures));
     }
     return settled || outcome.removed.length > 0 || outcome.failed.length > 0;
   }
