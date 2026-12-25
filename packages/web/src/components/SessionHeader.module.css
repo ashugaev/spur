@@ -446,6 +446,10 @@
     content: "";
   }
 
+  .paneBar [role="tab"][aria-selected="true"]::after {
+    bottom: -6px;
+  }
+
   .stripControl::after {
     position: absolute;
     inset: -6px 0;

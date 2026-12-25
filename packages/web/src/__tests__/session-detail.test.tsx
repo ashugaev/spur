@@ -9443,6 +9443,7 @@ describe("SessionDetail document title", () => {
     render(<SessionDetail sessionId="api-a1" />);
 
     expect(document.title).toBe("Server metadata title");
+    expect(screen.getByRole("main")).not.toHaveClass(styles.inlinePanePage);
 
     resolveSession(
       new Response(
@@ -9453,6 +9454,7 @@ describe("SessionDetail document title", () => {
 
     await waitFor(() => {
       expect(document.title).toBe("Loaded task title");
+      expect(screen.getByRole("main")).toHaveClass(styles.inlinePanePage);
     });
   });
 

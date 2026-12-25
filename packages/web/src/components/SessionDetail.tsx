@@ -3007,7 +3007,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const sidecarTerminalOpen = terminalOpen && !mainTerminalOpen;
   const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
   const fullscreen = !phone && (mainTerminalOpen || expandedPane !== null);
-  const fluidInlinePane = !phone && !fullscreen && activePane !== "artifacts";
+  const fluidInlinePane = Boolean(session) && !phone && !fullscreen && activePane !== "artifacts";
   const paneId = `session-${sessionId}-view`;
   const terminalIdentity = session?.tmuxSession ? `${session.id}:${session.tmuxSession}` : null;
 

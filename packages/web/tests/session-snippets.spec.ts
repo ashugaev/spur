@@ -352,20 +352,64 @@ for (const touch of [false, true]) {
     const frame = frameOf(page, "Text variants");
     const second = frame.locator("#second textarea");
     await second.scrollIntoViewIfNeeded();
-    const targets = page.locator("[data-voice-target]");
-    const mic = targets.last().getByRole("button", { name: "Start voice recording", exact: true });
+    const targets = page.locator('[data-snippet-panel="candidate-picker"] [data-voice-target]');
+    let previousSample: string | undefined;
+    let match:
+      | {
+          target: string;
+          inputBox: NonNullable<Awaited<ReturnType<typeof second.boundingBox>>>;
+          micBox: NonNullable<Awaited<ReturnType<typeof second.boundingBox>>>;
+        }
+      | undefined;
+    await expect
+      .poll(async () => {
+        const inputBox = await second.boundingBox();
+        const candidates = inputBox
+          ? await targets.evaluateAll((nodes, input) => {
+              return nodes.flatMap((node) => {
+                const target = node.getAttribute("data-voice-target");
+                const button = node.querySelector('button[aria-label="Start voice recording"]');
+                if (!target || !button) return [];
+                const { x, y, width, height } = button.getBoundingClientRect();
+                if (
+                  width <= 0 ||
+                  height <= 0 ||
+                  x <= input.x ||
+                  y <= input.y ||
+                  x + width >= input.x + input.width ||
+                  y + height >= input.y + input.height ||
+                  !button.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+                )
+                  return [];
+                return [{ target, micBox: { x, y, width, height } }];
+              });
+            }, inputBox)
+          : [];
+        const [candidate] = candidates;
+        const sample =
+          candidates.length === 1 && candidate && inputBox ? { ...candidate, inputBox } : undefined;
+        const sampleKey = sample && JSON.stringify(sample);
+        match = sampleKey && sampleKey === previousSample ? sample : undefined;
+        previousSample = sampleKey;
+        return match !== undefined;
+      })
+      .toBe(true);
+    if (!match) throw new Error("Second input microphone geometry was not stable");
+    const { target, inputBox, micBox } = match;
+    const mic = targets
+      .and(page.locator(`[data-voice-target=${JSON.stringify(target)}]`))
+      .getByRole("button", { name: "Start voice recording", exact: true });
     await expect(mic).toBeVisible();
-    const inputBox = await second.boundingBox();
-    const micBox = await mic.boundingBox();
-    expect(micBox!.x).toBeGreaterThan(inputBox!.x);
-    expect(micBox!.x + micBox!.width).toBeLessThan(inputBox!.x + inputBox!.width);
-    expect(micBox!.y + micBox!.height).toBeLessThan(inputBox!.y + inputBox!.height);
+    expect(micBox.x).toBeGreaterThan(inputBox.x);
+    expect(micBox.y).toBeGreaterThan(inputBox.y);
+    expect(micBox.x + micBox.width).toBeLessThan(inputBox.x + inputBox.width);
+    expect(micBox.y + micBox.height).toBeLessThan(inputBox.y + inputBox.height);
     await expect(second).not.toBeFocused();
     if (touch) {
       // Chromium CDP touch input keeps the directly operated host control trusted.
       const cdp = await page.context().newCDPSession(page);
-      const x = micBox!.x + micBox!.width / 2;
-      const y = micBox!.y + micBox!.height / 2;
+      const x = micBox.x + micBox.width / 2;
+      const y = micBox.y + micBox.height / 2;
       await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
       await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       await cdp.detach();
