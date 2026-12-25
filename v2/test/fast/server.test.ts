@@ -182,7 +182,20 @@ describe("startServer", () => {
       expect(history.sessions.map((row) => row.id)).toEqual(["api-03", "api-05"]);
 
       const historyCheck = `${url}?view=summary&project=api&checkHistory=1`;
+      const previousRevision = (await readSummary(await fetch(historyCheck))).historyRevision;
+      const opened = await fetch(`${url}/api-03/opened`, { method: "POST" });
+      expect(opened.status).toBe(200);
+      const openedHistory = await readSummary(
+        await fetch(`${url}?view=summary&scope=history&project=api`),
+      );
+      expect(openedHistory.sessions[0]).toMatchObject({
+        id: "api-03",
+        updatedAt: stamp,
+        lastOpenedAt: expect.any(String),
+        lifecycle: { revision: history.sessions[0]?.lifecycle.revision },
+      });
       const version = (await readSummary(await fetch(historyCheck))).historyRevision;
+      expect(version).not.toBe(previousRevision);
       expect(version).toEqual(expect.any(String));
       seed("web-02", "web", "completed");
       expect((await readSummary(await fetch(historyCheck))).historyRevision).toBe(version);
@@ -207,6 +220,88 @@ describe("startServer", () => {
       expect((await fetch(`${url}?view=summary&limit=101`)).status).toBe(400);
     } finally {
       await server.stop();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("uses current workspace links for cached siblings across summary pages", async () => {
+    const root = await mkdtemp(join(tmpdir(), "spur-summary-links-"));
+    const dataDir = join(root, "data");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      `server: {host: 127.0.0.1}\ndataDir: ${dataDir}\nworktreeDir: ${join(root, "worktrees")}\n`,
+    );
+    const stamp = "2026-12-21T00:00:00.000Z";
+    const oldLink = { label: "tracker", url: "https://example.com/tasks/old" };
+    const newLink = { label: "tracker", url: "https://example.com/tasks/new" };
+    for (const id of ["api-owner", "api-sibling"]) {
+      writeSession(dataDir, {
+        id,
+        project: "api",
+        agent: "codex",
+        prompt: "Synthetic task",
+        branch: id,
+        worktree: false,
+        worktreePath: root,
+        workspaceId: "api-owner",
+        tmuxSession: id,
+        launchCommand: "codex",
+        createdAt: stamp,
+        updatedAt: stamp,
+        status: "stopped",
+        stopReason: "manual_pause",
+      });
+    }
+    writeWorkspaceState(dataDir, "api-owner", { slots: { links: [oldLink] } });
+    // Keep the initial dashboard snapshot warm while the workspace owner changes.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { server, port } = await startFixtureServer(configPath, { info() {}, warn() {} });
+      const url = `http://127.0.0.1:${port}/sessions`;
+      const readPage = async (link: typeof oldLink, cursor?: string) => {
+        const params = new URLSearchParams({
+          view: "summary",
+          project: "api",
+          state: "stopped",
+          link: `${link.label}=${link.url}`,
+          limit: "1",
+        });
+        if (cursor !== undefined) params.set("cursor", cursor);
+        const response = await fetch(`${url}?${params}`);
+        expect(response.status).toBe(200);
+        return (await response.json()) as SessionSummaryPage;
+      };
+      try {
+        const dashboard = await fetch(`${url}?view=dashboard`);
+        expect(dashboard.status).toBe(200);
+        expect(await dashboard.json()).toMatchObject(
+          expect.arrayContaining([
+            expect.objectContaining({ id: "api-sibling", slots: { links: [oldLink] } }),
+          ]),
+        );
+        const siblingPath = join(dataDir, "sessions", "api", "api-sibling.json");
+        const siblingBefore = await readFile(siblingPath, "utf8");
+        const update = await fetch(`${url}/api-owner/slots`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ links: [newLink] }),
+        });
+        expect(update.status).toBe(200);
+        expect(await readFile(siblingPath, "utf8")).toBe(siblingBefore);
+
+        const first = await readPage(newLink);
+        expect(first.sessions).toMatchObject([{ id: "api-owner", slots: { links: [newLink] } }]);
+        expect(first.nextCursor).toEqual(expect.any(String));
+        const second = await readPage(newLink, first.nextCursor ?? undefined);
+        expect(second.sessions).toMatchObject([{ id: "api-sibling", slots: { links: [newLink] } }]);
+        expect(second.nextCursor).toBeNull();
+        expect(await readPage(oldLink)).toEqual({ sessions: [], nextCursor: null });
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      vi.useRealTimers();
       await rm(root, { force: true, recursive: true });
     }
   });

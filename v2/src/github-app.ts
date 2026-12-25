@@ -197,6 +197,11 @@ export class GitHubApp {
     }
   }
 
+  async submitOnce(path: string, body: unknown): Promise<unknown> {
+    if (!this.access || Date.now() >= this.expires) throw new ReviewAppError("token-expiry");
+    return this.http(path, this.token, "POST", body);
+  }
+
   async history(path: string): Promise<unknown[]> {
     const rows: unknown[] = [];
     for (let page = 1; ; page++) {
