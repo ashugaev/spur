@@ -1,0 +1,199 @@
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { sessionFilePath, writeSession } from "../../src/metadata.js";
+import { startServer } from "../../src/server.js";
+import { SessionService } from "../../src/session-service.js";
+import type { SessionRecord } from "../../src/types.js";
+import { createTempDir, findFreePort } from "../helpers/common.js";
+
+const roots: string[] = [];
+const stops: (() => Promise<void>)[] = [];
+
+beforeEach(() => {
+  // No periodic runtime work races the fixture; the sweep is the one startup task under test.
+  vi.spyOn(SessionService.prototype, "startBackgroundLoops").mockImplementation(() => {});
+});
+
+afterEach(async () => {
+  await Promise.all(stops.splice(0).map((stop) => stop()));
+  vi.restoreAllMocks();
+  await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function prepare() {
+  const root = await createTempDir("spur-server-session-tasks-");
+  roots.push(root);
+  const dataDir = join(root, "data");
+  const repoDir = join(root, "repo");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(repoDir, { recursive: true });
+  const port = await findFreePort();
+  const configPath = join(root, "spur.yaml");
+  await writeFile(
+    configPath,
+    [
+      "server:",
+      "  host: 127.0.0.1",
+      `  port: ${port}`,
+      `dataDir: ${dataDir}`,
+      `worktreeDir: ${join(root, "worktrees")}`,
+      "projects:",
+      "  demo:",
+      `    path: ${repoDir}`,
+    ].join("\n"),
+    "utf8",
+  );
+  let tick = Date.parse("2026-01-01T00:00:00.000Z");
+  const legacy = (id: string, overrides: Partial<SessionRecord> = {}) => {
+    tick += 1000;
+    const at = new Date(tick).toISOString();
+    writeSession(dataDir, {
+      id,
+      project: "demo",
+      agent: "claude",
+      prompt: `prompt of ${id}`,
+      branch: "main",
+      worktree: false,
+      worktreePath: repoDir,
+      tmuxSession: id,
+      launchCommand: "",
+      status: "completed",
+      createdAt: at,
+      updatedAt: at,
+      ...overrides,
+    });
+  };
+  // Two desks, three sessions.
+  const seedDesks = () => {
+    legacy("demo-aaaa");
+    legacy("demo-bbbb", { workspaceId: "demo-aaaa" });
+    legacy("demo-cccc");
+  };
+  const raw = (id: string) =>
+    JSON.parse(readFileSync(sessionFilePath(dataDir, "demo", id), "utf8")) as SessionRecord;
+  return { configPath, dataDir, port, seedDesks, raw };
+}
+
+async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
+  const server = await startServer(setup.configPath, {
+    info: () => undefined,
+    warn: () => undefined,
+  });
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    await server.stop();
+  };
+  stops.push(stop);
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await fetch(`http://127.0.0.1:${setup.port}${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  return { server, call, stop };
+}
+
+const demoTaskCount = async (call: Awaited<ReturnType<typeof boot>>["call"]) =>
+  ((await call("GET", "/tasks?project=demo")).body["tasks"] as unknown[]).length;
+
+it("H1 reads backfill legacy sessions once per desk across concurrent routes and views", async () => {
+  vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
+  const setup = await prepare();
+  setup.seedDesks();
+  const { call } = await boot(setup);
+
+  const reads = await Promise.all(
+    Array.from({ length: 10 }, (_, index) =>
+      index % 3 === 0
+        ? call("GET", "/sessions?includeCompleted=1")
+        : index % 3 === 1
+          ? call("GET", "/sessions/demo-bbbb")
+          : call("GET", "/sessions?view=summary"),
+    ),
+  );
+  expect(reads.every((read) => read.status === 200)).toBe(true);
+  expect(await demoTaskCount(call)).toBe(2);
+
+  const listed = (await call("GET", "/sessions?includeCompleted=1")).body as unknown as {
+    id: string;
+    taskId: string;
+  }[];
+  const byId = new Map(listed.map((row) => [row.id, row.taskId]));
+  expect(byId.get("demo-aaaa")).toBe(byId.get("demo-bbbb"));
+  expect(byId.get("demo-cccc")).toBeTruthy();
+  expect(byId.get("demo-cccc")).not.toBe(byId.get("demo-aaaa"));
+  expect((await call("GET", "/sessions/demo-bbbb")).body["taskId"]).toBe(byId.get("demo-aaaa"));
+});
+
+it("H1b the summary view alone backfills the record files without adding taskId to its rows", async () => {
+  vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
+  const setup = await prepare();
+  setup.seedDesks();
+  const { call } = await boot(setup);
+
+  const summary = await call("GET", "/sessions?view=summary");
+  expect(summary.status).toBe(200);
+  expect(JSON.stringify(summary.body)).not.toContain("taskId");
+  for (const id of ["demo-aaaa", "demo-bbbb", "demo-cccc"])
+    expect(setup.raw(id).taskId).toBeTruthy();
+  expect(await demoTaskCount(call)).toBe(2);
+});
+
+it("H2 a restart keeps the task ids and creates no new tasks", async () => {
+  const setup = await prepare();
+  setup.seedDesks();
+  const first = await boot(setup);
+  await first.server.settleBackgroundSpawns();
+  const ids = ["demo-aaaa", "demo-bbbb", "demo-cccc"].map((id) => setup.raw(id).taskId);
+  expect(ids.every(Boolean)).toBe(true);
+  await first.stop();
+
+  const second = await boot(setup);
+  await second.server.settleBackgroundSpawns();
+  expect(["demo-aaaa", "demo-bbbb", "demo-cccc"].map((id) => setup.raw(id).taskId)).toEqual(ids);
+  expect(await demoTaskCount(second.call)).toBe(2);
+});
+
+it("H3 spawn taskId errors map to 404, 400 and never write a record", async () => {
+  vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
+  const setup = await prepare();
+  const { call } = await boot(setup);
+  for (const path of ["/sessions", "/sessions/background"]) {
+    const unknown = await call("POST", path, { project: "demo", prompt: "x", taskId: "999" });
+    expect(unknown.status).toBe(404);
+    expect(unknown.body).toMatchObject({
+      code: "task_not_found",
+      project: "demo",
+      taskId: "999",
+      error: expect.any(String),
+    });
+    const wrongType = await call("POST", path, { project: "demo", prompt: "x", taskId: 5 });
+    expect(wrongType.status).toBe(400);
+    expect(wrongType.body).toMatchObject({ code: "invalid_task" });
+    const combined = await call("POST", path, {
+      project: "demo",
+      prompt: "x",
+      taskId: "1",
+      reuseWorkspaceSessionId: "demo-aaaa",
+    });
+    expect(combined.status).toBe(400);
+    expect(combined.body).toMatchObject({ code: "invalid_task" });
+  }
+  expect((await call("GET", "/sessions")).body).toEqual([]);
+});
+
+it("H5 daemon start sweeps legacy desks before any /sessions read", async () => {
+  const setup = await prepare();
+  setup.seedDesks();
+  const { server, call } = await boot(setup);
+  await server.settleBackgroundSpawns();
+  for (const id of ["demo-aaaa", "demo-bbbb", "demo-cccc"])
+    expect(setup.raw(id).taskId).toBeTruthy();
+  expect(await demoTaskCount(call)).toBe(2);
+});

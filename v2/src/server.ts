@@ -1093,6 +1093,7 @@ export async function startServer(
   applyLogConfigs(service.config);
   await service.recoverManagedAuthorization();
   service.startBackgroundLoops();
+  service.startTaskBindingSweep();
   const bus = new EventBus();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;

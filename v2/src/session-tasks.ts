@@ -172,7 +172,7 @@ export class SessionTaskBinder {
   }
 
   /** Binds a spawn's placeholder before its first write; returns the task id. */
-  bindPlaceholder(record: SessionRecord, request: { taskId?: string }): string {
+  bindPlaceholder(record: SessionRecord, request: { taskId?: string | undefined }): string {
     const { project } = record;
     const workspaceId = workspaceIdOf(record);
     const joinsDesk = workspaceId !== record.id;
@@ -214,9 +214,14 @@ export class SessionTaskBinder {
   /**
    * Binds every unbound record to its desk's task and rewrites it. Returns an array of the same
    * length and order: rewritten records are the objects readSession returns after the write.
-   * A store failure leaves that project's records unbound and is logged, never thrown.
+   * A store failure leaves that project's records unbound and is logged, never thrown; onFailure
+   * reports it to a caller that must not retry.
    */
-  bindRecords(records: SessionRecord[], trigger: TaskBindTrigger = "read"): SessionRecord[] {
+  bindRecords(
+    records: SessionRecord[],
+    trigger: TaskBindTrigger = "read",
+    onFailure?: (failure: { busy: boolean }) => void,
+  ): SessionRecord[] {
     if (records.every((record) => record.taskId)) return records;
     const store = this.store();
     const dataDir = resolve(this.getDataDir());
@@ -259,6 +264,7 @@ export class SessionTaskBinder {
         this.failing.delete(dataDir);
       } catch (error) {
         this.logFailure(dataDir, trigger, project, projectDesks.length, error);
+        onFailure?.({ busy: isBusy(error) });
         if (isBusy(error)) break;
       }
     }
