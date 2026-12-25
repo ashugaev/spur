@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,29 +269,41 @@ func TestDeviceStagingNeverInAuthDir(t *testing.T) {
 	}
 }
 
-// A sign-in cancelled after the credential registered never gets its verified mark.
+type observedErrContext struct {
+	context.Context
+	beforeErr func()
+}
+
+func (c observedErrContext) Err() error {
+	c.beforeErr()
+	return c.Context.Err()
+}
+
+// A sign-in cancelled at the verified-mark check never gets its mark.
 func TestCancelBeforeVerifiedMarkNeverBecomesReady(t *testing.T) {
-	f := newLoginFixtureIn(t, t.TempDir(), false)
-	if _, err := f.l.setAPIKey(context.Background(), "account-a", claude, strings.Repeat("key", 8)); err != nil {
-		t.Fatal(err)
+	f := newLoginFixture(t)
+	f.l.mu.Lock()
+	ctx, attempt := f.l.claim(context.Background(), "account-a", methodAPIKey, loginStatus{})
+	f.l.mu.Unlock()
+	staged := buildAPIKeyRecord("account-a", claude, strings.Repeat("key", 8))
+
+	// The commit only checks Err after successful registration at the verified-mark write.
+	cancelledAtMark := false
+	err := f.l.commit(observedErrContext{ctx, func() {
+		auth, ok := f.l.manager.GetByID("account-a.json")
+		if ok && usableAuth(auth) && len(cliproxy.GlobalModelRegistry().GetModelsForClient(auth.ID)) > 0 {
+			cancelledAtMark = true
+			attempt.cancel()
+		}
+	}}, "account-a", claude, attempt, staged)
+	f.l.finish("account-a", attempt, err)
+	if !cancelledAtMark || !errors.Is(err, context.Canceled) {
+		t.Fatalf("commit did not observe cancellation at the verified mark: %v", err)
 	}
-	waitFor(t, "credential saved", func() bool {
-		stored, err := f.l.store.List(context.Background())
-		return err == nil && len(stored) == 1
-	})
-	// Start registration under the router lock so the mark cannot be written before cancellation.
-	func() {
-		f.r.mu.Lock()
-		defer f.r.mu.Unlock()
-		f.watch(t)
-		waitFor(t, "credential registered", func() bool {
-			auth, ok := f.l.manager.GetByID("account-a.json")
-			return ok && usableAuth(auth) && len(cliproxy.GlobalModelRegistry().GetModelsForClient(auth.ID)) > 0
-		})
-		f.l.mu.Lock()
-		f.l.attempts["account-a"].cancel()
-		f.l.mu.Unlock()
-	}()
+	stored, err := f.l.store.List(context.Background())
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("registered credential did not survive cancellation at the mark: count=%d, err=%v", len(stored), err)
+	}
 	final := f.await(t, "account-a")
 	if final.Status == "ready" {
 		t.Fatalf("cancelled sign-in finished ready: %+v", final)
