@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as hostMemory from "../../src/host-memory.js";
-import { listSessions, readSession, sessionFilePath, writeSession } from "../../src/metadata.js";
+import { listSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
 import { IdempotencyKeyConflictError, SessionService } from "../../src/session-service.js";
 import { parseSessionSummaryQuery } from "../../src/session-summary.js";
 import * as taskStore from "../../src/task-store.js";
@@ -386,18 +386,28 @@ describe("spawn binding", () => {
 });
 
 describe("read backfill", () => {
-  it("S6 get() and list() backfill; a second list() returns the stat-cached record objects", async () => {
+  it("S6 get() binds one desk; list() binds nothing and shows taskId once bound", async () => {
     const f = fixture();
     const service = f.fresh();
     writeSession(f.dataDir, f.legacy("test-aaaa"));
     writeSession(f.dataDir, f.legacy("test-bbbb", { workspaceId: "test-aaaa" }));
+    writeSession(f.dataDir, f.legacy("test-cccc"));
+    const unbound = await service.list({ includeCompleted: true });
+    expect(unbound).toHaveLength(3);
+    expect(unbound.map((row) => row.taskId)).toEqual([undefined, undefined, undefined]);
+    await service.list({ includeCompleted: true, view: "dashboard" });
+    expect(f.tasks()).toHaveLength(0);
     expect((await service.get("test-bbbb")).taskId).toBe("1");
-    const listed = await service.list({ includeCompleted: true });
-    expect(listed.map((view) => view.taskId)).toEqual(["1", "1"]);
     expect(f.tasks()).toHaveLength(1);
-    await service.list({ includeCompleted: true });
-    const again = listSessions(f.dataDir);
-    expect(again.every((record) => record === readSession(f.dataDir, record.id))).toBe(true);
+    const listed = await service.list({ includeCompleted: true });
+    expect(listed.map((row) => [row.id, row.taskId])).toEqual(
+      expect.arrayContaining([
+        ["test-aaaa", undefined],
+        ["test-bbbb", "1"],
+        ["test-cccc", undefined],
+      ]),
+    );
+    expect(f.raw("test", "test-cccc").taskId).toBeUndefined();
   });
 
   it("S8 listSummary binds nothing and adds no taskId to the rows", async () => {
@@ -520,7 +530,6 @@ describe("startup sweep", () => {
       );
       if (!injected) {
         injected = true;
-        void service.list({ includeCompleted: true });
         void service.get("test-sib0");
         void service.spawn({ ...request, reuseWorkspaceSessionId: "test-0110" }).catch(() => {});
       }

@@ -12871,13 +12871,13 @@ export class SessionService {
     );
   }
 
-  /** Same resolution as spawn: configured, Shepherd and page projects; task routes share it. */
+  /** Same resolution as spawn: configured, Shepherd, page and bootstrap projects; task routes share it. */
   hasProject(projectId: string): boolean {
     try {
       this.getProject(projectId);
       return true;
     } catch {
-      return false;
+      return this.isUnconfiguredProjectId(projectId);
     }
   }
 
@@ -15297,8 +15297,7 @@ export class SessionService {
   }): Promise<SessionListView[]> {
     // Before the listing snapshot: a record written during the warm must not hit.
     if (options?.view !== "dashboard" && this.fullViewCacheReady) await this.fullViewCacheReady;
-    await this.taskBinder.ready();
-    const allSessions = this.taskBinder.bindRecords(listSessions(this.config.dataDir));
+    const allSessions = listSessions(this.config.dataDir);
     // The binding is replaced only when the data directory is rebound.
     const binding = this.transitionsBinding;
     const listedIds = new Set(allSessions.map((session) => session.id));

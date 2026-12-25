@@ -73,7 +73,9 @@ async function prepare() {
   };
   const raw = (id: string) =>
     JSON.parse(readFileSync(sessionFilePath(dataDir, "demo", id), "utf8")) as SessionRecord;
-  return { configPath, dataDir, port, legacy, seedDesks, raw };
+  const rawIn = (project: string, id: string) =>
+    JSON.parse(readFileSync(sessionFilePath(dataDir, project, id), "utf8")) as SessionRecord;
+  return { configPath, dataDir, port, legacy, seedDesks, raw, rawIn };
 }
 
 async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
@@ -102,19 +104,24 @@ async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
 const demoTaskCount = async (call: Awaited<ReturnType<typeof boot>>["call"]) =>
   ((await call("GET", "/tasks?project=demo")).body["tasks"] as unknown[]).length;
 
-it("H1 reads backfill legacy sessions once per desk across concurrent routes and views", async () => {
+it("H1 list views bind nothing; single-session reads bind once per desk across concurrent routes", async () => {
   vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
   const setup = await prepare();
   setup.seedDesks();
   const { call } = await boot(setup);
 
+  for (const view of ["full", "dashboard"]) {
+    const rows = (await call("GET", `/sessions?includeCompleted=1&view=${view}`))
+      .body as unknown as { taskId?: string }[];
+    expect(rows.some((row) => row.taskId !== undefined)).toBe(false);
+  }
+  expect(await demoTaskCount(call)).toBe(0);
+  for (const id of ["demo-aaaa", "demo-bbbb", "demo-cccc"])
+    expect(setup.raw(id).taskId).toBeUndefined();
+
   const reads = await Promise.all(
-    Array.from({ length: 10 }, (_, index) =>
-      index % 3 === 0
-        ? call("GET", "/sessions?includeCompleted=1")
-        : index % 3 === 1
-          ? call("GET", "/sessions/demo-bbbb")
-          : call("GET", "/sessions?view=summary"),
+    ["demo-aaaa", "demo-bbbb", "demo-cccc", "demo-bbbb", "demo-aaaa", "demo-cccc"].map((id) =>
+      call("GET", `/sessions/${id}`),
     ),
   );
   expect(reads.every((read) => read.status === 200)).toBe(true);
@@ -128,7 +135,6 @@ it("H1 reads backfill legacy sessions once per desk across concurrent routes and
   expect(byId.get("demo-aaaa")).toBe(byId.get("demo-bbbb"));
   expect(byId.get("demo-cccc")).toBeTruthy();
   expect(byId.get("demo-cccc")).not.toBe(byId.get("demo-aaaa"));
-  expect((await call("GET", "/sessions/demo-bbbb")).body["taskId"]).toBe(byId.get("demo-aaaa"));
 });
 
 it("H1b the summary view binds nothing and adds no taskId to its rows", async () => {
@@ -196,6 +202,28 @@ it("H5 daemon start sweeps legacy desks before any /sessions read", async () => 
   for (const id of ["demo-aaaa", "demo-bbbb", "demo-cccc"])
     expect(setup.raw(id).taskId).toBeTruthy();
   expect(await demoTaskCount(call)).toBe(2);
+});
+
+it("H7 task routes accept a bootstrap project spawn's task; unknown projects stay 404", async () => {
+  vi.spyOn(SessionService.prototype, "startTaskBindingSweep").mockImplementation(() => {});
+  const setup = await prepare();
+  const { call } = await boot(setup);
+
+  const created = await call("POST", "/projects", { displayName: "Boot Strap", prefix: "bs" });
+  expect(created.status).toBe(201);
+  const project = created.body["id"] as string;
+  expect(project).toBeTruthy();
+  // A bootstrap spawn binds its task the same way a single-session read does.
+  setup.legacy("bs-aaaa", { project });
+  const taskId = (await call("GET", "/sessions/bs-aaaa")).body["taskId"] as string;
+  expect(taskId).toBeTruthy();
+  expect(setup.rawIn(project, "bs-aaaa").taskId).toBe(taskId);
+  const task = await call("GET", `/tasks/${project}/${taskId}`);
+  expect(task.status).toBe(200);
+  expect(task.body).toMatchObject({ task: { id: taskId } });
+  const unknown = await call("GET", `/tasks/not-a-project/${taskId}`);
+  expect(unknown.status).toBe(404);
+  expect(unknown.body).toMatchObject({ code: "project_not_found" });
 });
 
 it("H6 task routes accept the built-in Shepherd project; unknown projects stay 404", async () => {
