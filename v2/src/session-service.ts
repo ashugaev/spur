@@ -21857,7 +21857,6 @@ export class SessionService {
     if (allocation.handoffSourceId) {
       const fence = readTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId);
       if (fence?.sessionId !== owner.id || fence.attemptId !== allocation.attemptId) return false;
-      if (fence.outcome === undefined && allocation.phase === "cleanup_pending") return false;
       if (
         fence.outcome === "published" &&
         this.reconcileSucceededTelegramHandoff(owner.id, allocation.handoffSourceId)
@@ -21872,7 +21871,8 @@ export class SessionService {
           allocation,
         );
     }
-    if (allocation.phase === "creating" || allocation.phase === "unknown") return false;
+    // Without an exact settled handoff outcome, a pending delete may have reached Telegram.
+    if (allocation.phase !== "allocated") return false;
     const target = {
       sessionId: owner.id,
       ...allocation.route,
@@ -21882,8 +21882,6 @@ export class SessionService {
     const key = telegramBindingKey(target.chatId, target.messageThreadId);
     const owners = readTelegramTopicOwners(this.config.dataDir).get(key);
     if (owners && (owners.size !== 1 || !owners.has(owner.id))) return false;
-    if (!retirePublished)
-      writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
     const configured = this.config.projects[target.projectId]?.sources[target.sourceId];
     const source =
       creationSource ??
@@ -21900,17 +21898,10 @@ export class SessionService {
     );
     if (!release) return false;
     try {
-      // For an interrupted publication, this durable phase claims the single delete.
-      // Any interruption before confirmed settlement leaves the predecessor fenced.
-      if (retirePublished)
-        writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
+      // Record the claim before the single delete so interruption holds the attempt.
+      writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
       if (operation?.kind === "daily") operation.onDeleteStart();
-      await deleteTelegramTopic(
-        source,
-        target.chatId,
-        allocation.messageThreadId,
-        ...(operation ? ([false] as const) : ([] as const)),
-      );
+      await deleteTelegramTopic(source, target.chatId, allocation.messageThreadId, false);
       this.forgetTelegramTopicReceipt(owner.id, target.chatId, allocation.messageThreadId);
       const binding = readTelegramBindings(
         this.config.dataDir,

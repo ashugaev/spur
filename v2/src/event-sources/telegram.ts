@@ -4,6 +4,7 @@ import { Bot, type Context } from "grammy";
 import { logSpurEvent } from "../event-log.js";
 import {
   readSession,
+  readTelegramAllocation,
   readTelegramBindings,
   readTelegramHandoffForSuccessor,
   readTelegramLastUpdateId,
@@ -3519,8 +3520,17 @@ async function startTelegramSource(
           if (!dropping) continue;
           bindings.delete(key);
           // Hide a retiring topic from routing without discarding its durable owner.
-          if (!readTelegramHandoffForSuccessor(deps.dataDir, binding.sessionId))
-            persisted.delete(key);
+          if (readTelegramHandoffForSuccessor(deps.dataDir, binding.sessionId)) continue;
+          const allocation = readTelegramAllocation(deps.dataDir, binding.sessionId);
+          if (
+            (allocation?.phase === "allocated" || allocation?.phase === "cleanup_pending") &&
+            allocation.route.projectId === deps.projectId &&
+            allocation.route.sourceId === deps.sourceId &&
+            allocation.route.chatId === binding.chatId &&
+            allocation.messageThreadId === binding.messageThreadId
+          )
+            continue;
+          persisted.delete(key);
         }
         return writeTelegramBindings(
           deps.dataDir,

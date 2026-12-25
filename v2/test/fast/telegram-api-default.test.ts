@@ -1640,7 +1640,7 @@ describe("global Telegram default real service/store/API", () => {
     },
   );
 
-  it("holds the exact journal and binding after one daily delete loses its response", async () => {
+  it("preserves a lost daily delete through cursor persistence and restarted repeat kill", async () => {
     const f = await fixture();
     const sessionId = "shp-1";
     const route = f.route();
@@ -1659,7 +1659,7 @@ describe("global Telegram default real service/store/API", () => {
       chatId: route.chatId,
       messageThreadId: allocation.messageThreadId,
     };
-    f.seed(sessionId, "spur-shepherd", { status: "completed" });
+    f.seed(sessionId, "spur-shepherd", { status: "killed" });
     writeTelegramAllocation(f.dataDir, allocation);
     writeTelegramReplyTarget(f.dataDir, target);
     writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, [target]);
@@ -1694,16 +1694,27 @@ describe("global Telegram default real service/store/API", () => {
         body: { chat_id: target.chatId, message_thread_id: target.messageThreadId },
       },
     ];
-    expect(f.calls).toEqual(expectedCalls);
+    const expectHeld = async () => {
+      expect(f.calls).toEqual(expectedCalls);
+      expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(pending);
+      expect(readTelegramReplyTarget(f.dataDir, sessionId)).toEqual(targetBefore);
+      expect(readTelegramBindings(f.dataDir, route.projectId, route.sourceId)).toEqual(
+        bindingsBefore,
+      );
+      expect(await readFile(receiptPath, "utf8")).toBe(receiptBefore);
+    };
+    await expectHeld();
+    const bot = required(native.bots.find((entry) => entry.token === "fixture-token"));
+    const handler = required(bot.handlers.get("message:text"));
+    await handler({ ...context(76, ""), update: { update_id: 321 } });
+    expect(readTelegramLastUpdateId(f.dataDir, route.projectId, route.sourceId)).toBe(321);
+    await expectHeld();
+    await expectHandoffResponse(await f.api(sessionId, "kill", { prAction: "leave_open" }), 200);
+    await expectHeld();
     await f.restart();
+    await expectHandoffResponse(await f.api(sessionId, "kill", { prAction: "leave_open" }), 200);
     await sweep();
-    expect(f.calls).toEqual(expectedCalls);
-    expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(pending);
-    expect(readTelegramReplyTarget(f.dataDir, sessionId)).toEqual(targetBefore);
-    expect(readTelegramBindings(f.dataDir, route.projectId, route.sourceId)).toEqual(
-      bindingsBefore,
-    );
-    expect(await readFile(receiptPath, "utf8")).toBe(receiptBefore);
+    await expectHeld();
   });
 
   it.each(["before outbound effect", "during photo upload"] as const)(
