@@ -10,6 +10,7 @@ import {
   type TaskErrorPayload,
   type TaskView,
 } from "../../src/tasks.js";
+import { TASK_ID_PATTERN } from "../../src/task-id.js";
 import { TaskStore } from "../../src/task-store.js";
 import type { AppConfig } from "../../src/types.js";
 import { createTempDir } from "../helpers/common.js";
@@ -514,4 +515,38 @@ it("renumbers legacy text ids to canonical ones that page, resolve and accept de
 
   const created = await service.create({ project: "api", title: "new", dependsOn: ["8", "9"] });
   expect(created.task).toMatchObject({ id: "10", dependsOn: ["8", "9"] });
+});
+
+it("keeps every migrated and allocated id inside the canonical range at the top of the range", async () => {
+  const { service, dataDir } = await setup();
+  const legacy = new DatabaseSync(join(dataDir, "tasks.sqlite"));
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE tasks (
+      project_id TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+    INSERT INTO tasks VALUES ('api', '999999999999999', 1, 'top'), ('api', 'abc', 1, 'abc'),
+      ('api', '1000000000000000', 1, 'sixteen digits');
+  `);
+  legacy.close();
+
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const query = new URLSearchParams({ project: "api", limit: "1" });
+    if (cursor) query.set("cursor", cursor);
+    const page: { tasks: TaskView[]; nextCursor?: string } = await service.list(query);
+    seen.push(...page.tasks.map((task) => `${task.id}:${task.title}`));
+    cursor = page.nextCursor;
+  } while (cursor && seen.length < 20);
+  expect(seen).toEqual(["999999999999999:top", "2:sixteen digits", "1:abc"]);
+
+  const created = await service.create({ project: "api", title: "new", dependsOn: ["1", "2"] });
+  expect(created.task).toMatchObject({ id: "3", dependsOn: ["1", "2"] });
+  const next = await service.create({ project: "api", title: "next" });
+  expect(next.task.id).toBe("4");
+  for (const id of [...seen.map((entry) => entry.split(":")[0]), "3", "4"]) {
+    expect(id).toMatch(TASK_ID_PATTERN);
+  }
 });

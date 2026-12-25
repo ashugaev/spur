@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { TASK_ID_PATTERN } from "./task-id.js";
+import { nextTaskId, TASK_ID_PATTERN } from "./task-id.js";
 
 export type TaskPriority = "low" | "normal" | "high" | "urgent";
 export type TaskSource = { kind: "manual" } | { kind: "linear"; externalId: string; url: string };
@@ -117,12 +117,16 @@ function renumberLegacyIds(db: DatabaseSync): void {
       "SELECT rowid AS rowid, CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
     )
     .all() as unknown as { rowid: number; projectId: BlobColumn; id: BlobColumn }[];
+  const taken = new Map<string, Set<number>>();
   const highest = new Map<string, number>();
   const legacy: { rowid: number; project: string }[] = [];
   for (const row of rows) {
     const project = text(row.projectId);
     const id = text(row.id);
     if (TASK_ID_PATTERN.test(id)) {
+      const used = taken.get(project) ?? new Set<number>();
+      used.add(Number(id));
+      taken.set(project, used);
       highest.set(project, Math.max(highest.get(project) ?? 0, Number(id)));
     } else {
       legacy.push({ rowid: row.rowid, project });
@@ -130,8 +134,11 @@ function renumberLegacyIds(db: DatabaseSync): void {
   }
   const update = db.prepare("UPDATE tasks SET id = ? WHERE rowid = ?");
   for (const { rowid, project } of legacy) {
-    const next = (highest.get(project) ?? 0) + 1;
-    highest.set(project, next);
+    const used = taken.get(project) ?? new Set<number>();
+    taken.set(project, used);
+    const next = nextTaskId(highest.get(project) ?? 0, () => used);
+    used.add(next);
+    highest.set(project, Math.max(highest.get(project) ?? 0, next));
     update.run(String(next), rowid);
   }
 }
@@ -377,11 +384,24 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
     },
     create(projectId, input, now) {
       live();
-      const next = db
-        .prepare(
-          "SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) + 1 AS next FROM tasks WHERE project_id = ?",
-        )
-        .get(projectId)?.next;
+      const highest = Number(
+        db
+          .prepare(
+            "SELECT COALESCE(MAX(CAST(id AS INTEGER)), 0) AS highest FROM tasks WHERE project_id = ?",
+          )
+          .get(projectId)?.highest,
+      );
+      const next = nextTaskId(
+        highest,
+        () =>
+          new Set(
+            (
+              db
+                .prepare("SELECT CAST(id AS INTEGER) AS id FROM tasks WHERE project_id = ?")
+                .all(projectId) as unknown as { id: number }[]
+            ).map((row) => row.id),
+          ),
+      );
       const [row] = db
         .prepare(
           `INSERT INTO tasks (project_id, id, revision, title, description, status, priority, source,

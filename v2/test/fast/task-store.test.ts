@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
@@ -242,12 +242,14 @@ process.kill(process.pid, "SIGKILL");
 `;
 
 function crash(directory: string, phase: "before" | "after"): void {
-  copyFileSync(
-    new URL("../../src/task-store.ts", import.meta.url),
+  // Type stripping runs .mts files only: copy the store and its import-free leaf under that name.
+  const store = readFileSync(new URL("../../src/task-store.ts", import.meta.url), "utf8");
+  expect(store).toContain('"./task-id.js"');
+  writeFileSync(
     join(directory, "task-store.mts"),
+    store.replace('"./task-id.js"', '"./task-id.mts"'),
   );
-  // The store imports this import-free leaf as ./task-id.js; its body is plain JS.
-  copyFileSync(new URL("../../src/task-id.ts", import.meta.url), join(directory, "task-id.js"));
+  copyFileSync(new URL("../../src/task-id.ts", import.meta.url), join(directory, "task-id.mts"));
   const result = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "--input-type=module", "--eval", crashWriter, phase],
