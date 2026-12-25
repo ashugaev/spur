@@ -106,6 +106,38 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 `;
 
+/** Canonical task id: positive decimal without leading zeros, the only shape the daemon accepts. */
+const CANONICAL_TASK_ID = /^[1-9]\d{0,14}$/;
+
+/**
+ * v0 rows carried caller-chosen text ids. Keep canonical ids; give every other row the next free
+ * number of its project, in rowid order, so one id shape holds for routes, dependencies and paging.
+ */
+function renumberLegacyIds(db: DatabaseSync): void {
+  const rows = db
+    .prepare(
+      "SELECT rowid AS rowid, CAST(project_id AS BLOB) AS projectId, CAST(id AS BLOB) AS id FROM tasks ORDER BY rowid",
+    )
+    .all() as unknown as { rowid: number; projectId: BlobColumn; id: BlobColumn }[];
+  const highest = new Map<string, number>();
+  const legacy: { rowid: number; project: string }[] = [];
+  for (const row of rows) {
+    const project = text(row.projectId);
+    const id = text(row.id);
+    if (CANONICAL_TASK_ID.test(id)) {
+      highest.set(project, Math.max(highest.get(project) ?? 0, Number(id)));
+    } else {
+      legacy.push({ rowid: row.rowid, project });
+    }
+  }
+  const update = db.prepare("UPDATE tasks SET id = ? WHERE rowid = ?");
+  for (const { rowid, project } of legacy) {
+    const next = (highest.get(project) ?? 0) + 1;
+    highest.set(project, next);
+    update.run(String(next), rowid);
+  }
+}
+
 /** Index i moves user_version i -> i+1. Append only; never edit a shipped step. */
 const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
   (db) => {
@@ -126,6 +158,7 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       now,
       now,
     );
+    renumberLegacyIds(db);
     db.exec(`
       CREATE TABLE task_status_sets (
         project_id TEXT PRIMARY KEY,

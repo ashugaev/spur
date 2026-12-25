@@ -1,4 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import { eventLogPath } from "../../src/event-log.js";
 import {
@@ -479,4 +481,37 @@ it("reads a linear-source task created through a store transaction unchanged", a
   expect((await service.list(new URLSearchParams({ project: "api" }))).tasks[0]?.source).toEqual(
     source,
   );
+});
+
+it("renumbers legacy text ids to canonical ones that page, resolve and accept dependencies", async () => {
+  const { service, dataDir } = await setup();
+  const legacy = new DatabaseSync(join(dataDir, "tasks.sqlite"));
+  legacy.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE tasks (
+      project_id TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+    INSERT INTO tasks VALUES ('api', '7', 1, 'seven'), ('api', '007', 1, 'zero zero seven'),
+      ('api', 'abc', 1, 'abc'), ('api', '3', 1, 'three'), ('web', '7', 1, 'other project');
+  `);
+  legacy.close();
+
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const query = new URLSearchParams({ project: "api", limit: "1" });
+    if (cursor) query.set("cursor", cursor);
+    const page: { tasks: TaskView[]; nextCursor?: string } = await service.list(query);
+    seen.push(...page.tasks.map((task) => `${task.id}:${task.title}`));
+    cursor = page.nextCursor;
+  } while (cursor && seen.length < 20);
+  expect(seen).toEqual(["9:abc", "8:zero zero seven", "7:seven", "3:three"]);
+  expect((await service.get("api", "9")).task.title).toBe("abc");
+  expect(
+    (await service.list(new URLSearchParams({ project: "web" }))).tasks.map((t) => t.id),
+  ).toEqual(["7"]);
+
+  const created = await service.create({ project: "api", title: "new", dependsOn: ["8", "9"] });
+  expect(created.task).toMatchObject({ id: "10", dependsOn: ["8", "9"] });
 });

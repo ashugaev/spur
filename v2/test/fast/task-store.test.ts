@@ -294,10 +294,10 @@ it("migrates a v0 file: rows get defaults, backlog status and user_version 1", a
   legacy.close();
 
   const store = openStore(directory);
-  const task = read(store, "A", "legacy");
+  const task = read(store, "A", "1");
   expect(task).toMatchObject({
     projectId: "A",
-    id: "legacy",
+    id: "1",
     revision: 3,
     title: "Old",
     description: "",
@@ -316,7 +316,7 @@ it("migrates a v0 file: rows get defaults, backlog status and user_version 1", a
   onTestFinished(() => raw.close());
   expect(userVersion(raw)).toBe(1);
   const reopened = openStore(directory);
-  expect(read(reopened, "A", "legacy")).toEqual(task);
+  expect(read(reopened, "A", "1")).toEqual(task);
 });
 
 it("refuses a schema newer than this Spur", async () => {
