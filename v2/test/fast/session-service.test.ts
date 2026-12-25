@@ -92299,10 +92299,13 @@ describe("SessionService", () => {
     });
 
     it("T20 starts a fresh Telegram topic budget for an unattributed legacy count", async () => {
-      const { failures, state } = seedGc([{ id: "api-1", thread: 22, binding: true, target: true }], {
-        live: [gcRecord("api-1", "killed")],
-        clockAgeMs: 25 * 60 * 60_000,
-      });
+      const { failures, state } = seedGc(
+        [{ id: "api-1", thread: 22, binding: true, target: true }],
+        {
+          live: [gcRecord("api-1", "killed")],
+          clockAgeMs: 25 * 60 * 60_000,
+        },
+      );
       failures.value = { "api-1": 2 };
       deleteTelegramTopicMock.mockRejectedValue(new Error("Telegram 500"));
       const service = await startService();
