@@ -4,12 +4,44 @@ import { copyFileSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
-import { TaskStore, TaskStoreBusyError } from "../../src/task-store.js";
+import {
+  migrateTaskDb,
+  TaskStore,
+  TaskStoreBusyError,
+  type Task,
+  type TaskInput,
+  type TaskTransaction,
+} from "../../src/task-store.js";
 import { createTempDir } from "../helpers/common.js";
 
-const seed = { projectId: "A", id: "shared", revision: 1, title: "Seed" };
+const NOW = "2026-01-02T03:04:05.000Z";
+const LATER = "2026-01-03T00:00:00.000Z";
 const conflict = { status: "conflict" };
 const dbFile = "tasks.sqlite";
+
+function input(title: string, overrides: Partial<TaskInput> = {}): TaskInput {
+  return {
+    title,
+    description: "",
+    status: "backlog",
+    priority: "normal",
+    source: { kind: "manual" },
+    links: [],
+    assignedAgent: null,
+    dependsOn: [],
+    paused: false,
+    ...overrides,
+  };
+}
+
+const seed: Task = {
+  projectId: "A",
+  id: "1",
+  revision: 1,
+  ...input("Seed"),
+  createdAt: NOW,
+  updatedAt: NOW,
+};
 
 function openStore(directory: string): TaskStore {
   const store = new TaskStore(directory);
@@ -17,75 +49,148 @@ function openStore(directory: string): TaskStore {
   return store;
 }
 
+function createSeed(store: TaskStore, projectId = "A", title = "Seed"): Task {
+  return store.transaction((tx) => tx.create(projectId, input(title), NOW));
+}
+
 function seedAndClose(directory: string): void {
   const store = new TaskStore(directory);
   try {
-    expect(store.create("A", "shared", "Seed")).toEqual({ status: "ok", task: seed });
+    expect(createSeed(store)).toEqual(seed);
   } finally {
     store.close();
   }
 }
 
+function read(store: TaskStore, projectId: string, id: string): Task | null {
+  return store.transaction((tx) => tx.get(projectId, id));
+}
+
+function userVersion(db: DatabaseSync): unknown {
+  return db.prepare("PRAGMA user_version").get()?.user_version;
+}
+
+function legacyFile(directory: string): DatabaseSync {
+  const db = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => {
+    if (db.isOpen) db.close();
+  });
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE tasks (
+      project_id TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL,
+      PRIMARY KEY (project_id, id)
+    );
+    INSERT INTO tasks VALUES ('A', 'legacy', 3, 'Old');
+  `);
+  return db;
+}
+
 it("creates and reopens a task in a directory with zero sessions", async () => {
   const directory = await createTempDir("spur-task-store-");
   expect(readdirSync(directory)).toEqual([]);
+  expect(TaskStore.exists(directory)).toBe(false);
   seedAndClose(directory);
-  expect(readdirSync(directory)).toEqual([dbFile]);
-  expect(openStore(directory).get("A", "shared")).toEqual(seed);
+  expect(TaskStore.exists(directory)).toBe(true);
+  expect(readdirSync(directory).filter((name) => !name.includes("-"))).toEqual([dbFile]);
+  expect(read(openStore(directory), "A", "1")).toEqual(seed);
 });
 
-it("scopes reads, updates and duplicate creates to the project", async () => {
+it("scopes reads, updates and ids to the project", async () => {
   const store = openStore(await createTempDir("spur-task-store-"));
-  store.create("A", "shared", "Seed");
+  createSeed(store);
+  store.transaction((tx) => {
+    tx.create("A", input("Second"), NOW);
+  });
 
-  for (const id of ["shared", "missing"]) {
-    expect(store.get("B", id)).toBeNull();
-    expect(store.update("B", id, 1, "Wrong project")).toStrictEqual(conflict);
+  for (const id of ["1", "missing"]) {
+    expect(read(store, "B", id)).toBeNull();
+    expect(
+      store.transaction((tx) => tx.update("B", id, 1, { title: "Wrong" }, LATER)),
+    ).toStrictEqual(conflict);
   }
-  expect(store.get("A", "shared")).toEqual(seed);
+  expect(read(store, "A", "1")).toEqual(seed);
 
-  const other = { ...seed, projectId: "B", title: "Other" };
-  expect(store.create("B", "shared", "Other")).toEqual({ status: "ok", task: other });
-  const edited = { ...other, revision: 2, title: "Edited" };
-  expect(store.update("B", "shared", 1, "Edited")).toEqual({ status: "ok", task: edited });
-  expect(store.create("B", "shared", "Duplicate")).toStrictEqual(conflict);
-  expect(store.get("B", "shared")).toEqual(edited);
-  expect(store.get("A", "shared")).toEqual(seed);
+  const other = createSeed(store, "B", "Other");
+  expect(other).toMatchObject({ projectId: "B", id: "1", revision: 1, title: "Other" });
+  const edited = store.transaction((tx) => tx.update("B", "1", 1, { title: "Edited" }, LATER));
+  expect(edited).toEqual({
+    status: "ok",
+    task: { ...other, revision: 2, title: "Edited", updatedAt: LATER },
+  });
+  expect(read(store, "A", "1")).toEqual(seed);
+  expect(store.transaction((tx) => tx.list("A", { limit: 10 }).map((task) => task.id))).toEqual([
+    "2",
+    "1",
+  ]);
+  expect(
+    store.transaction((tx) => tx.list("A", { limit: 10, beforeId: 2 }).map((task) => task.id)),
+  ).toEqual(["1"]);
 });
 
-it("preserves embedded NULs in project IDs, task IDs and titles", async () => {
+it("preserves embedded NULs and round-trips every field", async () => {
   const store = openStore(await createTempDir("spur-task-store-"));
   const projectId = "A\0suffix";
-  const id = "shared\0suffix";
-  const task = { projectId, id, revision: 1, title: "Seed\0🐱" };
-  expect(store.create(projectId, id, task.title)).toEqual({ status: "ok", task });
-  expect(store.get(projectId, id)).toEqual(task);
-  expect(store.get("A", id)).toBeNull();
-  expect(store.get(projectId, "shared")).toBeNull();
+  const fields = input("Seed\0🐱", {
+    description: "d\0e",
+    status: "in\0progress",
+    priority: "urgent",
+    links: [
+      { kind: "url", url: "https://example.com/a" },
+      { kind: "branch", name: "feature/x" },
+    ],
+    assignedAgent: "claude",
+    dependsOn: [],
+    paused: true,
+  });
+  const task = store.transaction((tx) => tx.create(projectId, fields, NOW));
+  expect(task).toEqual({
+    projectId,
+    id: "1",
+    revision: 1,
+    ...fields,
+    createdAt: NOW,
+    updatedAt: NOW,
+  });
+  expect(read(store, projectId, "1")).toEqual(task);
+  expect(read(store, "A", "1")).toBeNull();
 
-  const edited = { ...task, revision: 2, title: "Edited\0🐱" };
-  expect(store.update(projectId, id, 1, edited.title)).toEqual({ status: "ok", task: edited });
-  expect(store.get(projectId, id)).toEqual(edited);
+  const edited = store.transaction((tx) =>
+    tx.update(
+      projectId,
+      "1",
+      1,
+      { title: "Edited\0🐱", assignedAgent: null, paused: false },
+      LATER,
+    ),
+  );
+  expect(edited).toEqual({
+    status: "ok",
+    task: {
+      ...task,
+      revision: 2,
+      title: "Edited\0🐱",
+      assignedAgent: null,
+      paused: false,
+      updatedAt: LATER,
+    },
+  });
 });
 
 it("rejects a stale revision from a second TaskStore connection", async () => {
   const directory = await createTempDir("spur-task-store-");
   const first = openStore(directory);
   const second = openStore(directory);
-  first.create("A", "shared", "Seed");
-  const firstRead = first.get("A", "shared");
-  const secondRead = second.get("A", "shared");
-  assert.ok(firstRead && secondRead);
-  expect(firstRead).toEqual(seed);
-  expect(secondRead).toEqual(seed);
+  createSeed(first);
+  expect(read(first, "A", "1")).toEqual(seed);
+  expect(read(second, "A", "1")).toEqual(seed);
 
-  const winner = { ...seed, revision: 2, title: "Winner" };
-  expect(first.update("A", "shared", firstRead.revision, "Winner")).toEqual({
-    status: "ok",
-    task: winner,
-  });
-  expect(second.update("A", "shared", secondRead.revision, "Loser")).toStrictEqual(conflict);
-  expect(second.get("A", "shared")).toEqual(winner);
+  const winner = first.transaction((tx) => tx.update("A", "1", 1, { title: "Winner" }, LATER));
+  expect(winner).toMatchObject({ status: "ok", task: { revision: 2, title: "Winner" } });
+  expect(
+    second.transaction((tx) => tx.update("A", "1", 1, { title: "Loser" }, LATER)),
+  ).toStrictEqual(conflict);
+  expect(read(second, "A", "1")?.title).toBe("Winner");
 });
 
 const holdUpdate =
@@ -95,23 +200,19 @@ it("reports SQLITE_BUSY while a lock owner writes, then rejects a stale retry", 
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   const contender = openStore(directory);
-  const observed = contender.get("A", "shared");
-  assert.ok(observed);
-  expect(observed).toEqual(seed);
 
   const owner = new DatabaseSync(join(directory, dbFile));
   onTestFinished(() => owner.close());
   owner.exec("BEGIN IMMEDIATE");
-  expect(owner.prepare(holdUpdate).run("Lock owner", "A", "shared", 1).changes).toBe(1);
-  expect(contender.get("A", "shared")).toEqual(seed);
+  expect(owner.prepare(holdUpdate).run("Lock owner", "A", "1", 1).changes).toBe(1);
 
-  const retry = () => contender.update("A", "shared", observed.revision, "Contender");
+  const retry = () => contender.transaction((tx) => tx.update("A", "1", 1, { title: "C" }, LATER));
   expect(retry).toThrow(
     expect.objectContaining({ constructor: TaskStoreBusyError, code: "SQLITE_BUSY" }),
   );
   owner.exec("COMMIT");
   expect(retry()).toStrictEqual(conflict);
-  expect(contender.get("A", "shared")).toEqual({ ...seed, revision: 2, title: "Lock owner" });
+  expect(read(contender, "A", "1")).toMatchObject({ revision: 2, title: "Lock owner" });
 });
 
 const crashWriter = `
@@ -126,11 +227,13 @@ if (phase === "before") {
   const writer = new DatabaseSync(${JSON.stringify(dbFile)});
   writer.exec("PRAGMA synchronous = FULL; BEGIN IMMEDIATE");
   const write = writer.prepare(${JSON.stringify(holdUpdate)});
-  assert.equal(write.run("Uncommitted", "A", "shared", 1).changes, 1);
+  assert.equal(write.run("Uncommitted", "A", "1", 1).changes, 1);
 } else {
   assert.equal(phase, "after");
   const writer = new TaskStore(".");
-  const result = writer.update("A", "shared", 1, "Committed");
+  const result = writer.transaction((tx) =>
+    tx.update("A", "1", 1, { title: "Committed" }, "2026-01-03T00:00:00.000Z"),
+  );
   assert.equal(result.status, "ok");
   assert.equal(result.task.revision, 2);
 }
@@ -164,7 +267,7 @@ it("keeps the previous row after the writer dies before commit", async () => {
   const directory = await createTempDir("spur-task-store-");
   seedAndClose(directory);
   crash(directory, "before");
-  expect(openStore(directory).get("A", "shared")).toEqual(seed);
+  expect(read(openStore(directory), "A", "1")).toEqual(seed);
 });
 
 it("recovers a committed update from WAL after the writer dies", async () => {
@@ -176,9 +279,209 @@ it("recovers a committed update from WAL after the writer dies", async () => {
   crash(directory, "after");
   expect(statSync(filename + "-wal").size).toBeGreaterThan(32);
   expect(readFileSync(filename).equals(checkpointedSeed)).toBe(true);
-  expect(openStore(directory).get("A", "shared")).toEqual({
+  expect(read(openStore(directory), "A", "1")).toEqual({
     ...seed,
     revision: 2,
     title: "Committed",
+    updatedAt: LATER,
+  });
+});
+
+it("migrates a v0 file: rows get defaults, backlog status and user_version 1", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const legacy = legacyFile(directory);
+  expect(userVersion(legacy)).toBe(0);
+  legacy.close();
+
+  const store = openStore(directory);
+  const task = read(store, "A", "legacy");
+  expect(task).toMatchObject({
+    projectId: "A",
+    id: "legacy",
+    revision: 3,
+    title: "Old",
+    description: "",
+    status: "backlog",
+    priority: "normal",
+    source: { kind: "manual" },
+    links: [],
+    assignedAgent: null,
+    dependsOn: [],
+    paused: false,
+  });
+  expect(task?.createdAt).toMatch(/^\d{4}-\d\d-\d\dT/);
+  expect(task?.updatedAt).toBe(task?.createdAt);
+
+  const raw = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => raw.close());
+  expect(userVersion(raw)).toBe(1);
+  const reopened = openStore(directory);
+  expect(read(reopened, "A", "legacy")).toEqual(task);
+});
+
+it("refuses a schema newer than this Spur", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  seedAndClose(directory);
+  const raw = new DatabaseSync(join(directory, dbFile));
+  raw.exec("PRAGMA user_version = 2");
+  raw.close();
+  expect(() => new TaskStore(directory)).toThrow("Task store schema 2 is newer than this Spur");
+});
+
+it("lets a second migrator re-read user_version after the lock and skip", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const first = legacyFile(directory);
+  const second = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => second.close());
+  second.exec("PRAGMA busy_timeout = 0");
+
+  // Both observed version 0; the first migrator wins, the second must not re-apply ALTERs.
+  migrateTaskDb(first);
+  expect(userVersion(first)).toBe(1);
+  expect(() => migrateTaskDb(second)).not.toThrow();
+  expect(userVersion(second)).toBe(1);
+  migrateTaskDb(second);
+  expect(second.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('tasks')").get()?.n).toBe(14);
+});
+
+it("rolls back task and caller rows together on a throw, commits both otherwise", async () => {
+  const store = openStore(await createTempDir("spur-task-store-"));
+  createSeed(store);
+  store.transaction((tx) => {
+    tx.db.exec("CREATE TABLE claims (task_id TEXT NOT NULL)");
+  });
+  const claims = () =>
+    store.transaction((tx) => tx.db.prepare("SELECT COUNT(*) AS n FROM claims").get()?.n);
+  const link = { kind: "ticket" as const, url: "https://linear.app/x/ALE-1" };
+
+  const boom = new Error("claim failed");
+  expect(() =>
+    store.transaction((tx) => {
+      tx.create("A", input("Doomed"), NOW);
+      tx.db.prepare("INSERT INTO claims (task_id) VALUES (?)").run("2");
+      throw boom;
+    }),
+  ).toThrow(boom);
+  expect(read(store, "A", "2")).toBeNull();
+  expect(claims()).toBe(0);
+
+  expect(() =>
+    store.transaction((tx) => {
+      const current = tx.get("A", "1");
+      assert.ok(current);
+      tx.update("A", "1", 1, { title: "Changed", links: [...current.links, link] }, LATER);
+      tx.db.prepare("INSERT INTO claims (task_id) VALUES (?)").run("1");
+      throw boom;
+    }),
+  ).toThrow(boom);
+  expect(read(store, "A", "1")).toEqual(seed);
+  expect(claims()).toBe(0);
+
+  store.transaction((tx) => {
+    tx.update("A", "1", 1, { title: "Changed", links: [link] }, LATER);
+    tx.db.prepare("INSERT INTO claims (task_id) VALUES (?)").run("1");
+  });
+  expect(read(store, "A", "1")).toMatchObject({ revision: 2, title: "Changed", links: [link] });
+  expect(claims()).toBe(1);
+});
+
+it("stores a linear source verbatim and rejects unknown stored shapes naming the row", async () => {
+  const directory = await createTempDir("spur-task-store-");
+  const store = openStore(directory);
+  const source = { kind: "linear" as const, externalId: "ALE-1", url: "https://linear.app/x" };
+  const task = store.transaction((tx) => tx.create("A", input("From Linear", { source }), NOW));
+  expect(task.source).toEqual(source);
+  expect(read(store, "A", "1")?.source).toEqual(source);
+
+  const raw = new DatabaseSync(join(directory, dbFile));
+  onTestFinished(() => raw.close());
+  for (const bad of ['{"kind":"github"}', '{"kind":"linear","externalId":1}', "not json"]) {
+    raw.prepare("UPDATE tasks SET source = ? WHERE project_id = 'A' AND id = '1'").run(bad);
+    expect(() => read(store, "A", "1")).toThrow(/A\/1/);
+  }
+});
+
+it("refuses async callbacks, nested transactions and leaked transactions without writing", async () => {
+  const store = openStore(await createTempDir("spur-task-store-"));
+  store.transaction((tx) => {
+    tx.db.exec("CREATE TABLE claims (task_id TEXT NOT NULL)");
+  });
+  const claims = () =>
+    store.transaction((tx) => tx.db.prepare("SELECT COUNT(*) AS n FROM claims").get()?.n);
+  const noWrites = () => {
+    expect(store.transaction((tx) => tx.list("A", { limit: 10 }))).toEqual([]);
+    expect(claims()).toBe(0);
+  };
+
+  let settled: Promise<unknown> = Promise.resolve();
+  expect(() =>
+    store.transaction((tx) => {
+      settled = (async () => {
+        tx.db.prepare("INSERT INTO claims (task_id) VALUES (?)").run("1");
+        await Promise.resolve();
+        tx.create("A", input("After await"), NOW);
+      })();
+      return settled;
+    }),
+  ).toThrow("Task store transaction callback must be synchronous");
+  await expect(settled).rejects.toThrow("Task store transaction is finished");
+  await new Promise((resolve) => setImmediate(resolve));
+  noWrites();
+
+  const nested = new Error("sentinel");
+  expect(() =>
+    store.transaction((tx) => {
+      tx.create("A", input("Outer"), NOW);
+      try {
+        store.transaction(() => undefined);
+      } catch (error) {
+        nested.cause = error;
+        throw error;
+      }
+    }),
+  ).toThrow("Task store transaction already active");
+  expect(nested.cause).toBeInstanceOf(Error);
+  noWrites();
+
+  const leaked = store.transaction((tx) => tx);
+  expect(() => leaked.create("A", input("Leaked"), NOW)).toThrow(
+    "Task store transaction is finished",
+  );
+  expect(() => leaked.update("A", "1", 1, { title: "x" }, NOW)).toThrow(
+    "Task store transaction is finished",
+  );
+  expect(() => leaked.db).toThrow("Task store transaction is finished");
+  noWrites();
+});
+
+it("numbers tasks per project and applies status set revision CAS", async () => {
+  const store = openStore(await createTempDir("spur-task-store-"));
+  const ids = store.transaction((tx) =>
+    ["A", "A", "B", "A"].map((project) => tx.create(project, input("t"), NOW).id),
+  );
+  expect(ids).toEqual(["1", "2", "1", "3"]);
+
+  const set = {
+    statuses: [
+      { id: "todo", name: "To do", order: 1 },
+      { id: "done", name: "Done", color: "#22aa55", order: 2 },
+    ],
+    initialStatus: "todo",
+    finalStatuses: ["done"],
+  };
+  const put = (tx: TaskTransaction, revision: number, name: string) =>
+    tx.putStatusSet("A", revision, { ...set, initialStatus: name }, LATER);
+  store.transaction((tx) => {
+    expect(tx.getStatusSet("A")).toBeNull();
+    expect(put(tx, 0, "todo")).toEqual({
+      status: "ok",
+      set: { ...set, revision: 1, updatedAt: LATER },
+    });
+    expect(put(tx, 0, "todo")).toStrictEqual(conflict);
+    expect(put(tx, 5, "todo")).toStrictEqual(conflict);
+    expect(put(tx, 1, "done")).toMatchObject({ status: "ok", set: { revision: 2 } });
+    expect(tx.getStatusSet("A")).toMatchObject({ revision: 2, initialStatus: "done" });
+    expect(tx.getStatusSet("B")).toBeNull();
+    expect(tx.statusCounts("A")).toEqual([{ status: "backlog", count: 3 }]);
   });
 });
