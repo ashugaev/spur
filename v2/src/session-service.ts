@@ -11835,7 +11835,10 @@ export class SessionService {
 
   // GC variant of terminal cleanup. A reply target is routing history. When
   // its binding is gone, keep it as evidence and report it for reconciliation.
-  private async cleanupOrphanedTelegram(owner: TelegramTopicOwner): Promise<boolean> {
+  private async cleanupOrphanedTelegram(
+    owner: TelegramTopicOwner,
+    onDeleteStart: () => void,
+  ): Promise<boolean> {
     const dataDir = this.config.dataDir;
     const allocation = readTelegramAllocation(dataDir, owner.id);
     if (allocation) {
@@ -11854,7 +11857,10 @@ export class SessionService {
       )
         return false;
       // The journal cleanup can remove the last binding. Count its result directly.
-      return this.cleanupTelegramAllocation(owner, allocation);
+      return this.cleanupTelegramAllocation(owner, allocation, undefined, {
+        kind: "daily",
+        onDeleteStart,
+      });
     }
     if (!this.canCleanTelegramWithoutJournal(owner.id)) return false;
     const failures = readTelegramTopicGcFailures(dataDir);
@@ -12151,14 +12157,18 @@ export class SessionService {
           skipped.push(id);
         }
       }
+      const processed = new Set<string>();
       const retired: string[] = [];
       for (const id of candidates) {
-        if (retired.length >= TELEGRAM_TOPIC_GC_MAX_SESSIONS) break;
+        if (processed.size >= TELEGRAM_TOPIC_GC_MAX_SESSIONS) break;
         try {
           await this.withWorkspaceLifecycleLocks(id, async () => {
             const owner = this.classifyTelegramTopicOwner(id);
             if (!owner) return;
-            if (await this.cleanupOrphanedTelegram(owner)) retired.push(id);
+            if (await this.cleanupOrphanedTelegram(owner, () => processed.add(id))) {
+              processed.add(id);
+              retired.push(id);
+            }
           });
         } catch {
           skipped.push(id);
@@ -21841,8 +21851,9 @@ export class SessionService {
     owner: TelegramTopicOwner,
     allocation: TelegramTopicAllocation,
     creationSource?: Pick<TelegramSourceConfig, "token">,
-    retirePublished = false,
+    operation?: { kind: "daily"; onDeleteStart: () => void } | { kind: "published" },
   ): Promise<boolean> {
+    const retirePublished = operation?.kind === "published";
     if (allocation.handoffSourceId) {
       const fence = readTelegramHandoffAllocation(this.config.dataDir, allocation.handoffSourceId);
       if (fence?.sessionId !== owner.id || fence.attemptId !== allocation.attemptId) return false;
@@ -21893,11 +21904,12 @@ export class SessionService {
       // Any interruption before confirmed settlement leaves the predecessor fenced.
       if (retirePublished)
         writeTelegramAllocation(this.config.dataDir, { ...allocation, phase: "cleanup_pending" });
+      if (operation?.kind === "daily") operation.onDeleteStart();
       await deleteTelegramTopic(
         source,
         target.chatId,
         allocation.messageThreadId,
-        ...(retirePublished ? ([false] as const) : ([] as const)),
+        ...(operation ? ([false] as const) : ([] as const)),
       );
       this.forgetTelegramTopicReceipt(owner.id, target.chatId, allocation.messageThreadId);
       const binding = readTelegramBindings(
@@ -31949,7 +31961,7 @@ export class SessionService {
     const presence = await getTmuxSessionPresence(successor.tmuxSession, { fresh: true });
     if (presence.present || presence.unresponsive || presence.diagnostic) return;
     if (!this.matchesTelegramPublication(successor, allocation)) return;
-    await this.cleanupTelegramAllocation(successor, allocation, undefined, true);
+    await this.cleanupTelegramAllocation(successor, allocation, undefined, { kind: "published" });
   }
 
   private matchesTelegramPublication(

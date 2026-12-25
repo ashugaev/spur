@@ -419,6 +419,7 @@ import {
   writeTelegramHandoffAllocation,
   writeTelegramAllocation,
   writeTelegramTopicGcClock,
+  recordManagedTelegramTopic,
   writeInterfaceConsent,
 } from "../../src/metadata.js";
 import { writeConfigRegistryFile } from "../../src/registry.js";
@@ -1584,48 +1585,125 @@ describe("global Telegram default real service/store/API", () => {
     },
   );
 
-  it("counts journal-only retirements toward the daily 20-session cap", async () => {
-    const f = await fixture();
-    const route = f.route();
-    const topics = Array.from({ length: 21 }, (_, index) => ({
-      sessionId: `sweep-${String(index).padStart(2, "0")}`,
-      chatId: route.chatId,
-      messageThreadId: 100 + index,
-    }));
-    for (const topic of topics) {
-      f.seed(topic.sessionId, "spur-shepherd", { status: "completed" });
-      writeTelegramAllocation(f.dataDir, {
-        sessionId: topic.sessionId,
-        attemptId: topic.sessionId,
-        route,
+  it.each(["settled", "rejected"] as const)(
+    "caps %s journal deletions at 20 sessions",
+    async (outcome) => {
+      const f = await fixture();
+      const route = f.route();
+      const topics = Array.from({ length: 21 }, (_, index) => ({
+        sessionId: `sweep-${String(index).padStart(2, "0")}`,
+        chatId: route.chatId,
+        messageThreadId: 100 + index,
+      }));
+      for (const topic of topics) {
+        f.seed(topic.sessionId, "spur-shepherd", { status: "completed" });
+        writeTelegramAllocation(f.dataDir, {
+          sessionId: topic.sessionId,
+          attemptId: topic.sessionId,
+          route,
+          phase: "allocated",
+          messageThreadId: topic.messageThreadId,
+          topicName: "sweep fixture",
+        });
+      }
+      writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, topics);
+      if (outcome === "rejected") {
+        f.setDelete(
+          async () =>
+            new Response(JSON.stringify({ ok: false, description: "Forbidden" }), { status: 403 }),
+        );
+      }
+      writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+      await (
+        f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+      ).runTelegramTopicGcSweep();
+      expect(
+        f.calls.map(({ method, body }) => [method, body.chat_id, body.message_thread_id]),
+      ).toEqual(
+        topics
+          .slice(0, 20)
+          .map(({ chatId, messageThreadId }) => ["deleteForumTopic", chatId, messageThreadId]),
+      );
+      for (const { sessionId, messageThreadId } of topics.slice(0, 20)) {
+        const journal = readTelegramAllocation(f.dataDir, sessionId);
+        if (outcome === "settled") expect(journal).toBeNull();
+        else expect(journal).toMatchObject({ phase: "cleanup_pending", messageThreadId });
+      }
+      const remaining = required(topics[20]);
+      expect(readTelegramAllocation(f.dataDir, remaining.sessionId)).toMatchObject({
         phase: "allocated",
-        messageThreadId: topic.messageThreadId,
-        topicName: "sweep fixture",
+        messageThreadId: remaining.messageThreadId,
       });
-    }
-    writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, topics);
-    writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
-    await (
-      f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
-    ).runTelegramTopicGcSweep();
-    expect(
-      f.calls.map(({ method, body }) => [method, body.chat_id, body.message_thread_id]),
-    ).toEqual(
-      topics
-        .slice(0, 20)
-        .map(({ chatId, messageThreadId }) => ["deleteForumTopic", chatId, messageThreadId]),
-    );
-    for (const { sessionId } of topics.slice(0, 20)) {
-      expect(readTelegramAllocation(f.dataDir, sessionId)).toBeNull();
-    }
-    const remaining = required(topics[20]);
-    expect(readTelegramAllocation(f.dataDir, remaining.sessionId)).toMatchObject({
+      expect([
+        ...readTelegramBindings(f.dataDir, route.projectId, route.sourceId).values(),
+      ]).toEqual([...(outcome === "settled" ? [remaining] : topics)]);
+    },
+  );
+
+  it("holds the exact journal and binding after one daily delete loses its response", async () => {
+    const f = await fixture();
+    const sessionId = "shp-1";
+    const route = f.route();
+    const allocation = {
+      sessionId,
+      attemptId: "lost-sweep-delete",
+      route,
       phase: "allocated",
-      messageThreadId: remaining.messageThreadId,
+      messageThreadId: 76,
+      topicName: "sweep fixture",
+    } satisfies TelegramTopicAllocation;
+    const target = {
+      sessionId,
+      projectId: route.projectId,
+      sourceId: route.sourceId,
+      chatId: route.chatId,
+      messageThreadId: allocation.messageThreadId,
+    };
+    f.seed(sessionId, "spur-shepherd", { status: "completed" });
+    writeTelegramAllocation(f.dataDir, allocation);
+    writeTelegramReplyTarget(f.dataDir, target);
+    writeTelegramBindings(f.dataDir, route.projectId, route.sourceId, [target]);
+    recordManagedTelegramTopic(f.dataDir, target);
+    const receiptPath = join(
+      f.dataDir,
+      "source-state",
+      "telegram-managed-topics",
+      `${target.chatId}:${target.messageThreadId}.json`,
+    );
+    const receiptBefore = await readFile(receiptPath, "utf8");
+    const targetBefore = readTelegramReplyTarget(f.dataDir, sessionId);
+    const bindingsBefore = readTelegramBindings(f.dataDir, route.projectId, route.sourceId);
+    const pending = { ...allocation, phase: "cleanup_pending" };
+    let journalAtDelete: TelegramTopicAllocation | null | undefined;
+    f.setDelete(async () => {
+      journalAtDelete = readTelegramAllocation(f.dataDir, sessionId);
+      throw new Error("fixture lost delete response");
     });
-    expect([...readTelegramBindings(f.dataDir, route.projectId, route.sourceId).values()]).toEqual([
-      remaining,
-    ]);
+    const sweep = async () => {
+      writeTelegramTopicGcClock(f.dataDir, Date.now() - 25 * 60 * 60_000);
+      await (
+        f.service() as unknown as { runTelegramTopicGcSweep(): Promise<void> }
+      ).runTelegramTopicGcSweep();
+    };
+    await sweep();
+    expect(journalAtDelete).toEqual(pending);
+    const expectedCalls = [
+      {
+        method: "deleteForumTopic",
+        token: "fixture-token",
+        body: { chat_id: target.chatId, message_thread_id: target.messageThreadId },
+      },
+    ];
+    expect(f.calls).toEqual(expectedCalls);
+    await f.restart();
+    await sweep();
+    expect(f.calls).toEqual(expectedCalls);
+    expect(readTelegramAllocation(f.dataDir, sessionId)).toEqual(pending);
+    expect(readTelegramReplyTarget(f.dataDir, sessionId)).toEqual(targetBefore);
+    expect(readTelegramBindings(f.dataDir, route.projectId, route.sourceId)).toEqual(
+      bindingsBefore,
+    );
+    expect(await readFile(receiptPath, "utf8")).toBe(receiptBefore);
   });
 
   it.each(["before outbound effect", "during photo upload"] as const)(
