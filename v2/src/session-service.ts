@@ -1170,6 +1170,10 @@ const TELEGRAM_TOPIC_GC_INTERVAL_MS = 24 * 60 * 60_000;
 const TELEGRAM_TOPIC_GC_MAX_SESSIONS = 20;
 const TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS = 3;
 
+function telegramBindingLocator(target: TelegramReplyTarget): string {
+  return JSON.stringify([target.projectId, target.sourceId, target.chatId, target.messageThreadId]);
+}
+
 // Session-like owner of Telegram topic state; "missing" = no record on disk.
 type TelegramTopicOwner = Pick<SessionRecord, "id" | "project" | "slots"> & {
   status: SessionStatus | "missing";
@@ -11668,20 +11672,18 @@ export class SessionService {
     notice: "terminal" | "gc" = "terminal",
   ): Promise<{
     failed: TelegramReplyTarget[];
-    unverified: Set<string>;
+    verifiedBindings: Set<string>;
     removed: { source: TelegramSourceConfig; topicId: number }[];
   }> {
     const outcome = {
       failed: [] as TelegramReplyTarget[],
-      unverified: new Set<string>(),
+      verifiedBindings: new Set<string>(),
       removed: [] as { source: TelegramSourceConfig; topicId: number }[],
     };
     const groups = new Map<number, { source: TelegramSourceConfig; results: string[] }>();
     const seen = new Set<string>();
     for (const { target, owned } of targets) {
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
-      if (seen.has(key)) continue;
-      seen.add(key);
       const source = this.config.projects[target.projectId]?.sources[target.sourceId];
       const topicId = target.messageThreadId;
       const forumTopic = target.chatId < 0 && topicId !== undefined && topicId > 1;
@@ -11700,7 +11702,6 @@ export class SessionService {
                 ?.sessionId !== session.id ||
               !this.classifyTelegramTopicOwner(session.id))))
       ) {
-        outcome.unverified.add(key);
         this.logEvent("source.telegram.topic_gc.unbound_target", {
           level: "info",
           sessionId: session.id,
@@ -11708,6 +11709,9 @@ export class SessionService {
         });
         continue;
       }
+      if (notice === "gc") outcome.verifiedBindings.add(telegramBindingLocator(target));
+      if (seen.has(key)) continue;
+      seen.add(key);
       if (!source || source.type !== "telegram") {
         this.logTelegramNoticeFailure(
           session.id,
@@ -11835,15 +11839,10 @@ export class SessionService {
         }
       }
     }
-    const latestIsBound =
-      latest !== null &&
-      targets.some(
-        ({ target }) =>
-          target.projectId === latest.projectId &&
-          target.sourceId === latest.sourceId &&
-          target.chatId === latest.chatId &&
-          target.messageThreadId === latest.messageThreadId,
-      );
+    const latestLocator = latest ? telegramBindingLocator(latest) : null;
+    const latestIsBound = targets.some(
+      ({ target }) => telegramBindingLocator(target) === latestLocator,
+    );
     if (latest && !latestIsBound && latest.chatId < 0 && (latest.messageThreadId ?? 0) > 1) {
       this.logEvent("source.telegram.topic_gc.unbound_target", {
         level: "info",
@@ -11870,7 +11869,15 @@ export class SessionService {
       const failedSweeps = previousCount(key) + 1;
       nextFailures.set(`${failurePrefix}${key}`, failedSweeps);
       if (failedSweeps === TELEGRAM_TOPIC_GC_MAX_FAILED_SWEEPS) {
-        if (latest === null || latestIsBound) exhausted.add(key);
+        if (
+          (latest === null || latestIsBound) &&
+          eligible.every(
+            ({ target }) =>
+              telegramBindingKey(target.chatId, target.messageThreadId) !== key ||
+              outcome.verifiedBindings.has(telegramBindingLocator(target)),
+          )
+        )
+          exhausted.add(key);
         this.logEvent("source.telegram.topic_gc.gave_up", {
           level: "warn",
           sessionId: owner.id,
@@ -11881,7 +11888,15 @@ export class SessionService {
     let settled = false;
     for (const { target } of eligible) {
       const key = telegramBindingKey(target.chatId, target.messageThreadId);
-      if ((failedKeys.has(key) && !exhausted.has(key)) || outcome.unverified.has(key)) continue;
+      const locator = telegramBindingLocator(target);
+      if ((failedKeys.has(key) && !exhausted.has(key)) || !outcome.verifiedBindings.has(locator))
+        continue;
+      const source = this.config.projects[target.projectId]?.sources[target.sourceId];
+      if (
+        source?.type !== "telegram" ||
+        (target.chatId < 0 && (target.messageThreadId ?? 0) > 1 && source.chatId !== target.chatId)
+      )
+        continue;
       const binding = readTelegramBindings(dataDir, target.projectId, target.sourceId).get(key);
       if (binding?.sessionId !== owner.id) continue;
       writeTelegramBindings(dataDir, target.projectId, target.sourceId, [], {
@@ -11895,23 +11910,9 @@ export class SessionService {
         owner.id,
         target.chatId,
       );
+      if (locator === latestLocator) deleteTelegramReplyTarget(dataDir, owner.id);
       nextFailures.delete(`${failurePrefix}${key}`);
       settled = true;
-    }
-    const latestKey = latest ? telegramBindingKey(latest.chatId, latest.messageThreadId) : null;
-    if (
-      latestIsBound &&
-      latestKey &&
-      eligible.some(
-        ({ target }) =>
-          target.projectId === latest.projectId &&
-          target.sourceId === latest.sourceId &&
-          telegramBindingKey(target.chatId, target.messageThreadId) === latestKey,
-      ) &&
-      (!failedKeys.has(latestKey) || exhausted.has(latestKey)) &&
-      !outcome.unverified.has(latestKey)
-    ) {
-      deleteTelegramReplyTarget(dataDir, owner.id);
     }
     for (const { source, topicId } of outcome.removed) {
       if (source.chatId === undefined || source.chatId > 0) continue;

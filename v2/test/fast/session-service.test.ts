@@ -92076,6 +92076,40 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it.each(["agentChat", "aliasChat"] as const)(
+      "preserves Telegram locator %s when its shared topic is removed through another source",
+      async (mismatched) => {
+        const { config, telegramSource } = seedGc(
+          [{ id: "api-1", thread: 22, binding: true, target: true }],
+          {
+            live: [gcRecord("api-1", "completed")],
+            clockAgeMs: 25 * 60 * 60_000,
+          },
+        );
+        Object.assign(config.projects.api.sources, {
+          aliasChat: telegramSource,
+          [mismatched]: { ...telegramSource, chatId: -1002 },
+        });
+        readTelegramReplyTargetMock.mockReturnValue({
+          sessionId: "api-1",
+          projectId: "api",
+          sourceId: mismatched,
+          chatId: -1001,
+          messageThreadId: 22,
+          updatedAt: "2026-03-18T10:02:00.000Z",
+        });
+        const service = await startService();
+        await tick();
+
+        expect(deleteTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(telegramSource, -1001, 22);
+        expect(writeTelegramBindingsMock.mock.calls.map(([, , sourceId]) => sourceId)).toEqual([
+          mismatched === "agentChat" ? "aliasChat" : "agentChat",
+        ]);
+        expect(deleteTelegramReplyTargetMock).not.toHaveBeenCalled();
+        service.dispose();
+      },
+    );
+
     it("rechecks the binding after a previous topic deletion awaits Telegram", async () => {
       const { state } = seedGc([{ id: "api-1", thread: 23, binding: true, target: true }], {
         clockAgeMs: 25 * 60 * 60_000,
