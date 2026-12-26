@@ -41132,6 +41132,109 @@ describe("SessionService", () => {
     }
   });
 
+  it("clears the rate limit without journaling a live ps deadline or scheduling delivery", async () => {
+    const sessions = createSessionStore(
+      runningSession({
+        rateLimitedAt: "2026-03-18T10:00:00.000Z",
+        queuedMessages: { messages: ["continue queued work"], awaitingPrompt: false },
+      }),
+    );
+    mockClaudeSessionStatus("waiting", "idle");
+    mockClaudeJsonlState("waiting");
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    const service = await createDisposedSessionService();
+    const publish = vi.spyOn(
+      service as unknown as { updateStateHistory(): Promise<SessionStateTransition[]> },
+      "updateStateHistory",
+    );
+
+    try {
+      expect(await service.clearRateLimit("api-1", true, "cli")).toMatchObject({
+        state: "working",
+        deliveryScheduled: false,
+      });
+      expect(sessions.get("api-1")?.rateLimitedAt).toBeUndefined();
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["continue queued work"]);
+      expect((await service.get("api-1")).state).toBe("working");
+      expect(publish).not.toHaveBeenCalled();
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: true,
+        matchedByName: true,
+        unresponsive: false,
+      });
+      expect((await service.get("api-1")).state).toBe("waiting");
+      await waitForRealTime(() => expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1));
+      await waitForRealTime(() =>
+        expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]),
+      );
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps delivery gated when rate-limit clear encounters a ps deadline and a provider error", async () => {
+    const record = runningSession({
+      rateLimitedAt: "2026-03-18T10:00:00.000Z",
+      serverErrorAt: "2026-03-18T10:03:00.000Z",
+      queuedMessages: { messages: ["keep queued"], awaitingPrompt: false },
+    });
+    const sessions = createSessionStore(record);
+    mockClaudeJsonlState("waiting");
+    const service = await createDisposedSessionService();
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    try {
+      expect(await service.clearRateLimit(record.id, true, "cli")).toMatchObject({
+        state: "error",
+        deliveryScheduled: false,
+      });
+      expect(sessions.get(record.id)?.rateLimitedAt).toBeUndefined();
+      expect(sessions.get(record.id)).toMatchObject({
+        serverErrorAt: record.serverErrorAt,
+        queuedMessages: record.queuedMessages,
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps PR discovery eligible during a live ps deadline without emitting attention", async () => {
+    const session = runningSession({ worktree: false });
+    createSessionStore(session);
+    mockClaudeJsonlState("waiting");
+    const service = await createDisposedSessionService();
+    const internals = service as unknown as SessionServiceInternals & {
+      checkPrForSession(session: SessionRecord, state: SessionState): Promise<void>;
+      notifyAttention(
+        view: SessionView,
+        state: "error" | "needs_input" | "rate_limited",
+      ): Promise<void>;
+    };
+    const discovery = vi.spyOn(internals, "checkPrForSession").mockResolvedValue();
+    const notify = vi.spyOn(internals, "notifyAttention").mockResolvedValue();
+
+    expect((await service.get(session.id)).state).toBe("waiting");
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    await internals.pollAttentionStates(false);
+
+    expect(discovery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: session.id }),
+      "waiting",
+    );
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it("keeps a plain ps abort with identical text visible as a diagnostic", async () => {
     const sessions = createSessionStore(runningSession({ id: "api-1" }));
     const service = await createDisposedSessionService();

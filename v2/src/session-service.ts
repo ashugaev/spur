@@ -8605,6 +8605,11 @@ export class SessionService {
           logCleared();
           return { sessionId, state: statusDerivedState(ended), deliveryScheduled: false };
         }
+        const prior = this.priorPsDeadlineView(classified.session, classified);
+        if (prior) {
+          logCleared();
+          return { sessionId, state: prior.state, deliveryScheduled: false };
+        }
         const state = this.stabilizeState(cleared, classified.state);
         await this.updateStateHistory(
           cleared,
@@ -8614,7 +8619,8 @@ export class SessionService {
           classified.serverError,
           classified.serverErrorEvidence,
         );
-        const deliveryScheduled = state !== "rate_limited";
+        const deliveryScheduled =
+          state !== "rate_limited" && !isLivePsDeadline(classified.session, classified.runtime);
         if (deliveryScheduled) this.ensureDeliveryRunner(sessionId);
         logCleared();
         return { sessionId, state, deliveryScheduled };
@@ -10351,14 +10357,15 @@ export class SessionService {
             allSessions,
           );
           if (this.isDeliveryStopped()) return;
-          if (
+          const psDeadline =
             classified.state === "error" &&
-            isPsDeadlineOnly(classified.session, classified.runtime, classified.workspaceDiagnostic)
-          ) {
-            carryPrevious(view.id);
-            continue;
-          }
+            isPsDeadlineOnly(
+              classified.session,
+              classified.runtime,
+              classified.workspaceDiagnostic,
+            );
           if (
+            !psDeadline &&
             view.status === "running" &&
             view.tokenBudgetView?.exhausted &&
             view.tokenBudgetView.warnOnly !== true
@@ -10373,9 +10380,12 @@ export class SessionService {
             }
             continue;
           }
-          await this.checkPrForSession(session, classified.state);
+          const discoveryState = psDeadline
+            ? (this.prCheckTrackers.get(session.id)?.lastState ?? view.state)
+            : classified.state;
+          await this.checkPrForSession(session, discoveryState);
           if (this.isDeliveryStopped()) return;
-          if (detectionOnlyError) {
+          if (psDeadline || detectionOnlyError) {
             carryPrevious(view.id);
             continue;
           }
