@@ -106,7 +106,7 @@ import {
   publicAuthSession,
   scrubManagedClaudeHome,
 } from "./auth-launch.js";
-import { basename, isAbsolute, join, resolve as resolvePath } from "node:path";
+import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
   agentBusyQueuedSendAwaitsPrompt,
@@ -511,7 +511,7 @@ import {
   type SessionArtifactFile,
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
-import { sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { normalizeWorkspaceReuse, sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
 import { SessionTaskBinder, TASK_BACKFILL_BATCH_DESKS } from "./session-tasks.js";
 import {
   createArtifactRetentionDeps,
@@ -733,6 +733,7 @@ import {
   type SessionStateSubscriptionRecordResponse,
   type SessionDeskMember,
   type SessionView,
+  type SessionBranchRenameRequest,
   type SessionListView,
   type SidecarStartView,
   type SidecarStopReport,
@@ -835,15 +836,20 @@ import {
 import {
   branchRefsExist,
   branchStatus,
+  canonicalPathIfPresent,
   createWorktree,
   findWorktreePathForBranch,
   hasUncommittedChanges,
   hasUnpushedCommits,
   isGitWorktree,
-  readCurrentBranch,
+  readAttachedBranchAtCommit,
+  readGitWorkspaceIdentity,
+  readGitWorkspaceRoot,
+  readInPlaceCheckout,
   readWorktreeHead,
   countCommitsSince,
   removeWorktree,
+  renameWorkspaceBranch,
   workspaceExists,
   probeWorkspace,
   worktreePathFor,
@@ -1334,6 +1340,15 @@ interface PrCheckTracker {
 
 export class SessionResourceNotFoundError extends Error {
   readonly statusCode = 404;
+}
+
+export class SessionBranchRenameError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: 400 | 403 | 409,
+  ) {
+    super(message);
+  }
 }
 
 export class InvalidClearPortError extends Error {
@@ -2610,6 +2625,10 @@ function tryRealpath(path: string): string {
   } catch {
     return path;
   }
+}
+
+function checkoutLifecycleId(root: string): string {
+  return `\0checkout:${root}`;
 }
 
 // A rejection reaches the CLI and HTTP clients: keep the failing key path, drop any
@@ -4133,6 +4152,7 @@ function normalizeShepherdSpawnRequest(request: SpawnSessionRequest): SpawnSessi
 interface ResolvedSpawnBranch {
   branch: string;
   branchSource?: BranchSource;
+  checkout?: { cwd: string; root: string | null };
 }
 
 type SpawnPreflightSelection =
@@ -4458,15 +4478,14 @@ async function resolveSpawnBranch(args: {
     return fallback();
   }
 
-  let currentBranch: string;
-  try {
-    currentBranch = await readCurrentBranch(args.repoPath);
-  } catch {
+  const checkout = await readInPlaceCheckout(args.repoPath);
+  if (checkout.root === null || checkout.branch === null) {
     if (requestedBranch) {
       throw new Error(`branch override requires a git repository at ${args.repoPath}`);
     }
-    return fallback();
+    return { ...fallback(), checkout };
   }
+  const currentBranch = checkout.branch;
   if (requestedBranch) {
     assertBranchNameMatches(requestedBranch, args.project.branchNaming, "branch");
   }
@@ -4475,7 +4494,7 @@ async function resolveSpawnBranch(args: {
       `branch override requires worktree=true; shared workspace is on branch ${currentBranch}`,
     );
   }
-  return { branch: currentBranch, branchSource: "shared_workspace" };
+  return { branch: currentBranch, branchSource: "shared_workspace", checkout };
 }
 
 async function runSpawnPreflightForSpawn(args: {
@@ -17380,7 +17399,7 @@ export class SessionService {
     options?: SessionSpawnOptions,
   ): Promise<SessionView> {
     const triggerBirthRequest = options?.triggerBirthKey ? birthFingerprint(request) : undefined;
-    request = normalizeShepherdSpawnRequest(request);
+    request = normalizeWorkspaceReuse(normalizeShepherdSpawnRequest(request));
     let admissionReservation = options?.admissionReservation;
     let admissionReserved = admissionReservation !== undefined;
     let stage = "validating";
@@ -17561,16 +17580,17 @@ export class SessionService {
           },
         });
       }
+      const branchInput = {
+        repoPath: project.path,
+        requestBranch: effectiveBranch,
+        ...(effectiveBranchSource ? { requestBranchSource: effectiveBranchSource } : {}),
+        worktree,
+        fallbackBranch: sessionId,
+        project,
+        preflightOutcome,
+      };
       if (!reuseCtx) {
-        resolvedBranch = await resolveSpawnBranch({
-          repoPath: project.path,
-          requestBranch: effectiveBranch,
-          ...(effectiveBranchSource ? { requestBranchSource: effectiveBranchSource } : {}),
-          worktree,
-          fallbackBranch: sessionId,
-          project,
-          preflightOutcome,
-        });
+        resolvedBranch = await resolveSpawnBranch(branchInput);
         if (worktree && resolvedBranch.branch !== sessionId) {
           const branchConflictPath = await findWorktreePathForBranch(
             project.path,
@@ -17616,21 +17636,6 @@ export class SessionService {
         ...(options?.closeoutOwnerTransfer !== undefined
           ? { transferredOwner: options.closeoutOwnerTransfer }
           : {}),
-      });
-
-      this.logEvent("session.spawn.started", {
-        level: "info",
-        sessionId,
-        projectId: request.project,
-        message: `Spawning ${sessionId}`,
-        details: {
-          agent,
-          branch: resolvedBranch.branch,
-          worktree,
-          defaultBranch,
-          branchSource: resolvedBranch.branchSource ?? null,
-          ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
-        },
       });
 
       const placeholder: SessionRecord = {
@@ -17683,12 +17688,37 @@ export class SessionService {
           placeholderState.written = true;
           placeholderState.taskId = placeholder.taskId;
           closeoutTakenFrom = takenFrom;
+          workspacePath = placeholder.worktreePath;
         },
         request.taskId,
         () => {
           this.decodeAttachments(request.attachments);
         },
+        undefined,
+        resolvedBranch.checkout
+          ? {
+              checkout: resolvedBranch.checkout,
+              resolve: async () => {
+                resolvedBranch = await resolveSpawnBranch(branchInput);
+                return resolvedBranch;
+              },
+            }
+          : undefined,
       );
+      this.logEvent("session.spawn.started", {
+        level: "info",
+        sessionId,
+        projectId: request.project,
+        message: `Spawning ${sessionId}`,
+        details: {
+          agent,
+          branch: placeholder.branch,
+          worktree,
+          defaultBranch,
+          branchSource: placeholder.branchSource ?? null,
+          ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
+        },
+      });
       ensureTodoLedger(this.config.dataDir, placeholder);
       placeholder.todoLedgerVersion = 1;
       if (options?.inheritedTodo?.length) {
@@ -17711,7 +17741,6 @@ export class SessionService {
       }
       this.admissionReservations.delete(admissionReservation);
       admissionReserved = false;
-      workspacePath = placeholder.worktreePath;
 
       stage = "tools.setup";
       const sessionToolDir = this.prepareSessionTools(sessionId, agent, request.project);
@@ -17905,7 +17934,7 @@ export class SessionService {
         artifactsSessionId: workspaceIdOf(runningRecord),
         sessionToolDir,
         dataDir: this.config.dataDir,
-        repoPath: project.path,
+        repoPath: !worktree && !reuseCtx ? workspacePath : project.path,
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
@@ -18476,7 +18505,7 @@ export class SessionService {
     worktree: boolean;
     resolvedBranch: ResolvedSpawnBranch;
   } | null {
-    const raw = request.reuseWorkspaceSessionId?.trim();
+    const raw = request.reuseWorkspaceSessionId;
     if (!raw) return null;
 
     const parent = readSession(this.config.dataDir, raw);
@@ -18693,10 +18722,42 @@ export class SessionService {
     requestTaskId: string | undefined,
     validate?: () => void,
     prepare?: () => void,
+    inPlace?: {
+      checkout: NonNullable<ResolvedSpawnBranch["checkout"]>;
+      resolve: () => Promise<ResolvedSpawnBranch>;
+    },
   ): Promise<void> {
     const launchRecord = record;
-    // Binds before any other write of this spawn: validate (reads only), bind, then prepare.
-    const begin = (): void => {
+    const checkoutRoot = inPlace?.checkout.root ?? null;
+    const lockIds = this.lifecycleIdsFor(record);
+    if (checkoutRoot !== null) lockIds.push(checkoutLifecycleId(checkoutRoot));
+    const refreshBranch = async (): Promise<void> => {
+      if (!inPlace) return;
+      const resolved = await inPlace.resolve();
+      if (
+        !resolved.checkout ||
+        resolved.checkout.cwd !== inPlace.checkout.cwd ||
+        resolved.checkout.root !== checkoutRoot
+      )
+        throw new Error("In-place checkout changed before spawn");
+      launchRecord.worktreePath = resolved.checkout.cwd;
+      launchRecord.branch = resolved.branch;
+      if (resolved.branchSource) launchRecord.branchSource = resolved.branchSource;
+      else delete launchRecord.branchSource;
+    };
+    const preparePlaceholder = (): void => {
+      if (reuseCtx) {
+        const anchor = readSession(this.config.dataDir, reuseCtx.workspaceId);
+        if (
+          !anchor ||
+          anchor.project !== record.project ||
+          workspaceIdOf(anchor) !== workspaceIdOf(record) ||
+          tryRealpath(anchor.worktreePath) !== tryRealpath(record.worktreePath) ||
+          anchor.branch !== record.branch
+        )
+          throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
+      }
+      // Validate both bindings before the first durable write.
       validate?.();
       record.taskId = this.taskBinder.bindPlaceholder(record, { taskId: requestTaskId });
       prepare?.();
@@ -18709,12 +18770,18 @@ export class SessionService {
       });
     };
     if (!alertsRequested && !record.prAlertTransfer) {
-      begin();
-      writePlaceholder();
+      const persist = async (): Promise<void> => {
+        if (inPlace) await refreshBranch();
+        preparePlaceholder();
+        writePlaceholder();
+      };
+      if (reuseCtx || checkoutRoot !== null) await this.withSessionLifecycleLocks(lockIds, persist);
+      else await persist();
       return;
     }
-    await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
-      begin();
+    await this.withSessionLifecycleLocks(lockIds, async () => {
+      if (inPlace) await refreshBranch();
+      preparePlaceholder();
       record = normalizeSessionPrBinding(record);
       const workspaceId = workspaceIdOf(record);
       const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
@@ -18791,7 +18858,7 @@ export class SessionService {
     if (request.prAlertOwner !== true && !transfer) return undefined;
     if (request.prAlertOwner === true || transfer?.kind === "owner")
       assertPrAlertRoutes(this.getProject(request.project), request.allowedTriggers);
-    const reuseId = request.reuseWorkspaceSessionId?.trim();
+    const reuseId = request.reuseWorkspaceSessionId;
     if (!reuseId) return undefined;
     const anchor = readSession(this.config.dataDir, reuseId);
     if (!anchor || anchor.project !== request.project)
@@ -19045,7 +19112,7 @@ export class SessionService {
     options: BackgroundSpawnOptions = {},
   ): Promise<PreparedSpawn> {
     const triggerBirthRequest = options.triggerBirthRequest;
-    request = normalizeShepherdSpawnRequest(request);
+    request = normalizeWorkspaceReuse(normalizeShepherdSpawnRequest(request));
     let stage = "validating";
     let sessionId: string | undefined;
     let project: ProjectConfig | undefined;
@@ -19135,18 +19202,19 @@ export class SessionService {
         request.project,
         request.preflightBatchId,
       );
+      const branchInput = {
+        repoPath: project.path,
+        requestBranch: request.branch,
+        ...(request.branch ? { requestBranchSource: "explicit" as const } : {}),
+        worktree,
+        fallbackBranch: sessionId,
+        project,
+      };
       if (reuseCtx) {
         resolvedBranch = reuseCtx.resolvedBranch;
       } else if (!worktree) {
         stage = "branch.resolve";
-        resolvedBranch = await resolveSpawnBranch({
-          repoPath: project.path,
-          requestBranch: request.branch,
-          ...(request.branch ? { requestBranchSource: "explicit" as const } : {}),
-          worktree,
-          fallbackBranch: sessionId,
-          project,
-        });
+        resolvedBranch = await resolveSpawnBranch(branchInput);
       }
       createdAt = nowIso();
       const placeholderBranch = resolvedBranch?.branch ?? request.branch ?? sessionId;
@@ -19283,6 +19351,15 @@ export class SessionService {
           this.pendingSpawnIds.add(placeholder.id);
           this.spawnsInFlight.add(placeholder.id);
         },
+        resolvedBranch?.checkout
+          ? {
+              checkout: resolvedBranch.checkout,
+              resolve: async () => {
+                resolvedBranch = await resolveSpawnBranch(branchInput);
+                return resolvedBranch;
+              },
+            }
+          : undefined,
       );
       ownedClaimBatchId = undefined;
       if (options.telegramOrigin) {
@@ -19308,10 +19385,10 @@ export class SessionService {
         message: `Spawning ${sessionId}`,
         details: {
           agent,
-          branch: placeholderBranch,
+          branch: placeholder.branch,
           worktree,
           defaultBranch,
-          branchSource: placeholderBranchSource ?? null,
+          branchSource: placeholder.branchSource ?? null,
           mode: "background",
           ...(reuseCtx ? { reuseWorkspaceSessionId: request.reuseWorkspaceSessionId ?? null } : {}),
         },
@@ -19379,10 +19456,8 @@ export class SessionService {
       const message = error instanceof Error ? error.message : String(error);
       if (sessionId && project && placeholderState.written) {
         const erroredWorkspaceId = reuseCtx?.workspaceId ?? sessionId;
-        const claimedPreflightUsage = readSession(
-          this.config.dataDir,
-          sessionId,
-        )?.preflightTokenUsage;
+        const persisted = readSession(this.config.dataDir, sessionId);
+        const claimedPreflightUsage = persisted?.preflightTokenUsage;
         this.removeSessionArtifacts({
           id: sessionId,
           project: request.project,
@@ -19410,7 +19485,7 @@ export class SessionService {
             ? reuseCtx.workspacePath
             : worktree
               ? join(this.config.worktreeDir, request.project, sessionId)
-              : project.path,
+              : (resolvedBranch?.checkout?.cwd ?? persisted?.worktreePath ?? project.path),
           tmuxSession: sessionId,
           launchCommand: "",
           status: "errored",
@@ -19468,7 +19543,12 @@ export class SessionService {
       sessionId,
     } = prepared;
     let stage = attempt > 1 ? `retry.${attempt}.preflight` : "preflight";
-    let workspacePath = prepared.worktree ? "" : project.path;
+    const freshInPlace = !prepared.worktree && !request.reuseWorkspaceSessionId;
+    let workspacePath = prepared.worktree
+      ? ""
+      : freshInPlace
+        ? prepared.placeholder.worktreePath
+        : project.path;
     let initialPromptSent = false;
     let launchedRecord: SessionRecord | undefined;
     let launchCandidate: SessionRecord | undefined;
@@ -19477,6 +19557,7 @@ export class SessionService {
       const current = readSession(this.config.dataDir, sessionId);
       if (current?.spawnIntent) {
         prepared.placeholder = { ...current };
+        if (freshInPlace) workspacePath = current.worktreePath;
         if (current.error !== undefined) {
           delete prepared.placeholder.error;
           delete prepared.placeholder.errorSource;
@@ -19817,7 +19898,7 @@ export class SessionService {
         artifactsSessionId: workspaceIdOf(runningRecord),
         sessionToolDir,
         dataDir: this.config.dataDir,
-        repoPath: project.path,
+        repoPath: freshInPlace ? workspacePath : project.path,
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
@@ -20274,11 +20355,19 @@ export class SessionService {
               });
               try {
                 await this.withWorkspaceLifecycleLocks(prepared.sessionId, async () => {
-                  this.consumeSpawnAdmission(reservation);
                   const current = readSession(this.config.dataDir, prepared.sessionId);
                   if (!current || current.status !== "spawning") {
                     throw new SpawnAdmissionCancelledError("killed");
                   }
+                  if (!current.worktree && !prepared.request.reuseWorkspaceSessionId) {
+                    const project = prepared.request.bootstrap
+                      ? this.resolveSpawnTarget(prepared.request, "carried").project
+                      : this.getProject(current.project);
+                    await this.assertReservedInPlaceCheckout(current, project);
+                    if (realpathSync(prepared.project.path) !== current.worktreePath)
+                      throw new Error("Accepted in-place spawn project directory changed");
+                  }
+                  this.consumeSpawnAdmission(reservation);
                   if (prepared.request.prAlertOwner === true || current.prAlertTransfer) {
                     if (
                       prepared.request.prAlertOwner === true ||
@@ -20293,6 +20382,7 @@ export class SessionService {
                   this.pendingSpawnIds.delete(prepared.sessionId);
                 });
               } finally {
+                this.removeSpawnAdmissionWaiter(reservation);
                 this.admissionReservations.delete(reservation);
               }
               const result = await this.runBackgroundSpawnAttempt(prepared, attempt);
@@ -20394,6 +20484,8 @@ export class SessionService {
     const project = intent.request.bootstrap
       ? this.resolveSpawnTarget(intent.request, "carried").project
       : this.getProject(record.project);
+    const freshInPlace = !record.worktree && !intent.request.reuseWorkspaceSessionId;
+    if (freshInPlace) await this.assertReservedInPlaceCheckout(record, project);
     if (intent.request.prAlertOwner === true || record.prAlertTransfer) {
       if (intent.request.prAlertOwner === true || record.prAlertTransfer?.kind === "owner")
         assertPrAlertRoutes(project, record.allowedTriggers);
@@ -20435,7 +20527,7 @@ export class SessionService {
       defaultBranch: intent.defaultBranch,
       sessionId: record.id,
       ...(reuseWorkspacePath ? { reuseWorkspacePath } : {}),
-      ...(reuseWorkspacePath
+      ...(reuseWorkspacePath || freshInPlace
         ? {
             resolvedBranch: {
               branch: record.branch,
@@ -20448,6 +20540,21 @@ export class SessionService {
       preflightBatchId: intent.preflightBatchId,
       ...(intent.closeoutTakenFrom ? { closeoutTakenFrom: intent.closeoutTakenFrom } : {}),
     };
+  }
+
+  private async assertReservedInPlaceCheckout(
+    record: SessionRecord,
+    project: ProjectConfig,
+  ): Promise<void> {
+    const checkout = await readInPlaceCheckout(project.path);
+    if (checkout.cwd !== record.worktreePath)
+      throw new Error("Accepted in-place spawn project directory changed or was not canonical");
+    const branch = checkout.root === null ? null : checkout.branch;
+    if (
+      (branch !== null) !== (record.branchSource === "shared_workspace") ||
+      (branch !== null && branch !== record.branch)
+    )
+      throw new Error("Accepted in-place spawn branch changed");
   }
 
   private checkpointSpawn(
@@ -20607,6 +20714,13 @@ export class SessionService {
             return;
           }
           throw new Error(`Startup submission remains uncertain for ${record.id}`);
+        }
+        if (!current.worktree && !current.spawnIntent.request.reuseWorkspaceSessionId) {
+          const request = current.spawnIntent.request;
+          const project = request.bootstrap
+            ? this.resolveSpawnTarget(request, "carried").project
+            : this.getProject(current.project);
+          await this.assertReservedInPlaceCheckout(current, project);
         }
         const { agentLaunchId: _launch, agentSessionId: _provider, ...unlaunched } = current;
         const { pane: _pane, ...baseIntent } = current.spawnIntent;
@@ -22833,7 +22947,7 @@ export class SessionService {
       session.project !== record.projectId ||
       session.branch !== record.branch ||
       workspaceIdOf(session) !== record.authority ||
-      (await readCurrentBranch(session.worktreePath)) !== record.branch ||
+      (await readAttachedBranchAtCommit(session.worktreePath)) !== record.branch ||
       (await repositoryOf(session.worktreePath)) !== record.repository
     )
       throw new ConsentRejectedError("task-changed", "Interface approval task changed");
@@ -25447,8 +25561,8 @@ export class SessionService {
     if (!project) return fail("Interface approval needs a configured project");
     const policy = await consentPolicy().catch(fail);
     const repository = await repositoryOf(session.worktreePath).catch(fail);
-    const branch = await readCurrentBranch(session.worktreePath);
-    if (!policy.repositories.includes(repository) || branch !== session.branch)
+    const branch = await readAttachedBranchAtCommit(session.worktreePath);
+    if (!policy.repositories.includes(repository) || branch === null || branch !== session.branch)
       return fail("Interface approval repository/branch mismatch");
     const binding = {
       session: session.id,
@@ -25462,7 +25576,12 @@ export class SessionService {
     const previous = readInterfaceConsent(this.config.dataDir, session.id);
     let base: InterfaceConsent;
     try {
-      base = consentStillPending(previous, binding) ? previous : proposeConsent(binding, previous);
+      base =
+        previous &&
+        currentConsentChallenge(session) === previous.challenge &&
+        consentStillPending(previous, binding)
+          ? previous
+          : proposeConsent(binding, previous);
     } catch (error) {
       return fail(error);
     }
@@ -25914,6 +26033,220 @@ export class SessionService {
       request.operationId,
       work,
     );
+  }
+
+  async renameBranch(sessionId: string, request: SessionBranchRenameRequest): Promise<SessionView> {
+    const initial = readSession(this.config.dataDir, sessionId);
+    if (!initial) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    const project = this.config.projects[initial.project];
+    if (!project || request.project !== initial.project)
+      throw new SessionBranchRenameError("Branch rename project mismatch", 400);
+    try {
+      assertBranchNameMatches(request.name, project.branchNaming, "branch");
+    } catch (error) {
+      throw new SessionBranchRenameError(
+        error instanceof Error ? error.message : String(error),
+        400,
+      );
+    }
+    const conflict = (message: string): never => {
+      throw new SessionBranchRenameError(message, 409);
+    };
+    const members = this.listWorkspaceRuntimeMembers(initial, listSessions(this.config.dataDir));
+    const memberIds = members.map((member) => member.id).join("\0");
+    const lockIds = [...new Set(members.flatMap((member) => this.lifecycleIdsFor(member)))].sort();
+    const assertIdle = (records: readonly SessionRecord[]): void => {
+      for (const member of records) {
+        if (
+          member.status === "spawning" ||
+          this.spawnsInFlight.has(member.id) ||
+          this.launchesInFlight.has(member.id) ||
+          this.handoffsInFlight.has(member.id) ||
+          this.reopensInFlight.has(member.id) ||
+          this.isInRestoreWarmup(member.id) ||
+          this.lifecycle.snapshot(member.id).operation?.phase === "pending"
+        )
+          conflict("Workspace lifecycle operation is in progress");
+      }
+    };
+    assertIdle(members);
+    const checkoutRoot = await readGitWorkspaceRoot(initial.worktreePath).catch(() =>
+      conflict("Branch rename requires a readable owned Git checkout"),
+    );
+    const rename = async () => {
+      const readMembers = (): SessionRecord[] => {
+        const current = readSession(this.config.dataDir, sessionId);
+        if (
+          this.config.projects[initial.project] !== project ||
+          !current ||
+          current.project !== initial.project ||
+          workspaceIdOf(current) !== workspaceIdOf(initial) ||
+          current.worktreePath !== initial.worktreePath ||
+          current.branch !== initial.branch
+        )
+          return conflict("Session branch binding changed; retry from its current state");
+        const records = this.listWorkspaceRuntimeMembers(
+          current,
+          listSessions(this.config.dataDir),
+        );
+        if (records.map((member) => member.id).join("\0") !== memberIds)
+          return conflict("Workspace membership changed; repeat the same-name repair");
+        if (
+          [...new Set(records.flatMap((member) => this.lifecycleIdsFor(member)))]
+            .sort()
+            .join("\0") !== lockIds.join("\0")
+        )
+          return conflict("Workspace lifecycle ownership changed; retry");
+        assertIdle(records);
+        return records;
+      };
+      const records = readMembers();
+      let identity: Awaited<ReturnType<typeof readGitWorkspaceIdentity>>;
+      try {
+        identity = await readGitWorkspaceIdentity(initial.worktreePath);
+        const configured = await readGitWorkspaceIdentity(project.path);
+        if (
+          identity.commonDir !== configured.commonDir ||
+          checkoutRoot !== identity.root ||
+          realpathSync(request.cwdRoot) !== identity.root
+        )
+          return conflict("Branch rename repository or cwd ownership mismatch");
+      } catch (error) {
+        if (error instanceof SessionBranchRenameError) throw error;
+        return conflict("Branch rename requires a readable owned Git checkout");
+      }
+      if (identity.branch === "HEAD") return conflict("Branch rename requires attached HEAD");
+      const anchor = readSession(this.config.dataDir, workspaceIdOf(initial));
+      if (
+        !anchor ||
+        anchor.project !== initial.project ||
+        workspaceIdOf(anchor) !== workspaceIdOf(initial)
+      )
+        return conflict("Workspace anchor ownership mismatch");
+      const staleBranches = new Set(
+        records
+          .filter((member) => member.branch !== identity.branch)
+          .map((member) => member.branch),
+      );
+      if (staleBranches.size > 1) return conflict("Conflicting workspace member branch binding");
+      const sameName = request.name === identity.branch;
+      if (staleBranches.size && !sameName)
+        return conflict(
+          `Branch metadata differs from HEAD; run spur-branch rename ${identity.branch} to repair`,
+        );
+      const bindings = new Map(records.map((member) => [member.id, member]));
+      const assertBindings = (current: readonly SessionRecord[]): void => {
+        for (const member of current) {
+          const binding = bindings.get(member.id);
+          if (
+            !binding ||
+            member.worktreePath !== binding.worktreePath ||
+            member.branch !== binding.branch
+          )
+            return conflict("Conflicting workspace member branch binding");
+        }
+      };
+      const assertCheckoutRoots = async (): Promise<void> => {
+        const paths = new Set(records.map((member) => member.worktreePath));
+        paths.delete(initial.worktreePath);
+        for (const path of paths) {
+          const root = await readGitWorkspaceRoot(path).catch(() =>
+            conflict("Workspace checkout is unreadable"),
+          );
+          if (root !== identity.root) conflict("Conflicting workspace member checkout");
+        }
+      };
+      const readCheckout = () =>
+        readGitWorkspaceIdentity(initial.worktreePath).catch(() =>
+          conflict("Git checkout changed; repeat the same-name repair"),
+        );
+      if (!sameName) {
+        await assertCheckoutRoots();
+        // Any retained peer here can still be reopened or used as a reuse source.
+        const peerPaths = new Set(
+          listSessions(this.config.dataDir)
+            .filter(
+              (peer) =>
+                peer.worktreePath &&
+                (peer.project !== initial.project ||
+                  workspaceIdOf(peer) !== workspaceIdOf(initial)),
+            )
+            .map((peer) => peer.worktreePath),
+        );
+        const presentPath = (path: string): string | null => {
+          try {
+            return canonicalPathIfPresent(path);
+          } catch {
+            return conflict("Cannot verify another workspace checkout");
+          }
+        };
+        for (const peerPath of peerPaths) {
+          const path = presentPath(peerPath);
+          if (path === null) continue;
+          const relativePath = relative(checkoutRoot, path);
+          if (
+            relativePath === ".." ||
+            relativePath.startsWith(`..${sep}`) ||
+            isAbsolute(relativePath)
+          )
+            continue;
+          if (relativePath === "") return conflict("Another workspace reserves this checkout");
+          const root = await readGitWorkspaceRoot(path).catch(() => {
+            if (presentPath(path) === null) return null;
+            return conflict("Cannot verify another workspace checkout");
+          });
+          if (root === checkoutRoot) return conflict("Another workspace reserves this checkout");
+        }
+        const beforeRename = await readCheckout();
+        if (
+          beforeRename.root !== identity.root ||
+          beforeRename.commonDir !== identity.commonDir ||
+          beforeRename.branch !== identity.branch
+        )
+          return conflict("Git checkout changed before branch rename");
+        assertBindings(readMembers());
+        try {
+          await renameWorkspaceBranch(identity.root, identity.branch, request.name);
+        } catch (error) {
+          return conflict(
+            `Git branch rename failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      await assertCheckoutRoots();
+      const finalIdentity = await readCheckout();
+      if (
+        finalIdentity.root !== identity.root ||
+        finalIdentity.commonDir !== identity.commonDir ||
+        finalIdentity.branch !== request.name
+      )
+        return conflict("Git checkout changed; repeat the same-name repair");
+      const fresh = readMembers();
+      assertBindings(fresh);
+      const changed: SessionRecord[] = [];
+      // Write the requester last; after a partial write, any member can retry repair.
+      for (const member of [
+        ...fresh.filter((member) => member.id !== sessionId),
+        ...fresh.filter((member) => member.id === sessionId),
+      ]) {
+        if (member.branch === request.name) continue;
+        const next = {
+          ...(member.taskStatus?.consentChallenge ? clearTaskStatus(member) : member),
+          branch: request.name,
+        };
+        writeSession(this.config.dataDir, next);
+        changed.push(next);
+      }
+      return changed;
+    };
+    const updated = await this.withSessionLifecycleLocks(
+      [...lockIds, checkoutLifecycleId(checkoutRoot)],
+      rename,
+    );
+    for (const record of updated) await this.refreshDashboardCacheEntry(record);
+    const current = readSession(this.config.dataDir, sessionId);
+    if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+    return this.enrich(current);
   }
 
   async updateSlots(
@@ -33515,12 +33848,16 @@ export class SessionService {
     }
   }
 
-  private consumeSpawnAdmission(reservation: symbol): void {
+  private removeSpawnAdmissionWaiter(reservation: symbol): void {
     for (const waiter of this.spawnAdmissionWaiters) {
       if (waiter.reservation !== reservation) continue;
       this.spawnAdmissionWaiters.delete(waiter);
-      break;
+      return;
     }
+  }
+
+  private consumeSpawnAdmission(reservation: symbol): void {
+    this.removeSpawnAdmissionWaiter(reservation);
     if (this.admissionStopped || !this.admissionReservations.has(reservation)) {
       throw new SpawnAdmissionCancelledError(this.admissionStopped ? "disposed" : "killed");
     }

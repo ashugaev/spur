@@ -352,6 +352,7 @@ const hasUncommittedChangesMock: Mock = vi.fn();
 const isGitWorktreeMock: Mock = vi.fn();
 const hasUnpushedCommitsMock: Mock = vi.fn();
 const readCurrentBranchMock: Mock = vi.fn();
+const readInPlaceCheckoutMock: Mock = vi.fn();
 const readWorktreeHeadMock: Mock = vi.fn();
 const countCommitsSinceMock: Mock = vi.fn();
 const readBranchDestinationMock: Mock = vi.fn();
@@ -1283,6 +1284,11 @@ vi.mock("../../src/workspace.js", () => ({
   isGitWorktree: isGitWorktreeMock,
   pruneRepoWorktrees: pruneRepoWorktreesMock,
   readCurrentBranch: readCurrentBranchMock,
+  readInPlaceCheckout: readInPlaceCheckoutMock,
+  readAttachedBranchAtCommit: async (cwd: string) => {
+    const branch = await readCurrentBranchMock(cwd);
+    return branch === "HEAD" ? null : branch;
+  },
   readWorktreeHead: readWorktreeHeadMock,
   countCommitsSince: countCommitsSinceMock,
   readBranchDestination: readBranchDestinationMock,
@@ -2166,6 +2172,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   hasUnpushedCommitsMock.mockReset().mockResolvedValue(false);
   isGitWorktreeMock.mockReset().mockResolvedValue(true);
   readCurrentBranchMock.mockReset().mockResolvedValue("main");
+  readInPlaceCheckoutMock.mockReset().mockImplementation(async (cwd: string) => ({
+    cwd,
+    root: cwd,
+    branch: await readCurrentBranchMock(cwd),
+  }));
   readWorktreeHeadMock.mockReset().mockResolvedValue({ branch: null, headSha: null, dirty: null });
   countCommitsSinceMock.mockReset().mockResolvedValue(null);
   readBranchDestinationMock
@@ -2520,6 +2531,7 @@ export {
   isGitWorktreeMock,
   hasUnpushedCommitsMock,
   readCurrentBranchMock,
+  readInPlaceCheckoutMock,
   readWorktreeHeadMock,
   countCommitsSinceMock,
   readBranchDestinationMock,

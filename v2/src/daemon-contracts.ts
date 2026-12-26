@@ -1927,6 +1927,22 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     },
   ),
   operation(
+    "rename_session_branch",
+    "POST",
+    "/sessions/{sessionId}/branch/rename",
+    "CLI-only branch rename or same-name checkout adoption; caller must match target or be an operator without a caller header.",
+    {
+      body: body("SessionBranchRenameRequest", [
+        field("name", "string", "Nonempty branch name matching project policy.", true),
+        field("project", "string", "Target session project.", true),
+        field("cwdRoot", "string", "Canonical caller Git checkout root.", true),
+      ]),
+      response: "SessionView",
+      agentHidden: true,
+      examples: [],
+    },
+  ),
+  operation(
     "update_session_slots",
     "POST",
     "/sessions/{sessionId}/slots",
