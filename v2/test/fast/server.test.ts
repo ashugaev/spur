@@ -817,7 +817,11 @@ describe("startServer", () => {
       };
       expect(created.created).toBe(true);
 
+      // The owner check reads the record only; no full session view per request.
+      const fullView = vi.spyOn(SessionService.prototype, "get");
       const list = await fetch(base, { headers });
+      expect(fullView).not.toHaveBeenCalled();
+      fullView.mockRestore();
       expect(list.status).toBe(200);
       const listed = (await list.json()) as Record<string, unknown>;
       expect(listed).toMatchObject({

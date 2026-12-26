@@ -392,14 +392,14 @@ export async function resolveTodoMutationActor(args: {
   throw new Invalid("Request origin is invalid");
 }
 
-async function authorizeAutoPingTarget(args: {
+function authorizeAutoPingTarget(args: {
   origin: UserActionOrigin;
   callerHeader: string | string[] | undefined;
   targetSessionId: string;
-  lookup: (sessionId: string) => Promise<{ id: string }>;
-}): Promise<void> {
+  lookup: (sessionId: string) => { id: string };
+}): void {
   try {
-    await args.lookup(args.targetSessionId);
+    args.lookup(args.targetSessionId);
   } catch {
     throw new AutoPingError("session_not_found", 404, "Auto-ping target session not found");
   }
@@ -2457,11 +2457,11 @@ export async function startServer(
       const autoPingListMatch = path.match(/^\/sessions\/([^/]+)\/auto-ping-suppressions$/);
       if (method === "GET" && autoPingListMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingListMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         sendJson(response, 200, {
           records: autoPing.list(targetSessionId),
@@ -2475,11 +2475,11 @@ export async function startServer(
       const autoPingMuteMatch = path.match(/^\/sessions\/([^/]+)\/auto-ping-suppressions\/mute$/);
       if (method === "POST" && autoPingMuteMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingMuteMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         const body = await readJsonBody<unknown>(request).catch(() => {
           throw new AutoPingError("invalid_request", 400, "Auto-ping body must be valid JSON");
@@ -2511,11 +2511,11 @@ export async function startServer(
       );
       if (method === "POST" && autoPingResumeMatch?.[1]) {
         const targetSessionId = decodeAutoPingPathSegment(autoPingResumeMatch[1]);
-        await authorizeAutoPingTarget({
+        authorizeAutoPingTarget({
           origin,
           callerHeader: request.headers["x-spur-caller-session"],
           targetSessionId,
-          lookup: (sessionId) => service.get(sessionId),
+          lookup: (sessionId) => service.getSessionIdentity(sessionId),
         });
         const body = await readJsonBody<unknown>(request).catch(() => {
           throw new AutoPingError("invalid_request", 400, "Auto-ping body must be valid JSON");
