@@ -831,6 +831,42 @@ describe("tmux observation incident regression", () => {
       expect(row).toMatchObject({ status: "stopped", state: "error" });
   });
 
+  it.each(["detail", "dashboard"] as const)(
+    "reports a workspace failure in the first %s that binds a named abort hold",
+    async (kind) => {
+      const id = "abort-workspace-while-binding";
+      const denied = "workspace stat failed: permission denied";
+      metadata.writeSession(
+        TEST_DATA_DIR,
+        runningSession({
+          id,
+          status: "stopped",
+          stopReason: "runtime_lost",
+          sidecarNames: ["dev"],
+          queuedMessages: pending,
+        }),
+      );
+      probeWorkspaceMock.mockReturnValue({ exists: false, missing: false, diagnostic: denied });
+      if (kind === "dashboard") await sessionServiceInternals(service).runDashboardCacheTick();
+      const view =
+        kind === "detail"
+          ? await service.get(id)
+          : (await service.list({ view: "dashboard" })).find((row) => row.id === id);
+      expect(view).toMatchObject({
+        status: "stopped",
+        state: "error",
+        error: `Session status detection failed: ${denied}`,
+        workspaceExists: false,
+      });
+      expect(view).not.toHaveProperty("coldPromptAvailable");
+      expect(metadata.readSession(TEST_DATA_DIR, id)).toMatchObject({
+        error: `Session status detection failed: Resource readout ${id}--dev: ${diagnostic}`,
+        errorSource: "other",
+        queuedMessages: pending,
+      });
+    },
+  );
+
   it.each(["reporting", "historical"] as const)(
     "reports a newer resource failure after a %s stopped observation abort",
     async (kind) => {

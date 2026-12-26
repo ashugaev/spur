@@ -34733,18 +34733,27 @@ export class SessionService {
     session: SessionRecord,
     heldFailures: readonly HeldObservationFailure[],
   ): string | undefined {
-    if (heldFailures.length === 0 || session.serverErrorAt || !stoppedListWindowsAbort(session))
-      return undefined;
+    if (heldFailures.length === 0 || session.serverErrorAt) return undefined;
+    const currentAbort = stoppedListWindowsAbort(session);
+    if (!currentAbort) return undefined;
     const lifecycle = this.lifecycle.snapshot(session.id);
-    return heldFailures.find(
-      ({ hold, probeRevision }) =>
-        lifecycle.revision === probeRevision &&
-        hold.error === session.error &&
-        hold.errorSource === session.errorSource &&
-        hold.agentLaunchId === session.agentLaunchId &&
-        sameSessionRuntimeOwner(hold, session) &&
-        this.lifecycleStateMatches(session, this.lifecycleStamp(hold)),
-    )?.message;
+    return heldFailures.find(({ hold, probeRevision }) => {
+      if (
+        lifecycle.revision !== probeRevision ||
+        hold.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(hold, session) ||
+        !this.lifecycleStateMatches(session, this.lifecycleStamp(hold))
+      )
+        return false;
+      if (hold.error === session.error && hold.errorSource === session.errorSource) return true;
+      // Binding the first named resource only strengthens the original direct hold.
+      const originalAbort = stoppedListWindowsAbort(hold);
+      return (
+        originalAbort !== undefined &&
+        originalAbort.resource === undefined &&
+        currentAbort.resource !== undefined
+      );
+    })?.message;
   }
 
   private reportingTaskState(
