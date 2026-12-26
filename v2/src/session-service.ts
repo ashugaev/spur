@@ -203,6 +203,7 @@ import {
   findLatestSessionFile as findLatestClaudeSessionFile,
   DEFAULT_CLAUDE_MODEL,
   claudeCommand,
+  claudeStartupDialog,
 } from "./agents/claude.js";
 import { extractGithubErrorText, isGitHubRateLimitError, runGhPollCycle } from "./gh.js";
 import {
@@ -269,7 +270,7 @@ import {
   type ClaudeJsonlReaderState,
   type ClaudePendingMenu,
 } from "./claude-jsonl-state.js";
-import { readClaudeSessionStatus } from "./claude-session-status.js";
+import { readClaudeLaunchRegistration, readClaudeSessionStatus } from "./claude-session-status.js";
 import { redactAutoPingHandles } from "./auto-ping.js";
 import { deleteMuteHistory } from "./auto-ping-history.js";
 import {
@@ -461,6 +462,7 @@ import {
   PromptReadyTimeoutError,
   TmuxProbeUnknownError,
   isHistoricalPsProbeDiagnostic,
+  isReadinessFailure,
   buildCommandSessionEnv,
   type TmuxPanePidLookup,
   type TmuxSessionPanesLookup,
@@ -9736,9 +9738,10 @@ export class SessionService {
   private async paneGenerationMatches(
     session: SessionRecord,
     expected: PaneGeneration,
+    options?: { fresh?: boolean },
   ): Promise<boolean> {
     if (session.tmuxSession !== expected.tmuxSession) return false;
-    const pane = await this.lookupPanePidQuietly(session.tmuxSession);
+    const pane = await this.lookupPanePidQuietly(session.tmuxSession, options);
     if (pane.status !== "ok" || pane.panePid !== expected.panePid) return false;
     return (await readProcessStarttime(pane.panePid)) === expected.processStarttime;
   }
@@ -20505,7 +20508,7 @@ export class SessionService {
     | { state: "unknown"; reason: string }
   > {
     const intent = record.spawnIntent;
-    if (!intent || !record.agentLaunchId || !record.launchCommand) {
+    if (!record.agentLaunchId || !record.launchCommand) {
       return { state: "unknown", reason: `Incomplete launch ownership for ${record.id}` };
     }
     const pane = await this.lookupPanePidQuietly(record.tmuxSession, { fresh: true });
@@ -20532,7 +20535,7 @@ export class SessionService {
     const starttime = await readProcessStarttime(pane.panePid);
     if (
       starttime === null ||
-      (intent.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
+      (intent?.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
     ) {
       return { state: "unknown", reason: `Launch generation remains uncertain for ${record.id}` };
     }
@@ -20557,6 +20560,18 @@ export class SessionService {
         processStarttime: starttime,
       },
     };
+  }
+
+  private recoveredLaunchPlan(record: SessionRecord) {
+    const toolDir = join(this.config.dataDir, "session-tools", record.id);
+    return buildAgentLaunchPlan(record.agent, "", {
+      ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
+      ...(record.auth?.provider === "claude"
+        ? { claudeConfigDir: managedClaudeHomePath(toolDir) }
+        : record.claudeAccountId
+          ? { claudeConfigDir: sessionClaudeHome(toolDir) }
+          : {}),
+    });
   }
 
   private async recoverDurableRuntime(record: SessionRecord): Promise<void> {
@@ -20630,7 +20645,7 @@ export class SessionService {
     }
     const { generation } = evidence;
     const verifyAgentLiveness = async (current: SessionRecord) => {
-      if (current.agentLaunchId !== record.agentLaunchId) return false;
+      if (!current.spawnIntent || current.agentLaunchId !== record.agentLaunchId) return false;
       const observed = await this.observeDurableRuntime(current);
       return (
         observed.state === "matching" &&
@@ -20643,16 +20658,7 @@ export class SessionService {
       const message = intent.submission.message;
       if (intent.submission.state === "pending" && message !== undefined) {
         if (message.trim()) {
-          const { readyMarkers, claudeRegistration } = buildAgentLaunchPlan(record.agent, "", {
-            ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
-            ...(record.auth?.provider === "claude"
-              ? {
-                  claudeConfigDir: managedClaudeHomePath(
-                    join(this.config.dataDir, "session-tools", record.id),
-                  ),
-                }
-              : {}),
-          });
+          const { readyMarkers, claudeRegistration } = this.recoveredLaunchPlan(record);
           await waitForTmuxReady(
             record.tmuxSession,
             readyMarkers,
@@ -34713,6 +34719,41 @@ export class SessionService {
     }
   }
 
+  private async retainedPromptReady(session: SessionRecord): Promise<boolean> {
+    const ownership = await this.observeDurableRuntime(session);
+    if (ownership.state !== "matching") return false;
+    if (session.agent === "claude") {
+      const { claudeRegistration } = this.recoveredLaunchPlan(session);
+      if (
+        !claudeRegistration ||
+        !(await readClaudeLaunchRegistration(claudeRegistration, ownership.generation.panePid))
+      )
+        return false;
+      const pane = await captureTmuxPane(session.tmuxSession, 200, { fresh: true });
+      if (!pane || claudeStartupDialog(pane)) return false;
+      // The lower composer rule must immediately follow the empty input row.
+      const tail = pane
+        .trimEnd()
+        .split("\n")
+        .slice(-4)
+        .map((line) => line.trim())
+        .reverse();
+      const prompt = tail.findIndex((line) => line.startsWith("❯"));
+      if (tail[prompt] !== "❯" || !/^─+$/.test(tail[prompt - 1] ?? "")) return false;
+    } else {
+      const pane = await captureTmuxPaneWithCursor(session.tmuxSession);
+      if (!pane || pane.x !== 2 || pane.lines[pane.y + 1]?.trim()) return false;
+      const prompt = pane.lines[pane.y]?.trimEnd();
+      if (
+        detectCodexMcpPermissionDialog(pane.lines.join("\n")) ||
+        (prompt !== "›" && prompt !== "› Ask Codex to do anything")
+      ) {
+        return false;
+      }
+    }
+    return this.paneGenerationMatches(session, ownership.generation, { fresh: true });
+  }
+
   private async classifySessionRecordKnown(
     session: SessionRecord,
     options?: {
@@ -34810,6 +34851,25 @@ export class SessionService {
         agentActivityAt: null,
       };
     const workspace = probeWorkspace(session.worktreePath);
+    const liveRuntime =
+      !runtime.probeUnresponsive &&
+      runtime.runtimeAlive &&
+      runtime.paneUsable &&
+      runtime.processAlive &&
+      workspace.exists &&
+      !workspace.diagnostic &&
+      !session.serverErrorAt;
+    const promptRecovered =
+      liveRuntime &&
+      scanPane &&
+      session.status === "running" &&
+      (session.agent === "claude" || session.agent === "codex") &&
+      !session.spawnIntent &&
+      session.errorSource === "other" &&
+      !!session.error &&
+      isReadinessFailure(session.agent, session.tmuxSession, session.error) &&
+      matchesAckEntry(session) &&
+      (await this.retainedPromptReady(session));
     const observed = readSession(this.config.dataDir, session.id);
     if (
       observed &&
@@ -34859,12 +34919,8 @@ export class SessionService {
       );
     } else if (
       session.status !== "errored" &&
-      workspace.exists &&
-      runtime.runtimeAlive &&
-      runtime.paneUsable &&
-      runtime.processAlive &&
-      !session.serverErrorAt &&
-      recoverableRuntimeError(session)
+      liveRuntime &&
+      (promptRecovered || recoverableRuntimeError(session))
     ) {
       const latest = readSession(this.config.dataDir, session.id);
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -34877,7 +34933,9 @@ export class SessionService {
         latest.error === session.error &&
         latest.errorSource === session.errorSource &&
         !latest.serverErrorAt &&
-        recoverableRuntimeError(latest) &&
+        (promptRecovered
+          ? matchesAckEntry(latest) && !latest.spawnIntent && latest.updatedAt === session.updatedAt
+          : recoverableRuntimeError(latest)) &&
         !this.restoreOwnsRuntimeRecovery(session.id)
       ) {
         const { error: _ignoredError, errorSource: _ignoredErrorSource, ...recovered } = latest;
