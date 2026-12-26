@@ -2383,7 +2383,10 @@ function projectDeliberateStop(
 }
 
 function stoppedObservationState(session: SessionRecord): SessionState {
-  return statusFallbackState({ status: session.status, stopReason: session.stopReason });
+  return statusFallbackState({
+    status: session.status,
+    ...(session.stopReason !== undefined ? { stopReason: session.stopReason } : {}),
+  });
 }
 
 function hidesStoppedObservation(session: SessionRecord, classified: SessionStateResult): boolean {
