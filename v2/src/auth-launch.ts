@@ -14,7 +14,9 @@ import { ensureAccountProjectsLink } from "./claude-accounts.js";
 import { resolveRepoPathFromWorktree } from "./workspace.js";
 import type { AuthRegistration, AuthSession } from "./auth-proxy.js";
 
-const MANAGED_CLAUDE_HOME = "managed-claude-home";
+export function managedClaudeHomePath(sessionToolDir: string): string {
+  return join(sessionToolDir, "managed-claude-home");
+}
 
 // Host ~/.claude user configuration shared by managed homes. Never credentials.
 const HOST_CLAUDE_ENTRIES = [
@@ -174,7 +176,7 @@ function linkHostClaudeConfig(
 
 /** Drops host copies (user MCP servers, sanitized settings) once a managed session is torn down. */
 export function scrubManagedClaudeHome(sessionToolDir: string): void {
-  const claudeConfigDir = join(sessionToolDir, MANAGED_CLAUDE_HOME);
+  const claudeConfigDir = managedClaudeHomePath(sessionToolDir);
   const onboarding = join(claudeConfigDir, ".claude.json");
   const state = readJsonObject(onboarding);
   if (state) {
@@ -209,7 +211,7 @@ export function withoutParentManagedAuth(env: NodeJS.ProcessEnv): NodeJS.Process
   delete inherited.SPUR_AUTH_PROXY_TOKEN;
   if (
     env.SPUR_SESSION_TOOL_DIR &&
-    env.CLAUDE_CONFIG_DIR === join(env.SPUR_SESSION_TOOL_DIR, MANAGED_CLAUDE_HOME)
+    env.CLAUDE_CONFIG_DIR === managedClaudeHomePath(env.SPUR_SESSION_TOOL_DIR)
   ) {
     delete inherited.CLAUDE_CONFIG_DIR;
     delete inherited.ANTHROPIC_BASE_URL;
@@ -230,7 +232,7 @@ export async function managedAuthLaunch(
 }> {
   if (!registration) return {};
   if (registration.provider === "claude") {
-    const claudeConfigDir = join(sessionToolDir, MANAGED_CLAUDE_HOME);
+    const claudeConfigDir = managedClaudeHomePath(sessionToolDir);
     mkdirSync(claudeConfigDir, { recursive: true });
     linkHostClaudeConfig(
       claudeConfigDir,
