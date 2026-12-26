@@ -907,6 +907,7 @@ export function captureTmuxPane(
 
 export async function captureTmuxPaneWithCursor(
   sessionName: string,
+  options?: { styled?: boolean },
 ): Promise<{ lines: string[]; x: number; y: number } | null> {
   const target = exactPaneTarget(sessionName);
   try {
@@ -923,6 +924,7 @@ export async function captureTmuxPaneWithCursor(
         "-t",
         target,
         "-p",
+        ...(options?.styled ? ["-e"] : []),
       )
     ).split("\n");
     const match = position.match(/^(\d+) (\d+) 1 0$/);
@@ -2033,6 +2035,23 @@ export class PromptReadyTimeoutError extends Error {
   }
 }
 
+function readinessCaptureFailure(sessionName: string): string {
+  return `tmux capture-pane failed while waiting for session "${sessionName}" readiness`;
+}
+
+function claudeDialogFailure(sessionName: string, screen: string): string {
+  return `Claude ${screen} blocks the prompt in tmux session "${sessionName}"; answer it in the terminal or fix the Claude config, then retry`;
+}
+
+// Retained launch errors store the message without the exception type.
+export function isReadinessFailure(agent: AgentName, sessionName: string, error: string): boolean {
+  if (error === readinessCaptureFailure(sessionName)) return true;
+  const screen = /^Claude ([a-zA-Z ]+) blocks the prompt /.exec(error)?.[1];
+  if (agent !== "claude" || !screen) return false;
+  const message = claudeDialogFailure(sessionName, screen);
+  return error === message || error.startsWith(`${message}\nLast pane output:\n`);
+}
+
 // Claude sits on a startup dialog (bypass, trust, API key, resume, usage
 // limit). Not a PromptReadyTimeoutError: callers that continue after that one
 // (restore with a live agent) must not type into a dialog.
@@ -2043,9 +2062,7 @@ export class ClaudeStartupDialogError extends Error {
     const detail = args.capture.trim()
       ? `\nLast pane output:\n${args.capture.trimEnd().split("\n").slice(-40).join("\n")}`
       : "";
-    super(
-      `Claude ${args.screen} blocks the prompt in tmux session "${args.sessionName}"; answer it in the terminal or fix the Claude config, then retry${detail}`,
-    );
+    super(claudeDialogFailure(args.sessionName, args.screen) + detail);
     this.name = "ClaudeStartupDialogError";
     this.screen = args.screen;
   }
@@ -2091,9 +2108,7 @@ export async function waitForTmuxReady(
     options?.operation?.assertActive();
     const capture = await wait(captureTmuxPane(sessionName, 200, { fresh: true }));
     if (capture === null) {
-      throw new TmuxProbeUnknownError(
-        `tmux capture-pane failed while waiting for session "${sessionName}" readiness`,
-      );
+      throw new TmuxProbeUnknownError(readinessCaptureFailure(sessionName));
     }
     const paneChanged = capture !== lastCapture;
     lastCapture = capture;
