@@ -58542,20 +58542,8 @@ describe("SessionService", () => {
   });
 
   it("fails restore on a Claude startup dialog even when the agent process is live, without typing into it", async () => {
-    const sessions = createSessionStore({
-      id: "api-1",
-      project: "api",
-      agent: "claude",
-      prompt: "hello",
-      branch: "api-1",
-      worktree: true,
-      worktreePath: "/tmp/spur-worktrees/api/api-1",
-      tmuxSession: "api-1",
-      launchCommand: "claude --dangerously-skip-permissions",
-      status: "stopped",
-      createdAt: "2026-03-18T10:00:00.000Z",
-      updatedAt: "2026-03-18T10:01:00.000Z",
-    });
+    const id = "api-legacy-dialog";
+    const sessions = createSessionStore(runningSession({ id, status: "stopped" }));
     let restoredTmuxCreated = false;
     createTmuxSessionMock.mockImplementation(async () => {
       restoredTmuxCreated = true;
@@ -58566,7 +58554,7 @@ describe("SessionService", () => {
     findAgentSessionIdMock.mockResolvedValue("resolved-native-id");
     waitForTmuxReadyMock.mockRejectedValueOnce(
       new ClaudeStartupDialogError({
-        sessionName: "api-1",
+        sessionName: id,
         screen: "resume summary prompt",
         capture: "",
       }),
@@ -58574,9 +58562,9 @@ describe("SessionService", () => {
 
     const service = await createDisposedSessionService();
 
-    await expect(service.restore("api-1")).rejects.toThrow("resume summary prompt");
+    await expect(service.restore(id)).rejects.toThrow("resume summary prompt");
     expect(waitForTmuxReadyMock).toHaveBeenCalledWith(
-      "api-1",
+      id,
       ["❯"],
       undefined,
       expect.objectContaining({
@@ -58587,26 +58575,34 @@ describe("SessionService", () => {
         }),
       }),
     );
-    const retained = sessions.get("api-1");
+    const retained = sessions.get(id);
     expect(retained?.agentSessionId).toBe("resolved-native-id");
     expect(retained?.error).toContain("resume summary prompt");
     lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
     verifyPaneAgentLaunchMock.mockResolvedValue(true);
     readClaudeLaunchRegistrationMock.mockResolvedValue(true);
     captureTmuxPaneMock.mockResolvedValue("────────\n❯\n────────");
-    await service.get("api-1");
+    mockTimerPromisesSleepWithFakeTimers();
+    await service.get(id);
+    // The recovered awaitingPrompt marker starts a runner even with no messages.
+    const { deliveryRuns } = sessionServiceInternals(service);
+    service.dispose();
+    await deliveryRuns.get(id);
+    expect(deliveryRuns.has(id)).toBe(false);
     expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: "resolved-native-id" }),
       process.pid,
     );
-    expect(sessions.get("api-1")?.error).toBeUndefined();
+    expect(sessions.get(id)?.error).toBeUndefined();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
   });
 
   describe("retained prompt readiness", () => {
     const ready = "Claude Code\n────────\n❯\n────────\n  ⏵⏵ auto mode on";
-    const captureFailure = 'tmux capture-pane failed while waiting for session "api-1" readiness';
+    const captureFailureFor = (id: string) =>
+      `tmux capture-pane failed while waiting for session "${id}" readiness`;
+    const captureFailure = captureFailureFor("api-1");
 
     beforeEach(() => {
       lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
@@ -58618,11 +58614,13 @@ describe("SessionService", () => {
 
     it("clears a dismissed dialog on the owned launch and preserves queued input", async () => {
       const { ClaudeStartupDialogError } = await import("../../src/runtime-tmux.js");
+      const id = "api-dialog-recovery";
       const record = runningSession({
+        id,
         agentLaunchId: "launch",
         agentSessionId: "native-id",
         error: new ClaudeStartupDialogError({
-          sessionName: "api-1",
+          sessionName: id,
           screen: "startup dialog",
           capture: "Enter to confirm · Esc to cancel",
         }).message,
@@ -58646,10 +58644,14 @@ describe("SessionService", () => {
         expect.objectContaining({ sessionId: "native-id" }),
         process.pid,
       );
-      expect(captureTmuxPaneMock).toHaveBeenCalledWith("api-1", 200, { fresh: true });
+      expect(captureTmuxPaneMock).toHaveBeenCalledWith(record.tmuxSession, 200, { fresh: true });
       expect(sessions.get(record.id)?.error).toBeUndefined();
       expect(sessions.get(record.id)?.errorSource).toBeUndefined();
-      expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
+      expect(sessions.get(record.id)?.queuedMessages).toEqual({
+        messages: ["pending"],
+        awaitingPrompt: true,
+      });
+      expect(sessionServiceInternals(service).deliveryRuns.has(record.id)).toBe(false);
       expect(schedule).toHaveBeenCalledExactlyOnceWith(record.id);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
@@ -58657,10 +58659,12 @@ describe("SessionService", () => {
     });
 
     it("delivers a persisted queue exactly once when startup recovers the prompt", async () => {
+      const id = "api-startup-delivery";
       const record = runningSession({
+        id,
         agentLaunchId: "launch",
         agentSessionId: "native-id",
-        error: captureFailure,
+        error: captureFailureFor(id),
         errorSource: "other",
         queuedMessages: { messages: ["pending"], awaitingPrompt: true },
       });
@@ -58676,6 +58680,7 @@ describe("SessionService", () => {
       expect(sendMessageToTmuxMock).toHaveBeenCalledExactlyOnceWith(record.id, "pending", {
         agent: "claude",
       });
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
       service.dispose();
     });
 
