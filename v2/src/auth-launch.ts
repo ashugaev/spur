@@ -211,7 +211,7 @@ export function withoutParentManagedAuth(env: NodeJS.ProcessEnv): NodeJS.Process
   delete inherited.SPUR_AUTH_PROXY_TOKEN;
   if (
     env.SPUR_SESSION_TOOL_DIR &&
-    env.CLAUDE_CONFIG_DIR === join(env.SPUR_SESSION_TOOL_DIR, MANAGED_CLAUDE_HOME)
+    env.CLAUDE_CONFIG_DIR === managedClaudeHomePath(env.SPUR_SESSION_TOOL_DIR)
   ) {
     delete inherited.CLAUDE_CONFIG_DIR;
     delete inherited.ANTHROPIC_BASE_URL;
