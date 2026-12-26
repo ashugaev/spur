@@ -45763,7 +45763,7 @@ describe("SessionService", () => {
     ]);
   });
 
-  it("loads desk members on demand for a session detail", async () => {
+  it("loads desk members on demand from the session's project only for a session detail", async () => {
     const sessions = createSessionStore();
     sessions.set("api-1", sessionRecord({ id: "api-1" }));
     sessions.set("api-2", sessionRecord({ id: "api-2", deskId: "api-1" }));
@@ -45778,6 +45778,7 @@ describe("SessionService", () => {
     const result = await service.get("api-1");
 
     expect(listSessionsMock).toHaveBeenCalledOnce();
+    expect(listSessionsMock).toHaveBeenCalledWith(expect.any(String), ["api"]);
     expect(result.deskGroupMembers?.map((member) => member.id)).toEqual(["api-1", "api-2"]);
   });
 

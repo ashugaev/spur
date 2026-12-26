@@ -18410,9 +18410,12 @@ export class SessionService {
     };
   }
 
+  // Desk members share the session's project, so the default batch reads only
+  // that project's records: a fleet-wide listSessions stats every record file
+  // on each single-session view.
   private listDeskSessions(
     session: SessionRecord,
-    sessionBatch: readonly SessionRecord[] = listSessions(this.config.dataDir),
+    sessionBatch: readonly SessionRecord[] = listSessions(this.config.dataDir, [session.project]),
   ): SessionRecord[] {
     const anchor = workspaceIdOf(session);
     return sessionBatch
