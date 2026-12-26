@@ -1796,6 +1796,33 @@ describe("durable spawn metadata", () => {
     expect(listSessions(dataDir)[0]?.spawnIntent?.request.backlogUrl).toBe(url);
   });
 
+  it("persists the session taskId and the spawn request taskId", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.taskId = "7";
+    session.spawnIntent.request.taskId = "7";
+    writeSession(dataDir, session);
+    const stored = readSession(dataDir, session.id);
+    expect(stored?.taskId).toBe("7");
+    expect(stored?.spawnIntent?.request.taskId).toBe("7");
+  });
+
+  it("drops a non-string or empty session taskId and refuses a non-string request taskId", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    Object.assign(session, { taskId: 7 });
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).not.toHaveProperty("taskId");
+    session.taskId = "";
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)).not.toHaveProperty("taskId");
+
+    Object.assign(session.spawnIntent.request, { taskId: 7 });
+    expect(() => writeSession(dataDir, session)).toThrow(
+      "Invalid durable spawn metadata: request taskId",
+    );
+  });
+
   it.each(["selected", null, undefined])(
     "preserves managed account selection %j across durable checkpoints",
     async (authAccountId) => {
