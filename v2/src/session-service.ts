@@ -34742,7 +34742,9 @@ export class SessionService {
       if (tail[prompt] !== "❯" || !/^─+$/.test(tail[prompt - 1] ?? "")) return false;
     } else {
       const pane = await captureTmuxPaneWithCursor(session.tmuxSession);
-      if (!pane || pane.x !== 2 || pane.lines[pane.y + 1]?.trim()) return false;
+      if (!pane || pane.x !== 2) return false;
+      const below = pane.lines[pane.y + 1]?.trim();
+      if (below && (!/^─+$/.test(below) || below !== pane.lines[pane.y - 1]?.trim())) return false;
       const prompt = pane.lines[pane.y]?.trimEnd();
       if (
         detectCodexMcpPermissionDialog(pane.lines.join("\n")) ||

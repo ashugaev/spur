@@ -58639,7 +58639,8 @@ describe("SessionService", () => {
       service.dispose();
     });
 
-    it("clears a Codex readiness capture failure on a fresh prompt", async () => {
+    it.each(["plain", "ruled"])("clears a Codex readiness error on a %s prompt", async (style) => {
+      const border = style === "ruled" ? "─".repeat(80) : "";
       const typedAt = new Date().toISOString();
       const record = runningSession({
         agent: "codex",
@@ -58653,9 +58654,9 @@ describe("SessionService", () => {
       const sessions = createSessionStore(record);
       const service = await createDisposedSessionService();
       captureTmuxPaneWithCursorMock.mockResolvedValue({
-        lines: ["› Ask Codex to do anything", "", "  ? for shortcuts"],
+        lines: [border, "› Ask Codex to do anything", border, "  ? for shortcuts"],
         x: 2,
-        y: 0,
+        y: 1,
       });
       await sessionServiceInternals(service).classifySessionRecord(record);
       expect(sessions.get(record.id)?.error).toBeUndefined();
