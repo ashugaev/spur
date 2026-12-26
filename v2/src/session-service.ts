@@ -54,7 +54,7 @@ import {
   type SessionRequestView,
 } from "./session-request.js";
 import { EventBus } from "./event-bus.js";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
   annotateLifecycleError,
   createRestoreOperation,
@@ -34744,14 +34744,18 @@ export class SessionService {
       const prompt = tail.findIndex((line) => line.startsWith("❯"));
       if (tail[prompt] !== "❯" || !/^─+$/.test(tail[prompt - 1] ?? "")) return false;
     } else {
-      const pane = await captureTmuxPaneWithCursor(session.tmuxSession);
+      const pane = await captureTmuxPaneWithCursor(session.tmuxSession, { styled: true });
       if (!pane || pane.x !== 2) return false;
-      const below = pane.lines[pane.y + 1]?.trim();
-      if (below && (!/^─+$/.test(below) || below !== pane.lines[pane.y - 1]?.trim())) return false;
-      const prompt = pane.lines[pane.y]?.trimEnd();
+      const lines = pane.lines.map(stripVTControlCharacters);
+      const below = lines[pane.y + 1]?.trim();
+      if (below && (!/^─+$/.test(below) || below !== lines[pane.y - 1]?.trim())) return false;
+      const prompt = lines[pane.y]?.trimEnd();
+      // A draft at Home has the same cursor position. Only the hint is dim.
+      const hint = "Ask Codex to do anything";
       if (
-        detectCodexMcpPermissionDialog(pane.lines.join("\n")) ||
-        (prompt !== "›" && prompt !== "› Ask Codex to do anything")
+        detectCodexMcpPermissionDialog(lines.join("\n")) ||
+        prompt !== `› ${hint}` ||
+        !pane.lines[pane.y]?.includes(`\u001b[2m${hint}`)
       ) {
         return false;
       }

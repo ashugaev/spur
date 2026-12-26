@@ -907,6 +907,7 @@ export function captureTmuxPane(
 
 export async function captureTmuxPaneWithCursor(
   sessionName: string,
+  options?: { styled?: boolean },
 ): Promise<{ lines: string[]; x: number; y: number } | null> {
   const target = exactPaneTarget(sessionName);
   try {
@@ -923,6 +924,7 @@ export async function captureTmuxPaneWithCursor(
         "-t",
         target,
         "-p",
+        ...(options?.styled ? ["-e"] : []),
       )
     ).split("\n");
     const match = position.match(/^(\d+) (\d+) 1 0$/);

@@ -58654,6 +58654,33 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    const codexPrompt = "\u001b[1m\u001b[39m›\u001b[0m ";
+
+    it("holds queued delivery over a Codex draft matching the hint with the cursor at Home", async () => {
+      const record = runningSession({
+        agent: "codex",
+        launchCommand: "codex",
+        agentLaunchId: "launch",
+        error: captureFailure,
+        errorSource: "other",
+        queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      captureTmuxPaneWithCursorMock.mockResolvedValue({
+        lines: ["────────", codexPrompt + "Ask Codex to do anything", "────────"],
+        x: 2,
+        y: 1,
+      });
+      const result = await sessionServiceInternals(service).classifySessionRecord(record);
+      expect(result.state).toBe("error");
+      expect(sessions.get(record.id)?.error).toBe(captureFailure);
+      expect(sessions.get(record.id)?.queuedMessages).toEqual(record.queuedMessages);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
     it.each(["plain", "ruled"])("clears a Codex readiness error on a %s prompt", async (style) => {
       const border = style === "ruled" ? "─".repeat(80) : "";
       const typedAt = new Date().toISOString();
@@ -58669,11 +58696,17 @@ describe("SessionService", () => {
       const sessions = createSessionStore(record);
       const service = await createDisposedSessionService();
       captureTmuxPaneWithCursorMock.mockResolvedValue({
-        lines: [border, "› Ask Codex to do anything", border, "  ? for shortcuts"],
+        lines: [
+          border,
+          codexPrompt + "\u001b[2mAsk Codex to do anything\u001b[0m",
+          border,
+          "  ? for shortcuts",
+        ],
         x: 2,
         y: 1,
       });
       await sessionServiceInternals(service).classifySessionRecord(record);
+      expect(captureTmuxPaneWithCursorMock).toHaveBeenCalledWith(record.id, { styled: true });
       expect(sessions.get(record.id)?.error).toBeUndefined();
       expect(sessions.get(record.id)?.errorSource).toBeUndefined();
       expect(sessions.get(record.id)?.submitUnconfirmedAt).toBe(typedAt);
@@ -58689,6 +58722,7 @@ describe("SessionService", () => {
       "draft",
       "multiline draft",
       "Codex continuation",
+      "Codex blank first rows",
       "no registration",
       "unowned",
       "changed pane",
@@ -58700,7 +58734,7 @@ describe("SessionService", () => {
       const record = runningSession({
         agentLaunchId: "launch",
         agentSessionId: "native-id",
-        ...(scenario === "Codex continuation" ? { agent: "codex", launchCommand: "codex" } : {}),
+        ...(scenario.startsWith("Codex") ? { agent: "codex", launchCommand: "codex" } : {}),
         error: scenario === "other failure" ? "capture-pane failed during send" : captureFailure,
         errorSource: "other",
       });
@@ -58708,7 +58742,12 @@ describe("SessionService", () => {
       const service = await createDisposedSessionService({ realPaneGeneration: true });
       verifyPaneAgentLaunchMock.mockResolvedValue(scenario !== "unowned");
       readClaudeLaunchRegistrationMock.mockResolvedValue(scenario !== "no registration");
-      captureTmuxPaneWithCursorMock.mockResolvedValue({ lines: ["›", "other text"], x: 2, y: 0 });
+      captureTmuxPaneWithCursorMock.mockResolvedValue({
+        lines:
+          scenario === "Codex blank first rows" ? ["›", "", "human draft"] : ["›", "other text"],
+        x: 2,
+        y: 0,
+      });
       captureTmuxPaneMock.mockImplementation(async () => {
         if (scenario === "dialog") return ready + "\nEnter to confirm · Esc to cancel";
         if (scenario === "unknown capture") return null;

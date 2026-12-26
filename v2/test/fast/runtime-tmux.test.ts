@@ -405,6 +405,18 @@ describe("runtime-tmux", () => {
     }
   });
 
+  it("preserves prompt styling in the same capture as the visible cursor", async () => {
+    const line = "› \u001b[2mAsk Codex to do anything\u001b[0m";
+    execFileAsyncMock.mockResolvedValue({ stdout: `2 0 1 0\n${line}\n`, stderr: "" });
+    const { captureTmuxPaneWithCursor } = await import("../../src/runtime-tmux.js");
+    await expect(captureTmuxPaneWithCursor("api-1", { styled: true })).resolves.toEqual({
+      x: 2,
+      y: 0,
+      lines: [line],
+    });
+    expect(execFileAsyncMock.mock.calls[0]?.[1]).toContain("-e");
+  });
+
   it.each(["5 1 1 0", "5 1 0 0", "5 1 1 1", "unreadable"])(
     "captures only a visible ordinary pane cursor (%s)",
     async (position) => {
