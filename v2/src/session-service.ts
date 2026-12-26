@@ -1616,6 +1616,12 @@ export class QueueDeliveryInFlightError extends Error {
   readonly statusCode = 409;
 }
 
+class PendingQueueConsentError extends QueueDeliveryInFlightError {
+  constructor() {
+    super("Answer the pending interface consent before queueing a message.");
+  }
+}
+
 // Option 4 of the Codex MCP permission dialog is "Cancel" (rate-limit-detect.ts).
 const CODEX_MCP_DIALOG_CANCEL_INDEX = 3;
 const NATIVE_PROMPT_DISMISS_TIMEOUT_MS = 5_000;
@@ -23088,6 +23094,7 @@ export class SessionService {
       }
       return null;
     }
+    if (intent.kind === "queued-drain" && this.hasPendingInterfaceConsent(current)) return null;
     this.assertTokenBudgetAllowsActivation(current);
     const cold = current.queuedMessages?.coldInput;
     if (cold?.attempt || (cold && intent.kind !== "queued-drain")) {
@@ -23699,6 +23706,8 @@ export class SessionService {
           if (!latest) return false;
           if (promoted() || (intent.kind === "queued-drain" && latest.queuedMessages?.coldInput))
             return false;
+          // Keep scanning the existing write for an ack without pressing Enter again.
+          if (queuedHead && this.hasPendingInterfaceConsent(latest)) return true;
           if (!retireTaskRevision(latest)) return false;
           options?.observeDelivery?.("input-started");
           await send();
@@ -23856,6 +23865,7 @@ export class SessionService {
               if (options?.allowDelivery?.() === false) return false;
               const latest = readSession(this.config.dataDir, sessionId);
               if (!latest || !this.lifecycleStateMatches(latest, prepared.stamp)) return false;
+              if (intent.kind === "queued-drain") this.assertQueueConsent(latest);
               if (
                 latest.queuedMessages?.coldInput &&
                 (this.memoryHold.engaged || this.hasColdInputRequest(latest))
@@ -23888,6 +23898,7 @@ export class SessionService {
         if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
+        if (error instanceof PendingQueueConsentError) return { record: null, recovered: null };
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
         if (promoted()) throw error;
         if (intent.kind === "queued-drain" && !finalAnswer && pane.typed) {
@@ -31959,7 +31970,8 @@ export class SessionService {
     try {
       let nextMessage: string | undefined;
       try {
-        if (cold && this.hasColdInputRequest(session)) return false;
+        if (cold ? this.hasColdInputRequest(session) : this.hasPendingInterfaceConsent(session))
+          return false;
         await this.ensureReadyForQueuedSend(sessionId, this.lifecycleStamp(session), {
           preparedObservation,
           observePreparedSession,
@@ -33669,19 +33681,16 @@ export class SessionService {
     return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
   }
 
+  private hasPendingInterfaceConsent(session: SessionRecord): boolean {
+    return this.isPendingInterfaceConsent(this.currentInterfaceConsent(session));
+  }
+
   private assertQueueConsent(session: SessionRecord): void {
-    if (this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))) {
-      throw new QueueDeliveryInFlightError(
-        "Answer the pending interface consent before queueing a message.",
-      );
-    }
+    if (this.hasPendingInterfaceConsent(session)) throw new PendingQueueConsentError();
   }
 
   private hasColdInputRequest(session: SessionRecord): boolean {
-    return (
-      Boolean(taskStatusView(session).request) ||
-      this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))
-    );
+    return Boolean(taskStatusView(session).request) || this.hasPendingInterfaceConsent(session);
   }
 
   /** The request a needs_input view shows: consent > declared question > Claude menu. */
