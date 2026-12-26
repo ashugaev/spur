@@ -62,7 +62,7 @@ async function summary(id: string, state: "stopped" | "error") {
 }
 
 beforeEach(async () => {
-  await resetSessionServiceHarness();
+  await resetSessionServiceHarness(() => []);
   metadata = sessionMetadataModule();
   readSessionMock.mockImplementation(metadata.readSession);
   writeSessionMock.mockImplementation(metadata.writeSession);
