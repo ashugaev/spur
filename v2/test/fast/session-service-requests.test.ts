@@ -1384,6 +1384,52 @@ describe("SessionService requests", () => {
       }
     });
 
+    it("rejects a human Codex override when consent expires after blocking input", async () => {
+      createSessionStore(
+        runningSession({ agent: "codex", launchCommand: "codex", agentLaunchId: "launch-a" }),
+      );
+      allowConsent();
+      captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+      sendMenuSelectionKeysMock.mockImplementationOnce(async () => {
+        captureTmuxPaneOrEmptyMock.mockResolvedValue("");
+      });
+      mockTimerPromisesSleepWithFakeTimers();
+      const service = await createService();
+      let expiresAt: string | undefined;
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const consent: InterfaceConsent | null = readInterfaceConsentMock();
+        if (!consent) throw new Error("missing fixture consent");
+        expiresAt = consent.expiresAt;
+        readInterfaceConsentMock.mockImplementationOnce(() => {
+          // The input check reads a pending consent. The caller's next check sees expiry.
+          void Promise.resolve().then(() => vi.setSystemTime(new Date(consent.expiresAt)));
+          return consent;
+        });
+        return null;
+      });
+      try {
+        const result = await service
+          .send("api-1", { message: "use the cache instead" }, { human: true })
+          .then(
+            () => ({ kind: "returned" }),
+            (error: unknown) => ({ kind: "rejected", error }),
+          );
+        expect(expiresAt).toBe(new Date().toISOString());
+        expect(sendMenuSelectionKeysMock).toHaveBeenCalledExactlyOnceWith("api-1", 3);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(result).toMatchObject({
+          kind: "rejected",
+          error: {
+            statusCode: 409,
+            message: "Answer the pending interface consent before queueing a message.",
+          },
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+
     it.each([
       ["ordinary", "approved"],
       ["cold", "rejected"],

@@ -23899,7 +23899,9 @@ export class SessionService {
         if (intent.kind === "queued-drain" && !coldQueue && (!finalAnswer || pane.acknowledged))
           this.queuedDeliveryAckedAt.set(sessionId, Date.now());
       } catch (error) {
-        if (error instanceof PendingQueueConsentError) return { record: null, recovered: null };
+        if (intent.kind === "queued-drain" && error instanceof PendingQueueConsentError) {
+          return { record: null, recovered: null };
+        }
         if (intent.kind === "queued-drain") this.queuedDeliveryAckedAt.delete(sessionId);
         if (promoted()) throw error;
         if (intent.kind === "queued-drain" && !finalAnswer && pane.typed) {
