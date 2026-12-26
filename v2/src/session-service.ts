@@ -34132,34 +34132,50 @@ export class SessionService {
   }
 
   private async hasServiceIssues(
-    session: Pick<SessionRecord, "id" | "project">,
+    session: SessionRecord,
     heldFailures: HeldObservationFailure[],
   ): Promise<boolean> {
+    const reportingRevision =
+      session.status === "stopped" ? this.lifecycle.snapshot(session.id).revision : undefined;
+    let hasIssue = false;
     for (const service of listServiceInstancesForSession(this.config.dataDir, session.id)) {
       if (service.status !== "running") {
-        return true;
+        hasIssue = true;
+      } else {
+        const runtime = await this.readReportingPaneState(
+          service.tmuxSession,
+          readSession(this.config.dataDir, session.id) ?? undefined,
+          undefined,
+          heldFailures,
+        );
+        hasIssue ||=
+          Boolean(runtime.diagnostic) ||
+          !runtime.exists ||
+          listActiveServiceProblems(
+            this.config.dataDir,
+            session.project,
+            session.id,
+            service.serviceId,
+          ).length > 0;
       }
-      const runtime = await this.readReportingPaneState(
-        service.tmuxSession,
-        readSession(this.config.dataDir, session.id) ?? undefined,
-        undefined,
-        heldFailures,
-      );
-      if (runtime.diagnostic || !runtime.exists) {
-        return true;
-      }
+      if (!hasIssue) continue;
+      if (reportingRevision === undefined) return true;
+      // A known issue settles the badge, but a current hold may still conceal
+      // a running service's failure from the session projection.
+      const current = readSession(this.config.dataDir, session.id);
       if (
-        listActiveServiceProblems(
-          this.config.dataDir,
-          session.project,
-          session.id,
-          service.serviceId,
-        ).length > 0
-      ) {
+        !current ||
+        !stoppedListWindowsAbort(current) ||
+        current.serverErrorAt ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(current, session) ||
+        !this.lifecycleStateMatches(current, this.lifecycleStamp(session)) ||
+        this.lifecycle.snapshot(session.id).revision !== reportingRevision ||
+        this.heldObservationFailure(current, heldFailures)
+      )
         return true;
-      }
     }
-    return false;
+    return hasIssue;
   }
 
   // A spawning record no spawn in this process owns (the spawn was lost to a

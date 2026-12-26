@@ -109,6 +109,79 @@ afterEach(async () => {
 });
 
 describe("shared resource hold", () => {
+  it.each([true, false])(
+    "keeps the dashboard service issue and probes past a stopped service only with a hold=%s",
+    async (hasHold) => {
+      const id = "hold-desk-service-order";
+      const heldName = `${id}--dev`;
+      const reportingName = `${id}--svc--running`;
+      const denied = "tmux list-panes failed: Permission denied";
+      const record = runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        ...(hasHold
+          ? {
+              error: `Session status detection failed: Resource readout ${heldName}: ${diagnostic}`,
+              errorSource: "other",
+            }
+          : {}),
+        queuedMessages: pending,
+      });
+      metadata.writeSession(TEST_DATA_DIR, record);
+      const original = metadata.readSession(TEST_DATA_DIR, id);
+      const serviceRecord = {
+        sessionId: id,
+        project: record.project,
+        command: "must never run",
+        cwd: record.worktreePath,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      };
+      listServiceInstancesForSessionMock.mockReturnValue([
+        {
+          ...serviceRecord,
+          serviceId: "stopped",
+          tmuxSession: `${id}--svc--stopped`,
+          status: "stopped",
+        },
+        { ...serviceRecord, serviceId: "running", tmuxSession: reportingName, status: "running" },
+      ]);
+      execFileAsync.mockResolvedValue({
+        stdout: `${heldName} 1700000000\n${reportingName} 1700000000`,
+        stderr: "",
+      });
+      await runtime.refreshTmuxFleetSnapshot();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      let reportingFailed = true;
+      tmuxPaneDeadMock.mockImplementation(async (name: string) => {
+        if (name === reportingName && reportingFailed) throw new TmuxProbeUnknownError(denied);
+        return false;
+      });
+      const dashboard = async () => {
+        await sessionServiceInternals(service).runDashboardCacheTick();
+        return (await service.list({ view: "dashboard" })).find((row) => row.id === id);
+      };
+      const view = await dashboard();
+      if (hasHold) {
+        const error = `Session status detection failed: Resource readout ${reportingName}: ${denied}`;
+        expect(await service.get(id)).toMatchObject({ state: "error", error });
+        expect(view).toMatchObject({ state: "error", hasServiceIssues: true, error });
+        expect(tmuxPaneDeadMock).toHaveBeenCalledWith(reportingName);
+      } else {
+        expect(view).toMatchObject({ state: "stopped", hasServiceIssues: true });
+        expect(tmuxPaneDeadMock).not.toHaveBeenCalledWith(reportingName);
+      }
+      expect(metadata.readSession(TEST_DATA_DIR, id)).toEqual(original);
+
+      reportingFailed = false;
+      const recovered = await dashboard();
+      expect(recovered).toMatchObject({ state: "stopped", hasServiceIssues: true });
+      expect(recovered).not.toHaveProperty("error");
+      expect(metadata.readSession(TEST_DATA_DIR, id)).toEqual(original);
+    },
+  );
+
   it.each(["sidecar", "service"] as const)(
     "keeps the held sidecar across an independent %s readout failure and recovery",
     async (kind) => {
