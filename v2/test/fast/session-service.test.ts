@@ -58629,8 +58629,10 @@ describe("SessionService", () => {
         errorSource: "other",
         queuedMessages: { messages: ["pending"], awaitingPrompt: true },
       });
-      const sessions = createSessionStore(record);
+      // applyConfig resumes persisted queues even with background loops deferred.
+      const sessions = createSessionStore();
       const service = await createDisposedSessionService();
+      sessions.set(record.id, record);
       const schedule = vi
         .spyOn(
           service as unknown as { scheduleDeliveryRunner(id: string): void },
@@ -58651,6 +58653,29 @@ describe("SessionService", () => {
       expect(schedule).toHaveBeenCalledExactlyOnceWith(record.id);
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      service.dispose();
+    });
+
+    it("delivers a persisted queue exactly once when startup recovers the prompt", async () => {
+      const record = runningSession({
+        agentLaunchId: "launch",
+        agentSessionId: "native-id",
+        error: captureFailure,
+        errorSource: "other",
+        queuedMessages: { messages: ["pending"], awaitingPrompt: true },
+      });
+      const sessions = createSessionStore(record);
+      captureTmuxPaneMock.mockResolvedValue(ready);
+      mockTimerPromisesSleepWithFakeTimers();
+      const service = await createDisposedSessionService();
+      const { deliveryRuns } = sessionServiceInternals(service);
+      await deliveryRuns.get(record.id);
+      expect(deliveryRuns.has(record.id)).toBe(false);
+      expect(sessions.get(record.id)?.error).toBeUndefined();
+      expect(sessions.get(record.id)?.queuedMessages).toBeUndefined();
+      expect(sendMessageToTmuxMock).toHaveBeenCalledExactlyOnceWith(record.id, "pending", {
+        agent: "claude",
+      });
       service.dispose();
     });
 
