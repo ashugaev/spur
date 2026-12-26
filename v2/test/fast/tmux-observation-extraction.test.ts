@@ -6,16 +6,19 @@ import {
   disposeSessionServiceHarness,
   getTmuxSessionPresenceMock,
   killTmuxSessionMock,
+  listServiceInstancesForSessionMock,
   createTmuxSessionMock,
   listSessionsMock,
   loadConfigMock,
   loadSessionServiceModule,
+  readClaudeJsonlStateMock,
   readSessionMock,
   resetSessionServiceHarness,
   runningSession,
   sessionMetadataModule,
   sessionServiceInternals,
   sidecarTmuxAliveMock,
+  tmuxPaneDeadMock,
   sendMessageToTmuxMock,
   probeWorkspaceMock,
   TEST_DATA_DIR,
@@ -106,6 +109,171 @@ afterEach(async () => {
 });
 
 describe("shared resource hold", () => {
+  it.each(["sidecar", "service"] as const)(
+    "keeps the held sidecar across an independent %s readout failure and recovery",
+    async (kind) => {
+      const config = baseConfig();
+      loadConfigMock.mockReturnValue({
+        ...config,
+        projects: {
+          api: { ...config.projects.api, sidecars: { dev: { command: "must never run" } } },
+        },
+      });
+      service.dispose();
+      await newService();
+      const anchor = runningSession({
+        id: "hold-desk-anchor",
+        status: "stopped",
+        stopReason: "runtime_lost",
+        worktreePath: TEST_DATA_DIR,
+        sidecarNames: ["dev"],
+        sidecarPorts: { dev: { http: 12345 } },
+        sidecarProcs: { dev: { pid: 2_000_000_000, pgid: 2_000_000_000, starttime: 1 } },
+      });
+      const heldName = `${anchor.id}--dev`;
+      const member = runningSession({
+        id: "hold-desk-member",
+        status: "stopped",
+        stopReason: "runtime_lost",
+        worktreePath: anchor.worktreePath,
+        workspaceId: anchor.id,
+        sidecarNames: kind === "sidecar" ? ["dev", "report"] : ["dev"],
+        error: `Session status detection failed: Resource readout ${heldName}: ${diagnostic}`,
+        errorSource: "other",
+        queuedMessages: pending,
+      });
+      const reportingName = kind === "sidecar" ? `${member.id}--report` : "hold-registered-service";
+      if (kind === "service") {
+        listServiceInstancesForSessionMock.mockImplementation((_dataDir: string, id: string) =>
+          id === member.id
+            ? [
+                {
+                  sessionId: member.id,
+                  project: member.project,
+                  serviceId: "report",
+                  command: "must never run",
+                  cwd: member.worktreePath,
+                  tmuxSession: reportingName,
+                  status: "running",
+                  createdAt: member.createdAt,
+                  updatedAt: member.updatedAt,
+                },
+              ]
+            : [],
+        );
+      }
+      metadata.writeSession(TEST_DATA_DIR, anchor);
+      metadata.writeSession(TEST_DATA_DIR, member);
+      const readMember = () => {
+        const latest = metadata.readSession(TEST_DATA_DIR, member.id);
+        if (!latest) throw new Error("Missing fixture desk member");
+        return latest;
+      };
+      const original = readMember();
+      const denied = "tmux list-panes failed: Permission denied";
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      let reportingFailure: string | undefined;
+      tmuxPaneDeadMock.mockImplementation(async (name: string) => {
+        if (name === reportingName && reportingFailure)
+          throw new TmuxProbeUnknownError(reportingFailure);
+        return false;
+      });
+      execFileAsync.mockResolvedValue({
+        stdout: `${heldName} 1700000000\n${reportingName} 1700000000`,
+        stderr: "",
+      });
+      await runtime.refreshTmuxFleetSnapshot();
+      expect(await runtime.getTmuxSessionPresence(heldName)).toEqual({
+        present: true,
+        unresponsive: false,
+      });
+      expect(await runtime.getTmuxSessionPresence(member.tmuxSession)).toEqual({
+        present: false,
+        unresponsive: false,
+      });
+      const resource = service as unknown as {
+        memberRetainsResources(member: SessionRecord): Promise<boolean>;
+        sessionWithReleasedSidecarPorts(session: SessionRecord): SessionRecord;
+        teardownSessionSidecars(session: SessionRecord): Promise<void>;
+      };
+      const nativeSignal = vi.spyOn(process, "kill").mockImplementation(() => {
+        throw new Error("Native signals forbidden in this fixture");
+      });
+      const expectResourceHold = async () => {
+        expect.soft(readMember()).toEqual(original);
+        expect.soft(await resource.memberRetainsResources(readMember())).toBe(true);
+        expect
+          .soft(resource.sessionWithReleasedSidecarPorts(anchor).sidecarPorts)
+          .toEqual(anchor.sidecarPorts);
+        await resource.teardownSessionSidecars(anchor);
+        expect
+          .soft(metadata.readSession(TEST_DATA_DIR, anchor.id)?.sidecarProcs)
+          .toEqual(anchor.sidecarProcs);
+        expect.soft(killTmuxSessionMock).not.toHaveBeenCalled();
+      };
+      try {
+        expect(await service.get(member.id)).toMatchObject({ state: "stopped" });
+        await expectResourceHold();
+
+        reportingFailure = diagnostic;
+        expect(await service.get(member.id)).toMatchObject({ state: "stopped" });
+        await expectResourceHold();
+
+        reportingFailure = denied;
+        for (const row of await collect(member.id))
+          expect.soft(row).toMatchObject({
+            status: "stopped",
+            state: "error",
+            error: `Session status detection failed: Resource readout ${reportingName}: ${denied}`,
+          });
+        if (kind === "service") {
+          expect
+            .soft((await service.get(member.id)).services)
+            .toContainEqual(
+              expect.objectContaining({ serviceId: "report", state: "error", error: denied }),
+            );
+          const dashboard = (await service.list({ view: "dashboard" })).find(
+            (row) => row.id === member.id,
+          );
+          expect.soft(dashboard).toMatchObject({ hasServiceIssues: true });
+        }
+        await expectResourceHold();
+
+        reportingFailure = undefined;
+        for (const row of await collect(member.id)) {
+          expect.soft(row).toMatchObject({ status: "stopped", state: "stopped" });
+          expect.soft(row?.error).toBeUndefined();
+        }
+        if (kind === "service") {
+          const dashboard = (await service.list({ view: "dashboard" })).find(
+            (row) => row.id === member.id,
+          );
+          expect.soft(dashboard).not.toHaveProperty("hasServiceIssues");
+        }
+        await expectResourceHold();
+
+        killTmuxSessionMock.mockClear();
+        execFileAsync.mockResolvedValue({ stdout: `${reportingName} 1700000000`, stderr: "" });
+        await runtime.refreshTmuxFleetSnapshot();
+        expect(
+          await runtime.getTmuxSessionPresence(heldName, { alongside: member.tmuxSession }),
+        ).toEqual({ present: false, alongsidePresent: false, unresponsive: false });
+        expect((await service.get(member.id)).error).toBeUndefined();
+        expect(readMember().error).toBeUndefined();
+        expect(readMember().errorSource).toBeUndefined();
+        expect(readMember().queuedMessages).toEqual(pending);
+        expect(await resource.memberRetainsResources(readMember())).toBe(false);
+        expect(resource.sessionWithReleasedSidecarPorts(anchor).sidecarPorts).toBeUndefined();
+        await resource.teardownSessionSidecars(anchor);
+        expect(killTmuxSessionMock).toHaveBeenCalledExactlyOnceWith(heldName);
+        expect(metadata.readSession(TEST_DATA_DIR, anchor.id)?.sidecarProcs).toBeUndefined();
+        expect(nativeSignal).not.toHaveBeenCalled();
+      } finally {
+        nativeSignal.mockRestore();
+      }
+    },
+  );
+
   it("holds shared ports and process identity until the runtime observation becomes readable", async () => {
     const config = baseConfig();
     loadConfigMock.mockReturnValue({
@@ -191,6 +359,59 @@ describe("shared resource hold", () => {
 });
 
 describe("tmux observation incident regression", () => {
+  it("keeps an independent provider marker after healthy-primary abort recovery", async () => {
+    const id = "hold-provider-marker";
+    const name = `${id}--dev`;
+    const marker = "2026-03-18T10:00:01.000Z";
+    metadata.writeSession(
+      TEST_DATA_DIR,
+      runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        agentSessionId: "fixture-native-session",
+        sidecarNames: ["dev"],
+        error: `Session status detection failed: Resource readout ${name}: ${diagnostic}`,
+        errorSource: "other",
+        serverErrorAt: marker,
+        queuedMessages: pending,
+      }),
+    );
+    readClaudeJsonlStateMock.mockResolvedValue({
+      state: "error",
+      serverError: true,
+      reader: { filePath: "fixture.jsonl", lastOffset: 0, lastMtimeMs: 0, tailRecords: [] },
+    });
+    execFileAsync.mockResolvedValue({ stdout: `${id} 1700000000`, stderr: "" });
+    await runtime.refreshTmuxFleetSnapshot();
+    expect(await runtime.getTmuxSessionPresence(name)).toEqual({
+      present: false,
+      unresponsive: false,
+    });
+    const runtimeOwner = runningSession({ id });
+    expect(await sessionServiceInternals(service).readRuntimeSnapshot(runtimeOwner)).toMatchObject({
+      runtimeAlive: true,
+      paneUsable: true,
+      processAlive: true,
+      probeUnresponsive: false,
+    });
+    await service.get(id);
+    const final = await service.get(id);
+    expect(final).toMatchObject({ status: "running", state: "error" });
+    expect(final.error).toBeUndefined();
+    const persisted = metadata.readSession(TEST_DATA_DIR, id);
+    expect(persisted).toMatchObject({
+      status: "running",
+      serverErrorAt: marker,
+      queuedMessages: pending,
+    });
+    expect(persisted?.error).toBeUndefined();
+    expect(persisted?.errorSource).toBeUndefined();
+    expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    expect(createTmuxSessionMock).not.toHaveBeenCalled();
+    expect(killTmuxSessionMock).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])(
     "preserves positive-runtime recovery with sidecar present=%s",
     async (sidecarPresent) => {
@@ -641,13 +862,164 @@ describe("tmux observation incident regression", () => {
           return presence;
         });
       }
-      for (const row of await collect(id)) {
-        expect(row).toMatchObject({ status: "stopped", state: "error", error: prefix + denied });
+      const [detail, ...lists] = await collect(id);
+      expect(detail).toMatchObject({ status: "stopped", state: "error", error: prefix + denied });
+      for (const row of lists) {
+        expect(row).toMatchObject({ status: "stopped", state: "error" });
+        expect(row?.error).toContain(denied);
       }
       expect(metadata.readSession(TEST_DATA_DIR, id)).toMatchObject({
-        error: prefix + denied,
+        error: prefix + diagnostic,
         errorSource: "other",
         queuedMessages: pending,
+      });
+    },
+  );
+
+  it("drops a transient readout failure when the original held owner changes during the read", async () => {
+    const id = "abort-readout-owner-race";
+    const heldName = `${id}--dev`;
+    const reporter = `${id}--report`;
+    const record = runningSession({
+      id,
+      status: "stopped",
+      stopReason: "runtime_lost",
+      agentLaunchId: "original-launch",
+      sidecarNames: ["dev", "report"],
+      error: `Session status detection failed: Resource readout ${heldName}: ${diagnostic}`,
+      errorSource: "other",
+      queuedMessages: pending,
+    });
+    metadata.writeSession(TEST_DATA_DIR, record);
+    execFileAsync.mockResolvedValue({
+      stdout: `${heldName} 1700000000\n${reporter} 1700000000`,
+      stderr: "",
+    });
+    await runtime.refreshTmuxFleetSnapshot();
+    const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+    const replacement = { ...record, agentLaunchId: "replacement-launch" };
+    tmuxPaneDeadMock.mockImplementation(async (name: string) => {
+      if (name !== reporter) return false;
+      metadata.writeSession(TEST_DATA_DIR, replacement);
+      throw new TmuxProbeUnknownError("tmux list-panes failed: Permission denied");
+    });
+    const view = await service.get(id);
+    expect(view).toMatchObject({ status: "stopped", state: "stopped" });
+    expect(view.error).toBeUndefined();
+    expect(metadata.readSession(TEST_DATA_DIR, id)).toMatchObject(replacement);
+  });
+
+  it("reports an independent failure in the same view that binds the original hold", async () => {
+    const id = "abort-bind-first-sidecar";
+    const sidecar = `${id}--dev`;
+    const reporter = `${id}--report`;
+    const denied = "tmux list-panes failed: Permission denied";
+    metadata.writeSession(
+      TEST_DATA_DIR,
+      runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        sidecarNames: ["dev", "report"],
+        queuedMessages: pending,
+      }),
+    );
+    execFileAsync.mockResolvedValue({
+      stdout: `${sidecar} 1700000000\n${reporter} 1700000000`,
+      stderr: "",
+    });
+    await runtime.refreshTmuxFleetSnapshot();
+    const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+    sidecarTmuxAliveMock.mockImplementation(async (_ownerId: string, name: string) => {
+      if (name === "dev") throw new TmuxProbeUnknownError(diagnostic);
+      return true;
+    });
+    tmuxPaneDeadMock.mockRejectedValue(new TmuxProbeUnknownError(denied));
+    expect(await service.get(id)).toMatchObject({
+      state: "error",
+      error: `Session status detection failed: Resource readout ${reporter}: ${denied}`,
+    });
+    expect(metadata.readSession(TEST_DATA_DIR, id)).toMatchObject({
+      error: `Session status detection failed: Resource readout ${sidecar}: ${diagnostic}`,
+      errorSource: "other",
+      queuedMessages: pending,
+    });
+  });
+
+  it.each(["full", "dashboard"] as const)(
+    "keeps a coherent %s view when a second replacement invalidates collected evidence",
+    async (kind) => {
+      const id = "abort-after-collector-race";
+      const heldName = `${id}--dev`;
+      const reporter = `${id}--report`;
+      const record = runningSession({
+        id,
+        status: "stopped",
+        stopReason: "runtime_lost",
+        agentLaunchId: "fixture-owner-0",
+        sidecarNames: ["dev", "report"],
+        error: `Session status detection failed: Resource readout ${heldName}: ${diagnostic}`,
+        errorSource: "other",
+        queuedMessages: pending,
+      });
+      metadata.writeSession(TEST_DATA_DIR, record);
+      metadata.writeSession(
+        TEST_DATA_DIR,
+        runningSession({ id: "abort-race-desk-sibling", workspaceId: id, status: "completed" }),
+      );
+      execFileAsync.mockResolvedValue({
+        stdout: `${heldName} 1700000000\n${reporter} 1700000000`,
+        stderr: "",
+      });
+      await runtime.refreshTmuxFleetSnapshot();
+      const { TmuxProbeUnknownError } = await import("../../src/runtime-tmux.js");
+      tmuxPaneDeadMock.mockImplementation(async (name: string) => {
+        if (name === reporter)
+          throw new TmuxProbeUnknownError("tmux list-panes failed: Permission denied");
+        return false;
+      });
+      type BuiltView = { view: { branch: string; state: string }; source: SessionRecord | null };
+      const builders = service as unknown as {
+        assembleDashboard(session: SessionRecord): Promise<BuiltView>;
+        enrichWithClassified(session: SessionRecord): Promise<BuiltView>;
+        requestScopedFields(...args: [SessionRecord, ...unknown[]]): Promise<unknown>;
+        updateStateHistory(...args: [SessionRecord, ...unknown[]]): Promise<unknown>;
+      };
+      const postCollect = kind === "full" ? "requestScopedFields" : "updateStateHistory";
+      const original = builders[postCollect].bind(service);
+      let replacements = 0;
+      vi.spyOn(builders, postCollect).mockImplementation(async (...args) => {
+        const result = await original(...args);
+        if (args[0].id === id) {
+          const owner = `fixture-owner-${++replacements}`;
+          metadata.writeSession(TEST_DATA_DIR, {
+            ...record,
+            agentLaunchId: owner,
+            branch: owner,
+            queuedMessages: { messages: [owner], awaitingPrompt: true },
+          });
+        }
+        return result;
+      });
+      const { view, source } =
+        kind === "full"
+          ? await builders.enrichWithClassified(record)
+          : await builders.assembleDashboard(record);
+      expect(replacements).toBe(2);
+      expect(view).toMatchObject({ branch: "fixture-owner-1", state: "stopped" });
+      expect(view).not.toHaveProperty("error");
+      if (kind === "full") {
+        expect(view).toMatchObject({
+          queuedMessages: { messages: ["fixture-owner-1"], awaitingPrompt: true },
+          deskGroupMembers: expect.arrayContaining([
+            expect.objectContaining({ id, state: "stopped" }),
+          ]),
+        });
+      }
+      expect(source).toBeNull();
+      expect(metadata.readSession(TEST_DATA_DIR, id)).toMatchObject({
+        branch: "fixture-owner-2",
+        error: record.error,
       });
     },
   );
