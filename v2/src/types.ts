@@ -1419,6 +1419,8 @@ export interface SessionRecord {
   // for back-compat by normalizeSessionRecord/workspaceIdOf; no longer
   // written by any code path.
   deskId?: string;
+  /** Id of the task, in tasks.sqlite under this session's project, the session works on. */
+  taskId?: string;
   agent: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
@@ -1873,6 +1875,8 @@ export interface SpawnSessionRequest {
   branch?: string;
   overrides?: SpawnOverrides;
   reuseWorkspaceSessionId?: string;
+  /** Existing task id in the same project; default: a new task, or the joined desk's task. */
+  taskId?: string;
   originalTaskPrompt?: string;
   bareSpawnMessage?: boolean;
   configPath?: string;

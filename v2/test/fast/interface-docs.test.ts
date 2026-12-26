@@ -275,4 +275,20 @@ describe("published interface contracts", () => {
     expect(claudeSkill).toContain("spur task create|list|show|status|update");
     expect(claudeSkill).toBe(agentSkill);
   });
+  it("documents session task binding", async () => {
+    const [commands, configuration, daemonApi, claudeSkill, agentSkill] = await Promise.all([
+      readRepoFile("docs/commands.md"),
+      readRepoFile("docs/configuration.md"),
+      readRepoFile("docs/daemon-api.md"),
+      readRepoFile(".claude/skills/spur/SKILL.md"),
+      readRepoFile(".agents/skills/spur/SKILL.md"),
+    ]);
+    expect(commands).toContain("$SPUR_TASK");
+    expect(commands).toContain("--task <id>");
+    expect(daemonApi).toContain("`taskId`");
+    expect(daemonApi).toContain("task_not_found");
+    expect(configuration).toContain("session.task.bind_failed");
+    expect(claudeSkill).toContain("$SPUR_TASK");
+    expect(claudeSkill).toBe(agentSkill);
+  });
 });
