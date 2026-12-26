@@ -1,0 +1,374 @@
+import { Buffer } from "node:buffer";
+import { resolve } from "node:path";
+import { extractBareUserTask } from "./handoff-prompt.js";
+import { listSessions, readSession, writeSession } from "./metadata.js";
+import { workspaceIdOf } from "./session-desk.js";
+import type * as TaskStoreModule from "./task-store.js";
+import type { Task, TaskInput, TaskTransaction } from "./task-store.js";
+import {
+  effectiveStatusSet,
+  logTaskCreated,
+  runTaskTransaction,
+  TASK_DESCRIPTION_MAX,
+  TASK_TITLE_MAX,
+  TaskError,
+  taskNotFoundError,
+} from "./tasks.js";
+import type { SessionRecord, SpawnSessionRequest } from "./types.js";
+
+/** Desks per project handled by one startup-sweep transaction. */
+export const TASK_BACKFILL_BATCH_DESKS = 50;
+
+type StoreModule = typeof TaskStoreModule;
+export type TaskBindTrigger = "read" | "startup";
+export type BinderLogEvent = (
+  event: "session.task.bind_failed",
+  entry: { level: "warn"; projectId?: string; details: Record<string, unknown> },
+) => void;
+
+interface TaskSeed {
+  title: string;
+  description: string;
+}
+
+interface Desk {
+  project: string;
+  workspaceId: string;
+  key: string;
+  seed: TaskSeed;
+}
+
+let storeModule: StoreModule | undefined;
+let storeLoading: Promise<void> | undefined;
+
+function deskBindingKey(workspaceId: string): string {
+  return `desk:${workspaceId}`;
+}
+
+function seedText(record: SessionRecord): string {
+  return record.originalTaskPrompt ?? extractBareUserTask(record.prompt);
+}
+
+/** Title: first non-blank line, whitespace collapsed, cut to the task limit. */
+function deriveTaskSeed(text: string, workspaceId: string): TaskSeed {
+  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  const title = firstLine.replace(/\s+/g, " ").trim().slice(0, TASK_TITLE_MAX).trimEnd();
+  return {
+    title: title === "" ? `Session ${workspaceId}` : title,
+    description: text.slice(0, TASK_DESCRIPTION_MAX),
+  };
+}
+
+/** Seed of an existing desk: its anchor record, else its earliest live member. */
+function existingDeskSeed(dataDir: string, project: string, workspaceId: string): TaskSeed {
+  const anchor = readSession(dataDir, workspaceId);
+  const source =
+    anchor && anchor.project === project
+      ? anchor
+      : listSessions(dataDir, [project])
+          .filter((session) => workspaceIdOf(session) === workspaceId)
+          .reduce<SessionRecord | undefined>(
+            (earliest, session) =>
+              earliest === undefined || session.createdAt < earliest.createdAt ? session : earliest,
+            undefined,
+          );
+  return deriveTaskSeed(source ? seedText(source) : "", workspaceId);
+}
+
+function newTaskInput(status: string, seed: TaskSeed): TaskInput {
+  return {
+    title: seed.title,
+    description: seed.description,
+    status,
+    priority: "normal",
+    source: { kind: "manual" },
+    links: [],
+    assignedAgent: null,
+    dependsOn: [],
+    paused: false,
+  };
+}
+
+function selectBinding(tx: TaskTransaction, project: string, workspaceId: string): string | null {
+  const row = tx.db
+    .prepare(
+      "SELECT CAST(task_id AS BLOB) AS taskId FROM task_bindings WHERE project_id = ? AND binding_key = ?",
+    )
+    .get(project, deskBindingKey(workspaceId)) as unknown as { taskId: Uint8Array } | undefined;
+  return row ? Buffer.from(row.taskId).toString("utf8") : null;
+}
+
+function insertBinding(
+  tx: TaskTransaction,
+  project: string,
+  workspaceId: string,
+  taskId: string,
+  now: string,
+  overwrite: boolean,
+): void {
+  tx.db
+    .prepare(
+      `INSERT INTO task_bindings (project_id, binding_key, task_id, created_at) VALUES (?, ?, ?, ?)${
+        overwrite
+          ? " ON CONFLICT(project_id, binding_key) DO UPDATE SET task_id = excluded.task_id, created_at = excluded.created_at"
+          : ""
+      }`,
+    )
+    .run(project, deskBindingKey(workspaceId), taskId, now);
+}
+
+function assertTaskIdShape(
+  taskId: unknown,
+  joinsDesk: boolean,
+): asserts taskId is string | undefined {
+  if (taskId === undefined) return;
+  if (typeof taskId !== "string" || taskId === "") {
+    throw new TaskError({ code: "invalid_task", error: "taskId must be a non-empty string" });
+  }
+  if (joinsDesk) {
+    throw new TaskError({
+      code: "invalid_task",
+      error: "taskId cannot be combined with reuseWorkspaceSessionId",
+    });
+  }
+}
+
+function isBusy(error: unknown): boolean {
+  return error instanceof TaskError && error.payload.code === "task_store_busy";
+}
+
+/** Owns session-to-task binding: desk resolution, task creation, legacy backfill, env id. */
+export class SessionTaskBinder {
+  private readonly getDataDir: () => string;
+  private readonly logEvent: BinderLogEvent;
+  private readonly cache = new Map<string, string>();
+  private readonly failing = new Set<string>();
+
+  constructor(getDataDir: () => string, logEvent: BinderLogEvent) {
+    this.getDataDir = getDataDir;
+    this.logEvent = logEvent;
+  }
+
+  /** Loads the store module. Sync entry points need it loaded first. */
+  async ready(): Promise<void> {
+    storeLoading ??= import("./task-store.js").then((loaded) => {
+      storeModule = loaded;
+    });
+    await storeLoading;
+  }
+
+  /** Read-only early check of a request taskId; never creates tasks.sqlite. */
+  assertSpawnTask(
+    request: Pick<SpawnSessionRequest, "project" | "taskId" | "reuseWorkspaceSessionId">,
+  ): void {
+    const { taskId } = request;
+    assertTaskIdShape(taskId, (request.reuseWorkspaceSessionId ?? "").trim() !== "");
+    if (taskId === undefined) return;
+    const store = this.store();
+    const dataDir = resolve(this.getDataDir());
+    const found =
+      store.TaskStore.exists(dataDir) &&
+      runTaskTransaction(store, dataDir, (tx) => tx.get(request.project, taskId)) !== null;
+    if (!found) throw taskNotFoundError(request.project, taskId);
+  }
+
+  /** Binds a spawn's placeholder before its first write; returns the task id. */
+  bindPlaceholder(record: SessionRecord, request: { taskId?: string | undefined }): string {
+    const { project } = record;
+    const workspaceId = workspaceIdOf(record);
+    const joinsDesk = workspaceId !== record.id;
+    assertTaskIdShape(request.taskId, joinsDesk);
+    const store = this.store();
+    const dataDir = resolve(this.getDataDir());
+    const seed = joinsDesk
+      ? existingDeskSeed(dataDir, project, workspaceId)
+      : deriveTaskSeed(seedText(record), workspaceId);
+    const now = new Date().toISOString();
+    const { taskId, created } = runTaskTransaction(
+      store,
+      dataDir,
+      (tx): { taskId: string; created?: Task } => {
+        const requested = request.taskId;
+        if (requested !== undefined) {
+          if (!tx.get(project, requested)) throw taskNotFoundError(project, requested);
+          insertBinding(tx, project, workspaceId, requested, now, true);
+          return { taskId: requested };
+        }
+        if (joinsDesk) {
+          const existing = selectBinding(tx, project, workspaceId);
+          if (existing !== null) return { taskId: existing };
+        }
+        const task = tx.create(
+          project,
+          newTaskInput(effectiveStatusSet(tx, project).initialStatus, seed),
+          now,
+        );
+        insertBinding(tx, project, workspaceId, task.id, now, !joinsDesk);
+        return { taskId: task.id, created: task };
+      },
+    );
+    if (created) logTaskCreated(dataDir, project, created);
+    this.cache.set(this.cacheKey(dataDir, project, workspaceId), taskId);
+    return taskId;
+  }
+
+  /**
+   * Binds every unbound record to its desk's task and rewrites it. Returns an array of the same
+   * length and order: rewritten records are the objects readSession returns after the write.
+   * A store failure leaves that project's records unbound and is logged, never thrown; onFailure
+   * reports it to a caller that must not retry.
+   */
+  bindRecords(
+    records: SessionRecord[],
+    trigger: TaskBindTrigger = "read",
+    onFailure?: (failure: { busy: boolean }) => void,
+  ): SessionRecord[] {
+    if (records.every((record) => record.taskId)) return records;
+    const store = this.store();
+    const dataDir = resolve(this.getDataDir());
+
+    // Phase A: fresh reads and seeds. Errors propagate.
+    const fresh = new Map<string, SessionRecord>();
+    const resolved = new Map<string, string>();
+    const misses = new Map<string, Desk[]>();
+    const seen = new Set<string>();
+    for (const record of records) {
+      if (record.taskId) continue;
+      const current = readSession(dataDir, record.id);
+      if (!current || current.taskId) continue;
+      fresh.set(current.id, current);
+      const workspaceId = workspaceIdOf(current);
+      const key = this.cacheKey(dataDir, current.project, workspaceId);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const cached = this.cache.get(key);
+      if (cached !== undefined) {
+        resolved.set(key, cached);
+        continue;
+      }
+      const desk: Desk = {
+        project: current.project,
+        workspaceId,
+        key,
+        seed: existingDeskSeed(dataDir, current.project, workspaceId),
+      };
+      misses.set(current.project, [...(misses.get(current.project) ?? []), desk]);
+    }
+
+    // Phase B: one store transaction per project; only this call is caught.
+    const created: { project: string; task: Task }[] = [];
+    for (const [project, projectDesks] of misses) {
+      try {
+        const result = this.resolveDesks(store, dataDir, project, projectDesks);
+        for (const [key, taskId] of result.ids) resolved.set(key, taskId);
+        for (const task of result.created) created.push({ project, task });
+        this.failing.delete(dataDir);
+      } catch (error) {
+        this.logFailure(dataDir, trigger, project, projectDesks.length, error);
+        onFailure?.({ busy: isBusy(error) });
+        if (isBusy(error)) break;
+      }
+    }
+
+    // Phase C: post-commit log, cache, record rewrite. Errors propagate.
+    for (const { project, task } of created) logTaskCreated(dataDir, project, task);
+    for (const [key, taskId] of resolved) this.cache.set(key, taskId);
+    return records.map((record) => {
+      const current = fresh.get(record.id);
+      if (!current) return record;
+      const taskId = resolved.get(this.cacheKey(dataDir, current.project, workspaceIdOf(current)));
+      if (taskId === undefined) return record;
+      writeSession(dataDir, { ...current, taskId });
+      return readSession(dataDir, record.id) ?? record;
+    });
+  }
+
+  /** Task id for an agent launch. Never writes the session record; failures give undefined. */
+  async taskIdFor(record: SessionRecord): Promise<string | undefined> {
+    if (record.taskId) return record.taskId;
+    await this.ready();
+    const store = this.store();
+    const dataDir = resolve(this.getDataDir());
+    const workspaceId = workspaceIdOf(record);
+    const key = this.cacheKey(dataDir, record.project, workspaceId);
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+    const desk: Desk = {
+      project: record.project,
+      workspaceId,
+      key,
+      seed: existingDeskSeed(dataDir, record.project, workspaceId),
+    };
+    try {
+      const result = this.resolveDesks(store, dataDir, record.project, [desk]);
+      this.failing.delete(dataDir);
+      for (const task of result.created) logTaskCreated(dataDir, record.project, task);
+      const taskId = result.ids.get(key);
+      if (taskId !== undefined) this.cache.set(key, taskId);
+      return taskId;
+    } catch (error) {
+      this.logFailure(dataDir, "read", record.project, 1, error);
+      return undefined;
+    }
+  }
+
+  /** Binds each desk to its binding row, creating the task and row when absent. One transaction. */
+  private resolveDesks(
+    store: StoreModule,
+    dataDir: string,
+    project: string,
+    desks: Desk[],
+  ): { ids: Map<string, string>; created: Task[] } {
+    const now = new Date().toISOString();
+    return runTaskTransaction(store, dataDir, (tx) => {
+      const ids = new Map<string, string>();
+      const created: Task[] = [];
+      const initialStatus = effectiveStatusSet(tx, project).initialStatus;
+      for (const desk of desks) {
+        const existing = selectBinding(tx, project, desk.workspaceId);
+        if (existing !== null) {
+          ids.set(desk.key, existing);
+          continue;
+        }
+        const task = tx.create(project, newTaskInput(initialStatus, desk.seed), now);
+        insertBinding(tx, project, desk.workspaceId, task.id, now, false);
+        ids.set(desk.key, task.id);
+        created.push(task);
+      }
+      return { ids, created };
+    });
+  }
+
+  /** Read failures log once per streak per data dir; startup failures always log. */
+  private logFailure(
+    dataDir: string,
+    trigger: TaskBindTrigger,
+    project: string,
+    desks: number,
+    error: unknown,
+  ): void {
+    if (trigger === "read") {
+      if (this.failing.has(dataDir)) return;
+      this.failing.add(dataDir);
+    }
+    this.logEvent("session.task.bind_failed", {
+      level: "warn",
+      projectId: project,
+      details: {
+        trigger,
+        projectId: project,
+        workspaceIds: desks,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    });
+  }
+
+  private store(): StoreModule {
+    if (!storeModule) throw new Error("Task store module is not loaded; await ready() first");
+    return storeModule;
+  }
+
+  private cacheKey(dataDir: string, project: string, workspaceId: string): string {
+    return `${dataDir}\0${project}\0${workspaceId}`;
+  }
+}

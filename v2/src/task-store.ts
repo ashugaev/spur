@@ -168,6 +168,17 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
       );
     `);
   },
+  (db) => {
+    db.exec(`
+      CREATE TABLE task_bindings (
+        project_id TEXT NOT NULL,
+        binding_key TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, binding_key)
+      );
+    `);
+  },
 ];
 
 // Node 22 truncates TEXT results at embedded NULs. Read the complete UTF-8 bytes.

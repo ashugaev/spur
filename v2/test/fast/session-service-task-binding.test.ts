@@ -1,0 +1,669 @@
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as hostMemory from "../../src/host-memory.js";
+import { listSessions, sessionFilePath, writeSession } from "../../src/metadata.js";
+import { IdempotencyKeyConflictError, SessionService } from "../../src/session-service.js";
+import { parseSessionSummaryQuery } from "../../src/session-summary.js";
+import * as taskStore from "../../src/task-store.js";
+import { runTaskTransaction, TaskError } from "../../src/tasks.js";
+import type * as MetadataModule from "../../src/metadata.js";
+import type { SessionRecord, SpawnSessionRequest } from "../../src/types.js";
+
+// ESM spies cannot replace this export; the mock passes through unless a test overrides it.
+vi.mock("../../src/metadata.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof MetadataModule>();
+  return { ...actual, listSessions: vi.fn(actual.listSessions) };
+});
+
+const directories: string[] = [];
+const services: SessionService[] = [];
+afterEach(() => {
+  for (const service of services.splice(0)) service.dispose();
+  vi.restoreAllMocks();
+  for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+let clock = Date.parse("2026-01-01T00:00:00.000Z");
+
+function fixture(projects: string[] = ["test"]) {
+  vi.spyOn(hostMemory, "readHostMemory").mockReturnValue({
+    totalBytes: 64_000_000_000,
+    availableBytes: 32_000_000_000,
+    swapTotalBytes: 8_000_000_000,
+    swapFreeBytes: 8_000_000_000,
+  });
+  vi.spyOn(hostMemory, "readCgroupMemorySnapshot").mockReturnValue(null);
+  vi.spyOn(hostMemory, "readCgroupPressure").mockReturnValue(null);
+  const dir = mkdtempSync(join(tmpdir(), "spur-task-binding-"));
+  directories.push(dir);
+  const dataDir = join(dir, "data");
+  const configPath = join(dir, "spur.yaml");
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      dataDir,
+      worktreeDir: join(dir, "worktrees"),
+      projects: Object.fromEntries(projects.map((id) => [id, { path: dir }])),
+    }),
+  );
+  const fresh = (options: { deferBackgroundLoops: boolean } = { deferBackgroundLoops: true }) => {
+    const service = new SessionService(configPath, undefined, options);
+    services.push(service);
+    return service;
+  };
+  const legacy = (
+    id: string,
+    overrides: Partial<SessionRecord> = {},
+    project = "test",
+  ): SessionRecord => {
+    clock += 1000;
+    const at = new Date(clock).toISOString();
+    return {
+      id,
+      project,
+      agent: "claude",
+      prompt: `prompt of ${id}`,
+      branch: "main",
+      worktree: false,
+      worktreePath: dir,
+      tmuxSession: id,
+      launchCommand: "claude",
+      status: "completed",
+      createdAt: at,
+      updatedAt: at,
+      ...overrides,
+    };
+  };
+  const raw = (project: string, id: string) =>
+    JSON.parse(readFileSync(sessionFilePath(dataDir, project, id), "utf8")) as SessionRecord;
+  const tasks = (project = "test") =>
+    taskStore.TaskStore.exists(dataDir)
+      ? runTaskTransaction(taskStore, dataDir, (tx) => tx.list(project, { limit: 1000 }))
+      : [];
+  const seedTasks = (count: number, project = "test") => {
+    mkdirSync(dataDir, { recursive: true });
+    return runTaskTransaction(taskStore, dataDir, (tx) => {
+      for (let n = 0; n < count; n += 1) {
+        tx.create(
+          project,
+          {
+            title: `seed ${n}`,
+            description: "",
+            status: "backlog",
+            priority: "normal",
+            source: { kind: "manual" },
+            links: [],
+            assignedAgent: null,
+            dependsOn: [],
+            paused: false,
+          },
+          new Date().toISOString(),
+        );
+      }
+    });
+  };
+  const holdLock = () => {
+    if (!taskStore.TaskStore.exists(dataDir)) new taskStore.TaskStore(dataDir).close();
+    const lock = new DatabaseSync(join(dataDir, "tasks.sqlite"));
+    lock.exec("PRAGMA busy_timeout = 0");
+    lock.exec("BEGIN IMMEDIATE");
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      lock.exec("ROLLBACK");
+      lock.close();
+    };
+  };
+  const listing = () =>
+    (readdirSync(dataDir, { recursive: true }) as string[])
+      .filter((name) => !name.startsWith("tasks.sqlite"))
+      .sort();
+  return { dir, dataDir, fresh, legacy, raw, tasks, seedTasks, holdLock, listing };
+}
+
+const request: SpawnSessionRequest = {
+  project: "test",
+  prompt: "ship it",
+  overrides: { worktree: false },
+};
+
+function failAfterPlaceholder(service: SessionService): void {
+  vi.spyOn(
+    service as unknown as { prepareSessionTools(): string },
+    "prepareSessionTools",
+  ).mockImplementation(() => {
+    throw new Error("boom");
+  });
+}
+
+function bindEvents(service: SessionService) {
+  return vi.spyOn(
+    service as unknown as { logEvent(event: string, entry: Record<string, unknown>): void },
+    "logEvent",
+  );
+}
+
+function bindFailures(spy: ReturnType<typeof bindEvents>) {
+  return spy.mock.calls.filter(([event]) => event === "session.task.bind_failed");
+}
+
+describe("spawn binding", () => {
+  it("S1 a foreground spawn failing after its placeholder keeps the task on the errored record", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    failAfterPlaceholder(service);
+    await expect(
+      service.spawnFromRequest({ ...request, idempotencyKey: "k" }, "foreground"),
+    ).rejects.toThrow("boom");
+    const [created] = listSessions(f.dataDir);
+    expect(created).toMatchObject({ status: "errored" });
+    expect(f.raw("test", created?.id as string).taskId).toBe("1");
+    expect(f.tasks()[0]?.title).toBe("ship it");
+    await expect(
+      service.spawnFromRequest({ ...request, idempotencyKey: "k" }, "foreground"),
+    ).resolves.toMatchObject({ id: created?.id, replayed: true });
+    expect(f.tasks()).toHaveLength(1);
+  });
+
+  it("S2 a background spawn failing after its placeholder keeps the task on the failed record", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    vi.spyOn(service as unknown as { logUserInput(): void }, "logUserInput").mockImplementation(
+      () => {
+        throw new Error("boom");
+      },
+    );
+    await expect(service.spawnFromRequest(request, "background")).rejects.toThrow("boom");
+    const [created] = listSessions(f.dataDir);
+    expect(created).toMatchObject({ status: "errored" });
+    expect(f.raw("test", created?.id as string).taskId).toBe("1");
+    expect(f.tasks()).toHaveLength(1);
+  });
+
+  it("S2b a busy store rejects a background spawn before any record write and the retry binds once", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    const release = f.holdLock();
+    const before = f.listing();
+    const failure: unknown = await service
+      .spawnFromRequest({ ...request, idempotencyKey: "k" }, "background")
+      .catch((error: unknown) => error);
+    release();
+    expect(failure).toBeInstanceOf(TaskError);
+    expect((failure as TaskError).statusCode).toBe(503);
+    // Pre-placeholder spawn state (counters, preflight batch, log dir) may exist; no record,
+    // ledger or workspace state may.
+    expect(f.listing().filter((name) => /^sessions\/test\/|^workspaces|todo/.test(name))).toEqual(
+      before.filter((name) => /^sessions\/test\/|^workspaces|todo/.test(name)),
+    );
+    expect(listSessions(f.dataDir)).toHaveLength(0);
+
+    vi.spyOn(service as unknown as { logUserInput(): void }, "logUserInput").mockImplementation(
+      () => {
+        throw new Error("boom");
+      },
+    );
+    await expect(
+      service.spawnFromRequest({ ...request, idempotencyKey: "k" }, "background"),
+    ).rejects.toThrow("boom");
+    expect(listSessions(f.dataDir)).toHaveLength(1);
+    expect(f.tasks()).toHaveLength(1);
+  });
+
+  it("S2e a busy store on a background spawn revokes the managed authorization and frees the preflight batch", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    const internals = service as unknown as {
+      prepareSessionAuthorization(): Promise<unknown>;
+      revokeManagedAuthorization(sessionId: string, registration: unknown): Promise<void>;
+    };
+    vi.spyOn(internals, "prepareSessionAuthorization").mockResolvedValueOnce({
+      endpoint: "http://127.0.0.1:1",
+      token: "t",
+    });
+    const revoke = vi.spyOn(internals, "revokeManagedAuthorization").mockResolvedValue();
+    const { preflightBatchId } = await service.createPreflightBatch("test");
+    const release = f.holdLock();
+    const failure: unknown = await service
+      .spawnFromRequest({ ...request, preflightBatchId }, "background")
+      .catch((error: unknown) => error);
+    release();
+    expect(failure).toBeInstanceOf(TaskError);
+    expect(revoke).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(service as unknown as { logUserInput(): void }, "logUserInput").mockImplementation(
+      () => {
+        throw new Error("boom");
+      },
+    );
+    await expect(
+      service.spawnFromRequest({ ...request, preflightBatchId }, "background"),
+    ).rejects.toThrow("boom");
+  });
+
+  it("S2f a busy store on a foreground spawn frees the preflight batch for a retry", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    const { preflightBatchId } = await service.createPreflightBatch("test");
+    const release = f.holdLock();
+    const failure: unknown = await service
+      .spawnFromRequest({ ...request, preflightBatchId }, "foreground")
+      .catch((error: unknown) => error);
+    release();
+    expect(failure).toBeInstanceOf(TaskError);
+
+    failAfterPlaceholder(service);
+    await expect(
+      service.spawnFromRequest({ ...request, preflightBatchId }, "foreground"),
+    ).rejects.toThrow("boom");
+  });
+
+  it("S2c a backlog take conflict binds nothing", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    await expect(
+      service.spawnFromRequest(
+        { ...request, backlogUrl: "https://example.com/backlog/1" },
+        "background",
+      ),
+    ).rejects.toThrow();
+    expect(f.tasks()).toHaveLength(0);
+    expect(listSessions(f.dataDir)).toHaveLength(0);
+  });
+
+  it("S2d an invalid startup attachment binds nothing, foreground and background", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    for (const delivery of ["foreground", "background"] as const) {
+      await expect(
+        service.spawnFromRequest(
+          { ...request, attachments: [{ name: "a.txt", data: "not base64!" }] },
+          delivery,
+        ),
+      ).rejects.toThrow("Attachment data must be non-empty valid base64");
+    }
+    expect(f.tasks()).toHaveLength(0);
+    expect(listSessions(f.dataDir)).toHaveLength(0);
+  });
+
+  it("S3 a desk sibling joins the bound task; a legacy desk gets one task seeded from its anchor", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    failAfterPlaceholder(service);
+    writeSession(f.dataDir, f.legacy("test-aaaa", { originalTaskPrompt: "anchor task" }));
+    await expect(
+      service.spawn({ ...request, prompt: "sibling prompt", reuseWorkspaceSessionId: "test-aaaa" }),
+    ).rejects.toThrow("boom");
+    expect(f.tasks()).toHaveLength(1);
+    expect(f.tasks()[0]?.title).toBe("anchor task");
+    const sibling = listSessions(f.dataDir).find((record) => record.id !== "test-aaaa");
+    expect(sibling?.taskId).toBe("1");
+    expect((await service.get("test-aaaa")).taskId).toBe("1");
+
+    await expect(
+      service.spawn({ ...request, reuseWorkspaceSessionId: "test-aaaa" }),
+    ).rejects.toThrow("boom");
+    expect(f.tasks()).toHaveLength(1);
+    expect(
+      listSessions(f.dataDir)
+        .filter((record) => record.id !== "test-aaaa")
+        .map((record) => record.taskId),
+    ).toEqual(["1", "1"]);
+  });
+
+  it("S4 an unknown taskId is a 404 and taskId with reuse a 400, before any record", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    failAfterPlaceholder(service);
+    for (const delivery of ["foreground", "background"] as const) {
+      const unknown: unknown = await service
+        .spawnFromRequest({ ...request, taskId: "999" }, delivery)
+        .catch((error: unknown) => error);
+      expect(unknown).toBeInstanceOf(TaskError);
+      expect((unknown as TaskError).statusCode).toBe(404);
+      expect((unknown as TaskError).payload).toMatchObject({
+        code: "task_not_found",
+        project: "test",
+        taskId: "999",
+      });
+      const invalid: unknown = await service
+        .spawnFromRequest({ ...request, taskId: 5 as unknown as string }, delivery)
+        .catch((error: unknown) => error);
+      expect((invalid as TaskError).statusCode).toBe(400);
+      const combined: unknown = await service
+        .spawnFromRequest(
+          { ...request, taskId: "1", reuseWorkspaceSessionId: "test-aaaa" },
+          delivery,
+        )
+        .catch((error: unknown) => error);
+      expect((combined as TaskError).statusCode).toBe(400);
+    }
+    expect(listSessions(f.dataDir)).toHaveLength(0);
+    expect(f.tasks()).toHaveLength(0);
+  });
+
+  it("S4b a spawn naming an existing task joins it without changing the task", async () => {
+    const f = fixture();
+    f.seedTasks(1);
+    const before = f.tasks()[0];
+    const service = f.fresh();
+    failAfterPlaceholder(service);
+    await expect(service.spawn({ ...request, taskId: "1" })).rejects.toThrow("boom");
+    expect(listSessions(f.dataDir)[0]?.taskId).toBe("1");
+    expect(f.tasks()).toEqual([before]);
+  });
+
+  it("S5 respawn carries the source task, also for a legacy source", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    const { resolveRespawnRequest } = await import("../../src/session-service.js");
+    expect(resolveRespawnRequest({ ...f.legacy("test-aaaa"), taskId: "4" }).taskId).toBe("4");
+    expect(resolveRespawnRequest(f.legacy("test-aaaa")).taskId).toBeUndefined();
+
+    writeSession(f.dataDir, f.legacy("test-bbbb", { status: "errored", error: "x" }));
+    const spawn = vi.spyOn(service, "spawn").mockRejectedValue(new Error("stop"));
+    await expect(service.respawn("test-bbbb")).rejects.toThrow("stop");
+    expect(spawn.mock.calls[0]?.[0].taskId).toBe("1");
+    expect(f.tasks()).toHaveLength(1);
+    expect(f.raw("test", "test-bbbb").taskId).toBeUndefined();
+  });
+
+  it("S7 a replay with a different taskId is an idempotency conflict", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    failAfterPlaceholder(service);
+    await expect(
+      service.spawnFromRequest({ ...request, idempotencyKey: "k" }, "foreground"),
+    ).rejects.toThrow("boom");
+    await expect(
+      service.spawnFromRequest({ ...request, idempotencyKey: "k", taskId: "1" }, "foreground"),
+    ).rejects.toBeInstanceOf(IdempotencyKeyConflictError);
+  });
+});
+
+describe("read backfill", () => {
+  it("S6 get() binds one desk; list() binds nothing and shows taskId once bound", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    writeSession(f.dataDir, f.legacy("test-aaaa"));
+    writeSession(f.dataDir, f.legacy("test-bbbb", { workspaceId: "test-aaaa" }));
+    writeSession(f.dataDir, f.legacy("test-cccc"));
+    const unbound = await service.list({ includeCompleted: true });
+    expect(unbound).toHaveLength(3);
+    expect(unbound.map((row) => row.taskId)).toEqual([undefined, undefined, undefined]);
+    await service.list({ includeCompleted: true, view: "dashboard" });
+    expect(f.tasks()).toHaveLength(0);
+    expect((await service.get("test-bbbb")).taskId).toBe("1");
+    expect(f.tasks()).toHaveLength(1);
+    const listed = await service.list({ includeCompleted: true });
+    expect(listed.map((row) => [row.id, row.taskId])).toEqual(
+      expect.arrayContaining([
+        ["test-aaaa", undefined],
+        ["test-bbbb", "1"],
+        ["test-cccc", undefined],
+      ]),
+    );
+    expect(f.raw("test", "test-cccc").taskId).toBeUndefined();
+  });
+
+  it("S8 listSummary binds nothing and adds no taskId to the rows", async () => {
+    const f = fixture();
+    const service = f.fresh();
+    writeSession(f.dataDir, f.legacy("test-aaaa"));
+    const page = await service.listSummary(
+      parseSessionSummaryQuery(new URLSearchParams({ scope: "all" })),
+      [],
+      new AbortController().signal,
+    );
+    expect(page.sessions).toHaveLength(1);
+    expect(f.raw("test", "test-aaaa").taskId).toBeUndefined();
+    expect(JSON.stringify(page)).not.toContain("taskId");
+    expect(f.tasks()).toHaveLength(0);
+  });
+});
+
+describe("startup sweep", () => {
+  function legacyDesks(f: ReturnType<typeof fixture>, count: number, project = "test") {
+    for (let n = 0; n < count; n += 1) {
+      writeSession(f.dataDir, f.legacy(`${project}-${String(n).padStart(4, "0")}`, {}, project));
+    }
+  }
+  const bindSpy = (service: SessionService) =>
+    vi.spyOn(
+      (
+        service as unknown as {
+          taskBinder: { bindRecords(...args: unknown[]): unknown };
+        }
+      ).taskBinder,
+      "bindRecords",
+    );
+
+  it("K0 neither the constructor nor startBackgroundLoops starts a sweep", async () => {
+    const f = fixture();
+    legacyDesks(f, 3);
+    const service = f.fresh({ deferBackgroundLoops: false });
+    service.startBackgroundLoops();
+    await service.settleBackgroundSpawns();
+    expect(f.tasks()).toHaveLength(0);
+    expect(f.raw("test", "test-0000").taskId).toBeUndefined();
+  });
+
+  it("K1 binds in batches of 50 desks per project", async () => {
+    const f = fixture(["test", "x"]);
+    legacyDesks(f, 120);
+    legacyDesks(f, 3, "x");
+    const service = f.fresh();
+    const spy = bindSpy(service);
+    service.startTaskBindingSweep();
+    await service.settleBackgroundSpawns();
+    expect(f.tasks()).toHaveLength(120);
+    expect(f.tasks("x")).toHaveLength(3);
+    expect(listSessions(f.dataDir).every((record) => record.taskId)).toBe(true);
+    expect(
+      spy.mock.calls.map((call) => (call[0] as unknown[]).length).sort((a, b) => a - b),
+    ).toEqual([3, 20, 50, 50]);
+    expect(spy.mock.calls.every((call) => call[1] === "startup")).toBe(true);
+  });
+
+  it("K5 the start is not blocked: nothing is written before the call returns", async () => {
+    const f = fixture();
+    legacyDesks(f, 120);
+    const service = f.fresh();
+    service.startTaskBindingSweep();
+    expect(f.tasks()).toHaveLength(0);
+    await service.settleBackgroundSpawns();
+    expect(f.tasks()).toHaveLength(120);
+  });
+
+  it("K2 a dispose after the first chunk stops the run; a new service finishes without duplicates", async () => {
+    const f = fixture();
+    legacyDesks(f, 120);
+    const first = f.fresh();
+    const spy = bindSpy(first);
+    const original = spy.getMockImplementation();
+    spy.mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const result = (original ?? Reflect.get(Object.getPrototypeOf(this), "bindRecords")).apply(
+        this,
+        args,
+      );
+      first.dispose();
+      return result;
+    });
+    first.startTaskBindingSweep();
+    await first.settleBackgroundSpawns();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(listSessions(f.dataDir).filter((record) => record.taskId)).toHaveLength(50);
+
+    const second = f.fresh();
+    second.startTaskBindingSweep();
+    await second.settleBackgroundSpawns();
+    expect(f.tasks()).toHaveLength(120);
+    expect(listSessions(f.dataDir).every((record) => record.taskId)).toBe(true);
+
+    for (const record of listSessions(f.dataDir)) {
+      const { taskId: _dropped, ...rest } = record;
+      writeSession(f.dataDir, rest);
+    }
+    const third = f.fresh();
+    third.startTaskBindingSweep();
+    await third.settleBackgroundSpawns();
+    expect(f.tasks()).toHaveLength(120);
+  });
+
+  it("K3 reads and a reuse spawn between chunks create one task per desk", async () => {
+    const f = fixture();
+    legacyDesks(f, 120);
+    writeSession(f.dataDir, f.legacy("test-sib0", { workspaceId: "test-0100" }));
+    const service = f.fresh();
+    failAfterPlaceholder(service);
+    const spy = bindSpy(service);
+    const original = spy.getMockImplementation();
+    let injected = false;
+    spy.mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const result = (original ?? Reflect.get(Object.getPrototypeOf(this), "bindRecords")).apply(
+        this,
+        args,
+      );
+      if (!injected) {
+        injected = true;
+        void service.get("test-sib0");
+        void service.spawn({ ...request, reuseWorkspaceSessionId: "test-0110" }).catch(() => {});
+      }
+      return result;
+    });
+    service.startTaskBindingSweep();
+    await service.settleBackgroundSpawns();
+    await vi.waitFor(() =>
+      expect(listSessions(f.dataDir).every((record) => record.taskId)).toBe(true),
+    );
+    const taskIds = new Map<string, Set<string>>();
+    for (const record of listSessions(f.dataDir)) {
+      const desk = record.workspaceId ?? record.id;
+      taskIds.set(desk, (taskIds.get(desk) ?? new Set()).add(record.taskId as string));
+    }
+    expect([...taskIds.values()].every((ids) => ids.size === 1)).toBe(true);
+    expect(f.tasks()).toHaveLength(120);
+  });
+
+  it("K4 a busy store logs one startup failure and ends the run; the next start binds", async () => {
+    const f = fixture();
+    legacyDesks(f, 120);
+    const service = f.fresh();
+    const events = bindEvents(service);
+    const spy = bindSpy(service);
+    const release = f.holdLock();
+    service.startTaskBindingSweep();
+    await service.settleBackgroundSpawns();
+    expect(bindFailures(events)).toHaveLength(1);
+    expect(bindFailures(events)[0]?.[1]).toMatchObject({ details: { trigger: "startup" } });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(listSessions(f.dataDir).some((record) => record.taskId)).toBe(false);
+    release();
+
+    const next = f.fresh();
+    const nextEvents = bindEvents(next);
+    next.startTaskBindingSweep();
+    await next.settleBackgroundSpawns();
+    expect(listSessions(f.dataDir).every((record) => record.taskId)).toBe(true);
+    expect(bindFailures(nextEvents)).toHaveLength(0);
+  });
+
+  it("K4b a failing project logs once per start and does not block the others", async () => {
+    const f = fixture(["test", "x"]);
+    legacyDesks(f, 3, "x");
+    legacyDesks(f, 3);
+    f.seedTasks(0);
+    runTaskTransaction(taskStore, f.dataDir, (tx) =>
+      tx.db
+        .prepare(
+          "INSERT INTO tasks (project_id, id, revision, title) VALUES ('x', '999999999999999', 1, 'top')",
+        )
+        .run(),
+    );
+    for (let start = 0; start < 2; start += 1) {
+      const service = f.fresh();
+      const events = bindEvents(service);
+      service.startTaskBindingSweep();
+      await service.settleBackgroundSpawns();
+      expect(bindFailures(events)).toHaveLength(1);
+      expect(bindFailures(events)[0]?.[1]).toMatchObject({ projectId: "x" });
+    }
+    expect(listSessions(f.dataDir, ["test"]).every((record) => record.taskId)).toBe(true);
+    expect(listSessions(f.dataDir, ["x"]).some((record) => record.taskId)).toBe(false);
+  });
+
+  it("K8 an unexpected sweep rejection is logged once and the run settles", async () => {
+    const f = fixture();
+    legacyDesks(f, 2);
+    const service = f.fresh();
+    const events = bindEvents(service);
+    vi.mocked(listSessions).mockImplementationOnce(() => {
+      throw new Error("list exploded");
+    });
+    service.startTaskBindingSweep();
+    await service.settleBackgroundSpawns();
+    expect(bindFailures(events)).toHaveLength(1);
+    expect(bindFailures(events)[0]?.[1]).toMatchObject({
+      details: { trigger: "startup", error: "list exploded" },
+    });
+  });
+
+  it("K6 the sweep takes no admission reservation", async () => {
+    const f = fixture();
+    legacyDesks(f, 60);
+    const service = f.fresh();
+    const reserve = vi.spyOn(
+      service as unknown as { tryReserveSpawnAdmission(): unknown },
+      "tryReserveSpawnAdmission",
+    );
+    service.startTaskBindingSweep();
+    await service.settleBackgroundSpawns();
+    expect(reserve).not.toHaveBeenCalled();
+  });
+
+  it("K7 a dataDir rebind stops the run: nothing is written to the old directory after chunk 1", async () => {
+    const f = fixture();
+    legacyDesks(f, 120);
+    const service = f.fresh();
+    const spy = bindSpy(service);
+    const original = spy.getMockImplementation();
+    spy.mockImplementation(function (this: unknown, ...args: unknown[]) {
+      const result = (original ?? Reflect.get(Object.getPrototypeOf(this), "bindRecords")).apply(
+        this,
+        args,
+      );
+      const config = (service as unknown as { config: { dataDir: string } }).config;
+      (service as unknown as { config: unknown }).config = {
+        ...config,
+        dataDir: join(f.dir, "other-data"),
+      };
+      return result;
+    });
+    service.startTaskBindingSweep();
+    await service.settleBackgroundSpawns();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(listSessions(f.dataDir).filter((record) => record.taskId)).toHaveLength(50);
+  });
+});
+
+describe("session env", () => {
+  it("S9 SPUR_TASK is always set, the bound id or empty, and agent env cannot override it", async () => {
+    const { _sessionEnvBaseForTests } = await import("../../src/session-service.js");
+    const args = {
+      agent: "claude" as const,
+      projectId: "test",
+      sessionId: "test-aaaa",
+      artifactsSessionId: "test-aaaa",
+      dataDir: join(tmpdir(), "spur-task-env-unused"),
+      repoPath: "/tmp/repo",
+      symlinks: [],
+      extraEnv: { SPUR_TASK: "9" },
+    };
+    expect(_sessionEnvBaseForTests({ ...args, taskId: "7" })["SPUR_TASK"]).toBe("7");
+    expect(_sessionEnvBaseForTests(args)["SPUR_TASK"]).toBe("");
+  });
+});

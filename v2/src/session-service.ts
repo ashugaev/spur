@@ -506,6 +506,7 @@ import {
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
 import { sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { SessionTaskBinder, TASK_BACKFILL_BATCH_DESKS } from "./session-tasks.js";
 import {
   createArtifactRetentionDeps,
   executeArtifactRetention,
@@ -3544,6 +3545,7 @@ interface SessionEnvBaseArgs {
   symlinks: string[];
   closeoutOwner?: boolean;
   agentLaunchId?: string;
+  taskId?: string;
   extraEnv?: Record<string, string>;
 }
 
@@ -3599,6 +3601,7 @@ function sessionEnvBase(args: SessionEnvBaseArgs): Record<string, string> {
     ...env,
     ...(args.extraEnv ?? {}),
     SPUR_AGENT_LAUNCH_ID: args.agentLaunchId ?? "",
+    SPUR_TASK: args.taskId ?? "",
   };
 }
 
@@ -4275,6 +4278,7 @@ export function resolveRespawnRequest(
       ? { claudeAccountId: session.claudeAccountId }
       : {}),
     ...(authAccountId !== undefined ? { authAccountId } : {}),
+    ...(session.taskId ? { taskId: session.taskId } : {}),
     ...(session.mode !== undefined ? { mode: session.mode } : {}),
     ...(session.planMode !== undefined && { planMode: session.planMode }),
     ...(session.restrictWrites !== undefined && { restrictWrites: session.restrictWrites }),
@@ -4951,6 +4955,10 @@ export class SessionService {
     string,
     { request: SpawnSessionRequest; result: Promise<SessionView> }
   >();
+  private readonly taskBinder = new SessionTaskBinder(
+    () => this.config.dataDir,
+    (event, entry) => this.logEvent(event, entry),
+  );
   private readonly backgroundSpawnRuns = new Set<Promise<void>>();
   private readonly durableSpawnRuns = new Set<string>();
   private readonly durableSpawnIds = new Set<string>();
@@ -5309,6 +5317,61 @@ export class SessionService {
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
+  }
+
+  /**
+   * Binds a task to every session desk written before task binding existed. Started only by the
+   * daemon server after startBackgroundLoops; never delays daemon start.
+   */
+  startTaskBindingSweep(): void {
+    void this.trackBackgroundLoop(
+      this.sweepTaskBindings().catch((error: unknown) => {
+        this.logEvent("session.task.bind_failed", {
+          level: "warn",
+          details: {
+            trigger: "startup",
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }),
+    );
+  }
+
+  // One pass, no retry: a failed project is skipped for the rest of the run (one event), a busy
+  // store ends it. Unbound desks stay for the read path and the next daemon start.
+  private async sweepTaskBindings(): Promise<void> {
+    await this.taskBinder.ready();
+    await yieldToEventLoop();
+    const dataDir = resolvePath(this.config.dataDir);
+    const desksByProject = new Map<string, Map<string, SessionRecord[]>>();
+    for (const record of listSessions(dataDir)) {
+      if (record.taskId) continue;
+      const desks = desksByProject.get(record.project) ?? new Map<string, SessionRecord[]>();
+      const workspaceId = workspaceIdOf(record);
+      desks.set(workspaceId, [...(desks.get(workspaceId) ?? []), record]);
+      desksByProject.set(record.project, desks);
+    }
+    for (const desks of desksByProject.values()) {
+      const deskRecords = [...desks.values()];
+      const outcome = { failed: false, busy: false };
+      for (
+        let start = 0;
+        start < deskRecords.length && !outcome.failed;
+        start += TASK_BACKFILL_BATCH_DESKS
+      ) {
+        if (this.admissionStopped || resolvePath(this.config.dataDir) !== dataDir) return;
+        this.taskBinder.bindRecords(
+          deskRecords.slice(start, start + TASK_BACKFILL_BATCH_DESKS).flat(),
+          "startup",
+          ({ busy }) => {
+            outcome.failed = true;
+            outcome.busy = busy;
+          },
+        );
+        if (outcome.busy) return;
+        await yieldToEventLoop();
+      }
+    }
   }
 
   /**
@@ -12808,6 +12871,16 @@ export class SessionService {
     );
   }
 
+  /** Same resolution as spawn: configured, Shepherd, page and bootstrap projects; task routes share it. */
+  hasProject(projectId: string): boolean {
+    try {
+      this.getProject(projectId);
+      return true;
+    } catch {
+      return this.isUnconfiguredProjectId(projectId);
+    }
+  }
+
   private getProject(projectId: string): ProjectConfig {
     if (projectId === SHEPHERD_PROJECT_ID) {
       return buildShepherdProject(this.config.dataDir);
@@ -12820,7 +12893,9 @@ export class SessionService {
         throw new SessionResourceNotFoundError(`Unknown project: ${projectId}`);
       }
     }
-    const project = this.config.projects[projectId];
+    const project = Object.hasOwn(this.config.projects, projectId)
+      ? this.config.projects[projectId]
+      : undefined;
     if (!project) {
       throw new SessionResourceNotFoundError(`Unknown project: ${projectId}`);
     }
@@ -14132,6 +14207,7 @@ export class SessionService {
       repoPath: args.project.path,
       symlinks: args.project.symlinks,
       closeoutOwner: reservedSession.closeoutOwner === true,
+      ...(reservedSession.taskId ? { taskId: reservedSession.taskId } : {}),
       ...(agentConfig.env ? { extraEnv: agentConfig.env } : {}),
     });
 
@@ -15524,10 +15600,12 @@ export class SessionService {
   }
 
   async get(sessionId: string): Promise<SessionView> {
-    const session = readSession(this.config.dataDir, sessionId);
-    if (!session) {
+    await this.taskBinder.ready();
+    const found = readSession(this.config.dataDir, sessionId);
+    if (!found) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    const [session = found] = this.taskBinder.bindRecords([found]);
     return this.enrich(session);
   }
 
@@ -17305,7 +17383,7 @@ export class SessionService {
     let resolvedBranch: ResolvedSpawnBranch | undefined;
     let createdAt: string | undefined;
     let closeoutTakenFrom: string[] | null = null;
-    const placeholderState = { written: false };
+    const placeholderState: { written: boolean; taskId?: string | undefined } = { written: false };
     let prAlertReservation: string | undefined;
     let prAlertLaunchStarted = false;
     let prAlertBirthConfirmed = false;
@@ -17338,6 +17416,8 @@ export class SessionService {
     try {
       ({ project, prompt, steps, mode, planMode, restrictWrites, allowedTriggers, selfDestruct } =
         this.resolveSpawnTarget(request, options?.modeResolution ?? "strict"));
+      await this.taskBinder.ready();
+      this.taskBinder.assertSpawnTask(request);
       prAlertReservation = this.reservePrAlertOwner(request, options?.prAlertOwnerTransfer);
       await this.warnIfHostDiskLow();
       if (
@@ -17592,7 +17672,12 @@ export class SessionService {
         !restrictWrites && worktree && options?.closeoutOwnerTransfer === undefined,
         (takenFrom) => {
           placeholderState.written = true;
+          placeholderState.taskId = placeholder.taskId;
           closeoutTakenFrom = takenFrom;
+        },
+        request.taskId,
+        () => {
+          this.decodeAttachments(request.attachments);
         },
       );
       ensureTodoLedger(this.config.dataDir, placeholder);
@@ -17815,6 +17900,7 @@ export class SessionService {
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
+        ...(runningRecord.taskId ? { taskId: runningRecord.taskId } : {}),
         extraEnv: {
           ...sessionAgentConfig.env,
           ...(await managedAuthLaunch(authRegistration, sessionToolDir)).env,
@@ -18041,6 +18127,15 @@ export class SessionService {
           // Preserve the registration when cleanup cannot confirm ownership or revoke it.
         }
       }
+      if (preflightBatchId && sessionId && !placeholderState.written) {
+        try {
+          if (readSession(this.config.dataDir, sessionId) === null) {
+            await this.preflightUsageStore.release(preflightBatchId, request.project, sessionId);
+          }
+        } catch {
+          // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
+        }
+      }
       // Handoff copies must not outlive a failed successor: the source keeps the open items.
       const inheritedItems = options?.inheritedTodo;
       const failedLifecycleIds = (failedId: string): string[] =>
@@ -18176,6 +18271,7 @@ export class SessionService {
               ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
               : {}),
             workspaceId: failedSpawnSession.workspaceId,
+            ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
             agent,
             prompt,
             branch: resolvedBranch?.branch ?? sessionId,
@@ -18585,9 +18681,17 @@ export class SessionService {
     reuseCtx: { workspaceId: string } | null,
     takeAllowed: boolean,
     onWritten: (takenFrom: string[] | null) => void,
+    requestTaskId: string | undefined,
+    validate?: () => void,
     prepare?: () => void,
   ): Promise<void> {
     const launchRecord = record;
+    // Binds before any other write of this spawn: validate (reads only), bind, then prepare.
+    const begin = (): void => {
+      validate?.();
+      record.taskId = this.taskBinder.bindPlaceholder(record, { taskId: requestTaskId });
+      prepare?.();
+    };
     const writePlaceholder = (): void => {
       this.applyCloseoutTake(record, reuseCtx, takeAllowed, (takenFrom) => {
         if (record.closeoutOwner !== undefined) launchRecord.closeoutOwner = record.closeoutOwner;
@@ -18596,12 +18700,12 @@ export class SessionService {
       });
     };
     if (!alertsRequested && !record.prAlertTransfer) {
-      prepare?.();
+      begin();
       writePlaceholder();
       return;
     }
     await this.withSessionLifecycleLocks(this.lifecycleIdsFor(record), async () => {
-      prepare?.();
+      begin();
       record = normalizeSessionPrBinding(record);
       const workspaceId = workspaceIdOf(record);
       const owner = readPrAlertOwnership(this.config.dataDir, workspaceId);
@@ -18939,7 +19043,11 @@ export class SessionService {
     let agent: SessionRecord["agent"] | undefined;
     let worktree = false;
     let createdAt: string | undefined;
-    const placeholderState: { written: boolean; closeoutTakenFrom: string[] | null } = {
+    const placeholderState: {
+      written: boolean;
+      closeoutTakenFrom: string[] | null;
+      taskId?: string | undefined;
+    } = {
       written: false,
       closeoutTakenFrom: null,
     };
@@ -18965,6 +19073,8 @@ export class SessionService {
     try {
       ({ project, prompt, steps, mode, planMode, restrictWrites, allowedTriggers, selfDestruct } =
         this.resolveSpawnTarget(request, options.modeResolution ?? "strict"));
+      await this.taskBinder.ready();
+      this.taskBinder.assertSpawnTask(request);
       prAlertReservation = this.reservePrAlertOwner(request, options.prAlertOwnerTransfer);
       if (
         request.branch !== undefined &&
@@ -19101,10 +19211,13 @@ export class SessionService {
         !restrictWrites && worktree,
         (takenFrom) => {
           placeholderState.written = true;
+          placeholderState.taskId = placeholder.taskId;
           placeholderState.closeoutTakenFrom = takenFrom;
         },
+        request.taskId,
         () => {
           if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
+          this.decodeAttachments(request.attachments);
           const { backlogUrl } = request;
           if (backlogUrl !== undefined) {
             const trackerUrl = URL.parse(backlogUrl)?.href;
@@ -19118,6 +19231,8 @@ export class SessionService {
             )
               throw new BacklogTakeConflictError();
           }
+        },
+        () => {
           startupAttachments = this.storeAttachments(
             workspaceIdOf(placeholder),
             request.attachments,
@@ -19239,12 +19354,7 @@ export class SessionService {
           // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
         }
       }
-      if (
-        request.backlogUrl !== undefined &&
-        authRegistration &&
-        sessionId &&
-        !placeholderState.written
-      ) {
+      if (authRegistration && sessionId && !placeholderState.written) {
         try {
           if (readSession(this.config.dataDir, sessionId) === null)
             await this.revokeManagedAuthorization(sessionId, authRegistration);
@@ -19281,6 +19391,7 @@ export class SessionService {
             ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
             : {}),
           workspaceId: erroredWorkspaceId,
+          ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
           branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
@@ -19688,6 +19799,8 @@ export class SessionService {
         ...(pipeline ? { pipeline } : {}),
       };
 
+      // A placeholder queued before task binding existed carries no task id.
+      const taskId = await this.taskBinder.taskIdFor(runningRecord);
       const sessionEnv = buildSessionEnv({
         agent,
         projectId: request.project,
@@ -19699,6 +19812,7 @@ export class SessionService {
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
+        ...(taskId ? { taskId } : {}),
         ...(sessionAgentConfig.env || managedLaunch.env
           ? { extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env } }
           : {}),
@@ -24151,19 +24265,17 @@ export class SessionService {
     };
   }
 
-  private storeAttachments(
-    sessionId: string,
+  // Pure input check: spawn runs it before binding a task, storeAttachments reuses it.
+  private decodeAttachments(
     attachments: SendMessageAttachment[] | undefined,
-    defer?: (persist: PersistStagedAttachments) => void,
-  ): StoredImageAttachment[] {
+  ): Array<{ name: string; buf: Buffer }> {
     if (!attachments || attachments.length === 0) {
       return [];
     }
     if (attachments.length > MAX_ATTACHMENTS) {
       throw new Error(`Too many attachments (max ${MAX_ATTACHMENTS})`);
     }
-
-    const decoded = attachments.map((att) => {
+    return attachments.map((att) => {
       if (typeof att.name !== "string" || !NAME_RE.test(att.name)) {
         throw new Error(`Invalid attachment name: ${String(att.name)}`);
       }
@@ -24179,6 +24291,18 @@ export class SessionService {
       }
       return { name: att.name, buf };
     });
+  }
+
+  private storeAttachments(
+    sessionId: string,
+    attachments: SendMessageAttachment[] | undefined,
+    defer?: (persist: PersistStagedAttachments) => void,
+  ): StoredImageAttachment[] {
+    if (!attachments || attachments.length === 0) {
+      return [];
+    }
+
+    const decoded = this.decodeAttachments(attachments);
     const attachDir = sessionArtifactsDir(this.config.dataDir, sessionId);
     const planned = new Set<string>();
     const files = decoded.map(({ name, buf }, index) => {
@@ -26061,6 +26185,7 @@ export class SessionService {
         repoPath: project.path,
         symlinks: project.symlinks,
         closeoutOwner: owner.closeoutOwner === true,
+        ...(owner.taskId ? { taskId: owner.taskId } : {}),
         ...(agentEnv ? { extraEnv: agentEnv } : {}),
       }),
       SPUR_PROJECT_CONFIG_PATH: this.resolveConfiguredProjectConfigPath(owner.project) ?? "",
@@ -28457,6 +28582,7 @@ export class SessionService {
         agentSessionId: sessionWithAgentId.agentSessionId ?? null,
       },
     });
+    const taskId = await this.taskBinder.taskIdFor(session);
     const buildLaunchEnv = (agentLaunchId: string): Record<string, string> =>
       buildSessionEnv({
         agent: session.agent,
@@ -28469,6 +28595,7 @@ export class SessionService {
         symlinks: this.getProject(session.project).symlinks,
         closeoutOwner: session.closeoutOwner === true,
         agentLaunchId,
+        ...(taskId ? { taskId } : {}),
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
     let agentLaunchId = newAgentLaunchId();
@@ -29485,6 +29612,7 @@ export class SessionService {
         restoreClaudeRegistration = resumePlan.claudeRegistration;
       }
       restoredLaunchCommand = restoreLaunchCommand;
+      const taskId = await this.taskBinder.taskIdFor(current);
       operation?.assertActive();
       const restoreProject = this.config.projects[current.project];
       const restoreSidecarNames = manualSidecarNames(
@@ -29502,6 +29630,7 @@ export class SessionService {
         symlinks: this.getProject(current.project).symlinks,
         closeoutOwner: current.closeoutOwner === true,
         agentLaunchId: restoreAgentLaunchId,
+        ...(taskId ? { taskId } : {}),
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
 
@@ -30731,7 +30860,12 @@ export class SessionService {
     if (prAlertOwnerTransfer?.kind === "owner")
       assertPrAlertRoutes(this.getProject(session.project), session.allowedTriggers);
     const bootstrap = this.isUnconfiguredProjectId(session.project);
-    const respawnRequest = resolveRespawnRequest(session, {
+    // The successor keeps the source's task, also when the source predates task binding.
+    const respawnTaskId = await this.taskBinder.taskIdFor(session);
+    const respawnSource: SessionRecord = respawnTaskId
+      ? { ...session, taskId: respawnTaskId }
+      : session;
+    const respawnRequest = resolveRespawnRequest(respawnSource, {
       ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
       ...(bootstrap ? { bootstrap: true } : {}),
       ...(request.agent ? { agent: parseAgentName(request.agent) } : {}),
@@ -30792,7 +30926,7 @@ export class SessionService {
     // already succeeded — so admission never counts the source twice.
     const spawned = await this.spawn(
       {
-        ...resolveRespawnRequest(session, {
+        ...resolveRespawnRequest(respawnSource, {
           ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
           ...(bootstrap ? { bootstrap: true } : {}),
           ...(!bootstrap && request.prompt !== undefined ? { prompt: request.prompt } : {}),

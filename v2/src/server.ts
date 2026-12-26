@@ -1048,7 +1048,7 @@ export async function startServer(
     readSession: (sessionId) => readSession(service.config.dataDir, sessionId),
   });
   const tasks = new TaskService({
-    getConfig: () => service.config,
+    hasProject: (project) => service.hasProject(project),
     getDataDir: () => service.config.dataDir,
   });
   const sseHub = new SseHub();
@@ -1093,6 +1093,7 @@ export async function startServer(
   applyLogConfigs(service.config);
   await service.recoverManagedAuthorization();
   service.startBackgroundLoops();
+  service.startTaskBindingSweep();
   const bus = new EventBus();
   let triggers: TriggerGroupController | null = null;
   let sources: Awaited<ReturnType<typeof startConfiguredSources>> | null = null;

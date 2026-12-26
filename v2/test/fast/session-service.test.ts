@@ -3516,6 +3516,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
+        SPUR_TASK: "task-1",
         SPUR_CLOSEOUT_OWNER: "1",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -8515,6 +8516,22 @@ describe("SessionService", () => {
       service.dispose();
     });
 
+    it("launches a background spawn with SPUR_TASK set to its bound task", async () => {
+      mockClaudeJsonlState("waiting");
+      createSessionStore();
+      tmuxSessionExistsMock.mockResolvedValue(false);
+      const { SessionService } = await loadSessionServiceModule();
+      const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+
+      await service.spawnInBackground({ project: "api", prompt: "hello" });
+      await service.settleBackgroundSpawns();
+
+      expect(createTmuxSessionMock).toHaveBeenCalledWith(
+        expect.objectContaining({ env: expect.objectContaining({ SPUR_TASK: "task-1" }) }),
+      );
+      service.dispose();
+    });
+
     it("does not validate the stored model when restoring a codex session", async () => {
       mockClaudeJsonlState("waiting");
       findAgentSessionIdMock.mockResolvedValueOnce(null).mockResolvedValue("session-uuid");
@@ -12726,6 +12743,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
+        SPUR_TASK: "task-1",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -48783,6 +48801,7 @@ describe("SessionService", () => {
       id: "api-1",
       project: "api",
       agent: "claude",
+      taskId: "7",
       agentSessionId: "session-uuid",
       prompt: "hello",
       branch: "api-1",
@@ -48816,6 +48835,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
+        SPUR_TASK: "7",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -55598,6 +55618,7 @@ describe("SessionService", () => {
       id: "api-1",
       project: "api",
       agent: "claude",
+      taskId: "7",
       selfDestruct: {
         enabled: true,
         conditions: "tests pass",
@@ -55638,6 +55659,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
+        SPUR_TASK: "7",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -56296,6 +56318,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "claude",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
+        SPUR_TASK: "",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
@@ -57857,6 +57880,7 @@ describe("SessionService", () => {
         SPUR_PROJECT: "api",
         SPUR_AGENT: "codex",
         SPUR_AGENT_LAUNCH_ID: expect.any(String),
+        SPUR_TASK: "",
         SPUR_CLOSEOUT_OWNER: "0",
         SPUR_SESSION_TOOL_DIR: expect.any(String),
         SPUR_SESSION_ARTIFACTS_DIR: artifactDirForSession("api-1"),
