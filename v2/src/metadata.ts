@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -43,6 +44,8 @@ import {
   type TelegramChoice,
   type TelegramMessageOwner,
   type TelegramReplyTarget,
+  type TelegramRouteSnapshot,
+  type TelegramTopicAllocation,
   type TokenUsageTotals,
   type WorkItemLifecycleRecord,
   type WorkItemLifecycleState,
@@ -183,6 +186,248 @@ function telegramReplyTargetDir(dataDir: string, legacy = false): string {
 
 function telegramReplyTargetFilePath(dataDir: string, sessionId: string, legacy = false): string {
   return join(telegramReplyTargetDir(dataDir, legacy), `${encodeURIComponent(sessionId)}.json`);
+}
+
+function telegramAllocationFilePath(dataDir: string, sessionId: string): string {
+  return join(
+    dataDir,
+    "source-state",
+    "telegram-topic-allocations",
+    `${encodeURIComponent(sessionId)}.json`,
+  );
+}
+
+type TelegramAllocationIdentity = Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
+type TelegramAllocationOutcome = "published" | "committed" | "rejected" | "deleted";
+type TelegramHandoffAllocation = TelegramAllocationIdentity & {
+  outcome?: TelegramAllocationOutcome;
+};
+
+const telegramOutcomePhase = {
+  published: "allocated",
+  committed: "allocated",
+  rejected: "creating",
+  deleted: "cleanup_pending",
+} as const;
+
+function telegramHandoffAllocationPath(dataDir: string, predecessorId: string): string {
+  return join(
+    dataDir,
+    "source-state",
+    "telegram-handoff-allocations",
+    `${encodeURIComponent(predecessorId)}.json`,
+  );
+}
+
+export function readTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+): TelegramHandoffAllocation | null {
+  const path = telegramHandoffAllocationPath(dataDir, predecessorId);
+  if (!existsSync(path)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new Error(
+      "Unreadable Telegram handoff allocation; reconcile retained attempt before retry",
+    );
+  }
+  if (
+    isRecord(value) &&
+    typeof value.sessionId === "string" &&
+    value.sessionId.length > 0 &&
+    value.sessionId !== predecessorId &&
+    typeof value.attemptId === "string" &&
+    value.attemptId.length > 0 &&
+    (value.outcome === undefined ||
+      value.outcome === "published" ||
+      value.outcome === "committed" ||
+      value.outcome === "rejected" ||
+      value.outcome === "deleted")
+  ) {
+    return {
+      sessionId: value.sessionId,
+      attemptId: value.attemptId,
+      ...(value.outcome === undefined ? {} : { outcome: value.outcome }),
+    };
+  }
+  throw new Error("Invalid Telegram handoff allocation; reconcile retained attempt before retry");
+}
+
+export function readTelegramHandoffForSuccessor(
+  dataDir: string,
+  sessionId: string,
+): { predecessorId: string; fence: TelegramHandoffAllocation } | null {
+  const dir = dirname(telegramHandoffAllocationPath(dataDir, sessionId));
+  if (!existsSync(dir)) return null;
+  for (const entry of readdirSync(dir)) {
+    if (!entry.endsWith(".json")) continue;
+    try {
+      const predecessorId = decodeURIComponent(entry.slice(0, -5));
+      const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+      if (fence?.sessionId === sessionId) return { predecessorId, fence };
+    } catch {
+      // Unreadable records are still rejected by their predecessor's direct lookup.
+    }
+  }
+  return null;
+}
+
+export function writeTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+  { sessionId, attemptId }: TelegramAllocationIdentity,
+): void {
+  writePrivateJsonFile(telegramHandoffAllocationPath(dataDir, predecessorId), {
+    sessionId,
+    attemptId,
+  });
+}
+
+function sameTelegramAllocation(
+  left: TelegramAllocationIdentity,
+  right: TelegramAllocationIdentity,
+): boolean {
+  return left.sessionId === right.sessionId && left.attemptId === right.attemptId;
+}
+
+export function reconcileTelegramHandoffAllocation(
+  dataDir: string,
+  predecessorId: string,
+  expected: TelegramAllocationIdentity,
+): boolean {
+  const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+  if (!fence?.outcome || fence.outcome === "published" || !sameTelegramAllocation(fence, expected))
+    return false;
+  const pending = readTelegramAllocation(dataDir, fence.sessionId);
+  if (pending) {
+    if (
+      !sameTelegramAllocation(fence, pending) ||
+      pending.handoffSourceId !== predecessorId ||
+      pending.phase !== telegramOutcomePhase[fence.outcome]
+    )
+      return false;
+    deleteTelegramAllocation(dataDir, pending.sessionId);
+  }
+  rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+  return true;
+}
+
+export function finishTelegramAllocation(
+  dataDir: string,
+  allocation: TelegramTopicAllocation,
+  outcome: TelegramAllocationOutcome,
+): void {
+  const predecessorId = allocation.handoffSourceId;
+  if (!predecessorId) {
+    deleteTelegramAllocation(dataDir, allocation.sessionId);
+    return;
+  }
+  const fence = readTelegramHandoffAllocation(dataDir, predecessorId);
+  const pending = readTelegramAllocation(dataDir, allocation.sessionId);
+  if (
+    !fence ||
+    !sameTelegramAllocation(fence, allocation) ||
+    (outcome === "committed" && fence.outcome !== "published") ||
+    (fence.outcome !== undefined &&
+      !(fence.outcome === "published" && (outcome === "committed" || outcome === "deleted"))) ||
+    !pending ||
+    !sameTelegramAllocation(pending, allocation) ||
+    pending.handoffSourceId !== predecessorId ||
+    pending.phase !== telegramOutcomePhase[outcome]
+  )
+    throw new Error("Telegram handoff allocation changed before settlement");
+  // Keep the outcome on the predecessor until both records can be retired.
+  writePrivateJsonFile(telegramHandoffAllocationPath(dataDir, predecessorId), {
+    ...fence,
+    outcome,
+  });
+  // Native setup and handoff finalization can still fail after publication.
+  // Keep the exact allocation until success commits or a strict delete settles.
+  if (outcome === "published") return;
+  deleteTelegramAllocation(dataDir, allocation.sessionId);
+  rmSync(telegramHandoffAllocationPath(dataDir, predecessorId), { force: true });
+}
+
+function isTelegramRouteSnapshot(value: unknown): value is TelegramRouteSnapshot {
+  if (typeof value !== "object" || value === null) return false;
+  const route = value as Partial<TelegramRouteSnapshot>;
+  return (
+    typeof route.projectId === "string" &&
+    route.projectId.length > 0 &&
+    typeof route.sourceId === "string" &&
+    route.sourceId.length > 0 &&
+    typeof route.chatId === "number" &&
+    Number.isSafeInteger(route.chatId) &&
+    route.chatId < 0 &&
+    typeof route.credentialHash === "string" &&
+    /^[a-f0-9]{64}$/.test(route.credentialHash) &&
+    (route.provenance === "retained" || route.provenance === "default")
+  );
+}
+
+export function readTelegramAllocation(
+  dataDir: string,
+  sessionId: string,
+): TelegramTopicAllocation | null {
+  const path = telegramAllocationFilePath(dataDir, sessionId);
+  if (!existsSync(path)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    throw new Error("Unreadable Telegram allocation; reconcile retained attempt before retry");
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Partial<TelegramTopicAllocation>;
+    if (
+      record.sessionId === sessionId &&
+      typeof record.attemptId === "string" &&
+      record.attemptId.length > 0 &&
+      (record.handoffSourceId === undefined ||
+        (typeof record.handoffSourceId === "string" &&
+          record.handoffSourceId.length > 0 &&
+          record.handoffSourceId !== sessionId)) &&
+      isTelegramRouteSnapshot(record.route)
+    ) {
+      const identity = {
+        sessionId,
+        attemptId: record.attemptId,
+        ...(record.handoffSourceId ? { handoffSourceId: record.handoffSourceId } : {}),
+        route: record.route,
+      };
+      if (record.phase === "creating" || record.phase === "unknown") {
+        return { ...identity, phase: record.phase };
+      }
+      if (
+        (record.phase === "allocated" || record.phase === "cleanup_pending") &&
+        typeof record.messageThreadId === "number" &&
+        Number.isSafeInteger(record.messageThreadId) &&
+        record.messageThreadId > 1 &&
+        typeof record.topicName === "string"
+      ) {
+        return {
+          ...identity,
+          phase: record.phase,
+          messageThreadId: record.messageThreadId,
+          topicName: record.topicName,
+        };
+      }
+    }
+  }
+  throw new Error("Invalid Telegram allocation; reconcile retained attempt before retry");
+}
+
+export function writeTelegramAllocation(
+  dataDir: string,
+  allocation: TelegramTopicAllocation,
+): void {
+  writePrivateJsonFile(telegramAllocationFilePath(dataDir, allocation.sessionId), allocation);
+}
+
+export function deleteTelegramAllocation(dataDir: string, sessionId: string): void {
+  rmSync(telegramAllocationFilePath(dataDir, sessionId), { force: true });
 }
 
 function runtimeLogCursorDir(dataDir: string, sessionId: string): string {
@@ -623,6 +868,15 @@ function isTelegramReplyTarget(value: unknown): value is TelegramReplyTarget {
       (typeof target.statusMessageId === "number" && Number.isInteger(target.statusMessageId))) &&
     (target.topicName === undefined || typeof target.topicName === "string") &&
     (target.lastPostedQuestion === undefined || typeof target.lastPostedQuestion === "string") &&
+    (target.attemptedNotices === undefined ||
+      (Array.isArray(target.attemptedNotices) &&
+        target.attemptedNotices.every(
+          (attempt: unknown) =>
+            isRecord(attempt) &&
+            (attempt.kind === "menu" || attempt.kind === "consent") &&
+            typeof attempt.id === "string" &&
+            attempt.id.length > 0,
+        ))) &&
     (target.lastInboundAt === undefined || typeof target.lastInboundAt === "string") &&
     (target.lastReplyAt === undefined || typeof target.lastReplyAt === "string") &&
     typeof target.updatedAt === "string"
@@ -1402,6 +1656,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "submission",
       "pane",
       "telegramOrigin",
+      "telegramRoute",
       "closeoutTakenFrom",
     ],
     "intent",
@@ -1628,6 +1883,9 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "pane identity",
     );
   }
+  if (intent["telegramRoute"] !== undefined) {
+    durableCheck(isTelegramRouteSnapshot(intent["telegramRoute"]), "Telegram route");
+  }
   if (intent["telegramOrigin"] !== undefined) {
     const origin = durableObject(
       intent["telegramOrigin"],
@@ -1721,6 +1979,22 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     normalizedSession.handoffSourceId.length > 0
       ? { handoffSourceId: normalizedSession.handoffSourceId }
       : {};
+  const completion = normalizedSession.telegramHandoffCompletion;
+  const telegramHandoffCompletion =
+    normalizedSession.status === "completed" &&
+    isRecord(completion) &&
+    typeof completion.sessionId === "string" &&
+    completion.sessionId.length > 0 &&
+    completion.sessionId !== normalizedSession.id &&
+    typeof completion.attemptId === "string" &&
+    completion.attemptId.length > 0
+      ? {
+          telegramHandoffCompletion: {
+            sessionId: completion.sessionId,
+            attemptId: completion.attemptId,
+          },
+        }
+      : {};
   const stateSubscriptions = normalizeStateSubscriptions(normalizedSession.stateSubscriptions);
   const declaration = normalizeTaskStatus(normalizedSession.taskStatus);
   const taskStatus =
@@ -1789,6 +2063,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...triggerBirth,
     ...handoffIdempotency,
     ...handoffSourceId,
+    ...telegramHandoffCompletion,
     // Legacy on-disk records only have `deskId` (or neither field); this is
     // where a pre-workspaceId record gets migrated in memory on every read.
     // Delegates to workspaceIdOf so the `deskId ?? id` fallback chain itself
@@ -3562,6 +3837,16 @@ export function readTelegramReplyTarget(
   );
 }
 
+export function hasTelegramReplyTargetFile(dataDir: string, sessionId: string): boolean {
+  return [false, true].some((legacy) =>
+    Boolean(
+      lstatSync(telegramReplyTargetFilePath(dataDir, sessionId, legacy), {
+        throwIfNoEntry: false,
+      }),
+    ),
+  );
+}
+
 function readTelegramReplyTargetFile(path: string, sessionId: string): TelegramReplyTarget | null {
   if (!existsSync(path)) return null;
   try {
@@ -3594,8 +3879,11 @@ export function listTelegramTopicSessionIds(
       }
     }
   }
-  for (const legacy of [false, true]) {
-    const targetDir = telegramReplyTargetDir(dataDir, legacy);
+  for (const [targetDir, legacy] of [
+    [telegramReplyTargetDir(dataDir), false],
+    [telegramReplyTargetDir(dataDir, true), true],
+    [dirname(telegramAllocationFilePath(dataDir, "")), false],
+  ] as const) {
     if (!existsSync(targetDir)) continue;
     for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;

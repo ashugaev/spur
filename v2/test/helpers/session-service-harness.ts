@@ -953,6 +953,14 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
       return new Map([...bindings].map(([key, binding]) => [key, new Set([binding.sessionId])]));
     },
     readTelegramReplyTarget: readTelegramReplyTargetMock,
+    hasTelegramReplyTargetFile: actual.hasTelegramReplyTargetFile,
+    readTelegramAllocation: actual.readTelegramAllocation,
+    writeTelegramAllocation: actual.writeTelegramAllocation,
+    readTelegramHandoffAllocation: actual.readTelegramHandoffAllocation,
+    readTelegramHandoffForSuccessor: actual.readTelegramHandoffForSuccessor,
+    writeTelegramHandoffAllocation: actual.writeTelegramHandoffAllocation,
+    reconcileTelegramHandoffAllocation: actual.reconcileTelegramHandoffAllocation,
+    finishTelegramAllocation: actual.finishTelegramAllocation,
     readArchivedSession: readArchivedSessionMock,
     listTelegramTopicSessionIds: listTelegramTopicSessionIdsMock,
     listUnboundManagedTelegramTopics: listUnboundManagedTelegramTopicsMock,
@@ -1942,21 +1950,27 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   writeInterfaceConsentMock.mockReset();
   consentPolicyMock.mockReset();
   consentRepositoryMock.mockReset();
-  readTelegramBindingsMock.mockReset().mockImplementation(() => {
-    const target = readTelegramReplyTargetMock();
-    return target?.messageThreadId !== undefined
-      ? new Map([
-          [
-            `${target.chatId}:${target.messageThreadId}`,
-            {
-              chatId: target.chatId,
-              messageThreadId: target.messageThreadId,
-              sessionId: target.sessionId,
-            },
-          ],
-        ])
-      : new Map();
-  });
+  readTelegramBindingsMock
+    .mockReset()
+    .mockImplementation((dataDir: string, projectId: string, sourceId: string) => {
+      const bindings = actualMetadataModule.readTelegramBindings(dataDir, projectId, sourceId);
+      const target = readTelegramReplyTargetMock();
+      if (
+        target?.projectId === projectId &&
+        target.sourceId === sourceId &&
+        target.messageThreadId !== undefined
+      ) {
+        const key = actualMetadataModule.telegramBindingKey(target.chatId, target.messageThreadId);
+        if (!bindings.has(key)) {
+          bindings.set(key, {
+            chatId: target.chatId,
+            messageThreadId: target.messageThreadId,
+            sessionId: target.sessionId,
+          });
+        }
+      }
+      return bindings;
+    });
   readTelegramReplyTargetMock.mockReset().mockReturnValue(null);
   readArchivedSessionMock.mockReset().mockReturnValue(null);
   listTelegramTopicSessionIdsMock.mockReset().mockReturnValue(new Set());
@@ -1975,7 +1989,11 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   pendingTriggerSendWorkIdsMock.mockReset().mockReturnValue([]);
   editTelegramTopicMock.mockReset().mockResolvedValue(true);
   closeTelegramTopicMock.mockReset().mockResolvedValue(undefined);
-  writeTelegramBindingsMock.mockReset();
+  writeTelegramBindingsMock
+    .mockReset()
+    .mockImplementation((...args: Parameters<typeof metadataModule.writeTelegramBindings>) =>
+      actualMetadataModule.writeTelegramBindings(...args),
+    );
   writeTelegramReplyTargetMock
     .mockReset()
     .mockImplementation((_dir: string, target: Record<string, unknown>) => {

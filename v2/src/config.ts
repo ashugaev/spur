@@ -102,6 +102,7 @@ const MISSING_ENV_SENTINEL = "__SPUR_MISSING_ENV__";
 type ConfigMode = "instance" | "project";
 
 interface ConfigDefaults {
+  telegram?: AppConfig["telegram"];
   serverHost: string;
   serverPort: number;
   dataDir: string;
@@ -1309,6 +1310,27 @@ function parseSource(
   }
 
   throw new Error(`${label}.type uses unsupported source type "${type}"`);
+}
+
+function parseInstanceTelegram(value: unknown): AppConfig["telegram"] {
+  if (value === undefined) return undefined;
+  const telegram = asObject(value, "telegram");
+  for (const key of Object.keys(telegram)) {
+    if (key !== "defaultSource") throw new Error(`telegram.${key} is not supported`);
+  }
+  if (telegram["defaultSource"] === undefined) return undefined;
+  const reference = asObject(telegram["defaultSource"], "telegram.defaultSource");
+  for (const key of Object.keys(reference)) {
+    if (key !== "projectId" && key !== "sourceId") {
+      throw new Error(`telegram.defaultSource.${key} is not supported`);
+    }
+  }
+  return {
+    defaultSource: {
+      projectId: asString(reference["projectId"], "telegram.defaultSource.projectId"),
+      sourceId: asString(reference["sourceId"], "telegram.defaultSource.sourceId"),
+    },
+  };
 }
 
 function validateTelegramBotTokens(projects: Record<string, ProjectConfig>): void {
@@ -2631,6 +2653,8 @@ function parseConfigDocument(
   const root = asObject(raw, "config");
 
   const resolvedDefaults = defaults ?? defaultConfigDefaults(configDir);
+  const telegram =
+    mode === "instance" ? parseInstanceTelegram(root["telegram"]) : resolvedDefaults.telegram;
   const tmux = root["tmux"] ? asObject(root["tmux"], "tmux") : {};
   const models = mode === "instance" && root["models"] ? asObject(root["models"], "models") : {};
   const voice = root["voice"] ? asObject(root["voice"], "voice") : {};
@@ -2696,6 +2720,7 @@ function parseConfigDocument(
 
   return {
     ...connection,
+    ...(telegram ? { telegram } : {}),
     worktreeDir:
       mode === "instance"
         ? resolveFrom(
@@ -3156,6 +3181,7 @@ export function parseConfigText(
 
 function projectConfigDefaults(defaults: AppConfig): ConfigDefaults {
   return {
+    ...(defaults.telegram ? { telegram: defaults.telegram } : {}),
     serverHost: defaults.server.host,
     serverPort: defaults.server.port,
     dataDir: defaults.dataDir,

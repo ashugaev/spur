@@ -27,6 +27,7 @@ import {
 import { readAutoUpdateFlag, writeAutoUpdateFlag } from "./auto-update-config.js";
 import { AutoPingError, AutoPingService, redactAutoPingHandles } from "./auto-ping.js";
 import { assertConfigMayUseProdSlot } from "./config.js";
+import { TelegramDefaultSourceError } from "./telegram-routing.js";
 import { PrAlertOwnerRequestError } from "./pr-alert-owner.js";
 import { projectConversationPage } from "./conversation-page.js";
 import { readCronJobs, UnknownCronProjectError } from "./cron-jobs.js";
@@ -3646,6 +3647,7 @@ export async function startServer(
         error instanceof InvalidClearPortError ||
         error instanceof InvalidConfigPathError ||
         error instanceof InvalidSourceReplyInputError ||
+        error instanceof TelegramDefaultSourceError ||
         error instanceof InvalidSessionMemoryInputError ||
         error instanceof InvalidSessionSubscriptionInputError ||
         error instanceof InvalidWakeRequestError ||

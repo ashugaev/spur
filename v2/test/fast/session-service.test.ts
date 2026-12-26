@@ -232,6 +232,7 @@ import {
   PINNED_CLAUDE_SESSION_ID,
   baseConfig,
   loadSessionServiceModule,
+  sessionMetadataModule,
   clone,
   createSessionStore,
   serviceKey,
@@ -6660,6 +6661,9 @@ describe("SessionService", () => {
 
     it("writes the reply target before the launch prompt can reach the agent", async () => {
       mockClaudeJsonlState("waiting");
+      const { config, telegramSource } = telegramProjectConfig();
+      telegramSource.chatId = telegramOrigin.chatId;
+      loadConfigMock.mockReturnValue(config);
       const { SessionService } = await loadSessionServiceModule();
       const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
@@ -6676,6 +6680,7 @@ describe("SessionService", () => {
       expect(written).toBeLessThan(
         sendMessageToTmuxMock.mock.invocationCallOrder[0] ?? Number.NEGATIVE_INFINITY,
       );
+      expect(createTelegramTopicMock).not.toHaveBeenCalled();
       service.dispose();
     });
 
@@ -9836,7 +9841,7 @@ describe("SessionService", () => {
           { project: "api", prompt: "task" },
           { telegramOrigin: { projectId: "api", sourceId: "agentChat", chatId: 123 } },
         ),
-      ).rejects.toThrow(stage === "topic" ? "topic denied" : "native failed");
+      ).rejects.toThrow(stage === "topic" ? "allocation outcome unknown" : "native failed");
       expect(sessions.get("api-1")?.status).toBe("errored");
       if (stage === "topic") {
         expect(createTmuxSessionMock).not.toHaveBeenCalled();
@@ -9973,7 +9978,13 @@ describe("SessionService", () => {
         chatId: -1001,
       }),
     );
-    readTelegramReplyTargetMock.mockReturnValue({ lastInboundAt: "2026-03-18T10:00:00.000Z" });
+    readTelegramReplyTargetMock.mockReturnValue({
+      sessionId: "api-1",
+      projectId: "api",
+      sourceId: "chat",
+      chatId: -1001,
+      lastInboundAt: "2026-03-18T10:00:00.000Z",
+    });
     const service = await createDisposedSessionService();
     await service.spawnInBackground({ project: "api", prompt: "hello" });
     await vi.waitFor(() => expect(buildAgentLaunchPlanMock).toHaveBeenCalled());
@@ -10066,7 +10077,17 @@ describe("SessionService", () => {
         worktreePath: "/tmp/spur-worktrees/api/api-1",
       }),
     );
-    readTelegramReplyTargetMock.mockReturnValue({ lastInboundAt: "2026-03-18T10:00:00.000Z" });
+    readTelegramReplyTargetMock.mockImplementation((_dir: string, id: string) =>
+      id === "api-1"
+        ? {
+            sessionId: "api-1",
+            projectId: "api",
+            sourceId: "chat",
+            chatId: -1001,
+            lastInboundAt: "2026-03-18T10:00:00.000Z",
+          }
+        : null,
+    );
     tmuxSessionExistsMock.mockResolvedValue(false);
     reserveNextSessionIdMock.mockResolvedValue("api-2");
     const service = await createDisposedSessionService();
@@ -12966,7 +12987,7 @@ describe("SessionService", () => {
             message: "hello",
             buttons: [{ text: "X", value: "x" }],
           }),
-        ).rejects.toThrow("unavailable");
+        ).rejects.toThrow("Telegram source is not a configured forum");
         const internals = service as unknown as {
           pushTelegramNotice(
             id: string,
@@ -13068,7 +13089,9 @@ describe("SessionService", () => {
             reject = fail;
           }),
         );
-        const pending = expect(service.ensureTelegramTopic("api-1")).rejects.toThrow("denied");
+        const pending = expect(service.ensureTelegramTopic("api-1")).rejects.toThrow(
+          "allocation outcome unknown",
+        );
         await vi.waitFor(() => expect(createTelegramTopicMock).toHaveBeenCalledTimes(1));
         const terminal = service[action]("api-1", { skipPrCheck: true });
         reject?.(new Error("denied"));
@@ -13314,7 +13337,7 @@ describe("SessionService", () => {
       },
     );
 
-    it("Telegram topic publication failure retires acknowledged creation before rejecting its reply", async () => {
+    it("Telegram topic publication failure resumes the acknowledged allocation without another create", async () => {
       const { service } = await serviceWithTelegramSession(undefined, -1009);
       readTelegramReplyTargetMock.mockReturnValue(null);
       writeTelegramReplyTargetMock.mockImplementationOnce(() => {
@@ -13323,12 +13346,21 @@ describe("SessionService", () => {
       await expect(service.replyToSource("api-1", { message: "first" })).rejects.toThrow(
         "metadata unavailable",
       );
-      expect(deleteTelegramTopicMock).toHaveBeenCalledExactlyOnceWith(
-        expect.any(Object),
-        -1009,
-        55,
-      );
       expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
+      expect(sessionMetadataModule().readTelegramAllocation(TEST_DATA_DIR, "api-1")).toMatchObject({
+        phase: "allocated",
+        messageThreadId: 55,
+      });
+      await service.replyToSource("api-1", { message: "second" });
+      expect(createTelegramTopicMock).toHaveBeenCalledTimes(1);
+      expect(sendTelegramReplyMock).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Object),
+        expect.objectContaining({ chatId: -1009, messageThreadId: 55 }),
+        "second",
+        expect.anything(),
+      );
+      expect(sessionMetadataModule().readTelegramAllocation(TEST_DATA_DIR, "api-1")).toBeNull();
     });
 
     it("prefixes a source reply with the session label and records sent message ids", async () => {
@@ -13538,13 +13570,15 @@ describe("SessionService", () => {
       const { service } = await serviceWithTelegramSession(undefined, -1009);
 
       await expect(service.replyToSource("api-1", { message: "hello" })).rejects.toThrow(
-        "changed during creation",
+        "Telegram conversation changed; settle retained allocation before retry",
       );
 
       expect(writeTelegramReplyTargetMock).not.toHaveBeenCalledWith(
         TEST_DATA_DIR,
         expect.objectContaining({ messageThreadId: 55 }),
       );
+      expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+      expect(deleteTelegramTopicMock).not.toHaveBeenCalled();
     });
 
     it("retries a failed topic rename on the next send and records only a successful one", async () => {
@@ -13643,15 +13677,18 @@ describe("SessionService", () => {
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
     });
 
-    it("makes no rename call for a private chat", async () => {
+    it("makes no rename or send call for a private target on a configured forum", async () => {
       readTelegramReplyTargetMock.mockReturnValue(
         replyTargetFor({ chatId: 123, messageThreadId: 5 }),
       );
       const { service } = await serviceWithTelegramSession("Fix login");
 
-      await service.replyToSource("api-1", { message: "hello" });
+      await expect(service.replyToSource("api-1", { message: "hello" })).rejects.toThrow(
+        "Telegram binding unavailable: chat-mismatch",
+      );
 
       expect(editTelegramTopicMock).not.toHaveBeenCalled();
+      expect(sendTelegramReplyMock).not.toHaveBeenCalled();
     });
 
     it("claims the placeholder before the send starts, so a concurrent inbound cannot overwrite the answer", async () => {
@@ -64852,13 +64889,7 @@ describe("SessionService", () => {
         const { service, sessions, targets, bindings } = await setupReportingHandoff();
         createTelegramTopicMock.mockImplementation(async () => {
           expect(bindings.get("-1001:22")?.sessionId).toBe("shp-1");
-          expect(targets.get("shp-2")).toMatchObject({
-            sessionId: "shp-2",
-            projectId: "api",
-            sourceId: "reporting",
-            chatId: -1001,
-          });
-          expect(targets.get("shp-2")).not.toHaveProperty("messageThreadId");
+          expect(targets.get("shp-2")).toBeUndefined();
           return 66;
         });
         try {
@@ -64894,13 +64925,14 @@ describe("SessionService", () => {
         }
       });
 
-      it("keeps an unbound predecessor unbound despite unrelated configured forums", async () => {
+      it("refuses an unbound predecessor without explicit default among unrelated forums", async () => {
         const { service, targets, bindings } = await setupReportingHandoff();
         targets.clear();
         bindings.clear();
         try {
-          const result = await service.handoff("shp-1", { agent: "cursor" });
-          expect(service.sourceInfo(result.id)).toEqual({ sessionId: "shp-2", source: null });
+          await expect(service.handoff("shp-1", { agent: "cursor" })).rejects.toThrow(
+            "telegram.defaultSource",
+          );
           expect(createTelegramTopicMock).not.toHaveBeenCalled();
           expect(writeTelegramReplyTargetMock).not.toHaveBeenCalled();
         } finally {
@@ -64973,7 +65005,7 @@ describe("SessionService", () => {
               source.chatId = -3003;
               release(66);
               await expect(handoff).rejects.toThrow(
-                "Telegram conversation changed during creation",
+                "Telegram conversation changed; settle retained allocation before retry",
               );
               expect(sessions.get("shp-1")?.status).not.toBe("completed");
               expect(targets.get("shp-1")?.messageThreadId).toBe(22);
@@ -64993,7 +65025,7 @@ describe("SessionService", () => {
         createTelegramTopicMock.mockRejectedValueOnce(new Error("Topic creation outcome unknown"));
         try {
           await expect(service.handoff("shp-1", { agent: "cursor" })).rejects.toThrow(
-            "Topic creation outcome unknown",
+            "allocation outcome unknown",
           );
           expect(createTelegramTopicMock).toHaveBeenCalledTimes(1);
           expect(buildAgentLaunchPlanMock).not.toHaveBeenCalled();

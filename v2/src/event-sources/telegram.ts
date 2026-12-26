@@ -4,7 +4,9 @@ import { Bot, type Context } from "grammy";
 import { logSpurEvent } from "../event-log.js";
 import {
   readSession,
+  readTelegramAllocation,
   readTelegramBindings,
+  readTelegramHandoffForSuccessor,
   readTelegramLastUpdateId,
   findTelegramChoice,
   findTelegramMessageQuestion,
@@ -837,6 +839,9 @@ function recordTelegramReplyTarget(
     ...(sameTarget && previous.topicName !== undefined ? { topicName: previous.topicName } : {}),
     ...(sameTarget && previous.lastPostedQuestion !== undefined
       ? { lastPostedQuestion: previous.lastPostedQuestion }
+      : {}),
+    ...(sameTarget && previous.attemptedNotices !== undefined
+      ? { attemptedNotices: previous.attemptedNotices }
       : {}),
     ...(previous?.lastReplyAt !== undefined ? { lastReplyAt: previous.lastReplyAt } : {}),
     lastInboundAt,
@@ -3508,19 +3513,30 @@ async function startTelegramSource(
         }
         for (const [key, binding] of bindings) {
           const record = readSession(deps.dataDir, binding.sessionId);
-          if (
+          const dropping =
             record?.status === "completed" ||
             record?.status === "killed" ||
-            telegramTopicIsDeleting(deps.dataDir, binding.chatId, binding.messageThreadId)
-          ) {
-            bindings.delete(key);
-          }
+            telegramTopicIsDeleting(deps.dataDir, binding.chatId, binding.messageThreadId);
+          if (!dropping) continue;
+          bindings.delete(key);
+          // Hide a retiring topic from routing without discarding its durable owner.
+          if (readTelegramHandoffForSuccessor(deps.dataDir, binding.sessionId)) continue;
+          const allocation = readTelegramAllocation(deps.dataDir, binding.sessionId);
+          if (
+            (allocation?.phase === "allocated" || allocation?.phase === "cleanup_pending") &&
+            allocation.route.projectId === deps.projectId &&
+            allocation.route.sourceId === deps.sourceId &&
+            allocation.route.chatId === binding.chatId &&
+            allocation.messageThreadId === binding.messageThreadId
+          )
+            continue;
+          persisted.delete(key);
         }
         return writeTelegramBindings(
           deps.dataDir,
           deps.projectId,
           deps.sourceId,
-          bindings.values(),
+          persisted.values(),
           {
             ...(runtime.lastUpdateId !== undefined ? { lastUpdateId: runtime.lastUpdateId } : {}),
           },

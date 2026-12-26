@@ -1449,13 +1449,13 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "reply_to_source",
     "POST",
     "/sessions/{sessionId}/source-reply",
-    "Send reply and optional choices in assigned Telegram forum topic.",
+    "Send reply and optional choices in the session-owned Telegram topic; preserve binding or select instance default.",
     {
       body: body("SourceReplyRequest", [
         field(
           "message",
           "string",
-          "Nonblank text; nonterminal session and configured Telegram forum required.",
+          "Nonblank text; nonterminal session and configured forum required; ambiguous default or unresolved allocation refuses delivery.",
           true,
         ),
         field(
@@ -1802,7 +1802,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "set_task_status",
     "POST",
     "/sessions/{sessionId}/task-status",
-    "Declare or clear task status. Agent-only: requires matching caller-session header; operator MCP has none and returns 403 task_status_forbidden.",
+    "Declare or clear task status; questions and consent deliver through Telegram binding/default. Agent-only: matching caller-session header required; operator MCP returns 403 task_status_forbidden.",
     {
       body: requestBodies.taskStatus,
       response: taskStatusResponse,
@@ -1896,7 +1896,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
     "handoff_session",
     "POST",
     "/sessions/{sessionId}/handoff",
-    "Hand task to another provider.",
+    "Hand task to another provider with its own Telegram topic via retained source/default; unresolved predecessor allocation refuses handoff.",
     {
       body: requestBodies.handoff,
       examples: [{ body: { agent: "codex", notes: "Continue task" } }],

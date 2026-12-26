@@ -544,6 +544,11 @@ export interface TelegramMessageOwner {
   question?: string;
 }
 
+export interface TelegramNoticeAttempt {
+  kind: "menu" | "consent";
+  id: string;
+}
+
 export interface TelegramReplyTarget extends TelegramBinding {
   projectId: string;
   sourceId: string;
@@ -552,6 +557,8 @@ export interface TelegramReplyTarget extends TelegramBinding {
   topicName?: string;
   /** "<requestId>:<questionIndex>" of the last declared question posted; claimed before the send. */
   lastPostedQuestion?: string;
+  /** Automatic request identities claimed before transport; retained after uncertain sends. */
+  attemptedNotices?: TelegramNoticeAttempt[];
   lastInboundAt?: string;
   lastReplyAt?: string;
   updatedAt: string;
@@ -560,6 +567,27 @@ export interface TelegramReplyTarget extends TelegramBinding {
 export type TelegramConversation =
   | { kind: "disabled" }
   | { kind: "topic"; projectId: string; sourceId: string; chatId: number; messageThreadId: number };
+
+/** Routing custody, independent of inbound Telegram context. */
+export interface TelegramRouteSnapshot {
+  projectId: string;
+  sourceId: string;
+  chatId: number;
+  credentialHash: string;
+  provenance: "retained" | "default";
+}
+
+export type TelegramTopicAllocation = {
+  sessionId: string;
+  attemptId: string;
+  handoffSourceId?: string;
+  route: TelegramRouteSnapshot;
+} & (
+  | { phase: "creating" }
+  | { phase: "unknown" }
+  | { phase: "allocated"; messageThreadId: number; topicName: string }
+  | { phase: "cleanup_pending"; messageThreadId: number; topicName: string }
+);
 
 export type SourceConfig =
   | CronSourceConfig
@@ -1148,6 +1176,9 @@ export interface HeadroomReport {
 
 export interface AppConfig {
   configPath: string;
+  telegram?: {
+    defaultSource?: Pick<TelegramSpawnOrigin, "projectId" | "sourceId">;
+  };
   server: {
     host: string;
     port: number;
@@ -1402,6 +1433,8 @@ export interface SessionRecord {
   triggerBirthRequest?: SpawnSessionRequest;
   /** Internal: last keyed handoff of this source. */
   handoffIdempotency?: HandoffIdempotencyReceipt;
+  /** Internal: exact Telegram successor whose handoff completed with this source. */
+  telegramHandoffCompletion?: Pick<TelegramTopicAllocation, "sessionId" | "attemptId">;
   /** Internal: source session of the handoff that created this one; set at placeholder write. */
   handoffSourceId?: string;
   // The id of the workspace (shared git worktree) this session lives in.
@@ -1673,6 +1706,7 @@ export interface SessionView extends Omit<
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
   | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
@@ -1689,7 +1723,7 @@ export interface SessionView extends Omit<
   | "pipeline"
 > {
   authChangePing?: Omit<NonNullable<SessionRecord["authChangePing"]>, "clearPending">;
-  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom">;
+  spawnIntent?: Omit<DurableSpawnIntent, "closeoutTakenFrom" | "telegramRoute">;
   /** The stored pipeline without its retry bookkeeping (`stepNotLanded`). */
   pipeline?: Omit<SessionPipelineState, "stepNotLanded">;
   lifecycle: SessionLifecycleSnapshot;
@@ -1758,6 +1792,7 @@ export type DashboardOmittedField =
   | "triggerBirthKey"
   | "triggerBirthRequest"
   | "handoffIdempotency"
+  | "telegramHandoffCompletion"
   | "handoffSourceId"
   | "blockedTriggerNotices"
   | "spawnIntent"
@@ -1926,6 +1961,7 @@ export interface DurableSpawnIntent {
   };
   pane?: { pid: number; starttime: number };
   telegramOrigin?: TelegramSpawnOrigin;
+  telegramRoute?: TelegramRouteSnapshot;
   /** Closeout owners this launch took; given back if the launch finally fails. */
   closeoutTakenFrom?: string[];
 }
