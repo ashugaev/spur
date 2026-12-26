@@ -22208,6 +22208,7 @@ export class SessionService {
         operation?.assertActive();
         const current = readSession(this.config.dataDir, sessionId);
         if (!current) throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
+        if (observation && this.hasPendingInterfaceConsent(current)) return null;
         const parkedDuringProbe =
           expectedLifecycle?.status === "running" &&
           (isStaleParked(current) ||
@@ -31978,7 +31979,7 @@ export class SessionService {
           ...(cold ? { coldInput: true as const } : {}),
         });
         const readySession = readSession(this.config.dataDir, sessionId);
-        if (!readySession) return false;
+        if (!readySession || this.hasPendingInterfaceConsent(readySession)) return false;
         let settleObservation = readySession;
         // Set by every settle pass: true only for plain waiting, not a wedge.
         const settle = { holdable: false };

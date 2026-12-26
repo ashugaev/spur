@@ -1260,6 +1260,11 @@ describe("SessionService requests", () => {
       const internals = service as unknown as {
         tryDeliverQueuedMessage(id: string): Promise<boolean>;
         deliverQueuedMessage(...args: unknown[]): Promise<SessionRecord | null>;
+        readRuntimeSnapshot(...args: unknown[]): Promise<{
+          processAlive: boolean;
+          probeUnresponsive: boolean;
+        }>;
+        ensureSessionReadyForSend(...args: unknown[]): Promise<unknown>;
         withPaneWriteLock<T>(pane: string, task: () => Promise<T>): Promise<T>;
         scheduleDeliveryRunner(id: string): void;
         ensureDeliveryRunner(id: string): void;
@@ -1346,6 +1351,35 @@ describe("SessionService requests", () => {
       } finally {
         releasePane();
         await paneOwner;
+        f.service.dispose();
+      }
+    });
+
+    it("holds automatic recovery when consent is declared during the readiness probe", async () => {
+      const f = await queuedConsentFixture();
+      let consent: InterfaceConsent | undefined;
+      const probe = f.internals.readRuntimeSnapshot.bind(f.internals);
+      vi.spyOn(f.internals, "readRuntimeSnapshot").mockImplementationOnce(async (...args) => {
+        const runtime = await probe(...args);
+        consent = await f.declare();
+        return { ...runtime, processAlive: false, probeUnresponsive: false };
+      });
+      const recover = vi
+        .spyOn(f.internals, "ensureSessionReadyForSend")
+        .mockRejectedValueOnce(new Error("recovery reached"));
+      try {
+        const result = await f.drain();
+        expect(consent).toMatchObject({ decision: "pending", generation: 1 });
+        expect(recover).not.toHaveBeenCalled();
+        expect(result).toBe(false);
+        expect(f.current()).toMatchObject({
+          agentLaunchId: "launch-a",
+          taskStatusRevision: 23,
+          taskStatus: { consentChallenge: consent?.challenge },
+          queuedMessages: { messages: f.messages, awaitingPrompt: false },
+        });
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
         f.service.dispose();
       }
     });
