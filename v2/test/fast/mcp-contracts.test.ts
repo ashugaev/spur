@@ -133,27 +133,26 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "d6797eab329519b8d5af52625e5eeaaced2ec3d43e4ed27f28fdc767ff700fbe",
-  "types.ts": "abd7c0d3f95182a791bff677c2632acd2f13b709ac4ed4c06be08eaf072d8b45",
-  "cron-job-editor.ts": "85e1c464105a7bc07f161cf41058b3fc7c1153046c099301f22a355870a40017",
-  "session-service.ts": "42aa306f227015904919dd995c550159d0c9982d3238dfd585cbc31b2969800d",
-  "session-summary.ts": "53a1001f3bf0f9edb5fed576b77419fb622ced4df606e4a84cfcffe9a895172e",
-  "session-transitions.ts": "ad2a52407d539405d53e2eb5285d360130d672800aae50ed35309c2c49417342",
-  "session-slots.ts": "4d6a669e018b016c846f592eba8ed9d48c78edc00a4b5eb718dc1687d1a08976",
-  "task-status.ts": "a7d11f3f0624ddac7a96678a132c8d3a11e848007a897fae9b3aeecd4e69f284",
-  "session-lifecycle.ts": "bdbc99584c18458b0e1dc37b17a7c107e14a1c3a2b93ff22532c83f989188210",
-  "session-memory.ts": "8f910d5b5fb9dc9d378e2b2f4d91e7a68ae1464cffaa733e9c96a05aca5b84d5",
-  "shared-memory.ts": "1b2b2f8eb30de686c2b8f5b16ad7ec681b8c30f5482263fec9b07c159276aead",
+  "server.ts": "641fe63d67324924542d8a40c336c2131de6ff83156189f9150e978e878f85e1",
+  "types.ts": "9b3628a531df8d64bbdb258cbdd1f9589173f4713b98ea39e63fdf8df79fce46",
+  "cron-job-editor.ts": "34a060066910e2843508a2a9634e1764b6f0d9c0bade9bf8c4ea0685177c3697",
+  "session-service.ts": "d5da757dfaa7ce0f7d7246c82775db419b6289c66c425693703f2d5edabec40a",
+  "session-summary.ts": "d6d21ca45c395d433b571e0b7754df6ff9ee8ee542921149b3b3cc081325d383",
+  "session-transitions.ts": "8dcf87d5df8349d75a1f6e259b6dff31f655203bb4b41ed2c077302c315d1637",
+  "session-slots.ts": "4d2ae693809f85ab745df4ca6988e09e76d162c32d8ee149bf2faa11eef2974c",
+  "task-status.ts": "2d0c77b84040fc95592c533ad5120d3c70ff64fc48bbb2e7bba548d02a1668c9",
+  "session-lifecycle.ts": "994e7010076334b1a91a4e3632fdc727595d8001bce7c30bcdfb057a53b8593d",
+  "session-memory.ts": "4aa22afde6b7de149ddd693df708496a62543bbb2ba1fad874272e48357cf74f",
+  "shared-memory.ts": "a77231341518c8269fefe01001e61b820316edda7434cb06dffb681cda5e077a",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "49801678a9c01ace22af42a6309d3f8ddb5b721bafe97a276c5be1104e67093c",
-  "todo.ts": "6eb0845cb9c8ebe99e13fc3268e011ec3a5b23bf0d6c29f7f49b6a24cb6fb462",
-  "auto-ping.ts": "f0a0320e7945b61d96a86d922d347798d0d87c58095394c2d7595180e150132a",
+  "agents/models.ts": "566560048b5fc95cec200b1f011d903a765be56b580e0cc74f5d3c580ab179ce",
+  "todo.ts": "ea1b3506fa267f590fa6aaa3403c20519c0a279c27be0486729d19ec82e68c41",
+  "auto-ping.ts": "e94a79f741deb3a7a10b215339f56eb64d56b538012a770d429609347d437a2c",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
 // Keep the same ordered review batch for baseline and source overrides.
 const fingerprints = contractFingerprints(sourceRoot, Object.keys(reviewedFingerprints));
-
 // Holds PageSourceSync.attempt on the bound source's lstat, after it publishes "syncing".
 const sourceGate = vi.hoisted(() => ({
   path: undefined as string | undefined,

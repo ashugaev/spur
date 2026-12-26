@@ -187,6 +187,11 @@ const spawn = body("SpawnSessionRequest", [
     "string",
     "Reuse the named session workspace. Takes closeout from a completed, killed, errored, budget-limited, token-budget-stopped or manually paused owner.",
   ),
+  field(
+    "taskId",
+    "string",
+    "Existing task id in the same project; default: new task, or the workspace task with reuseWorkspaceSessionId. Incompatible with reuseWorkspaceSessionId. Unknown 404 task_not_found.",
+  ),
   field("originalTaskPrompt", "string", "Original task retained across task handoffs."),
   field("bareSpawnMessage", "boolean", "Use the supplied task without normal spawn wrapping."),
   field("configPath", "string", "Project configuration path."),
@@ -1660,7 +1665,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   ),
   operation("list_tasks", "GET", "/tasks", "List a project's tasks, newest first, by cursor.", {
     query: [
-      field("project", "string", "Configured project ID.", true),
+      field("project", "string", "Configured, Shepherd, page or bootstrap project ID.", true),
       field("limit", "integer 1..100", "Page size.", false, 50),
       field("cursor", "string", "nextCursor of the previous page."),
     ],
@@ -1670,7 +1675,7 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
   }),
   operation("create_task", "POST", "/tasks", "Create a task in the project's initial status.", {
     body: body("CreateTaskRequest", [
-      field("project", "string", "Configured project ID.", true),
+      field("project", "string", "Configured, Shepherd, page or bootstrap project ID.", true),
       field("title", "string", "1..200 chars after trim.", true),
       taskDescription,
       taskPriority,

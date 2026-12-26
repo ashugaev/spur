@@ -1437,6 +1437,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
       "branch",
       "overrides",
       "reuseWorkspaceSessionId",
+      "taskId",
       "originalTaskPrompt",
       "bareSpawnMessage",
       "preflightBatchId",
@@ -1462,6 +1463,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
     "mode",
     "branch",
     "reuseWorkspaceSessionId",
+    "taskId",
     "preflightBatchId",
     "claudeAccountId",
     "backlogUrl",
@@ -1843,6 +1845,9 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
       : {}),
     ...(normalizedSession.originalTaskPrompt
       ? { originalTaskPrompt: normalizedSession.originalTaskPrompt }
+      : {}),
+    ...(typeof normalizedSession.taskId === "string" && normalizedSession.taskId !== ""
+      ? { taskId: normalizedSession.taskId }
       : {}),
     ...(normalizedSession.startupAttachmentIds
       ? { startupAttachmentIds: normalizedSession.startupAttachmentIds }

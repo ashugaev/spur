@@ -100,7 +100,12 @@ import {
   type AuthProxyState,
   type AuthRotation,
 } from "./auth-proxy.js";
-import { managedAuthLaunch, publicAuthSession, scrubManagedClaudeHome } from "./auth-launch.js";
+import {
+  managedAuthLaunch,
+  managedClaudeHomePath,
+  publicAuthSession,
+  scrubManagedClaudeHome,
+} from "./auth-launch.js";
 import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as sleep } from "node:timers/promises";
 import {
@@ -148,6 +153,7 @@ import {
   listDetachedSessionOwners,
   terminateAgentProcesses,
   terminateDetachedSessionProcesses,
+  verifyPaneAgentLaunch,
   type DetachedSweepOutcome,
 } from "./agent-processes.js";
 import { BUILTIN_SIDECARS } from "./sidecars/builtins.js";
@@ -506,6 +512,7 @@ import {
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
 import { sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { SessionTaskBinder, TASK_BACKFILL_BATCH_DESKS } from "./session-tasks.js";
 import {
   createArtifactRetentionDeps,
   executeArtifactRetention,
@@ -1086,6 +1093,7 @@ const AGENT_SESSION_ID_POLL_INTERVAL_MS = 250;
 const AGENT_SESSION_ID_PERSIST_BACKOFF_MS = 60_000;
 const SPAWN_RETRY_ATTEMPTS = 3;
 const BACKGROUND_SPAWN_READY_TIMEOUT_MS = 120_000;
+const RECOVERED_SPAWN_READY_TIMEOUT_MS = 5_000;
 export const ATTENTION_POLL_INTERVAL_MS = 5_000;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
@@ -1748,6 +1756,8 @@ interface AgentMessageWriteOptions {
   freshLaunch?: boolean;
   /** Target is idle or just interrupted: INTERACTIVE_SUBMIT_ACK_PACING. */
   interactive?: boolean;
+  /** Persists the input attempt after preflight and before the first pane write. */
+  beforePaneWrite?: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => void;
   /** Pipeline step to a paste-placement agent: send no Enter if the paste is not in the composer. */
   verifyPlacement?: true;
   /**
@@ -1816,8 +1826,8 @@ type AgentMessageOptions = AgentMessageWriteOptions & {
   /** Text carries a credential: stdin-loaded, scrubbed buffer, never in argv. */
   sensitive?: true;
   authorizeInput?: (send: () => Promise<void>) => Promise<boolean>;
+  verifyAgentLiveness?: (current: SessionRecord) => Promise<boolean>;
   withholdPaneWrite?: () => boolean;
-  beforePaneWrite?: (baseline: SubmitAckBaseline | null, pastedAt: number) => void;
   onInterrupt?: () => void;
 };
 
@@ -3563,6 +3573,7 @@ interface SessionEnvBaseArgs {
   symlinks: string[];
   closeoutOwner?: boolean;
   agentLaunchId?: string;
+  taskId?: string;
   extraEnv?: Record<string, string>;
 }
 
@@ -3618,6 +3629,7 @@ function sessionEnvBase(args: SessionEnvBaseArgs): Record<string, string> {
     ...env,
     ...(args.extraEnv ?? {}),
     SPUR_AGENT_LAUNCH_ID: args.agentLaunchId ?? "",
+    SPUR_TASK: args.taskId ?? "",
   };
 }
 
@@ -4295,6 +4307,7 @@ export function resolveRespawnRequest(
       ? { claudeAccountId: session.claudeAccountId }
       : {}),
     ...(authAccountId !== undefined ? { authAccountId } : {}),
+    ...(session.taskId ? { taskId: session.taskId } : {}),
     ...(session.mode !== undefined ? { mode: session.mode } : {}),
     ...(session.planMode !== undefined && { planMode: session.planMode }),
     ...(session.restrictWrites !== undefined && { restrictWrites: session.restrictWrites }),
@@ -4970,6 +4983,10 @@ export class SessionService {
     string,
     { request: SpawnSessionRequest; result: Promise<SessionView> }
   >();
+  private readonly taskBinder = new SessionTaskBinder(
+    () => this.config.dataDir,
+    (event, entry) => this.logEvent(event, entry),
+  );
   private readonly backgroundSpawnRuns = new Set<Promise<void>>();
   private readonly durableSpawnRuns = new Set<string>();
   private readonly durableSpawnIds = new Set<string>();
@@ -5328,6 +5345,61 @@ export class SessionService {
     this.startReaperLoop();
     this.startSessionGcLoop();
     this.startQuotaRecheckLoop();
+  }
+
+  /**
+   * Binds a task to every session desk written before task binding existed. Started only by the
+   * daemon server after startBackgroundLoops; never delays daemon start.
+   */
+  startTaskBindingSweep(): void {
+    void this.trackBackgroundLoop(
+      this.sweepTaskBindings().catch((error: unknown) => {
+        this.logEvent("session.task.bind_failed", {
+          level: "warn",
+          details: {
+            trigger: "startup",
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }),
+    );
+  }
+
+  // One pass, no retry: a failed project is skipped for the rest of the run (one event), a busy
+  // store ends it. Unbound desks stay for the read path and the next daemon start.
+  private async sweepTaskBindings(): Promise<void> {
+    await this.taskBinder.ready();
+    await yieldToEventLoop();
+    const dataDir = resolvePath(this.config.dataDir);
+    const desksByProject = new Map<string, Map<string, SessionRecord[]>>();
+    for (const record of listSessions(dataDir)) {
+      if (record.taskId) continue;
+      const desks = desksByProject.get(record.project) ?? new Map<string, SessionRecord[]>();
+      const workspaceId = workspaceIdOf(record);
+      desks.set(workspaceId, [...(desks.get(workspaceId) ?? []), record]);
+      desksByProject.set(record.project, desks);
+    }
+    for (const desks of desksByProject.values()) {
+      const deskRecords = [...desks.values()];
+      const outcome = { failed: false, busy: false };
+      for (
+        let start = 0;
+        start < deskRecords.length && !outcome.failed;
+        start += TASK_BACKFILL_BATCH_DESKS
+      ) {
+        if (this.admissionStopped || resolvePath(this.config.dataDir) !== dataDir) return;
+        this.taskBinder.bindRecords(
+          deskRecords.slice(start, start + TASK_BACKFILL_BATCH_DESKS).flat(),
+          "startup",
+          ({ busy }) => {
+            outcome.failed = true;
+            outcome.busy = busy;
+          },
+        );
+        if (outcome.busy) return;
+        await yieldToEventLoop();
+      }
+    }
   }
 
   /**
@@ -12827,6 +12899,16 @@ export class SessionService {
     );
   }
 
+  /** Same resolution as spawn: configured, Shepherd, page and bootstrap projects; task routes share it. */
+  hasProject(projectId: string): boolean {
+    try {
+      this.getProject(projectId);
+      return true;
+    } catch {
+      return this.isUnconfiguredProjectId(projectId);
+    }
+  }
+
   private getProject(projectId: string): ProjectConfig {
     if (projectId === SHEPHERD_PROJECT_ID) {
       return buildShepherdProject(this.config.dataDir);
@@ -12839,7 +12921,9 @@ export class SessionService {
         throw new SessionResourceNotFoundError(`Unknown project: ${projectId}`);
       }
     }
-    const project = this.config.projects[projectId];
+    const project = Object.hasOwn(this.config.projects, projectId)
+      ? this.config.projects[projectId]
+      : undefined;
     if (!project) {
       throw new SessionResourceNotFoundError(`Unknown project: ${projectId}`);
     }
@@ -14151,6 +14235,7 @@ export class SessionService {
       repoPath: args.project.path,
       symlinks: args.project.symlinks,
       closeoutOwner: reservedSession.closeoutOwner === true,
+      ...(reservedSession.taskId ? { taskId: reservedSession.taskId } : {}),
       ...(agentConfig.env ? { extraEnv: agentConfig.env } : {}),
     });
 
@@ -15543,10 +15628,12 @@ export class SessionService {
   }
 
   async get(sessionId: string): Promise<SessionView> {
-    const session = readSession(this.config.dataDir, sessionId);
-    if (!session) {
+    await this.taskBinder.ready();
+    const found = readSession(this.config.dataDir, sessionId);
+    if (!found) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
+    const [session = found] = this.taskBinder.bindRecords([found]);
     return this.enrich(session);
   }
 
@@ -17324,7 +17411,7 @@ export class SessionService {
     let resolvedBranch: ResolvedSpawnBranch | undefined;
     let createdAt: string | undefined;
     let closeoutTakenFrom: string[] | null = null;
-    const placeholderState = { written: false };
+    const placeholderState: { written: boolean; taskId?: string | undefined } = { written: false };
     let prAlertReservation: string | undefined;
     let prAlertLaunchStarted = false;
     let prAlertBirthConfirmed = false;
@@ -17357,6 +17444,8 @@ export class SessionService {
     try {
       ({ project, prompt, steps, mode, planMode, restrictWrites, allowedTriggers, selfDestruct } =
         this.resolveSpawnTarget(request, options?.modeResolution ?? "strict"));
+      await this.taskBinder.ready();
+      this.taskBinder.assertSpawnTask(request);
       prAlertReservation = this.reservePrAlertOwner(request, options?.prAlertOwnerTransfer);
       await this.warnIfHostDiskLow();
       if (
@@ -17597,8 +17686,13 @@ export class SessionService {
         !restrictWrites && worktree && options?.closeoutOwnerTransfer === undefined,
         (takenFrom) => {
           placeholderState.written = true;
+          placeholderState.taskId = placeholder.taskId;
           closeoutTakenFrom = takenFrom;
           workspacePath = placeholder.worktreePath;
+        },
+        request.taskId,
+        () => {
+          this.decodeAttachments(request.attachments);
         },
         undefined,
         resolvedBranch.checkout
@@ -17844,6 +17938,7 @@ export class SessionService {
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
+        ...(runningRecord.taskId ? { taskId: runningRecord.taskId } : {}),
         extraEnv: {
           ...sessionAgentConfig.env,
           ...(await managedAuthLaunch(authRegistration, sessionToolDir)).env,
@@ -18070,6 +18165,15 @@ export class SessionService {
           // Preserve the registration when cleanup cannot confirm ownership or revoke it.
         }
       }
+      if (preflightBatchId && sessionId && !placeholderState.written) {
+        try {
+          if (readSession(this.config.dataDir, sessionId) === null) {
+            await this.preflightUsageStore.release(preflightBatchId, request.project, sessionId);
+          }
+        } catch {
+          // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
+        }
+      }
       // Handoff copies must not outlive a failed successor: the source keeps the open items.
       const inheritedItems = options?.inheritedTodo;
       const failedLifecycleIds = (failedId: string): string[] =>
@@ -18205,6 +18309,7 @@ export class SessionService {
               ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
               : {}),
             workspaceId: failedSpawnSession.workspaceId,
+            ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
             agent,
             prompt,
             branch: resolvedBranch?.branch ?? sessionId,
@@ -18614,6 +18719,8 @@ export class SessionService {
     reuseCtx: { workspaceId: string } | null,
     takeAllowed: boolean,
     onWritten: (takenFrom: string[] | null) => void,
+    requestTaskId: string | undefined,
+    validate?: () => void,
     prepare?: () => void,
     inPlace?: {
       checkout: NonNullable<ResolvedSpawnBranch["checkout"]>;
@@ -18650,6 +18757,9 @@ export class SessionService {
         )
           throw new Error("reuseWorkspaceSessionId: workspace binding changed before spawn");
       }
+      // Validate both bindings before the first durable write.
+      validate?.();
+      record.taskId = this.taskBinder.bindPlaceholder(record, { taskId: requestTaskId });
       prepare?.();
     };
     const writePlaceholder = (): void => {
@@ -19009,7 +19119,11 @@ export class SessionService {
     let agent: SessionRecord["agent"] | undefined;
     let worktree = false;
     let createdAt: string | undefined;
-    const placeholderState: { written: boolean; closeoutTakenFrom: string[] | null } = {
+    const placeholderState: {
+      written: boolean;
+      closeoutTakenFrom: string[] | null;
+      taskId?: string | undefined;
+    } = {
       written: false,
       closeoutTakenFrom: null,
     };
@@ -19035,6 +19149,8 @@ export class SessionService {
     try {
       ({ project, prompt, steps, mode, planMode, restrictWrites, allowedTriggers, selfDestruct } =
         this.resolveSpawnTarget(request, options.modeResolution ?? "strict"));
+      await this.taskBinder.ready();
+      this.taskBinder.assertSpawnTask(request);
       prAlertReservation = this.reservePrAlertOwner(request, options.prAlertOwnerTransfer);
       if (
         request.branch !== undefined &&
@@ -19172,10 +19288,13 @@ export class SessionService {
         !restrictWrites && worktree,
         (takenFrom) => {
           placeholderState.written = true;
+          placeholderState.taskId = placeholder.taskId;
           placeholderState.closeoutTakenFrom = takenFrom;
         },
+        request.taskId,
         () => {
           if (this.admissionStopped) throw new SpawnAdmissionCancelledError("disposed");
+          this.decodeAttachments(request.attachments);
           const { backlogUrl } = request;
           if (backlogUrl !== undefined) {
             const trackerUrl = URL.parse(backlogUrl)?.href;
@@ -19189,6 +19308,8 @@ export class SessionService {
             )
               throw new BacklogTakeConflictError();
           }
+        },
+        () => {
           startupAttachments = this.storeAttachments(
             workspaceIdOf(placeholder),
             request.attachments,
@@ -19319,12 +19440,7 @@ export class SessionService {
           // Cleanup must not mask the spawn failure; an unreadable record keeps the claim.
         }
       }
-      if (
-        request.backlogUrl !== undefined &&
-        authRegistration &&
-        sessionId &&
-        !placeholderState.written
-      ) {
+      if (authRegistration && sessionId && !placeholderState.written) {
         try {
           if (readSession(this.config.dataDir, sessionId) === null)
             await this.revokeManagedAuthorization(sessionId, authRegistration);
@@ -19359,6 +19475,7 @@ export class SessionService {
             ? { triggerBirthKey: options.triggerBirthKey, triggerBirthRequest }
             : {}),
           workspaceId: erroredWorkspaceId,
+          ...(placeholderState.taskId ? { taskId: placeholderState.taskId } : {}),
           agent: agent ?? resolveSpawnAgent(request.agent, project, this.config),
           prompt,
           branch: resolvedBranch?.branch ?? request.branch ?? sessionId,
@@ -19772,6 +19889,8 @@ export class SessionService {
         ...(pipeline ? { pipeline } : {}),
       };
 
+      // A placeholder queued before task binding existed carries no task id.
+      const taskId = await this.taskBinder.taskIdFor(runningRecord);
       const sessionEnv = buildSessionEnv({
         agent,
         projectId: request.project,
@@ -19783,6 +19902,7 @@ export class SessionService {
         symlinks: project.symlinks,
         closeoutOwner: runningRecord.closeoutOwner === true,
         agentLaunchId,
+        ...(taskId ? { taskId } : {}),
         ...(sessionAgentConfig.env || managedLaunch.env
           ? { extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env } }
           : {}),
@@ -19793,7 +19913,10 @@ export class SessionService {
         ? launchPlan.initialMessage
         : spawnInitialMessage;
       const startupBinding =
-        startupMessage.trim() && agent !== "opencode" && agent !== "cursor"
+        promptDeliveredOnLaunch &&
+        startupMessage.trim() &&
+        agent !== "opencode" &&
+        agent !== "cursor"
           ? await createAgentSubmitAckBinding(agent, {
               ...this.submitAckContext(runningRecord),
               freshLaunch: true,
@@ -19903,22 +20026,17 @@ export class SessionService {
       let openCodeLaunchConfirmed = false;
       if (launchPlan.initialMessage.trim()) {
         stage = attempt > 1 ? `retry.${attempt}.prompt.send` : "prompt.send";
-        const launchSentAt = Date.now();
-        runningRecord = this.checkpointSpawn(runningRecord, "launching", {
-          ...runningRecord.spawnIntent?.submission,
-          state: "uncertain",
-          uncertainAt: new Date(launchSentAt).toISOString(),
-          message: launchPlan.initialMessage,
-        });
+        let launchSentAt = Date.now();
         const sendOutcome = await this.sendAgentMessage(runningRecord, launchPlan.initialMessage, {
           freshLaunch: true,
-          onPaneWritten: (ackBaseline, pastedAt) => {
-            runningRecord = this.checkpointSpawn(runningRecord, "launching", {
-              state: "uncertain",
-              uncertainAt: new Date(pastedAt).toISOString(),
-              message: launchPlan.initialMessage,
-              ...(ackBaseline ? { ackBaseline } : {}),
-            });
+          beforePaneWrite: (ackBaseline, pastedAt) => {
+            launchSentAt = pastedAt;
+            runningRecord = this.checkpointStartupWrite(
+              runningRecord,
+              launchPlan.initialMessage,
+              ackBaseline,
+              pastedAt,
+            );
           },
         });
         runningRecord = this.withLaunchSubmitOutcome(runningRecord, sendOutcome, launchSentAt);
@@ -20453,6 +20571,20 @@ export class SessionService {
     });
   }
 
+  private checkpointStartupWrite(
+    record: SessionRecord,
+    message: string,
+    ackBaseline: SubmitAckBaseline | null,
+    pastedAt: number,
+  ): SessionRecord {
+    return this.checkpointSpawn(record, "launching", {
+      state: "uncertain",
+      uncertainAt: new Date(pastedAt).toISOString(),
+      message,
+      ...(ackBaseline ? { ackBaseline } : {}),
+    });
+  }
+
   private retireDurableSpawn(record: SessionRecord, preserveCompletion = false): SessionRecord {
     const completed =
       record.spawnIntent?.submission.state === "confirmed"
@@ -20483,57 +20615,46 @@ export class SessionService {
     if (!intent || !record.agentLaunchId || !record.launchCommand) {
       return { state: "unknown", reason: `Incomplete launch ownership for ${record.id}` };
     }
-    const [pane, capture] = await Promise.all([
-      this.lookupPanePidQuietly(record.tmuxSession, { fresh: true }),
-      captureAgentProcessesForLaunch({
-        sessionId: record.id,
-        agentLaunchId: record.agentLaunchId,
-        processMatchers: agentProcessMatchers(record.agent, record.launchCommand),
-        recovery: true,
-      }),
-    ]);
-    if (pane.status !== "ok" || capture.status !== "ok") {
+    const pane = await this.lookupPanePidQuietly(record.tmuxSession, { fresh: true });
+    if (pane.status !== "ok") {
       return { state: "unknown", reason: `Launch ownership probe unavailable for ${record.id}` };
     }
-    if (pane.panePid === null && capture.complete === true && capture.processes.length === 0) {
-      return { state: "absent" };
+    const processMatchers = sessionProcessMatchers(record);
+    if (pane.panePid === null) {
+      const capture = await captureAgentProcessesForLaunch({
+        sessionId: record.id,
+        agentLaunchId: record.agentLaunchId,
+        processMatchers,
+        recovery: true,
+      });
+      if (capture.status !== "ok") {
+        return { state: "unknown", reason: `Launch ownership probe unavailable for ${record.id}` };
+      }
+      if (capture.complete === true && capture.processes.length === 0) return { state: "absent" };
+      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
     }
-    if (
-      pane.panePid === null ||
-      pane.paneDead ||
-      capture.processes.length === 0 ||
-      capture.processes.some((process) => process.identity === null)
-    ) {
+    if (pane.paneDead) {
       return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
     }
     const starttime = await readProcessStarttime(pane.panePid);
-    const paneCapture = await capturePaneAgentProcesses({
-      sessionId: record.id,
-      agentLaunchId: record.agentLaunchId,
-      panePid: pane.panePid,
-      paneDead: pane.paneDead,
-      processMatchers: agentProcessMatchers(record.agent, record.launchCommand),
-    });
     if (
       starttime === null ||
-      paneCapture.status !== "ok" ||
-      !capture.processes.some((owned) =>
-        paneCapture.processes.some(
-          (child) => child.pid === owned.pid && child.identity === owned.identity,
-        ),
-      ) ||
       (intent.pane && (intent.pane.pid !== pane.panePid || intent.pane.starttime !== starttime))
     ) {
       return { state: "unknown", reason: `Launch generation remains uncertain for ${record.id}` };
     }
-    for (const process of capture.processes) {
-      const cwd = await readProcessCwd(process.pid);
-      if (!cwd || tryRealpath(cwd) !== tryRealpath(record.worktreePath)) {
-        return {
-          state: "unknown",
-          reason: `Launch workspace identity remains uncertain for ${record.id}`,
-        };
-      }
+    if (
+      !(await verifyPaneAgentLaunch({
+        sessionId: record.id,
+        agentLaunchId: record.agentLaunchId,
+        sessionToolDir: join(this.config.dataDir, "session-tools", record.id),
+        panePid: pane.panePid,
+        paneIdentity: String(starttime),
+        cwd: tryRealpath(record.worktreePath),
+        processMatchers,
+      }))
+    ) {
+      return { state: "unknown", reason: `Launch ownership remains uncertain for ${record.id}` };
     }
     return {
       state: "matching",
@@ -20621,91 +20742,82 @@ export class SessionService {
       });
       return;
     }
-    const { panePid, processStarttime: starttime } = evidence.generation;
+    const { generation } = evidence;
+    const verifyAgentLiveness = async (current: SessionRecord) => {
+      if (current.agentLaunchId !== record.agentLaunchId) return false;
+      const observed = await this.observeDurableRuntime(current);
+      return (
+        observed.state === "matching" &&
+        observed.generation.tmuxSession === generation.tmuxSession &&
+        observed.generation.panePid === generation.panePid &&
+        observed.generation.processStarttime === generation.processStarttime
+      );
+    };
     if (intent.submission.state !== "confirmed" && !openCodeLaunchConfirmed) {
-      const binding = intent.submission.ackBaseline
-        ? await resumeAgentSubmitAckBinding(
-            record.agent,
-            this.submitAckContext(record),
-            intent.submission.ackBaseline,
-          )
-        : null;
       const message = intent.submission.message;
-      if (intent.submission.state === "pending" && message?.trim()) {
-        const freshBinding =
-          record.agent === "cursor"
-            ? null
-            : await createAgentSubmitAckBinding(record.agent, {
-                ...this.submitAckContext(record),
-                freshLaunch: true,
-              });
-        if (!freshBinding && record.agent !== "cursor")
-          throw new Error(`Startup provider identity unavailable for ${record.id}`);
-        const generation = {
-          tmuxSession: record.tmuxSession,
-          panePid,
-          processStarttime: starttime,
-        };
-        const uncertain = await this.withWorkspaceLifecycleLocks(record.id, async () => {
-          const current = readSession(this.config.dataDir, record.id);
-          if (
-            !current?.spawnIntent ||
-            isTerminalSessionStatus(current.status) ||
-            current.agentLaunchId !== record.agentLaunchId ||
-            !(await this.paneGenerationMatches(current, generation))
-          ) {
-            throw new SpawnAdmissionCancelledError("killed");
-          }
-          return this.checkpointSpawn(current, "launching", {
-            state: "uncertain",
-            uncertainAt: nowIso(),
-            message,
-            ...(freshBinding ? { ackBaseline: freshBinding.baseline } : {}),
-          });
-        });
-        const sent = await this.sendAgentMessageWithGeneration(
-          uncertain,
-          message,
-          {
-            freshLaunch: true,
-            ...(record.agent === "cursor"
+      if (intent.submission.state === "pending" && message !== undefined) {
+        if (message.trim()) {
+          const { readyMarkers, claudeRegistration } = buildAgentLaunchPlan(record.agent, "", {
+            ...(record.agentSessionId ? { agentSessionId: record.agentSessionId } : {}),
+            ...(record.auth?.provider === "claude"
               ? {
-                  onPaneWritten: (ackBaseline: SubmitAckBaseline | null, pastedAt: number) => {
-                    const latest = readSession(this.config.dataDir, record.id);
-                    if (
-                      this.admissionStopped ||
-                      !latest?.spawnIntent ||
-                      isTerminalSessionStatus(latest.status) ||
-                      latest.agentLaunchId !== record.agentLaunchId
-                    )
-                      throw new SpawnAdmissionCancelledError("killed");
-                    this.checkpointSpawn(latest, "launching", {
-                      state: "uncertain",
-                      uncertainAt: new Date(pastedAt).toISOString(),
-                      message,
-                      ...(ackBaseline ? { ackBaseline } : {}),
-                    });
-                  },
+                  claudeConfigDir: managedClaudeHomePath(
+                    join(this.config.dataDir, "session-tools", record.id),
+                  ),
                 }
               : {}),
-          },
-          (actual) => {
-            const latest = readSession(this.config.dataDir, record.id);
-            if (
-              this.admissionStopped ||
-              !latest?.spawnIntent ||
-              isTerminalSessionStatus(latest.status) ||
-              latest.agentLaunchId !== record.agentLaunchId ||
-              actual.panePid !== generation.panePid ||
-              actual.processStarttime !== generation.processStarttime
+          });
+          await waitForTmuxReady(
+            record.tmuxSession,
+            readyMarkers,
+            RECOVERED_SPAWN_READY_TIMEOUT_MS,
+            {
+              agent: record.agent,
+              ...(claudeRegistration ? { claudeRegistration } : {}),
+              readOnly: true,
+            },
+          );
+          const sent = await this.sendAgentMessageWithGeneration(
+            record,
+            message,
+            {
+              freshLaunch: true,
+              verifyAgentLiveness,
+              beforePaneWrite: (ackBaseline, pastedAt) => {
+                const latest = readSession(this.config.dataDir, record.id);
+                if (
+                  this.admissionStopped ||
+                  latest?.spawnIntent?.submission.state !== "pending" ||
+                  isTerminalSessionStatus(latest.status) ||
+                  latest.agentLaunchId !== record.agentLaunchId
+                )
+                  throw new SpawnAdmissionCancelledError("killed");
+                if (!ackBaseline && record.agent !== "cursor")
+                  throw new Error(`Startup provider identity unavailable for ${record.id}`);
+                this.checkpointStartupWrite(latest, message, ackBaseline, pastedAt);
+              },
+            },
+            (actual) => {
+              if (
+                actual.panePid !== generation.panePid ||
+                actual.processStarttime !== generation.processStarttime
+              )
+                throw new SpawnAdmissionCancelledError("killed");
+            },
+          );
+          if (sent.outcome !== "submitted")
+            throw new Error(`Startup submission remains uncertain for ${record.id}`);
+        }
+      } else {
+        const binding = intent.submission.ackBaseline
+          ? await resumeAgentSubmitAckBinding(
+              record.agent,
+              this.submitAckContext(record),
+              intent.submission.ackBaseline,
             )
-              throw new SpawnAdmissionCancelledError("killed");
-          },
-        );
-        if (sent.outcome !== "submitted")
+          : null;
+        if (!binding || !message || !(await binding.scan(message)).found)
           throw new Error(`Startup submission remains uncertain for ${record.id}`);
-      } else if (!binding || !message || !(await binding.scan(message)).found) {
-        throw new Error(`Startup submission remains uncertain for ${record.id}`);
       }
     }
     await this.withWorkspaceLifecycleLocks(record.id, async () => {
@@ -20717,25 +20829,30 @@ export class SessionService {
         current.agentLaunchId !== record.agentLaunchId
       )
         return;
-      if (
-        !(await this.paneGenerationMatches(current, {
-          tmuxSession: current.tmuxSession,
-          panePid,
-          processStarttime: starttime,
-        }))
-      )
+      const confirmed = this.checkpointSpawn(current, "submitted", {
+        ...current.spawnIntent.submission,
+        state: "confirmed",
+      });
+      if (!(await verifyAgentLiveness(confirmed)))
         throw new Error(`Launch generation changed for ${record.id}`);
-      const project = this.getProject(current.project);
-      let launched: SessionRecord = { ...current, status: "running", updatedAt: nowIso() };
+      const latest = readSession(this.config.dataDir, record.id);
+      if (
+        latest?.spawnIntent?.submission.state !== "confirmed" ||
+        isTerminalSessionStatus(latest.status) ||
+        latest.agentLaunchId !== record.agentLaunchId
+      )
+        return;
+      let launched: SessionRecord = { ...latest, status: "running", updatedAt: nowIso() };
       delete launched.submitUnconfirmedAt;
       delete launched.error;
       delete launched.errorSource;
       this.assertSpawnNotKilled(launched.id);
       launched = this.carrySpawnQueue(launched);
       writeSession(this.config.dataDir, launched);
+      const project = this.getProject(launched.project);
       launched = await this.startAutoStartSidecars(launched, project);
       launched = this.applyRequestedStateSubscriptions(launched, intent.request.subscriptions);
-      launched = this.retireDurableSpawn(this.settlePrAlertTransferLocked(launched, "commit"));
+      launched = this.retireDurableSpawn(launched);
       const completion = this.spawnCompletions.get(record.id);
       if (completion) completion.resolve(await this.enrich(launched));
       this.spawnCompletions.delete(record.id);
@@ -24268,19 +24385,17 @@ export class SessionService {
     };
   }
 
-  private storeAttachments(
-    sessionId: string,
+  // Pure input check: spawn runs it before binding a task, storeAttachments reuses it.
+  private decodeAttachments(
     attachments: SendMessageAttachment[] | undefined,
-    defer?: (persist: PersistStagedAttachments) => void,
-  ): StoredImageAttachment[] {
+  ): Array<{ name: string; buf: Buffer }> {
     if (!attachments || attachments.length === 0) {
       return [];
     }
     if (attachments.length > MAX_ATTACHMENTS) {
       throw new Error(`Too many attachments (max ${MAX_ATTACHMENTS})`);
     }
-
-    const decoded = attachments.map((att) => {
+    return attachments.map((att) => {
       if (typeof att.name !== "string" || !NAME_RE.test(att.name)) {
         throw new Error(`Invalid attachment name: ${String(att.name)}`);
       }
@@ -24296,6 +24411,18 @@ export class SessionService {
       }
       return { name: att.name, buf };
     });
+  }
+
+  private storeAttachments(
+    sessionId: string,
+    attachments: SendMessageAttachment[] | undefined,
+    defer?: (persist: PersistStagedAttachments) => void,
+  ): StoredImageAttachment[] {
+    if (!attachments || attachments.length === 0) {
+      return [];
+    }
+
+    const decoded = this.decodeAttachments(attachments);
     const attachDir = sessionArtifactsDir(this.config.dataDir, sessionId);
     const planned = new Set<string>();
     const files = decoded.map(({ name, buf }, index) => {
@@ -24565,7 +24692,10 @@ export class SessionService {
       "id" | "tmuxSession" | "agent" | "launchCommand" | "worktreePath" | "agentSessionId"
     >,
     message: string,
-    options?: Pick<AgentMessageWriteOptions, "interrupt" | "freshLaunch" | "onPaneWritten">,
+    options?: Pick<
+      AgentMessageOptions,
+      "interrupt" | "freshLaunch" | "onPaneWritten" | "beforePaneWrite" | "verifyAgentLiveness"
+    >,
     onGeneration?: (generation: PaneGeneration) => void,
   ): Promise<{ outcome: AgentSendOutcome; generation: PaneGeneration }> {
     return this.withPaneWriteLock(session.tmuxSession, async () => {
@@ -24580,7 +24710,9 @@ export class SessionService {
         return Boolean(
           latest &&
           this.lifecycleStampMatches(latest, stamp) &&
-          (await this.paneGenerationMatches(latest, generation)),
+          (options?.verifyAgentLiveness
+            ? await options.verifyAgentLiveness(latest)
+            : await this.paneGenerationMatches(latest, generation)),
         );
       };
       const authorizeGenerationResend = (send: () => Promise<void>) =>
@@ -24708,15 +24840,17 @@ export class SessionService {
     // the agent, and an agent whose wrapper just died leaves the pane at the
     // shell prompt while the session still reads running. A cached "alive"
     // would paste the message into the shell.
-    const alive = await agentProcessAlive(
-      {
-        tmuxSession: session.tmuxSession,
-        agent: session.agent,
-        launchCommand: session.launchCommand,
-      },
-      { fresh: true },
-    );
-    if (!alive) {
+    if (
+      !options?.verifyAgentLiveness &&
+      !(await agentProcessAlive(
+        {
+          tmuxSession: session.tmuxSession,
+          agent: session.agent,
+          launchCommand: session.launchCommand,
+        },
+        { fresh: true },
+      ))
+    ) {
       throw new AgentExitedBeforeSendError(
         interruptState.interrupted
           ? `Agent process for ${session.id} exited after the interrupt; message not sent`
@@ -24731,15 +24865,18 @@ export class SessionService {
       await binding?.markWriteStart?.();
       options?.operation?.assertActive();
       if (options?.withholdPaneWrite?.()) return;
+      if (!options?.sensitive && options?.submitOnly) {
+        if (!(await options.submitOnly.stillLanded())) {
+          throw new SubmitOnlyNotLandedError();
+        }
+        options.operation?.assertActive();
+      }
       options?.beforePaneWrite?.(binding?.baseline ?? null, pastedAt);
       if (options?.sensitive) {
         await sendSensitiveMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
           agent: session.agent,
         });
       } else if (options?.submitOnly) {
-        if (!(await options.submitOnly.stillLanded())) {
-          throw new SubmitOnlyNotLandedError();
-        }
         await sendSubmitKeyToTmux(session.tmuxSession, options.operation);
       } else {
         await sendMessageToTmux(session.tmuxSession, binding?.inputText ?? message, {
@@ -26397,6 +26534,7 @@ export class SessionService {
         repoPath: project.path,
         symlinks: project.symlinks,
         closeoutOwner: owner.closeoutOwner === true,
+        ...(owner.taskId ? { taskId: owner.taskId } : {}),
         ...(agentEnv ? { extraEnv: agentEnv } : {}),
       }),
       SPUR_PROJECT_CONFIG_PATH: this.resolveConfiguredProjectConfigPath(owner.project) ?? "",
@@ -28793,6 +28931,7 @@ export class SessionService {
         agentSessionId: sessionWithAgentId.agentSessionId ?? null,
       },
     });
+    const taskId = await this.taskBinder.taskIdFor(session);
     const buildLaunchEnv = (agentLaunchId: string): Record<string, string> =>
       buildSessionEnv({
         agent: session.agent,
@@ -28805,6 +28944,7 @@ export class SessionService {
         symlinks: this.getProject(session.project).symlinks,
         closeoutOwner: session.closeoutOwner === true,
         agentLaunchId,
+        ...(taskId ? { taskId } : {}),
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
     let agentLaunchId = newAgentLaunchId();
@@ -29821,6 +29961,7 @@ export class SessionService {
         restoreClaudeRegistration = resumePlan.claudeRegistration;
       }
       restoredLaunchCommand = restoreLaunchCommand;
+      const taskId = await this.taskBinder.taskIdFor(current);
       operation?.assertActive();
       const restoreProject = this.config.projects[current.project];
       const restoreSidecarNames = manualSidecarNames(
@@ -29838,6 +29979,7 @@ export class SessionService {
         symlinks: this.getProject(current.project).symlinks,
         closeoutOwner: current.closeoutOwner === true,
         agentLaunchId: restoreAgentLaunchId,
+        ...(taskId ? { taskId } : {}),
         extraEnv: { ...sessionAgentConfig.env, ...managedLaunch.env },
       });
 
@@ -31067,7 +31209,12 @@ export class SessionService {
     if (prAlertOwnerTransfer?.kind === "owner")
       assertPrAlertRoutes(this.getProject(session.project), session.allowedTriggers);
     const bootstrap = this.isUnconfiguredProjectId(session.project);
-    const respawnRequest = resolveRespawnRequest(session, {
+    // The successor keeps the source's task, also when the source predates task binding.
+    const respawnTaskId = await this.taskBinder.taskIdFor(session);
+    const respawnSource: SessionRecord = respawnTaskId
+      ? { ...session, taskId: respawnTaskId }
+      : session;
+    const respawnRequest = resolveRespawnRequest(respawnSource, {
       ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
       ...(bootstrap ? { bootstrap: true } : {}),
       ...(request.agent ? { agent: parseAgentName(request.agent) } : {}),
@@ -31128,7 +31275,7 @@ export class SessionService {
     // already succeeded — so admission never counts the source twice.
     const spawned = await this.spawn(
       {
-        ...resolveRespawnRequest(session, {
+        ...resolveRespawnRequest(respawnSource, {
           ...(sourceSlots?.links.length ? { links: sourceSlots.links } : {}),
           ...(bootstrap ? { bootstrap: true } : {}),
           ...(!bootstrap && request.prompt !== undefined ? { prompt: request.prompt } : {}),

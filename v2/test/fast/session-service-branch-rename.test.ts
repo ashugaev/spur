@@ -78,6 +78,7 @@ function internals(service: SessionService) {
   return service as unknown as {
     enrich(record: SessionRecord): Promise<SessionView>;
     refreshDashboardCacheEntry(record: SessionRecord): Promise<void>;
+    taskBinder: { ready(): Promise<void> };
     sessionLifecycleLocks: Map<string, Promise<void>>;
     withSessionLifecycleLock(
       id: string,
@@ -90,6 +91,8 @@ function internals(service: SessionService) {
       reuse: { workspaceId: string } | null,
       take: boolean,
       written: () => void,
+      requestTaskId: string | undefined,
+      validate?: () => void,
       prepare?: () => void,
       inPlace?: {
         checkout: InPlaceResolution["checkout"];
@@ -238,6 +241,7 @@ async function fixture(nested = false, branchRegex = "^feature/[a-z]+$") {
   vi.stubEnv("SPUR_REVIEW_APP_CONFIG", policyPath);
   const service = new SessionService(configPath, undefined, { deferBackgroundLoops: true });
   fixtures.push({ dir, service });
+  await internals(service).taskBinder.ready();
   vi.spyOn(internals(service), "enrich").mockImplementation(async (record) => ({
     ...sessionView(record),
     state: "waiting",
@@ -464,10 +468,17 @@ it("branch binding: in-place identity loss precedes prepare and durable writes",
   const written = vi.fn();
   const resolve = vi.fn().mockRejectedValue(new Error("in-place Git probe timed out"));
   await expect(
-    internals(f.service).persistSpawnPlaceholder(peer, true, null, false, written, prepare, {
-      checkout: bothRoots.checkout,
-      resolve,
-    }),
+    internals(f.service).persistSpawnPlaceholder(
+      peer,
+      true,
+      null,
+      false,
+      written,
+      undefined,
+      undefined,
+      prepare,
+      { checkout: bothRoots.checkout, resolve },
+    ),
   ).rejects.toThrow("in-place Git probe timed out");
   expect(resolve).toHaveBeenCalledOnce();
   expect(prepare).not.toHaveBeenCalled();
@@ -590,6 +601,8 @@ it.each(["foreground", "queued"])(
         if (kind === "foreground") retarget();
         written(record.worktreePath);
       },
+      undefined,
+      undefined,
       kind === "queued" ? retarget : undefined,
       {
         checkout,
@@ -674,6 +687,8 @@ it.each(["foreground", "queued"])(
       null,
       false,
       () => {},
+      undefined,
+      undefined,
       kind === "queued" ? prepare : undefined,
       {
         checkout: witness.checkout,
@@ -765,6 +780,8 @@ it.each(["foreground", "queued"])(
         null,
         false,
         () => {},
+        undefined,
+        undefined,
         kind === "queued" ? prepare : undefined,
         { checkout: witness.checkout, resolve: witness.resolve },
       );
@@ -1284,6 +1301,7 @@ it("branch binding: reuse preflight cannot insert stale binding", async () => {
       { workspaceId: f.record.id },
       false,
       () => {},
+      undefined,
     ),
   ).rejects.toThrow("workspace binding changed");
   expect(f.read(child.id)).toBeNull();
@@ -1322,6 +1340,8 @@ it("branch binding: default reuse waits for rename then rejects its stale placeh
     { workspaceId: f.record.id },
     false,
     written,
+    undefined,
+    undefined,
     prepare,
   );
   const rejected = expect(reuse).rejects.toThrow("workspace binding changed");
@@ -1349,6 +1369,8 @@ it("branch binding: rename refuses changed membership when default reuse writes 
     { workspaceId: f.record.id },
     false,
     () => {},
+    undefined,
+    undefined,
     () => {
       rename = f.rename("feature/after");
     },
@@ -1378,6 +1400,8 @@ it("branch binding: stale reuse leaves PR alert ownership and placeholder unchan
       { workspaceId: f.record.id },
       false,
       written,
+      undefined,
+      undefined,
       prepare,
     ),
   ).rejects.toThrow("workspace binding changed");

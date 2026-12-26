@@ -15,6 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
   capturePaneAgentProcesses,
+  verifyPaneAgentLaunch,
   AgentProcessRef,
   AgentTerminationOutcome,
   DetachedSweepOutcome,
@@ -47,6 +48,7 @@ import type * as sessionPrModule from "../../src/session-pr.js";
 import type * as releasesCacheModule from "../../src/releases-cache.js";
 import type * as sessionMemoryModule from "../../src/session-memory.js";
 import type * as sharedMemoryModule from "../../src/shared-memory.js";
+import type * as sessionTasksModule from "../../src/session-tasks.js";
 import type * as todoModule from "../../src/todo.js";
 import type * as reapModule from "../../src/sidecars/reap.js";
 import type * as startupModule from "../../src/sidecars/startup.js";
@@ -258,6 +260,7 @@ const capturePaneAgentProcessesMock = vi.fn<typeof capturePaneAgentProcesses>(
       processes: [],
     }),
 );
+const verifyPaneAgentLaunchMock = vi.fn<typeof verifyPaneAgentLaunch>(async () => false);
 const terminateAgentProcessesMock = vi.fn<
   (processes: readonly AgentProcessRef[]) => Promise<AgentTerminationOutcome>
 >(() => Promise.resolve({ status: "clear" }));
@@ -977,6 +980,26 @@ vi.mock("../../src/review-interface-consent.js", async (importOriginal) => ({
   repositoryOf: consentRepositoryMock,
 }));
 
+// The harness replaces the whole session store, so the real binder would read and rewrite the
+// mocked records. Binding itself is covered by session-service-task-binding.test.ts.
+vi.mock("../../src/session-tasks.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof sessionTasksModule>();
+  class PassthroughTaskBinder {
+    async ready(): Promise<void> {}
+    assertSpawnTask(): void {}
+    bindPlaceholder(): string {
+      return "task-1";
+    }
+    bindRecords<T>(records: T[]): T[] {
+      return records;
+    }
+    async taskIdFor(record: { taskId?: string }): Promise<string | undefined> {
+      return record.taskId;
+    }
+  }
+  return { ...actual, SessionTaskBinder: PassthroughTaskBinder };
+});
+
 vi.mock("../../src/todo.js", async (importOriginal) => {
   const actual = await importOriginal<typeof todoModule>();
   return {
@@ -1148,6 +1171,7 @@ vi.mock("../../src/runtime-tmux.js", async (importOriginal) => {
 vi.mock("../../src/agent-processes.js", () => ({
   captureAgentProcessesForLaunch: captureAgentProcessesForLaunchMock,
   capturePaneAgentProcesses: capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunch: verifyPaneAgentLaunchMock,
   terminateAgentProcesses: terminateAgentProcessesMock,
   terminateDetachedSessionProcesses: terminateDetachedSessionProcessesMock,
   listDetachedSessionOwners: listDetachedSessionOwnersMock,
@@ -1721,6 +1745,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   const timersPromises = await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
   timerPromisesSleepMock.mockReset().mockImplementation((ms) => timersPromises.setTimeout(ms));
   rmSync(TEST_ARTIFACTS_ROOT, { recursive: true, force: true });
+  mkdirSync(TEST_ARTIFACTS_ROOT);
   resetAccountStoreMocks(accounts);
   readCodexUserConfigMock.mockReset().mockResolvedValue("");
 
@@ -2101,6 +2126,7 @@ export async function resetSessionServiceHarness(accounts: () => TestAccount[]):
   killTmuxSessionMock.mockReset().mockResolvedValue(undefined);
   captureAgentProcessesForLaunchMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
   capturePaneAgentProcessesMock.mockReset().mockResolvedValue({ status: "ok", processes: [] });
+  verifyPaneAgentLaunchMock.mockReset().mockResolvedValue(false);
   terminateAgentProcessesMock.mockReset().mockResolvedValue({ status: "clear" });
   terminateDetachedSessionProcessesMock
     .mockReset()
@@ -2478,6 +2504,7 @@ export {
   killTmuxSessionMock,
   captureAgentProcessesForLaunchMock,
   capturePaneAgentProcessesMock,
+  verifyPaneAgentLaunchMock,
   terminateAgentProcessesMock,
   terminateDetachedSessionProcessesMock,
   listDetachedSessionOwnersMock,
