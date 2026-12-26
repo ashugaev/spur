@@ -58709,8 +58709,12 @@ describe("SessionService", () => {
       await sessionServiceInternals(service).classifySessionRecord(record, {
         scanPane: scenario !== "no pane scan",
       });
-      expect(sessions.get(record.id)?.error).toBe(scenario === "new error" ? "failed" : record.error);
-      expect(sessions.get(record.id)?.agentLaunchId).toBe(scenario === "replaced" ? "new" : "launch");
+      expect(sessions.get(record.id)?.error).toBe(
+        scenario === "new error" ? "failed" : record.error,
+      );
+      expect(sessions.get(record.id)?.agentLaunchId).toBe(
+        scenario === "replaced" ? "new" : "launch",
+      );
       expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
       expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
       service.dispose();
