@@ -511,7 +511,7 @@ import {
   type SessionArtifactFile,
   withSessionArtifactInstructions,
 } from "./session-artifacts.js";
-import { sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
+import { normalizeWorkspaceReuse, sidecarOwnerId, workspaceIdOf } from "./session-desk.js";
 import { SessionTaskBinder, TASK_BACKFILL_BATCH_DESKS } from "./session-tasks.js";
 import {
   createArtifactRetentionDeps,
@@ -17399,7 +17399,7 @@ export class SessionService {
     options?: SessionSpawnOptions,
   ): Promise<SessionView> {
     const triggerBirthRequest = options?.triggerBirthKey ? birthFingerprint(request) : undefined;
-    request = normalizeShepherdSpawnRequest(request);
+    request = normalizeWorkspaceReuse(normalizeShepherdSpawnRequest(request));
     let admissionReservation = options?.admissionReservation;
     let admissionReserved = admissionReservation !== undefined;
     let stage = "validating";
@@ -18505,7 +18505,7 @@ export class SessionService {
     worktree: boolean;
     resolvedBranch: ResolvedSpawnBranch;
   } | null {
-    const raw = request.reuseWorkspaceSessionId?.trim();
+    const raw = request.reuseWorkspaceSessionId;
     if (!raw) return null;
 
     const parent = readSession(this.config.dataDir, raw);
@@ -18858,7 +18858,7 @@ export class SessionService {
     if (request.prAlertOwner !== true && !transfer) return undefined;
     if (request.prAlertOwner === true || transfer?.kind === "owner")
       assertPrAlertRoutes(this.getProject(request.project), request.allowedTriggers);
-    const reuseId = request.reuseWorkspaceSessionId?.trim();
+    const reuseId = request.reuseWorkspaceSessionId;
     if (!reuseId) return undefined;
     const anchor = readSession(this.config.dataDir, reuseId);
     if (!anchor || anchor.project !== request.project)
@@ -19112,7 +19112,7 @@ export class SessionService {
     options: BackgroundSpawnOptions = {},
   ): Promise<PreparedSpawn> {
     const triggerBirthRequest = options.triggerBirthRequest;
-    request = normalizeShepherdSpawnRequest(request);
+    request = normalizeWorkspaceReuse(normalizeShepherdSpawnRequest(request));
     let stage = "validating";
     let sessionId: string | undefined;
     let project: ProjectConfig | undefined;

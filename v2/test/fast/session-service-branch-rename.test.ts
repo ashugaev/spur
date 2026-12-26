@@ -67,7 +67,11 @@ type InPlaceResolution = Pick<SessionRecord, "branch" | "branchSource"> & {
   checkout: { cwd: string; root: string | null };
 };
 
-type FixturePreparedSpawn = { readonly placeholder: SessionRecord };
+type FixturePreparedSpawn = {
+  readonly placeholder: SessionRecord;
+  readonly request: SpawnSessionRequest;
+  readonly reuseWorkspacePath?: string;
+};
 type FixtureAdmissionWaiter = {
   projectId: string;
   reservation?: symbol;
@@ -109,6 +113,7 @@ function internals(service: SessionService) {
     logUserInput(id: string): void;
     registerDurableSpawn(record: SessionRecord): void;
     recoverDurableSpawns(): Promise<void>;
+    observeDurableRuntime(record: SessionRecord): Promise<{ state: string }>;
     startBackgroundSpawn(prepared: FixturePreparedSpawn): Promise<SessionView>;
     runBackgroundSpawnAttempt(prepared: FixturePreparedSpawn, attempt: number): Promise<unknown>;
     tryReserveSpawnAdmission(project: string): symbol | null;
@@ -571,6 +576,107 @@ it("branch binding: refused queued activation retires only its granted waiter", 
     service.admissionReservations.delete(otherToken);
   }
 });
+
+it.each(["blank", "genuine"])(
+  "branch binding: queued activation classifies a %s reuse ID consistently",
+  async (kind) => {
+    const f = await fixture();
+    const service = internals(f.service);
+    vi.spyOn(service, "prepareSessionAuthorization").mockResolvedValue(undefined);
+    const isReuse = kind === "genuine";
+    const prepared = await service.prepareBackgroundSpawn(
+      {
+        project: "fixture",
+        agent: "codex",
+        prompt: "fixture",
+        overrides: { worktree: false },
+        reuseWorkspaceSessionId: isReuse ? ` ${f.record.id}\t` : " \t\u00a0",
+      },
+      { validatedLaunchSelection: {} },
+    );
+    const persistedRequest = f.read(prepared.placeholder.id)?.spawnIntent?.request;
+    expect(persistedRequest).toBeDefined();
+    if (isReuse) {
+      expect(persistedRequest?.reuseWorkspaceSessionId).toBe(f.record.id);
+      expect(prepared.reuseWorkspacePath).toBe(realpathSync(f.repo));
+    } else {
+      expect(persistedRequest).not.toHaveProperty("reuseWorkspaceSessionId");
+      expect(prepared.reuseWorkspacePath).toBeUndefined();
+    }
+    expect(prepared.request.reuseWorkspaceSessionId).toBe(isReuse ? f.record.id : undefined);
+    const checkout = vi.spyOn(workspace, "readInPlaceCheckout").mockResolvedValue({
+      cwd: realpathSync(f.repo),
+      root: realpathSync(f.repo),
+      branch: "feature/changed-while-queued",
+    });
+    const token = Symbol("fixture admission");
+    vi.spyOn(service, "tryReserveSpawnAdmission").mockImplementation(() => {
+      service.admissionReservations.set(token, "fixture");
+      return token;
+    });
+    const launch = vi.spyOn(service, "runBackgroundSpawnAttempt").mockResolvedValue("completed");
+    void service.startBackgroundSpawn(prepared).catch(() => {});
+    await beforeDeadline(
+      Promise.all([...service.backgroundSpawnRuns]),
+      "queued reuse classification",
+    );
+    if (isReuse) {
+      expect(checkout).not.toHaveBeenCalled();
+      expect(launch).toHaveBeenCalledExactlyOnceWith(prepared, 1);
+    } else {
+      expect(checkout).toHaveBeenCalledExactlyOnceWith(f.repo);
+      expect(launch).not.toHaveBeenCalled();
+      expect(f.read(prepared.placeholder.id)?.error).toBe("Accepted in-place spawn branch changed");
+    }
+    expect(service.admissionReservations.has(token)).toBe(false);
+  },
+);
+
+it.each(["queued", "workspace_ready", "launching"] as const)(
+  "branch binding: restart revalidates legacy %s blank reuse before launch",
+  async (phase) => {
+    const f = await fixture();
+    const service = internals(f.service);
+    const queued = queuedInPlace(f.record);
+    const intent = queued.spawnIntent;
+    if (!intent) throw new Error("Missing fixture spawn intent");
+    const legacy = {
+      ...queued,
+      spawnIntent: {
+        ...intent,
+        phase,
+        request: { ...intent.request, reuseWorkspaceSessionId: " \t" },
+      },
+    };
+    const recordPath = metadata.sessionFilePath(f.dataDir, legacy.project, legacy.id);
+    writeFileSync(recordPath, JSON.stringify(legacy));
+    expect(f.read()?.spawnIntent?.request).not.toHaveProperty("reuseWorkspaceSessionId");
+    const observe = vi
+      .spyOn(service, "observeDurableRuntime")
+      .mockResolvedValue({ state: "absent" });
+    const checkout = vi.spyOn(workspace, "readInPlaceCheckout").mockResolvedValue({
+      cwd: realpathSync(f.repo),
+      root: realpathSync(f.repo),
+      branch: "feature/changed-before-restart",
+    });
+    const launch = vi.spyOn(service, "startBackgroundSpawn").mockImplementation(() => {
+      throw new Error("Fixture must not launch a recovered spawn");
+    });
+    service.registerDurableSpawn(legacy);
+    await beforeDeadline(service.recoverDurableSpawns(), "legacy reuse recovery");
+    expect(observe).toHaveBeenCalledTimes(phase === "launching" ? 1 : 0);
+    expect(checkout).toHaveBeenCalledExactlyOnceWith(f.repo);
+    expect(launch).not.toHaveBeenCalled();
+    expect(f.read()).toMatchObject({
+      error: "Accepted in-place spawn branch changed",
+      spawnIntent: { ...intent, phase },
+      spawnReceipt: legacy.spawnReceipt,
+    });
+    expect(JSON.parse(f.bytes().toString()).spawnIntent.request).not.toHaveProperty(
+      "reuseWorkspaceSessionId",
+    );
+  },
+);
 
 it.each(["foreground", "queued"])(
   "branch binding: %s placeholder keeps its admitted physical directory after symlink retarget",
