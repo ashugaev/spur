@@ -58542,7 +58542,7 @@ describe("SessionService", () => {
   });
 
   it("fails restore on a Claude startup dialog even when the agent process is live, without typing into it", async () => {
-    createSessionStore({
+    const sessions = createSessionStore({
       id: "api-1",
       project: "api",
       agent: "claude",
@@ -58563,6 +58563,7 @@ describe("SessionService", () => {
     tmuxSessionExistsMock.mockImplementation(async () => restoredTmuxCreated);
     isProcessRunningInTmuxMock.mockResolvedValue(true);
     const { ClaudeStartupDialogError } = await import("../../src/runtime-tmux.js");
+    findAgentSessionIdMock.mockResolvedValue("resolved-native-id");
     waitForTmuxReadyMock.mockRejectedValueOnce(
       new ClaudeStartupDialogError({
         sessionName: "api-1",
@@ -58582,9 +58583,23 @@ describe("SessionService", () => {
         agent: "claude",
         claudeRegistration: expect.objectContaining({
           sessionsDir: "/home/test/.claude/sessions",
+          sessionId: "resolved-native-id",
         }),
       }),
     );
+    const retained = sessions.get("api-1");
+    expect(retained?.agentSessionId).toBe("resolved-native-id");
+    expect(retained?.error).toContain("resume summary prompt");
+    lookupTmuxPanePidMock.mockResolvedValue({ status: "ok", panePid: process.pid });
+    verifyPaneAgentLaunchMock.mockResolvedValue(true);
+    readClaudeLaunchRegistrationMock.mockResolvedValue(true);
+    captureTmuxPaneMock.mockResolvedValue("────────\n❯\n────────");
+    await service.get("api-1");
+    expect(readClaudeLaunchRegistrationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "resolved-native-id" }),
+      process.pid,
+    );
+    expect(sessions.get("api-1")?.error).toBeUndefined();
     expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
     expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
   });

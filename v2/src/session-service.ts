@@ -29684,6 +29684,9 @@ export class SessionService {
             ...latest,
             status: "running",
             launchCommand: restoredLaunchCommand,
+            ...(current.agent === "claude" && !latest.agentSessionId && restoreClaudeRegistration
+              ? { agentSessionId: restoreClaudeRegistration.sessionId }
+              : {}),
             ...(authRegistration ? { auth: publicAuthSession(authRegistration) } : {}),
             ...(restoreAgentLaunchId ? { agentLaunchId: restoreAgentLaunchId } : {}),
             updatedAt: nowIso(),
