@@ -39,6 +39,7 @@ const TMP_PREFIX = ".tmp-";
 export const CLOSEOUT_VERSION = /^[1-9][0-9]*$/;
 // Every character matchesGlob treats as syntax, extglob prefixes and alternation included.
 const GLOB_MAGIC = /[*?[\]{}()!+@|]/;
+const DEPENDENCY_DIR = "node_modules";
 const DAY_MS = 86_400_000;
 
 export class CloseoutCorruptError extends Error {
@@ -204,7 +205,10 @@ function collectCandidates(
 ): Candidate[] {
   const found: Candidate[] = [];
   const deferDependencies =
-    !base.includes("node_modules") && !glob.split("/").includes("node_modules");
+    !base.includes(DEPENDENCY_DIR) &&
+    !glob
+      .split("/")
+      .some((part) => part.includes(DEPENDENCY_DIR) && matchesGlob(DEPENDENCY_DIR, part));
   const consider = (relPath: string): void => {
     if (!matchesGlob(relPath, glob)) return;
     const candidate = { root, path: relPath, glob };
@@ -252,7 +256,7 @@ function collectCandidates(
       } else if (kind === "directory") {
         if (entry.name.startsWith(".")) continue;
         // Let every include pattern reach ordinary files before spending either budget on dependencies.
-        if (deferDependencies && entry.name === "node_modules") {
+        if (deferDependencies && entry.name === DEPENDENCY_DIR) {
           pending.push({ root, glob, base: segments });
         } else {
           stack.push(segments);

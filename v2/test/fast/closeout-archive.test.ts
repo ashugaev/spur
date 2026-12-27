@@ -235,7 +235,7 @@ describe("closeout archive", () => {
     expect(readCloseoutManifest(join(sessionDir, "closeout"), "s1")?.error).toBe(manifest.error);
   });
 
-  it("spends bytes on reports first unless the pattern names dependencies", () => {
+  it("spends bytes on reports before implicitly selected dependencies", () => {
     put(join(work, "store", "node_modules", "dep.js"), "d");
     put(join(artifacts, "report.md"), "a");
     const dependency = "work/store/node_modules/dep.js";
@@ -245,9 +245,17 @@ describe("closeout archive", () => {
       { root: "work", path: "store/node_modules/dep.js", bytes: 1, reason: "max_bytes" },
     ]);
     expect(paths(write())).toEqual(["artifacts/report.md", dependency]);
-    const explicit = write({ include: ["work:**/node_modules/**", "artifacts:**"], maxBytes: 1 });
-    expect(paths(explicit)).toEqual([dependency]);
   });
+
+  it.each(["node_modules", "{node_modules,vendor}", "@(node_modules|vendor)"])(
+    "preserves priority for explicit dependency selection via %s",
+    (segment) => {
+      put(join(work, "store", "node_modules", "dep.js"), "d");
+      put(join(artifacts, "report.md"), "a");
+      const manifest = write({ include: [`work:**/${segment}/**`, "artifacts:**"], maxBytes: 1 });
+      expect(paths(manifest)).toEqual(["work/store/node_modules/dep.js"]);
+    },
+  );
 
   it("removes stale temp dirs and keeps one version per write", async () => {
     const closeoutDir = join(sessionDir, "closeout");
