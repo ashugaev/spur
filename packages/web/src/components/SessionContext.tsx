@@ -29,24 +29,13 @@ export const SessionContext = createContext<{
 export function SessionSection({
   tab,
   as: Element = "div",
-  keepMounted,
   ...props
-}: HTMLAttributes<HTMLElement> & {
-  tab: SessionTab;
-  as?: "div" | "section" | "details";
-  keepMounted?: boolean;
-}) {
+}: HTMLAttributes<HTMLElement> & { tab: SessionTab; as?: "div" | "section" | "details" }) {
   const context = useContext(SessionContext);
   if (!context) return <Element {...props} />;
-  const inactive = context.tab !== tab;
-  if (!context.panel || (inactive && !keepMounted)) return null;
-  const visibility = inactive ? { hidden: true, inert: true } : undefined;
+  if (context.tab !== tab || !context.panel) return null;
   return createPortal(
-    Element === "details" ? (
-      <details open {...props} {...visibility} />
-    ) : (
-      <Element {...props} {...visibility} />
-    ),
+    Element === "details" ? <details open {...props} /> : <Element {...props} />,
     context.panel,
   );
 }
@@ -79,14 +68,15 @@ export function SessionChips({
   );
 }
 
+/** Keep widgets in one DOM location. On desktop the sheet wrappers generate no boxes. */
 export function SessionSheet({
-  tab,
+  children,
   onSelect,
   panelRef,
   opener,
   covered,
 }: {
-  tab: SessionTab | null;
+  children: ReactNode;
   onSelect: (tab: SessionTab | null) => void;
   panelRef: (panel: HTMLDivElement | null) => void;
   opener: HTMLElement | null;
@@ -96,7 +86,10 @@ export function SessionSheet({
   const sheetRef = useRef<HTMLDivElement>(null);
   const lastFocus = useRef<HTMLElement | null>(null);
   const pointerDismissedChild = useRef(false);
+  const context = useContext(SessionContext);
+  const tab = context?.tab ?? null;
   const open = tab !== null;
+  const inactive = context && (!open || covered);
   useEffect(() => {
     if (!open) return;
     // Child dialogs own body overflow and can outlive the sheet on resize.
@@ -117,6 +110,7 @@ export function SessionSheet({
   }, [open, opener]);
 
   useEffect(() => {
+    if (!tab) return;
     const panel = sheetRef.current?.querySelector('[role="tabpanel"]');
     if (panel) panel.scrollTop = 0;
   }, [tab]);
@@ -159,11 +153,18 @@ export function SessionSheet({
 
   return (
     <div
-      className={`fixed inset-0 z-50 items-end bg-[var(--color-modal-backdrop)] pt-[max(2.75rem,var(--safe-top))] ${open ? "flex" : "hidden"}`}
-      hidden={!open}
-      inert={!open || covered || undefined}
-      aria-hidden={!open || covered || undefined}
+      className={
+        open
+          ? "fixed inset-0 z-50 flex items-end bg-[var(--color-modal-backdrop)] pt-[max(2.75rem,var(--safe-top))]"
+          : context
+            ? "hidden"
+            : "contents"
+      }
+      hidden={Boolean(context && !open)}
+      inert={inactive || undefined}
+      aria-hidden={inactive || undefined}
       onPointerDownCapture={() => {
+        if (!open) return;
         pointerDismissedChild.current = Boolean(sheetRef.current?.querySelector(nestedOverlay));
       }}
       onClick={(event) => {
@@ -173,38 +174,52 @@ export function SessionSheet({
       }}
     >
       <div
-        aria-label="Session context"
-        aria-modal="true"
-        className="flex h-[640px] max-h-full w-full flex-col border-t border-[var(--color-border-strong)] bg-[var(--color-bg-base)] pb-[var(--safe-bottom)] shadow-modal"
+        aria-label={open ? "Session context" : undefined}
+        aria-modal={open || undefined}
+        className={
+          open
+            ? "flex h-[640px] max-h-full w-full flex-col border-t border-[var(--color-border-strong)] bg-[var(--color-bg-base)] pb-[var(--safe-bottom)] shadow-modal"
+            : "contents"
+        }
         ref={sheetRef}
-        role="dialog"
+        role={open ? "dialog" : undefined}
       >
-        <div className="mx-auto mb-1 mt-2 h-1 w-9 shrink-0 bg-[var(--color-input-border)]" />
-        <div className="flex shrink-0 border-b border-[var(--color-border-default)]">
-          <Segmented<SessionTab>
-            className={styles.contextTabs}
-            idPrefix={id}
-            label="Session context"
-            onChange={onSelect}
-            options={tabs.map((value) => ({ value, label: value }))}
-            role="tab"
-            size="session"
-            value={tab ?? "Outputs"}
-          />
-          <IconCloseButton
-            label="Close session context"
-            onClick={() => onSelect(null)}
-            sizeClass="size-11 focus-visible:-outline-offset-2"
-          />
-        </div>
+        {tab ? (
+          <>
+            <div className="mx-auto mb-1 mt-2 h-1 w-9 shrink-0 bg-[var(--color-input-border)]" />
+            <div className="flex shrink-0 border-b border-[var(--color-border-default)]">
+              <Segmented<SessionTab>
+                className={styles.contextTabs}
+                idPrefix={id}
+                label="Session context"
+                onChange={onSelect}
+                options={tabs.map((value) => ({ value, label: value }))}
+                role="tab"
+                size="session"
+                value={tab}
+              />
+              <IconCloseButton
+                label="Close session context"
+                onClick={() => onSelect(null)}
+                sizeClass="size-11 focus-visible:-outline-offset-2"
+              />
+            </div>
+          </>
+        ) : null}
         <div
           aria-labelledby={tab ? segmentedTabId(id, tab) : undefined}
-          className={`${styles.contextPanel} ${FOCUS_RING_CLASS} min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere] focus-visible:-outline-offset-1`}
-          id={segmentedPanelId(id)}
-          ref={panelRef}
-          role="tabpanel"
-          tabIndex={0}
-        />
+          className={
+            open
+              ? `${styles.contextPanel} ${FOCUS_RING_CLASS} min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere] focus-visible:-outline-offset-1`
+              : "contents"
+          }
+          id={open ? segmentedPanelId(id) : undefined}
+          ref={context ? panelRef : undefined}
+          role={open ? "tabpanel" : undefined}
+          tabIndex={open ? 0 : undefined}
+        >
+          {children}
+        </div>
       </div>
     </div>
   );

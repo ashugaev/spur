@@ -11212,12 +11212,17 @@ describe("SessionDetail snippets", () => {
     expect(screen.getByTitle("Picker")).toBe(frame);
   });
 
-  it("keeps a phone widget draft across tabs and sheet dismissal without activating the hidden frame", async () => {
+  it("keeps a phone widget draft across tabs, dismissal and rotation without activating the hidden frame", async () => {
     const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(width < 40rem)",
-    }));
+    const phone = Object.assign(new EventTarget(), { matches: true });
+    const resize = (width: number) =>
+      act(() => {
+        phone.matches = width < 640;
+        phone.dispatchEvent(Object.assign(new Event("change"), { matches: phone.matches }));
+      });
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      query === "(width < 40rem)" ? (phone as MediaQueryList) : matchMedia(query),
+    );
     const file = `snippet.${SID}.picker.html`;
     const fetch = mockSession({
       artifacts: [artifact(file)],
@@ -11258,6 +11263,25 @@ describe("SessionDetail snippets", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(outputs).toHaveFocus();
     expect(screen.queryByRole("dialog", { name: "Session context" })).toBeNull();
+    fireEvent.click(outputs);
+    resize(844);
+    expect(document.documentElement.style.overflow).toBe("");
+    expect(screen.queryByRole("dialog", { name: "Session context" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /^Widgets/ }));
+    expect(screen.getByRole("tabpanel", { name: /^Widgets/ })).toContainElement(frame);
+    expect(frame.closest("[inert]")).toBeNull();
+    expect(frame.contentDocument!.querySelector("input")?.value).toBe("in progress");
+    resize(390);
+    expect(frame).not.toBeVisible();
+    expect(frame.closest("[inert]")).not.toBeNull();
+    const reopened = screen.getByRole("button", { name: /^Outputs/ });
+    fireEvent.click(reopened);
+    expect(screen.getByRole("tab", { name: "Outputs" })).toHaveFocus();
+    expect(screen.getByTitle("Picker")).toBe(frame);
+    expect(frame.contentDocument!.querySelector("input")?.value).toBe("in progress");
+    expect(loads()).toHaveLength(1);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(reopened).toHaveFocus();
     rerender(<SessionDetail sessionId="api-other" />);
     expect(frame).not.toBeInTheDocument();
   });

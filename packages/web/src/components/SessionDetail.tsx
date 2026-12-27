@@ -2249,15 +2249,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [session?.artifacts, session?.id],
   );
   const genericArtifacts = snippetPartition.generic;
-  // Keep the portal host and iframe connected after the first visit. Reparenting reloads it.
+  // Defer phone widget startup until Outputs opens. A resize must never reparent a live iframe.
   const [widgetOwner, setWidgetOwner] = useState<string | null>(null);
   const hasWidgets = snippetPartition.owned.length > 0;
   const widgetKey = JSON.stringify([sessionId, session?.lifecycle?.instanceId]);
   useEffect(() => {
-    if (!phone || !hasWidgets || session?.id !== sessionId) setWidgetOwner(null);
-    else if (contextTab === "Outputs") setWidgetOwner(widgetKey);
+    if (!hasWidgets || session?.id !== sessionId) setWidgetOwner(null);
+    else if (!phone || contextTab === "Outputs") setWidgetOwner(widgetKey);
   }, [phone, hasWidgets, contextTab, session?.id, sessionId, widgetKey]);
-  const keepWidgets = phone && hasWidgets && widgetOwner === widgetKey;
+  const showWidgets = !phone || (hasWidgets && contextTab === "Outputs");
+  const keepWidgets = showWidgets || (hasWidgets && widgetOwner === widgetKey);
   const snippetCanSend = session ? canSendMessage(session) : false;
   const snippetState = session?.state;
   const snippetStatus = session?.status;
@@ -3425,7 +3426,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           {/* Content */}
           <div
             data-session-workspace
-            inert={sheetOpen || undefined}
             className={cn(
               styles.workspace,
               "mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start",
@@ -3601,7 +3601,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 }
                 className={phone || activePane === "chat" ? styles.chatPane : styles.widgetsPane}
               >
-                <div hidden={!phone && activePane !== "chat"} className={styles.chatTranscript}>
+                <div
+                  hidden={!phone && activePane !== "chat"}
+                  inert={sheetOpen || undefined}
+                  className={styles.chatTranscript}
+                >
                   {/* Conversation dialog - all agents */}
                   <ConversationView
                     fillAvailableHeight
@@ -3621,32 +3625,47 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     onAnswer={handleAnswer}
                   />
                 </div>
-                <SessionSection
-                  tab="Outputs"
-                  key={phone ? widgetKey : undefined}
-                  keepMounted={keepWidgets}
-                  hidden={phone ? !hasWidgets : activePane !== "widgets"}
-                  className={
-                    !phone && snippetPartition.owned.length === 1 ? styles.singleWidget : undefined
-                  }
-                  role={phone ? undefined : "tabpanel"}
-                  id={segmentedPanelId(paneId, "widgets")}
-                  aria-label={fullscreen ? "Widgets" : undefined}
-                  aria-labelledby={
-                    phone || fullscreen ? undefined : segmentedTabId(paneId, "widgets")
-                  }
-                >
-                  {snippetSessionView && hasWidgets ? (
-                    <SnippetsSection
-                      files={snippetPartition.owned}
-                      session={snippetSessionView}
-                      sessionId={session.id}
-                    />
-                  ) : (
-                    <p className="p-4 text-[var(--color-text-secondary)]">No widgets.</p>
-                  )}
-                </SessionSection>
+                {sheetOpen || keepWidgets ? (
+                  <SessionSheet
+                    opener={contextOpener.current}
+                    onSelect={setContextTab}
+                    panelRef={setContextPanel}
+                    covered={Boolean(
+                      selectedArtifact || sidecarTerminalOpen || sidecarPortConflict,
+                    )}
+                  >
+                    {keepWidgets ? (
+                      <div
+                        key={widgetKey}
+                        hidden={phone ? !showWidgets : activePane !== "widgets"}
+                        inert={!showWidgets || undefined}
+                        className={
+                          !phone && snippetPartition.owned.length === 1
+                            ? styles.singleWidget
+                            : undefined
+                        }
+                        role={phone ? undefined : "tabpanel"}
+                        id={segmentedPanelId(paneId, "widgets")}
+                        aria-label={fullscreen ? "Widgets" : undefined}
+                        aria-labelledby={
+                          phone || fullscreen ? undefined : segmentedTabId(paneId, "widgets")
+                        }
+                      >
+                        {snippetSessionView && hasWidgets ? (
+                          <SnippetsSection
+                            files={snippetPartition.owned}
+                            session={snippetSessionView}
+                            sessionId={session.id}
+                          />
+                        ) : (
+                          <p className="p-4 text-[var(--color-text-secondary)]">No widgets.</p>
+                        )}
+                      </div>
+                    ) : null}
+                  </SessionSheet>
+                ) : null}
                 <div
+                  inert={sheetOpen || undefined}
                   hidden={!phone && activePane !== "chat"}
                   className={phone ? cn(styles.composer, "space-y-2") : "shrink-0 space-y-4"}
                 >
@@ -4372,15 +4391,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             </div>
           </div>
 
-          {sheetOpen || keepWidgets ? (
-            <SessionSheet
-              tab={contextTab}
-              opener={contextOpener.current}
-              onSelect={setContextTab}
-              panelRef={setContextPanel}
-              covered={Boolean(selectedArtifact || sidecarTerminalOpen || sidecarPortConflict)}
-            />
-          ) : null}
           {/* Logs modal */}
           <div className="relative z-[100]" ref={setOverlayContainer}>
             {askOpen ? (
