@@ -356,6 +356,33 @@ describe("closeout archive", () => {
     for (let i = 0; i < CLOSEOUT_WALK_MAX_ENTRIES - 5; i += 1) {
       put(join(artifacts, `f${i}.txt`), "f");
     }
+    const workspace = join(base, "workspace");
+    put(join(workspace, "report.md"), "r");
+    const last = (selection: string) =>
+      write({
+        roots: { workspace },
+        include: ["artifacts:*.log", selection, "workspace:*.md"],
+        maxBytes: 1,
+      });
+    const earlier = "work:*/node_modules/*.md";
+    const one = last(earlier);
+    expect.soft(paths(one)).toEqual(["work/vendor/node_modules/dep.md"]);
+    expect(one.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    for (const unrelated of ["work:*/n*/pkg/node_modules/*.md", "work:*/node_modules/*.txt"]) {
+      const report = last(unrelated);
+      expect.soft(paths(report), unrelated).toEqual(["workspace/report.md"]);
+      expect(report.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    }
+    renameSync(join(outer, "dep.md"), join(base, "dep.md"));
+    const none = last(earlier);
+    expect(paths(none)).toEqual(["workspace/report.md"]);
+    expect(none.error).toBeUndefined();
+    renameSync(join(base, "dep.md"), join(outer, "dep.md"));
+    renameSync(join(artifacts, "f0.txt"), join(base, "f0.txt"));
+    const two = last(earlier);
+    expect(paths(two)).toEqual(["work/vendor/node_modules/dep.md"]);
+    expect(two.error).toBeUndefined();
+    renameSync(join(base, "f0.txt"), join(artifacts, "f0.txt"));
     const include = ["work:*/node_modules/*.md", "artifacts:*.md"];
     for (const delta of [-1, 0, 1]) {
       if (delta >= 0) put(join(artifacts, `more${delta}.txt`), "x");

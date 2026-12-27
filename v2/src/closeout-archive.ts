@@ -281,15 +281,19 @@ function collectCandidates(
   const { root, glob, base, explicit, index } = pattern;
   const rootDir = walk.roots[root];
   if (rootDir === null) return;
-  const consider = (segments: string[]): void => {
+  const consider = (segments: string[], explicitOnly = false): boolean => {
     const path = segments.join("/");
-    if (!matchesGlob(path, glob)) return;
+    if (!matchesGlob(path, glob)) return false;
     // A deferred walk can still discover an explicitly selected file through a globstar.
     const implicit =
       segments.slice(0, -1).includes(DEPENDENCY_DIR) &&
       !explicit.some(({ files }) => matchesGlob(path, files));
     const candidate = { root, path, glob, index, implicit };
-    if (!isForeignOrExcludedCapture(candidate, walk.sessionId)) walk.found.push(candidate);
+    if ((explicitOnly && implicit) || isForeignOrExcludedCapture(candidate, walk.sessionId)) {
+      return false;
+    }
+    walk.found.push(candidate);
+    return true;
   };
   // lstat every base segment: a symlink anywhere on the literal path ends the pattern.
   const baseKind = ((): "file" | "directory" | "other" => {
@@ -340,13 +344,15 @@ function collectCandidates(
         : "fits";
     if (fit !== "fits") {
       const before = walk.left;
-      const reserved = Math.ceil(walk.left / 2);
-      const queue = searches(walk);
+      // Only a named selection from an earlier include can claim the last entry.
+      const reserved = before === 1 ? 0 : Math.ceil(before / 2);
+      const queue = before === 1 ? walk.selected : searches(walk);
       for (const [i, pending] of queue.entries()) {
-        if (i < next) continue;
+        if (i < next || (before === 1 && pending.index >= index)) continue;
         if (walk.left <= reserved) break;
         const share = Math.ceil((walk.left - reserved) / (queue.length - i));
         collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
+        if (before === 1) break;
       }
       // Only reorder an exact fit that actually lost capacity. Its entries are bounded by
       // the walk limit, including any previously charged probe paths.
@@ -367,6 +373,11 @@ function collectCandidates(
       // Resume through intermediate directories to retain sibling matches. Count each edge once.
       const seen = pattern.probed.size ? pattern.probed.get(segments.join("/")) : undefined;
       if (seen === "selected") continue;
+      // A zero reserve offers one entry. An unmatched search leaves it for the direct walk.
+      if (!seen && reserve === 0) {
+        if (entry.isFile() && consider(segments, true)) walk.left -= 1;
+        return;
+      }
       if (!seen && --walk.left < 0) return;
       const kind = entryKind(entry, join(rootDir, ...segments));
       if (kind === "file") {
