@@ -2249,6 +2249,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [session?.artifacts, session?.id],
   );
   const genericArtifacts = snippetPartition.generic;
+  // Keep the portal host and iframe connected after the first visit. Reparenting reloads it.
+  const [widgetOwner, setWidgetOwner] = useState<string | null>(null);
+  const hasWidgets = snippetPartition.owned.length > 0;
+  const widgetKey = JSON.stringify([sessionId, session?.lifecycle?.instanceId]);
+  useEffect(() => {
+    if (!phone || !hasWidgets || session?.id !== sessionId) setWidgetOwner(null);
+    else if (contextTab === "Outputs") setWidgetOwner(widgetKey);
+  }, [phone, hasWidgets, contextTab, session?.id, sessionId, widgetKey]);
+  const keepWidgets = phone && hasWidgets && widgetOwner === widgetKey;
   const snippetCanSend = session ? canSendMessage(session) : false;
   const snippetState = session?.state;
   const snippetStatus = session?.status;
@@ -3614,7 +3623,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </div>
                 <SessionSection
                   tab="Outputs"
-                  hidden={phone ? snippetPartition.owned.length === 0 : activePane !== "widgets"}
+                  key={phone ? widgetKey : undefined}
+                  keepMounted={keepWidgets}
+                  hidden={phone ? !hasWidgets : activePane !== "widgets"}
                   className={
                     !phone && snippetPartition.owned.length === 1 ? styles.singleWidget : undefined
                   }
@@ -3625,7 +3636,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     phone || fullscreen ? undefined : segmentedTabId(paneId, "widgets")
                   }
                 >
-                  {snippetSessionView && snippetPartition.owned.length > 0 ? (
+                  {snippetSessionView && hasWidgets ? (
                     <SnippetsSection
                       files={snippetPartition.owned}
                       session={snippetSessionView}
@@ -4361,7 +4372,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             </div>
           </div>
 
-          {phone && contextTab ? (
+          {sheetOpen || keepWidgets ? (
             <SessionSheet
               tab={contextTab}
               opener={contextOpener.current}

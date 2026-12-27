@@ -11212,6 +11212,56 @@ describe("SessionDetail snippets", () => {
     expect(screen.getByTitle("Picker")).toBe(frame);
   });
 
+  it("keeps a phone widget draft across tabs and sheet dismissal without activating the hidden frame", async () => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(width < 40rem)",
+    }));
+    const file = `snippet.${SID}.picker.html`;
+    const fetch = mockSession({
+      artifacts: [artifact(file)],
+      files: { [file]: manifestHtml("picker", "Picker") },
+    });
+    const { rerender } = render(<SessionDetail sessionId={SID} />);
+    const outputs = await screen.findByRole("button", { name: /^Outputs/ });
+    const loads = () => fetch.mock.calls.filter(([url]) => String(url).endsWith(file));
+    const taskChip = screen.getByRole("button", { name: /^Task/ });
+    fireEvent.click(taskChip);
+    expect(loads()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("tab", { name: "Outputs" }));
+    const frame = await screen.findByTitle<HTMLIFrameElement>("Picker");
+    const input = frame.contentDocument!.createElement("input");
+    frame.contentDocument!.body.append(input);
+    input.value = "in progress";
+    const task = screen.getByRole("tab", { name: "Task" });
+    fireEvent.click(task);
+    expect(frame).not.toBeVisible();
+    expect(frame.closest("[inert]")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Picker fullscreen" })).toBeNull();
+    task.focus();
+    fireEvent.keyDown(task, { key: "Tab", shiftKey: true });
+    expect(document.activeElement?.closest("[inert]")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Outputs" }));
+    expect(screen.getByTitle("Picker")).toBe(frame);
+    fireEvent.click(screen.getByRole("button", { name: "Close session context" }));
+    expect(taskChip).toHaveFocus();
+    expect(document.documentElement.style.overflow).toBe("");
+    expect(frame).not.toBeVisible();
+    expect(frame.closest("[inert]")).not.toBeNull();
+    fireEvent.click(outputs);
+    expect(screen.getByRole("tab", { name: "Outputs" })).toHaveFocus();
+    expect(screen.getByTitle("Picker")).toBe(frame);
+    expect(frame.closest("[inert]")).toBeNull();
+    expect(frame.contentDocument!.querySelector("input")?.value).toBe("in progress");
+    expect(loads()).toHaveLength(1);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(outputs).toHaveFocus();
+    expect(screen.queryByRole("dialog", { name: "Session context" })).toBeNull();
+    rerender(<SessionDetail sessionId="api-other" />);
+    expect(frame).not.toBeInTheDocument();
+  });
+
   it("prunes every v1 snippet record and v2 records older than 7 days on mount, keeps budget keys", async () => {
     const day = 24 * 60 * 60 * 1000;
     const record = (updatedAt: number) =>
