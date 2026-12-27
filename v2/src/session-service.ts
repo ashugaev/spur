@@ -32913,25 +32913,6 @@ export class SessionService {
 
         if (session.queuedMessages?.awaitingPrompt) {
           const waitOutcome = await this.waitForQueuedMessage(sessionId);
-          if (waitOutcome === "ready") {
-            const latest = readSession(this.config.dataDir, sessionId);
-            if (!latest?.queuedMessages?.awaitingPrompt) {
-              continue;
-            }
-            writeSession(
-              this.config.dataDir,
-              withQueuedMessages(
-                {
-                  ...latest,
-                  updatedAt: nowIso(),
-                },
-                queuedMessages(latest),
-                false,
-              ),
-            );
-            continue;
-          }
-
           if (waitOutcome === "stopped") {
             // deliveryStopped means daemon shutdown, not drift: stay silent so
             // dispose() never produces a diagnostic event, matching the
@@ -32973,20 +32954,22 @@ export class SessionService {
             return;
           }
 
-          const latest = readSession(this.config.dataDir, sessionId);
-          if (latest?.queuedMessages?.awaitingPrompt) {
-            writeSession(
-              this.config.dataDir,
-              withQueuedMessages(
-                {
-                  ...latest,
-                  updatedAt: nowIso(),
-                },
-                queuedMessages(latest),
-                false,
-              ),
-            );
+          // A prompt or exit observed on the old pane cannot settle its replacement.
+          // Clearing the marker during launch also invalidates the restore input stamp.
+          if (this.launchesInFlight.has(sessionId)) {
+            await sleep(PIPELINE_POLL_INTERVAL_MS);
+            continue;
           }
+          const latest = readSession(this.config.dataDir, sessionId);
+          if (
+            !latest?.queuedMessages?.awaitingPrompt ||
+            latest.agentLaunchId !== session.agentLaunchId
+          )
+            continue;
+          writeSession(
+            this.config.dataDir,
+            withQueuedMessages({ ...latest, updatedAt: nowIso() }, queuedMessages(latest), false),
+          );
           continue;
         }
 

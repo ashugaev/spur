@@ -58460,6 +58460,87 @@ describe("SessionService", () => {
     expect(restored.state).toBe("working");
   });
 
+  it.each(["exited", "ready"] as const)(
+    "keeps a prior Codex queue wait (%s) from rewriting the provisional restore",
+    async (outcome) => {
+      const record = runningSession({
+        agent: "codex",
+        launchCommand: agentLaunchCommand("codex"),
+        agentLaunchId: "prior-launch",
+        queuedMessages: { messages: [], awaitingPrompt: true },
+      });
+      const sessions = createSessionStore(record);
+      mockOwnershipAgent("codex");
+      mockExitedThenRestoredProcess();
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      let settle!: (result: string) => void;
+      const priorWait = new Promise<string>((resolve) => {
+        settle = resolve;
+      });
+      const wait = vi
+        .spyOn(internals, "waitForQueuedMessage")
+        .mockResolvedValue("ready")
+        .mockReturnValueOnce(priorWait);
+      const delivery = internals.runDeliveryLoop(record.id);
+      expect(wait).toHaveBeenCalledOnce();
+      sessions.set(record.id, {
+        ...record,
+        status: "errored",
+        error: "Agent runtime exited unexpectedly.",
+      });
+      waitForTmuxReadyMock.mockImplementationOnce(async () => {
+        const provisional = sessions.get(record.id)!;
+        expect(provisional.agentLaunchId).not.toBe(record.agentLaunchId);
+        vi.setSystemTime(Date.now() + 1);
+        settle(outcome);
+        await Promise.resolve();
+      });
+      try {
+        await expect(service.restore(record.id)).resolves.toMatchObject({ status: "running" });
+        expect(sendMessageToTmuxMock).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await delivery;
+        expect(sessions.get(record.id)?.queuedMessages).toBeUndefined();
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it("waits for the replacement launch before draining its queued follow-up", async () => {
+    const record = runningSession({
+      agentLaunchId: "old",
+      queuedMessages: { messages: [], awaitingPrompt: true },
+    });
+    const sessions = createSessionStore(record);
+    const service = await createDisposedSessionService();
+    const internals = sessionServiceInternals(service);
+    const replacement = {
+      ...record,
+      agentLaunchId: "new",
+      queuedMessages: { messages: ["follow-up"], awaitingPrompt: true },
+    };
+    const wait = vi
+      .spyOn(internals, "waitForQueuedMessage")
+      .mockImplementationOnce(async () => {
+        sessions.set(record.id, replacement);
+        return "exited";
+      })
+      .mockImplementationOnce(async () => {
+        service.dispose();
+        return "stopped";
+      });
+    try {
+      await internals.runDeliveryLoop(record.id);
+      expect(wait).toHaveBeenCalledTimes(2);
+      expect(sessions.get(record.id)).toEqual(replacement);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("restores codex without waiting for submit ack on the restore prompt", async () => {
     buildAgentRestorePlanMock.mockResolvedValue({
       launchCommand:
