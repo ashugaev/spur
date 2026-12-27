@@ -219,14 +219,34 @@ describe("closeout archive", () => {
     expect(paths(manifest)).toEqual(["artifacts/.github/x.yml"]);
   });
 
-  it("records an error and keeps partial files when the walk budget is exhausted", async () => {
+  it("keeps reports from both roots when dependencies exhaust the walk budget", () => {
+    put(join(work, "summary.md"), "w");
+    put(join(artifacts, "report.md"), "a");
     for (let i = 0; i < CLOSEOUT_WALK_MAX_ENTRIES + 1; i += 1)
-      put(join(artifacts, `f${i}.txt`), "x");
-    const manifest = await write();
+      put(join(work, "store", "node_modules", `f${i}.txt`), "x");
+    const manifest = write({ maxBytes: 3 });
     expect(manifest.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
-    expect(manifest.files.length).toBeGreaterThan(0);
+    expect(paths(manifest)).toEqual([
+      "artifacts/report.md",
+      expect.stringMatching(/^work\/store\//),
+      "work/summary.md",
+    ]);
     expect(existsSync(join(sessionDir, "closeout", "1", "manifest.json"))).toBe(true);
     expect(readCloseoutManifest(join(sessionDir, "closeout"), "s1")?.error).toBe(manifest.error);
+  });
+
+  it("spends bytes on reports first unless the pattern names dependencies", () => {
+    put(join(work, "store", "node_modules", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    const dependency = "work/store/node_modules/dep.js";
+    const tight = write({ maxBytes: 1 });
+    expect(paths(tight)).toEqual(["artifacts/report.md"]);
+    expect(tight.skipped).toEqual([
+      { root: "work", path: "store/node_modules/dep.js", bytes: 1, reason: "max_bytes" },
+    ]);
+    expect(paths(write())).toEqual(["artifacts/report.md", dependency]);
+    const explicit = write({ include: ["work:**/node_modules/**", "artifacts:**"], maxBytes: 1 });
+    expect(paths(explicit)).toEqual([dependency]);
   });
 
   it("removes stale temp dirs and keeps one version per write", async () => {

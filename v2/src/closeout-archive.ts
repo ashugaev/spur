@@ -102,11 +102,13 @@ interface Candidate {
 interface Pattern {
   root: CloseoutRoot;
   glob: string;
+  base: string[];
 }
 
 function parsePattern(pattern: string): Pattern {
   const colon = pattern.indexOf(":");
-  return { root: pattern.slice(0, colon) as CloseoutRoot, glob: pattern.slice(colon + 1) };
+  const glob = pattern.slice(colon + 1);
+  return { root: pattern.slice(0, colon) as CloseoutRoot, glob, base: literalBase(glob) };
 }
 
 function literalBase(glob: string): string[] {
@@ -194,14 +196,15 @@ class WalkBudgetError extends Error {
 
 function collectCandidates(
   sessionId: string,
-  root: CloseoutRoot,
+  { root, glob, base }: Pattern,
   rootDir: string,
-  glob: string,
+  pending: Pattern[],
   budget: { left: number },
   unreadable: CloseoutManifest["skipped"],
 ): Candidate[] {
   const found: Candidate[] = [];
-  const base = literalBase(glob);
+  const deferDependencies =
+    !base.includes("node_modules") && !glob.split("/").includes("node_modules");
   const consider = (relPath: string): void => {
     if (!matchesGlob(relPath, glob)) return;
     const candidate = { root, path: relPath, glob };
@@ -247,7 +250,13 @@ function collectCandidates(
       if (kind === "file") {
         consider(segments.join("/"));
       } else if (kind === "directory") {
-        if (!entry.name.startsWith(".")) stack.push(segments);
+        if (entry.name.startsWith(".")) continue;
+        // Let every include pattern reach ordinary files before spending either budget on dependencies.
+        if (deferDependencies && entry.name === "node_modules") {
+          pending.push({ root, glob, base: segments });
+        } else {
+          stack.push(segments);
+        }
       } else if (kind === "unknown") {
         unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
       }
@@ -428,16 +437,7 @@ function buildArchive(
     for (const pattern of patterns) {
       const rootDir = roots[pattern.root];
       if (rootDir === null) continue;
-      add(
-        collectCandidates(
-          input.sessionId,
-          pattern.root,
-          rootDir,
-          pattern.glob,
-          budget,
-          manifest.skipped,
-        ),
-      );
+      add(collectCandidates(input.sessionId, pattern, rootDir, patterns, budget, manifest.skipped));
     }
   } catch (error) {
     if (!(error instanceof WalkBudgetError)) throw error;
