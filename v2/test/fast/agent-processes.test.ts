@@ -1549,6 +1549,13 @@ describe("scanUnownedAgentProcesses / checkAgentProcessOwnership", () => {
   });
 });
 
+// Only the explicit self/ancestor controls should put the runner in the table.
+const adoptiveParentPid = process.pid + 1;
+const tmuxPid = process.pid + 2;
+const detachedPid = process.pid + 3;
+const secondDetachedPid = process.pid + 4;
+const thirdDetachedPid = process.pid + 5;
+
 describe("terminateDetachedSessionProcesses", () => {
   const TOOL_DIR = "/data/session-tools/api-1";
   const markers = (launch: string, toolDir = TOOL_DIR, session = "api-1") => ({
@@ -1569,7 +1576,7 @@ describe("terminateDetachedSessionProcesses", () => {
     fakeTable = rows;
     identities = new Map(rows.map((row) => [row.pid, `start-${row.pid}`]));
   };
-  const sweep = (tmuxServerPid: number | null = 4844) =>
+  const sweep = (tmuxServerPid: number | null = tmuxPid) =>
     terminateDetachedSessionProcesses(
       { sessionId: "api-1", sessionToolDir: TOOL_DIR, tmuxServerPid },
       { hupGraceMs: 0, termGraceMs: 0, killGraceMs: 0 },
@@ -1579,7 +1586,8 @@ describe("terminateDetachedSessionProcesses", () => {
   it.each(["identity-before", "markers", "identity-after"] as const)(
     "cancellation after held %s prevents detached termination",
     async (boundary) => {
-      setTable([proc(5001, 1201, markers("L1"))]);
+      setTable([proc(detachedPid, adoptiveParentPid, markers("L1"))]);
+      const identity = `start-${detachedPid}`;
       const controller = new AbortController();
       let release!: () => void;
       let started!: () => void;
@@ -1596,12 +1604,11 @@ describe("terminateDetachedSessionProcesses", () => {
           return { status: "ok", values: markers("L1") };
         });
       } else {
-        if (boundary === "identity-after")
-          readProcessIdentityMock.mockResolvedValueOnce("start-5001");
+        if (boundary === "identity-after") readProcessIdentityMock.mockResolvedValueOnce(identity);
         readProcessIdentityMock.mockImplementationOnce(async () => {
           started();
           await held;
-          return "start-5001";
+          return identity;
         });
       }
       const pass = terminateDetachedSessionProcesses(
@@ -1624,23 +1631,31 @@ describe("terminateDetachedSessionProcesses", () => {
 
   it("signals a subreaper-adopted daemon and its child, any launch generation", async () => {
     setTable([
-      proc(5001, 1201, markers("L1")),
-      proc(5002, 5001, markers("L1")),
-      proc(5003, 1201, markers("L0")),
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+      proc(secondDetachedPid, detachedPid, markers("L1")),
+      proc(thirdDetachedPid, adoptiveParentPid, markers("L0")),
     ]);
     expect(await sweep()).toEqual({ status: "clear", matched: 3 });
-    expect(signalled()).toEqual([5001, 5002, 5003]);
+    expect(signalled()).toEqual([detachedPid, secondDetachedPid, thirdDetachedPid]);
   });
 
   it("with agentLaunchId signals only that exact launch", async () => {
-    setTable([proc(5001, 1201, markers("L1")), proc(5002, 1201, markers("L2"))]);
+    setTable([
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+      proc(secondDetachedPid, adoptiveParentPid, markers("L2")),
+    ]);
     expect(
       await terminateDetachedSessionProcesses(
-        { sessionId: "api-1", sessionToolDir: TOOL_DIR, tmuxServerPid: 4844, agentLaunchId: "L1" },
+        {
+          sessionId: "api-1",
+          sessionToolDir: TOOL_DIR,
+          tmuxServerPid: tmuxPid,
+          agentLaunchId: "L1",
+        },
         { hupGraceMs: 0, termGraceMs: 0, killGraceMs: 0 },
       ),
     ).toEqual({ status: "clear", matched: 1 });
-    expect(signalled()).toEqual([5001]);
+    expect(signalled()).toEqual([detachedPid]);
   });
 
   it.each([
@@ -1649,23 +1664,29 @@ describe("terminateDetachedSessionProcesses", () => {
     ["other session id", markers("L1", TOOL_DIR, "api-2")],
     ["no markers", {}],
   ])("does not signal %s", async (_label, env) => {
-    setTable([proc(5001, 1201, env), proc(5002, 1201, markers("L1"))]);
+    setTable([
+      proc(detachedPid, adoptiveParentPid, env),
+      proc(secondDetachedPid, adoptiveParentPid, markers("L1")),
+    ]);
     await sweep();
-    expect(signalled()).toEqual([5002]);
+    expect(signalled()).toEqual([secondDetachedPid]);
   });
 
   it("does not signal a row whose identity changes between reads", async () => {
-    setTable([proc(5001, 1201, markers("L1")), proc(5002, 1201, markers("L1"))]);
-    // The sweep's second identity read of 5001 sees a different token. The
+    setTable([
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+      proc(secondDetachedPid, adoptiveParentPid, markers("L1")),
+    ]);
+    // The sweep's second identity read of the first process sees a different token. The
     // termination re-check uses its own reader, so only the sweep's after-read
     // can reject the row.
-    let reads5001 = 0;
+    let identityReads = 0;
     readProcessIdentityMock.mockImplementation(async (pid: number) =>
-      pid === 5001 && ++reads5001 === 2 ? "replacement" : (identities.get(pid) ?? null),
+      pid === detachedPid && ++identityReads === 2 ? "replacement" : (identities.get(pid) ?? null),
     );
     try {
       await terminateDetachedSessionProcesses(
-        { sessionId: "api-1", sessionToolDir: TOOL_DIR, tmuxServerPid: 4844 },
+        { sessionId: "api-1", sessionToolDir: TOOL_DIR, tmuxServerPid: tmuxPid },
         {
           hupGraceMs: 0,
           termGraceMs: 0,
@@ -1678,25 +1699,25 @@ describe("terminateDetachedSessionProcesses", () => {
         async (pid: number) => identities.get(pid) ?? null,
       );
     }
-    expect(signalled()).toEqual([5002]);
+    expect(signalled()).toEqual([secondDetachedPid]);
   });
 
   it("returns unavailable without signalling when env is unreadable", async () => {
-    setTable([proc(5001, 1201, markers("L1"))]);
+    setTable([proc(detachedPid, adoptiveParentPid, markers("L1"))]);
     envReadable = false;
     expect(await sweep()).toEqual({ status: "unavailable" });
     expect(signalPidMock).not.toHaveBeenCalled();
   });
 
   it("returns unavailable without signalling when the process table is unavailable", async () => {
-    setTable([proc(5001, 1201, markers("L1"))]);
+    setTable([proc(detachedPid, adoptiveParentPid, markers("L1"))]);
     processSnapshotUnavailable = true;
     expect(await sweep()).toEqual({ status: "unavailable" });
     expect(signalPidMock).not.toHaveBeenCalled();
   });
 
   it("returns unavailable when this process carries the session id", async () => {
-    setTable([proc(5001, 1201, markers("L1"))]);
+    setTable([proc(detachedPid, adoptiveParentPid, markers("L1"))]);
     vi.stubEnv("SPUR_SESSION", "api-1");
     try {
       expect(await sweep()).toEqual({ status: "unavailable" });
@@ -1707,39 +1728,58 @@ describe("terminateDetachedSessionProcesses", () => {
   });
 
   it("never signals this process or its ancestors", async () => {
+    const ancestorPid = process.pid + 10;
+    const parentPid = ancestorPid + 1;
     setTable([
-      proc(7001, 1, markers("L1")),
-      proc(7002, 7001, markers("L1")),
-      proc(process.pid, 7002, markers("L1")),
-      proc(5001, 1201, markers("L1")),
+      proc(ancestorPid, 1, markers("L1")),
+      proc(parentPid, ancestorPid, markers("L1")),
+      proc(process.pid, parentPid, markers("L1")),
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
     ]);
     await sweep();
-    expect(signalled()).toEqual([5001]);
+    expect(signalled()).toEqual([detachedPid]);
   });
 
   it("never signals the tmux server, even carrying all markers", async () => {
-    setTable([proc(4844, 1201, markers("L1")), proc(5001, 1201, markers("L1"))]);
-    await sweep(4844);
-    expect(signalled()).toEqual([5001]);
+    setTable([
+      proc(tmuxPid, adoptiveParentPid, markers("L1")),
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+    ]);
+    await sweep(tmuxPid);
+    expect(signalled()).toEqual([detachedPid]);
   });
 
   it("signals every marked row when no tmux server exists", async () => {
-    setTable([proc(4844, 1201, markers("L1")), proc(5001, 1201, markers("L1"))]);
+    setTable([
+      proc(tmuxPid, adoptiveParentPid, markers("L1")),
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+    ]);
     await sweep(null);
-    expect(signalled()).toEqual([4844, 5001]);
+    expect(signalled()).toEqual([tmuxPid, detachedPid]);
   });
 
   it("reads each candidate environ once", async () => {
-    setTable([proc(5001, 1201, markers("L1")), proc(5002, 1201, {}), proc(5003, 5001, {})]);
+    setTable([
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+      proc(secondDetachedPid, adoptiveParentPid, {}),
+      proc(thirdDetachedPid, detachedPid, {}),
+    ]);
     await sweep();
-    expect(readProcessEnvValuesMock.mock.calls.map(([pid]) => pid)).toEqual([5001, 5002, 5003]);
+    expect(readProcessEnvValuesMock.mock.calls.map(([pid]) => pid)).toEqual([
+      detachedPid,
+      secondDetachedPid,
+      thirdDetachedPid,
+    ]);
     expect(readProcessEnvValueMock).not.toHaveBeenCalled();
   });
 
   it("reports how many pids it matched", async () => {
-    setTable([proc(5001, 1201, markers("L1")), proc(5002, 1201, markers("L1"))]);
+    setTable([
+      proc(detachedPid, adoptiveParentPid, markers("L1")),
+      proc(secondDetachedPid, adoptiveParentPid, markers("L1")),
+    ]);
     expect(await sweep()).toEqual({ status: "clear", matched: 2 });
-    setTable([proc(5001, 1201, markers(""))]);
+    setTable([proc(detachedPid, adoptiveParentPid, markers(""))]);
     expect(await sweep()).toEqual({ status: "clear", matched: 0 });
   });
 });
@@ -1767,7 +1807,10 @@ describe("listDetachedSessionOwners", () => {
     });
 
   it("cancellation after a held marker read stops serial discovery", async () => {
-    fakeTable = rows([5001, 1201, owned("a")], [5002, 1201, owned("b")]);
+    fakeTable = rows(
+      [detachedPid, adoptiveParentPid, owned("a")],
+      [secondDetachedPid, adoptiveParentPid, owned("b")],
+    );
     const controller = new AbortController();
     let release!: () => void;
     let started!: () => void;
@@ -1793,7 +1836,7 @@ describe("listDetachedSessionOwners", () => {
       controller.abort();
       release();
       await rejected;
-      expect(readProcessEnvValuesMock.mock.calls.map(([pid]) => pid)).toEqual([5001]);
+      expect(readProcessEnvValuesMock.mock.calls.map(([pid]) => pid)).toEqual([detachedPid]);
     } finally {
       release();
       await rejected;
@@ -1802,23 +1845,32 @@ describe("listDetachedSessionOwners", () => {
 
   it("lists owners under this tool dir root once, excluding controls", async () => {
     fakeTable = rows(
-      [5001, 1201, owned("a")],
-      [5002, 5001, owned("a")],
-      [5003, 1201, owned("b", "")],
-      [5004, 1201, { ...owned("c"), SPUR_SESSION_TOOL_DIR: "/other/session-tools/c" }],
-      [5005, 1201, { SPUR_AGENT_LAUNCH_ID: "L1" }],
-      [5006, 1201, {}],
+      [detachedPid, adoptiveParentPid, owned("a")],
+      [secondDetachedPid, detachedPid, owned("a")],
+      [thirdDetachedPid, adoptiveParentPid, owned("b", "")],
+      [
+        thirdDetachedPid + 1,
+        adoptiveParentPid,
+        { ...owned("c"), SPUR_SESSION_TOOL_DIR: "/other/session-tools/c" },
+      ],
+      [thirdDetachedPid + 2, adoptiveParentPid, { SPUR_AGENT_LAUNCH_ID: "L1" }],
+      [thirdDetachedPid + 3, adoptiveParentPid, {}],
     );
     expect(await list()).toEqual({ status: "ok", sessionIds: ["a"] });
   });
 
   it("does not list an owner whose only marked pid is an ancestor or the tmux server", async () => {
-    fakeTable = rows([7001, 1, owned("anc")], [process.pid, 7001, {}], [4844, 1201, owned("tmux")]);
-    expect(await list(4844)).toEqual({ status: "ok", sessionIds: [] });
+    const ancestorPid = process.pid + 10;
+    fakeTable = rows(
+      [ancestorPid, 1, owned("anc")],
+      [process.pid, ancestorPid, {}],
+      [tmuxPid, adoptiveParentPid, owned("tmux")],
+    );
+    expect(await list(tmuxPid)).toEqual({ status: "ok", sessionIds: [] });
   });
 
   it("is unavailable when env or the process table is unreadable", async () => {
-    fakeTable = rows([5001, 1201, owned("a")]);
+    fakeTable = rows([detachedPid, adoptiveParentPid, owned("a")]);
     envReadable = false;
     expect(await list()).toEqual({ status: "unavailable" });
     envReadable = true;
