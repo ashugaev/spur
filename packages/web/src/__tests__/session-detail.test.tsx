@@ -6626,6 +6626,7 @@ describe("SessionDetail artifacts", () => {
       fireEvent.click(chip);
       const sheet = within(screen.getByRole("dialog", { name: "Session context" }));
       expect(sheet.getByRole("link", { name: "Open PR" })).toHaveAttribute("href", pr);
+      expect(sheet.getByRole("link", { name: "Open PR" })).toHaveClass("w-full");
       expect(sheet.getByRole("link", { name: /TEST-1/ })).toHaveAttribute("href", tracker);
       const tab = sheet.getByRole("tab", { name: "PR", selected: true });
       fireEvent.keyDown(tab, { key: "Tab", shiftKey: true });

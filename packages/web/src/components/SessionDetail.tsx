@@ -3870,7 +3870,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                           phone && isReviewLinkLabel(link.label) ? (
                             <div
                               key={link.url}
-                              className="w-full space-y-2 border border-[var(--color-border-default)] p-3"
+                              className="grid w-full grid-cols-1 justify-items-start gap-2 border border-[var(--color-border-default)] p-3"
                             >
                               <div>
                                 {displayLinkLabel(link.label, link.url)} {extractLinkId(link)}
@@ -3880,7 +3880,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                                 href={link.url}
                                 rel="noreferrer"
                                 target="_blank"
-                                className={`${FOCUS_RING_CLASS} flex min-h-11 items-center justify-center border border-[var(--color-border-strong)] font-bold uppercase`}
+                                className={`${FOCUS_RING_CLASS} flex min-h-11 w-full items-center justify-center border border-[var(--color-border-strong)] font-bold uppercase`}
                               >
                                 Open {reviewProviderFromUrl(link.url) === "gitlab" ? "MR" : "PR"}
                               </a>
