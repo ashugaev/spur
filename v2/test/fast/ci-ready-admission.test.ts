@@ -1043,6 +1043,7 @@ test("parallel CI lanes retain every real validation command and checkout identi
       "python3 tests/ci/test_quality_suites.py",
       "python3 scripts/ci-quality-test.py",
       'python3 -m venv "$VOICE_TEST_VENV"\n"$VOICE_TEST_VENV/bin/python" -m pip install -r scripts/telegram-call/requirements.txt\n"$VOICE_TEST_VENV/bin/python" -m unittest discover -s scripts/telegram-call -p \'test_*.py\'\n',
+      "pnpm test:landing",
       "pnpm test:deploy",
       "bash v2/test/npm-init.test.sh",
       "bash v2/test/install-and-restart.test.sh",
