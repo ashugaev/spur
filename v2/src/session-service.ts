@@ -10034,7 +10034,8 @@ export class SessionService {
           lastActivityAt: parkActivityAt.toISOString(),
         },
         this.resolveStaleAfterMs(latest),
-      )
+      ) ||
+      this.hasPendingInterfaceConsent(latest)
     ) {
       return;
     }
@@ -10342,7 +10343,8 @@ export class SessionService {
                 lastActivityAt: parkActivityAt.toISOString(),
               },
               this.resolveStaleAfterMs(session),
-            )
+            ) &&
+            !this.hasPendingInterfaceConsent(classified.session)
           ) {
             if (this.sessionHasStopCommand(session)) {
               void this.trackBackgroundLoop(
@@ -33669,8 +33671,12 @@ export class SessionService {
     return consent?.decision === "pending" && Date.parse(consent.expiresAt) > Date.now();
   }
 
+  private hasPendingInterfaceConsent(session: SessionRecord): boolean {
+    return this.isPendingInterfaceConsent(this.currentInterfaceConsent(session));
+  }
+
   private assertQueueConsent(session: SessionRecord): void {
-    if (this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))) {
+    if (this.hasPendingInterfaceConsent(session)) {
       throw new QueueDeliveryInFlightError(
         "Answer the pending interface consent before queueing a message.",
       );
@@ -33678,10 +33684,7 @@ export class SessionService {
   }
 
   private hasColdInputRequest(session: SessionRecord): boolean {
-    return (
-      Boolean(taskStatusView(session).request) ||
-      this.isPendingInterfaceConsent(this.currentInterfaceConsent(session))
-    );
+    return Boolean(taskStatusView(session).request) || this.hasPendingInterfaceConsent(session);
   }
 
   /** The request a needs_input view shows: consent > declared question > Claude menu. */
