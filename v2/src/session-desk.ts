@@ -1,4 +1,4 @@
-import type { SessionRecord, SidecarConfig } from "./types.js";
+import type { SessionRecord, SidecarConfig, SpawnSessionRequest } from "./types.js";
 
 // Shared-desk-workspace helpers (pure, no IO). Desk sibling sessions (same
 // `workspaceId`, shared git worktree) delegate shared state — slots/pr,
@@ -23,6 +23,13 @@ export function workspaceIdOf(
   session: Pick<SessionRecord, "id" | "workspaceId" | "deskId">,
 ): string {
   return session.workspaceId ?? session.deskId ?? session.id;
+}
+
+export function normalizeWorkspaceReuse(request: SpawnSessionRequest): SpawnSessionRequest {
+  const { reuseWorkspaceSessionId, ...rest } = request;
+  const id = reuseWorkspaceSessionId?.trim() || undefined;
+  if (id === reuseWorkspaceSessionId) return request;
+  return id ? { ...rest, reuseWorkspaceSessionId: id } : rest;
 }
 
 // M2 (project sidecars): MCP sidecars (`sidecar.mcp` set, e.g. playwright)

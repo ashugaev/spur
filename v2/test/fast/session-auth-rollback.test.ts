@@ -19,6 +19,7 @@ import {
   resetSessionServiceHarness,
   TEST_DATA_DIR,
   tmuxSessionExistsMock,
+  writeSessionMock,
 } from "../helpers/session-service-harness.js";
 
 describe("managed foreground authorization rollback", () => {
@@ -162,10 +163,8 @@ describe("managed foreground authorization rollback", () => {
     async ({ scan, revoke }) => {
       const { service, sessions, bindings } = await fixture();
       findForeignAgentProcessesForSessionMock.mockResolvedValue(scan);
-      logSpurEventMock.mockImplementation((_directory, event) => {
-        if (event.event === "session.spawn.started") {
-          throw new Error("fixture before placeholder");
-        }
+      writeSessionMock.mockImplementationOnce(() => {
+        throw new Error("fixture before placeholder");
       });
       await expect(
         service.spawn({ project: "api", prompt: "fixture", authAccountId: "backup" }),

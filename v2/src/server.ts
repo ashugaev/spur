@@ -114,6 +114,7 @@ import {
   QueueDeliveryInFlightError,
   RateLimitClearError,
   SessionAdmissionDeniedError,
+  SessionBranchRenameError,
   SessionEndedError,
   SessionNotReopenableError,
   SessionNotRestorableError,
@@ -3180,6 +3181,25 @@ export async function startServer(
         return;
       }
 
+      const branchSessionId = path.match(/^\/sessions\/([^/]+)\/branch\/rename$/)?.[1];
+      if (method === "POST" && branchSessionId) {
+        const caller = request.headers["x-spur-caller-session"];
+        if (origin !== "cli" || (caller !== undefined && caller !== branchSessionId))
+          throw new SessionBranchRenameError("Branch rename requires the target CLI caller", 403);
+        const parsed = z
+          .object({
+            name: z.string().refine((name) => name.trim().length > 0),
+            project: z.string().trim().min(1),
+            cwdRoot: z.string().refine((cwdRoot) => cwdRoot.trim().length > 0),
+          })
+          .strict()
+          .safeParse(await readJsonBody<unknown>(request));
+        if (!parsed.success)
+          throw new SessionBranchRenameError("Expected name, project and cwdRoot strings", 400);
+        sendJson(response, 200, await service.renameBranch(branchSessionId, parsed.data));
+        return;
+      }
+
       const slotsSessionId = path.match(/^\/sessions\/([^/]+)\/slots$/)?.[1];
       if (method === "POST" && slotsSessionId) {
         const body = await readJsonBody<UpdateSessionSlotsRequest>(request);
@@ -3643,6 +3663,7 @@ export async function startServer(
         error instanceof AgentReasoningEffortError ||
         error instanceof AgentModelError ||
         error instanceof SessionResourceNotFoundError ||
+        error instanceof SessionBranchRenameError ||
         error instanceof InvalidClearPortError ||
         error instanceof InvalidConfigPathError ||
         error instanceof InvalidSourceReplyInputError ||
