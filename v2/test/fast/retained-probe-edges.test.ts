@@ -16,6 +16,7 @@ import {
   killTmuxSessionMock,
   listSessionsMock,
   loadSessionServiceModule,
+  logSpurEventMock,
   readSessionMock,
   resetSessionServiceHarness,
   runningSession,
@@ -97,6 +98,29 @@ async function complete() {
       todoActor: { kind: "human", origin: "cli" },
     },
   );
+}
+
+function suspendAttentionSweep() {
+  const internals = service as unknown as {
+    computeClaudeAccountsView(): Promise<unknown[]>;
+    enrichFullView(record: SessionRecord): Promise<unknown>;
+  };
+  let enter: () => void = () => {};
+  let release: () => void = () => {};
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.spyOn(internals, "computeClaudeAccountsView").mockImplementationOnce(async () => {
+    enter();
+    await held;
+    return [];
+  });
+  const enrich = vi.spyOn(internals, "enrichFullView");
+  const polling = sessionServiceInternals(service).pollAttentionStates(true);
+  return { entered, release, enrich, polling };
 }
 
 beforeEach(async () => {
@@ -198,6 +222,76 @@ it("does not publish an error from a summary snapshot queued before completion",
     run.mockRestore();
   }
 });
+
+it("does not publish from a named hold captured by attention before completion", async () => {
+  const record = seed();
+  const namedDiagnostic = diagnostic.replace(
+    "tmux list-windows",
+    "Resource readout retained-probe--hold: tmux list-windows",
+  );
+  metadata.writeSession(TEST_DATA_DIR, { ...record, error: namedDiagnostic, errorSource: "other" });
+  expect(await service.get(id)).toMatchObject({ status: "stopped", state: "stopped" });
+  const before = journal();
+  const sweep = suspendAttentionSweep();
+  try {
+    await sweep.entered;
+    await complete();
+    const atCommit = journal();
+    expect(atCommit).toEqual([...before, ["status", "stopped", "completed"]]);
+    sweep.release();
+    await sweep.polling;
+    expect(journal()).toEqual(atCommit);
+    expect(sweep.enrich).not.toHaveBeenCalled();
+    expect(await service.get(id)).toMatchObject({
+      status: "completed",
+      state: "stopped",
+      error: namedDiagnostic,
+    });
+    expect(journal()).toEqual(atCommit);
+    expect(metadata.readSession(TEST_DATA_DIR, id)).toMatchObject({
+      status: "completed",
+      error: namedDiagnostic,
+      errorSource: "other",
+    });
+  } finally {
+    sweep.release();
+    await sweep.polling;
+  }
+});
+
+it.each(["deleted", "unreadable"] as const)(
+  "continues the attention sweep after a captured record is %s",
+  async (condition) => {
+    const record = seed();
+    const later = { ...record, id: "later", createdAt: "2026-03-18T09:00:00.000Z" };
+    metadata.writeSession(TEST_DATA_DIR, later);
+    const sweep = suspendAttentionSweep();
+    try {
+      await sweep.entered;
+      readSessionMock.mockImplementation((dir: string, sessionId: string) => {
+        if (sessionId !== id) return metadata.readSession(dir, sessionId);
+        if (condition === "deleted") return null;
+        throw new Error("Unreadable record");
+      });
+      sweep.release();
+      await sweep.polling;
+      expect(sweep.enrich.mock.calls.map(([input]) => input.id)).toEqual([later.id]);
+      if (condition === "unreadable") {
+        expect(logSpurEventMock).toHaveBeenCalledWith(
+          TEST_DATA_DIR,
+          expect.objectContaining({
+            event: "session.attention_monitor.session_failed",
+            sessionId: id,
+            message: expect.stringContaining("Unreadable record"),
+          }),
+        );
+      }
+    } finally {
+      sweep.release();
+      await sweep.polling;
+    }
+  },
+);
 
 it.each([
   { error: "Provider request failed", errorSource: "other" as const },

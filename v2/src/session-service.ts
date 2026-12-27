@@ -10391,6 +10391,9 @@ export class SessionService {
       const liveSessions = allSessions.filter(
         (session) => !isTerminalSessionStatus(session.status),
       );
+      const snapshotEpochs = new Map(
+        liveSessions.map((session) => [session.id, this.statusEpochs.get(session.id) ?? 0]),
+      );
       // Run the sweep before the per-session loop, off this same liveIds
       // snapshot, so a session that throws below (see the per-session
       // try/catch) can never skip reclamation for the rest of the daemon's
@@ -10408,10 +10411,18 @@ export class SessionService {
         const previousRunState = this.lastObservedRunStates.get(sessionId);
         if (previousRunState !== undefined) nextRunStates.set(sessionId, previousRunState);
       };
-      for (const session of liveSessions) {
+      for (const record of liveSessions) {
         if (this.isDeliveryStopped()) return;
-        this.refreshSessionToolsOnce(session);
         try {
+          // Account and earlier-row reads may have outlived this snapshot.
+          const current = readSession(this.config.dataDir, record.id);
+          if (!current || isTerminalSessionStatus(current.status)) continue;
+          const session =
+            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id) &&
+            current.status === record.status
+              ? record
+              : current;
+          this.refreshSessionToolsOnce(session);
           if (this.attentionStopsInFlight.has(session.id)) {
             carryPrevious(session.id);
             continue;
@@ -10536,11 +10547,13 @@ export class SessionService {
             await this.postTelegramQuestion(view.id, view);
           }
         } catch (error) {
-          if (
-            error instanceof SessionResourceNotFoundError &&
-            !readSession(this.config.dataDir, session.id)
-          ) {
-            continue;
+          let failure = error;
+          if (error instanceof SessionResourceNotFoundError) {
+            try {
+              if (!readSession(this.config.dataDir, record.id)) continue;
+            } catch (readError) {
+              failure = readError;
+            }
           }
           // Carry the previous tick's values forward so an aborted tick can
           // neither erase a still-current attention state (spurious
@@ -10548,13 +10561,13 @@ export class SessionService {
           // working->waiting edge landing on the very next tick would
           // otherwise never see its "working" predecessor). Only carry
           // forward what was actually observed before; never invent one.
-          carryPrevious(session.id);
-          const message = error instanceof Error ? error.message : String(error);
+          carryPrevious(record.id);
+          const message = failure instanceof Error ? failure.message : String(failure);
           this.logEvent("session.attention_monitor.session_failed", {
             level: "warn",
-            sessionId: session.id,
-            projectId: session.project,
-            message: `Attention monitor skipped session ${session.id}: ${message}`,
+            sessionId: record.id,
+            projectId: record.project,
+            message: `Attention monitor skipped session ${record.id}: ${message}`,
           });
         }
       }
