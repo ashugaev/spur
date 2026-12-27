@@ -221,8 +221,7 @@ function collectCandidates(
   unreadable: CloseoutManifest["skipped"],
 ): Candidate[] {
   const found: Candidate[] = [];
-  const inDependencies = base.includes(DEPENDENCY_DIR);
-  const explicit = inDependencies ? [] : dependencyPrefixes(glob);
+  const explicit = base.includes(DEPENDENCY_DIR) ? [] : dependencyPrefixes(glob);
   const consider = (relPath: string): void => {
     if (!matchesGlob(relPath, glob)) return;
     const candidate = { root, path: relPath, glob };
@@ -269,8 +268,8 @@ function collectCandidates(
         consider(segments.join("/"));
       } else if (kind === "directory") {
         if (entry.name.startsWith(".")) continue;
-        // Let every include pattern reach ordinary files before spending either budget on dependencies.
-        if (!inDependencies && entry.name === DEPENDENCY_DIR) {
+        // Defer only the outermost dependency tree. Nested directories inherit its priority.
+        if (entry.name === DEPENDENCY_DIR && !dirSegments.includes(DEPENDENCY_DIR)) {
           const path = segments.join("/");
           if (!explicit.some((prefix) => matchesGlob(path, prefix))) {
             pending.push({ root, glob, base: segments });

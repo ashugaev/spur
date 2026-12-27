@@ -272,6 +272,17 @@ describe("closeout archive", () => {
     expect(paths(manifest)).toEqual(["work/store/node_modules/dep.js"]);
   });
 
+  it.each(["*/node_modules/**", "{vendor/node_modules,store/**}/**"])(
+    "preserves priority throughout the dependency subtree selected by %s",
+    (glob) => {
+      put(join(work, "vendor", "node_modules", "pkg", "node_modules", "dep.js"), "d");
+      put(join(artifacts, "report.md"), "a");
+      put(join(work, "store", "pkg", "node_modules", "other.js"), "s");
+      const manifest = write({ include: [`work:${glob}`, "artifacts:**"], maxBytes: 1 });
+      expect(paths(manifest)).toEqual(["work/vendor/node_modules/pkg/node_modules/dep.js"]);
+    },
+  );
+
   it("defers wildcard matches alongside similarly named alternatives", () => {
     put(join(work, "store", "node_modules", "dep.js"), "d");
     put(join(artifacts, "report.md"), "a");
