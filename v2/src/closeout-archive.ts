@@ -245,6 +245,7 @@ interface ArchiveWalk {
   sessionId: string;
   roots: Record<CloseoutRoot, string | null>;
   direct: Pattern[];
+  selected: Pattern[];
   possible: Pattern[];
   implicit: Pattern[];
   left: number;
@@ -252,11 +253,26 @@ interface ArchiveWalk {
   found: Candidate[];
 }
 
+function searches(walk: ArchiveWalk): Pattern[] {
+  return walk.selected.concat(walk.possible);
+}
+
+function exceedsBudget(entries: Dirent[], path: string[], pattern: Pattern, left: number): boolean {
+  if (entries.length <= left) return false;
+  if (!pattern.probed.size) return true;
+  const prefix = path.join("/") + "/";
+  let unseen = 0;
+  for (const entry of entries) {
+    if (!pattern.probed.has(prefix + entry.name) && ++unseen > left) return true;
+  }
+  return false;
+}
+
 function collectCandidates(
   pattern: Pattern,
   walk: ArchiveWalk,
   phase: WalkPhase,
-  { probeFrom, reserve }: { probeFrom?: number; reserve?: number } = {},
+  { probeFrom, reserve, next = 0 }: { probeFrom?: number; reserve?: number; next?: number } = {},
 ): void {
   const { root, glob, base, explicit, index } = pattern;
   const rootDir = walk.roots[root];
@@ -299,6 +315,10 @@ function collectCandidates(
     return;
   }
   if (baseKind !== "directory") return;
+  if (probeFrom !== undefined) {
+    walk.selected.push(pattern);
+    return;
+  }
   const stack: string[][] = [base];
   while (stack.length > 0) {
     if (reserve !== undefined && walk.left <= reserve) return;
@@ -309,13 +329,18 @@ function collectCandidates(
     } catch {
       continue;
     }
-    // Direct directories are disjoint from probed subtrees. Once this directory alone exceeds
-    // the remaining budget, split it with earlier wildcard searches that would otherwise starve.
-    if (phase === "direct" && entries.length > walk.left) {
+    // Only split a guaranteed overflow. A search spending its share cannot schedule others.
+    if (
+      phase !== "implicit" &&
+      reserve === undefined &&
+      exceedsBudget(entries, dirSegments, pattern, walk.left)
+    ) {
       const reserved = Math.ceil(walk.left / 2);
-      for (const [i, pending] of walk.possible.entries()) {
+      const queue = searches(walk);
+      for (const [i, pending] of queue.entries()) {
+        if (i < next) continue;
         if (walk.left <= reserved) break;
-        const share = Math.ceil((walk.left - reserved) / (walk.possible.length - i));
+        const share = Math.ceil((walk.left - reserved) / (queue.length - i));
         collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
       }
     }
@@ -355,6 +380,10 @@ function collectCandidates(
                 if (walk.left < 0) return;
               }
               walk.possible.push({ ...pattern, base: segments });
+              continue;
+            }
+            if (dependency >= base.length) {
+              walk.selected.push({ ...pattern, base: segments });
               continue;
             }
           }
@@ -527,6 +556,7 @@ function buildArchive(
     sessionId: input.sessionId,
     roots,
     direct: patterns,
+    selected: [],
     possible: [],
     implicit: [],
     left: CLOSEOUT_WALK_MAX_ENTRIES,
@@ -534,8 +564,9 @@ function buildArchive(
     found: [],
   };
   passes: for (const phase of ["direct", "possible", "implicit"] as const) {
-    for (const pattern of walk[phase]) {
-      collectCandidates(pattern, walk, phase);
+    const queue = phase === "possible" ? searches(walk) : walk[phase];
+    for (const [i, pattern] of queue.entries()) {
+      collectCandidates(pattern, walk, phase, { next: phase === "possible" ? i + 1 : 0 });
       if (walk.left < 0) {
         problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
         break passes;

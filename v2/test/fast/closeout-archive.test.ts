@@ -279,7 +279,26 @@ describe("closeout archive", () => {
     }
 
     const large = join(work, "store", "node_modules");
-    renameSync(join(pkg, "node_modules"), large);
+    const inner = join(work, "extra", "node_modules", "pkg");
+    mkdirSync(inner, { recursive: true });
+    renameSync(join(pkg, "node_modules"), join(inner, "node_modules"));
+    const unmatched = "work:extra/n*/pkg/node_modules/*.md";
+    for (const report of ["artifacts:report.md", "artifacts:**"]) {
+      const manifest = write({ include: [unmatched, report] });
+      expect(manifest.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+      expect.soft(paths(manifest), report).toEqual(["artifacts/report.md"]);
+    }
+    for (const middle of ["pkg", "p*"]) {
+      const probes = write({
+        include: [unmatched, `work:vendor/n*/${middle}/node_modules/**`, "artifacts:**"],
+      });
+      expect(probes.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+      expect.soft(paths(probes), middle).toEqual(["artifacts/report.md", `work/${nested}`]);
+    }
+    renameSync(join(inner, "node_modules"), large);
+    const named = write({ include: ["work:st*/node_modules/*.md", "artifacts:**"] });
+    expect(named.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    expect.soft(paths(named)).toEqual(["artifacts/report.md"]);
     for (const pkg of ["pkg", "p*"]) {
       const competing = write({
         roots: { workspace: large },
@@ -319,9 +338,14 @@ describe("closeout archive", () => {
       renameSync(join(large, `f${i}.txt`), join(artifacts, `f${i}.txt`));
     }
     put(join(large, "pkg", "node_modules", "dep.js"), "d");
-    const probed = write({ include: ["work:store/{n*,**}/pkg/node_modules/**"] });
+    const probed = write({
+      include: ["work:store/{n*,**}/pkg/node_modules/**", "artifacts:report.md"],
+    });
     expect(probed.error).toBeUndefined();
-    expect(paths(probed)).toEqual(["work/store/node_modules/pkg/node_modules/dep.js"]);
+    expect(paths(probed)).toEqual([
+      "artifacts/report.md",
+      "work/store/node_modules/pkg/node_modules/dep.js",
+    ]);
   });
 
   it("keeps direct reports and small named matches ahead of large wildcard searches", () => {
