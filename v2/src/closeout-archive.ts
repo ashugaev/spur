@@ -268,7 +268,7 @@ function walkIncludes(
     if (!done) done = direct.next().done === true;
     if (walk.left < 0) return;
     while (possible.size < 2 && next < walk.possible.length) {
-      possible.add(scan([walk.possible[next++]], "possible"));
+      possible.add(scan([walk.possible[next++]!], "possible"));
     }
     for (const search of possible) {
       if (search.next().done) possible.delete(search);
