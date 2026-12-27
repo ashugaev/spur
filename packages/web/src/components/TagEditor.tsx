@@ -3,8 +3,9 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { SessionSheet } from "@/components/SessionContext";
 import { useTags } from "@/components/TagsContext";
+import { SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
-import { CHECKBOX_CLASS, FOCUS_RING_CLASS } from "@/design/classes";
+import { CHECKBOX_CLASS, FOCUS_RING_CLASS, INPUT_CLASS } from "@/design/classes";
 import { CHIP_CLASS, tagChipStyle } from "@/design/tag";
 import type { DashboardSession } from "@/lib/types";
 import { cn } from "@/lib/cn";
@@ -115,10 +116,19 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
       </button>
       {opener ? (
         <SessionSheet title="Tags" onClose={() => setOpener(null)} opener={opener}>
-          <div className="mb-2 flex min-w-0 items-center gap-2 border-b border-[var(--color-border-default)]">
+          <div className="relative mb-2 flex min-w-0 items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-2 text-[var(--color-text-secondary)]"
+            >
+              <SessionHeaderIcon>
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-4-4" />
+              </SessionHeaderIcon>
+            </span>
             <input
               aria-label="Filter tags"
-              className={cn("h-11 min-w-0 flex-1 bg-transparent px-1", FOCUS_RING_CLASS)}
+              className={cn(INPUT_CLASS, "h-11 min-w-0 flex-1 pl-7")}
               onChange={(event) => setFilter(event.target.value)}
               onKeyDown={onFilterKey}
               placeholder="Filter tags"

@@ -656,8 +656,28 @@
     pointer-events: none;
   }
 
-  .menu :is(a, button)[role="menuitem"] {
+  .phoneMenu {
+    min-width: 0;
+    max-width: none;
+    color: var(--color-text-secondary);
+  }
+
+  .phoneTaskMenu {
+    width: min(220px, calc(100% - 1rem));
+  }
+
+  .phoneAgentMenu {
+    inset-inline: max(6px, var(--safe-left)) var(--safe-right);
+    width: auto;
+  }
+
+  .phoneMenu :is(a, button)[role="menuitem"] {
     min-height: 44px;
+    font-size: var(--text-body);
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+    white-space: normal;
   }
 
   .workspace[data-session-workspace] {

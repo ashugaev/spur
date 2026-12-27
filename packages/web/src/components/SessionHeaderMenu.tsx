@@ -32,6 +32,7 @@ interface HeaderMenuProps {
   triggerClassName: string;
   disabled?: boolean;
   anchorToSelectedTab?: boolean;
+  phoneMenu?: "task" | "agent";
   children: (close: () => void, restoreFocus: () => void) => ReactNode;
 }
 
@@ -48,6 +49,7 @@ export function SessionHeaderMenu({
   triggerClassName,
   disabled,
   anchorToSelectedTab = false,
+  phoneMenu,
   children,
 }: HeaderMenuProps) {
   const [open, setOpen] = useState(false);
@@ -159,11 +161,14 @@ export function SessionHeaderMenu({
           className={cn(
             styles.menu,
             "fixed z-40 max-h-[calc(100dvh-1rem)] w-max min-w-48 max-w-[calc(100vw-1rem)] overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-elevated)] p-1 shadow-overlay",
+            phoneMenu && styles.phoneMenu,
+            phoneMenu === "task" && styles.phoneTaskMenu,
+            phoneMenu === "agent" && styles.phoneAgentMenu,
           )}
           onKeyDown={onKeyDown}
           ref={menuRef}
           role="menu"
-          style={menuStyle}
+          style={phoneMenu === "agent" ? { top: menuStyle?.top } : menuStyle}
         >
           {children(
             () => setOpen(false),

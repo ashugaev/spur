@@ -119,7 +119,7 @@ const STRIP_BUSY_LABELS: Record<StripAction["id"], string> = {
   pause: "Pausing session",
 };
 
-function stripActions(props: SessionHeaderProps): StripAction[] {
+function stripActions(props: SessionHeaderProps, phone: boolean): StripAction[] {
   const { session, activity, busyAction } = props;
   if (props.onRestore && (isRestorable(session) || busyAction === "restore")) {
     return [
@@ -159,7 +159,13 @@ function stripActions(props: SessionHeaderProps): StripAction[] {
     ];
   }
   if ((activity === "completed" && canComplete(session)) || busyAction === "complete") {
-    return [{ id: "complete", label: "Close session", run: () => void props.onComplete() }];
+    return [
+      {
+        id: "complete",
+        label: phone ? "Close session" : "Close Session",
+        run: () => void props.onComplete(),
+      },
+    ];
   }
   if (canPause(session) || busyAction === "pause") {
     return [{ id: "pause", label: "Pause", run: () => void props.onPause() }];
@@ -281,6 +287,7 @@ function SessionActions({
       disabled={requestBusy}
       anchorToSelectedTab
       label="Agent actions"
+      phoneMenu={phone ? "agent" : undefined}
       trigger={
         <SessionHeaderIcon>
           <path d="m6 9 6 6 6-6" />
@@ -396,7 +403,7 @@ function SessionActions({
                 onClick={run(onComplete)}
                 title={CLOSE_SESSION_TOOLTIP}
               >
-                Close Session
+                {phone ? "Close session" : "Close Session"}
               </SessionHeaderMenuItem>
             ) : null}
             {!terminal || busyAction === "kill" ? (
@@ -451,7 +458,7 @@ export function SessionHeader(props: SessionHeaderProps) {
   } = props;
   const branch = session.branch;
   const phone = useMediaQuery(SESSION_PHONE_QUERY);
-  const actions = stripActions(props);
+  const actions = stripActions(props, phone);
   const hiddenActions = new Set(actions.map((action) => action.id));
   const mutationDisabled = busyAction !== null || Boolean(session.lifecyclePending);
   const agentMenu = <SessionActions {...props} hiddenActions={hiddenActions} phone={phone} />;
@@ -596,6 +603,7 @@ export function SessionHeader(props: SessionHeaderProps) {
               <SessionHeaderMenu
                 className={styles.actionMenu}
                 label="Task actions"
+                phoneMenu="task"
                 trigger={props.moreIcon}
                 triggerClassName={cn(ICON_BUTTON_CLASS, styles.phoneHeaderTarget)}
               >
@@ -614,6 +622,12 @@ export function SessionHeader(props: SessionHeaderProps) {
                     </SessionHeaderMenuItem>
                     {closedCount > 0 ? (
                       <SessionHeaderMenuItem
+                        icon={
+                          <SessionHeaderIcon>
+                            <circle cx="12" cy="12" r="10" />
+                            <path d="M12 7v5l3 2" />
+                          </SessionHeaderIcon>
+                        }
                         onClick={() => {
                           onToggleClosed();
                           close();

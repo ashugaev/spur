@@ -164,7 +164,9 @@ describe("session header", () => {
     );
     expect(agents.scrollLeft).toBe(12);
     fireEvent.click(screen.getByRole("button", { name: "Task actions" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Show closed · 1" }));
+    const showClosed = screen.getByRole("menuitem", { name: "Show closed · 1" });
+    expect(showClosed.querySelector("svg circle")).toBeInTheDocument();
+    fireEvent.click(showClosed);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(within(agents).getByRole("link", { name: /demo-d4/ })).toBeInTheDocument();
     expect(within(agents).queryByRole("link", { name: /demo-e5/ })).not.toBeInTheDocument();
@@ -469,6 +471,7 @@ describe("session header", () => {
       });
       if (!inStrip) fireEvent.click(trigger);
       const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: /close session/i });
+      expect(close).toHaveAccessibleName(phone ? "Close session" : "Close Session");
       expect(close).toBeEnabled();
       await act(async () => {
         fireEvent.click(close);
