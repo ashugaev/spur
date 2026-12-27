@@ -3314,7 +3314,7 @@ projects:
     expect(statusAfterSecondUnlink).toBe("off");
   });
 
-  it("surfaces session artifacts from daemon-owned storage and removes them on complete", async () => {
+  it("serves task desk artifacts after a marked session completes", async () => {
     const port = await findFreePort();
     const context = await createRuntimeTestContext(port);
     const sessionPrefix = `rt-artifacts-${port}`;
@@ -3369,12 +3369,17 @@ projects:
 
     await waitForCleanTodoLedger(context, spawned.id);
     await context.execCli(["--config", configPath, "complete", spawned.id, "--json"]);
-    expect(existsSync(artifactDir)).toBe(false);
+    expect(sessionWithArtifact.taskDataVersion).toBe(1);
+    const taskId = sessionWithArtifact.taskId;
+    if (!taskId) throw new Error("missing task id");
+    expect(await readFile(artifactPath, "utf8")).toBe("artifact-bytes");
 
-    const missing = await fetch(
-      `http://127.0.0.1:${daemon.info.port}/sessions/${spawned.id}/artifacts/capture.png`,
+    const retained = await fetch(
+      `http://127.0.0.1:${daemon.info.port}/tasks/api/${taskId}/artifacts/${spawned.id}/capture.png`,
     );
-    expect(missing.status).toBe(404);
+    expect(retained.status).toBe(200);
+    expect(retained.headers.get("content-disposition")).toContain("inline");
+    await expect(retained.text()).resolves.toBe("artifact-bytes");
   });
 
   it("serves artifact files whose names require URL encoding", async () => {
