@@ -1421,6 +1421,7 @@ export interface SessionRecord {
   deskId?: string;
   /** Id of the task, in tasks.sqlite under this session's project, the session works on. */
   taskId?: string;
+  taskDataVersion?: 1;
   agent: AgentName;
   model?: string;
   reasoningEffort?: ProviderReasoningEffort;
@@ -2185,6 +2186,21 @@ export interface TodoProjection {
   finishOverrides: TodoEvent[];
 }
 
+/** One ledger behind a task ToDo view: the shared task ledger per session, or a pre-task session's. */
+export interface TaskTodoSource {
+  sessionId: string;
+  kind: "task" | "session";
+  /** Last event id of the session's own events; null when its ledger is unreadable. */
+  revision: string | null;
+}
+
+export interface TaskTodoView {
+  project: string;
+  taskId: string;
+  sources: TaskTodoSource[];
+  items: Array<TodoItemProjection & { sessionId: string }>;
+}
+
 export type TodoMutationRequest =
   | { action: "add"; text: string; reason: string }
   | { action: "complete"; itemId: string; reason: string }
@@ -2204,6 +2220,7 @@ export interface WorkSnapshotMeta {
   version: number;
   at: string;
   sessionId: string;
+  taskId?: string;
   project: string;
   agent: AgentName;
   model: string | null;

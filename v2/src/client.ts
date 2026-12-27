@@ -689,6 +689,20 @@ export async function patchJson<T>(
   });
 }
 
+export async function putJson<T>(
+  cliEntrypoint: string,
+  path: string,
+  body: unknown,
+  configPath?: string,
+): Promise<T> {
+  const baseUrl = await ensureServer(cliEntrypoint, configPath);
+  return requestJson<T>(baseUrl, path, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function deleteJson<T>(
   cliEntrypoint: string,
   path: string,

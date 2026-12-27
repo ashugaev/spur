@@ -2,7 +2,7 @@
 
 > Scope: how-to for agent work snapshots: when Spur asks for one, what counts as work, reading them, config keys. Caveman, no overhead.
 
-A snapshot is a full Markdown handoff of the session's state, stored as the next numbered version. Write one so a successor, a compaction, or a human can resume without the transcript.
+A snapshot is a full Markdown handoff of the session's state, stored as the next numbered version. A session with `taskDataVersion: 1` numbers versions per task and reads every snapshot of its task; freshness and gates judge the requested session's own. Write one so a successor, a compaction, or a human can resume without the transcript.
 
 Recommended sections: Now, Established, Tried, Next, Questions and risks, References.
 

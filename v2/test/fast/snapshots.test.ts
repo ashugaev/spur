@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -40,6 +40,7 @@ import {
 import type { ProjectConfig, SessionRecord, TranscriptEntry } from "../../src/types.js";
 import { countCommitsSince, readWorktreeHead } from "../../src/workspace.js";
 import { createTempDir } from "../helpers/common.js";
+import { taskSnapshotDir } from "../../src/task-data.js";
 
 const session: SessionRecord = {
   id: "snap-1",
@@ -78,6 +79,24 @@ async function dataDir(): Promise<string> {
 }
 
 describe("snapshot store", () => {
+  it("rolls back a marked snapshot when its own-view link fails", async () => {
+    const dir = await dataDir();
+    const owner = { project: session.project, taskId: "1" };
+    const marked = { ...session, taskId: owner.taskId, taskDataVersion: 1 } as const;
+    const ownFile = join(snapshotDir(dir, marked.id), "1.json");
+    const canonical = join(taskSnapshotDir(dir, owner), "1.json");
+    await mkdir(ownFile, { recursive: true });
+    expect(() => writeSnapshot(dir, marked, { content: "first", final: true }, context())).toThrow(
+      /EEXIST/,
+    );
+    await expect(stat(canonical)).rejects.toMatchObject({ code: "ENOENT" });
+    await rm(ownFile, { recursive: true });
+    expect(writeSnapshot(dir, marked, { content: "retry", final: true }, context())).toMatchObject({
+      version: 1,
+      taskId: owner.taskId,
+    });
+    expect((await stat(canonical)).ino).toBe((await stat(ownFile)).ino);
+  });
   it("writes contiguous ascending versions with full content", async () => {
     const dir = await dataDir();
     const content = "# Now\nline é\n".repeat(50);

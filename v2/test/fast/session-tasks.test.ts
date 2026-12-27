@@ -476,6 +476,50 @@ it("exposes the startup batch size", () => {
   expect(TASK_BACKFILL_BATCH_DESKS).toBe(50);
 });
 
+it("lists legacy and new desks for the same task and journals only new spawns", async () => {
+  const { binder, dataDir, write, holdLock, log } = await setup();
+  const legacy = rec("demo-aaaa");
+  write(legacy);
+  const [first] = binder.bindRecords([legacy]);
+  const taskId = first?.taskId;
+  if (!taskId) throw new Error("missing backfilled task");
+  const joined = rec("demo-cccc");
+  expect(binder.bindPlaceholder(joined, { taskId })).toBe(taskId);
+  expect(binder.taskDesks("demo", taskId)).toEqual(["demo-aaaa", "demo-cccc"]);
+  const rows = () =>
+    runTaskTransaction(taskStore, dataDir, (tx) =>
+      tx.listJournal("demo", taskId, { after: 0, limit: 20 }),
+    );
+  expect(rows()).toMatchObject([
+    {
+      seq: 1,
+      kind: "session_joined",
+      sessionId: joined.id,
+      details: { workspaceId: joined.id, reason: "spawn" },
+    },
+  ]);
+  const release = holdLock();
+  try {
+    await binder.appendSessionEntry(
+      { ...joined, taskId },
+      {
+        kind: "session_left",
+        sessionId: joined.id,
+        details: { status: "completed" },
+      },
+    );
+  } finally {
+    release();
+  }
+  expect(log).toHaveBeenCalledExactlyOnceWith(
+    "task.journal.append_failed",
+    expect.objectContaining({
+      details: expect.objectContaining({ kind: "session_left", taskId }),
+    }),
+  );
+  expect(rows()).toHaveLength(1);
+});
+
 it("B8d seed derivation and post-commit write errors propagate; the committed row is reused", async () => {
   const { dataDir, binder, write, tasks } = await setup();
   write(rec("demo-aaaa"), rec("demo-bbbb", { workspaceId: "demo-aaaa" }));

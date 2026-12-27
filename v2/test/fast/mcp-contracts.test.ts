@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "641fe63d67324924542d8a40c336c2131de6ff83156189f9150e978e878f85e1",
-  "types.ts": "9b3628a531df8d64bbdb258cbdd1f9589173f4713b98ea39e63fdf8df79fce46",
-  "cron-job-editor.ts": "34a060066910e2843508a2a9634e1764b6f0d9c0bade9bf8c4ea0685177c3697",
-  "session-service.ts": "d5da757dfaa7ce0f7d7246c82775db419b6289c66c425693703f2d5edabec40a",
-  "session-summary.ts": "d6d21ca45c395d433b571e0b7754df6ff9ee8ee542921149b3b3cc081325d383",
-  "session-transitions.ts": "8dcf87d5df8349d75a1f6e259b6dff31f655203bb4b41ed2c077302c315d1637",
-  "session-slots.ts": "4d2ae693809f85ab745df4ca6988e09e76d162c32d8ee149bf2faa11eef2974c",
-  "task-status.ts": "2d0c77b84040fc95592c533ad5120d3c70ff64fc48bbb2e7bba548d02a1668c9",
-  "session-lifecycle.ts": "994e7010076334b1a91a4e3632fdc727595d8001bce7c30bcdfb057a53b8593d",
-  "session-memory.ts": "4aa22afde6b7de149ddd693df708496a62543bbb2ba1fad874272e48357cf74f",
-  "shared-memory.ts": "a77231341518c8269fefe01001e61b820316edda7434cb06dffb681cda5e077a",
+  "server.ts": "34d617ac61152b1878681b3aa24c59d015d46c85825869ee106ee911b45a3f72",
+  "types.ts": "d8840a6c52441c8300ebbb2efff8abbfacfb6c5f720bc7694a261a59afd71a7a",
+  "cron-job-editor.ts": "954bb18918565da54d1ae5e1492f2966d456e2b2380b0be9f91a39644cb42de0",
+  "session-service.ts": "70e8b72930476ab688d47921bb4469cbc0b7655671cc9afbeeb083e8f9b8bf4a",
+  "session-summary.ts": "c355a6684685aa90578694e0630c567c6809754471b79f285774d056b187cab1",
+  "session-transitions.ts": "4ce3c6e2d41c002d622c20455f203196705a540399016a838aa6d0fe5ef16721",
+  "session-slots.ts": "ce74e15e0829792e28c4c377b8e5a977a3255a96e74c3669324a8501c77303cf",
+  "task-status.ts": "5e9a37ac578c75ce7d1817127e1ddcc22aa42886cc7543abb3eeaa3ee8e719cc",
+  "session-lifecycle.ts": "2d26a47f537688c2e9a629b79f3ffc36ce59bcc3f0029149f68a02958ad93854",
+  "session-memory.ts": "22edcdb900c8e44ad0401b86dc4910638325b84d9bb924929fc1900d506fb3a9",
+  "shared-memory.ts": "e937bd1122104e6224e106b380d3fdbb0ed66535d7edd47811b1a6333462045b",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "566560048b5fc95cec200b1f011d903a765be56b580e0cc74f5d3c580ab179ce",
-  "todo.ts": "ea1b3506fa267f590fa6aaa3403c20519c0a279c27be0486729d19ec82e68c41",
-  "auto-ping.ts": "e94a79f741deb3a7a10b215339f56eb64d56b538012a770d429609347d437a2c",
+  "agents/models.ts": "337a38da62a6e8e40f1538563540917d4f4ee59269e09c6064a12a1fe0a421e9",
+  "todo.ts": "5200a092b20dd33616ae5ab621de26ff65abfa2e24c77402e03a17268c3d99f4",
+  "auto-ping.ts": "a7aed767b9bfadeb3d24f64b39c9862febece23d849563e0236595915baf1ad3",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -185,9 +185,9 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(137);
+    expect(routes).toHaveLength(145);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(137);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(145);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
@@ -693,7 +693,7 @@ describe("daemon MCP operation contracts", () => {
         nextOffset?: number;
       } = describeDaemonOperations({ offset, limit: 7 });
       ids.push(...page.operations.map((entry) => entry.operationId));
-      expect(page.total).toBe(134);
+      expect(page.total).toBe(142);
       expect(
         page.operations.every(
           (entry) => Object.keys(entry).sort().join(",") === "method,operationId,path,summary",

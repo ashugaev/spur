@@ -28,7 +28,7 @@ export interface DaemonOperationExample {
 
 export interface DaemonOperation {
   operationId: string;
-  method: "GET" | "POST" | "PATCH" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
   summary: string;
   pathParams: readonly string[];
@@ -1562,7 +1562,8 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       examples: [
         { pathParams: { sessionId: "example-sessionId" }, query: { order: "desc", limit: "5" } },
       ],
-      response: "WorkSnapshotMeta[]; content omitted; invalid query 400.",
+      response:
+        "WorkSnapshotMeta[]; content omitted; invalid query 400. A session with taskDataVersion 1 lists every snapshot of its task, any author.",
       source: "v2/src/snapshots.ts",
     },
   ),
@@ -1789,6 +1790,126 @@ export const DAEMON_OPERATIONS: readonly DaemonOperation[] = [
       ],
       response: `{task:TaskView}. ${taskViewResponse}`,
       source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "list_task_snapshots",
+    "GET",
+    "/tasks/{project}/{taskId}/snapshots",
+    "List the task's snapshots, newest first: its own plus read-only entries of sessions from before tasks owned data.",
+    {
+      query: [field("limit", "integer 1..100", "Entries to return.", false, 50)],
+      examples: [{ pathParams: { project: "api", taskId: "12" }, query: { limit: "20" } }],
+      response:
+        '{snapshots:(WorkSnapshotMeta & {source:"task"|"session"})[],truncated:boolean}; content omitted, read it through the entry\'s session; invalid query 400; unknown project or task 404.',
+      source: "v2/src/snapshots.ts",
+    },
+  ),
+  operation(
+    "get_task_todo",
+    "GET",
+    "/tasks/{project}/{taskId}/todo",
+    "Read every ToDo item of the task across its sessions: the shared ledger plus read-only ledgers of sessions from before tasks owned data.",
+    {
+      examples: [{ pathParams: { project: "api", taskId: "12" } }],
+      response:
+        '{project,taskId,sources:{sessionId,kind:"task"|"session",revision:string|null}[],items:(TodoItemProjection & {sessionId})[]}; unreadable older ledger: revision null, items omitted; unknown project or task 404.',
+      source: "v2/src/todo.ts",
+    },
+  ),
+  operation(
+    "list_task_journal",
+    "GET",
+    "/tasks/{project}/{taskId}/journal",
+    "Read a task's journal oldest first.",
+    {
+      query: [
+        field("after", "non-negative integer", "Exclusive sequence bound."),
+        field("limit", "integer 1..200", "Page size.", false, 100),
+      ],
+      examples: [{ pathParams: { project: "api", taskId: "12" }, query: { after: "4" } }],
+      response:
+        "{entries:{seq,at,kind,sessionId,details}[],nextAfter?:number}. Invalid query 400; unknown project or task 404.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "append_task_note",
+    "POST",
+    "/tasks/{project}/{taskId}/journal",
+    "Append a note to a task's journal.",
+    {
+      body: body("AppendTaskNoteRequest", [
+        field("text", "string", "1..4000 characters, nonblank.", true),
+        field("sessionId", "string", "Author session id."),
+      ]),
+      status: 201,
+      examples: [
+        { pathParams: { project: "api", taskId: "12" }, body: { text: "Verify the staging task" } },
+      ],
+      response: "{entry:{seq,at,kind,sessionId,details}}.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "get_task_knowledge",
+    "GET",
+    "/tasks/{project}/{taskId}/knowledge",
+    "Read a task's knowledge.",
+    {
+      query: [field("revision", "non-negative integer", "Revision to read; default current.")],
+      examples: [{ pathParams: { project: "api", taskId: "12" } }],
+      response:
+        "{project,taskId,revision,at,sessionId,content}; revision 0 is empty; unknown revision 404 knowledge_not_found.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "put_task_knowledge",
+    "PUT",
+    "/tasks/{project}/{taskId}/knowledge",
+    "Replace task knowledge under a revision check.",
+    {
+      body: body("PutTaskKnowledgeRequest", [
+        field("expectedRevision", "non-negative integer", "Write only at this revision.", true),
+        field("content", "string", "Up to 65536 UTF-8 bytes.", true),
+        field("sessionId", "string", "Author session id."),
+      ]),
+      examples: [
+        {
+          pathParams: { project: "api", taskId: "12" },
+          body: { expectedRevision: 0, content: "## Decisions" },
+        },
+      ],
+      response:
+        "{project,taskId,revision,at,sessionId,content}; revision mismatch 409 revision_conflict.",
+      source: "v2/src/tasks.ts",
+    },
+  ),
+  operation(
+    "list_task_artifacts",
+    "GET",
+    "/tasks/{project}/{taskId}/artifacts",
+    "List artifacts from the task's bound desks.",
+    {
+      examples: [{ pathParams: { project: "api", taskId: "12" } }],
+      response: "{artifacts:(SessionArtifact & {deskId:string})[],truncated:boolean}.",
+      source: "v2/src/session-service.ts",
+    },
+  ),
+  operation(
+    "get_task_artifact",
+    "GET",
+    "/tasks/{project}/{taskId}/artifacts/{deskId}/{path}",
+    "Read a bound desk's artifact.",
+    {
+      catchAllPathParams: ["path"],
+      examples: [
+        { pathParams: { project: "api", taskId: "12", deskId: "api-abcd", path: "report.txt" } },
+      ],
+      response:
+        "Binary artifact stream with the session artifact headers; unbound desk or unknown path 404.",
+      source: "v2/src/session-artifacts.ts",
     },
   ),
   operation(

@@ -4,7 +4,8 @@ import { MEMORY_KEY_PATTERN, SESSION_ID_PATTERN, writeFileAtomic } from "./sessi
 import type { SharedMemoryEntry, SharedMemoryScope } from "./types.js";
 
 // Three shared markdown-memory scopes, one .md file per key:
-//   <dataDir>/memory/task/<workspaceId>/<key>.md             — desk-group siblings
+//   <dataDir>/tasks/<project>/<taskId>/memory/<key>.md       — marked task members
+//   <dataDir>/memory/task/<workspaceId>/<key>.md            — older desk siblings
 //   <dataDir>/memory/project/<projectId>/<key>.md           — all sessions of a project
 //   <dataDir>/memory/global/<key>.md                        — whole Spur instance
 // Concurrency contract: last-writer-wins per key. No locking by design.
@@ -34,34 +35,48 @@ export function validateSharedMemoryKey(key: string): void {
   }
 }
 
-function sharedMemoryDir(dataDir: string, scope: SharedMemoryScope, storeId: string): string {
+export interface SharedMemoryTarget {
+  write: string;
+  read: readonly string[];
+}
+
+export function sharedMemoryDir(
+  dataDir: string,
+  scope: SharedMemoryScope,
+  storeId: string,
+): string {
+  validateSharedMemoryStoreId(storeId);
   if (scope === "global") {
     return join(dataDir, "memory", "global");
   }
   return join(dataDir, "memory", scope, storeId);
 }
 
-function sharedMemoryFilePath(
+function memoryTarget(
   dataDir: string,
-  scope: SharedMemoryScope,
+  scope: string,
   storeId: string,
-  key: string,
-): string {
-  return join(sharedMemoryDir(dataDir, scope, storeId), `${key}.md`);
+  target: SharedMemoryTarget | undefined,
+): SharedMemoryTarget {
+  assertValidSharedMemoryScope(scope);
+  if (target) return target;
+  const dir = sharedMemoryDir(dataDir, scope, storeId);
+  return { write: dir, read: [dir] };
 }
 
-export function listSharedMemoryKeys(dataDir: string, scope: string, storeId: string): string[] {
-  assertValidSharedMemoryScope(scope);
-  validateSharedMemoryStoreId(storeId);
-  const dir = sharedMemoryDir(dataDir, scope, storeId);
-  if (!existsSync(dir)) {
-    return [];
-  }
-  return readdirSync(dir)
+export function listSharedMemoryKeys(
+  dataDir: string,
+  scope: string,
+  storeId: string,
+  target?: SharedMemoryTarget,
+): string[] {
+  const { read } = memoryTarget(dataDir, scope, storeId, target);
+  const keys = read
+    .flatMap((dir) => (existsSync(dir) ? readdirSync(dir) : []))
     .filter((name) => name.endsWith(".md"))
     .map((name) => name.slice(0, -3))
-    .filter((name) => MEMORY_KEY_PATTERN.test(name))
-    .sort((left, right) => left.localeCompare(right));
+    .filter((name) => MEMORY_KEY_PATTERN.test(name));
+  return [...new Set(keys)].sort((left, right) => left.localeCompare(right));
 }
 
 export function getSharedMemory(
@@ -69,15 +84,15 @@ export function getSharedMemory(
   scope: string,
   storeId: string,
   key: string,
+  target?: SharedMemoryTarget,
 ): SharedMemoryEntry | null {
-  assertValidSharedMemoryScope(scope);
-  validateSharedMemoryStoreId(storeId);
+  const { read } = memoryTarget(dataDir, scope, storeId, target);
   validateSharedMemoryKey(key);
-  const path = sharedMemoryFilePath(dataDir, scope, storeId, key);
-  if (!existsSync(path)) {
-    return null;
+  for (const dir of read) {
+    const path = join(dir, `${key}.md`);
+    if (existsSync(path)) return { key, body: readFileSync(path, "utf-8") };
   }
-  return { key, body: readFileSync(path, "utf-8") };
+  return null;
 }
 
 export function setSharedMemory(
@@ -86,12 +101,11 @@ export function setSharedMemory(
   storeId: string,
   key: string,
   body: string,
+  target?: SharedMemoryTarget,
 ): SharedMemoryEntry {
-  assertValidSharedMemoryScope(scope);
-  validateSharedMemoryStoreId(storeId);
+  const { write } = memoryTarget(dataDir, scope, storeId, target);
   validateSharedMemoryKey(key);
-  const path = sharedMemoryFilePath(dataDir, scope, storeId, key);
-  writeFileAtomic(path, body);
+  writeFileAtomic(join(write, `${key}.md`), body);
   return { key, body };
 }
 
@@ -100,11 +114,11 @@ export function removeSharedMemory(
   scope: string,
   storeId: string,
   key: string,
+  target?: SharedMemoryTarget,
 ): boolean {
-  assertValidSharedMemoryScope(scope);
-  validateSharedMemoryStoreId(storeId);
+  const { write } = memoryTarget(dataDir, scope, storeId, target);
   validateSharedMemoryKey(key);
-  const path = sharedMemoryFilePath(dataDir, scope, storeId, key);
+  const path = join(write, `${key}.md`);
   if (!existsSync(path)) {
     return false;
   }
@@ -119,6 +133,6 @@ export function withSharedMemoryInstructions(prompt: string): string {
   return `${prompt}${SHARED_MEMORY_SECTION_MARKER}
 - \`spur memory set|get|list|rm [key] [body] --scope task|project|global\`. One cell per key; \`set\` overwrites; \`--file <path>\` for multiline.
 - On start: \`spur memory list --scope task\` and \`--scope project\`. Read what applies before acting.
-- Write durable facts only: task = this task's requirements/decisions for sibling desk agents; project = hard-won gotchas/invariants; global = user prefs across projects.
+- Write durable facts only: task = this task's requirements/decisions for every session of the task; project = hard-won gotchas/invariants; global = user prefs across projects.
 - Cell body: caveman, terse, exact. No scratch, derivable info, or logs.`;
 }

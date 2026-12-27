@@ -7,10 +7,13 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  truncateSync,
   writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { logSpurEvent } from "./event-log.js";
 import { writeSession } from "./metadata.js";
+import { type TaskDataOwner, taskDataOwner, taskTodoPath } from "./task-data.js";
 import {
   type SessionRecord,
   type TodoActor,
@@ -79,7 +82,13 @@ export class TodoEmptyLedgerError extends Error {
   }
 }
 
-function ledgerPath(dataDir: string, sessionId: string, project?: string): string {
+/**
+ * Whose ledger a call reads or writes. A marked record (taskDataVersion 1) keeps its events in the
+ * task's shared ledger; any other record keeps them under its session directory.
+ */
+export type TodoOwner = Pick<SessionRecord, "id" | "project" | "taskId" | "taskDataVersion">;
+
+function sessionLedgerPath(dataDir: string, sessionId: string, project?: string): string {
   const live = join(dataDir, "sessions", sessionId, "todo.jsonl");
   if (existsSync(live)) return live;
   if (project) {
@@ -94,6 +103,28 @@ function ledgerPath(dataDir: string, sessionId: string, project?: string): strin
     }
   }
   return live;
+}
+
+function ledgerPath(dataDir: string, owner: TodoOwner): string {
+  const task = taskDataOwner(owner);
+  return task ? taskTodoPath(dataDir, task) : sessionLedgerPath(dataDir, owner.id, owner.project);
+}
+
+/** Builds the corruption error for one reader; a task ledger names the task in every message. */
+type CorruptFactory = (
+  message: string,
+  line?: number,
+  transient?: boolean,
+) => TodoLedgerCorruptError;
+
+function corruptFactory(readerId: string, task: TaskDataOwner | null): CorruptFactory {
+  return (message, line, transient) =>
+    new TodoLedgerCorruptError(
+      readerId,
+      task ? `Task ${task.project}/${task.taskId} ToDo ledger: ${message}` : message,
+      line,
+      transient,
+    );
 }
 
 function nonblank(value: unknown): value is string {
@@ -132,16 +163,22 @@ function handoffRefValid(ref: unknown): boolean {
   return nonblank(value.sessionId) && nonblank(value.itemId);
 }
 
-function parseEvent(raw: unknown, owner: string, line: number): TodoEvent {
+/** `author` is the one session a session ledger may hold; null for a task ledger (any author). */
+function parseEvent(
+  raw: unknown,
+  author: string | null,
+  line: number,
+  corrupt: CorruptFactory,
+): TodoEvent {
   const fail = (message: string): never => {
-    throw new TodoLedgerCorruptError(owner, message, line);
+    throw corrupt(message, line);
   };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail("Event is not an object");
   const event = raw as Record<string, unknown>;
   if (
     event.version !== 1 ||
     !nonblank(event.eventId) ||
-    event.sessionId !== owner ||
+    (author === null ? !nonblank(event.sessionId) : event.sessionId !== author) ||
     !nonblank(event.at) ||
     Number.isNaN(Date.parse(event.at)) ||
     !actorValid(event.actor) ||
@@ -191,12 +228,38 @@ function parseEvent(raw: unknown, owner: string, line: number): TodoEvent {
   return event as unknown as TodoEvent;
 }
 
-function appendEvent(dataDir: string, event: TodoEvent, project?: string): void {
-  const path = ledgerPath(dataDir, event.sessionId, project);
+/**
+ * A task ledger line is durable once its newline is: bytes after the last newline are a torn
+ * append that was never acknowledged. Cuts them so the next event starts on a line of its own.
+ */
+function truncateTornTail(dataDir: string, path: string, task: TaskDataOwner): void {
+  if (!existsSync(path)) return;
+  const bytes = readFileSync(path);
+  if (bytes.length === 0 || bytes[bytes.length - 1] === 0x0a) return;
+  const keep = bytes.lastIndexOf(0x0a) + 1;
+  truncateSync(path, keep);
+  logSpurEvent(dataDir, {
+    event: "task.todo.torn_tail_truncated",
+    level: "warn",
+    projectId: task.project,
+    details: { projectId: task.project, taskId: task.taskId, bytes: bytes.length - keep },
+  });
+}
+
+function appendEvent(dataDir: string, event: TodoEvent, owner: TodoOwner): void {
+  const task = taskDataOwner(owner);
+  const path = ledgerPath(dataDir, owner);
   mkdirSync(dirname(path), { recursive: true });
+  if (task) truncateTornTail(dataDir, path, task);
   const descriptor = openSync(path, "a", 0o600);
   try {
-    writeSync(descriptor, `${JSON.stringify(event)}\n`, undefined, "utf8");
+    const bytes = Buffer.from(`${JSON.stringify(event)}\n`, "utf8");
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = writeSync(descriptor, bytes, offset, bytes.length - offset);
+      if (written === 0) throw new Error("ToDo append made no progress");
+      offset += written;
+    }
     fsyncSync(descriptor);
   } finally {
     closeSync(descriptor);
@@ -213,53 +276,107 @@ function eventBase(sessionId: string, actor: TodoActor) {
   };
 }
 
-export function replayTodo(dataDir: string, sessionId: string): TodoProjection {
-  const path = ledgerPath(dataDir, sessionId);
-  if (!existsSync(path))
-    throw new TodoLedgerCorruptError(sessionId, "ToDo ledger is missing", undefined, true);
+/**
+ * The owner's own projection. A task ledger holds every marked session's events: each line is
+ * validated, only the owner's replay, and a missing file is an empty projection.
+ */
+export function replayTodo(dataDir: string, owner: TodoOwner): TodoProjection {
+  const task = taskDataOwner(owner);
+  const corrupt = corruptFactory(owner.id, task);
+  const path = ledgerPath(dataDir, owner);
+  if (task) return readTaskProjections(path, corrupt).get(owner.id) ?? emptyProjection();
+  if (!existsSync(path)) throw corrupt("ToDo ledger is missing", undefined, true);
   const text = readFileSync(path, "utf8");
   if (!text || !text.endsWith("\n"))
-    throw new TodoLedgerCorruptError(
-      sessionId,
-      "ToDo ledger is empty or truncated",
-      undefined,
-      true,
-    );
-  return replayTodoLines(text.slice(0, -1).split("\n"), sessionId);
+    throw corrupt("ToDo ledger is empty or truncated", undefined, true);
+  return replayTodoLines(text.slice(0, -1).split("\n"), owner.id, corrupt);
 }
 
 /**
  * Projection of the ledger without writing, for readers that take no lock: a missing ledger is
- * null, and bytes after the last newline (an append in flight) are ignored.
+ * null, and bytes after the last newline (an append in flight) are ignored. A marked owner with
+ * no events of its own in the task ledger is null too.
  */
-export function readTodoIfPresent(dataDir: string, sessionId: string): TodoProjection | null {
-  const path = ledgerPath(dataDir, sessionId);
+export function readTodoIfPresent(dataDir: string, owner: TodoOwner): TodoProjection | null {
+  const task = taskDataOwner(owner);
+  const corrupt = corruptFactory(owner.id, task);
+  const path = ledgerPath(dataDir, owner);
+  if (task) return readTaskProjections(path, corrupt).get(owner.id) ?? null;
   if (!existsSync(path)) return null;
   const text = readFileSync(path, "utf8");
   const complete = text.slice(0, text.lastIndexOf("\n") + 1);
   if (!complete) return null;
-  return replayTodoLines(complete.slice(0, -1).split("\n"), sessionId);
+  return replayTodoLines(complete.slice(0, -1).split("\n"), owner.id, corrupt);
 }
 
-function replayTodoLines(lines: readonly string[], sessionId: string): TodoProjection {
-  const events = lines.map((line, index) => {
+/** Per-session projections of a task ledger, in order of first event. A missing file is none. */
+export function readTaskLedgerSources(
+  dataDir: string,
+  task: TaskDataOwner,
+): Array<{ sessionId: string; projection: TodoProjection }> {
+  const corrupt = corruptFactory(`${task.project}/${task.taskId}`, task);
+  return [...readTaskProjections(taskTodoPath(dataDir, task), corrupt)].map(
+    ([sessionId, projection]) => ({
+      sessionId,
+      projection,
+    }),
+  );
+}
+
+/** Validate complete records and transitions across the ledger, projecting each author alone. */
+function readTaskProjections(path: string, corrupt: CorruptFactory): Map<string, TodoProjection> {
+  if (!existsSync(path)) return new Map();
+  const text = readFileSync(path, "utf8");
+  const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+  if (!complete) return new Map();
+  const events = parseLines(complete.slice(0, -1).split("\n"), null, corrupt);
+  const eventIds = new Set<string>();
+  const byAuthor = new Map<string, TodoEvent[]>();
+  for (const event of events) {
+    if (eventIds.has(event.eventId)) throw corrupt("Duplicate event id");
+    eventIds.add(event.eventId);
+    const authorEvents = byAuthor.get(event.sessionId);
+    if (authorEvents) authorEvents.push(event);
+    else byAuthor.set(event.sessionId, [event]);
+  }
+  return new Map(
+    [...byAuthor].map(([id, authorEvents]) => [id, projectEvents(authorEvents, corrupt)]),
+  );
+}
+
+function parseLines(
+  lines: readonly string[],
+  author: string | null,
+  corrupt: CorruptFactory,
+): TodoEvent[] {
+  return lines.map((line, index) => {
     try {
-      return parseEvent(JSON.parse(line) as unknown, sessionId, index + 1);
+      return parseEvent(JSON.parse(line) as unknown, author, index + 1, corrupt);
     } catch (error) {
       if (error instanceof TodoLedgerCorruptError) throw error;
-      throw new TodoLedgerCorruptError(sessionId, "ToDo ledger contains invalid JSON", index + 1);
+      throw corrupt("ToDo ledger contains invalid JSON", index + 1);
     }
   });
+}
+
+function replayTodoLines(
+  lines: readonly string[],
+  sessionId: string,
+  corrupt: CorruptFactory,
+): TodoProjection {
+  return projectEvents(parseLines(lines, sessionId, corrupt), corrupt);
+}
+
+function projectEvents(events: readonly TodoEvent[], corrupt: CorruptFactory): TodoProjection {
   const eventIds = new Set<string>();
   const items: TodoItemProjection[] = [];
   const byId = new Map<string, TodoItemProjection>();
   const finishOverrides: TodoEvent[] = [];
   for (const event of events) {
-    if (eventIds.has(event.eventId))
-      throw new TodoLedgerCorruptError(sessionId, "Duplicate event id");
+    if (eventIds.has(event.eventId)) throw corrupt("Duplicate event id");
     eventIds.add(event.eventId);
     if (event.type === "item_added") {
-      if (byId.has(event.itemId)) throw new TodoLedgerCorruptError(sessionId, "Duplicate item id");
+      if (byId.has(event.itemId)) throw corrupt("Duplicate item id");
       const item: TodoItemProjection = {
         id: event.itemId,
         text: event.text,
@@ -279,20 +396,20 @@ function replayTodoLines(lines: readonly string[], sessionId: string): TodoProje
         .filter((item) => item.status === "open" || item.status === "held")
         .map((item) => item.id);
       if (event.unfinishedItemIds.join("\0") !== unfinished.join("\0")) {
-        throw new TodoLedgerCorruptError(sessionId, "Finish override item set is invalid");
+        throw corrupt("Finish override item set is invalid");
       }
       finishOverrides.push(event);
       continue;
     }
     const item = byId.get(event.itemId);
-    if (!item) throw new TodoLedgerCorruptError(sessionId, "Event references an unknown item");
+    if (!item) throw corrupt("Event references an unknown item");
     const terminal = item.status === "completed" || item.status === "cancelled";
     if (
       terminal ||
       (event.type === "item_resumed" && item.status !== "held") ||
       (event.type === "item_held" && item.status !== "open")
     ) {
-      throw new TodoLedgerCorruptError(sessionId, "Event contains an invalid transition");
+      throw corrupt("Event contains an invalid transition");
     }
     item.history.push(event);
     if (event.type === "item_completed") item.status = "completed";
@@ -337,15 +454,22 @@ function emptyProjection(): TodoProjection {
 }
 
 export function ensureTodoLedger(dataDir: string, session: SessionRecord): TodoProjection {
-  const path = ledgerPath(dataDir, session.id, session.project);
+  if (taskDataOwner(session)) {
+    // A marked session is born at ledger version 1 and owns no events yet: nothing to migrate,
+    // and a damaged shared ledger must not block a session that has not read it.
+    if (session.todoLedgerVersion === 1) return replayTodo(dataDir, session);
+    writeSession(dataDir, { ...session, todoLedgerVersion: 1 });
+    return emptyProjection();
+  }
+  const path = ledgerPath(dataDir, session);
   if (!existsSync(path)) {
     if (session.todoLedgerVersion !== 1) {
       writeSession(dataDir, { ...session, todoLedgerVersion: 1 });
     }
     return emptyProjection();
   }
-  if (session.todoLedgerVersion === 1) return replayTodo(dataDir, session.id);
-  let projection = replayTodo(dataDir, session.id);
+  if (session.todoLedgerVersion === 1) return replayTodo(dataDir, session);
+  let projection = replayTodo(dataDir, session);
   if (session.status === "completed" || session.status === "killed") {
     const actor: TodoActor = { kind: "system", source: "legacy_migration" };
     for (const item of projection.items) {
@@ -361,10 +485,10 @@ export function ensureTodoLedger(dataDir: string, session: SessionRecord): TodoP
               ? "Session completed before Spur ToDo tracking"
               : "Session killed before Spur ToDo tracking",
         },
-        session.project,
+        session,
       );
     }
-    projection = replayTodo(dataDir, session.id);
+    projection = replayTodo(dataDir, session);
   }
   writeSession(dataDir, { ...session, todoLedgerVersion: 1 });
   return projection;
@@ -455,8 +579,8 @@ export function mutateTodo(
       };
     }
   }
-  appendEvent(dataDir, event, session.project);
-  return replayTodo(dataDir, session.id);
+  appendEvent(dataDir, event, session);
+  return replayTodo(dataDir, session);
 }
 
 export interface HandoffTodoItem {
@@ -568,7 +692,7 @@ function isMigrationClosed(item: TodoItemProjection): boolean {
 
 export function inheritTodo(
   dataDir: string,
-  owner: Pick<SessionRecord, "id" | "project">,
+  owner: TodoOwner,
   items: readonly HandoffTodoItem[],
 ): void {
   for (const item of items) {
@@ -582,7 +706,7 @@ export function inheritTodo(
         reason: item.addedReason,
         handoffFrom: item.from,
       },
-      owner.project,
+      owner,
     );
     if (item.hold) {
       appendEvent(
@@ -594,7 +718,7 @@ export function inheritTodo(
           reason: item.hold.reason,
           blocker: item.hold.blocker,
         },
-        owner.project,
+        owner,
       );
     }
   }
@@ -603,11 +727,11 @@ export function inheritTodo(
 /** Cancels the listed items that are still open/held; returns the ids it closed. */
 export function closeTodoItems(
   dataDir: string,
-  owner: Pick<SessionRecord, "id" | "project">,
+  owner: TodoOwner,
   closes: ReadonlyArray<{ itemId: string; handoffTo?: TodoHandoffRef }>,
   reason: string,
 ): string[] {
-  const projection = replayTodo(dataDir, owner.id);
+  const projection = replayTodo(dataDir, owner);
   const closed: string[] = [];
   for (const close of closes) {
     const item = projection.items.find((candidate) => candidate.id === close.itemId);
@@ -621,7 +745,7 @@ export function closeTodoItems(
         reason,
         ...(close.handoffTo ? { handoffTo: close.handoffTo } : {}),
       },
-      owner.project,
+      owner,
     );
     closed.push(close.itemId);
   }

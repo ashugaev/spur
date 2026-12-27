@@ -41,4 +41,20 @@ describe("reserveNextSessionId", () => {
 
     expect(sessionId).toBe("api-c3d4");
   });
+
+  it("leaves archived session identities and retained desk directories reserved", async () => {
+    const rootDir = await createTempDir("spur-ids-retained-");
+    tempDirs.push(rootDir);
+    const archive = join(rootDir, "sessions-archive", "former-project");
+    await mkdir(archive, { recursive: true });
+    await writeFile(join(archive, "api-a1b2.json"), "{}\n", "utf8");
+    await mkdir(join(rootDir, "session-artifacts", "api-c3d4"), { recursive: true });
+    randomBytesMock
+      .mockReturnValueOnce(Buffer.from("a1b2", "hex"))
+      .mockReturnValueOnce(Buffer.from("c3d4", "hex"))
+      .mockReturnValueOnce(Buffer.from("e5f6", "hex"));
+
+    const { reserveNextSessionId } = await import("../../src/ids.js");
+    await expect(reserveNextSessionId(rootDir, "api", "api")).resolves.toBe("api-e5f6");
+  });
 });

@@ -988,7 +988,7 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
     async ready(): Promise<void> {}
     assertSpawnTask(): void {}
     bindPlaceholder(): string {
-      return "task-1";
+      return "1";
     }
     bindRecords<T>(records: T[]): T[] {
       return records;

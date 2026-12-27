@@ -181,7 +181,7 @@ import {
   TodoTransitionConflictError,
 } from "./todo.js";
 import { CLOSEOUT_VERSION, CloseoutCorruptError } from "./closeout-archive.js";
-import { parseArtifactRelativePath } from "./session-artifacts.js";
+import { parseArtifactRelativePath, type SessionArtifactFile } from "./session-artifacts.js";
 import {
   InvalidSnapshotRequestError,
   SnapshotConflictError,
@@ -190,6 +190,7 @@ import {
   WorkSnapshotRequiredError,
   parseSnapshotIncludeDone,
   parseSnapshotListQuery,
+  parseTaskSnapshotsLimit,
 } from "./snapshots.js";
 import { parseTaskStatusRequest, TaskStatusError } from "./task-status.js";
 import {
@@ -565,6 +566,33 @@ function parseCloseoutVersion(params: URLSearchParams): number | undefined | nul
 
 function sendError(response: ServerResponse, statusCode: number, message: string): void {
   sendJson(response, statusCode, { error: message } satisfies JsonError);
+}
+
+function decodeArtifactPath(raw: string): string {
+  return raw
+    .split("/")
+    .map((segment) => decodeURIComponent(segment))
+    .join("/");
+}
+
+function sendArtifact(response: ServerResponse, artifact: SessionArtifactFile): void {
+  // Top-level SVG documents ignore CSP sandbox. Serve those as downloads.
+  const inline = artifact.kind !== "download" && artifact.mimeType !== "image/svg+xml";
+  response.writeHead(200, {
+    "content-type": artifact.mimeType,
+    "content-length": String(artifact.size),
+    "content-disposition": `${inline ? "inline" : "attachment"}; filename="${encodeURIComponent(basename(artifact.name))}"`,
+    "cache-control": "no-store",
+    ...(artifact.mimeType.startsWith("text/html")
+      ? { "content-security-policy": ARTIFACT_HTML_SANDBOX }
+      : {}),
+  });
+  const stream = createReadStream(artifact.path);
+  stream.on("error", () => {
+    if (!response.headersSent) sendError(response, 500, "Failed to read artifact");
+    else response.destroy();
+  });
+  stream.pipe(response);
 }
 
 interface FailRequestOptions {
@@ -2175,7 +2203,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.listSharedMemory(
+          await service.listSharedMemory(
             decodeURIComponent(sharedMemoryListMatch[1]),
             decodeURIComponent(sharedMemoryListMatch[2]),
           ),
@@ -2195,7 +2223,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.getSharedMemory(
+          await service.getSharedMemory(
             decodeURIComponent(sharedMemoryEntryMatch[1]),
             decodeURIComponent(sharedMemoryEntryMatch[2]),
             decodeURIComponent(sharedMemoryEntryMatch[3]),
@@ -2213,7 +2241,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.setSharedMemory(
+          await service.setSharedMemory(
             decodeURIComponent(sharedMemoryEntryMatch[1]),
             decodeURIComponent(sharedMemoryEntryMatch[2]),
             decodeURIComponent(sharedMemoryEntryMatch[3]),
@@ -2231,7 +2259,7 @@ export async function startServer(
         sendJson(
           response,
           200,
-          service.removeSharedMemory(
+          await service.removeSharedMemory(
             decodeURIComponent(sharedMemoryEntryMatch[1]),
             decodeURIComponent(sharedMemoryEntryMatch[2]),
             decodeURIComponent(sharedMemoryEntryMatch[3]),
@@ -2550,39 +2578,12 @@ export async function startServer(
         let artifactId: string;
         try {
           sessionId = decodeURIComponent(artifactMatch[1]);
-          artifactId = artifactMatch[2]
-            .split("/")
-            .map((segment) => decodeURIComponent(segment))
-            .join("/");
+          artifactId = decodeArtifactPath(artifactMatch[2]);
         } catch {
           sendError(response, 404, `Artifact not found: ${artifactMatch[1]}/${artifactMatch[2]}`);
           return;
         }
-        const artifact = service.getArtifact(sessionId, artifactId);
-        // An SVG opened as a top-level document runs its own scripts on Spur's origin,
-        // and browsers ignore a CSP sandbox on image documents, so hand it over as a
-        // download instead. <img> previews ignore content-disposition and still render.
-        const renderInline = artifact.kind !== "download" && artifact.mimeType !== "image/svg+xml";
-        response.writeHead(200, {
-          "content-type": artifact.mimeType,
-          "content-length": String(artifact.size),
-          "content-disposition": `${renderInline ? "inline" : "attachment"}; filename="${encodeURIComponent(basename(artifact.name))}"`,
-          "cache-control": "no-store",
-          // Artifact HTML is agent-authored: render it in an opaque origin so it can
-          // never read Spur's storage or call the API with the operator's session.
-          ...(artifact.mimeType.startsWith("text/html")
-            ? { "content-security-policy": ARTIFACT_HTML_SANDBOX }
-            : {}),
-        });
-        const stream = createReadStream(artifact.path);
-        stream.on("error", () => {
-          if (!response.headersSent) {
-            sendError(response, 500, "Failed to read artifact");
-          } else {
-            response.destroy();
-          }
-        });
-        stream.pipe(response);
+        sendArtifact(response, service.getArtifact(sessionId, artifactId));
         return;
       }
 
@@ -3293,6 +3294,115 @@ export async function startServer(
             body,
           ),
         );
+        return;
+      }
+      // Task views: the task service checks project and task first, then the session service
+      // reads the data.
+      const taskSnapshotsMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/snapshots$/);
+      if (method === "GET" && taskSnapshotsMatch?.[1] && taskSnapshotsMatch[2]) {
+        const project = decodeTaskSegment(taskSnapshotsMatch[1]);
+        const taskId = decodeTaskSegment(taskSnapshotsMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(
+          response,
+          200,
+          await service.listTaskSnapshots(
+            project,
+            taskId,
+            parseTaskSnapshotsLimit(url.searchParams),
+          ),
+        );
+        return;
+      }
+      const taskTodoMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/todo$/);
+      if (method === "GET" && taskTodoMatch?.[1] && taskTodoMatch[2]) {
+        const project = decodeTaskSegment(taskTodoMatch[1]);
+        const taskId = decodeTaskSegment(taskTodoMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(response, 200, await service.readTaskTodo(project, taskId));
+        return;
+      }
+      const taskJournalMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/journal$/);
+      if (method === "GET" && taskJournalMatch?.[1] && taskJournalMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.listJournal(
+            decodeTaskSegment(taskJournalMatch[1]),
+            decodeTaskSegment(taskJournalMatch[2]),
+            url.searchParams,
+          ),
+        );
+        return;
+      }
+      if (method === "POST" && taskJournalMatch?.[1] && taskJournalMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          201,
+          await tasks.appendNote(
+            decodeTaskSegment(taskJournalMatch[1]),
+            decodeTaskSegment(taskJournalMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskKnowledgeMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/knowledge$/);
+      if (method === "GET" && taskKnowledgeMatch?.[1] && taskKnowledgeMatch[2]) {
+        sendJson(
+          response,
+          200,
+          await tasks.getKnowledge(
+            decodeTaskSegment(taskKnowledgeMatch[1]),
+            decodeTaskSegment(taskKnowledgeMatch[2]),
+            url.searchParams,
+          ),
+        );
+        return;
+      }
+      if (method === "PUT" && taskKnowledgeMatch?.[1] && taskKnowledgeMatch[2]) {
+        const body = await readJsonBody<unknown>(request);
+        sendJson(
+          response,
+          200,
+          await tasks.putKnowledge(
+            decodeTaskSegment(taskKnowledgeMatch[1]),
+            decodeTaskSegment(taskKnowledgeMatch[2]),
+            body,
+          ),
+        );
+        return;
+      }
+      const taskArtifactsMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/artifacts$/);
+      if (method === "GET" && taskArtifactsMatch?.[1] && taskArtifactsMatch[2]) {
+        const project = decodeTaskSegment(taskArtifactsMatch[1]);
+        const taskId = decodeTaskSegment(taskArtifactsMatch[2]);
+        await tasks.get(project, taskId);
+        sendJson(response, 200, await service.listTaskArtifacts(project, taskId));
+        return;
+      }
+      const taskArtifactMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)\/artifacts\/([^/]+)\/(.+)$/);
+      if (
+        method === "GET" &&
+        taskArtifactMatch?.[1] &&
+        taskArtifactMatch[2] &&
+        taskArtifactMatch[3] &&
+        taskArtifactMatch[4]
+      ) {
+        const project = decodeTaskSegment(taskArtifactMatch[1]);
+        const taskId = decodeTaskSegment(taskArtifactMatch[2]);
+        await tasks.get(project, taskId);
+        let deskId: string;
+        let artifactId: string;
+        try {
+          deskId = decodeURIComponent(taskArtifactMatch[3]);
+          artifactId = decodeArtifactPath(taskArtifactMatch[4]);
+        } catch {
+          sendError(response, 404, "Artifact not found");
+          return;
+        }
+        sendArtifact(response, await service.getTaskArtifact(project, taskId, deskId, artifactId));
         return;
       }
       const taskMatch = path.match(/^\/tasks\/([^/]+)\/([^/]+)$/);

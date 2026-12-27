@@ -1858,6 +1858,7 @@ function normalizeSessionRecord(session: SessionRecord): SessionRecord {
     ...(typeof normalizedSession.taskId === "string" && normalizedSession.taskId !== ""
       ? { taskId: normalizedSession.taskId }
       : {}),
+    ...(normalizedSession.taskDataVersion === 1 ? { taskDataVersion: 1 } : {}),
     ...(normalizedSession.startupAttachmentIds
       ? { startupAttachmentIds: normalizedSession.startupAttachmentIds }
       : {}),
@@ -2143,17 +2144,26 @@ export function readSession(dataDir: string, sessionId: string): SessionRecord |
   return path ? readSessionFileCached(path) : null;
 }
 
-// Archived record lookup for the Telegram topic GC. Throws on an unreadable
-// or invalid file (unknown, never "missing").
-export function readArchivedSession(dataDir: string, sessionId: string): SessionRecord | null {
+function findArchivedSessionFilePath(dataDir: string, sessionId: string): string | null {
   const root = join(dataDir, "sessions-archive");
   if (!existsSync(root)) return null;
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const path = join(root, entry.name, `${sessionId}.json`);
-    if (existsSync(path)) return readSessionFile(path);
+    const path = archivedSessionFilePath(dataDir, entry.name, sessionId);
+    if (existsSync(path)) return path;
   }
   return null;
+}
+
+export function archivedSessionRecordExists(dataDir: string, sessionId: string): boolean {
+  return findArchivedSessionFilePath(dataDir, sessionId) !== null;
+}
+
+// Archived record lookup for the Telegram topic GC. Throws on an unreadable
+// or invalid file (unknown, never "missing").
+export function readArchivedSession(dataDir: string, sessionId: string): SessionRecord | null {
+  const path = findArchivedSessionFilePath(dataDir, sessionId);
+  return path ? readSessionFile(path) : null;
 }
 
 // Scope projects before listing directories and apply the predicate before reading records.

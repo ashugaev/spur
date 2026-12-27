@@ -4,7 +4,7 @@ import { extractBareUserTask } from "./handoff-prompt.js";
 import { listSessions, readSession, writeSession } from "./metadata.js";
 import { workspaceIdOf } from "./session-desk.js";
 import type * as TaskStoreModule from "./task-store.js";
-import type { Task, TaskInput, TaskTransaction } from "./task-store.js";
+import type { Task, TaskInput, TaskSessionJournalEvent, TaskTransaction } from "./task-store.js";
 import {
   effectiveStatusSet,
   logTaskCreated,
@@ -22,7 +22,7 @@ export const TASK_BACKFILL_BATCH_DESKS = 50;
 type StoreModule = typeof TaskStoreModule;
 export type TaskBindTrigger = "read" | "startup";
 export type BinderLogEvent = (
-  event: "session.task.bind_failed",
+  event: "session.task.bind_failed" | "task.journal.append_failed",
   entry: { level: "warn"; projectId?: string; details: Record<string, unknown> },
 ) => void;
 
@@ -41,8 +41,10 @@ interface Desk {
 let storeModule: StoreModule | undefined;
 let storeLoading: Promise<void> | undefined;
 
+const DESK_KEY_PREFIX = "desk:";
+
 function deskBindingKey(workspaceId: string): string {
-  return `desk:${workspaceId}`;
+  return `${DESK_KEY_PREFIX}${workspaceId}`;
 }
 
 function seedText(record: SessionRecord): string {
@@ -188,15 +190,28 @@ export class SessionTaskBinder {
       store,
       dataDir,
       (tx): { taskId: string; created?: Task } => {
+        const joinTask = (taskId: string, created?: Task) => {
+          tx.appendJournal(
+            project,
+            taskId,
+            {
+              kind: "session_joined",
+              sessionId: record.id,
+              details: { workspaceId, reason: "spawn" },
+            },
+            now,
+          );
+          return created ? { taskId, created } : { taskId };
+        };
         const requested = request.taskId;
         if (requested !== undefined) {
           if (!tx.get(project, requested)) throw taskNotFoundError(project, requested);
           insertBinding(tx, project, workspaceId, requested, now, true);
-          return { taskId: requested };
+          return joinTask(requested);
         }
         if (joinsDesk) {
           const existing = selectBinding(tx, project, workspaceId);
-          if (existing !== null) return { taskId: existing };
+          if (existing !== null) return joinTask(existing);
         }
         const task = tx.create(
           project,
@@ -204,7 +219,7 @@ export class SessionTaskBinder {
           now,
         );
         insertBinding(tx, project, workspaceId, task.id, now, !joinsDesk);
-        return { taskId: task.id, created: task };
+        return joinTask(task.id, task);
       },
     );
     if (created) logTaskCreated(dataDir, project, created);
@@ -281,6 +296,52 @@ export class SessionTaskBinder {
       writeSession(dataDir, { ...current, taskId });
       return readSession(dataDir, record.id) ?? record;
     });
+  }
+
+  /** Workspace ids of the desks bound to a task, sorted. Needs ready(); no store file, no desks. */
+  taskDesks(project: string, taskId: string): string[] {
+    const store = this.store();
+    const dataDir = resolve(this.getDataDir());
+    if (!store.TaskStore.exists(dataDir)) return [];
+    const rows = runTaskTransaction(
+      store,
+      dataDir,
+      (tx) =>
+        tx.db
+          .prepare(
+            "SELECT CAST(binding_key AS BLOB) AS key FROM task_bindings WHERE project_id = ? AND task_id = ?",
+          )
+          .all(project, taskId) as unknown as { key: Uint8Array }[],
+    );
+    return rows
+      .map((row) => Buffer.from(row.key).toString("utf8"))
+      .filter((key) => key.startsWith(DESK_KEY_PREFIX))
+      .map((key) => key.slice(DESK_KEY_PREFIX.length))
+      .sort();
+  }
+
+  async appendSessionEntry(record: SessionRecord, event: TaskSessionJournalEvent): Promise<void> {
+    const { project, taskId } = record;
+    if (!taskId) return;
+    const dataDir = resolve(this.getDataDir());
+    try {
+      await this.ready();
+      runTaskTransaction(this.store(), dataDir, (tx) => {
+        if (!tx.get(project, taskId)) throw taskNotFoundError(project, taskId);
+        tx.appendJournal(project, taskId, event, new Date().toISOString());
+      });
+    } catch (error) {
+      this.logEvent("task.journal.append_failed", {
+        level: "warn",
+        projectId: project,
+        details: {
+          projectId: project,
+          taskId,
+          kind: event.kind,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
   }
 
   /** Task id for an agent launch. Never writes the session record; failures give undefined. */

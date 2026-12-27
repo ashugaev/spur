@@ -11,6 +11,8 @@ import {
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { archivedSessionRecordExists, sessionRecordExists } from "./metadata.js";
+import { sessionArtifactsDir } from "./session-artifacts.js";
 
 const LOCK_RETRY_MS = 25;
 const LOCK_TIMEOUT_MS = 5_000;
@@ -117,7 +119,11 @@ async function withCounterLock<T>(lockPath: string, run: () => T): Promise<T> {
 }
 
 function sessionExists(dataDir: string, projectId: string, sessionId: string): boolean {
-  return existsSync(join(dataDir, "sessions", projectId, `${sessionId}.json`));
+  return (
+    sessionRecordExists(dataDir, projectId, sessionId) ||
+    archivedSessionRecordExists(dataDir, sessionId) ||
+    existsSync(sessionArtifactsDir(dataDir, sessionId))
+  );
 }
 
 function reserveHashedSessionId(dataDir: string, projectId: string, sessionPrefix: string): string {

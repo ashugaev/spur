@@ -48,6 +48,35 @@ export interface Task extends TaskInput {
 export type TaskWriteResult = { status: "ok"; task: Task } | { status: "conflict" };
 export type StatusSetWriteResult = { status: "ok"; set: StoredStatusSet } | { status: "conflict" };
 
+export type TaskSessionJournalEvent =
+  | {
+      kind: "session_joined";
+      sessionId: string;
+      details: { workspaceId: string; reason: "spawn" | "reopened" };
+    }
+  | {
+      kind: "session_left";
+      sessionId: string;
+      details: { status: "completed" | "killed" | "spawn_failed" };
+    };
+
+export type TaskJournalEvent =
+  | TaskSessionJournalEvent
+  | {
+      kind: "status_changed";
+      sessionId: null;
+      details: { from: string; to: string; revision: number; final: boolean };
+    }
+  | { kind: "note"; sessionId: string | null; details: { text: string } };
+
+export interface TaskJournalEntry {
+  seq: number;
+  at: string;
+  kind: TaskJournalEvent["kind"];
+  sessionId: string | null;
+  details: object;
+}
+
 /** Primitives that run only inside a caller-owned {@link TaskStore.transaction}. */
 export interface TaskTransaction {
   /** Same connection, for caller-owned rows committed or rolled back with the task rows. */
@@ -70,6 +99,17 @@ export interface TaskTransaction {
     set: TaskStatusSetInput,
     now: string,
   ): StatusSetWriteResult;
+  appendJournal(
+    projectId: string,
+    taskId: string,
+    event: TaskJournalEvent,
+    now: string,
+  ): TaskJournalEntry;
+  listJournal(
+    projectId: string,
+    taskId: string,
+    options: { after: number; limit: number },
+  ): TaskJournalEntry[];
 }
 
 type BlobColumn = Uint8Array;
@@ -95,6 +135,14 @@ interface StatusSetRow {
   initialStatus: BlobColumn;
   finalStatuses: BlobColumn;
   updatedAt: BlobColumn;
+}
+
+interface JournalRow {
+  seq: number;
+  at: BlobColumn;
+  kind: BlobColumn;
+  sessionId: BlobColumn | null;
+  details: BlobColumn;
 }
 
 const SCHEMA = `
@@ -177,6 +225,25 @@ const MIGRATIONS: readonly ((db: DatabaseSync) => void)[] = [
         created_at TEXT NOT NULL,
         PRIMARY KEY (project_id, binding_key)
       );
+    `);
+  },
+  (db) => {
+    db.exec(`
+      CREATE TABLE task_journal (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        session_id TEXT,
+        details TEXT NOT NULL,
+        PRIMARY KEY (project_id, task_id, seq)
+      );
+      CREATE TRIGGER task_journal_no_update BEFORE UPDATE ON task_journal
+        BEGIN SELECT RAISE(ABORT, 'task_journal is append-only'); END;
+      CREATE TRIGGER task_journal_no_delete BEFORE DELETE ON task_journal
+        BEGIN SELECT RAISE(ABORT, 'task_journal is append-only'); END;
+      CREATE INDEX task_bindings_task ON task_bindings (project_id, task_id);
     `);
   },
 ];
@@ -506,6 +573,61 @@ function buildTransaction(db: DatabaseSync, isDone: () => boolean): TaskTransact
               expectedRevision,
             )) as unknown as StatusSetRow[];
       return row ? { status: "ok", set: rowToStatusSet(projectId, row) } : { status: "conflict" };
+    },
+    appendJournal(projectId, taskId, event, now) {
+      live();
+      const row = db
+        .prepare(
+          `INSERT INTO task_journal (project_id, task_id, seq, at, kind, session_id, details)
+         VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_journal
+                       WHERE project_id = ? AND task_id = ?), ?, ?, ?, ?) RETURNING seq`,
+        )
+        .get(
+          projectId,
+          taskId,
+          projectId,
+          taskId,
+          now,
+          event.kind,
+          event.sessionId,
+          JSON.stringify(event.details),
+        );
+      if (typeof row?.seq !== "number") throw new Error("Task journal insert returned no sequence");
+      return { seq: row.seq, at: now, ...event };
+    },
+    listJournal(projectId, taskId, { after, limit }) {
+      live();
+      const rows = db
+        .prepare(
+          `SELECT seq, CAST(at AS BLOB) AS at, CAST(kind AS BLOB) AS kind,
+                CAST(session_id AS BLOB) AS sessionId, CAST(details AS BLOB) AS details
+           FROM task_journal WHERE project_id = ? AND task_id = ? AND seq > ?
+          ORDER BY seq LIMIT ?`,
+        )
+        .all(projectId, taskId, after, limit) as unknown as JournalRow[];
+      return rows.map((row) => {
+        const kind = text(row.kind);
+        if (
+          kind !== "note" &&
+          kind !== "status_changed" &&
+          kind !== "session_joined" &&
+          kind !== "session_left"
+        ) {
+          throw new Error(`Invalid task journal kind at sequence ${row.seq}`);
+        }
+        return {
+          seq: row.seq,
+          at: text(row.at),
+          kind,
+          sessionId: row.sessionId === null ? null : text(row.sessionId),
+          details: parseJson(
+            row.details,
+            isRecord,
+            "task journal details",
+            `${projectId}/${taskId}#${row.seq}`,
+          ),
+        };
+      });
     },
   };
 }

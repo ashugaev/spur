@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readSession, writeSession } from "../../src/metadata.js";
+import { taskTodoPath } from "../../src/task-data.js";
 import {
   closeTodoItems,
   ensureTodoLedger,
@@ -10,6 +11,8 @@ import {
   mutateTodo,
   planHandoffReconcile,
   planHandoffTodo,
+  readTaskLedgerSources,
+  readTodoIfPresent,
   replayTodo,
   TodoLedgerCorruptError,
   InvalidTodoRequestError,
@@ -54,11 +57,91 @@ async function fixture(status: SessionRecord["status"] = "running") {
 }
 
 describe("Spur ToDo ledger", () => {
+  it("keeps shared revisions and items local, and reports an invalid sibling transition", async () => {
+    const { dataDir, session } = await fixture();
+    const first = { ...session, taskId: "7", taskDataVersion: 1, todoLedgerVersion: 1 } as const;
+    const second = { ...first, id: "s-2" };
+    const secondActor = { ...actor, sessionId: second.id };
+    expect(readTodoIfPresent(dataDir, first)).toBeNull();
+    const mine = mutateTodo(dataDir, first, { action: "add", text: "First", reason: "r" }, actor);
+    const theirs = mutateTodo(
+      dataDir,
+      second,
+      { action: "add", text: "Second", reason: "r" },
+      secondActor,
+    );
+    const [item] = mine.items;
+    const [other] = theirs.items;
+    if (!item || !other) throw new Error("missing items");
+    expect(() =>
+      mutateTodo(
+        dataDir,
+        second,
+        { action: "complete", itemId: item.id, reason: "r" },
+        secondActor,
+      ),
+    ).toThrow(TodoTransitionConflictError);
+    const done = mutateTodo(
+      dataDir,
+      first,
+      { action: "complete", itemId: item.id, reason: "r" },
+      actor,
+    );
+    const path = taskTodoPath(dataDir, { project: first.project, taskId: first.taskId });
+    const text = readFileSync(path, "utf8");
+    expect(text.trim().split("\n")).toHaveLength(3);
+    expect(
+      readTaskLedgerSources(dataDir, { project: first.project, taskId: first.taskId }),
+    ).toEqual([
+      { sessionId: first.id, projection: done },
+      { sessionId: second.id, projection: theirs },
+    ]);
+    writeFileSync(
+      path,
+      text +
+        JSON.stringify({
+          ...other.history[0],
+          eventId: "invalid-event",
+          type: "item_completed",
+          itemId: item.id,
+        }) +
+        "\n",
+    );
+    expect(() => replayTodo(dataDir, first)).toThrow(/Task test\/7 ToDo ledger.*unknown item/);
+  });
+
+  it("hands legacy items off to the task without appending task events to the session ledger", async () => {
+    const { dataDir, session } = await fixture();
+    const successor = { ...session, id: "s-2", taskId: "7", taskDataVersion: 1 } as const;
+    mutateTodo(dataDir, session, { action: "add", text: "Legacy", reason: "r" }, actor);
+    const plan = planHandoffTodo(replayTodo(dataDir, session), session.id);
+    inheritTodo(dataDir, successor, plan);
+    const [item] = replayTodo(dataDir, successor).items;
+    if (!item?.handoffFrom) throw new Error("missing inherited item");
+    closeTodoItems(
+      dataDir,
+      session,
+      [
+        {
+          itemId: item.handoffFrom.itemId,
+          handoffTo: { sessionId: successor.id, itemId: item.id },
+        },
+      ],
+      "handed off",
+    );
+    expect(replayTodo(dataDir, successor).counts.open).toBe(1);
+    expect(
+      readFileSync(join(dataDir, "sessions", "s-1", "todo.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => (JSON.parse(line) as { sessionId: string }).sessionId),
+    ).toEqual(["s-1", "s-1"]);
+  });
   it.each(["cli", "ui", "mcp", "telegram"] as const)("persists human %s actor", async (origin) => {
     const { dataDir, session } = await fixture();
     const human: TodoActor = { kind: "human", origin };
     mutateTodo(dataDir, session, { action: "add", text: "Task", reason: "Human request" }, human);
-    expect(replayTodo(dataDir, session.id).items).toHaveLength(1);
+    expect(replayTodo(dataDir, session).items).toHaveLength(1);
     expect(readFileSync(join(dataDir, "sessions", session.id, "todo.jsonl"), "utf8")).toContain(
       JSON.stringify(human),
     );
@@ -68,7 +151,7 @@ describe("Spur ToDo ledger", () => {
     const { dataDir, session } = await fixture();
     mutateTodo(dataDir, session, { action: "add", text: "Task", reason: "Request" }, actor);
     const path = join(dataDir, "sessions", session.id, "todo.jsonl");
-    const events = replayTodo(dataDir, session.id);
+    const events = replayTodo(dataDir, session);
     expect(events.items).toHaveLength(1);
     writeFileSync(
       path,
@@ -77,7 +160,7 @@ describe("Spur ToDo ledger", () => {
         JSON.stringify({ kind: "human", origin: "bot" }),
       ),
     );
-    expect(() => replayTodo(dataDir, session.id)).toThrow(TodoLedgerCorruptError);
+    expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
   });
   it("starts empty and writes no ledger file until the first real item", async () => {
     const { dataDir, session } = await fixture();
@@ -178,7 +261,7 @@ describe("Spur ToDo ledger", () => {
     );
     const path = join(dataDir, "sessions", session.id, "todo.jsonl");
     writeFileSync(path, `${readFileSync(path, "utf8")}{`, "utf8");
-    expect(() => replayTodo(dataDir, session.id)).toThrow(TodoLedgerCorruptError);
+    expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
   });
 
   it("rejects a ledger file missing its trailing newline", async () => {
@@ -192,18 +275,18 @@ describe("Spur ToDo ledger", () => {
     const path = join(dataDir, "sessions", session.id, "todo.jsonl");
     const content = readFileSync(path, "utf8");
     writeFileSync(path, content.slice(0, -1), "utf8");
-    expect(() => replayTodo(dataDir, session.id)).toThrow(/empty or truncated/);
+    expect(() => replayTodo(dataDir, session)).toThrow(/empty or truncated/);
   });
 
   it("throws TodoLedgerCorruptError, not a raw fs error, when the ledger file is absent", async () => {
     const { dataDir, session } = await fixture();
-    expect(() => replayTodo(dataDir, session.id)).toThrow(TodoLedgerCorruptError);
+    expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
   });
 
   it("classifies missing and truncated replay throws as transient for nudge give-up", async () => {
     const { dataDir, session } = await fixture();
     try {
-      replayTodo(dataDir, session.id);
+      replayTodo(dataDir, session);
       expect.unreachable();
     } catch (error) {
       expect(error).toBeInstanceOf(TodoLedgerCorruptError);
@@ -220,7 +303,7 @@ describe("Spur ToDo ledger", () => {
     const content = readFileSync(path, "utf8");
     writeFileSync(path, content.slice(0, -1), "utf8");
     try {
-      replayTodo(dataDir, session.id);
+      replayTodo(dataDir, session);
       expect.unreachable();
     } catch (error) {
       expect(error).toBeInstanceOf(TodoLedgerCorruptError);
@@ -276,7 +359,7 @@ describe("Spur ToDo ledger", () => {
       })}\n`,
       "utf8",
     );
-    const after = replayTodo(dataDir, session.id);
+    const after = replayTodo(dataDir, session);
     expect(after.counts.total).toBe(0);
     expect(after.finishOverrides).toHaveLength(1);
   });
@@ -327,7 +410,7 @@ describe("Spur ToDo ledger", () => {
     const archivedParent = join(dataDir, "sessions-archive", session.project);
     mkdirSync(archivedParent, { recursive: true });
     renameSync(join(dataDir, "sessions", session.id), join(archivedParent, session.id));
-    expect(replayTodo(dataDir, session.id)).toEqual(before);
+    expect(replayTodo(dataDir, session)).toEqual(before);
   });
 
   it("replays handoffFrom and handoffTo and keeps hold blockers", async () => {
@@ -352,7 +435,7 @@ describe("Spur ToDo ledger", () => {
       },
       actor,
     );
-    const plan = planHandoffTodo(replayTodo(dataDir, session.id), session.id);
+    const plan = planHandoffTodo(replayTodo(dataDir, session), session.id);
     expect(plan.map((item) => item.text)).toEqual(["Open", "Held"]);
     expect(plan[1]?.hold).toEqual({
       reason: "Waiting",
@@ -360,7 +443,7 @@ describe("Spur ToDo ledger", () => {
     });
     const successor = { id: "s-2", project: session.project };
     inheritTodo(dataDir, successor, plan);
-    const inherited = replayTodo(dataDir, "s-2");
+    const inherited = replayTodo(dataDir, { id: "s-2", project: "test" });
     expect(inherited.items.map((item) => [item.status, item.handoffFrom?.sessionId])).toEqual([
       ["open", "s-1"],
       ["held", "s-1"],
@@ -379,7 +462,7 @@ describe("Spur ToDo ledger", () => {
       [{ itemId: first.from.itemId, handoffTo: { sessionId: "s-2", itemId: first.itemId } }],
       "handed off to s-2",
     );
-    expect(replayTodo(dataDir, session.id).items[0]?.handoffTo).toEqual({
+    expect(replayTodo(dataDir, session).items[0]?.handoffTo).toEqual({
       sessionId: "s-2",
       itemId: first.itemId,
     });
@@ -402,7 +485,7 @@ describe("Spur ToDo ledger", () => {
         handoffFrom: { sessionId: " ", itemId: "x" },
       })}\n`,
     );
-    expect(() => replayTodo(dataDir, session.id)).toThrow(TodoLedgerCorruptError);
+    expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
     writeFileSync(
       path,
       `${JSON.stringify({ ...base, eventId: "e1", type: "item_added", itemId: "i1", text: "T", reason: "R" })}\n${JSON.stringify(
@@ -416,7 +499,7 @@ describe("Spur ToDo ledger", () => {
         },
       )}\n`,
     );
-    expect(() => replayTodo(dataDir, session.id)).toThrow(TodoLedgerCorruptError);
+    expect(() => replayTodo(dataDir, session)).toThrow(TodoLedgerCorruptError);
   });
 
   it("closeTodoItems skips terminal items and returns closed ids", async () => {
@@ -430,7 +513,7 @@ describe("Spur ToDo ledger", () => {
     ).items;
     if (!item) throw new Error("missing item");
     mutateTodo(dataDir, session, { action: "complete", itemId: item.id, reason: "done" }, actor);
-    const ids = replayTodo(dataDir, session.id).items.map((entry) => entry.id);
+    const ids = replayTodo(dataDir, session).items.map((entry) => entry.id);
     expect(
       closeTodoItems(
         dataDir,
@@ -440,7 +523,7 @@ describe("Spur ToDo ledger", () => {
       ),
     ).toEqual([ids[1]]);
     expect(closeTodoItems(dataDir, session, [{ itemId: ids[1] ?? "" }], "again")).toEqual([]);
-    expect(replayTodo(dataDir, session.id).counts).toMatchObject({ completed: 1, cancelled: 1 });
+    expect(replayTodo(dataDir, session).counts).toMatchObject({ completed: 1, cancelled: 1 });
   });
 
   it("planHandoffReconcile matches live copies and ignores rolled-back ones", async () => {
@@ -448,7 +531,7 @@ describe("Spur ToDo ledger", () => {
     for (const text of ["A", "B", "C"]) {
       mutateTodo(dataDir, session, { action: "add", text, reason: "r" }, actor);
     }
-    const source = replayTodo(dataDir, session.id);
+    const source = replayTodo(dataDir, session);
     const plan = planHandoffTodo(source, session.id);
     inheritTodo(dataDir, { id: "s-2", project: session.project }, plan);
     // B's copy is rolled back; C's copy was cancelled by the successor agent.
@@ -466,7 +549,11 @@ describe("Spur ToDo ledger", () => {
     );
 
     const planned = planHandoffReconcile(source, session.id, [
-      { sessionId: "s-2", projection: replayTodo(dataDir, "s-2"), live: true },
+      {
+        sessionId: "s-2",
+        projection: replayTodo(dataDir, { id: "s-2", project: "test" }),
+        live: true,
+      },
     ]);
 
     expect(planned.map((entry) => entry.itemId)).toEqual([
@@ -479,7 +566,7 @@ describe("Spur ToDo ledger", () => {
   it("planHandoffReconcile: a legacy-migration close does not prove ownership", async () => {
     const { dataDir, session } = await fixture();
     mutateTodo(dataDir, session, { action: "add", text: "A", reason: "r" }, actor);
-    const source = replayTodo(dataDir, session.id);
+    const source = replayTodo(dataDir, session);
     inheritTodo(
       dataDir,
       { id: "s-2", project: session.project },
@@ -487,7 +574,7 @@ describe("Spur ToDo ledger", () => {
     );
     // A killed successor without a ledger version gets its open copies closed by the migration.
     ensureTodoLedger(dataDir, { ...session, id: "s-2", workspaceId: "s-2", status: "killed" });
-    const migrated = replayTodo(dataDir, "s-2");
+    const migrated = replayTodo(dataDir, { id: "s-2", project: "test" });
     expect(migrated.items[0]?.latestTransition?.actor).toEqual({
       kind: "system",
       source: "legacy_migration",
@@ -505,7 +592,7 @@ describe("Spur ToDo ledger", () => {
     for (const text of ["A", "B"]) {
       mutateTodo(dataDir, session, { action: "add", text, reason: "r" }, actor);
     }
-    const source = replayTodo(dataDir, session.id);
+    const source = replayTodo(dataDir, session);
     const plan = planHandoffTodo(source, session.id);
     const successor = { id: "s-2", project: session.project };
     inheritTodo(dataDir, successor, plan);
@@ -518,7 +605,11 @@ describe("Spur ToDo ledger", () => {
     );
 
     const planned = planHandoffReconcile(source, session.id, [
-      { sessionId: "s-2", projection: replayTodo(dataDir, "s-2"), live: false },
+      {
+        sessionId: "s-2",
+        projection: replayTodo(dataDir, { id: "s-2", project: "test" }),
+        live: false,
+      },
     ]);
 
     expect(planned.map((entry) => entry.itemId)).toEqual([plan[0]?.from.itemId]);
@@ -575,13 +666,13 @@ describe("Spur ToDo ledger", () => {
   >)("planHandoffReconcile chain: %s", async (_name, shape, expected) => {
     const { dataDir, session } = await fixture();
     mutateTodo(dataDir, session, { action: "add", text: "A", reason: "r" }, actor);
-    const source = replayTodo(dataDir, session.id);
+    const source = replayTodo(dataDir, session);
     const b = { id: "s-2", project: session.project };
     const c = { id: "s-3", project: session.project };
     inheritTodo(dataDir, b, planHandoffTodo(source, session.id));
     const ledgers: Array<{ sessionId: string; projection: TodoProjection; live: boolean }> = [];
     if (shape.withC) {
-      const toC = planHandoffTodo(replayTodo(dataDir, "s-2"), "s-2");
+      const toC = planHandoffTodo(replayTodo(dataDir, { id: "s-2", project: "test" }), "s-2");
       inheritTodo(dataDir, c, toC);
       if (shape.cRolledBack) {
         closeTodoItems(
@@ -615,13 +706,13 @@ describe("Spur ToDo ledger", () => {
       }
       ledgers.push({
         sessionId: "s-3",
-        projection: replayTodo(dataDir, "s-3"),
+        projection: replayTodo(dataDir, { id: "s-3", project: "test" }),
         live: shape.cLive === true,
       });
     }
     ledgers.unshift({
       sessionId: "s-2",
-      projection: replayTodo(dataDir, "s-2"),
+      projection: replayTodo(dataDir, { id: "s-2", project: "test" }),
       live: shape.bLive,
     });
 

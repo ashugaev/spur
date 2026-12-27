@@ -39,9 +39,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { cancel, isCancel, log, text } from "@clack/prompts";
 import { Command, Option, type Help } from "commander";
 import { registerReviewApp } from "./review-app.js";
+import type { TaskKnowledge } from "./task-data.js";
 import { TASK_ID_PATTERN } from "./task-id.js";
 import { parseTaskStatusRequest } from "./task-status.js";
-import type { TaskLink, TaskStatusDef } from "./task-store.js";
+import type { TaskJournalEntry, TaskLink, TaskStatusDef } from "./task-store.js";
 import type { StatusSetView, TaskView } from "./tasks.js";
 import { currentQuestion, type RequestQuestion } from "./session-request.js";
 import { parseSourceInfoDiagnostics } from "./source-info-diagnostics.js";
@@ -56,6 +57,7 @@ import {
   patchJson,
   postJson,
   postPreflight,
+  putJson,
   restartDaemonIfRunning,
   stopDaemonIfRunning,
   type RestartDaemonResult,
@@ -4686,6 +4688,158 @@ export function createProgram(cliEntrypoint: string): Command {
   const projectOption = "--project <id>";
   const projectDescription = "Project id; default $SPUR_PROJECT";
   const revisionDescription = "Expected revision; default the current revision";
+  const taskDataPath = (options: { project?: string; task?: string }, suffix = ""): string => {
+    const taskId = options.task?.trim() || process.env["SPUR_TASK"]?.trim();
+    if (!taskId)
+      throw new Error("Pass --task <id> or run inside a task-bound Spur session ($SPUR_TASK)");
+    return taskPath(taskProject(options), taskId, suffix);
+  };
+  const taskDataOptions = (command: Command): Command =>
+    command
+      .option(projectOption, projectDescription)
+      .option("--task <id>", "Task id; default $SPUR_TASK")
+      .option("--json", "Print raw JSON");
+  const journalAuthor = (): { sessionId?: string } => {
+    const sessionId = process.env["SPUR_SESSION"]?.trim();
+    return sessionId ? { sessionId } : {};
+  };
+
+  taskDataOptions(taskCommand.command("note"))
+    .argument("<text...>", "Note for the task journal")
+    .description("Append a note to the task journal.")
+    .action(async (words: string[], options, command) => {
+      const path = taskDataPath(options, "/journal");
+      const configPath = taskConfigPath(command);
+      await runTask(
+        options,
+        "adding task note",
+        () =>
+          postJson<{ entry: TaskJournalEntry }>(
+            cliEntrypoint,
+            path,
+            {
+              text: words.join(" "),
+              ...journalAuthor(),
+            },
+            configPath,
+          ),
+        ({ entry }) => `${taskDataPath(options).slice("/tasks/".length)} journal #${entry.seq}`,
+      );
+    });
+
+  taskDataOptions(taskCommand.command("journal"))
+    .option("--after <seq>", "Exclusive lower sequence bound")
+    .option("--limit <n>", "Page size 1..200; default 100")
+    .description("Read the task journal, oldest first.")
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/journal");
+      const configPath = taskConfigPath(command);
+      const query = new URLSearchParams();
+      if (options.after !== undefined) query.set("after", options.after as string);
+      if (options.limit !== undefined) query.set("limit", options.limit as string);
+      await runTask(
+        options,
+        "reading task journal",
+        () =>
+          getJson<{ entries: TaskJournalEntry[]; nextAfter?: number }>(
+            cliEntrypoint,
+            query.size ? `${path}?${query}` : path,
+            configPath,
+          ),
+        ({ entries, nextAfter }) =>
+          [
+            ...entries.map(
+              (entry) =>
+                `${entry.seq} ${entry.at} ${entry.kind} ${entry.sessionId ?? "-"} ${JSON.stringify(entry.details)}`,
+            ),
+            ...(nextAfter === undefined ? [] : [`next: ${nextAfter}`]),
+          ].join("\n"),
+      );
+    });
+
+  const taskKnowledge = taskCommand
+    .command("knowledge")
+    .description("Read or replace a task's revisioned knowledge.");
+  taskDataOptions(taskKnowledge.command("get"))
+    .option("--revision <n>", "Read this revision; default latest")
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/knowledge");
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const result = await getJson<TaskKnowledge>(
+        cliEntrypoint,
+        revision === undefined ? path : `${path}?revision=${revision}`,
+        taskConfigPath(command),
+      );
+      if (options.json) printJson(result);
+      else {
+        process.stdout.write(result.content);
+        writeStderr(`rev ${result.revision}`);
+      }
+    });
+  taskDataOptions(taskKnowledge.command("set"))
+    .requiredOption("--file <path|->", "Knowledge content file or - for stdin")
+    .option("--revision <n>", revisionDescription)
+    .action(async (options, command) => {
+      const path = taskDataPath(options, "/knowledge");
+      const configPath = taskConfigPath(command);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      const file = options.file as string;
+      const content = readFileSync(file === "-" ? 0 : file, "utf8");
+      await runTask(
+        options,
+        "writing task knowledge",
+        async () => {
+          const expectedRevision =
+            revision ?? (await getJson<TaskKnowledge>(cliEntrypoint, path, configPath)).revision;
+          return putJson<TaskKnowledge>(
+            cliEntrypoint,
+            path,
+            { expectedRevision, content, ...journalAuthor() },
+            configPath,
+          );
+        },
+        (result) => `${result.project}/${result.taskId} knowledge rev ${result.revision}`,
+      );
+    });
+
+  taskDataOptions(taskCommand.command("done"))
+    .option("--to <status>", "Final status id")
+    .option("--revision <n>", revisionDescription)
+    .description("Move a task to a final status.")
+    .action(async (options, command) => {
+      const path = taskDataPath(options);
+      const project = taskProject(options);
+      const configPath = taskConfigPath(command);
+      const revision = parseTaskRevision(options.revision as string | undefined);
+      await runTask(
+        options,
+        "finishing task",
+        async () => {
+          const { finalStatuses } = await getJson<StatusSetView>(
+            cliEntrypoint,
+            statusesPath(project),
+            configPath,
+          );
+          const status = (options.to as string | undefined) ?? finalStatuses[0];
+          if (options.to === undefined && finalStatuses.length !== 1) {
+            throw new Error(`Several final statuses: ${finalStatuses.join(", ")}; pass --to`);
+          }
+          if (status === undefined || !finalStatuses.includes(status)) {
+            throw new Error(`Status ${status} is not final; final: ${finalStatuses.join(", ")}`);
+          }
+          const expectedRevision =
+            revision ??
+            (await getJson<{ task: TaskView }>(cliEntrypoint, path, configPath)).task.revision;
+          return postJson<{ task: TaskView }>(
+            cliEntrypoint,
+            `${path}/status`,
+            { expectedRevision, status },
+            configPath,
+          );
+        },
+        renderTaskLine,
+      );
+    });
 
   taskCommand
     .command("create")

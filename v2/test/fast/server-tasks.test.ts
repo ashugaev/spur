@@ -2,6 +2,8 @@ import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { startServer } from "../../src/server.js";
+import * as taskStore from "../../src/task-store.js";
+import { runTaskTransaction } from "../../src/tasks.js";
 import { createTempDir, findFreePort } from "../helpers/common.js";
 
 const roots: string[] = [];
@@ -64,6 +66,102 @@ async function boot(setup: Awaited<ReturnType<typeof prepare>>) {
 
 const taskFiles = async (dataDir: string) =>
   (await readdir(dataDir)).filter((name) => name.startsWith("tasks.sqlite"));
+
+it("serves task journals, revisioned knowledge, snapshots, ToDo and bound artifacts", async () => {
+  const setup = await prepare();
+  const { call } = await boot(setup);
+  const root = "/tasks/api/1";
+  expect(await call("POST", "/tasks", { project: "api", title: "T3" })).toMatchObject({
+    status: 201,
+  });
+  expect(await call("GET", root + "/snapshots")).toEqual({
+    status: 200,
+    body: { snapshots: [], truncated: false },
+  });
+  expect(await call("GET", root + "/todo")).toMatchObject({
+    status: 200,
+    body: { sources: [], items: [] },
+  });
+  expect(await call("GET", root + "/journal?limit=0")).toMatchObject({
+    status: 400,
+    body: { code: "invalid_task" },
+  });
+  expect(await call("POST", root + "/journal", { text: "  " })).toMatchObject({
+    status: 400,
+    body: { code: "invalid_task" },
+  });
+  expect(
+    await call("POST", root + "/journal", { text: "Decision", sessionId: "api-a" }),
+  ).toMatchObject({
+    status: 201,
+    body: { entry: { seq: 1, kind: "note", sessionId: "api-a", details: { text: "Decision" } } },
+  });
+  const done = { expectedRevision: 1, status: "done" };
+  expect(await call("POST", root + "/status", done)).toMatchObject({ status: 200 });
+  expect(await call("POST", root + "/status", done)).toMatchObject({ status: 409 });
+  expect(await call("POST", root + "/status", { ...done, expectedRevision: 2 })).toMatchObject({
+    status: 200,
+  });
+  expect(await call("GET", root + "/journal?limit=1")).toMatchObject({
+    status: 200,
+    body: { entries: [{ seq: 1, kind: "note" }], nextAfter: 1 },
+  });
+  const last = await call("GET", root + "/journal?after=1");
+  expect(last).toMatchObject({
+    status: 200,
+    body: {
+      entries: [
+        { seq: 2, kind: "status_changed", details: { from: "backlog", to: "done", final: true } },
+      ],
+    },
+  });
+  expect(last.body).not.toHaveProperty("nextAfter");
+  expect(await call("GET", root + "/knowledge")).toMatchObject({
+    status: 200,
+    body: { revision: 0, content: "" },
+  });
+  expect(
+    await call("PUT", root + "/knowledge", { expectedRevision: 0, content: "é".repeat(32769) }),
+  ).toMatchObject({ status: 400, body: { code: "invalid_task" } });
+  const content = { expectedRevision: 0, content: "# Decision", sessionId: "api-a" };
+  expect(await call("PUT", root + "/knowledge", content)).toMatchObject({
+    status: 200,
+    body: { revision: 1, content: "# Decision" },
+  });
+  expect(await call("PUT", root + "/knowledge", content)).toMatchObject({
+    status: 409,
+    body: { code: "revision_conflict", revision: 1 },
+  });
+  expect(await call("GET", root + "/knowledge?revision=1")).toMatchObject({
+    status: 200,
+    body: { revision: 1, content: "# Decision" },
+  });
+  expect(await call("GET", root + "/knowledge?revision=2")).toMatchObject({
+    status: 404,
+    body: { code: "knowledge_not_found", revision: 2 },
+  });
+  expect(await call("GET", "/tasks/api/9/artifacts")).toMatchObject({
+    status: 404,
+    body: { code: "task_not_found" },
+  });
+  runTaskTransaction(taskStore, setup.dataDir, (tx) => {
+    tx.db
+      .prepare("INSERT INTO task_bindings VALUES ('api', 'desk:api-a', '1', ?)")
+      .run(new Date().toISOString());
+  });
+  const desk = join(setup.dataDir, "session-artifacts", "api-a");
+  await mkdir(desk, { recursive: true });
+  await writeFile(join(desk, "report.html"), "<p>Report</p>");
+  expect(await call("GET", root + "/artifacts")).toMatchObject({
+    status: 200,
+    body: { artifacts: [{ deskId: "api-a", name: "report.html" }], truncated: false },
+  });
+  expect(await call("GET", root + "/artifacts/unbound/report.html")).toMatchObject({ status: 404 });
+  const artifact = await fetch(`http://127.0.0.1:${setup.port}${root}/artifacts/api-a/report.html`);
+  expect(artifact.status).toBe(200);
+  expect(artifact.headers.get("content-security-policy")).toMatch(/^sandbox /);
+  expect(await artifact.text()).toBe("<p>Report</p>");
+});
 
 it("serves tasks for configured projects with no task config", async () => {
   const setup = await prepare();

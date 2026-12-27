@@ -1793,6 +1793,20 @@ describe("durable spawn metadata", () => {
     );
   });
 
+  it("keeps the task data marker only when it is exactly 1", async () => {
+    const dataDir = await newDataDir();
+    const session = acceptedSession();
+    session.taskId = "7";
+    session.taskDataVersion = 1;
+    writeSession(dataDir, session);
+    expect(readSession(dataDir, session.id)?.taskDataVersion).toBe(1);
+    for (const bad of [2, "1", 0, null, true]) {
+      Object.assign(session, { taskDataVersion: bad });
+      writeSession(dataDir, session);
+      expect(readSession(dataDir, session.id)).not.toHaveProperty("taskDataVersion");
+    }
+  });
+
   it.each(["selected", null, undefined])(
     "preserves managed account selection %j across durable checkpoints",
     async (authAccountId) => {

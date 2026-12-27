@@ -187,6 +187,10 @@ describe("withSharedMemoryInstructions", () => {
     expect(prompt).toContain("Shared memory:");
     expect(prompt).toContain("spur memory set|get|list|rm");
     expect(prompt).toContain("--scope task|project|global");
+    expect(prompt).toContain(
+      "task = this task's requirements/decisions for every session of the task",
+    );
+    expect(prompt).not.toContain("sibling desk agents");
   });
 
   it("is idempotent", () => {
