@@ -234,11 +234,53 @@ describe("inline phone questions", () => {
     const next = { ...single, id: "q-2" };
     rerender(card(makeSession(next)));
     expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(screen.getByTestId("unsent-draft")).toHaveTextContent("unsent");
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "another draft" } });
     const restarted = makeSession(next);
     restarted.lifecycle = { instanceId: "restarted", operation: null, revision: 0 };
     rerender(card(restarted));
     expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(screen.queryByTestId("unsent-draft")).not.toBeInTheDocument();
+  });
+
+  it("keeps a 409 draft readable across refresh without restoring the consumed controls", async () => {
+    const { bodies } = mockAnswers([superseded("retired")]);
+    const onAnswered = vi.fn();
+    const card = (session: DashboardSession) => (
+      <NeedsInputCard inline session={session} onAnswered={onAnswered} />
+    );
+    const { rerender } = render(card(makeSession(single)));
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "my answer" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onAnswered).toHaveBeenCalledOnce());
+    expect(screen.getByTestId("unsent-draft")).toHaveTextContent("my answer");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    rerender(card({ ...makeSession(undefined), state: "working" }));
+    expect(screen.getByTestId("unsent-draft")).toHaveTextContent("my answer");
+    rerender(card(makeSession(single)));
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss draft" }));
+    expect(screen.queryByTestId("unsent-draft")).not.toBeInTheDocument();
+    expect(bodies).toHaveLength(1);
+  });
+
+  it("restores the same phone draft after resize and keeps it readable on external retirement", () => {
+    const { bodies } = mockAnswers([]);
+    const card = (session: DashboardSession, inline = true) => (
+      <NeedsInputCard inline={inline} session={session} onAnswered={vi.fn()} onOpen={vi.fn()} />
+    );
+    const { rerender } = render(card(makeSession(single)));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "my draft" } });
+    rerender(card(makeSession(single), false));
+    expect(screen.getByTestId("unsent-draft")).toHaveTextContent("my draft");
+    rerender(card(makeSession(single)));
+    expect(screen.getByRole("textbox")).toHaveValue("my draft");
+    expect(screen.queryByTestId("unsent-draft")).not.toBeInTheDocument();
+    rerender(card({ ...makeSession(undefined), state: "working" }));
+    expect(screen.getByTestId("unsent-draft")).toHaveTextContent("my draft");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(bodies).toHaveLength(0);
   });
 
   it("keeps multiple questions, multiple selections and images in the dialog", () => {

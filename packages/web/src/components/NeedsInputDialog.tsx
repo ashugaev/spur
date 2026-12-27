@@ -496,15 +496,17 @@ function QuestionSteps({
   onClose,
   onAnswered,
   onSent,
+  inlineDraft,
 }: {
   session: DashboardSession;
   request: AskableRequest;
   onClose?: () => void;
   onAnswered: () => void;
   onSent?: (total: number) => void;
+  inlineDraft?: { text: string; setText: Dispatch<SetStateAction<string>> };
 }) {
   useRequestAnswers();
-  const inline = !onClose;
+  const inline = inlineDraft !== undefined;
   const delivery = requestAnswers.unsettled({ ...session, request });
   const steps = askSteps(request);
   const [answers, setAnswers] = useState<RequestAnswerValue[]>(() =>
@@ -557,13 +559,15 @@ function QuestionSteps({
   const shownAnswer = answers[step];
   const editable = !sent && !retired && step === answers.length && current !== undefined;
   const busy = sending !== null || delivery !== undefined;
-  const draft = drafts[step] ?? "";
+  const draft = inlineDraft?.text ?? drafts[step] ?? "";
   const checked = checkedBy[step] ?? [];
-  const setDraft: Dispatch<SetStateAction<string>> = (value) =>
-    setDrafts((current) => ({
-      ...current,
-      [step]: typeof value === "function" ? value(current[step] ?? "") : value,
-    }));
+  const setDraft: Dispatch<SetStateAction<string>> =
+    inlineDraft?.setText ??
+    ((value) =>
+      setDrafts((current) => ({
+        ...current,
+        [step]: typeof value === "function" ? value(current[step] ?? "") : value,
+      })));
 
   const post = async (pending: Pending) => {
     if (sendingRef.current) return;
@@ -590,7 +594,7 @@ function QuestionSteps({
       const next = [...answers, pending.answer];
       setAnswers(next);
       setCheckedBy((current) => ({ ...current, [answers.length]: [] }));
-      setDrafts((current) => ({ ...current, [answers.length]: "" }));
+      setDraft("");
       setAnsweredElsewhere(null);
       onAnswered();
       if (next.length >= steps.length) {
@@ -1178,45 +1182,101 @@ export function requestPrompt(request: SessionRequest): string {
   return request.questions[request.current]?.question ?? "";
 }
 
-/** Simple questions use the same answer controls in the phone chat. */
-export function NeedsInputCard({
-  session,
-  onOpen,
-  inline,
-  onAnswered,
-  onSent,
-}: {
+interface NeedsInputCardProps {
   session: DashboardSession;
   onOpen?: () => void;
   inline?: boolean;
   onAnswered?: () => void;
   onSent?: (total: number) => void;
-}) {
+  sentTotal?: number | null;
+}
+
+export function NeedsInputCard(props: NeedsInputCardProps) {
+  const { session } = props;
+  return (
+    <SessionQuestions
+      key={JSON.stringify([session.lifecycle?.instanceId, session.id])}
+      {...props}
+    />
+  );
+}
+
+/** Keep phone drafts recoverable when the request retires or the layout switches. */
+function SessionQuestions({
+  session,
+  onOpen,
+  inline,
+  onAnswered,
+  onSent,
+  sentTotal,
+}: NeedsInputCardProps) {
   useRequestAnswers();
+  const [drafts, setDrafts] = useState(() => new Map<string, string>());
+  const updateDraft = (id: string, value: SetStateAction<string>) =>
+    setDrafts((current) => {
+      const text = typeof value === "function" ? value(current.get(id) ?? "") : value;
+      const next = new Map(current);
+      if (text) next.set(id, text);
+      else next.delete(id);
+      return next;
+    });
   const single = inline ? requestAnswers.authoritativeRequest(session) : undefined;
   const consumed = requestAnswers.consumed(session);
   // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
-  if (
+  const showInline =
     onAnswered &&
     single?.kind === "question" &&
     single.questions.length === 1 &&
     !single.questions[0].multiSelect &&
     single.questions[0].images.length === 0 &&
-    (!consumed || requestAnswers.unsettled(session))
-  ) {
-    return (
-      <section aria-label="Agent questions" className="border border-[var(--color-border-strong)]">
-        <QuestionSteps
-          key={JSON.stringify([session.lifecycle?.instanceId, session.id, single.id])}
-          request={single}
-          session={session}
-          onAnswered={onAnswered}
-          onSent={onSent}
-        />
-      </section>
-    );
-  }
-  if (consumed) return null;
+    (!consumed || requestAnswers.unsettled(session) !== undefined);
+  return (
+    <>
+      {Array.from(drafts, ([id, text]) =>
+        (showInline && single.id === id) || !text.trim() ? null : (
+          <div
+            className="flex items-center gap-2 border border-[var(--color-border-default)] px-3 text-[var(--color-text-secondary)]"
+            key={id}
+            role="status"
+          >
+            <p className={`${HARD_WRAP_TEXT_CLASS} flex-1 select-text`} data-testid="unsent-draft">
+              Your draft: {text}
+            </p>
+            <IconCloseButton
+              label="Dismiss draft"
+              sizeClass="size-11"
+              onClick={() => updateDraft(id, "")}
+            />
+          </div>
+        ),
+      )}
+      {showInline ? (
+        <section
+          aria-label="Agent questions"
+          className="border border-[var(--color-border-strong)]"
+        >
+          <QuestionSteps
+            inlineDraft={{
+              text: drafts.get(single.id) ?? "",
+              setText: (value) => updateDraft(single.id, value),
+            }}
+            key={single.id}
+            request={single}
+            session={session}
+            onAnswered={onAnswered}
+            onSent={onSent}
+          />
+        </section>
+      ) : consumed ? null : !session.request && sentTotal != null ? (
+        <NeedsInputSentCard total={sentTotal} />
+      ) : session.request || session.state === "needs_input" ? (
+        <RequestSummary session={session} onOpen={onOpen} />
+      ) : null}
+    </>
+  );
+}
+
+function RequestSummary({ session, onOpen }: Pick<NeedsInputCardProps, "session" | "onOpen">) {
   const request = session.request;
   if (!request || !onOpen) {
     return (
@@ -1265,7 +1325,7 @@ export function NeedsInputCard({
 }
 
 /** Detail card once this page sent the last answer of a request. */
-export function NeedsInputSentCard({ total }: { total: number }) {
+function NeedsInputSentCard({ total }: { total: number }) {
   return (
     <div className="flex items-center gap-1.5 border border-[var(--color-border-default)] px-3 py-2.5 text-[var(--color-text-secondary)]">
       <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-status-ready)]" />
