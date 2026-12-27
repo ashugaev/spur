@@ -18,7 +18,18 @@ CONTRAST: every actionable element (button, icon, link, control) and its label.
   Measure rendered pixels or computed colors, never token names.
   Fail: fix before handoff.
 
-USER DESIGN: design the user supplies (Figma, Claude Design export, HTML, screenshot) is the approved spec.
+CLAUDE ARTIFACTS
+
+  Use interactive Claude Code with claude.ai subscription login. Artifacts default off in -p and Agent SDK.
+  Treat Spur proxy replies as proof of model access only.
+  - Preserve requested page fragment from chat URL.
+  - Give Claude Code shared artifact URL or attach via /artifacts.
+  - Ask it to save source files under HANDOFF without editing or publishing.
+  - Check files against supplied hashes when present.
+  - Confirm access by locating requested page in source.
+  Request shared artifact URL for unresolved chat links, ZIP export for unreadable artifacts.
+
+USER DESIGN: treat supplied designs (Figma, Claude Artifact, HTML, screenshot) as approved specs.
 
   Build pixel-perfect: sizes, spacing, radius, borders, type, colors, shadows, icons, every state shown.
   Measure the rendered design: computed styles, bounding boxes. Never estimate by eye.
