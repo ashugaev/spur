@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -249,10 +256,9 @@ describe("closeout archive", () => {
     renameSync(join(work, "store", "node_modules"), join(pkg, "node_modules"));
     for (const glob of ["*/node_modules/*.md", "vendor/node_modules/*.md", "*/node_modules/*"]) {
       const shallow = write({ include: [`work:${glob}`, "artifacts:**"] });
-      expect.soft(paths(shallow), glob).toEqual([
-        "artifacts/report.md",
-        "work/vendor/node_modules/selected.md",
-      ]);
+      expect
+        .soft(paths(shallow), glob)
+        .toEqual(["artifacts/report.md", "work/vendor/node_modules/selected.md"]);
     }
   });
 
@@ -291,22 +297,21 @@ describe("closeout archive", () => {
     "*/n*/pkg/node_modules/**",
     "*/*/pkg/node_modules/**",
     "**/vendor/*/pkg/node_modules/**",
-  ])(
-    "preserves priority throughout the dependency subtree selected by %s",
-    (glob) => {
-      put(join(work, "vendor", "node_modules", "pkg", "node_modules", "dep.js"), "d");
-      put(join(artifacts, "report.md"), "a");
-      put(join(work, "store", "pkg", "node_modules", "other.txt"), "s");
-      const manifest = write({ include: [`work:${glob}`, "artifacts:**"], maxBytes: 1 });
-      expect(paths(manifest)).toEqual(["work/vendor/node_modules/pkg/node_modules/dep.js"]);
-    },
-  );
+  ])("preserves priority throughout the dependency subtree selected by %s", (glob) => {
+    put(join(work, "vendor", "node_modules", "pkg", "node_modules", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    put(join(work, "store", "pkg", "node_modules", "other.txt"), "s");
+    const manifest = write({ include: [`work:${glob}`, "artifacts:**"], maxBytes: 1 });
+    expect(paths(manifest)).toEqual(["work/vendor/node_modules/pkg/node_modules/dep.js"]);
+  });
 
   it("treats a leading hash in a dependency selection as a literal", () => {
     put(join(work, "#vendor", "node_modules", "pkg", "dep.js"), "d");
     put(join(artifacts, "report.md"), "a");
     const include = ["work:#vendor/node_modules/**", "artifacts:**"];
-    expect(paths(write({ include, maxBytes: 1 }))).toEqual(["work/#vendor/node_modules/pkg/dep.js"]);
+    expect(paths(write({ include, maxBytes: 1 }))).toEqual([
+      "work/#vendor/node_modules/pkg/dep.js",
+    ]);
   });
 
   it("defers wildcard matches alongside similarly named alternatives", () => {
