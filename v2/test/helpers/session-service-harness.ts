@@ -133,6 +133,7 @@ const archiveSessionsMock = vi.fn(() => ({
 const readAvailableBacklogItemsMock: Mock = vi.fn();
 const readSessionMock: Mock = vi.fn();
 const writeSessionMock: Mock = vi.fn();
+const sessionRecordExistsMock = vi.fn<typeof metadataModule.sessionRecordExists>();
 const requestGitHubMergeConflictRestoreReplayMock: Mock = vi.fn();
 const clearGitHubPollDisabledSessionMock: Mock = vi.fn();
 const listGitHubPollDisabledSourceIdsMock: Mock = vi.fn();
@@ -948,6 +949,7 @@ vi.mock("../../src/metadata.js", async (importOriginal) => {
     readAvailableBacklogItems: readAvailableBacklogItemsMock,
     readServiceInstance: readServiceInstanceMock,
     readSession: readSessionMock,
+    sessionRecordExists: sessionRecordExistsMock,
     readTelegramBindings: readTelegramBindingsMock,
     readTelegramTopicOwners: (dataDir: string) => {
       const bindings = readTelegramBindingsMock(dataDir) as ReturnType<
@@ -986,6 +988,7 @@ vi.mock("../../src/session-tasks.js", async (importOriginal) => {
   const actual = await importOriginal<typeof sessionTasksModule>();
   class PassthroughTaskBinder {
     async ready(): Promise<void> {}
+    async appendSessionEntry(): Promise<void> {}
     assertSpawnTask(): void {}
     bindPlaceholder(): string {
       return "1";
@@ -1457,6 +1460,9 @@ function createSessionStore(...initial: SessionRecord[]) {
   writeSessionMock.mockImplementation((_dataDir: string, session: SessionRecord) => {
     sessions.set(session.id, normalizeSessionPrBinding(clone(session)));
   });
+  sessionRecordExistsMock.mockImplementation(
+    (_dataDir, projectId, sessionId) => sessions.get(sessionId)?.project === projectId,
+  );
   listSessionsMock.mockImplementation(() =>
     [...sessions.values()].map((session) => {
       const record = normalizeSessionPrBinding(clone(session));
