@@ -33,6 +33,32 @@ describe("ConversationView", () => {
     expect(screen.getByText("Search")).toBeVisible();
   });
 
+  it("omits out-of-range phone timestamps without losing messages or valid times", () => {
+    render(
+      <ConversationView
+        phone
+        entries={[
+          { kind: "message", role: "user", text: "Next", timestampMs: Number.MAX_VALUE },
+          {
+            kind: "message",
+            role: "assistant",
+            text: "Done",
+            timestampMs: new Date(2026, 0, 1, 9, 15).getTime(),
+          },
+        ]}
+        messages={[]}
+        durationMs={0}
+        isWorking={false}
+        agent="claude"
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("You")).toHaveTextContent(/^You$/);
+    expect(screen.getByText("Next")).toBeVisible();
+    expect(screen.getByText("Done")).toBeVisible();
+    expect(screen.getByText("09:15")).toBeVisible();
+  });
+
   it("renders nothing when there are no entries or messages", () => {
     const { container } = render(
       <ConversationView

@@ -84,6 +84,8 @@ function MessageEntryRow({
   entry: Extract<TranscriptEntry, { kind: "message" }>;
   phoneAgent?: string;
 }) {
+  const timestamp =
+    phoneAgent && entry.timestampMs !== undefined ? new Date(entry.timestampMs) : null;
   return (
     <div
       className={
@@ -101,9 +103,9 @@ function MessageEntryRow({
       {phoneAgent ? (
         <div className="mb-1.5 flex items-center gap-2 text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
           {entry.role === "user" ? "You" : phoneAgent}
-          {entry.timestampMs !== undefined ? (
+          {timestamp && Number.isFinite(timestamp.getTime()) ? (
             <span className="text-meta font-normal tracking-normal">
-              {formatClockTime(new Date(entry.timestampMs).toISOString())}
+              {formatClockTime(timestamp.toISOString())}
             </span>
           ) : null}
         </div>
