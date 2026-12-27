@@ -277,7 +277,7 @@ function collectCandidates(
   walk: ArchiveWalk,
   phase: WalkPhase,
   { probeFrom, reserve, next = 0 }: { probeFrom?: number; reserve?: number; next?: number } = {},
-): void {
+): "examined" | undefined {
   const { root, glob, base, explicit, index } = pattern;
   const rootDir = walk.roots[root];
   if (rootDir === null) return;
@@ -351,8 +351,8 @@ function collectCandidates(
         if (i < next || (before === 1 && pending.index >= index)) continue;
         if (walk.left <= reserved) break;
         const share = Math.ceil((walk.left - reserved) / (queue.length - i));
-        collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
-        if (before === 1) break;
+        const result = collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
+        if (result === "examined") break;
       }
       // Only reorder an exact fit that actually lost capacity. Its entries are bounded by
       // the walk limit, including any previously charged probe paths.
@@ -376,7 +376,7 @@ function collectCandidates(
       // A zero reserve offers one entry. An unmatched search leaves it for the direct walk.
       if (!seen && reserve === 0) {
         if (entry.isFile() && consider(segments, true)) walk.left -= 1;
-        return;
+        return "examined";
       }
       if (!seen && --walk.left < 0) return;
       const kind = entryKind(entry, join(rootDir, ...segments));

@@ -383,6 +383,23 @@ describe("closeout archive", () => {
     expect(paths(two)).toEqual(["work/vendor/node_modules/dep.md"]);
     expect(two.error).toBeUndefined();
     renameSync(join(base, "f0.txt"), join(artifacts, "f0.txt"));
+    const first = join(work, "empty", "node_modules");
+    mkdirSync(first, { recursive: true });
+    const competing = () =>
+      write({
+        roots: { workspace },
+        include: [
+          "artifacts:*.log",
+          "work:empty/@(node_modules|lib)/*.md",
+          "work:vendor/@(node_modules|lib)/*.md",
+          "workspace:*.md",
+        ],
+        maxBytes: 1,
+      });
+    expect.soft(paths(competing())).toEqual(["work/vendor/node_modules/dep.md"]);
+    put(join(first, "miss.txt"), "x");
+    expect.soft(paths(competing())).toEqual(["workspace/report.md"]);
+    renameSync(join(work, "empty"), join(base, "empty"));
     const include = ["work:*/node_modules/*.md", "artifacts:*.md"];
     for (const delta of [-1, 0, 1]) {
       if (delta >= 0) put(join(artifacts, `more${delta}.txt`), "x");
