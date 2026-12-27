@@ -280,18 +280,27 @@ describe("closeout archive", () => {
 
     const large = join(work, "store", "node_modules");
     renameSync(join(pkg, "node_modules"), large);
-    const competing = write({
-      roots: { workspace: large },
-      include: [
-        "work:store/n*/pkg/node_modules/**",
-        "work:vendor/n*/pkg/node_modules/**",
-        "workspace:**",
-      ],
-      maxBytes: 1,
-    });
-    expect(competing.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
-    expect(paths(competing)).toEqual([`work/${nested}`]);
+    for (const pkg of ["pkg", "p*"]) {
+      const competing = write({
+        roots: { workspace: large },
+        include: [
+          "work:store/n*/pkg/node_modules/**",
+          `work:vendor/n*/${pkg}/node_modules/**`,
+          "workspace:**",
+        ],
+        maxBytes: 1,
+      });
+      expect(competing.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+      expect.soft(paths(competing), pkg).toEqual([`work/${nested}`]);
+    }
     renameSync(large, join(artifacts, "large"));
+    for (const pkg of ["p*", "*", "@(pkg|lib)"]) {
+      const wildcard = write({
+        include: [`work:vendor/n*/${pkg}/node_modules/**`, "artifacts:**/*.md"],
+      });
+      expect(wildcard.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+      expect.soft(paths(wildcard), pkg).toEqual(["artifacts/report.md", `work/${nested}`]);
+    }
     for (const prefix of ["*/n*", "*/*", "**/n*", "*/{n*,lib}", "*/@(n*|lib)"]) {
       const later = prefix === "*/n*" ? "artifacts:**" : "artifacts:**/*.md";
       const direct = write({
@@ -304,6 +313,53 @@ describe("closeout archive", () => {
     renameSync(join(artifacts, "large", "f0.txt"), join(artifacts, "f0.txt"));
     const exact = write({ include: ["artifacts:large/*.md"] });
     expect(exact.error).toBeUndefined();
+    renameSync(join(artifacts, "large"), large);
+    // Replace four entries with the outer node_modules, pkg, inner node_modules and file.
+    for (let i = 1; i <= 4; i += 1) {
+      renameSync(join(large, `f${i}.txt`), join(artifacts, `f${i}.txt`));
+    }
+    put(join(large, "pkg", "node_modules", "dep.js"), "d");
+    const probed = write({ include: ["work:store/{n*,**}/pkg/node_modules/**"] });
+    expect(probed.error).toBeUndefined();
+    expect(paths(probed)).toEqual(["work/store/node_modules/pkg/node_modules/dep.js"]);
+  });
+
+  it("keeps direct reports and small named matches ahead of large wildcard searches", () => {
+    const workspace = join(base, "ws");
+    for (let i = 0; i < 12000; i += 1) {
+      put(join(work, "store", "node_modules", `f${i}.txt`), "x");
+      put(join(workspace, `f${i}.txt`), "x");
+    }
+    put(join(artifacts, "report.md"), "a");
+    const report = write({
+      roots: { workspace },
+      include: ["work:store/**/pkg/node_modules/**", "workspace:*.md", "artifacts:report.md"],
+    });
+    expect(report.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    expect.soft(paths(report)).toEqual(["artifacts/report.md"]);
+
+    const nested = "vendor/node_modules/pkg/node_modules/dep.js";
+    put(join(work, nested), "d");
+    mkdirSync(join(work, "other"));
+    renameSync(workspace, join(work, "other", "node_modules"));
+    const dependency = write({
+      include: [
+        "work:store/**/pkg/node_modules/**",
+        "work:other/**/pkg/node_modules/**",
+        "work:vendor/n*/pkg/node_modules/**",
+      ],
+    });
+    expect(dependency.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    expect.soft(paths(dependency)).toEqual([`work/${nested}`]);
+  });
+
+  it("finds wildcard siblings beside a directly selected nested dependency", () => {
+    const direct = "vendor/node_modules/pkg/node_modules/dep.js";
+    const sibling = "vendor/node_modules/pkg/sibling/node_modules/other.js";
+    put(join(work, direct), "d");
+    put(join(work, sibling), "s");
+    const manifest = write({ include: ["work:vendor/n*/pkg/{node_modules,*/node_modules}/**"] });
+    expect(paths(manifest)).toEqual([`work/${direct}`, `work/${sibling}`]);
   });
 
   it("skips empty and symlinked wildcard ancestors before a later match", () => {

@@ -109,6 +109,7 @@ interface Pattern {
   base: string[];
   index: number;
   explicit: DependencySelection[];
+  probed: Map<string, "ancestor" | "selected">;
 }
 
 function parsePattern(pattern: string, index: number): Pattern {
@@ -117,14 +118,14 @@ function parsePattern(pattern: string, index: number): Pattern {
   return {
     root: pattern.slice(0, colon) as CloseoutRoot,
     glob,
-    base: literalBase(glob),
+    base: literalBase(glob.split("/")),
     index,
     explicit: dependencySelections(glob),
+    probed: new Map(),
   };
 }
 
-function literalBase(glob: string): string[] {
-  const segments = glob.split("/");
+function literalBase(segments: string[]): string[] {
   const base: string[] = [];
   for (const segment of segments) {
     if (GLOB_MAGIC.test(segment)) break;
@@ -135,6 +136,7 @@ function literalBase(glob: string): string[] {
 
 interface DependencySelection {
   prefix: string;
+  suffix: string[];
   directories: Minimatch;
   files: string;
 }
@@ -153,8 +155,11 @@ function dependencySelections(glob: string): DependencySelection[] {
       // Force this occurrence so a sibling extglob alternative cannot grant priority.
       const named = parts.slice();
       named[index] = DEPENDENCY_DIR;
+      const prefix = named.slice(0, index + 1);
+      const suffix = literalBase(prefix.slice().reverse()).reverse();
       selections.push({
-        prefix: named.slice(0, index + 1).join("/"),
+        prefix: prefix.join("/"),
+        suffix,
         directories: new Minimatch(named.slice(0, dirs.length).join("/"), {
           nonegate: true,
           nocomment: true,
@@ -238,6 +243,8 @@ type WalkPhase = "direct" | "possible" | "implicit";
 
 interface ArchiveWalk {
   sessionId: string;
+  roots: Record<CloseoutRoot, string | null>;
+  direct: Pattern[];
   possible: Pattern[];
   implicit: Pattern[];
   left: number;
@@ -245,50 +252,15 @@ interface ArchiveWalk {
   found: Candidate[];
 }
 
-function walkIncludes(
-  patterns: Pattern[],
-  roots: Record<CloseoutRoot, string | null>,
-  walk: ArchiveWalk,
-): void {
-  function* scan(queue: Pattern[], phase: WalkPhase): Generator<void> {
-    for (const pattern of queue) {
-      const rootDir = roots[pattern.root];
-      if (rootDir !== null) yield* collectCandidates(pattern, rootDir, walk, phase);
-      if (walk.left < 0) return;
-    }
-  }
-
-  // Give direct includes and possible ancestors turns under one entry limit. Two possible
-  // walks let a small match pass a large dead end while bounding retained readdir arrays.
-  const possible = new Set<Generator<void>>();
-  let next = 0;
-  const direct = scan(patterns, "direct");
-  let done = false;
-  while (!done || possible.size || next < walk.possible.length) {
-    if (!done) done = direct.next().done === true;
-    if (walk.left < 0) return;
-    while (possible.size < 2 && next < walk.possible.length) {
-      possible.add(scan([walk.possible[next++]!], "possible"));
-    }
-    for (const search of possible) {
-      if (search.next().done) possible.delete(search);
-      if (walk.left < 0) return;
-    }
-  }
-
-  const implicit = scan(walk.implicit, "implicit");
-  while (!implicit.next().done) {
-    if (walk.left < 0) return;
-  }
-}
-
-function* collectCandidates(
+function collectCandidates(
   pattern: Pattern,
-  rootDir: string,
   walk: ArchiveWalk,
   phase: WalkPhase,
-): Generator<void> {
+  { probeFrom, reserve }: { probeFrom?: number; reserve?: number } = {},
+): void {
   const { root, glob, base, explicit, index } = pattern;
+  const rootDir = walk.roots[root];
+  if (rootDir === null) return;
   const consider = (segments: string[]): void => {
     const path = segments.join("/");
     if (!matchesGlob(path, glob)) return;
@@ -305,6 +277,14 @@ function* collectCandidates(
       try {
         const stat = lstatSync(join(rootDir, ...base.slice(0, depth)));
         if (stat.isSymbolicLink()) return "other";
+        if (probeFrom !== undefined && depth > probeFrom) {
+          if (!stat.isDirectory()) return "other";
+          const path = base.slice(0, depth).join("/");
+          const seen = pattern.probed.get(path);
+          if (seen === "selected") return "other";
+          if (!seen && --walk.left < 0) return "other";
+          pattern.probed.set(path, depth === base.length ? "selected" : "ancestor");
+        }
         if (depth === base.length)
           return stat.isFile() ? "file" : stat.isDirectory() ? "directory" : "other";
         if (!stat.isDirectory()) return "other";
@@ -321,6 +301,7 @@ function* collectCandidates(
   if (baseKind !== "directory") return;
   const stack: string[][] = [base];
   while (stack.length > 0) {
+    if (reserve !== undefined && walk.left <= reserve) return;
     const dirSegments = stack.pop() as string[];
     let entries: Dirent[];
     try {
@@ -328,12 +309,23 @@ function* collectCandidates(
     } catch {
       continue;
     }
+    // Direct directories are disjoint from probed subtrees. Once this directory alone exceeds
+    // the remaining budget, split it with earlier wildcard searches that would otherwise starve.
+    if (phase === "direct" && entries.length > walk.left) {
+      const reserved = Math.ceil(walk.left / 2);
+      for (const [i, pending] of walk.possible.entries()) {
+        if (walk.left <= reserved) break;
+        const share = Math.ceil((walk.left - reserved) / (walk.possible.length - i));
+        collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
+      }
+    }
     for (const entry of entries) {
-      // Pause before charging so every resumed entry, including a skipped one, costs one turn.
-      yield;
-      walk.left -= 1;
-      if (walk.left < 0) return;
+      if (reserve !== undefined && walk.left <= reserve) return;
       const segments = [...dirSegments, entry.name];
+      // Resume through intermediate directories to retain sibling matches. Count each edge once.
+      const seen = pattern.probed.size ? pattern.probed.get(segments.join("/")) : undefined;
+      if (seen === "selected") continue;
+      if (!seen && --walk.left < 0) return;
       const kind = entryKind(entry, join(rootDir, ...segments));
       if (kind === "file") {
         consider(segments);
@@ -351,6 +343,17 @@ function* collectCandidates(
           if (phase === "direct") {
             const tree = segments.slice(0, dependency + 1).join("/");
             if (!reachable.some(({ prefix }) => matchesGlob(tree, prefix))) {
+              // Check a concrete suffix before spending the walk budget searching wildcard paths.
+              for (const { prefix, suffix } of reachable) {
+                if (suffix.some((part) => !part || part.startsWith(".") || part.includes("\\"))) {
+                  continue;
+                }
+                const target = [...segments, ...suffix];
+                if (!matchesGlob(target.join("/"), prefix)) continue;
+                const probe = { ...pattern, base: target };
+                collectCandidates(probe, walk, "possible", { probeFrom: segments.length });
+                if (walk.left < 0) return;
+              }
               walk.possible.push({ ...pattern, base: segments });
               continue;
             }
@@ -522,14 +525,23 @@ function buildArchive(
 
   const walk: ArchiveWalk = {
     sessionId: input.sessionId,
+    roots,
+    direct: patterns,
     possible: [],
     implicit: [],
     left: CLOSEOUT_WALK_MAX_ENTRIES,
     unreadable: manifest.skipped,
     found: [],
   };
-  walkIncludes(patterns, roots, walk);
-  if (walk.left < 0) problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
+  passes: for (const phase of ["direct", "possible", "implicit"] as const) {
+    for (const pattern of walk[phase]) {
+      collectCandidates(pattern, walk, phase);
+      if (walk.left < 0) {
+        problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
+        break passes;
+      }
+    }
+  }
 
   // Deduplicate after sorting so the highest-priority selection owns each file.
   const seen = new Set<string>();
