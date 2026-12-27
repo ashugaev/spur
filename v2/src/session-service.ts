@@ -15307,6 +15307,7 @@ export class SessionService {
     const rows = await Promise.all(
       page.map(async (record) => {
         const receipt = this.lifecycle.snapshot(record.id);
+        const snapshotEpoch = this.statusEpochs.get(record.id) ?? 0;
         const cached = this.dashboardCache.get(record.id);
         if (
           cached &&
@@ -15318,7 +15319,7 @@ export class SessionService {
         try {
           const assembled = await this.fullListGate.run(() => {
             signal.throwIfAborted();
-            return this.assembleDashboard(record);
+            return this.assembleDashboard(this.latestIfStatusMoved(record, snapshotEpoch));
           });
           return assembled && { ...assembled, receipt, identity: false };
         } catch (error) {
