@@ -62,22 +62,50 @@ afterEach(() => {
 });
 
 describe("SessionTodo", () => {
-  it("shows eight active items on a phone, then exposes all items without duplicating holds", async () => {
-    const items = Array.from({ length: 9 }, (_, index) => ({
+  it("prioritizes human holds, shows six active items, and pages each phone list by fifty", async () => {
+    const items: SpurTodoProjection["items"] = Array.from({ length: 550 }, (_, index) => ({
       ...projection.items[0],
       id: `item-${index}`,
       text: `Phone task ${index}`,
+      status: index < 498 ? "open" : "completed",
+      latestTransition: undefined,
     }));
+    items.push(
+      {
+        ...projection.items[0],
+        id: "external",
+        text: "External hold",
+        latestTransition: undefined,
+      },
+      projection.items[0],
+    );
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json({ ...projection, items, counts: { ...projection.counts, held: 9, total: 9 } }),
+      Response.json({
+        ...projection,
+        items,
+        counts: { total: 552, held: 2, open: 498, completed: 52, cancelled: 0 },
+      }),
     );
     render(<SessionTodo sessionId="api-1" phone />);
-    expect(await screen.findByText("Phone task 0")).toBeVisible();
-    expect(screen.getByText("Phone task 7")).toBeVisible();
-    expect(screen.queryByText("Phone task 8")).toBeNull();
-    fireEvent.click(screen.getByText("All tasks & history"));
-    expect(await screen.findByText("Phone task 8")).toBeVisible();
-    expect(screen.getAllByText("Phone task 0")).toHaveLength(1);
+    const active = within(await screen.findByRole("list", { name: "Spur ToDo items" }));
+    expect(active.getAllByRole("listitem")).toHaveLength(6);
+    expect(active.getAllByRole("listitem")[0]).toHaveTextContent(
+      "Human action: Choose command name",
+    );
+    expect(active.getAllByRole("listitem")[1]).toHaveTextContent("External hold");
+    expect(active.getByText("Need product input")).toBeVisible();
+    fireEvent.click(screen.getByText(/50 more · 494 left/));
+    expect(active.getAllByRole("listitem")).toHaveLength(56);
+    expect(screen.queryByText("Phone task 498")).toBeNull();
+    fireEvent.click(screen.getByText(/52 done/));
+    const history = within(screen.getByRole("list", { name: "Resolved Spur ToDo items" }));
+    expect(history.getAllByRole("listitem")).toHaveLength(50);
+    fireEvent.click(screen.getByText(/2 more/));
+    expect(history.getAllByRole("listitem")).toHaveLength(52);
+    fireEvent.click(history.getByText("Phone task 549"));
+    expect(history.getByText("item-549")).toBeVisible();
+    expect(screen.getAllByText("Choose the public command")).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("sends no todo fetch while the tab is hidden and one on visible", async () => {
