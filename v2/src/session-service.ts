@@ -901,6 +901,7 @@ type FullViewCacheEntry = {
 const KILL_CONFIRMATION_REQUIRED_PREFIX = "Kill confirmation required";
 const STATUS_DETECTION_ERROR_PREFIX = "Session status detection failed: ";
 const REPORTING_DETECTION_ERROR_PREFIX = STATUS_DETECTION_ERROR_PREFIX + "Resource readout ";
+const LIST_WINDOWS_ABORT = "tmux list-windows failed: The operation was aborted";
 const PS_ABORT_DIAGNOSTIC = "ps failed: The operation was aborted";
 const INFERRED_RUNTIME_EXIT_ERROR = "Agent runtime exited unexpectedly.";
 const LEGACY_RUNTIME_DIAGNOSTICS = [
@@ -909,6 +910,26 @@ const LEGACY_RUNTIME_DIAGNOSTICS = [
   "ps failed:",
   "tmux process failed:",
 ];
+
+function stoppedListWindowsAbort(
+  session: Pick<SessionRecord, "status" | "error" | "errorSource">,
+  error = session.error,
+  source = session.errorSource,
+): { resource?: string } | undefined {
+  if (session.status !== "stopped" || !error) return undefined;
+  if (error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT) {
+    return source === "runtime_probe" || source === undefined ? {} : undefined;
+  }
+  const suffix = ": " + LIST_WINDOWS_ABORT;
+  if (
+    source === "other" &&
+    error.startsWith(REPORTING_DETECTION_ERROR_PREFIX) &&
+    error.endsWith(suffix)
+  ) {
+    const resource = error.slice(REPORTING_DETECTION_ERROR_PREFIX.length, -suffix.length);
+    if (resource) return { resource };
+  }
+}
 
 function recoverableRuntimeError(session: SessionRecord): boolean {
   if (session.error === INFERRED_RUNTIME_EXIT_ERROR) {
@@ -2009,6 +2030,12 @@ type MemberRuntimeSample = "live" | "dead" | "dead_looking" | "unknown";
 
 type SessionJournalPolicy = "strict" | "read";
 
+interface HeldObservationFailure {
+  hold: SessionRecord;
+  probeRevision: number;
+  message: string;
+}
+
 interface SessionStateResult {
   session: SessionRecord;
   runtime: SessionRuntimeSnapshot;
@@ -2046,6 +2073,10 @@ interface SessionStateResult {
   // uncorroborated limit for a full reset cycle is exactly what the sweep
   // is for.
   rateLimitExpiredAtMs?: number;
+}
+
+interface ClassifiedSessionObservation extends SessionStateResult {
+  heldFailures?: HeldObservationFailure[];
 }
 
 interface SidecarEndpointEntry {
@@ -2392,6 +2423,38 @@ function projectDeliberateStop(
   )
     return state;
   return isStaleParked(session) ? "stale" : "stopped";
+}
+
+function stoppedObservationState(session: SessionRecord): SessionState {
+  return statusFallbackState({
+    status: session.status,
+    ...(session.stopReason !== undefined ? { stopReason: session.stopReason } : {}),
+  });
+}
+
+function projectReportingState(
+  session: SessionRecord,
+  classified: SessionStateResult,
+  heldFailure?: string,
+): SessionState {
+  if (stoppedListWindowsAbort(session)) {
+    return heldFailure ||
+      session.serverErrorAt ||
+      classified.serverError ||
+      classified.serverErrorEvidence === "error"
+      ? "error"
+      : stoppedObservationState(session);
+  }
+  return projectDeliberateStop(
+    session,
+    hasRetainedSessionError(session) ? "error" : classified.state,
+    classified.runtime,
+    classified.workspaceDiagnostic,
+  );
+}
+
+function projectReportingError(session: SessionRecord, heldFailure: string | undefined) {
+  return stoppedListWindowsAbort(session) && !session.serverErrorAt ? heldFailure : session.error;
 }
 
 // True only while a reported rate limit is both flagged AND, when it carries
@@ -7631,7 +7694,8 @@ export class SessionService {
       // recovery, so `recordErrored` remembers which records carried one.
       const recordErrored = new Set<string>();
       const writeDerivedState = (record: SessionRecord): SessionState | undefined => {
-        const retained = hasRetainedSessionError(record);
+        const observationOnly = !record.serverErrorAt && stoppedListWindowsAbort(record);
+        const retained = !observationOnly && hasRetainedSessionError(record);
         const clearedError = recordErrored.delete(record.id) && !retained;
         if (retained) recordErrored.add(record.id);
         if (this.isLiveSessionRecord(record)) return undefined;
@@ -7639,7 +7703,8 @@ export class SessionService {
           !clearedError &&
           store.observedStatus(record.id) === record.status &&
           store.observedState(record.id) === "error";
-        return keepObserved ? undefined : statusDerivedState(record);
+        if (keepObserved) return undefined;
+        return observationOnly ? stoppedObservationState(record) : statusDerivedState(record);
       };
       binding.unregister = observeSessionWrites(dataDir, (record) => {
         if (this.transitionsBinding !== binding) return;
@@ -9976,7 +10041,7 @@ export class SessionService {
                 : "other",
               probeRevision,
               undefined,
-              psDeadline && !workspace.diagnostic,
+              { psDeadline: psDeadline && !workspace.diagnostic },
             );
             return undefined;
           }
@@ -10151,7 +10216,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           undefined,
-          isLivePsDeadline(current, confirmed),
+          { psDeadline: isLivePsDeadline(current, confirmed) },
         );
         return;
       }
@@ -10332,6 +10397,9 @@ export class SessionService {
       const liveSessions = allSessions.filter(
         (session) => !isTerminalSessionStatus(session.status),
       );
+      const snapshotEpochs = new Map(
+        liveSessions.map((session) => [session.id, this.statusEpochs.get(session.id) ?? 0]),
+      );
       // Run the sweep before the per-session loop, off this same liveIds
       // snapshot, so a session that throws below (see the per-session
       // try/catch) can never skip reclamation for the rest of the daemon's
@@ -10349,10 +10417,17 @@ export class SessionService {
         const previousRunState = this.lastObservedRunStates.get(sessionId);
         if (previousRunState !== undefined) nextRunStates.set(sessionId, previousRunState);
       };
-      for (const session of liveSessions) {
+      for (const record of liveSessions) {
         if (this.isDeliveryStopped()) return;
-        this.refreshSessionToolsOnce(session);
         try {
+          // Account and earlier-row reads may have outlived this snapshot.
+          const current = readSession(this.config.dataDir, record.id);
+          if (!current || isTerminalSessionStatus(current.status)) continue;
+          const session =
+            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id)
+              ? record
+              : current;
+          this.refreshSessionToolsOnce(session);
           if (this.attentionStopsInFlight.has(session.id)) {
             carryPrevious(session.id);
             continue;
@@ -10477,11 +10552,13 @@ export class SessionService {
             await this.postTelegramQuestion(view.id, view);
           }
         } catch (error) {
-          if (
-            error instanceof SessionResourceNotFoundError &&
-            !readSession(this.config.dataDir, session.id)
-          ) {
-            continue;
+          let failure = error;
+          if (error instanceof SessionResourceNotFoundError) {
+            try {
+              if (!readSession(this.config.dataDir, record.id)) continue;
+            } catch (readError) {
+              failure = readError;
+            }
           }
           // Carry the previous tick's values forward so an aborted tick can
           // neither erase a still-current attention state (spurious
@@ -10489,13 +10566,13 @@ export class SessionService {
           // working->waiting edge landing on the very next tick would
           // otherwise never see its "working" predecessor). Only carry
           // forward what was actually observed before; never invent one.
-          carryPrevious(session.id);
-          const message = error instanceof Error ? error.message : String(error);
+          carryPrevious(record.id);
+          const message = failure instanceof Error ? failure.message : String(failure);
           this.logEvent("session.attention_monitor.session_failed", {
             level: "warn",
-            sessionId: session.id,
-            projectId: session.project,
-            message: `Attention monitor skipped session ${session.id}: ${message}`,
+            sessionId: record.id,
+            projectId: record.project,
+            message: `Attention monitor skipped session ${record.id}: ${message}`,
           });
         }
       }
@@ -10768,6 +10845,7 @@ export class SessionService {
         const recordChanged = this.dashboardEnrichedRecords.get(session.id) !== session;
         if (
           this.isLiveSessionRecord(session) ||
+          stoppedListWindowsAbort(session) ||
           recordChanged ||
           !this.dashboardCache.has(session.id)
         ) {
@@ -14850,9 +14928,11 @@ export class SessionService {
   private async sidecarViews(
     session: SessionRecord,
     project: ProjectConfig | undefined,
+    heldFailures: HeldObservationFailure[],
   ): Promise<SessionSidecarView[]> {
     const names = sessionSidecarNames(session, project);
     if (names.length === 0) return [];
+    const reportingRevision = this.lifecycle.snapshot(session.id).revision;
     const needsObservation = names.some((name) => {
       const sidecar = project?.sidecars[name];
       const owner = sidecar ? this.findSidecarOwnerRecord(session, sidecar) : session;
@@ -14896,7 +14976,21 @@ export class SessionService {
       const ageSeconds = identity
         ? observation.processes.byPid.get(identity.pid)?.etimes
         : undefined;
-      const { exists, paneDead } = await this.sidecarPaneState(owner.id, name, session);
+      // A preceding sidecar in this same read may have bound an exact hold.
+      const reportingSession =
+        stoppedListWindowsAbort(current) &&
+        sameSessionRuntimeOwner(current, session) &&
+        current.agentLaunchId === session.agentLaunchId &&
+        this.lifecycleStateMatches(current, this.lifecycleStamp(session)) &&
+        this.lifecycle.snapshot(session.id).revision === reportingRevision
+          ? current
+          : session;
+      const { exists, paneDead } = await this.sidecarPaneState(
+        owner.id,
+        name,
+        reportingSession,
+        heldFailures,
+      );
       const view: SessionSidecarView = {
         name,
         alive: exists && !paneDead,
@@ -15301,6 +15395,7 @@ export class SessionService {
         if (
           cached &&
           this.dashboardEnrichedRecords.get(record.id) === record &&
+          !stoppedListWindowsAbort(record) &&
           !matchesState(cached.state)
         )
           return false;
@@ -15313,14 +15408,19 @@ export class SessionService {
     const rows = await Promise.all(
       page.map(async (record) => {
         const receipt = this.lifecycle.snapshot(record.id);
+        const snapshotEpoch = this.statusEpochs.get(record.id) ?? 0;
         const cached = this.dashboardCache.get(record.id);
-        if (cached && this.dashboardEnrichedRecords.get(record.id) === record) {
+        if (
+          cached &&
+          this.dashboardEnrichedRecords.get(record.id) === record &&
+          !stoppedListWindowsAbort(record)
+        ) {
           return { view: cached, source: record, receipt, identity: true };
         }
         try {
           const assembled = await this.fullListGate.run(() => {
             signal.throwIfAborted();
-            return this.assembleDashboard(record);
+            return this.assembleDashboard(this.latestIfStatusMoved(record, snapshotEpoch));
           });
           return assembled && { ...assembled, receipt, identity: false };
         } catch (error) {
@@ -15535,7 +15635,13 @@ export class SessionService {
 
   private fullViewHit(record: SessionRecord): FullViewCacheEntry | undefined {
     const entry = this.fullViewCache.get(record.id);
-    if (!entry || entry.input !== record || this.isLiveSessionRecord(record)) return undefined;
+    if (
+      !entry ||
+      entry.input !== record ||
+      this.isLiveSessionRecord(record) ||
+      stoppedListWindowsAbort(record)
+    )
+      return undefined;
     if (
       entry.receipt.revision !== this.lifecycle.snapshot(record.id).revision ||
       entry.clearRevision !== (this.rateLimitClearRevisions.get(record.id) ?? 0) ||
@@ -15589,6 +15695,7 @@ export class SessionService {
     if (
       enriched.source !== null &&
       !enriched.detectionOnlyError &&
+      !stoppedListWindowsAbort(enriched.source) &&
       !this.isLiveSessionRecord(record)
     ) {
       this.fullViewCache.set(record.id, {
@@ -18671,6 +18778,16 @@ export class SessionService {
         continue;
       }
       const classified = await this.classifySessionRecord(member, { scanPane: false });
+      const state = stoppedListWindowsAbort(classified.session)
+        ? projectReportingState(
+            classified.session,
+            classified,
+            this.heldObservationFailure(
+              readSession(this.config.dataDir, member.id) ?? classified.session,
+              classified.heldFailures ?? [],
+            ),
+          )
+        : classified.state;
       const prior = this.priorPsDeadlineView(classified.session, classified);
       members.push({
         id: classified.session.id,
@@ -18680,8 +18797,8 @@ export class SessionService {
           prior?.state ??
           projectTaskStatus(
             classified.session,
-            classified.state,
-            this.stabilizeState(classified.session, classified.state),
+            state,
+            this.stabilizeState(classified.session, state),
             classified.runtime.runtimeAlive,
             classified.workspacePresent,
           ),
@@ -23157,7 +23274,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           undefined,
-          error instanceof PsDeadlineProbeUnknownError,
+          { psDeadline: error instanceof PsDeadlineProbeUnknownError },
         );
       }
       throw error;
@@ -24336,7 +24453,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           undefined,
-          error instanceof PsDeadlineProbeUnknownError,
+          { psDeadline: error instanceof PsDeadlineProbeUnknownError },
         );
       }
       if (
@@ -32191,7 +32308,7 @@ export class SessionService {
             "runtime_probe",
             probeRevision,
             undefined,
-            error instanceof PsDeadlineProbeUnknownError,
+            { psDeadline: error instanceof PsDeadlineProbeUnknownError },
           );
         }
         const failure = error instanceof Error ? error.message : String(error);
@@ -33110,7 +33227,10 @@ export class SessionService {
     });
   }
 
-  private async enrichService(service: ServiceInstanceRecord): Promise<ServiceInstanceView> {
+  private async enrichService(
+    service: ServiceInstanceRecord,
+    heldFailures?: HeldObservationFailure[],
+  ): Promise<ServiceInstanceView> {
     const {
       exists: runtimeAlive,
       paneDead,
@@ -33118,6 +33238,8 @@ export class SessionService {
     } = await this.readReportingPaneState(
       service.tmuxSession,
       readSession(this.config.dataDir, service.sessionId) ?? undefined,
+      undefined,
+      heldFailures,
     );
     const tmuxActivityAt = runtimeAlive ? await getTmuxSessionActivity(service.tmuxSession) : null;
     const updatedAt = new Date(service.updatedAt);
@@ -34186,30 +34308,51 @@ export class SessionService {
     }
   }
 
-  private async hasServiceIssues(session: Pick<SessionRecord, "id" | "project">): Promise<boolean> {
+  private async hasServiceIssues(
+    session: SessionRecord,
+    heldFailures: HeldObservationFailure[],
+  ): Promise<boolean> {
+    const reportingRevision =
+      session.status === "stopped" ? this.lifecycle.snapshot(session.id).revision : undefined;
+    let hasIssue = false;
     for (const service of listServiceInstancesForSession(this.config.dataDir, session.id)) {
       if (service.status !== "running") {
-        return true;
+        hasIssue = true;
+      } else {
+        const runtime = await this.readReportingPaneState(
+          service.tmuxSession,
+          readSession(this.config.dataDir, session.id) ?? undefined,
+          undefined,
+          heldFailures,
+        );
+        hasIssue ||=
+          Boolean(runtime.diagnostic) ||
+          !runtime.exists ||
+          listActiveServiceProblems(
+            this.config.dataDir,
+            session.project,
+            session.id,
+            service.serviceId,
+          ).length > 0;
       }
-      const runtime = await this.readReportingPaneState(
-        service.tmuxSession,
-        readSession(this.config.dataDir, session.id) ?? undefined,
-      );
-      if (runtime.diagnostic || !runtime.exists) {
-        return true;
-      }
+      if (!hasIssue) continue;
+      if (reportingRevision === undefined) return true;
+      // A known issue settles the badge, but a current hold may still conceal
+      // a running service's failure from the session projection.
+      const current = readSession(this.config.dataDir, session.id);
       if (
-        listActiveServiceProblems(
-          this.config.dataDir,
-          session.project,
-          session.id,
-          service.serviceId,
-        ).length > 0
-      ) {
+        !current ||
+        !stoppedListWindowsAbort(current) ||
+        current.serverErrorAt ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(current, session) ||
+        !this.lifecycleStateMatches(current, this.lifecycleStamp(session)) ||
+        this.lifecycle.snapshot(session.id).revision !== reportingRevision ||
+        this.heldObservationFailure(current, heldFailures)
+      )
         return true;
-      }
     }
-    return false;
+    return hasIssue;
   }
 
   // A spawning record no spawn in this process owns (the spawn was lost to a
@@ -34272,7 +34415,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           journalPolicy,
-          isLivePsDeadline(session, runtime),
+          { psDeadline: isLivePsDeadline(session, runtime) },
         ),
         runtime,
       };
@@ -34365,7 +34508,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           journalPolicy,
-          isLivePsDeadline(session, confirmedRuntime),
+          { psDeadline: isLivePsDeadline(session, confirmedRuntime) },
         );
         this.logEvent("session.runtime.probe_unresponsive", {
           level: "warn",
@@ -34654,7 +34797,7 @@ export class SessionService {
       journalPolicy?: SessionJournalPolicy;
     },
     observePreparation?: (session: SessionRecord) => void,
-  ): Promise<SessionStateResult> {
+  ): Promise<ClassifiedSessionObservation> {
     if (!options?.bypassClearBarrier) {
       const barrier = this.rateLimitClearBarriers.get(session.id);
       if (barrier) {
@@ -34664,7 +34807,7 @@ export class SessionService {
         session = current;
       }
     }
-    const run = (async (): Promise<SessionStateResult> => {
+    const run = (async (): Promise<ClassifiedSessionObservation> => {
       const probeRevision = this.lifecycle.snapshot(session.id).revision;
       let observation = session;
       try {
@@ -34710,14 +34853,16 @@ export class SessionService {
     errorSource: "runtime_probe" | "other",
     probeRevision: number,
     journalPolicy: SessionJournalPolicy = "strict",
-  ): SessionStateResult {
+  ): ClassifiedSessionObservation {
     const diagnostic = error instanceof Error ? error.message : String(error);
+    const heldFailures: HeldObservationFailure[] = [];
     const retained = this.retainDetectionError(
       session,
       diagnostic,
       errorSource,
       probeRevision,
       journalPolicy,
+      { heldFailures },
     );
     return {
       session: retained,
@@ -34732,6 +34877,7 @@ export class SessionService {
       state: "error",
       source: "status",
       workspacePresent: false,
+      heldFailures,
       serverError: false,
       agentActivityAt: null,
     };
@@ -34743,7 +34889,7 @@ export class SessionService {
     errorSource: "runtime_probe" | "other",
     probeRevision: number,
     journalPolicy: SessionJournalPolicy = "strict",
-    psDeadline = false,
+    observation?: { heldFailures?: HeldObservationFailure[] | undefined; psDeadline?: boolean },
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -34758,7 +34904,7 @@ export class SessionService {
     )
       return latest;
     const message = STATUS_DETECTION_ERROR_PREFIX + diagnostic;
-    if (psDeadline && (latest.status === "running" || latest.status === "spawning")) {
+    if (observation?.psDeadline && (latest.status === "running" || latest.status === "spawning")) {
       if (this.shouldRunDelivery(latest))
         this.psDeadlineDelivery.set(latest.id, {
           session: latest,
@@ -34767,7 +34913,14 @@ export class SessionService {
       this.logProbeUnresponsive(session, message, "warn");
       return latest;
     }
-    if (latest.error?.startsWith(REPORTING_DETECTION_ERROR_PREFIX)) return latest;
+    const storedAbort = stoppedListWindowsAbort(latest);
+    const observedAbort = stoppedListWindowsAbort(latest, message, errorSource);
+    if (observedAbort && !storedAbort && hasSessionErrorEvidence(latest)) return latest;
+    if (storedAbort && (storedAbort.resource || !observedAbort?.resource)) {
+      // Once a hold names a resource, only its paired observation can clear it.
+      if (!observedAbort) observation?.heldFailures?.push({ hold: latest, probeRevision, message });
+      return latest;
+    }
     if (latest.error?.startsWith(STATUS_DETECTION_ERROR_PREFIX) && !recoverableRuntimeError(latest))
       return latest;
     if (hasSessionErrorEvidence(latest) && !latest.error?.startsWith(STATUS_DETECTION_ERROR_PREFIX))
@@ -34778,6 +34931,54 @@ export class SessionService {
     this.stateCache.delete(session.id);
     this.logProbeUnresponsive(session, message);
     return retained;
+  }
+
+  private heldObservationFailure(
+    session: SessionRecord,
+    heldFailures: readonly HeldObservationFailure[],
+  ): string | undefined {
+    if (heldFailures.length === 0 || session.serverErrorAt) return undefined;
+    const currentAbort = stoppedListWindowsAbort(session);
+    if (!currentAbort) return undefined;
+    const lifecycle = this.lifecycle.snapshot(session.id);
+    return heldFailures.find(({ hold, probeRevision }) => {
+      if (
+        lifecycle.revision !== probeRevision ||
+        hold.agentLaunchId !== session.agentLaunchId ||
+        !sameSessionRuntimeOwner(hold, session) ||
+        !this.lifecycleStateMatches(session, this.lifecycleStamp(hold))
+      )
+        return false;
+      if (hold.error === session.error && hold.errorSource === session.errorSource) return true;
+      // Binding the first named resource only strengthens the original direct hold.
+      const originalAbort = stoppedListWindowsAbort(hold);
+      return (
+        originalAbort !== undefined &&
+        originalAbort.resource === undefined &&
+        currentAbort.resource !== undefined
+      );
+    })?.message;
+  }
+
+  private reportingTaskState(
+    session: SessionRecord,
+    classified: SessionStateResult,
+    heldFailure: string | undefined,
+    priorState?: SessionState,
+  ): { raw: SessionState; state: SessionState } {
+    const raw = projectReportingState(session, classified, heldFailure);
+    return {
+      raw,
+      state:
+        priorState ??
+        projectTaskStatus(
+          session,
+          raw,
+          this.stabilizeState(session, raw),
+          classified.runtime.runtimeAlive,
+          classified.workspacePresent,
+        ),
+    };
   }
 
   private logProbeUnresponsive(
@@ -34917,6 +35118,59 @@ export class SessionService {
     }
   }
 
+  private async clearStoppedListWindowsAbort(
+    session: SessionRecord,
+    resource: string | undefined,
+    runtimeAlive: boolean,
+    probeRevision: number,
+    journalPolicy: SessionJournalPolicy,
+    heldFailures: HeldObservationFailure[],
+  ): Promise<SessionRecord> {
+    // The earlier primary read may precede a fleet cache refresh.
+    const presence = resource
+      ? await getTmuxSessionPresence(resource, { alongside: session.tmuxSession })
+      : undefined;
+    if (
+      presence &&
+      (presence.diagnostic === LIST_WINDOWS_ABORT ||
+        (!presence.diagnostic &&
+          (presence.unresponsive ||
+            presence.alongsidePresent !== runtimeAlive ||
+            (!runtimeAlive && presence.present))))
+    )
+      return session;
+    const latest = readSession(this.config.dataDir, session.id);
+    const lifecycle = this.lifecycle.snapshot(session.id);
+    if (
+      !latest ||
+      latest.status !== "stopped" ||
+      (latest.serverErrorAt && (!resource || !runtimeAlive)) ||
+      latest.error !== session.error ||
+      latest.errorSource !== session.errorSource ||
+      !sameSessionRuntimeOwner(latest, session) ||
+      latest.agentLaunchId !== session.agentLaunchId ||
+      !this.lifecycleStateMatches(latest, this.lifecycleStamp(session)) ||
+      lifecycle.revision !== probeRevision ||
+      lifecycle.operation?.phase === "pending" ||
+      this.isInRestoreWarmup(session.id)
+    )
+      return session;
+    if (resource && presence?.diagnostic)
+      return this.retainDetectionError(
+        latest,
+        `Resource readout ${resource}: ${presence.diagnostic}`,
+        "other",
+        probeRevision,
+        journalPolicy,
+        { heldFailures },
+      );
+    const { error: _error, errorSource: _errorSource, ...recovered } = latest;
+    const cleared = { ...recovered, updatedAt: nowIso() };
+    this.writeClassifiedSession(cleared, journalPolicy);
+    this.stateCache.delete(session.id);
+    return cleared;
+  }
+
   private async classifySessionRecordKnown(
     session: SessionRecord,
     options?: {
@@ -34926,7 +35180,7 @@ export class SessionService {
       journalPolicy?: SessionJournalPolicy;
     },
     observePreparation?: (session: SessionRecord) => void,
-  ): Promise<SessionStateResult> {
+  ): Promise<ClassifiedSessionObservation> {
     const probeLifecycle = this.lifecycle.snapshot(session.id);
     const probeRevision = probeLifecycle.revision;
     const pendingDeliveryAtRead = this.psDeadlineDelivery.get(session.id);
@@ -35058,6 +35312,29 @@ export class SessionService {
     }
     let effectiveSession = session;
     let runtimeOwnerChanged = false;
+    const heldFailures: HeldObservationFailure[] = [];
+    if (!runtime.probeUnresponsive && !workspace.diagnostic) {
+      const abort = stoppedListWindowsAbort(session);
+      if (
+        abort &&
+        (!runtime.runtimeAlive ||
+          (abort.resource && workspace.exists && runtime.paneUsable && runtime.processAlive))
+      ) {
+        effectiveSession = await this.clearStoppedListWindowsAbort(
+          session,
+          abort.resource,
+          runtime.runtimeAlive,
+          probeRevision,
+          options?.journalPolicy ?? "strict",
+          heldFailures,
+        );
+        if (runtime.runtimeAlive && effectiveSession !== session && !effectiveSession.error) {
+          observePreparation?.(effectiveSession);
+          if (!effectiveSession.serverErrorAt && this.shouldRunDelivery(effectiveSession))
+            this.scheduleDeliveryRunner(session.id);
+        }
+      }
+    }
     if (runtime.probeUnresponsive || workspace.diagnostic) {
       const psDeadline = isLivePsDeadline(session, runtime);
       const runtimeDiagnostic = psDeadline && workspace.diagnostic ? undefined : runtime.diagnostic;
@@ -35071,8 +35348,21 @@ export class SessionService {
           : "other",
         probeRevision,
         options?.journalPolicy,
-        psDeadline && !workspace.diagnostic,
+        { heldFailures, psDeadline: psDeadline && !workspace.diagnostic },
       );
+      if (
+        workspace.diagnostic &&
+        runtime.diagnostic === LIST_WINDOWS_ABORT &&
+        stoppedListWindowsAbort(effectiveSession)
+      )
+        effectiveSession = this.retainDetectionError(
+          effectiveSession,
+          workspace.diagnostic,
+          "other",
+          probeRevision,
+          options?.journalPolicy,
+          { heldFailures },
+        );
     } else if (
       session.status !== "errored" &&
       workspace.exists &&
@@ -35992,6 +36282,7 @@ export class SessionService {
       ...(serverErrorEvidence ? { serverErrorEvidence } : {}),
       workspacePresent: workspace.exists,
       ...(workspace.diagnostic ? { workspaceDiagnostic: workspace.diagnostic } : {}),
+      ...(heldFailures.length > 0 ? { heldFailures } : {}),
       agentActivityAt,
       ...(rateLimitExpiredAtMs !== undefined ? { rateLimitExpiredAtMs } : {}),
       ...(state === "rate_limited" && activeRateLimitResetAt
@@ -36051,10 +36342,15 @@ export class SessionService {
     const lastActivityAt = buildLastActivityAt(session, classified);
     const workspaceState = resolveWorkspaceState(this.config.dataDir, session);
     const displaySlots = this.displaySlotsForSession(session, workspaceState);
-    const sidecars = await this.sidecarViews(session, this.resolveProjectForSession(session));
+    const heldFailures = classified.heldFailures ?? [];
+    const sidecars = await this.sidecarViews(
+      session,
+      this.resolveProjectForSession(session),
+      heldFailures,
+    );
     const runningSidecarNames = sidecars.filter((view) => view.alive).map((view) => view.name);
 
-    const hasServiceIssues = await this.hasServiceIssues(session);
+    const hasServiceIssues = await this.hasServiceIssues(session, heldFailures);
     const latest = readSession(this.config.dataDir, session.id);
     const epochChanged = (this.statusEpochs.get(session.id) ?? 0) !== statusEpoch;
     if (
@@ -36105,24 +36401,17 @@ export class SessionService {
       ...dashboardSession
     } = session;
     const prior = this.priorPsDeadlineView(session, classified);
-    const rawState = projectDeliberateStop(
+    let heldFailure = this.heldObservationFailure(session, heldFailures);
+    const initialProjection = this.reportingTaskState(
       session,
-      hasRetainedSessionError(session) ? "error" : classified.state,
-      classified.runtime,
-      classified.workspaceDiagnostic,
+      classified,
+      heldFailure,
+      prior?.state,
     );
-    const state =
-      prior?.state ??
-      projectTaskStatus(
-        session,
-        rawState,
-        this.stabilizeState(session, rawState),
-        classified.runtime.runtimeAlive,
-        workspacePresent,
-      );
-    const stateSource =
+    let { state } = initialProjection;
+    let stateSource =
       prior?.source ??
-      (state !== rawState && (state === "completed" || state === "needs_input")
+      (state !== initialProjection.raw && (state === "completed" || state === "needs_input")
         ? "task_status"
         : classified.source);
     // Moved again during the retry: the write hook and background ticks publish.
@@ -36139,18 +36428,31 @@ export class SessionService {
       );
     const marked = readSession(this.config.dataDir, session.id);
     if (!marked) return undefined;
-    session = this.withReportingError(marked);
-    const source =
-      prior === undefined && reportingConsistent && isDeepStrictEqual(session, marked)
-        ? session
+    const markedRecord = this.withReportingError(marked);
+    let source =
+      prior === undefined && reportingConsistent && isDeepStrictEqual(markedRecord, marked)
+        ? markedRecord
         : null;
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
       return current ? this.assembleDashboard(current) : undefined;
     }
+    if (
+      heldFailure !== undefined &&
+      this.heldObservationFailure(markedRecord, heldFailures) !== heldFailure
+    ) {
+      if (!retried) return this.assembleDashboard(markedRecord, true);
+      heldFailure = undefined;
+      source = null;
+      state = this.reportingTaskState(session, classified, undefined).state;
+      stateSource = "status";
+    } else {
+      session = markedRecord;
+    }
     this.guardSidecarViews(session.id, sidecars);
     const request = this.sessionRequestView(session, state, stateSource, classified.pendingMenu);
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
+    const error = projectReportingError(session, heldFailure);
     return {
       source,
       ...(prior ? { psDeadline: true } : {}),
@@ -36163,7 +36465,7 @@ export class SessionService {
         ...(session.rateLimitedAt ? { rateLimitedAt: session.rateLimitedAt } : {}),
         ...(session.rateLimitResetAt ? { rateLimitResetAt: session.rateLimitResetAt } : {}),
         ...(session.spawnIntent ? { spawnIntent: publicSpawnIntent(session.spawnIntent) } : {}),
-        ...(session.error ? { error: session.error } : {}),
+        ...(error ? { error } : {}),
         // Always resolved for consumers, whatever shape the stored record is in.
         // `deskId` rides along as a compat alias so a browser tab still running
         // the previous bundle keeps grouping desks; drop it a release from now.
@@ -36291,9 +36593,13 @@ export class SessionService {
     ownerId: string,
     sidecarName: string,
     session: SessionRecord,
+    heldFailures: HeldObservationFailure[],
   ): Promise<{ exists: boolean; paneDead: boolean; diagnostic?: string }> {
-    return this.readReportingPaneState(sidecarTmuxSession(ownerId, sidecarName), session, () =>
-      sidecarTmuxAlive(ownerId, sidecarName),
+    return this.readReportingPaneState(
+      sidecarTmuxSession(ownerId, sidecarName),
+      session,
+      () => sidecarTmuxAlive(ownerId, sidecarName),
+      heldFailures,
     );
   }
 
@@ -36301,6 +36607,7 @@ export class SessionService {
     tmuxSession: string,
     session?: SessionRecord,
     readExists: () => Promise<boolean> = () => tmuxSessionExists(tmuxSession),
+    heldFailures?: HeldObservationFailure[],
   ): Promise<{ exists: boolean; paneDead: boolean; diagnostic?: string }> {
     const probeRevision = session && this.lifecycle.snapshot(session.id).revision;
     let exists: boolean;
@@ -36319,6 +36626,8 @@ export class SessionService {
           `Resource readout ${tmuxSession}: ${error.message}`,
           "other",
           probeRevision,
+          "strict",
+          { heldFailures },
         );
       return { exists: false, paneDead: false, diagnostic: error.message };
     }
@@ -36327,6 +36636,9 @@ export class SessionService {
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
       if (
         !isTerminalSessionStatus(latest.status) &&
+        // The stopped diagnostic holds shared resources until classification
+        // proves absence of both the primary and the named resource.
+        !stoppedListWindowsAbort(latest) &&
         sameSessionRuntimeOwner(latest, session) &&
         latest.agentLaunchId === session.agentLaunchId &&
         this.lifecycle.snapshot(session.id).revision === probeRevision &&
@@ -36365,7 +36677,7 @@ export class SessionService {
               psDeadline && workspace.diagnostic ? "other" : "runtime_probe",
               probeRevision,
               undefined,
-              psDeadline && !workspace.diagnostic,
+              { psDeadline: psDeadline && !workspace.diagnostic },
             );
           } else if (
             workspace.exists &&
@@ -36505,7 +36817,7 @@ export class SessionService {
     retried = false,
   ): Promise<{
     view: Omit<SessionListItemView, "lifecycle">;
-    classified: SessionStateResult;
+    classified: ClassifiedSessionObservation;
     source: SessionRecord | null;
     detectionOnlyError: boolean;
   }> {
@@ -36530,14 +36842,15 @@ export class SessionService {
     const workspacePresent = classified.workspacePresent;
     const lastActivityAt = buildLastActivityAt(session, classified);
 
+    const heldFailures = classified.heldFailures ?? [];
     const services: ServiceInstanceView[] = [];
     for (const service of listServiceInstancesForSession(this.config.dataDir, session.id)) {
-      services.push(await this.enrichService(service));
+      services.push(await this.enrichService(service, heldFailures));
     }
 
     const project = this.resolveProjectForSession(session);
     const tokenUsageView = this.deriveTokenUsageView(session);
-    const sidecars = await this.sidecarViews(session, project);
+    const sidecars = await this.sidecarViews(session, project, heldFailures);
     if (stillCurrent && !stillCurrent()) throw new Error("Observation superseded");
     // A record whose status moved while this classification ran gets one
     // reclassification; the state is never published for a stale status.
@@ -36555,28 +36868,21 @@ export class SessionService {
     session = reported;
     const prior = this.priorPsDeadlineView(session, classified);
     classified.session = session;
-    const projectedState = projectDeliberateStop(
+    let heldFailure = this.heldObservationFailure(session, heldFailures);
+    const initialProjection = this.reportingTaskState(
       session,
-      hasRetainedSessionError(session) ? "error" : classified.state,
-      classified.runtime,
-      classified.workspaceDiagnostic,
+      classified,
+      heldFailure,
+      prior?.state,
     );
     if (prior === undefined) {
-      if (projectedState !== classified.state) classified.source = "status";
-      classified.state = projectedState;
+      if (initialProjection.raw !== classified.state) classified.source = "status";
+      classified.state = initialProjection.raw;
     }
-    let state =
-      prior?.state ??
-      projectTaskStatus(
-        session,
-        projectedState,
-        this.stabilizeState(session, projectedState),
-        classified.runtime.runtimeAlive,
-        workspacePresent,
-      );
+    let { state } = initialProjection;
     let stateSource =
       prior?.source ??
-      (state !== projectedState && (state === "completed" || state === "needs_input")
+      (state !== initialProjection.raw && (state === "completed" || state === "needs_input")
         ? "task_status"
         : classified.source);
     // Moved again during the retry: the write hook and background ticks publish.
@@ -36593,12 +36899,37 @@ export class SessionService {
       );
     const marked = readSession(this.config.dataDir, session.id);
     if (!marked) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
-    session = this.withReportingError(marked);
-    classified.session = session;
-    const source =
-      prior === undefined && reportingConsistent && isDeepStrictEqual(session, marked)
-        ? session
+    const markedRecord = this.withReportingError(marked);
+    let source =
+      prior === undefined && reportingConsistent && isDeepStrictEqual(markedRecord, marked)
+        ? markedRecord
         : null;
+    const dropHeldFailure = () => {
+      heldFailure = undefined;
+      source = null;
+      const projection = this.reportingTaskState(session, classified, undefined);
+      classified.state = projection.raw;
+      classified.source = "status";
+      state = projection.state;
+      stateSource = "status";
+    };
+    if (
+      heldFailure !== undefined &&
+      this.heldObservationFailure(markedRecord, heldFailures) !== heldFailure
+    ) {
+      if (!retried)
+        return this.enrichWithClassified(
+          markedRecord,
+          claudeAccounts,
+          sessionBatch,
+          stillCurrent,
+          true,
+        );
+      dropHeldFailure();
+    } else {
+      session = markedRecord;
+    }
+    classified.session = session;
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
       if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -36611,7 +36942,24 @@ export class SessionService {
       claudeAccounts,
       sessionBatch,
     );
-    if (prior) {
+    if (heldFailure !== undefined) {
+      const finalRecord = this.withReportingError(session);
+      if (this.heldObservationFailure(finalRecord, heldFailures) !== heldFailure) {
+        if (!retried)
+          return this.enrichWithClassified(
+            finalRecord,
+            claudeAccounts,
+            sessionBatch,
+            stillCurrent,
+            true,
+          );
+        dropHeldFailure();
+        const currentMember = requestScoped.deskGroupMembers?.find(
+          (member) => member.id === session.id,
+        );
+        if (currentMember) currentMember.state = state;
+      }
+    } else if (prior) {
       const current = readSession(this.config.dataDir, session.id);
       if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
       const latestProjection = this.priorPsDeadlineView(current, classified);
@@ -36663,6 +37011,7 @@ export class SessionService {
       // The record's queue state is internal; the view carries queuedMessagesView.
       queuedMessages: _queuedMessages,
       finalQuestionAnswers: _finalQuestionAnswers,
+      error: canonicalError,
       errorSource: _errorSource,
       pr: _recordPr,
       prAlertTransfer: _prAlertTransfer,
@@ -36675,8 +37024,10 @@ export class SessionService {
 
     const request = this.sessionRequestView(session, state, stateSource, classified.pendingMenu);
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
+    const error = projectReportingError(session, heldFailure);
     const view: Omit<SessionListItemView, "lifecycle"> = {
       ...sessionWithoutDetailFields,
+      ...(error !== undefined ? { error } : {}),
       ...(session.authChangePing
         ? { authChangePing: publicAuthChangePing(session.authChangePing) }
         : {}),
@@ -36691,6 +37042,7 @@ export class SessionService {
       runtimeAlive: classified.runtime.runtimeAlive,
       ...(!classified.runtime.processAlive &&
       !classified.runtime.probeUnresponsive &&
+      !stoppedListWindowsAbort(session) &&
       workspacePresent &&
       acceptsColdPrompt(session)
         ? { coldPromptAvailable: true as const }
@@ -36711,8 +37063,8 @@ export class SessionService {
       tokenBudgetView: this.deriveTokenBudgetView(session),
     };
     const detectionOnlyError =
-      view.state === "error" &&
-      Boolean(view.error?.startsWith(STATUS_DETECTION_ERROR_PREFIX)) &&
+      (view.state === "error" || Boolean(stoppedListWindowsAbort(session))) &&
+      Boolean(canonicalError?.startsWith(STATUS_DETECTION_ERROR_PREFIX)) &&
       !inputHasIndependentError &&
       !preReportHasIndependentError &&
       !hasIndependentError(session);
