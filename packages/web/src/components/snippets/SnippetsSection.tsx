@@ -245,7 +245,7 @@ export function SnippetsSection({
                   className={`flex min-h-11 w-full items-center justify-between gap-2 border-b border-[var(--color-border-default)] px-3 py-3 text-left text-meta text-[var(--color-text-primary)] hover:bg-[var(--color-hover-overlay)] aria-expanded:bg-[var(--color-hover-overlay)] ${FOCUS_RING_CLASS}`}
                   onClick={() => setExpanded(collapsed ? snippetId : null)}
                 >
-                  <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>
+                  <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{title}</span>
                   <span className="shrink-0 text-[var(--color-text-tertiary)]">
                     {problem ? PROBLEM_CARD[problem.code].chip : "widget"} ·{" "}
                     {formatClockTime(artifact.updatedAt)}

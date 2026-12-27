@@ -11375,10 +11375,11 @@ describe("SessionDetail snippets", () => {
     );
     const one = `snippet.${SID}.first.html`;
     const two = `snippet.${SID}.second.html`;
+    const longTitle = "W".repeat(120);
     const artifacts = [artifact(one), artifact(two)];
     mockSession({
       artifacts,
-      files: { [one]: manifestHtml("first", "First"), [two]: manifestHtml("second", "Second") },
+      files: { [one]: manifestHtml("first", "First"), [two]: manifestHtml("second", longTitle) },
     });
     render(<SessionDetail sessionId={SID} />);
     fireEvent.click(await screen.findByRole("button", { name: /^Widgets/ }));
@@ -11395,9 +11396,11 @@ describe("SessionDetail snippets", () => {
     artifacts.shift();
     await poll();
     expect(frame).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Widget: Second" })).toHaveAttribute(
-      "aria-expanded",
-      "false",
+    const second = screen.getByRole("button", { name: `Widget: ${longTitle}` });
+    expect(second).toHaveAttribute("aria-expanded", "false");
+    expect(within(second).getByText(longTitle)).toHaveClass(
+      "whitespace-normal",
+      "[overflow-wrap:anywhere]",
     );
     artifacts.unshift(artifact(one));
     await poll();
@@ -11409,7 +11412,7 @@ describe("SessionDetail snippets", () => {
     await poll();
     expect(screen.queryByRole("dialog", { name: "Widgets" })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Widgets/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "Runtime" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Chat" })).toHaveFocus();
   });
 
   it("keeps a phone widget draft across tabs, dismissal and rotation without activating the hidden frame", async () => {

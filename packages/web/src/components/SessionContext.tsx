@@ -49,6 +49,12 @@ export function useSessionPaneFocus(
       if (page) page.style.overflowY = overflow ?? "";
       lastFocus.current = null;
       if (opener?.isConnected) opener.focus({ preventScroll: true });
+      else if (opener?.dataset.sessionPane && pane.isConnected) {
+        // The last file vanished with its trigger. Chat remains on the same page.
+        page
+          ?.querySelector<HTMLButtonElement>('[data-session-pane="chat"]')
+          ?.focus({ preventScroll: true });
+      }
     };
   }, [ref, open, opener]);
 
