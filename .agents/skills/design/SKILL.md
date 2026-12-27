@@ -25,8 +25,8 @@ CLAUDE ARTIFACTS
   - Preserve requested page fragment from chat URL.
   - Give Claude Code shared artifact URL or attach via /artifacts.
   - Ask it to save source files under HANDOFF without editing or publishing.
-  - Check files against supplied hashes when present.
-  - Confirm access by locating requested page in source.
+  - Confirm source only after locating requested page and matching all supplied hashes.
+  - On mismatch, stop handoff and request matching source.
   Request shared artifact URL for unresolved chat links, ZIP export for unreadable artifacts.
 
 USER DESIGN: treat supplied designs (Figma, Claude Artifact, HTML, screenshot) as approved specs.
