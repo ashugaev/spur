@@ -10418,8 +10418,7 @@ export class SessionService {
           const current = readSession(this.config.dataDir, record.id);
           if (!current || isTerminalSessionStatus(current.status)) continue;
           const session =
-            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id) &&
-            current.status === record.status
+            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id)
               ? record
               : current;
           this.refreshSessionToolsOnce(session);
