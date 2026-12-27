@@ -599,7 +599,11 @@ function QuestionSteps({
       const next = [...answers, pending.answer];
       setAnswers(next);
       setCheckedBy((current) => ({ ...current, [answers.length]: [] }));
-      setDraft("");
+      if (inlineDraft) inlineDraft.setText("");
+      else if ("questionIndex" in pending.body) {
+        const { questionIndex } = pending.body;
+        setDrafts((current) => ({ ...current, [questionIndex]: "" }));
+      }
       setAnsweredElsewhere(null);
       onAnswered();
       if (next.length >= steps.length) {

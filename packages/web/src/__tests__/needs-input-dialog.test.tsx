@@ -591,6 +591,34 @@ describe("NeedsInputDialog questions", () => {
     expect(bodies).toEqual([{ requestId: "q-1", questionIndex: 1, text: "Tabs in the rail" }]);
   });
 
+  it("clears only the submitted draft when Retry succeeds after Back", async () => {
+    const { bodies } = mockAnswers([400, 200]);
+    const view = renderDialog({ ...request, answers: [], current: 0 });
+    const dialog = within(view.dialog);
+    const refresh = (live: SessionRequest | undefined) =>
+      view.rerender(
+        <NeedsInputDialog
+          session={makeSession(live)}
+          onAnswered={view.onAnswered}
+          onClose={view.onClose}
+          onSent={view.onSent}
+        />,
+      );
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "Separate PRs" } });
+    refresh(request);
+    expect(dialog.getByTestId("unsent-draft")).toHaveTextContent("Separate PRs");
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "Tabs in the rail" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Send answer" }));
+    await dialog.findByRole("alert");
+    fireEvent.click(dialog.getByRole("button", { name: "Back" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Retry" }));
+    expect(await dialog.findByText("3 of 3")).toBeInTheDocument();
+    const answer = { requestId: request.id, questionIndex: 1, text: "Tabs in the rail" };
+    expect(bodies).toEqual([answer, answer]);
+    refresh(undefined);
+    expect(await dialog.findByTestId("unsent-draft")).toHaveTextContent("Separate PRs");
+  });
+
   it.each([
     [
       "shared",
