@@ -348,6 +348,40 @@ describe("closeout archive", () => {
     ]);
   });
 
+  it("keeps dependency priority when the next directory exactly fills the remaining walk", () => {
+    const outer = join(work, "vendor", "node_modules");
+    put(join(outer, "dep.md"), "d");
+    put(join(artifacts, "z.md"), "z");
+    // Two direct work entries, then .spur-work, z.md and the generated artifacts.
+    for (let i = 0; i < CLOSEOUT_WALK_MAX_ENTRIES - 5; i += 1) {
+      put(join(artifacts, `f${i}.txt`), "f");
+    }
+    const include = ["work:*/node_modules/*.md", "artifacts:*.md"];
+    for (const delta of [-1, 0, 1]) {
+      if (delta >= 0) put(join(artifacts, `more${delta}.txt`), "x");
+      const manifest = write({ include, maxBytes: 1 });
+      expect.soft(paths(manifest), String(delta)).toEqual(["work/vendor/node_modules/dep.md"]);
+      if (delta < 0) expect(manifest.error).toBeUndefined();
+      else expect(manifest.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    }
+    renameSync(join(artifacts, "more1.txt"), join(base, "more1.txt"));
+    renameSync(join(outer, "dep.md"), join(outer, "dep.txt"));
+    const unmatched = write({ include });
+    expect.soft(paths(unmatched)).toEqual(["artifacts/z.md"]);
+    expect(unmatched.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+
+    renameSync(join(outer, "dep.txt"), join(base, "dep.txt"));
+    const empty = write({ include });
+    expect(paths(empty)).toEqual(["artifacts/z.md"]);
+    expect(empty.error).toBeUndefined();
+
+    mkdirSync(join(outer, "pkg", "node_modules"), { recursive: true });
+    renameSync(join(artifacts, "more0.txt"), join(base, "more0.txt"));
+    const charged = write({ include: ["work:vendor/n*/pkg/node_modules/**", "artifacts:*.md"] });
+    expect(paths(charged)).toEqual(["artifacts/z.md"]);
+    expect(charged.error).toBeUndefined();
+  });
+
   it("keeps direct reports and small named matches ahead of large wildcard searches", () => {
     const workspace = join(base, "ws");
     for (let i = 0; i < 12000; i += 1) {

@@ -257,15 +257,19 @@ function searches(walk: ArchiveWalk): Pattern[] {
   return walk.selected.concat(walk.possible);
 }
 
-function exceedsBudget(entries: Dirent[], path: string[], pattern: Pattern, left: number): boolean {
-  if (entries.length <= left) return false;
-  if (!pattern.probed.size) return true;
-  const prefix = path.join("/") + "/";
-  let unseen = 0;
+function directoryFit(
+  entries: Dirent[],
+  path: string[],
+  pattern: Pattern,
+  left: number,
+): "fits" | "exact" | "over" {
+  if (entries.length < left) return "fits";
+  if (!pattern.probed.size) return entries.length === left ? "exact" : "over";
+  const prefix = path.length ? path.join("/") + "/" : "";
   for (const entry of entries) {
-    if (!pattern.probed.has(prefix + entry.name) && ++unseen > left) return true;
+    if (!pattern.probed.has(prefix + entry.name) && --left < 0) return "over";
   }
-  return false;
+  return left === 0 ? "exact" : "fits";
 }
 
 function collectCandidates(
@@ -329,12 +333,13 @@ function collectCandidates(
     } catch {
       continue;
     }
-    // Only split a guaranteed overflow. A search spending its share cannot schedule others.
-    if (
-      phase !== "implicit" &&
-      reserve === undefined &&
-      exceedsBudget(entries, dirSegments, pattern, walk.left)
-    ) {
+    // If this directory would consume the last entry, earlier selections still get a turn.
+    const fit =
+      phase !== "implicit" && reserve === undefined && walk.left > 0
+        ? directoryFit(entries, dirSegments, pattern, walk.left)
+        : "fits";
+    if (fit !== "fits") {
+      const before = walk.left;
       const reserved = Math.ceil(walk.left / 2);
       const queue = searches(walk);
       for (const [i, pending] of queue.entries()) {
@@ -342,6 +347,18 @@ function collectCandidates(
         if (walk.left <= reserved) break;
         const share = Math.ceil((walk.left - reserved) / (queue.length - i));
         collectCandidates(pending, walk, "possible", { reserve: walk.left - share });
+      }
+      // Only reorder an exact fit that actually lost capacity. Its entries are bounded by
+      // the walk limit, including any previously charged probe paths.
+      if (fit === "exact" && walk.left < before) {
+        const matches: Dirent[] = [];
+        const rest: Dirent[] = [];
+        for (const entry of entries) {
+          const selected =
+            entry.isFile() && matchesGlob([...dirSegments, entry.name].join("/"), glob);
+          (selected ? matches : rest).push(entry);
+        }
+        entries = matches.concat(rest);
       }
     }
     for (const entry of entries) {
