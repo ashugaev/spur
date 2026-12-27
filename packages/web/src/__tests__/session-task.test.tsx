@@ -77,6 +77,10 @@ describe("SessionTask", () => {
       "https://example.org/browse/APP-123",
     );
     expect(screen.getByText("1/2")).toBeVisible();
+    expect(screen.getByText("Update mobile")).toHaveClass(
+      "whitespace-pre-wrap",
+      "[overflow-wrap:anywhere]",
+    );
     expect(screen.getByText("2 queued after this turn")).toBeVisible();
     for (const label of ["Need approval", "Update mobile", "Handoff", "Auto-close", "Steps"]) {
       const trigger = screen.getByText(label).closest("button");

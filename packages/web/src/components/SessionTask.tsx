@@ -149,7 +149,7 @@ function TaskHeading({ session, detail = false }: { session: DashboardSession; d
           href={tracker.url}
           target="_blank"
           rel="noreferrer"
-          className={`${FOCUS_RING_CLASS} ${HARD_WRAP_TEXT_CLASS} inline-flex min-h-11 items-center hover:underline ${detail ? "" : "-my-3"}`}
+          className={`${FOCUS_RING_CLASS} ${HARD_WRAP_TEXT_CLASS} inline-flex items-center hover:underline ${detail ? "min-h-11" : "-mt-1 min-h-6"}`}
         >
           {tracker.label === "jira" ? "Jira" : "Tracker"} {extractLinkId(tracker)}
         </a>
@@ -197,7 +197,7 @@ function TaskSummary({
     { label: "Steps", text: stepCount ? `${stepCount} queued after this turn` : null },
   ];
   return (
-    <div className="text-meta text-[var(--color-text-secondary)]">
+    <div className="text-meta tracking-normal text-[var(--color-text-secondary)]">
       {total || error ? (
         <button
           type="button"
@@ -237,7 +237,7 @@ function TaskSummary({
         {view.task ? (
           <button
             type="button"
-            className={`${FOCUS_RING_CLASS} min-h-11 w-full pb-3 pt-2 text-left`}
+            className={`${FOCUS_RING_CLASS} min-h-11 w-full pb-3 pt-1 text-left`}
             onClick={(event) => onOpen(event.currentTarget)}
           >
             <span className={`block ${HARD_WRAP_TEXT_CLASS}`}>{view.task}</span>
