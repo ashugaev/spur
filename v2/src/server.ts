@@ -1820,7 +1820,13 @@ export async function startServer(
         try {
           sessions = summary
             ? await service.listSummary(summary, links, abort.signal)
-            : await service.list({ includeCompleted, view, links, signal: abort.signal });
+            : await service.list({
+                includeCompleted,
+                view,
+                links,
+                signal: abort.signal,
+                refuseSupersededRecovery: true,
+              });
         } catch (error) {
           if (abort.signal.aborted) return;
           throw error;
@@ -2119,7 +2125,7 @@ export async function startServer(
 
       const sessionId = path.match(/^\/sessions\/([^/]+)$/)?.[1];
       if (method === "GET" && sessionId) {
-        sendJson(response, 200, await service.get(sessionId));
+        sendJson(response, 200, await service.get(sessionId, { refuseSupersededRecovery: true }));
         return;
       }
 

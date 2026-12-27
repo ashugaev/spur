@@ -2094,6 +2094,39 @@ interface ClassifiedSessionObservation extends SessionStateResult {
   heldFailures?: HeldObservationFailure[];
 }
 
+// A restore can clear the retained abort while the status stays running.
+function supersededRunningListWindowsAbort(
+  {
+    session,
+    state,
+    source,
+    workspaceDiagnostic,
+    serverError,
+    serverErrorEvidence,
+    runtime,
+  }: ClassifiedSessionObservation,
+  current: SessionRecord | null,
+): boolean {
+  return (
+    current?.status === "running" &&
+    session.status === "running" &&
+    state === "error" &&
+    source === "status" &&
+    session.error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT &&
+    session.errorSource === "runtime_probe" &&
+    !session.serverErrorAt &&
+    !workspaceDiagnostic &&
+    !serverError &&
+    serverErrorEvidence === undefined &&
+    (runtime.diagnostic === undefined || runtime.diagnostic === LIST_WINDOWS_ABORT) &&
+    (current.error !== session.error ||
+      current.errorSource !== session.errorSource ||
+      Boolean(current.serverErrorAt) ||
+      current.agentLaunchId !== session.agentLaunchId ||
+      !sameSessionRuntimeOwner(current, session))
+  );
+}
+
 interface SidecarEndpointEntry {
   generation: number;
   blocked: boolean;
@@ -10456,6 +10489,8 @@ export class SessionService {
             session,
             claudeAccounts,
             allSessions,
+            undefined,
+            true,
           );
           if (this.isDeliveryStopped()) return;
           const psDeadline =
@@ -15439,7 +15474,7 @@ export class SessionService {
         try {
           const assembled = await this.fullListGate.run(() => {
             signal.throwIfAborted();
-            return this.assembleDashboard(this.latestIfStatusMoved(record, snapshotEpoch));
+            return this.assembleDashboard(this.latestIfStatusMoved(record, snapshotEpoch), true);
           });
           return assembled && { ...assembled, receipt, identity: false };
         } catch (error) {
@@ -15457,7 +15492,7 @@ export class SessionService {
     );
     const views = await this.finalizeLifecycleRows(
       rows.filter((row) => row !== undefined),
-      (record) => this.assembleDashboard(record),
+      (record) => this.assembleDashboard(record, true),
       { includePending: false, onExhausted: "lastBuild", signal, verifySlots: filterByLink },
     );
     if (this.transitionsBinding !== binding) throw new Error("Session store changed during list");
@@ -15511,7 +15546,9 @@ export class SessionService {
     view?: "full" | "dashboard";
     links?: readonly { label: string; url?: string }[];
     signal?: AbortSignal | undefined;
+    refuseSupersededRecovery?: true;
   }): Promise<SessionListView[]> {
+    const refuseSupersededRecovery = options?.refuseSupersededRecovery === true;
     // Before the listing snapshot: a record written during the warm must not hit.
     if (options?.view !== "dashboard" && this.fullViewCacheReady) await this.fullViewCacheReady;
     const allSessions = listSessions(this.config.dataDir);
@@ -15549,7 +15586,7 @@ export class SessionService {
         if (!record) continue;
         let assembled: Awaited<ReturnType<typeof this.assembleDashboard>>;
         try {
-          assembled = await this.assembleDashboard(record);
+          assembled = await this.assembleDashboard(record, refuseSupersededRecovery);
         } catch (error) {
           if (
             error instanceof SessionResourceNotFoundError &&
@@ -15566,7 +15603,7 @@ export class SessionService {
       }
       const views = await this.finalizeLifecycleRows(
         rows,
-        (record) => this.assembleDashboard(record),
+        (record) => this.assembleDashboard(record, refuseSupersededRecovery),
         { includePending: true, onExhausted: "lastBuild", signal: options.signal },
       );
       for (const view of views) this.guardSidecarViews(view.id, view.sidecars);
@@ -15589,7 +15626,13 @@ export class SessionService {
             const hit = this.fullViewHit(current);
             return hit
               ? await this.reuseFullView(current, hit, claudeAccounts, allSessions)
-              : await this.enrichFullView(current, claudeAccounts, allSessions);
+              : await this.enrichFullView(
+                  current,
+                  claudeAccounts,
+                  allSessions,
+                  undefined,
+                  refuseSupersededRecovery,
+                );
           } catch (error) {
             if (
               error instanceof SessionResourceNotFoundError &&
@@ -15612,7 +15655,13 @@ export class SessionService {
       (record, listing) =>
         this.fullListGate.run(() => {
           options?.signal?.throwIfAborted();
-          return this.enrichWithClassified(record, undefined, listing);
+          return this.enrichWithClassified(
+            record,
+            undefined,
+            listing,
+            undefined,
+            refuseSupersededRecovery,
+          );
         }),
       { includePending: true, onExhausted: "lastBuild", signal: options?.signal },
     );
@@ -15702,6 +15751,7 @@ export class SessionService {
     claudeAccounts: { id: string; label?: string; authenticated: boolean }[] | undefined,
     listing: SessionRecord[],
     stillCurrent?: () => boolean,
+    refuseSupersededRecovery = false,
   ): Promise<
     Awaited<ReturnType<SessionService["enrichWithClassified"]>> & {
       receipt: SessionLifecycleSnapshot;
@@ -15710,7 +15760,13 @@ export class SessionService {
     const receipt = this.lifecycle.snapshot(record.id);
     const clearRevision = this.rateLimitClearRevisions.get(record.id) ?? 0;
     const configGeneration = this.configGeneration;
-    const enriched = await this.enrichWithClassified(record, claudeAccounts, listing, stillCurrent);
+    const enriched = await this.enrichWithClassified(
+      record,
+      claudeAccounts,
+      listing,
+      stillCurrent,
+      refuseSupersededRecovery,
+    );
     if (
       enriched.source !== null &&
       !enriched.detectionOnlyError &&
@@ -15823,14 +15879,17 @@ export class SessionService {
     return { id, agent };
   }
 
-  async get(sessionId: string): Promise<SessionView> {
+  async get(
+    sessionId: string,
+    options?: { refuseSupersededRecovery?: true },
+  ): Promise<SessionView> {
     await this.taskBinder.ready();
     const found = readSession(this.config.dataDir, sessionId);
     if (!found) {
       throw new SessionResourceNotFoundError(`Session not found: ${sessionId}`);
     }
     const [session = found] = this.taskBinder.bindRecords([found]);
-    return this.enrich(session);
+    return this.enrich(session, options?.refuseSupersededRecovery === true);
   }
 
   listAvailableBacklog(project?: string): AvailableBacklogItem[] {
@@ -34324,6 +34383,28 @@ export class SessionService {
     return nextState;
   }
 
+  private supersededRecoveryView(session: SessionRecord): {
+    state: SessionState;
+    source: StateSource;
+  } {
+    if (session.serverErrorAt || hasRetainedSessionError(session))
+      return { state: "error", source: "status" };
+    const cached = this.stateCache.get(session.id);
+    const credibleState =
+      cached &&
+      cached.state !== "error" &&
+      cached.owner.status === session.status &&
+      cached.owner.agentLaunchId === session.agentLaunchId &&
+      sameSessionRuntimeOwner(cached.owner, session)
+        ? cached.state
+        : undefined;
+    const raw =
+      credibleState ?? (session.rateLimitedAt ? "rate_limited" : statusFallbackState(session));
+    const ready = credibleState === "waiting" && workspaceExists(session.worktreePath);
+    const state = projectTaskStatus(session, raw, raw, ready, ready);
+    return { state, source: state === raw ? "status" : "task_status" };
+  }
+
   // Display the last credible state without making it a fresh readiness observation.
   private priorPsDeadlineView(
     session: SessionRecord,
@@ -36644,15 +36725,16 @@ export class SessionService {
   private async enrichDashboard(
     session: SessionRecord,
   ): Promise<Omit<DashboardSessionView, "lifecycle"> | undefined> {
-    const row = await this.assembleDashboard(session);
+    // A failed refresh keeps the prior cache entry and remains due.
+    const row = await this.assembleDashboard(session, true);
     if (row?.psDeadline) this.psDeadlineDashboardViews.add(row.view);
     return row?.view;
   }
 
   private async assembleDashboard(
     session: SessionRecord,
-    // Set on the one reclassification after a status move; a second move skips
-    // the state publish.
+    refuseSupersededRecovery: boolean,
+    // Bound reclassification when an observation is superseded.
     retried = false,
   ): Promise<
     | {
@@ -36690,12 +36772,16 @@ export class SessionService {
     const hasServiceIssues = await this.hasServiceIssues(session, heldFailures);
     const latest = readSession(this.config.dataDir, session.id);
     const epochChanged = (this.statusEpochs.get(session.id) ?? 0) !== statusEpoch;
+    const abortSuperseded = supersededRunningListWindowsAbort(classified, latest);
+    if (abortSuperseded && retried && refuseSupersededRecovery)
+      throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(session.id));
     if (
       (this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision ||
-      (epochChanged && !retried)
+      ((epochChanged || abortSuperseded) && !retried)
     ) {
-      return latest ? this.assembleDashboard(latest, true) : undefined;
+      return latest ? this.assembleDashboard(latest, refuseSupersededRecovery, true) : undefined;
     }
+    if (abortSuperseded && latest) session = latest;
     const reported = this.withReportingError(session);
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
@@ -36737,8 +36823,12 @@ export class SessionService {
       rateLimitResetAt: _oldReset,
       ...dashboardSession
     } = session;
-    const prior = this.priorPsDeadlineView(session, classified);
-    let heldFailure = this.heldObservationFailure(session, heldFailures);
+    const prior = abortSuperseded
+      ? this.supersededRecoveryView(session)
+      : this.priorPsDeadlineView(session, classified);
+    let heldFailure = abortSuperseded
+      ? undefined
+      : this.heldObservationFailure(session, heldFailures);
     const initialProjection = this.reportingTaskState(
       session,
       classified,
@@ -36767,18 +36857,20 @@ export class SessionService {
     if (!marked) return undefined;
     const markedRecord = this.withReportingError(marked);
     let source =
-      prior === undefined && reportingConsistent && isDeepStrictEqual(markedRecord, marked)
+      (prior === undefined || abortSuperseded) &&
+      reportingConsistent &&
+      isDeepStrictEqual(markedRecord, marked)
         ? markedRecord
         : null;
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
-      return current ? this.assembleDashboard(current) : undefined;
+      return current ? this.assembleDashboard(current, refuseSupersededRecovery) : undefined;
     }
     if (
       heldFailure !== undefined &&
       this.heldObservationFailure(markedRecord, heldFailures) !== heldFailure
     ) {
-      if (!retried) return this.assembleDashboard(markedRecord, true);
+      if (!retried) return this.assembleDashboard(markedRecord, refuseSupersededRecovery, true);
       heldFailure = undefined;
       source = null;
       state = this.reportingTaskState(session, classified, undefined).state;
@@ -36792,7 +36884,7 @@ export class SessionService {
     const error = projectReportingError(session, heldFailure);
     return {
       source,
-      ...(prior ? { psDeadline: true } : {}),
+      ...(prior && !abortSuperseded ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
         ...(session.authChangePing
@@ -37079,19 +37171,26 @@ export class SessionService {
   // 30 existing `enrich()` callers keep getting a full SessionView.
   private async enrich(
     session: SessionRecord,
-    claudeAccounts?: { id: string; label?: string; authenticated: boolean }[],
-    sessionBatch?: SessionRecord[],
+    refuseSupersededRecovery = false,
   ): Promise<SessionView> {
     const receipt = this.lifecycle.snapshot(session.id);
     const { view, classified, source } = await this.enrichWithClassified(
       session,
-      claudeAccounts,
-      sessionBatch,
+      undefined,
+      undefined,
+      undefined,
+      refuseSupersededRecovery,
     );
     const rows = await this.finalizeLifecycleRows(
       [{ view: this.withSessionDetail(view, classified.session), source, receipt }],
       async (record) => {
-        const rebuilt = await this.enrichWithClassified(record);
+        const rebuilt = await this.enrichWithClassified(
+          record,
+          undefined,
+          undefined,
+          undefined,
+          refuseSupersededRecovery,
+        );
         return {
           view: this.withSessionDetail(rebuilt.view, rebuilt.classified.session),
           source: rebuilt.source,
@@ -37149,8 +37248,8 @@ export class SessionService {
     // A background repair passes the check that its observation is still the
     // current one; it runs where the record is re-read, before any state publish.
     stillCurrent?: () => boolean,
-    // Set on the one reclassification after a status move; a second move skips
-    // the state publish.
+    refuseSupersededRecovery = false,
+    // Bound reclassification when an observation is superseded.
     retried = false,
   ): Promise<{
     view: Omit<SessionListItemView, "lifecycle">;
@@ -37189,23 +37288,38 @@ export class SessionService {
     const tokenUsageView = this.deriveTokenUsageView(session);
     const sidecars = await this.sidecarViews(session, project, heldFailures);
     if (stillCurrent && !stillCurrent()) throw new Error("Observation superseded");
-    // A record whose status moved while this classification ran gets one
-    // reclassification; the state is never published for a stale status.
+    // Recheck before publishing the classification, including recovery that
+    // changed the retained diagnostic without moving the status.
     const latest = readSession(this.config.dataDir, session.id);
     const epochChanged = (this.statusEpochs.get(session.id) ?? 0) !== statusEpoch;
+    const abortSuperseded = supersededRunningListWindowsAbort(classified, latest);
+    if (abortSuperseded && retried && refuseSupersededRecovery)
+      throw this.lifecycleSnapshotChanged(this.lifecycle.snapshot(session.id));
     if (
       (this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision ||
-      (epochChanged && !retried)
+      ((epochChanged || abortSuperseded) && !retried)
     ) {
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
-      return this.enrichWithClassified(latest, claudeAccounts, sessionBatch, stillCurrent, true);
+      return this.enrichWithClassified(
+        latest,
+        claudeAccounts,
+        sessionBatch,
+        stillCurrent,
+        refuseSupersededRecovery,
+        true,
+      );
     }
+    if (abortSuperseded && latest) session = latest;
     const reported = this.withReportingError(session);
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
-    const prior = this.priorPsDeadlineView(session, classified);
+    const prior = abortSuperseded
+      ? this.supersededRecoveryView(session)
+      : this.priorPsDeadlineView(session, classified);
     classified.session = session;
-    let heldFailure = this.heldObservationFailure(session, heldFailures);
+    let heldFailure = abortSuperseded
+      ? undefined
+      : this.heldObservationFailure(session, heldFailures);
     const initialProjection = this.reportingTaskState(
       session,
       classified,
@@ -37238,7 +37352,9 @@ export class SessionService {
     if (!marked) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
     const markedRecord = this.withReportingError(marked);
     let source =
-      prior === undefined && reportingConsistent && isDeepStrictEqual(markedRecord, marked)
+      (prior === undefined || abortSuperseded) &&
+      reportingConsistent &&
+      isDeepStrictEqual(markedRecord, marked)
         ? markedRecord
         : null;
     const dropHeldFailure = () => {
@@ -37260,6 +37376,7 @@ export class SessionService {
           claudeAccounts,
           sessionBatch,
           stillCurrent,
+          refuseSupersededRecovery,
           true,
         );
       dropHeldFailure();
@@ -37270,7 +37387,13 @@ export class SessionService {
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
       if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
-      return this.enrichWithClassified(current, claudeAccounts, sessionBatch);
+      return this.enrichWithClassified(
+        current,
+        claudeAccounts,
+        sessionBatch,
+        undefined,
+        refuseSupersededRecovery,
+      );
     }
     const queuedMessagesView = displayQueuedMessages(session);
     const requestScoped = await this.requestScopedFields(
@@ -37288,6 +37411,7 @@ export class SessionService {
             claudeAccounts,
             sessionBatch,
             stillCurrent,
+            refuseSupersededRecovery,
             true,
           );
         dropHeldFailure();
@@ -37296,7 +37420,7 @@ export class SessionService {
         );
         if (currentMember) currentMember.state = state;
       }
-    } else if (prior) {
+    } else if (prior && !abortSuperseded) {
       const current = readSession(this.config.dataDir, session.id);
       if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
       const latestProjection = this.priorPsDeadlineView(current, classified);
@@ -37313,6 +37437,7 @@ export class SessionService {
             claudeAccounts,
             sessionBatch,
             stillCurrent,
+            refuseSupersededRecovery,
             true,
           );
         state =
