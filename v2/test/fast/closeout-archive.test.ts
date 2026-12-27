@@ -297,12 +297,50 @@ describe("closeout archive", () => {
     "*/n*/pkg/node_modules/**",
     "*/*/pkg/node_modules/**",
     "**/vendor/*/pkg/node_modules/**",
+    "vendor/**/pkg/node_modules/**",
+    "**/pkg/node_modules/**",
+    "**/pkg/node_modules/**/*.js",
   ])("preserves priority throughout the dependency subtree selected by %s", (glob) => {
     put(join(work, "vendor", "node_modules", "pkg", "node_modules", "dep.js"), "d");
     put(join(artifacts, "report.md"), "a");
-    put(join(work, "store", "pkg", "node_modules", "other.txt"), "s");
+    put(join(work, "store", "other", "node_modules", "other.txt"), "s");
     const manifest = write({ include: [`work:${glob}`, "artifacts:**"], maxBytes: 1 });
     expect(paths(manifest)).toEqual(["work/vendor/node_modules/pkg/node_modules/dep.js"]);
+  });
+
+  it("uses the first named selection even when a later literal finds the file first", () => {
+    const dependency = "vendor/node_modules/pkg/node_modules/dep.js";
+    put(join(work, dependency), "d");
+    put(join(artifacts, "report.md"), "a");
+    const include = [
+      "work:**",
+      "work:vendor/**/pkg/node_modules/**",
+      "artifacts:**",
+      `work:${dependency}`,
+    ];
+    expect(paths(write({ include, maxBytes: 1 }))).toEqual([`work/${dependency}`]);
+    expect(paths(write({ include }))).toEqual(["artifacts/report.md", `work/${dependency}`]);
+  });
+
+  it("orders explicitly matched dependency files by path within their original include", () => {
+    const dependency = "vendor/node_modules/pkg/node_modules/dep.js";
+    put(join(work, dependency), "d");
+    put(join(work, "zz.md"), "z");
+    const include = ["work:{vendor/**/pkg/node_modules/**,zz.md}"];
+    expect(paths(write({ include, maxBytes: 1 }))).toEqual([`work/${dependency}`]);
+  });
+
+  it("keeps a regular file named node_modules in its original include", () => {
+    put(join(work, "node_modules"), "n");
+    put(join(artifacts, "report.md"), "a");
+    expect(paths(write({ maxBytes: 1 }))).toEqual(["work/node_modules"]);
+  });
+
+  it("keeps a sibling extglob branch from promoting an implicit dependency", () => {
+    put(join(work, "store", "node_modules", "pkg", "vendor", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    const include = ["work:store/**/@(node_modules|vendor)/dep.js", "artifacts:**"];
+    expect(paths(write({ include, maxBytes: 1 }))).toEqual(["artifacts/report.md"]);
   });
 
   it("treats a leading hash in a dependency selection as a literal", () => {

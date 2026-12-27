@@ -99,19 +99,29 @@ interface Candidate {
   path: string;
   /** Pattern body, for the agent-history rule. */
   glob: string;
+  index: number;
+  implicit: boolean;
 }
 
 interface Pattern {
   root: CloseoutRoot;
   glob: string;
   base: string[];
+  index: number;
+  explicit: DependencySelection[];
   deferred?: true;
 }
 
-function parsePattern(pattern: string): Pattern {
+function parsePattern(pattern: string, index: number): Pattern {
   const colon = pattern.indexOf(":");
   const glob = pattern.slice(colon + 1);
-  return { root: pattern.slice(0, colon) as CloseoutRoot, glob, base: literalBase(glob) };
+  return {
+    root: pattern.slice(0, colon) as CloseoutRoot,
+    glob,
+    base: literalBase(glob),
+    index,
+    explicit: dependencySelections(glob),
+  };
 }
 
 function literalBase(glob: string): string[] {
@@ -124,8 +134,11 @@ function literalBase(glob: string): string[] {
   return base;
 }
 
-// Require the same alternative to name the dependency tree and select its contents.
-type DependencySelection = (tree: string, path: string, directory: boolean) => boolean;
+interface DependencySelection {
+  prefix: string;
+  directories: Minimatch;
+  files: string;
+}
 
 function dependencySelections(glob: string): DependencySelection[] {
   if (!glob.includes(DEPENDENCY_DIR)) return [];
@@ -134,28 +147,29 @@ function dependencySelections(glob: string): DependencySelection[] {
     const parts = alternative.split("/");
     // A terminal file wildcard cannot grant priority to a directory of the same name.
     const dirs = parts.at(-1) === "**" ? parts : parts.slice(0, -1);
-    // A single directory wildcard can lead to an explicitly named nested dependency.
-    // A globstar alone would send every unrelated dependency tree through the first pass.
-    const prefixes: string[] = [];
-    let named = 0;
     for (const [index, part] of dirs.entries()) {
-      if (part === "**" || !matchesGlob(DEPENDENCY_DIR, part)) continue;
-      prefixes.push(dirs.slice(0, index + 1).join("/"));
-      if (part.split(/[()|]/).includes(DEPENDENCY_DIR)) named = prefixes.length;
+      if (!part.split(/[()|]/).includes(DEPENDENCY_DIR) || !matchesGlob(DEPENDENCY_DIR, part)) {
+        continue;
+      }
+      // Force this occurrence so a sibling extglob alternative cannot grant priority.
+      const named = parts.slice();
+      named[index] = DEPENDENCY_DIR;
+      selections.push({
+        prefix: named.slice(0, index + 1).join("/"),
+        directories: new Minimatch(named.slice(0, dirs.length).join("/"), {
+          nonegate: true,
+          nocomment: true,
+        }),
+        files: named.join("/"),
+      });
     }
-    if (!named) continue;
-    prefixes.length = named;
-    const directories = new Minimatch(dirs.join("/"), { nonegate: true, nocomment: true });
-    selections.push(
-      (tree, path, directory) =>
-        prefixes.some((prefix) => matchesGlob(tree, prefix)) &&
-        (directory ? directories.match(path, true) : matchesGlob(path, alternative)),
-    );
   }
   return selections;
 }
 
-function byPath(a: Candidate, b: Candidate): number {
+function archiveOrder(a: Candidate, b: Candidate): number {
+  if (a.implicit !== b.implicit) return a.implicit ? 1 : -1;
+  if (a.index !== b.index) return a.index - b.index;
   return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 }
 
@@ -221,27 +235,25 @@ function nestedRoot(
   return path;
 }
 
-/** Carries what the walk collected before the entry budget ran out. */
-class WalkBudgetError extends Error {
-  constructor(readonly found: Candidate[]) {
-    super("walk budget exhausted");
-  }
+interface ArchiveWalk {
+  sessionId: string;
+  pending: Pattern[];
+  left: number;
+  unreadable: CloseoutManifest["skipped"];
+  found: Candidate[];
 }
 
-function collectCandidates(
-  sessionId: string,
-  { root, glob, base, deferred }: Pattern,
-  rootDir: string,
-  pending: Pattern[],
-  budget: { left: number },
-  unreadable: CloseoutManifest["skipped"],
-): Candidate[] {
-  const found: Candidate[] = [];
-  const explicit = deferred ? [] : dependencySelections(glob);
-  const consider = (relPath: string): void => {
-    if (!matchesGlob(relPath, glob)) return;
-    const candidate = { root, path: relPath, glob };
-    if (!isForeignOrExcludedCapture(candidate, sessionId)) found.push(candidate);
+function collectCandidates(pattern: Pattern, rootDir: string, walk: ArchiveWalk): void {
+  const { root, glob, base, deferred, explicit, index } = pattern;
+  const consider = (segments: string[]): void => {
+    const path = segments.join("/");
+    if (!matchesGlob(path, glob)) return;
+    // A deferred walk can still discover an explicitly selected file through a globstar.
+    const implicit =
+      segments.slice(0, -1).includes(DEPENDENCY_DIR) &&
+      !explicit.some(({ files }) => matchesGlob(path, files));
+    const candidate = { root, path, glob, index, implicit };
+    if (!isForeignOrExcludedCapture(candidate, walk.sessionId)) walk.found.push(candidate);
   };
   // lstat every base segment: a symlink anywhere on the literal path ends the pattern.
   const baseKind = ((): "file" | "directory" | "other" => {
@@ -259,10 +271,10 @@ function collectCandidates(
     return "directory";
   })();
   if (baseKind === "file") {
-    consider(base.join("/"));
-    return found;
+    consider(base);
+    return;
   }
-  if (baseKind !== "directory") return found;
+  if (baseKind !== "directory") return;
   const stack: string[][] = [base];
   while (stack.length > 0) {
     const dirSegments = stack.pop() as string[];
@@ -273,36 +285,32 @@ function collectCandidates(
       continue;
     }
     for (const entry of entries) {
-      budget.left -= 1;
-      if (budget.left < 0) {
-        found.sort(byPath);
-        throw new WalkBudgetError(found);
-      }
+      walk.left -= 1;
+      if (walk.left < 0) return;
       const segments = [...dirSegments, entry.name];
       const kind = entryKind(entry, join(rootDir, ...segments));
-      if (kind === "directory" && entry.name.startsWith(".")) continue;
-      const dependency = (kind === "directory" ? segments : dirSegments).indexOf(DEPENDENCY_DIR);
-      if (!deferred && dependency !== -1 && (kind === "directory" || kind === "file")) {
-        const tree = segments.slice(0, dependency + 1).join("/");
-        const path = segments.join("/");
-        if (!explicit.some((selected) => selected(tree, path, kind === "directory"))) {
-          if (kind === "directory" || matchesGlob(path, glob)) {
-            pending.push({ root, glob, base: segments, deferred: true });
-          }
-          continue;
-        }
-      }
       if (kind === "file") {
-        consider(segments.join("/"));
+        consider(segments);
       } else if (kind === "directory") {
+        if (entry.name.startsWith(".")) continue;
+        const dependency = segments.indexOf(DEPENDENCY_DIR);
+        if (!deferred && dependency !== -1) {
+          const tree = segments.slice(0, dependency + 1).join("/");
+          const path = segments.join("/");
+          const selected = explicit.some(
+            ({ prefix, directories }) => matchesGlob(tree, prefix) && directories.match(path, true),
+          );
+          if (!selected) {
+            walk.pending.push({ ...pattern, base: segments, deferred: true });
+            continue;
+          }
+        }
         stack.push(segments);
       } else if (kind === "unknown") {
-        unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
+        walk.unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
       }
     }
   }
-  found.sort(byPath);
-  return found;
 }
 
 function isForeignOrExcludedCapture(candidate: Candidate, sessionId: string): boolean {
@@ -461,31 +469,30 @@ function buildArchive(
   const named = new Set(patterns.map((pattern) => pattern.root));
   manifest.missingRoots = CLOSEOUT_ROOTS.filter((root) => named.has(root) && roots[root] === null);
 
-  const budget = { left: CLOSEOUT_WALK_MAX_ENTRIES };
-  const seen = new Set<string>();
-  const ordered: Candidate[] = [];
-  const add = (found: Candidate[]): void => {
-    for (const candidate of found) {
-      const key = `${candidate.root}\u0000${candidate.path}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      ordered.push(candidate);
-    }
+  const walk: ArchiveWalk = {
+    sessionId: input.sessionId,
+    pending: patterns,
+    left: CLOSEOUT_WALK_MAX_ENTRIES,
+    unreadable: manifest.skipped,
+    found: [],
   };
-  try {
-    for (const pattern of patterns) {
-      const rootDir = roots[pattern.root];
-      if (rootDir === null) continue;
-      add(collectCandidates(input.sessionId, pattern, rootDir, patterns, budget, manifest.skipped));
+  for (const pattern of walk.pending) {
+    const rootDir = roots[pattern.root];
+    if (rootDir === null) continue;
+    collectCandidates(pattern, rootDir, walk);
+    if (walk.left < 0) {
+      problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
+      break;
     }
-  } catch (error) {
-    if (!(error instanceof WalkBudgetError)) throw error;
-    add(error.found);
-    problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
   }
 
+  // Deduplicate after sorting so the highest-priority selection owns each file.
+  const seen = new Set<string>();
   let remaining = input.maxBytes;
-  for (const candidate of ordered) {
+  for (const candidate of walk.found.sort(archiveOrder)) {
+    const key = `${candidate.root}\u0000${candidate.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const rootDir = roots[candidate.root] as string;
     const source = join(rootDir, ...candidate.path.split("/"));
     let read: BoundedRead;
