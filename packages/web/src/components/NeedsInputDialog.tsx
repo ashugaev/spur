@@ -15,6 +15,7 @@ import {
 import { createPortal } from "react-dom";
 import { BusyContent } from "@/components/BusyContent";
 import { IconCloseButton } from "@/components/IconCloseButton";
+import { AgentLogoIcon } from "@/components/icons/AgentLogoIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CheckIcon } from "@/components/icons/CheckIcon";
@@ -381,6 +382,7 @@ function ContextLine({ session }: { session: DashboardSession }) {
 }
 
 function Footer({ children }: { children: ReactNode }) {
+  if (!children) return null;
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--color-border-default)] px-4 py-2.5 text-meta text-[var(--color-text-tertiary)]">
       {children}
@@ -393,6 +395,7 @@ const KBD_CLASS = "border border-[var(--color-border-strong)] px-1 text-label";
 
 /** Text row: "Other answer" on a choice question, the answer on a text-only one. */
 function TextAnswerRow({
+  inline,
   sessionId,
   label,
   busy,
@@ -402,6 +405,7 @@ function TextAnswerRow({
   setText,
   onSubmit,
 }: {
+  inline: boolean;
   sessionId: string;
   label: string;
   busy: boolean;
@@ -422,7 +426,11 @@ function TextAnswerRow({
     if (text.trim() && !disabled) onSubmit(text.trim());
   };
   return (
-    <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] py-2 pl-4 pr-2">
+    <div
+      className={`flex items-center gap-2 pr-2 ${
+        inline ? "py-0.5 pl-3" : "border-b border-[var(--color-border-subtle)] py-2 pl-4"
+      }`}
+    >
       <input
         aria-label={label}
         aria-invalid={failed || undefined}
@@ -491,11 +499,12 @@ function QuestionSteps({
 }: {
   session: DashboardSession;
   request: AskableRequest;
-  onClose: () => void;
+  onClose?: () => void;
   onAnswered: () => void;
   onSent?: (total: number) => void;
 }) {
   useRequestAnswers();
+  const inline = !onClose;
   const delivery = requestAnswers.unsettled({ ...session, request });
   const steps = askSteps(request);
   const [answers, setAnswers] = useState<RequestAnswerValue[]>(() =>
@@ -534,6 +543,7 @@ function QuestionSteps({
   }, [answers.length, live, request.id, sending]);
 
   useEffect(() => {
+    if (inline) return;
     if (sent || retired) {
       closeRef.current?.focus();
       return;
@@ -541,7 +551,7 @@ function QuestionSteps({
     bodyRef.current
       ?.querySelector<HTMLElement>("[data-ask-option]:not([disabled]), [data-ask-text]")
       ?.focus();
-  }, [retired, sent, step]);
+  }, [inline, retired, sent, step]);
 
   const current = steps[step];
   const shownAnswer = answers[step];
@@ -641,7 +651,7 @@ function QuestionSteps({
     });
 
   useEffect(() => {
-    if (!editable || !current) return;
+    if (inline || !editable || !current) return;
     // Number keys pick (or toggle) options; typing in the text row is left alone.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.altKey || event.ctrlKey || event.metaKey || busy) return;
@@ -677,7 +687,7 @@ function QuestionSteps({
       <button
         aria-busy={sending?.key === key || undefined}
         aria-checked={current?.multiSelect ? isChecked : undefined}
-        className={`grid min-h-10 w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 px-4 py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default max-sm:min-h-11 ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
+        className={`grid min-h-10 w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 ${inline ? "px-3" : "px-4"} py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default max-sm:min-h-11 ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
           picked ? "disabled:opacity-100" : "disabled:opacity-50"
         } ${error ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"}`}
         data-ask-option="true"
@@ -736,14 +746,16 @@ function QuestionSteps({
 
   return (
     <>
-      <Strip
-        counter={counter}
-        state={sent ? "sent" : retired ? "elsewhere" : "ask"}
-        waiting={sent ? "just now" : waiting}
-        onClose={onClose}
-      />
-      <div className="min-h-0 flex-1 overflow-y-auto" ref={bodyRef}>
-        <ContextLine session={session} />
+      {onClose ? (
+        <Strip
+          counter={counter}
+          state={sent ? "sent" : retired ? "elsewhere" : "ask"}
+          waiting={sent ? "just now" : waiting}
+          onClose={onClose}
+        />
+      ) : null}
+      <div className={inline ? undefined : "min-h-0 flex-1 overflow-y-auto"} ref={bodyRef}>
+        {inline ? null : <ContextLine session={session} />}
         {answeredElsewhere && !sent && !retired ? (
           <div className="px-4 pt-1 text-meta text-[var(--color-text-tertiary)]" role="status">
             <p>
@@ -816,11 +828,24 @@ function QuestionSteps({
           </div>
         ) : current ? (
           <>
-            <span className="block px-4 pt-3 text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
-              {current.multiSelect ? "Pick any" : "Agent asks"}
-            </span>
+            <div className={inline ? "flex items-center gap-2 px-3 pt-2.5" : "px-4 pt-3"}>
+              {inline ? (
+                <span className="h-2 w-2 rounded-dot bg-[var(--color-status-attention)]" />
+              ) : null}
+              <span className="block text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
+                {current.multiSelect ? "Pick any" : "Agent asks"}
+              </span>
+              {inline ? (
+                <span className="flex items-center gap-1 text-meta text-[var(--color-text-secondary)]">
+                  {session.agent === "claude" || session.agent === "codex" ? (
+                    <AgentLogoIcon provider={session.agent} />
+                  ) : null}
+                  {waiting}
+                </span>
+              ) : null}
+            </div>
             <p
-              className={`${HARD_WRAP_TEXT_CLASS} px-4 pb-3 pt-1.5 text-title leading-normal text-[var(--color-text-primary)]`}
+              className={`${HARD_WRAP_TEXT_CLASS} ${inline ? "px-3 pt-2" : "px-4 pt-1.5"} pb-3 text-title leading-normal text-[var(--color-text-primary)]`}
             >
               {current.question}
             </p>
@@ -886,6 +911,7 @@ function QuestionSteps({
                     busy={sending?.key === "text"}
                     disabled={busy}
                     failed={failed?.pending.key === "text"}
+                    inline={inline}
                     label={current.options.length > 0 ? "Other answer" : "Answer"}
                     sessionId={session.id}
                     setText={setDraft}
@@ -899,7 +925,9 @@ function QuestionSteps({
         ) : null}
       </div>
       <Footer>
-        {sent || retired ? (
+        {inline ? (
+          errorFooter
+        ) : sent || retired ? (
           <>
             <span className="flex-1" />
             <button
@@ -1144,20 +1172,51 @@ function ConsentStep({
   );
 }
 
-/**
- * Detail card above Message: "Your turn", waiting time, progress and the current
- * prompt, with a button that opens the ask modal. Without a request (detected
- * needs_input) it reads "Needs input in terminal".
- */
+export function requestPrompt(request: SessionRequest): string {
+  if (request.kind === "consent") return request.summary;
+  if (request.kind === "menu") return request.question;
+  return request.questions[request.current]?.question ?? "";
+}
+
+/** Simple questions use the same answer controls in the phone chat. */
 export function NeedsInputCard({
   session,
   onOpen,
+  inline,
+  onAnswered,
+  onSent,
 }: {
   session: DashboardSession;
   onOpen?: () => void;
+  inline?: boolean;
+  onAnswered?: () => void;
+  onSent?: (total: number) => void;
 }) {
   useRequestAnswers();
-  if (requestAnswers.consumed(session)) return null;
+  const single = inline ? requestAnswers.authoritativeRequest(session) : undefined;
+  const consumed = requestAnswers.consumed(session);
+  // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
+  if (
+    onAnswered &&
+    single?.kind === "question" &&
+    single.questions.length === 1 &&
+    !single.questions[0].multiSelect &&
+    single.questions[0].images.length === 0 &&
+    (!consumed || requestAnswers.unsettled(session))
+  ) {
+    return (
+      <section aria-label="Agent questions" className="border border-[var(--color-border-strong)]">
+        <QuestionSteps
+          key={JSON.stringify([session.lifecycle?.instanceId, session.id, single.id])}
+          request={single}
+          session={session}
+          onAnswered={onAnswered}
+          onSent={onSent}
+        />
+      </section>
+    );
+  }
+  if (consumed) return null;
   const request = session.request;
   if (!request || !onOpen) {
     return (
@@ -1166,12 +1225,6 @@ export function NeedsInputCard({
       </div>
     );
   }
-  const prompt =
-    request.kind === "consent"
-      ? request.summary
-      : request.kind === "menu"
-        ? request.question
-        : (request.questions[request.current]?.question ?? "");
   const counter =
     request.kind === "consent"
       ? "Consent"
@@ -1197,7 +1250,7 @@ export function NeedsInputCard({
           ) : null}
           <span className="ml-auto text-meta text-[var(--color-text-secondary)]">{counter}</span>
         </div>
-        <span className="truncate text-[var(--color-text-primary)]">{prompt}</span>
+        <span className="truncate text-[var(--color-text-primary)]">{requestPrompt(request)}</span>
       </div>
       <button
         aria-haspopup="dialog"

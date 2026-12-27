@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NeedsInputDialog, needsInputLabel } from "@/components/NeedsInputDialog";
+import { NeedsInputCard, NeedsInputDialog, needsInputLabel } from "@/components/NeedsInputDialog";
+import { requestAnswers } from "@/lib/request-answers";
 import type { DashboardSession, SessionRequest, SpurSessionArtifact } from "@/lib/types";
 
 vi.mock("@/components/SessionDetail", () => ({
@@ -163,6 +164,91 @@ describe("needsInputLabel", () => {
   it("counts open questions", () => {
     expect(needsInputLabel(request)).toBe("Answer 2 agent questions");
     expect(needsInputLabel(undefined)).toBe("Needs input in terminal");
+  });
+});
+
+describe("inline phone questions", () => {
+  const single = { ...request, questions: [request.questions[1]], answers: [], current: 0 };
+
+  it("leaves focus and global keys alone, submits one answer and fences stale polls", async () => {
+    const { bodies, release } = mockAnswers([200], true);
+    const onSent = vi.fn();
+    const onAnswered = vi.fn();
+    const session = makeSession(single);
+    const { rerender } = render(
+      <NeedsInputCard inline session={session} onAnswered={onAnswered} onSent={onSent} />,
+    );
+    const option = screen.getByRole("button", { name: /Tabs in header/ });
+    expect(document.body).toHaveFocus();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "2" });
+    expect(bodies).toHaveLength(0);
+    fireEvent.click(option);
+    fireEvent.click(option);
+    expect(option).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    expect(bodies).toEqual([{ requestId: single.id, questionIndex: 0, value: "header" }]);
+    release();
+    await waitFor(() => expect(onSent).toHaveBeenCalledWith(1));
+    expect(onAnswered).toHaveBeenCalledOnce();
+    rerender(<NeedsInputCard inline session={makeSession(single)} onAnswered={onAnswered} />);
+    expect(screen.queryByRole("region")).not.toBeInTheDocument();
+  });
+
+  it("retains rejected text for retry and keeps unknown delivery locked across a remount", async () => {
+    const { bodies } = mockAnswers([400, 0]);
+    const session = makeSession(single);
+    const onAnswered = vi.fn();
+    const { unmount } = render(<NeedsInputCard inline session={session} onAnswered={onAnswered} />);
+    const input = screen.getByRole("textbox", { name: "Other answer" });
+    fireEvent.change(input, { target: { value: "Custom answer" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(input).toHaveValue("Custom answer");
+    await screen.findByText(/Delivery unconfirmed/);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+    unmount();
+    render(
+      <NeedsInputCard inline session={requestAnswers.project(session)} onAnswered={onAnswered} />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed");
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    expect(bodies).toHaveLength(2);
+    expect(onAnswered).not.toHaveBeenCalled();
+  });
+
+  it("resets the draft on a new request or session generation", () => {
+    mockAnswers([]);
+    const card = (session: DashboardSession) => (
+      <NeedsInputCard inline session={session} onAnswered={vi.fn()} />
+    );
+    const { rerender } = render(card(makeSession(single)));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "unsent" } });
+    const next = { ...single, id: "q-2" };
+    rerender(card(makeSession(next)));
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "another draft" } });
+    const restarted = makeSession(next);
+    restarted.lifecycle = { instanceId: "restarted", operation: null, revision: 0 };
+    rerender(card(restarted));
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("keeps multiple questions, multiple selections and images in the dialog", () => {
+    const onOpen = vi.fn();
+    for (const entry of [
+      request,
+      { ...single, questions: [request.questions[2]] },
+      { ...single, questions: [{ ...single.questions[0], images: ["first.png"] }] },
+    ]) {
+      const { unmount } = render(
+        <NeedsInputCard inline session={makeSession(entry)} onAnswered={vi.fn()} onOpen={onOpen} />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+      expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+      unmount();
+    }
+    expect(onOpen).toHaveBeenCalledTimes(3);
   });
 });
 
