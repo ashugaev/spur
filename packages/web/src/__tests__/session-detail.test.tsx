@@ -9295,7 +9295,7 @@ describe("SessionDetail display state", () => {
     );
     render(<SessionDetail sessionId="api-a1" />);
     await expectStateBadge("completed");
-    expect(screen.getByRole("button", { name: /^Close session$/i })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "Close Session" })).toHaveAttribute(
       "title",
       "Stop the agent and services, delete artifacts, remove the worktree",
     );

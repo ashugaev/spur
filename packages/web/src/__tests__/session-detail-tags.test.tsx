@@ -1,9 +1,9 @@
-import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionDetail } from "@/components/SessionDetail";
-import type { SpurSessionView } from "@/lib/types";
+import type { SpurSessionsResponse, SpurSessionView } from "@/lib/types";
 
 // Mount the real SessionDetail so its actual tag flow — POST to
 // /api/sessions/:id/tags, error parsing, error toast on failure, loadSession()
@@ -64,6 +64,86 @@ describe("SessionDetail tag flow", () => {
     window.localStorage.clear();
     window.history.replaceState(null, "", "/sessions/api-a1");
   });
+
+  it.each(["rejected", "accepted"] as const)(
+    "keeps the phone sheet, tag count and list cache in sync through a stale poll and %s change",
+    async (outcome) => {
+      const matchMedia = window.matchMedia.bind(window);
+      vi.spyOn(window, "matchMedia").mockImplementation((query) => {
+        const media = matchMedia(query);
+        if (query === "(width < 744px)") Object.defineProperty(media, "matches", { value: true });
+        return media;
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const key = ["sessions", "api"];
+      client.setQueryData<SpurSessionsResponse>(key, {
+        lifecycleInstanceId: "test-instance",
+        sessions: [sessionFixture([])],
+      });
+      const cached = () => client.getQueryData<SpurSessionsResponse>(key)?.sessions[0].slots?.tags;
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      let current = sessionFixture([]);
+      const posts: string[] = [];
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/sessions/api-a1") return Response.json(current);
+        if (url === "/api/tags") return Response.json({ tags: tagCatalog });
+        if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
+          posts.push(String(init.body));
+          return pending;
+        }
+        if (url.endsWith("/conversation")) return new Response(null, { status: 404 });
+        return Response.json({ available: false });
+      });
+      rtlRender(
+        <QueryClientProvider client={client}>
+          <SessionDetail sessionId="api-a1" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(await screen.findByLabelText("Tags · 0"));
+      const bug = await screen.findByRole("checkbox", { name: "bug" });
+      fireEvent.click(bug);
+      expect(bug).toBeChecked();
+      expect(bug).toBeDisabled();
+      expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
+      expect(cached()).toEqual(["bug"]);
+      fireEvent.keyDown(bug, { key: "Enter" });
+      expect(posts).toEqual([JSON.stringify({ add: ["bug"] })]);
+
+      current = { ...current, slots: { title: "Poll arrived", links: [], tags: [] } };
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60000);
+      fireEvent(document, new Event("visibilitychange"));
+      await screen.findByText("Poll arrived");
+      clock.mockRestore();
+      expect(bug).toBeChecked();
+      expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
+      expect(cached()).toEqual(["bug"]);
+
+      const accepted = outcome === "accepted";
+      const tags = accepted ? ["bug", "docs"] : [];
+      current = sessionFixture(tags);
+      await act(async () =>
+        finish(
+          accepted
+            ? Response.json(current)
+            : Response.json({ error: "Tag rejected" }, { status: 409 }),
+        ),
+      );
+      await waitFor(() => expect(bug).toBeEnabled());
+      expect(cached()).toEqual(tags);
+      expect(screen.getByLabelText(`Tags · ${tags.length}`)).toBeInTheDocument();
+      if (accepted) {
+        expect(bug).toBeChecked();
+        expect(screen.getByRole("checkbox", { name: "docs" })).toBeChecked();
+      } else {
+        expect(bug).not.toBeChecked();
+        expect(screen.getByText("Tag rejected")).toBeInTheDocument();
+      }
+    },
+  );
 
   it("renders full-name chips from session.tags", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
