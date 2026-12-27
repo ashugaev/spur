@@ -202,6 +202,113 @@ describe("inline phone questions", () => {
     expect(screen.queryByRole("region")).not.toBeInTheDocument();
   });
 
+  it("keeps a pending answer visible when widening and narrowing until confirmation", async () => {
+    const { bodies, release } = mockAnswers([200], true);
+    const session = makeSession(single);
+    const onSent = vi.fn();
+    const onAnswered = vi.fn();
+    const card = (inline: boolean) => (
+      <NeedsInputCard
+        inline={inline}
+        session={requestAnswers.project(session)}
+        onAnswered={onAnswered}
+        onSent={onSent}
+        onOpen={vi.fn()}
+      />
+    );
+    const { rerender } = render(card(true));
+    fireEvent.click(screen.getByRole("button", { name: /Tabs in header/ }));
+    rerender(card(false));
+    expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
+    expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
+    expect(onSent).not.toHaveBeenCalled();
+    rerender(card(true));
+    expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
+    expect(screen.getByRole("button", { name: /Tabs in header/ })).toBeDisabled();
+    release();
+    await waitFor(() => expect(onSent).toHaveBeenCalledWith(1));
+    expect(onAnswered).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(bodies).toHaveLength(1);
+  });
+
+  it("keeps unknown delivery on widening, defers to the dialog and frees a replacement request", async () => {
+    const { bodies } = mockAnswers([0]);
+    const session = makeSession(single);
+    const onAnswered = vi.fn();
+    const card = (current: DashboardSession, inline: boolean, dialogOpen = false) => (
+      <>
+        <NeedsInputCard
+          inline={inline}
+          dialogOpen={dialogOpen}
+          session={current}
+          onAnswered={onAnswered}
+          onOpen={vi.fn()}
+        />
+        {dialogOpen ? (
+          <NeedsInputDialog session={current} onAnswered={onAnswered} onClose={vi.fn()} />
+        ) : null}
+      </>
+    );
+    const { rerender } = render(card(session, true));
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "keep this draft" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText(/Delivery unconfirmed/);
+    const projected = requestAnswers.project(session);
+    rerender(card(projected, false));
+    expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed");
+    expect(screen.getByRole("textbox")).toHaveValue("keep this draft");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+    rerender(card(projected, false, true));
+    expect(screen.getByRole("dialog")).toContainElement(screen.getByRole("alert"));
+    rerender(card(projected, true));
+    expect(screen.getByRole("textbox")).toHaveValue("keep this draft");
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed");
+    rerender(card(makeSession({ ...single, id: "replacement" }), true));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("textbox")).toBeEnabled();
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(bodies).toHaveLength(1);
+    expect(onAnswered).not.toHaveBeenCalled();
+  });
+
+  it("keeps a late refusal and draft on desktop until an explicit retry succeeds", async () => {
+    const { bodies, release } = mockAnswers([400, 200], true);
+    const session = makeSession(single);
+    const onSent = vi.fn();
+    const card = (inline: boolean) => (
+      <NeedsInputCard
+        inline={inline}
+        session={requestAnswers.project(session)}
+        onAnswered={vi.fn()}
+        onSent={onSent}
+        onOpen={vi.fn()}
+      />
+    );
+    const { rerender } = render(card(true));
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "typed answer" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    rerender(card(false));
+    expect(screen.getByRole("button", { name: "Send answer" })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
+    release();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
+    expect(screen.getByRole("textbox")).toBe(input);
+    expect(input).toHaveValue("typed answer");
+    expect(bodies).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(onSent).toHaveBeenCalledWith(1));
+    expect(bodies).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
   it("retains rejected text for retry and keeps unknown delivery locked across a remount", async () => {
     const { bodies } = mockAnswers([400, 0]);
     const session = makeSession(single);

@@ -503,7 +503,11 @@ function QuestionSteps({
   onClose?: () => void;
   onAnswered: () => void;
   onSent?: (total: number) => void;
-  inlineDraft?: { text: string; setText: Dispatch<SetStateAction<string>> };
+  inlineDraft?: {
+    text: string;
+    setText: Dispatch<SetStateAction<string>>;
+    onSubmit: () => void;
+  };
 }) {
   useRequestAnswers();
   const inline = inlineDraft !== undefined;
@@ -572,6 +576,7 @@ function QuestionSteps({
   const post = async (pending: Pending) => {
     if (sendingRef.current) return;
     sendingRef.current = true;
+    inlineDraft?.onSubmit();
     setSending(pending);
     setFailed(null);
     try {
@@ -746,6 +751,8 @@ function QuestionSteps({
     <span className={FAILURE_CLASS} role="alert">
       {NOT_SENT.unknown}
     </span>
+  ) : inline && delivery === "pending" ? (
+    <span role="status">Sending answer…</span>
   ) : null;
 
   return (
@@ -1186,6 +1193,7 @@ interface NeedsInputCardProps {
   session: DashboardSession;
   onOpen?: () => void;
   inline?: boolean;
+  dialogOpen?: boolean;
   onAnswered?: () => void;
   onSent?: (total: number) => void;
   sentTotal?: number | null;
@@ -1206,6 +1214,7 @@ function SessionQuestions({
   session,
   onOpen,
   inline,
+  dialogOpen,
   onAnswered,
   onSent,
   sentTotal,
@@ -1220,7 +1229,12 @@ function SessionQuestions({
       else next.delete(id);
       return next;
     });
-  const single = inline ? requestAnswers.authoritativeRequest(session) : undefined;
+  // Keep the submitting stepper across resize so a late refusal retains its Retry action.
+  const [inlineSubmission, setInlineSubmission] = useState<string>();
+  const single =
+    !dialogOpen && (inline || (session.request && session.request.id === inlineSubmission))
+      ? requestAnswers.authoritativeRequest(session)
+      : undefined;
   const consumed = requestAnswers.consumed(session);
   // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
   const showInline =
@@ -1259,6 +1273,7 @@ function SessionQuestions({
             inlineDraft={{
               text: drafts.get(single.id) ?? "",
               setText: (value) => updateDraft(single.id, value),
+              onSubmit: () => setInlineSubmission(single.id),
             }}
             key={single.id}
             request={single}

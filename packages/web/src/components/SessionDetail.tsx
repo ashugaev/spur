@@ -3743,7 +3743,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   <NeedsInputCard
                     session={session}
                     sentTotal={answersSent}
-                    inline={phone && !askOpen}
+                    inline={phone}
+                    dialogOpen={askOpen}
                     onAnswered={() => void loadSession()}
                     onSent={(total) => {
                       if (
