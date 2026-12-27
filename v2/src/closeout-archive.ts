@@ -109,7 +109,6 @@ interface Pattern {
   base: string[];
   index: number;
   explicit: DependencySelection[];
-  deferred?: true;
 }
 
 function parsePattern(pattern: string, index: number): Pattern {
@@ -237,14 +236,21 @@ function nestedRoot(
 
 interface ArchiveWalk {
   sessionId: string;
-  pending: Pattern[];
+  direct: Pattern[];
+  possible: Pattern[];
+  implicit: Pattern[];
   left: number;
   unreadable: CloseoutManifest["skipped"];
   found: Candidate[];
 }
 
-function collectCandidates(pattern: Pattern, rootDir: string, walk: ArchiveWalk): void {
-  const { root, glob, base, deferred, explicit, index } = pattern;
+function collectCandidates(
+  pattern: Pattern,
+  rootDir: string,
+  walk: ArchiveWalk,
+  phase: "direct" | "possible" | "implicit",
+): void {
+  const { root, glob, base, explicit, index } = pattern;
   const consider = (segments: string[]): void => {
     const path = segments.join("/");
     if (!matchesGlob(path, glob)) return;
@@ -294,15 +300,20 @@ function collectCandidates(pattern: Pattern, rootDir: string, walk: ArchiveWalk)
       } else if (kind === "directory") {
         if (entry.name.startsWith(".")) continue;
         const dependency = segments.indexOf(DEPENDENCY_DIR);
-        if (!deferred && dependency !== -1) {
-          const tree = segments.slice(0, dependency + 1).join("/");
+        if (phase !== "implicit" && dependency !== -1) {
           const path = segments.join("/");
-          const selected = explicit.some(
-            ({ prefix, directories }) => matchesGlob(tree, prefix) && directories.match(path, true),
-          );
-          if (!selected) {
-            walk.pending.push({ ...pattern, base: segments, deferred: true });
+          const reachable = explicit.filter(({ directories }) => directories.match(path, true));
+          if (!reachable.length) {
+            walk.implicit.push({ ...pattern, base: segments });
             continue;
+          }
+          // A wildcard may lead to a named inner tree. Search it before broad-only walks.
+          if (phase === "direct") {
+            const tree = segments.slice(0, dependency + 1).join("/");
+            if (!reachable.some(({ prefix }) => matchesGlob(tree, prefix))) {
+              walk.possible.push({ ...pattern, base: segments });
+              continue;
+            }
           }
         }
         stack.push(segments);
@@ -471,18 +482,22 @@ function buildArchive(
 
   const walk: ArchiveWalk = {
     sessionId: input.sessionId,
-    pending: patterns,
+    direct: patterns,
+    possible: [],
+    implicit: [],
     left: CLOSEOUT_WALK_MAX_ENTRIES,
     unreadable: manifest.skipped,
     found: [],
   };
-  for (const pattern of walk.pending) {
-    const rootDir = roots[pattern.root];
-    if (rootDir === null) continue;
-    collectCandidates(pattern, rootDir, walk);
-    if (walk.left < 0) {
-      problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
-      break;
+  passes: for (const phase of ["direct", "possible", "implicit"] as const) {
+    for (const pattern of walk[phase]) {
+      const rootDir = roots[pattern.root];
+      if (rootDir === null) continue;
+      collectCandidates(pattern, rootDir, walk, phase);
+      if (walk.left < 0) {
+        problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
+        break passes;
+      }
     }
   }
 

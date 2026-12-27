@@ -251,6 +251,16 @@ describe("closeout archive", () => {
     });
     expect(paths(negated)).toEqual(["artifacts/report.md"]);
 
+    const nested = "vendor/node_modules/pkg/node_modules/dep.js";
+    put(join(work, nested), "d");
+    for (const ancestor of ["n*", "**"]) {
+      const manifest = write({
+        include: ["work:store/**", `work:vendor/${ancestor}/pkg/node_modules/**`, "artifacts:**"],
+        maxBytes: 2,
+      });
+      expect.soft(paths(manifest), ancestor).toEqual(["artifacts/report.md", `work/${nested}`]);
+    }
+
     const pkg = join(work, "vendor", "node_modules", "pkg.md");
     mkdirSync(pkg);
     renameSync(join(work, "store", "node_modules"), join(pkg, "node_modules"));
