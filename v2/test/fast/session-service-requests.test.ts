@@ -10,6 +10,7 @@ import {
   createSessionStore,
   createAgentSubmitAckBindingMock,
   disposeSessionServiceHarness,
+  killTmuxSessionMock,
   loadConfigMock,
   isProcessRunningInTmuxMock,
   loadSessionServiceModule,
@@ -25,6 +26,7 @@ import {
   resumeAgentSubmitAckBindingMock,
   retireTelegramRequestChoicesMock,
   runningSession,
+  sendDesktopNotificationMock,
   sendMenuSelectionKeysMock,
   sendMessageToTmuxMock,
   sendSubmitKeyToTmuxMock,
@@ -1237,6 +1239,118 @@ describe("SessionService requests", () => {
       consentRepositoryMock.mockResolvedValue("owner/repo");
       readCurrentBranchMock.mockResolvedValue(runningSession().branch);
     }
+
+    async function staleConsentFixture() {
+      const store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          agentSessionId: "native-a",
+          taskStatusRevision: 40,
+        }),
+      );
+      loadConfigMock.mockReturnValue({ ...baseConfig(), staleAfterMinutes: 720 });
+      const idleAt = Date.now();
+      mockClaudeJsonlState("waiting", { lastMtimeMs: idleAt });
+      mockTimerPromisesSleepWithFakeTimers();
+      allowConsent();
+      let paneAlive = true;
+      killTmuxSessionMock.mockImplementation(async () => {
+        paneAlive = false;
+      });
+      isProcessRunningInTmuxMock.mockImplementation(async () => paneAlive);
+      const service = await createService();
+      const internals = service as unknown as {
+        parkStaleSession(view: { id: string }): Promise<void>;
+        pollAttentionStates(baseline: boolean): Promise<void>;
+      };
+      const current = () => {
+        const record = store.get("api-1");
+        if (!record) throw new Error("missing fixture session");
+        return record;
+      };
+      return {
+        service,
+        store,
+        current,
+        idleAt,
+        park: () => internals.parkStaleSession({ id: "api-1" }),
+        poll: () => internals.pollAttentionStates(false),
+        declare: async () => {
+          await service.writeTaskStatus("api-1", { ...consentDeclaration, revision: 40 });
+          const consent: InterfaceConsent | null = readInterfaceConsentMock();
+          if (!consent) throw new Error("missing fixture consent");
+          return consent;
+        },
+      };
+    }
+
+    it("prevents stale park while the current interface consent is pending", async () => {
+      const f = await staleConsentFixture();
+      const attention = vi.fn();
+      const unsubscribe = f.service.attentionEvents.subscribe(attention);
+      try {
+        const consent = await f.declare();
+        const before = (await f.service.get("api-1")).request;
+        expect(before).toMatchObject({ kind: "consent", id: consent.challenge });
+        await f.poll();
+        expect(attention).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        const writes = writeInterfaceConsentMock.mock.calls.length;
+        const record = structuredClone(f.current());
+
+        vi.setSystemTime(Date.parse(consent.expiresAt) - 1);
+        await f.poll();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        await f.park();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(record);
+        expect(Date.now()).toBe(Date.parse(consent.expiresAt) - 1);
+        expect((await f.service.get("api-1")).request).toEqual(before);
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(writeInterfaceConsentMock).toHaveBeenCalledTimes(writes);
+        expect(attention).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+        f.service.dispose();
+      }
+    });
+
+    it.each([
+      ["no consent", {}, {}],
+      ["expiry", {}, {}],
+      ["old launch", { agentLaunchId: "launch-b" }, {}],
+      ["old revision", { taskStatusRevision: 41 }, {}],
+      ["wrong workspace", { workspaceId: "other-workspace" }, {}],
+      ["wrong branch", { branch: "other-branch" }, {}],
+      ["wrong challenge", {}, { challenge: "other" }],
+      ["wrong session", {}, { session: "other" }],
+      ["wrong project", {}, { projectId: "other" }],
+    ] as const)("allows stale park with %s", async (condition, recordChange, consentChange) => {
+      const f = await staleConsentFixture();
+      try {
+        const consent = condition === "no consent" ? undefined : await f.declare();
+        f.store.set("api-1", { ...f.current(), ...recordChange });
+        if (consent) readInterfaceConsentMock.mockReturnValue({ ...consent, ...consentChange });
+        const at =
+          condition === "expiry" && consent
+            ? Date.parse(consent.expiresAt)
+            : f.idleAt + 720 * 60_000;
+        vi.setSystemTime(at);
+        const writes = writeInterfaceConsentMock.mock.calls.length;
+        await f.park();
+        expect(killTmuxSessionMock).toHaveBeenCalledExactlyOnceWith("api-1");
+        expect(f.current()).toMatchObject({ status: "stopped", stopReason: "stale_timeout" });
+        expect(writeInterfaceConsentMock).toHaveBeenCalledTimes(writes);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
 
     async function queuedConsentFixture(coldInput = false) {
       mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });

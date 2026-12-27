@@ -901,6 +901,7 @@ type FullViewCacheEntry = {
 const KILL_CONFIRMATION_REQUIRED_PREFIX = "Kill confirmation required";
 const STATUS_DETECTION_ERROR_PREFIX = "Session status detection failed: ";
 const REPORTING_DETECTION_ERROR_PREFIX = STATUS_DETECTION_ERROR_PREFIX + "Resource readout ";
+const PS_ABORT_DIAGNOSTIC = "ps failed: The operation was aborted";
 const INFERRED_RUNTIME_EXIT_ERROR = "Agent runtime exited unexpectedly.";
 const LEGACY_RUNTIME_DIAGNOSTICS = [
   "tmux list-windows failed:",
@@ -1966,6 +1967,19 @@ interface SessionRuntimeSnapshot {
   probeUnresponsive: boolean;
   diagnostic?: string;
 }
+
+type PsDeadlineRuntime = SessionRuntimeSnapshot & {
+  psDeadline?: true;
+  psDeadlineOwner?: { session: SessionRecord; revision: number };
+};
+
+function isLivePsDeadline(session: Pick<SessionRecord, "status">, runtime: SessionRuntimeSnapshot) {
+  return (
+    (session.status === "running" || session.status === "spawning") &&
+    "psDeadline" in runtime &&
+    runtime.psDeadline === true
+  );
+}
 // Plan-time facts the reap executor re-proves under the workspace lifecycle lock.
 interface SidecarReapEntryContext {
   identity: SidecarProcessIdentity | undefined;
@@ -1974,6 +1988,19 @@ interface SidecarReapEntryContext {
   // whose samples produced that verdict. Execute trusts the verdict only for
   // exactly these members and runtimes.
   confirmedMembers: ReadonlyMap<string, string> | undefined;
+}
+
+function isPsDeadlineOnly(
+  session: SessionRecord,
+  runtime: SessionRuntimeSnapshot,
+  workspaceDiagnostic?: string,
+): boolean {
+  return (
+    isLivePsDeadline(session, runtime) &&
+    !workspaceDiagnostic &&
+    !session.serverErrorAt &&
+    !hasRetainedSessionError(session)
+  );
 }
 
 // "dead_looking" = one plain read found no live agent; it is confirmed by a
@@ -2837,6 +2864,14 @@ class AgentProcessProbeUnknownError extends TmuxProbeUnknownError {
   retentionAttempted = false;
 }
 
+class PsDeadlineProbeUnknownError extends AgentProcessProbeUnknownError {}
+
+function submitProbeFailure(diagnostic: string, unresponsive: boolean): TmuxProbeUnknownError {
+  return unresponsive && diagnostic === PS_ABORT_DIAGNOSTIC
+    ? new PsDeadlineProbeUnknownError(diagnostic)
+    : new TmuxProbeUnknownError(diagnostic);
+}
+
 function sessionProcessMatchers(session: Pick<SessionRecord, "agent" | "launchCommand">): string[] {
   return agentProcessMatchers(session.agent, session.launchCommand);
 }
@@ -2862,7 +2897,11 @@ async function agentProcessAlive(
     ...(options?.fresh ? { fresh: true } : {}),
     ...(paneChildFallback ? { paneChildFallback: true } : {}),
   });
-  if (result.diagnostic) throw new AgentProcessProbeUnknownError(result.diagnostic);
+  if (result.diagnostic) {
+    if (result.unresponsive && result.diagnostic === PS_ABORT_DIAGNOSTIC)
+      throw new PsDeadlineProbeUnknownError(result.diagnostic);
+    throw new AgentProcessProbeUnknownError(result.diagnostic);
+  }
   return result.alive;
 }
 
@@ -4913,7 +4952,17 @@ export class SessionService {
     engagedAtMs: number | null;
     engagedCause: MemoryDenialCause | null;
   } = { engaged: false, clearTicks: 0, engagedAtMs: null, engagedCause: null };
-  private readonly stateCache = new Map<string, { state: SessionState; classifiedAt: number }>();
+  private readonly stateCache = new Map<
+    string,
+    { state: SessionState; classifiedAt: number; owner: SessionRecord }
+  >();
+  private readonly psDeadlineDelivery = new Map<
+    string,
+    { session: SessionRecord; lifecycle: ReturnType<SessionLifecycleRegister["snapshot"]> }
+  >();
+  private readonly psDeadlineDashboardViews = new WeakSet<
+    Omit<DashboardSessionView, "lifecycle">
+  >();
   private journalWritePolicy: SessionJournalPolicy = "strict";
   private transitionsBinding:
     | {
@@ -7548,6 +7597,7 @@ export class SessionService {
       this.claudeJsonlReaders.clear();
       this.lastClassifiedLogStates.clear();
       this.probeUnresponsiveLogs.clear();
+      this.psDeadlineDelivery.clear();
       this.claudeRateLimitReconfirmOverrides.clear();
       this.codexPaneLimitObservedAt.clear();
       this.claudeCompactingOverrides.clear();
@@ -8561,7 +8611,12 @@ export class SessionService {
           logCleared();
           return { sessionId, state: statusDerivedState(ended), deliveryScheduled: false };
         }
-        const state = this.stabilizeState(sessionId, classified.state);
+        const prior = this.priorPsDeadlineView(classified.session, classified);
+        if (prior) {
+          logCleared();
+          return { sessionId, state: prior.state, deliveryScheduled: false };
+        }
+        const state = this.stabilizeState(cleared, classified.state);
         await this.updateStateHistory(
           cleared,
           state,
@@ -8570,7 +8625,8 @@ export class SessionService {
           classified.serverError,
           classified.serverErrorEvidence,
         );
-        const deliveryScheduled = state !== "rate_limited";
+        const deliveryScheduled =
+          state !== "rate_limited" && !isLivePsDeadline(classified.session, classified.runtime);
         if (deliveryScheduled) this.ensureDeliveryRunner(sessionId);
         logCleared();
         return { sessionId, state, deliveryScheduled };
@@ -9909,13 +9965,18 @@ export class SessionService {
           if (!latest) return undefined;
           const workspace = probeWorkspace(latest.worktreePath);
           if (runtime.probeUnresponsive || runtime.diagnostic || workspace.diagnostic) {
+            const psDeadline = isLivePsDeadline(current, runtime);
+            const runtimeDiagnostic =
+              psDeadline && workspace.diagnostic ? undefined : runtime.diagnostic;
             this.retainDetectionError(
               current,
-              runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
-              runtime.diagnostic !== undefined || workspace.diagnostic === undefined
+              runtimeDiagnostic ?? workspace.diagnostic ?? "runtime state unknown",
+              runtimeDiagnostic !== undefined || workspace.diagnostic === undefined
                 ? "runtime_probe"
                 : "other",
               probeRevision,
+              undefined,
+              psDeadline && !workspace.diagnostic,
             );
             return undefined;
           }
@@ -10040,7 +10101,8 @@ export class SessionService {
           lastActivityAt: parkActivityAt.toISOString(),
         },
         this.resolveStaleAfterMs(latest),
-      )
+      ) ||
+      this.hasPendingInterfaceConsent(latest)
     ) {
       return;
     }
@@ -10088,6 +10150,8 @@ export class SessionService {
           confirmed.diagnostic ?? "runtime state unknown",
           "runtime_probe",
           probeRevision,
+          undefined,
+          isLivePsDeadline(current, confirmed),
         );
         return;
       }
@@ -10300,7 +10364,15 @@ export class SessionService {
             allSessions,
           );
           if (this.isDeliveryStopped()) return;
+          const psDeadline =
+            classified.state === "error" &&
+            isPsDeadlineOnly(
+              classified.session,
+              classified.runtime,
+              classified.workspaceDiagnostic,
+            );
           if (
+            !psDeadline &&
             view.status === "running" &&
             view.tokenBudgetView?.exhausted &&
             view.tokenBudgetView.warnOnly !== true
@@ -10315,9 +10387,12 @@ export class SessionService {
             }
             continue;
           }
-          await this.checkPrForSession(session, classified.state);
+          const discoveryState = psDeadline
+            ? (this.prCheckTrackers.get(session.id)?.lastState ?? view.state)
+            : classified.state;
+          await this.checkPrForSession(session, discoveryState);
           if (this.isDeliveryStopped()) return;
-          if (detectionOnlyError) {
+          if (psDeadline || detectionOnlyError) {
             carryPrevious(view.id);
             continue;
           }
@@ -10348,7 +10423,8 @@ export class SessionService {
                 lastActivityAt: parkActivityAt.toISOString(),
               },
               this.resolveStaleAfterMs(session),
-            )
+            ) &&
+            !this.hasPendingInterfaceConsent(classified.session)
           ) {
             if (this.sessionHasStopCommand(session)) {
               void this.trackBackgroundLoop(
@@ -10543,6 +10619,9 @@ export class SessionService {
     }
     for (const [key, entry] of this.probeUnresponsiveLogs) {
       if (!liveIds.has(entry.sessionId)) this.probeUnresponsiveLogs.delete(key);
+    }
+    for (const sessionId of this.psDeadlineDelivery.keys()) {
+      if (!liveIds.has(sessionId)) this.psDeadlineDelivery.delete(sessionId);
     }
     for (const sessionId of this.agentSessionIdPersistBackoffUntil.keys()) {
       if (!liveIds.has(sessionId)) {
@@ -10756,7 +10835,9 @@ export class SessionService {
         }
         this.guardSidecarViews(view.id, view.sidecars);
         this.dashboardCache.set(view.id, view);
-        this.dashboardEnrichedRecords.set(session.id, session);
+        if (this.psDeadlineDashboardViews.has(view))
+          this.dashboardEnrichedRecords.delete(session.id);
+        else this.dashboardEnrichedRecords.set(session.id, session);
       }
       // Store the pre-enrich listSessions reference, NOT the classified
       // session enrichDashboard derived. This map is only ever compared by
@@ -11278,6 +11359,8 @@ export class SessionService {
       }
       this.guardSidecarViews(record.id, enriched.sidecars);
       this.dashboardCache.set(record.id, enriched);
+      if (this.psDeadlineDashboardViews.has(enriched))
+        this.dashboardEnrichedRecords.delete(record.id);
     } catch (error) {
       if (
         error instanceof SessionResourceNotFoundError &&
@@ -18588,17 +18671,20 @@ export class SessionService {
         continue;
       }
       const classified = await this.classifySessionRecord(member, { scanPane: false });
+      const prior = this.priorPsDeadlineView(classified.session, classified);
       members.push({
         id: classified.session.id,
         agent: classified.session.agent,
         status: classified.session.status,
-        state: projectTaskStatus(
-          classified.session,
-          classified.state,
-          this.stabilizeState(classified.session.id, classified.state),
-          classified.runtime.runtimeAlive,
-          classified.workspacePresent,
-        ),
+        state:
+          prior?.state ??
+          projectTaskStatus(
+            classified.session,
+            classified.state,
+            this.stabilizeState(classified.session, classified.state),
+            classified.runtime.runtimeAlive,
+            classified.workspacePresent,
+          ),
         runtimeAlive: classified.runtime.runtimeAlive,
       });
     }
@@ -23065,7 +23151,14 @@ export class SessionService {
       }
     } catch (error) {
       if (error instanceof TmuxProbeUnknownError) {
-        this.retainDetectionError(session, error.message, "runtime_probe", probeRevision);
+        this.retainDetectionError(
+          session,
+          error.message,
+          "runtime_probe",
+          probeRevision,
+          undefined,
+          error instanceof PsDeadlineProbeUnknownError,
+        );
       }
       throw error;
     } finally {
@@ -24237,7 +24330,14 @@ export class SessionService {
         return this.enrich(readSession(this.config.dataDir, sessionId) ?? initialSession);
       }
       if (error instanceof TmuxProbeUnknownError && initialSession) {
-        this.retainDetectionError(initialSession, error.message, "runtime_probe", probeRevision);
+        this.retainDetectionError(
+          initialSession,
+          error.message,
+          "runtime_probe",
+          probeRevision,
+          undefined,
+          error instanceof PsDeadlineProbeUnknownError,
+        );
       }
       if (
         error instanceof SessionRateLimitedError ||
@@ -24905,7 +25005,7 @@ export class SessionService {
             { fresh: true },
           );
           if (!probe.alive) {
-            if (probe.diagnostic) throw new TmuxProbeUnknownError(probe.diagnostic);
+            if (probe.diagnostic) throw submitProbeFailure(probe.diagnostic, probe.unresponsive);
             latchedNotAlive = probe;
             break;
           }
@@ -24949,7 +25049,7 @@ export class SessionService {
         { fresh: true },
       ));
     if (!finalProbe.alive && finalProbe.diagnostic)
-      throw new TmuxProbeUnknownError(finalProbe.diagnostic);
+      throw submitProbeFailure(finalProbe.diagnostic, finalProbe.unresponsive);
     let processAlive = finalProbe.alive && recoveryGenerationMatches;
     if (processAlive && options?.recoveryGenerationMatches) {
       processAlive = await options.recoveryGenerationMatches();
@@ -28242,6 +28342,7 @@ export class SessionService {
     if (runtime.probeUnresponsive && options?.paneAlreadyConfirmedGone !== true) {
       const diagnostic =
         runtime.diagnostic ?? "runtime probe (tmux or ps) timed out; runtime state unknown";
+      if (isLivePsDeadline(session, runtime)) throw new PsDeadlineProbeUnknownError(diagnostic);
       this.retainDetectionError(session, diagnostic, "runtime_probe", probeRevision);
       throw new TmuxProbeUnknownError(diagnostic);
     }
@@ -32089,6 +32190,8 @@ export class SessionService {
             error.message,
             "runtime_probe",
             probeRevision,
+            undefined,
+            error instanceof PsDeadlineProbeUnknownError,
           );
         }
         const failure = error instanceof Error ? error.message : String(error);
@@ -33184,7 +33287,7 @@ export class SessionService {
   private async readRuntimeSnapshot(
     session: Pick<SessionRecord, "id" | "tmuxSession" | "agent" | "launchCommand">,
     options?: { fresh?: boolean },
-  ): Promise<SessionRuntimeSnapshot> {
+  ): Promise<PsDeadlineRuntime> {
     const fresh = options?.fresh ?? false;
     // Single read per snapshot (getTmuxSessionPresence/getTmuxPanePresence),
     // never a second top-level fleet-probe call for the unresponsive flag —
@@ -33246,6 +33349,7 @@ export class SessionService {
         processUnresponsive ||
         diagnostic !== undefined,
       ...(diagnostic ? { diagnostic } : {}),
+      ...(processUnresponsive && diagnostic === PS_ABORT_DIAGNOSTIC ? { psDeadline: true } : {}),
     };
   }
 
@@ -33745,8 +33849,8 @@ export class SessionService {
       : undefined;
   }
 
-  private stabilizeState(sessionId: string, nextState: SessionState): SessionState {
-    const cached = this.stateCache.get(sessionId);
+  private stabilizeState(session: SessionRecord, nextState: SessionState): SessionState {
+    const cached = this.stateCache.get(session.id);
     const now = Date.now();
     if (
       cached &&
@@ -33757,8 +33861,56 @@ export class SessionService {
     ) {
       return cached.state;
     }
-    this.stateCache.set(sessionId, { state: nextState, classifiedAt: now });
+    this.stateCache.set(session.id, { state: nextState, classifiedAt: now, owner: session });
     return nextState;
+  }
+
+  // Display the last credible state without making it a fresh readiness observation.
+  private priorPsDeadlineView(
+    session: SessionRecord,
+    classified: SessionStateResult,
+  ): { state: SessionState; source: StateSource } | undefined {
+    if (
+      classified.state !== "error" ||
+      !isPsDeadlineOnly(session, classified.runtime, classified.workspaceDiagnostic)
+    )
+      return undefined;
+    const owns = (observed: SessionRecord) =>
+      sameSessionRuntimeOwner(session, observed) &&
+      session.agentLaunchId === observed.agentLaunchId &&
+      session.status === observed.status;
+    const fallback = {
+      state: session.rateLimitedAt ? ("rate_limited" as const) : statusFallbackState(session),
+      source: "status" as const,
+    };
+    const sample = (classified.runtime as PsDeadlineRuntime).psDeadlineOwner;
+    if (
+      !sample ||
+      !owns(sample.session) ||
+      this.lifecycle.snapshot(session.id).revision !== sample.revision
+    )
+      return fallback;
+    const cached = this.stateCache.get(session.id);
+    const previous = cached?.owner && owns(cached.owner) ? cached.state : undefined;
+    const task = taskStatusView(session).state;
+    const journal = this.transitionsBinding?.store;
+    // The journal has no launch identity. Reuse a projected task state only
+    // through the current declaration, which supplies that identity.
+    const wasTaskState =
+      previous === "waiting" ||
+      (previous === undefined &&
+        journal?.observedStatus(session.id) === session.status &&
+        journal.observedState(session.id) === task);
+    if (wasTaskState && task && classified.runtime.runtimeAlive && classified.workspacePresent) {
+      const challenge = currentConsentChallenge(session);
+      const consent = challenge ? this.currentInterfaceConsent(session) : undefined;
+      if (
+        !challenge ||
+        (this.isPendingInterfaceConsent(consent) && consent.challenge === challenge)
+      )
+        return { state: task, source: "task_status" };
+    }
+    return previous === undefined ? fallback : { state: previous, source: "status" };
   }
 
   private scheduleStateSubscriptionDispatch(
@@ -34120,6 +34272,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           journalPolicy,
+          isLivePsDeadline(session, runtime),
         ),
         runtime,
       };
@@ -34212,6 +34365,7 @@ export class SessionService {
           "runtime_probe",
           probeRevision,
           journalPolicy,
+          isLivePsDeadline(session, confirmedRuntime),
         );
         this.logEvent("session.runtime.probe_unresponsive", {
           level: "warn",
@@ -34589,6 +34743,7 @@ export class SessionService {
     errorSource: "runtime_probe" | "other",
     probeRevision: number,
     journalPolicy: SessionJournalPolicy = "strict",
+    psDeadline = false,
   ): SessionRecord {
     const latest = readSession(this.config.dataDir, session.id);
     if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -34603,6 +34758,15 @@ export class SessionService {
     )
       return latest;
     const message = STATUS_DETECTION_ERROR_PREFIX + diagnostic;
+    if (psDeadline && (latest.status === "running" || latest.status === "spawning")) {
+      if (this.shouldRunDelivery(latest))
+        this.psDeadlineDelivery.set(latest.id, {
+          session: latest,
+          lifecycle: this.lifecycle.snapshot(latest.id),
+        });
+      this.logProbeUnresponsive(session, message, "warn");
+      return latest;
+    }
     if (latest.error?.startsWith(REPORTING_DETECTION_ERROR_PREFIX)) return latest;
     if (latest.error?.startsWith(STATUS_DETECTION_ERROR_PREFIX) && !recoverableRuntimeError(latest))
       return latest;
@@ -34616,8 +34780,12 @@ export class SessionService {
     return retained;
   }
 
-  private logProbeUnresponsive(session: SessionRecord, message: string): void {
-    const key = `${session.id}\0${message}`;
+  private logProbeUnresponsive(
+    session: SessionRecord,
+    message: string,
+    level: "error" | "warn" = "error",
+  ): void {
+    const key = `${session.id}\0${level}\0${message}`;
     const now = Date.now();
     const prior = this.probeUnresponsiveLogs.get(key);
     if (prior && now - prior.lastEmittedAt < PROBE_UNRESPONSIVE_LOG_COOLDOWN_MS) {
@@ -34626,7 +34794,7 @@ export class SessionService {
     }
     logSpurEventUncollapsed(this.config.dataDir, {
       event: "session.runtime.probe_unresponsive",
-      level: "error",
+      level,
       sessionId: session.id,
       projectId: session.project,
       message,
@@ -34671,7 +34839,8 @@ export class SessionService {
       return current ?? session;
     const diagnostic = error instanceof Error ? error.message : String(error);
     const message = processProbe ? STATUS_DETECTION_ERROR_PREFIX + diagnostic : diagnostic;
-    const runtime = await this.readRuntimeSnapshot(session).catch(() => null);
+    const psDeadline = error instanceof PsDeadlineProbeUnknownError;
+    const runtime = psDeadline ? null : await this.readRuntimeSnapshot(session).catch(() => null);
     operation?.assertActive();
     const latest = readSession(this.config.dataDir, session.id);
     if (
@@ -34687,6 +34856,29 @@ export class SessionService {
     )
       return latest ?? current;
     if (latest && isTerminalSessionStatus(latest.status)) return latest;
+    if (psDeadline && latest) {
+      const launched = withQueuedMessages(
+        {
+          ...session,
+          ...latest,
+          status: "running",
+          launchCommand: session.launchCommand,
+          updatedAt: nowIso(),
+        },
+        queuedMessages(latest),
+        true,
+      );
+      writeSession(this.config.dataDir, launched);
+      this.stateCache.delete(session.id);
+      this.restoreWarmupUntil.delete(session.id);
+      if (this.shouldRunDelivery(launched))
+        this.psDeadlineDelivery.set(launched.id, {
+          session: launched,
+          lifecycle: this.lifecycle.snapshot(launched.id),
+        });
+      this.logProbeUnresponsive(launched, message, "warn");
+      return launched;
+    }
     const retained: SessionRecord = {
       ...withQueuedMessages(
         { ...session, ...latest, launchCommand: session.launchCommand },
@@ -34737,6 +34929,7 @@ export class SessionService {
   ): Promise<SessionStateResult> {
     const probeLifecycle = this.lifecycle.snapshot(session.id);
     const probeRevision = probeLifecycle.revision;
+    const pendingDeliveryAtRead = this.psDeadlineDelivery.get(session.id);
     const ackEntry = { ...session };
     const entryTyped = structuredClone(session.queuedMessageTyped);
     const matchesAckEntry = (current: SessionRecord | null): boolean => {
@@ -34792,6 +34985,14 @@ export class SessionService {
     if (!isTerminalSessionStatus(session.status)) {
       try {
         runtime = await this.readRuntimeSnapshot(session);
+        if (
+          pendingDeliveryAtRead &&
+          !runtime.probeUnresponsive &&
+          runtime.runtimeAlive &&
+          runtime.paneUsable &&
+          runtime.processAlive
+        )
+          runtime = await this.readRuntimeSnapshot(session, { fresh: true });
       } catch (error) {
         const result = this.classificationErrorResult(
           session,
@@ -34858,16 +35059,19 @@ export class SessionService {
     let effectiveSession = session;
     let runtimeOwnerChanged = false;
     if (runtime.probeUnresponsive || workspace.diagnostic) {
+      const psDeadline = isLivePsDeadline(session, runtime);
+      const runtimeDiagnostic = psDeadline && workspace.diagnostic ? undefined : runtime.diagnostic;
       effectiveSession = this.retainDetectionError(
         session,
-        runtime.diagnostic ??
+        runtimeDiagnostic ??
           workspace.diagnostic ??
           "runtime probe (tmux or ps) timed out; runtime state unknown",
-        runtime.diagnostic !== undefined || workspace.diagnostic === undefined
+        runtimeDiagnostic !== undefined || workspace.diagnostic === undefined
           ? "runtime_probe"
           : "other",
         probeRevision,
         options?.journalPolicy,
+        psDeadline && !workspace.diagnostic,
       );
     } else if (
       session.status !== "errored" &&
@@ -35686,6 +35890,49 @@ export class SessionService {
         runtime.probeUnresponsive ? "ack-only" : "normal",
       );
 
+    const pendingDelivery = this.psDeadlineDelivery.get(effectiveSession.id);
+    if (pendingDelivery) {
+      const current = readSession(this.config.dataDir, effectiveSession.id);
+      const lifecycle = this.lifecycle.snapshot(effectiveSession.id);
+      const priorOperation = pendingDelivery.lifecycle.operation;
+      const sameOperation =
+        lifecycle.revision === pendingDelivery.lifecycle.revision ||
+        (priorOperation?.phase === "pending" &&
+          lifecycle.operation?.operationId === priorOperation.operationId &&
+          lifecycle.operation.phase !== "pending");
+      if (
+        !current ||
+        !sameOperation ||
+        !sameSessionRuntimeOwner(current, pendingDelivery.session) ||
+        current.agentLaunchId !== pendingDelivery.session.agentLaunchId ||
+        !this.shouldRunDelivery(current)
+      ) {
+        this.psDeadlineDelivery.delete(effectiveSession.id);
+      } else if (
+        pendingDelivery === pendingDeliveryAtRead &&
+        !runtime.probeUnresponsive &&
+        !workspace.diagnostic &&
+        workspace.exists &&
+        runtime.runtimeAlive &&
+        runtime.paneUsable &&
+        runtime.processAlive &&
+        lifecycle.revision === probeRevision &&
+        lifecycle.operation?.phase !== "pending" &&
+        sameSessionRuntimeOwner(current, session) &&
+        current.agentLaunchId === session.agentLaunchId &&
+        !current.serverErrorAt &&
+        !hasServerErrorRecord &&
+        serverErrorEvidence !== "error" &&
+        state !== "needs_input" &&
+        taskStatusView(current).state !== "needs_input" &&
+        !hasRetainedSessionError(current) &&
+        !submitPending(current)
+      ) {
+        this.psDeadlineDelivery.delete(effectiveSession.id);
+        this.scheduleDeliveryRunner(effectiveSession.id);
+      }
+    }
+
     // A launch hold still standing past the ceiling: nothing else will surface it.
     // Forced state is never parked as stale (shouldParkForStale parks only waiting).
     if (
@@ -35714,23 +35961,29 @@ export class SessionService {
       classifiedDetail = `State: ${state}`;
     }
 
-    if (!readSession(this.config.dataDir, session.id) || classifiedDetail === undefined) {
-      this.lastClassifiedLogStates.delete(session.id);
-    } else {
-      if (this.lastClassifiedLogStates.get(session.id) !== state) {
-        this.logEvent("session.state.classified", {
-          level: "info",
-          sessionId: session.id,
-          projectId: session.project,
-          message: classifiedDetail,
-        });
+    // A deadline observation does not add an Error classification to the journal or logs.
+    if (state !== "error" || !isPsDeadlineOnly(effectiveSession, runtime, workspace.diagnostic)) {
+      if (!readSession(this.config.dataDir, session.id) || classifiedDetail === undefined) {
+        this.lastClassifiedLogStates.delete(session.id);
+      } else {
+        if (this.lastClassifiedLogStates.get(session.id) !== state) {
+          this.logEvent("session.state.classified", {
+            level: "info",
+            sessionId: session.id,
+            projectId: session.project,
+            message: classifiedDetail,
+          });
+        }
+        this.lastClassifiedLogStates.set(session.id, state);
       }
-      this.lastClassifiedLogStates.set(session.id, state);
     }
 
+    const reportingRuntime: PsDeadlineRuntime = isLivePsDeadline(session, runtime)
+      ? { ...runtime, psDeadlineOwner: { session, revision: probeRevision } }
+      : runtime;
     return {
       session: effectiveSession,
-      runtime,
+      runtime: reportingRuntime,
       state,
       source: stateSource,
       historySourcePath,
@@ -35751,12 +36004,6 @@ export class SessionService {
     };
   }
 
-  private async enrichDashboard(
-    session: SessionRecord,
-  ): Promise<Omit<DashboardSessionView, "lifecycle"> | undefined> {
-    return (await this.assembleDashboard(session))?.view;
-  }
-
   // A full-list snapshot taken before a status change (queued behind a gate
   // slot, say) is replaced by the latest record, so the epoch captured next never
   // describes a newer status than the classified record. Other callers (sweep,
@@ -35766,13 +36013,26 @@ export class SessionService {
     return readSession(this.config.dataDir, record.id) ?? record;
   }
 
+  private async enrichDashboard(
+    session: SessionRecord,
+  ): Promise<Omit<DashboardSessionView, "lifecycle"> | undefined> {
+    const row = await this.assembleDashboard(session);
+    if (row?.psDeadline) this.psDeadlineDashboardViews.add(row.view);
+    return row?.view;
+  }
+
   private async assembleDashboard(
     session: SessionRecord,
     // Set on the one reclassification after a status move; a second move skips
     // the state publish.
     retried = false,
   ): Promise<
-    { view: Omit<DashboardSessionView, "lifecycle">; source: SessionRecord | null } | undefined
+    | {
+        view: Omit<DashboardSessionView, "lifecycle">;
+        source: SessionRecord | null;
+        psDeadline?: true;
+      }
+    | undefined
   > {
     const clearRevision = this.rateLimitClearRevisions.get(session.id) ?? 0;
     const statusEpoch = this.statusEpochs.get(session.id) ?? 0;
@@ -35844,25 +36104,29 @@ export class SessionService {
       rateLimitResetAt: _oldReset,
       ...dashboardSession
     } = session;
+    const prior = this.priorPsDeadlineView(session, classified);
     const rawState = projectDeliberateStop(
       session,
       hasRetainedSessionError(session) ? "error" : classified.state,
       classified.runtime,
       classified.workspaceDiagnostic,
     );
-    const state = projectTaskStatus(
-      session,
-      rawState,
-      this.stabilizeState(session.id, rawState),
-      classified.runtime.runtimeAlive,
-      workspacePresent,
-    );
+    const state =
+      prior?.state ??
+      projectTaskStatus(
+        session,
+        rawState,
+        this.stabilizeState(session, rawState),
+        classified.runtime.runtimeAlive,
+        workspacePresent,
+      );
     const stateSource =
-      state !== rawState && (state === "completed" || state === "needs_input")
+      prior?.source ??
+      (state !== rawState && (state === "completed" || state === "needs_input")
         ? "task_status"
-        : classified.source;
+        : classified.source);
     // Moved again during the retry: the write hook and background ticks publish.
-    if (!epochChanged)
+    if (!epochChanged && prior === undefined)
       await this.updateStateHistory(
         session,
         state,
@@ -35876,7 +36140,10 @@ export class SessionService {
     const marked = readSession(this.config.dataDir, session.id);
     if (!marked) return undefined;
     session = this.withReportingError(marked);
-    const source = reportingConsistent && isDeepStrictEqual(session, marked) ? session : null;
+    const source =
+      prior === undefined && reportingConsistent && isDeepStrictEqual(session, marked)
+        ? session
+        : null;
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
       return current ? this.assembleDashboard(current) : undefined;
@@ -35886,6 +36153,7 @@ export class SessionService {
     const nativePrompt = this.nativePromptOf(session, state, stateSource);
     return {
       source,
+      ...(prior ? { psDeadline: true } : {}),
       view: {
         ...dashboardSession,
         ...(session.authChangePing
@@ -36087,11 +36355,17 @@ export class SessionService {
           }
           const workspace = probeWorkspace(cleared.worktreePath);
           if (runtime.probeUnresponsive || workspace.diagnostic) {
+            const psDeadline = isLivePsDeadline(cleared, runtime);
             this.retainDetectionError(
               cleared,
-              runtime.diagnostic ?? workspace.diagnostic ?? "runtime state unknown",
-              "runtime_probe",
+              (psDeadline ? workspace.diagnostic : undefined) ??
+                runtime.diagnostic ??
+                workspace.diagnostic ??
+                "runtime state unknown",
+              psDeadline && workspace.diagnostic ? "other" : "runtime_probe",
               probeRevision,
+              undefined,
+              psDeadline && !workspace.diagnostic,
             );
           } else if (
             workspace.exists &&
@@ -36279,6 +36553,7 @@ export class SessionService {
     const reported = this.withReportingError(session);
     const reportingConsistent = isDeepStrictEqual(reported, session);
     session = reported;
+    const prior = this.priorPsDeadlineView(session, classified);
     classified.session = session;
     const projectedState = projectDeliberateStop(
       session,
@@ -36286,21 +36561,26 @@ export class SessionService {
       classified.runtime,
       classified.workspaceDiagnostic,
     );
-    if (projectedState !== classified.state) classified.source = "status";
-    classified.state = projectedState;
-    const state = projectTaskStatus(
-      session,
-      classified.state,
-      this.stabilizeState(session.id, classified.state),
-      classified.runtime.runtimeAlive,
-      workspacePresent,
-    );
-    const stateSource =
-      state !== classified.state && (state === "completed" || state === "needs_input")
+    if (prior === undefined) {
+      if (projectedState !== classified.state) classified.source = "status";
+      classified.state = projectedState;
+    }
+    let state =
+      prior?.state ??
+      projectTaskStatus(
+        session,
+        projectedState,
+        this.stabilizeState(session, projectedState),
+        classified.runtime.runtimeAlive,
+        workspacePresent,
+      );
+    let stateSource =
+      prior?.source ??
+      (state !== projectedState && (state === "completed" || state === "needs_input")
         ? "task_status"
-        : classified.source;
+        : classified.source);
     // Moved again during the retry: the write hook and background ticks publish.
-    if (!epochChanged)
+    if (!epochChanged && prior === undefined)
       await this.updateStateHistory(
         session,
         state,
@@ -36315,7 +36595,10 @@ export class SessionService {
     if (!marked) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
     session = this.withReportingError(marked);
     classified.session = session;
-    const source = reportingConsistent && isDeepStrictEqual(session, marked) ? session : null;
+    const source =
+      prior === undefined && reportingConsistent && isDeepStrictEqual(session, marked)
+        ? session
+        : null;
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
       if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -36328,6 +36611,35 @@ export class SessionService {
       claudeAccounts,
       sessionBatch,
     );
+    if (prior) {
+      const current = readSession(this.config.dataDir, session.id);
+      if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
+      const latestProjection = this.priorPsDeadlineView(current, classified);
+      if (
+        !sameSessionRuntimeOwner(current, session) ||
+        current.agentLaunchId !== session.agentLaunchId ||
+        current.status !== session.status ||
+        current.taskStatusRevision !== session.taskStatusRevision ||
+        !isDeepStrictEqual(latestProjection, prior)
+      ) {
+        if (!retried)
+          return this.enrichWithClassified(
+            current,
+            claudeAccounts,
+            sessionBatch,
+            stillCurrent,
+            true,
+          );
+        state =
+          hasRetainedSessionError(session) || session.serverErrorAt
+            ? "error"
+            : statusFallbackState(session);
+        stateSource = "status";
+        for (const member of requestScoped.deskGroupMembers ?? []) {
+          if (member.id === session.id) member.state = state;
+        }
+      }
+    }
     const {
       launchCommand: _launchCommand,
       prompt: _prompt,
