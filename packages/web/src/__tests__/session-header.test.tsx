@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getActivityConfig } from "@/components/ActivityDot";
 import { SessionHeader } from "@/components/SessionHeader";
 import { WakeControls } from "@/components/WakeControls";
-import { PHONE_QUERY } from "@/hooks/useMediaQuery";
+import { SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { formatClockTime } from "@/lib/format";
 import { toDashboardSession, type SpurSessionView } from "@/lib/types";
 
@@ -34,11 +34,11 @@ function sessionFixture(overrides: Partial<SpurSessionView> = {}) {
   });
 }
 
-function renderHeader(
+function header(
   session = sessionFixture(),
   actions: Partial<React.ComponentProps<typeof SessionHeader>> = {},
 ) {
-  return render(
+  return (
     <SessionHeader
       activity="working"
       busyAction={null}
@@ -62,8 +62,23 @@ function renderHeader(
       title={longTitle}
       wake={null}
       {...actions}
-    />,
+    />
   );
+}
+
+function renderHeader(
+  session = sessionFixture(),
+  actions: Partial<React.ComponentProps<typeof SessionHeader>> = {},
+) {
+  return render(header(session, actions));
+}
+
+function matchPhone() {
+  const matchMedia = window.matchMedia.bind(window);
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    ...matchMedia(query),
+    matches: query === SESSION_PHONE_QUERY,
+  }));
 }
 
 afterEach(() => {
@@ -73,11 +88,7 @@ afterEach(() => {
 
 describe("session header", () => {
   it("measures the clamped phone label inside the full-height rename button", () => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === PHONE_QUERY,
-    }));
+    matchPhone();
     renderHeader();
     const rename = screen.getByRole("button", { name: `Rename: ${longTitle}` });
     const label = within(rename).getByText(longTitle);
@@ -87,22 +98,76 @@ describe("session header", () => {
     expect(screen.getByRole("tooltip")).toHaveTextContent(longTitle);
   });
 
-  it.each([true, false])("exposes a phone terminal only when eligible=%s", (eligible) => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === PHONE_QUERY,
-    }));
-    const onTerminal = vi.fn();
-    renderHeader(sessionFixture(), { terminalEligible: eligible, onTerminal });
-    const button = screen.queryByRole("button", { name: "Terminal" });
-    if (!eligible) {
-      expect(button).toBeNull();
-      return;
-    }
-    fireEvent.click(button!);
-    expect(onTerminal).toHaveBeenCalledOnce();
-    expect(button?.closest("header")).toBeInTheDocument();
+  it("keeps phone task actions separate from the active agent actions", () => {
+    matchPhone();
+    const onAddAgent = vi.fn();
+    const onCloseTask = vi.fn(async () => true);
+    const onComplete = vi.fn(asyncNoop);
+    renderHeader(undefined, { onAddAgent, onCloseTask, onComplete, terminalEligible: true });
+    expect(screen.queryByRole("button", { name: "Terminal" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Desk" })).not.toBeInTheDocument();
+    const agents = screen.getByRole("navigation", { name: "Agents" });
+    const taskActions = screen.getByRole("button", { name: "Task actions" });
+    fireEvent.click(taskActions);
+    const taskMenu = screen.getByRole("menu", { name: "Task actions" });
+    expect(within(taskMenu).queryByText("Logs")).not.toBeInTheDocument();
+    fireEvent.click(within(taskMenu).getByRole("menuitem", { name: "Add agent" }));
+    expect(onAddAgent).toHaveBeenCalledOnce();
+    fireEvent.click(taskActions);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close task" }));
+    expect(onCloseTask).toHaveBeenCalledOnce();
+    expect(onComplete).not.toHaveBeenCalled();
+    fireEvent.click(within(agents).getByRole("button", { name: "Agent actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Close task" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Logs" })).toBeInTheDocument();
+  });
+
+  it("reveals the selected phone tab on entry without overriding manual scroll on poll", () => {
+    matchPhone();
+    const members: NonNullable<SpurSessionView["deskGroupMembers"]> = [
+      { id: "demo-b2", agent: "cursor", status: "running", state: "error", runtimeAlive: true },
+      { id: "demo-c3", agent: "codex", status: "running", state: "waiting", runtimeAlive: true },
+      {
+        id: "demo-d4",
+        agent: "opencode",
+        status: "completed",
+        state: "stopped",
+        runtimeAlive: false,
+      },
+      { id: "demo-e5", agent: "opencode", status: "killed", state: "killed", runtimeAlive: false },
+      { id: "demo-a1", agent: "claude", status: "running", state: "working", runtimeAlive: true },
+    ];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const rect = (left: number, right: number) =>
+        ({
+          left,
+          right,
+          width: right - left,
+          height: 32,
+          top: 0,
+          bottom: 32,
+          x: left,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      return this.getAttribute("aria-current") === "page" ? rect(250, 350) : rect(0, 300);
+    });
+    const { rerender } = renderHeader(sessionFixture({ deskGroupMembers: members }));
+    const agents = screen.getByRole("navigation", { name: "Agents" });
+    expect(agents.scrollLeft).toBe(50);
+    expect(within(agents).getAllByRole("link")).toHaveLength(2);
+    agents.scrollLeft = 12;
+    rerender(
+      header(sessionFixture({ deskGroupMembers: members.map((member) => ({ ...member })) })),
+    );
+    expect(agents.scrollLeft).toBe(12);
+    fireEvent.click(screen.getByRole("button", { name: "Task actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Show closed · 1" }));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(within(agents).getByRole("link", { name: /demo-d4/ })).toBeInTheDocument();
+    expect(within(agents).queryByRole("link", { name: /demo-e5/ })).not.toBeInTheDocument();
   });
 
   it.each([
@@ -314,6 +379,7 @@ describe("session header", () => {
     renderHeader(session, {
       wake: (
         <WakeControls
+          inputFieldEdges
           session={session}
           onRefresh={asyncNoop}
           onSessionUpdated={noop}
@@ -393,16 +459,16 @@ describe("session header", () => {
       const matchMedia = window.matchMedia.bind(window);
       vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
         ...matchMedia(query),
-        matches: phone && query === PHONE_QUERY,
+        matches: phone && query === SESSION_PHONE_QUERY,
       }));
       const onComplete = vi.fn(asyncNoop);
       renderHeader(sessionFixture({ state }), { activity: state, onComplete });
-      const inStrip = !phone && state === "completed";
+      const inStrip = state === "completed";
       const trigger = screen.getByRole("button", {
-        name: phone ? "More session actions" : "Agent actions",
+        name: "Agent actions",
       });
       if (!inStrip) fireEvent.click(trigger);
-      const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: "Close Session" });
+      const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: /close session/i });
       expect(close).toBeEnabled();
       await act(async () => {
         fireEvent.click(close);
@@ -410,7 +476,7 @@ describe("session header", () => {
       expect(onComplete).toHaveBeenCalledOnce();
       if (inStrip) {
         fireEvent.click(trigger);
-        expect(screen.queryByRole("menuitem", { name: "Close Session" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("menuitem", { name: /close session/i })).not.toBeInTheDocument();
       } else {
         expect(screen.queryByRole("menu")).not.toBeInTheDocument();
       }

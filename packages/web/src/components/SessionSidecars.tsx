@@ -114,8 +114,8 @@ export function SessionSidecarRows({
   );
 }
 
-export function SessionSidecarShortcuts(props: SidecarProps) {
-  const { session } = props;
+export function SessionSidecarShortcuts(props: SidecarProps & { phone?: boolean }) {
+  const { session, phone } = props;
   const [open, setOpen] = useState(false);
   const { containerRef, buttonRef, menuRef, menuStyle } = useAnchoredMenu({
     open,
@@ -137,13 +137,13 @@ export function SessionSidecarShortcuts(props: SidecarProps) {
           <a
             key={sc.name}
             aria-label={`Open sidecar ${sc.name}`}
-            className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} text-[var(--color-accent)]`}
+            className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} ${phone ? styles.phoneSidecar : ""} text-[var(--color-accent)]`}
             href={sc.url!}
             target="_blank"
             rel="noreferrer"
           >
             <ArtifactOpenExternalIcon />
-            <span className="max-[50rem]:hidden">{sc.name}</span>
+            <span className={phone ? "sr-only" : "max-[50rem]:hidden"}>{sc.name}</span>
           </a>
         ))}
       </>
@@ -171,13 +171,15 @@ export function SessionSidecarShortcuts(props: SidecarProps) {
         aria-label={`Sidecars · ${session.sidecars.length}`}
         aria-expanded={open}
         aria-haspopup="dialog"
-        className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl}`}
+        className={`${SECONDARY_BUTTON_CLASS} ${styles.stripControl} ${phone ? styles.phoneSidecar : ""}`}
         onClick={() => setOpen((current) => !current)}
         ref={buttonRef}
         type="button"
       >
         <TerminalIcon />
-        <span className="max-sm:hidden">Sidecars · {session.sidecars.length}</span>
+        <span className={phone ? "sr-only" : "max-sm:hidden"}>
+          Sidecars · {session.sidecars.length}
+        </span>
       </button>
       {open ? (
         <div

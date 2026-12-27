@@ -12,8 +12,6 @@ import {
   type ReactNode,
 } from "react";
 import { ActivityDot, getActivityConfig } from "@/components/ActivityDot";
-import { ChatIcon } from "@/components/icons/ChatIcon";
-import { formatWaiting, requestPrompt } from "@/components/NeedsInputDialog";
 import { requestAnswers } from "@/lib/request-answers";
 import {
   SESSION_MENU_ITEM_CLASS,
@@ -27,7 +25,7 @@ import {
 } from "@/components/icons/SessionHeaderIcons";
 import { FOCUS_RING_CLASS, ICON_BUTTON_CLASS } from "@/design/classes";
 import { toneBg, toneBorder, toneColor } from "@/design/tone";
-import { useMediaQuery, PHONE_QUERY } from "@/hooks/useMediaQuery";
+import { useMediaQuery, SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/cn";
 import { truncateMiddle } from "@/lib/format";
 import { readResponsePayload } from "@/lib/json-payload";
@@ -76,12 +74,14 @@ function DeskTab({
   selected,
   hidden,
   actions,
+  phone,
 }: {
   member: SessionDeskMember;
   projectId?: string;
   selected: boolean;
   hidden: boolean;
   actions?: ReactNode;
+  phone: boolean;
 }) {
   const previewId = useId();
   const linkRef = useRef<HTMLAnchorElement>(null);
@@ -128,7 +128,7 @@ function DeskTab({
   }, [full]);
 
   function openPreview() {
-    if (selected || hidden || keyboardDismissed.current) return;
+    if (phone || selected || hidden || keyboardDismissed.current) return;
     const left = linkRef.current?.getBoundingClientRect().left ?? 0;
     const width = Math.min(288, window.innerWidth - 16);
     setPreviewLeft(Math.min(0, window.innerWidth - width - left - 8));
@@ -148,7 +148,7 @@ function DeskTab({
     <>
       {!selected ? <ActivityDot activity={closed ? "closed" : state} dotOnly size={8} /> : null}
       <DeskAgentMark agent={agent} />
-      {truncateMiddle(id, 18)}
+      {phone && id.length > 12 ? `${id.slice(0, 7)}…${id.slice(-4)}` : truncateMiddle(id, 18)}
     </>
   );
 
@@ -259,6 +259,7 @@ export function SessionDesk({
   session,
   agentMenu,
   stripControls,
+  phoneHeading,
 }: {
   activity: string | null;
   busy: boolean;
@@ -267,11 +268,16 @@ export function SessionDesk({
   session: DashboardSession;
   agentMenu?: ReactNode;
   stripControls?: ReactNode;
+  phoneHeading: (controls: {
+    closedCount: number;
+    showClosed: boolean;
+    onToggleClosed: () => void;
+  }) => ReactNode;
 }) {
   const [showClosed, setShowClosed] = useState(false);
   const [visibleIds, setVisibleIds] = useState<Set<string> | null>(null);
   const navRef = useRef<HTMLElement>(null);
-  const phone = useMediaQuery(PHONE_QUERY);
+  const phone = useMediaQuery(SESSION_PHONE_QUERY);
   const members = useMemo(() => {
     const current: SessionDeskMember = {
       id: session.id,
@@ -304,6 +310,25 @@ export function SessionDesk({
         : members.filter((member) => member.id === session.id || member.status !== "completed"),
     [members, session.id, showClosed],
   );
+
+  useLayoutEffect(() => {
+    const nav = navRef.current;
+    if (!nav || !phone) return undefined;
+    const revealSelected = () => {
+      const selected = nav.querySelector<HTMLElement>('[aria-current="page"]');
+      if (selected) {
+        const viewport = nav.getBoundingClientRect();
+        const tab = selected.getBoundingClientRect();
+        if (tab.left < viewport.left) nav.scrollLeft -= viewport.left - tab.left;
+        else if (tab.right > viewport.right) nav.scrollLeft += tab.right - viewport.right;
+      }
+    };
+    revealSelected();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(revealSelected);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [phone, session.id]);
 
   useLayoutEffect(() => {
     const nav = navRef.current;
@@ -347,33 +372,30 @@ export function SessionDesk({
     return () => observer.disconnect();
   }, [phone, session.id, tabs]);
 
-  const overflow = phone ? tabs : tabs.filter((member) => visibleIds && !visibleIds.has(member.id));
+  const overflow = tabs.filter((member) => visibleIds && !visibleIds.has(member.id));
+  const onToggleClosed = () => setShowClosed((value) => !value);
   const request =
     phone && !requestAnswers.consumed(session)
       ? requestAnswers.authoritativeRequest(session)
       : undefined;
-  const config = getActivityConfig(request ? "waiting" : activity);
+  const config = getActivityConfig(request ? "needs_input" : activity);
   const style = {
     "--desk-tone": toneColor(config.tone),
     "--desk-tint": toneBg(config.tone),
     "--desk-edge": toneBorder(config.tone),
   } as CSSProperties;
 
-  function deskMenu(mobile: boolean) {
+  function deskMenu() {
     return (
       <SessionHeaderMenu
-        className={mobile ? "relative ml-auto sm:hidden" : "relative shrink-0"}
-        label={mobile ? `Desk · ${members.length}` : "Desk actions"}
-        trigger={mobile ? `Desk · ${members.length}` : <DeskMoreIcon />}
+        className="relative shrink-0"
+        label="Desk actions"
+        trigger={<DeskMoreIcon />}
         triggerClassName={cn(
           ICON_BUTTON_CLASS,
-          mobile
-            ? styles.phoneDesk
-            : cn(
-                styles.desktopMenuTarget,
-                styles.deskMoreTarget,
-                "ml-1 size-5 text-[var(--color-text-primary)]",
-              ),
+          styles.desktopMenuTarget,
+          styles.deskMoreTarget,
+          "ml-1 size-5 text-[var(--color-text-primary)]",
           "aria-expanded:border-[var(--color-accent)] aria-expanded:text-[var(--color-accent)]",
         )}
       >
@@ -381,11 +403,9 @@ export function SessionDesk({
           <>
             {overflow.length ? (
               <>
-                {!mobile ? (
-                  <div className="px-2 py-1 text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
-                    More agents · {overflow.length}
-                  </div>
-                ) : null}
+                <div className="px-2 py-1 text-label uppercase tracking-meta text-[var(--color-text-tertiary)]">
+                  More agents · {overflow.length}
+                </div>
                 {overflow.map((member) => (
                   <Link
                     aria-current={member.id === session.id ? "page" : undefined}
@@ -418,11 +438,11 @@ export function SessionDesk({
               icon={<AddDeskAgentIcon />}
               onClick={() => {
                 close();
-                onAdd(mobile ? undefined : restoreFocus);
+                onAdd(restoreFocus);
               }}
               title={deskAgentTitle(session)}
             >
-              {mobile ? "Add agent" : "Spawn agent"}
+              Spawn agent
             </SessionHeaderMenuItem>
             {completedNeighbours > 0 ? (
               <SessionHeaderMenuItem
@@ -431,7 +451,7 @@ export function SessionDesk({
                     <path d="M3 12a9 9 0 1 1 3 6.7M3 5v7h7m2-5v5l3 2" />
                   </SessionHeaderIcon>
                 }
-                onClick={() => setShowClosed((value) => !value)}
+                onClick={onToggleClosed}
               >
                 {showClosed ? "Hide closed" : `Show closed · ${completedNeighbours}`}
               </SessionHeaderMenuItem>
@@ -444,43 +464,46 @@ export function SessionDesk({
 
   return (
     <div style={style}>
-      <nav className={styles.desk} aria-label="Desk" ref={navRef}>
+      {phone
+        ? phoneHeading({ closedCount: completedNeighbours, showClosed, onToggleClosed })
+        : null}
+      <nav className={styles.desk} aria-label={phone ? "Agents" : "Desk"} ref={navRef}>
         {tabs.map((member) => (
           <DeskTab
-            hidden={visibleIds !== null && !visibleIds.has(member.id) && member.id !== session.id}
+            hidden={
+              !phone &&
+              visibleIds !== null &&
+              !visibleIds.has(member.id) &&
+              member.id !== session.id
+            }
             key={member.id}
             member={member}
             projectId={projectId}
             selected={member.id === session.id}
             actions={member.id === session.id ? agentMenu : null}
+            phone={phone}
           />
         ))}
-        <div className="shrink-0 self-center" data-desk-menu>
-          {deskMenu(false)}
-        </div>
+        {!phone ? (
+          <div className="shrink-0 self-center" data-desk-menu>
+            {deskMenu()}
+          </div>
+        ) : null}
       </nav>
       <div className={styles.strip} data-session-strip>
-        {request ? (
-          <ChatIcon className="size-3.5" />
-        ) : (
+        {!phone ? (
           <span className="size-1.5 shrink-0 rounded-dot bg-current" aria-hidden="true" />
-        )}
+        ) : null}
         <span className="flex items-center gap-3" role="status">
-          {request ? "Your turn" : config.label}
-          {request && request.kind !== "menu" ? (
-            <span className="text-meta font-normal normal-case tracking-normal text-[var(--color-text-secondary)]">
-              {formatWaiting(request.askedAt)}
-            </span>
-          ) : null}
+          {config.label}
           {!session.runtimeAlive && !isTerminalSession(session) ? (
             <span className="text-[var(--color-status-error)]">offline</span>
           ) : null}
         </span>
         <div className={styles.stripActions}>{stripControls}</div>
-        {deskMenu(true)}
-        {request ? (
+        {phone && session.error ? (
           <span className="line-clamp-2 basis-full text-body font-normal normal-case tracking-normal text-[var(--color-text-primary)] [overflow-wrap:anywhere]">
-            {requestPrompt(request)}
+            {session.error}
           </span>
         ) : null}
       </div>

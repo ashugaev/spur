@@ -10,6 +10,8 @@ export interface TagChange {
 
 export interface TagsContextValue {
   catalog: SpurTagDefinition[];
+  catalogStatus?: "pending" | "error" | "success";
+  reloadCatalog?: () => void;
   applyTags: (sessionId: string, change: TagChange) => Promise<void>;
 }
 

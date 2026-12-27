@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TagEditor } from "@/components/TagEditor.js";
 import { TagsContext, type TagsContextValue } from "@/components/TagsContext.js";
@@ -11,9 +11,13 @@ const catalog = [
   { name: "docs", description: "Documentation only", color: "hsl(120 62% 64%)" },
 ];
 
-function renderEditor(tags: string[], variant: "dots" | "header") {
+function renderEditor(
+  tags: string[],
+  variant: "dots" | "header" | "sheet",
+  catalogState: Pick<TagsContextValue, "catalogStatus" | "reloadCatalog"> = {},
+) {
   const session = { id: "api-a1", tags } as unknown as DashboardSession;
-  const value: TagsContextValue = { catalog, applyTags };
+  const value: TagsContextValue = { catalog, applyTags, ...catalogState };
   return render(
     <TagsContext.Provider value={value}>
       <TagEditor session={session} variant={variant} />
@@ -87,6 +91,70 @@ describe("TagEditor dots variant", () => {
     const cluster = container.querySelector("div.relative");
     expect(cluster?.className).toContain("hidden");
     expect(cluster?.className).toContain("sm:inline-flex");
+  });
+});
+
+describe("TagEditor phone sheet", () => {
+  beforeEach(() => {
+    applyTags.mockReset();
+    applyTags.mockResolvedValue(undefined);
+  });
+
+  it("keeps assigned tags first and finds descriptions with keyboard activation", () => {
+    renderEditor(["retired", "docs"], "sheet");
+    fireEvent.click(screen.getByRole("button", { name: "Tags · 2" }));
+    const dialog = screen.getByRole("dialog", { name: "Tags" });
+    const fields = within(dialog).getAllByRole("checkbox");
+    expect(fields[0]).toHaveAccessibleName("retired");
+    expect(fields[0]).toBeChecked();
+    expect(fields[1]).toHaveAccessibleName("docs");
+    expect(fields[2]).toHaveAccessibleName("bug");
+    const filter = within(dialog).getByRole("searchbox", { name: "Filter tags" });
+    fireEvent.change(filter, { target: { value: "defect" } });
+    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(1);
+    fireEvent.keyDown(filter, { key: "ArrowDown" });
+    const option = within(dialog).getByRole("checkbox", { name: "bug" });
+    expect(option).toHaveFocus();
+    fireEvent.keyDown(option, { key: "Enter" });
+    expect(applyTags).toHaveBeenCalledWith("api-a1", { add: ["bug"] });
+  });
+
+  it("permits orphan removal during a catalog error and blocks duplicate changes", async () => {
+    const reloadCatalog = vi.fn();
+    const response = Promise.withResolvers<void>();
+    applyTags.mockReturnValueOnce(response.promise);
+    renderEditor(["retired"], "sheet", { catalogStatus: "error", reloadCatalog });
+    fireEvent.click(screen.getByRole("button", { name: "Tags · 1" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load tags.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(reloadCatalog).toHaveBeenCalledOnce();
+    const option = screen.getByRole("checkbox", { name: "retired" });
+    fireEvent.click(option);
+    fireEvent.click(option);
+    expect(applyTags).toHaveBeenCalledExactlyOnceWith("api-a1", { remove: ["retired"] });
+    expect(option).toBeDisabled();
+    await act(async () => response.resolve());
+    expect(option).not.toBeDisabled();
+  });
+
+  it("distinguishes loading the catalog from an empty result", () => {
+    renderEditor([], "sheet", { catalogStatus: "pending" });
+    fireEvent.click(screen.getByRole("button", { name: "Tags · 0" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Loading tags");
+    expect(screen.queryByText("No tags")).not.toBeInTheDocument();
+  });
+
+  it("removes the last selected tag with Backspace only when the filter is empty", () => {
+    renderEditor(["bug", "docs"], "sheet");
+    fireEvent.click(screen.getByRole("button", { name: "Tags · 2" }));
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+    const filter = screen.getByRole("searchbox", { name: "Filter tags" });
+    fireEvent.change(filter, { target: { value: "doc" } });
+    fireEvent.keyDown(filter, { key: "Backspace" });
+    expect(applyTags).not.toHaveBeenCalled();
+    fireEvent.change(filter, { target: { value: "" } });
+    fireEvent.keyDown(filter, { key: "Backspace" });
+    expect(applyTags).toHaveBeenCalledExactlyOnceWith("api-a1", { remove: ["docs"] });
   });
 });
 

@@ -28,12 +28,15 @@ import {
 } from "@/lib/link-icons";
 import type { SpurSessionLink } from "@/lib/types";
 import { isCiFailingWhileRunning, prStatusIndicator } from "@/lib/pr-status-shape";
+import { FOCUS_RING_CLASS } from "@/design/classes";
+import styles from "./SessionHeader.module.css";
 
 interface SessionLinkBadgeProps {
   link: SpurSessionLink;
   prInfo?: PrInfo;
   /** Render only the status inside an existing button. */
   displayOnly?: boolean;
+  phone?: boolean;
 }
 
 function hoverClassForLink(link: SpurSessionLink): string {
@@ -74,6 +77,7 @@ export function SessionLinkBadge({
   link,
   prInfo: providedPrInfo,
   displayOnly,
+  phone,
 }: SessionLinkBadgeProps) {
   const Badge = displayOnly ? "span" : "a";
   const isPr = isReviewLinkLabel(link.label);
@@ -96,6 +100,7 @@ export function SessionLinkBadge({
   const classes = [
     "inline-flex items-center gap-1 border border-[var(--color-border-default)] px-2 py-0.5 text-[var(--color-text-secondary)] hover:no-underline",
     hoverClassForLink(link),
+    phone ? `${styles.phoneBadge} ${FOCUS_RING_CLASS}` : "",
   ].join(" ");
 
   return (

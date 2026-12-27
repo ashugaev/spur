@@ -98,6 +98,7 @@ export type SpawnModalMode =
     }
   | {
       kind: "desk";
+      phone?: boolean;
       model: ModelFieldControl;
       branch: FieldControl<string>;
       planMode: ToggleControl;
@@ -337,11 +338,11 @@ function ModeFields({
           <ModelReasoningField
             submitting={submitting}
             agent={agent}
-            ariaLabel="Desk spawn model"
+            ariaLabel={mode.phone ? "Agent model" : "Desk spawn model"}
             carry={mode.model.carry}
             onChange={mode.model.onChange}
             onValidityChange={mode.model.onResolvedChange}
-            reasoningLabel="Desk spawn reasoning"
+            reasoningLabel={mode.phone ? "Agent reasoning" : "Desk spawn reasoning"}
             reasoningIntent={mode.model.reasoningIntent}
             onReasoningChange={mode.model.onReasoningChange}
             projectReasoningEffort={mode.model.spawnDefaults.reasoningEffort}
@@ -404,6 +405,7 @@ export function SpawnModal({
 }: SpawnModalProps) {
   const noteSlot = mode.kind === "respawn" ? mode.noteSlot : undefined;
   const artifactSlot = mode.kind === "respawn" ? mode.artifactSlot : undefined;
+  const phone = mode.kind === "desk" && mode.phone;
 
   return (
     <div
@@ -416,7 +418,7 @@ export function SpawnModal({
       }}
     >
       <div
-        className="flex h-[100dvh] max-h-[100dvh] w-screen flex-col overflow-hidden bg-[var(--color-bg-base)] pb-[max(1rem,var(--safe-bottom))] pl-[max(1rem,var(--safe-left))] pr-[max(1rem,var(--safe-right))] pt-[max(1rem,var(--safe-top))] shadow-modal sm:h-[calc(100dvh-2rem)] sm:max-h-[44rem] sm:w-full sm:max-w-lg sm:border sm:border-[var(--color-border-default)] sm:p-5"
+        className={`flex h-[100dvh] max-h-[100dvh] w-screen flex-col overflow-hidden bg-[var(--color-bg-base)] pb-[max(1rem,var(--safe-bottom))] pl-[max(1rem,var(--safe-left))] pr-[max(1rem,var(--safe-right))] pt-[max(1rem,var(--safe-top))] shadow-modal ${phone ? "" : "sm:h-[calc(100dvh-2rem)] sm:max-h-[44rem] sm:w-full sm:max-w-lg sm:border sm:border-[var(--color-border-default)] sm:p-5"}`}
         onKeyDown={(event) => {
           if (isVoiceToggleHotkey(event)) {
             event.preventDefault();

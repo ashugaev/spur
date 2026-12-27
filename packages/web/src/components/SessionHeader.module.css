@@ -181,22 +181,6 @@
   text-transform: uppercase;
 }
 
-.phoneDesk {
-  position: relative;
-  min-height: 44px;
-  border-color: var(--desk-edge);
-  padding-inline: 8px;
-  color: var(--color-text-primary);
-  letter-spacing: var(--tracking-label);
-  text-transform: uppercase;
-}
-
-.phoneDesk::before {
-  position: absolute;
-  inset: 0;
-  content: "";
-}
-
 .stripAction:enabled {
   border-color: var(--color-text-secondary);
   background: var(--color-bg-base);
@@ -365,7 +349,7 @@
   text-transform: none;
 }
 
-@media (width >= 40rem) {
+@media (width >= 744px) {
   /* Keep the workspace centered, but let the status strip paint edge to edge. */
   .sessionPage {
     --session-inset: 1.25rem;
@@ -415,7 +399,7 @@
   }
 }
 
-@media (pointer: coarse) and (width >= 40rem) {
+@media (pointer: coarse) and (width >= 744px) {
   .deskMoreTarget {
     margin-inline-start: 8px;
   }
@@ -481,20 +465,18 @@
   }
 }
 
-@media (width < 40rem) {
+@media (width < 744px) {
   .sessionPage {
     min-height: 0;
     height: min(100dvh, var(--session-height, 100dvh));
     overflow-y: auto;
-    /* The session has no phone footer. Offset the body reservation. */
-    margin-bottom: -1.5rem;
     padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   }
 
   .row {
     height: 52px;
     gap: 4px;
-    padding-inline: 8px;
+    padding-inline: 12px;
     border: 0;
   }
 
@@ -504,20 +486,22 @@
   }
 
   .crumb .back {
-    width: 44px;
-    height: 44px;
-    margin: 0;
+    margin-inline-end: 8px;
     color: var(--color-text-secondary);
   }
 
-  .row > button,
-  .crumb .back,
-  .actionMenu > button:not([aria-expanded="true"]) {
-    border-color: transparent;
+  .phoneHeaderTarget {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    color: var(--color-text-secondary);
   }
 
-  .back::after {
-    inset: 0;
+  .crumb .back::after,
+  .phoneHeaderTarget::after {
+    position: absolute;
+    inset: -6px;
+    content: "";
   }
 
   .back svg,
@@ -542,29 +526,138 @@
     pointer-events: none;
   }
 
-  .tags,
-  .desk,
-  .stripActions,
-  .wakeTime,
-  .service,
-  .access {
-    display: none;
+  .phoneTaskContext {
+    display: flex;
+    height: 44px;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    padding-inline: 12px;
+    scrollbar-width: none;
+  }
+
+  .phoneTaskContext > * {
+    flex: none;
+  }
+
+  .phoneBadge {
+    position: relative;
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    border-color: transparent;
+  }
+
+  .phoneBadge::before {
+    position: absolute;
+    inset: 10px 0;
+    border: 1px solid var(--color-border-default);
+    content: "";
+    pointer-events: none;
+  }
+
+  .tagTrigger {
+    position: relative;
+    display: inline-flex;
+    min-height: 44px;
+    align-items: center;
+    gap: 4px;
+    padding-inline: 8px;
+    color: var(--color-text-primary);
+    font-size: var(--text-label);
+  }
+
+  .tagTrigger::before {
+    position: absolute;
+    inset: 10px 0;
+    border: 1px solid var(--color-border-default);
+    content: "";
+    pointer-events: none;
+  }
+
+  .tagTrigger:hover {
+    background: var(--color-hover-overlay);
+  }
+
+  .tagTrigger:disabled {
+    opacity: 0.5;
+  }
+
+  .desk {
+    height: 44px;
+    align-items: flex-end;
+    gap: 2px;
+    overflow-x: auto;
+    margin-bottom: -1px;
+    padding: 0 6px;
+    scrollbar-width: none;
+  }
+
+  .deskTab {
+    position: relative;
+    height: 32px;
+    max-width: min(100%, 15rem);
+    gap: 4px;
+    padding-inline: 6px;
+  }
+
+  .deskTab:not(.selectedDeskTab)::after,
+  .phoneAgentTarget::after {
+    position: absolute;
+    inset: -12px 0 0;
+    content: "";
+  }
+
+  .selectedDeskTab {
+    margin-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .phoneAgentTarget {
+    position: relative;
+    width: 44px;
+    height: 32px;
   }
 
   .strip {
-    min-height: 44px;
+    min-height: 48px;
     flex-wrap: wrap;
-    gap: 6px 10px;
-    padding: 10px 12px;
+    gap: 4px 8px;
+    padding: 1px 12px;
   }
 
-  .phoneDesk {
-    min-height: 20px;
-    margin-block: -2px;
+  .stripActions {
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 4px;
   }
 
-  .phoneDesk::before {
-    inset-block: -12px;
+  .stripControl {
+    min-height: 44px;
+  }
+
+  .stripButtonInk {
+    display: inline-flex;
+    min-height: 24px;
+    align-items: center;
+    padding-block: 0;
+  }
+
+  .phoneSidecar {
+    min-width: 44px;
+    border-color: transparent;
+  }
+
+  .phoneSidecar::before {
+    position: absolute;
+    inset: 8px;
+    border: 1px solid var(--color-border-default);
+    content: "";
+    pointer-events: none;
+  }
+
+  .menu :is(a, button)[role="menuitem"] {
+    min-height: 44px;
   }
 
   .workspace[data-session-workspace] {
@@ -606,42 +699,11 @@
   .composer > :last-child {
     flex-shrink: 0;
   }
+}
 
-  .contextTabs {
-    display: grid;
-    min-width: 0;
-    flex: 1;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  .contextTabs [role="tab"] {
-    min-height: 44px;
-    margin-bottom: 0;
-    padding-inline: 0;
-    border: 0;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--color-text-secondary);
-    font-size: var(--text-label);
-    letter-spacing: var(--tracking-label);
-  }
-
-  .contextTabs [role="tab"][aria-selected="true"] {
-    border-bottom-color: currentColor;
-    color: var(--color-text-primary);
-  }
-
-  .contextPanel :is(button, a, summary) {
-    min-width: 44px;
-    min-height: 44px;
-  }
-
-  .contextPanel a {
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .contextPanel [role="tablist"] {
-    flex-wrap: wrap;
+@media (width < 40rem) {
+  .sessionPage {
+    /* Offset the body reservation for the global phone footer. */
+    margin-bottom: -1.5rem;
   }
 }

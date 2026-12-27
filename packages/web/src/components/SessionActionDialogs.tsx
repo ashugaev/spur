@@ -12,6 +12,7 @@ import { SpawnModal } from "@/components/SpawnModal";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
 import { useInputHistory } from "@/hooks/useInputHistory";
+import { useMediaQuery, SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import {
   fileAttachmentsFromFiles,
@@ -105,6 +106,9 @@ export function useSessionActionDialogs({
   deskTitle = "Desk agent",
   deskErrorDismissInk,
 }: SessionActionDialogsOptions) {
+  const phone = useMediaQuery(SESSION_PHONE_QUERY);
+  const phoneSpawn = phone && deskTitle === "Spawn agent";
+  const spawnFailure = phoneSpawn ? "Failed to spawn agent" : "Failed to spawn desk agent";
   // Snapshot from open time; the live row wins while the page still lists it,
   // unless the snapshot is a pinned full read.
   const [target, setTargetState] = useState<DashboardSession | null>(null);
@@ -511,7 +515,7 @@ export function useSessionActionDialogs({
       });
       if (!response.ok) {
         const failure = await readResponsePayload(response);
-        const message = responseErrorMessage(failure, "Failed to spawn desk agent");
+        const message = responseErrorMessage(failure, spawnFailure);
         // A cooldown refusal stays in the modal with Create anyway; other errors toast.
         if (isQuotaBlockedPayload(failure) && failure.code === "account_cooldown") {
           setDeskSpawnQuotaError(message);
@@ -528,7 +532,7 @@ export function useSessionActionDialogs({
     } catch (deskError) {
       // A later non-cooldown failure must not keep offering Create anyway.
       setDeskSpawnQuotaError(null);
-      showErrorToast(errorMessage(deskError, "Failed to spawn desk agent"));
+      showErrorToast(errorMessage(deskError, spawnFailure));
     } finally {
       deskSpawningRef.current = false;
       setDeskSpawning(false);
@@ -815,13 +819,14 @@ export function useSessionActionDialogs({
       {deskSpawnOpen ? (
         <SpawnModal
           agent={deskSpawnAgent}
-          agentAriaLabel="Desk spawn agent"
+          agentAriaLabel={phoneSpawn ? "Agent" : "Desk spawn agent"}
           attachments={deskSpawnAttachments}
           canClose={!deskSpawning}
-          clearLabel="Clear desk agent prompt"
+          clearLabel={phoneSpawn ? "Clear agent prompt" : "Clear desk agent prompt"}
           history={{ entries: deskSpawnHistory.entries, onSelect: setDeskSpawnPrompt }}
           mode={{
             kind: "desk",
+            phone: phoneSpawn,
             model: {
               value: deskSpawnModel,
               reasoningIntent: deskSpawnReasoningIntent,
@@ -870,12 +875,12 @@ export function useSessionActionDialogs({
           }
           onSubmit={() => void handleDeskSpawn()}
           prompt={deskSpawnPrompt}
-          promptAriaLabel="Desk agent prompt"
+          promptAriaLabel={phoneSpawn ? "Agent prompt" : "Desk agent prompt"}
           promptPlaceholder="First message"
           promptRef={deskSpawnPromptRef}
           showCancel
           slashEndpoint={`/api/projects/${encodeURIComponent(session.projectId)}/slash-commands?agent=${encodeURIComponent(deskSpawnAgent)}`}
-          submitBusyAriaLabel="Spawning desk agent"
+          submitBusyAriaLabel={phoneSpawn ? "Spawning agent" : "Spawning desk agent"}
           submitDisabled={deskSpawning || !deskSpawnModelResolved}
           submitLabel="Spawn"
           submitting={deskSpawning}
