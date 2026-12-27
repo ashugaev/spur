@@ -233,6 +233,16 @@ describe("closeout archive", () => {
     ]);
     expect(existsSync(join(sessionDir, "closeout", "1", "manifest.json"))).toBe(true);
     expect(readCloseoutManifest(join(sessionDir, "closeout"), "s1")?.error).toBe(manifest.error);
+
+    put(join(work, "vendor", "node_modules", "selected.md"), "v");
+    const mixed = write({
+      include: ["work:**/{vendor/node_modules,store/!(node_modules)}/*.md", "artifacts:**"],
+    });
+    expect(paths(mixed)).toEqual(["artifacts/report.md", "work/vendor/node_modules/selected.md"]);
+    const negated = write({
+      include: ["work:**/!(node_modules|{node_modules,vendor})/*.md", "artifacts:**"],
+    });
+    expect(paths(negated)).toEqual(["artifacts/report.md"]);
   });
 
   it("spends bytes on reports before implicitly selected dependencies", () => {
@@ -251,6 +261,7 @@ describe("closeout archive", () => {
     "**/node_modules/**",
     "**/{node_modules,vendor}/**",
     "**/@(node_modules|vendor)/**",
+    "**/@(node_modules|{vendor,frontend})/**",
     "**/{node_modules/**,vendor/**}",
     "**/{store/node_modules,other}/**",
     "**/{@(node_modules|frontend)/**,vendor/**}",

@@ -18,6 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, matchesGlob, relative, sep } from "node:path";
+import { expand } from "brace-expansion";
 import { AGENT_HISTORY_ARTIFACT_PREFIX } from "./agent-history-delta.js";
 import type {
   CloseoutManifest,
@@ -122,6 +123,22 @@ function literalBase(glob: string): string[] {
   return base;
 }
 
+// Match the path up to the named directory, keeping each alternative's ancestors
+// and extglob exclusions together. A wildcard in another arm grants no priority.
+function dependencyPrefixes(glob: string): string[] {
+  if (!glob.includes(DEPENDENCY_DIR)) return [];
+  const prefixes = new Set<string>();
+  for (const alternative of expand(glob)) {
+    const parts = alternative.split("/");
+    for (const [index, part] of parts.entries()) {
+      if (part.split(/[()|]/).includes(DEPENDENCY_DIR) && matchesGlob(DEPENDENCY_DIR, part)) {
+        prefixes.add(parts.slice(0, index + 1).join("/"));
+      }
+    }
+  }
+  return [...prefixes];
+}
+
 function byPath(a: Candidate, b: Candidate): number {
   return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 }
@@ -204,14 +221,8 @@ function collectCandidates(
   unreadable: CloseoutManifest["skipped"],
 ): Candidate[] {
   const found: Candidate[] = [];
-  // Brace alternatives may span paths. Keep extglobs intact to check polarity.
-  const deferDependencies =
-    !base.includes(DEPENDENCY_DIR) &&
-    !glob
-      .split(/[/,{}]/)
-      .some(
-        (part) => part.split(/[()|]/).includes(DEPENDENCY_DIR) && matchesGlob(DEPENDENCY_DIR, part),
-      );
+  const inDependencies = base.includes(DEPENDENCY_DIR);
+  const explicit = inDependencies ? [] : dependencyPrefixes(glob);
   const consider = (relPath: string): void => {
     if (!matchesGlob(relPath, glob)) return;
     const candidate = { root, path: relPath, glob };
@@ -259,11 +270,14 @@ function collectCandidates(
       } else if (kind === "directory") {
         if (entry.name.startsWith(".")) continue;
         // Let every include pattern reach ordinary files before spending either budget on dependencies.
-        if (deferDependencies && entry.name === DEPENDENCY_DIR) {
-          pending.push({ root, glob, base: segments });
-        } else {
-          stack.push(segments);
+        if (!inDependencies && entry.name === DEPENDENCY_DIR) {
+          const path = segments.join("/");
+          if (!explicit.some((prefix) => matchesGlob(path, prefix))) {
+            pending.push({ root, glob, base: segments });
+            continue;
+          }
         }
+        stack.push(segments);
       } else if (kind === "unknown") {
         unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
       }

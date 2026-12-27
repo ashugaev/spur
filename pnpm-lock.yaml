@@ -160,6 +160,9 @@ importers:
       '@playwright/mcp':
         specifier: 0.0.76
         version: 0.0.76
+      brace-expansion:
+        specifier: 5.0.12
+        version: 5.0.12
       commander:
         specifier: ^13.0.0
         version: 13.1.0
