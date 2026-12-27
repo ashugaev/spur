@@ -170,6 +170,13 @@ describe("needsInputLabel", () => {
 describe("inline phone questions", () => {
   const single = { ...request, questions: [request.questions[1]], answers: [], current: 0 };
 
+  it("keeps voice input but omits the desktop shortcut from the inline placeholder", async () => {
+    vi.spyOn(global, "fetch").mockResolvedValueOnce(Response.json({ available: true }));
+    render(<NeedsInputCard inline session={makeSession(single)} onAnswered={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Start voice recording" })).toBeEnabled();
+    expect(screen.getByRole("textbox")).toHaveAttribute("placeholder", "Other answer");
+  });
+
   it("leaves focus and global keys alone, submits one answer and fences stale polls", async () => {
     const { bodies, release } = mockAnswers([200], true);
     const onSent = vi.fn();

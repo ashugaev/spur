@@ -439,7 +439,7 @@ function TextAnswerRow({
         }`}
         data-ask-text="true"
         disabled={disabled}
-        placeholder={voicePlaceholder(label, voice)}
+        placeholder={inline ? label : voicePlaceholder(label, voice)}
         type="text"
         value={text}
         onChange={(event) => setText(event.target.value)}
