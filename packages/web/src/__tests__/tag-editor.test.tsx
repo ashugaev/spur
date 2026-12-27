@@ -144,6 +144,16 @@ describe("TagEditor phone sheet", () => {
     expect(screen.queryByText("No tags")).not.toBeInTheDocument();
   });
 
+  it("summarizes overflowing selected tags without hiding any removable option", () => {
+    renderEditor(["bug", "docs", "retired", "other"], "sheet");
+    fireEvent.click(screen.getByRole("button", { name: "Tags · 4" }));
+    const selected = screen.getByRole("group", { name: "Selected tags" });
+    expect(within(selected).getByText("+1")).toHaveAttribute("title", "other");
+    expect(within(selected).queryByText("other")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "other" })).toBeChecked();
+    expect(screen.getByText("4 selected")).toBeInTheDocument();
+  });
+
   it("removes the last selected tag with Backspace only when the filter is empty", () => {
     renderEditor(["bug", "docs"], "sheet");
     fireEvent.click(screen.getByRole("button", { name: "Tags · 2" }));

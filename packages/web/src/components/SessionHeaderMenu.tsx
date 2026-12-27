@@ -168,7 +168,7 @@ export function SessionHeaderMenu({
           onKeyDown={onKeyDown}
           ref={menuRef}
           role="menu"
-          style={phoneMenu === "agent" ? { top: menuStyle?.top } : menuStyle}
+          style={phoneMenu ? { top: menuStyle?.top } : menuStyle}
         >
           {children(
             () => setOpen(false),

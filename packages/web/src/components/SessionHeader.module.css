@@ -476,7 +476,7 @@
   .row {
     height: 52px;
     gap: 4px;
-    padding-inline: 12px;
+    padding-inline: 14px;
     border: 0;
   }
 
@@ -486,7 +486,7 @@
   }
 
   .crumb .back {
-    margin-inline-end: 8px;
+    margin-inline-end: 4px;
     color: var(--color-text-secondary);
   }
 
@@ -515,6 +515,7 @@
     min-height: 44px;
     padding: 0;
     font-size: var(--text-body);
+    font-weight: 400;
     line-height: 1.25;
     overflow-wrap: anywhere;
     letter-spacing: var(--tracking-body);
@@ -530,9 +531,10 @@
     display: flex;
     height: 44px;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
+    margin-block-start: -4px;
     overflow-x: auto;
-    padding-inline: 12px;
+    padding-inline: 6px;
     scrollbar-width: none;
   }
 
@@ -561,8 +563,8 @@
     display: inline-flex;
     min-height: 44px;
     align-items: center;
-    gap: 4px;
-    padding-inline: 8px;
+    gap: 3px;
+    padding-inline: 6px;
     color: var(--color-text-primary);
     font-size: var(--text-label);
   }
@@ -583,6 +585,39 @@
     opacity: 0.5;
   }
 
+  .tagFilter {
+    position: relative;
+    display: flex;
+    min-height: 44px;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .tagFilter::before {
+    position: absolute;
+    inset: 4px 0;
+    border: 1px solid var(--color-input-border);
+    content: "";
+    pointer-events: none;
+  }
+
+  .tagFilter:focus-within::before {
+    border-color: var(--color-accent);
+  }
+
+  .tagCheck {
+    width: 14px;
+    height: 14px;
+  }
+
+  .tagCheck:checked {
+    border-color: var(--color-text-primary);
+    background-color: var(--color-text-primary);
+    background-clip: border-box;
+  }
+
   .desk {
     height: 44px;
     align-items: flex-end;
@@ -601,22 +636,30 @@
     padding-inline: 6px;
   }
 
-  .deskTab:not(.selectedDeskTab)::after,
-  .phoneAgentTarget::after {
+  .deskTab:not(.selectedDeskTab)::after {
     position: absolute;
     inset: -12px 0 0;
     content: "";
   }
 
   .selectedDeskTab {
+    width: 151px;
     margin-bottom: 0;
+    justify-content: space-between;
     padding-bottom: 0;
   }
 
   .phoneAgentTarget {
     position: relative;
-    width: 44px;
+    width: 20px;
     height: 32px;
+  }
+
+  .phoneAgentTarget::after {
+    position: absolute;
+    inset-block: -13px -1px;
+    inset-inline: -25px -1px;
+    content: "";
   }
 
   .strip {
@@ -663,7 +706,9 @@
   }
 
   .phoneTaskMenu {
+    inset-inline-end: max(8px, var(--safe-right));
     width: min(220px, calc(100% - 1rem));
+    margin-block-start: -2px;
   }
 
   .phoneAgentMenu {
@@ -678,6 +723,10 @@
     letter-spacing: 0;
     text-transform: none;
     white-space: normal;
+  }
+
+  .phoneMenu kbd {
+    display: none;
   }
 
   .workspace[data-session-workspace] {

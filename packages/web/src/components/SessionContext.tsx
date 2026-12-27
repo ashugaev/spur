@@ -134,7 +134,7 @@ export function SessionSheet({
         aria-modal="true"
         className={cn(
           "flex max-h-[78%] w-full flex-col border-t border-[var(--color-border-strong)] bg-[var(--color-bg-base)] pb-[max(1.5rem,var(--safe-bottom))] shadow-modal",
-          title === "Runtime" ? "h-[640px]" : "min-h-[min(360px,78%)]",
+          title === "Runtime" ? "h-[640px]" : "h-[78dvh]",
         )}
         ref={ref}
         role="dialog"

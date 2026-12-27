@@ -122,6 +122,7 @@ describe("SessionSheet", () => {
     );
     const { rerender } = render(sheet(true));
     const panel = screen.getByRole("dialog", { name: "Tags" });
+    expect(panel).toHaveClass("h-[78dvh]");
     const backdrop = panel.parentElement!;
     fireEvent.keyDown(panel, { key: "Escape" });
     fireEvent.pointerDown(backdrop);

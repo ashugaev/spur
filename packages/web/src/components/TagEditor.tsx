@@ -3,9 +3,10 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { SessionSheet } from "@/components/SessionContext";
 import { useTags } from "@/components/TagsContext";
+import { CheckIcon } from "@/components/icons/CheckIcon";
 import { SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
-import { CHECKBOX_CLASS, FOCUS_RING_CLASS, INPUT_CLASS } from "@/design/classes";
+import { CHECKBOX_CLASS, FOCUS_RING_CLASS } from "@/design/classes";
 import { CHIP_CLASS, tagChipStyle } from "@/design/tag";
 import type { DashboardSession } from "@/lib/types";
 import { cn } from "@/lib/cn";
@@ -22,6 +23,7 @@ interface TagEditorProps {
 // Show at most this many dots before collapsing the rest into a "+N" indicator
 // so a heavily tagged session never widens the dashboard row.
 const MAX_DOTS = 4;
+const MAX_PHONE_TAGS = 3;
 
 function PlusIcon() {
   return (
@@ -49,9 +51,10 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
   const applied = session.tags ?? [];
   const needle = filter.trim().toLowerCase();
   const byName = new Map(catalog.map((tag) => [tag.name, tag]));
+  const swatchColor = (name: string) => byName.get(name)?.color ?? "var(--color-text-tertiary)";
   const visible = [
     ...applied.map(
-      (name) => byName.get(name) ?? { name, description: "", color: "var(--color-text-tertiary)" },
+      (name) => byName.get(name) ?? { name, description: "", color: swatchColor(name) },
     ),
     ...catalog.filter((tag) => !applied.includes(tag.name)),
   ].filter((tag) =>
@@ -104,23 +107,46 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
         type="button"
       >
         {applied.length === 0 ? "Tags" : null}
-        {applied.slice(0, MAX_DOTS).map((name) => (
+        {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
           <span
             aria-hidden="true"
-            className="size-2 rounded-dot"
+            className="size-2"
             key={name}
-            style={{ background: byName.get(name)?.color ?? "var(--color-text-tertiary)" }}
+            style={{ background: swatchColor(name) }}
           />
         ))}
         {applied.length > 0 ? <span>{applied.length}</span> : null}
       </button>
       {opener ? (
         <SessionSheet title="Tags" onClose={() => setOpener(null)} opener={opener}>
-          <div className="relative mb-2 flex min-w-0 items-center gap-2">
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute left-2 text-[var(--color-text-secondary)]"
+          {applied.length > 0 ? (
+            <div
+              aria-label="Selected tags"
+              className="mb-2 flex min-w-0 items-center gap-1"
+              role="group"
             >
+              {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
+                <span
+                  className={cn(CHIP_CLASS, "min-w-0 max-w-28 shrink")}
+                  key={name}
+                  style={{ ...tagChipStyle(swatchColor(name)), color: "var(--color-text-primary)" }}
+                  title={name}
+                >
+                  <span className="truncate">{name}</span>
+                </span>
+              ))}
+              {applied.length > MAX_PHONE_TAGS ? (
+                <span
+                  className={cn(CHIP_CLASS, "shrink-0")}
+                  title={applied.slice(MAX_PHONE_TAGS).join(", ")}
+                >
+                  +{applied.length - MAX_PHONE_TAGS}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          <label className={styles.tagFilter}>
+            <span aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]">
               <SessionHeaderIcon>
                 <circle cx="11" cy="11" r="7" />
                 <path d="m20 20-4-4" />
@@ -128,7 +154,7 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
             </span>
             <input
               aria-label="Filter tags"
-              className={cn(INPUT_CLASS, "h-11 min-w-0 flex-1 pl-7")}
+              className={cn("min-w-0 flex-1 self-stretch bg-transparent", FOCUS_RING_CLASS)}
               onChange={(event) => setFilter(event.target.value)}
               onKeyDown={onFilterKey}
               placeholder="Filter tags"
@@ -138,7 +164,7 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
             <span className="shrink-0 text-meta text-[var(--color-text-secondary)]">
               {applied.length} selected
             </span>
-          </div>
+          </label>
           {catalogStatus === "error" ? (
             <div className="mb-2 flex items-center gap-2" role="alert">
               <span>Could not load tags.</span>
@@ -156,51 +182,64 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
           {catalogStatus === "pending" ? <p role="status">Loading tags</p> : null}
           <div
             aria-busy={pending || undefined}
-            className="max-h-64 overflow-y-auto overscroll-contain"
+            className="mt-1 max-h-[260px] overflow-y-auto overscroll-contain"
             onKeyDown={onFilterKey}
             ref={listRef}
           >
-            {visible.map((tag) => (
-              <label
-                className="flex min-h-11 cursor-pointer items-center gap-3 border-b border-[var(--color-border-subtle)]"
-                key={tag.name}
-              >
-                <input
-                  aria-label={tag.name}
-                  checked={applied.includes(tag.name)}
-                  className={CHECKBOX_CLASS}
-                  disabled={pending || disabled}
-                  onChange={() => void toggle(tag.name)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Enter") return;
-                    event.preventDefault();
-                    void toggle(tag.name);
-                  }}
-                  type="checkbox"
-                />
-                <span
-                  aria-hidden="true"
-                  className="size-2 rounded-dot"
-                  style={{ background: tag.color }}
-                />
-                <span className="min-w-0 break-words text-[var(--color-text-primary)]">
-                  {tag.name}
-                </span>
-                <span className="min-w-0 break-words text-[var(--color-text-secondary)]">
-                  {tag.description}
-                </span>
-              </label>
-            ))}
+            {visible.map((tag) => {
+              const selected = applied.includes(tag.name);
+              return (
+                <label
+                  className="flex min-h-11 cursor-pointer items-center gap-2 px-2 hover:bg-[var(--color-hover-overlay)]"
+                  key={tag.name}
+                >
+                  <span className="relative flex shrink-0 items-center justify-center">
+                    <input
+                      aria-label={tag.name}
+                      checked={selected}
+                      className={cn(CHECKBOX_CLASS, styles.tagCheck)}
+                      disabled={pending || disabled}
+                      onChange={() => void toggle(tag.name)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter") return;
+                        event.preventDefault();
+                        void toggle(tag.name);
+                      }}
+                      type="checkbox"
+                    />
+                    {selected ? (
+                      <span className="pointer-events-none absolute inline-flex text-[var(--color-bg-base)]">
+                        <CheckIcon className="size-2.5" />
+                      </span>
+                    ) : null}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="size-2 shrink-0"
+                    style={{ background: tag.color }}
+                  />
+                  <span className="max-w-[48%] shrink-0 truncate text-[var(--color-text-primary)]">
+                    {tag.name}
+                  </span>
+                  <span
+                    className="min-w-0 truncate text-meta text-[var(--color-text-secondary)]"
+                    title={tag.description}
+                  >
+                    {tag.description}
+                  </span>
+                </label>
+              );
+            })}
             {visible.length === 0 && catalogStatus !== "pending" && catalogStatus !== "error" ? (
               <p className="text-[var(--color-text-secondary)]">
                 {catalog.length === 0 ? "No tags" : "No matching tags"}
               </p>
             ) : null}
           </div>
-          <div className="flex flex-wrap gap-x-3 gap-y-1 pt-3 text-meta text-[var(--color-text-secondary)]">
+          <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-[var(--color-border-default)] px-2 py-1.5 text-label text-[var(--color-text-secondary)]">
             <span>↑↓ Move</span>
             <span>Enter toggle</span>
-            <span>Backspace remove last with empty filter</span>
+            <span title="When the filter is empty">⌫ Remove last</span>
             <span>Esc close</span>
           </div>
         </SessionSheet>
