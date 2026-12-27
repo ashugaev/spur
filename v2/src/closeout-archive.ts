@@ -134,7 +134,7 @@ function literalBase(glob: string): string[] {
 }
 
 interface DependencySelection {
-  prefix: string;
+  prefixes: string[];
   directories: Minimatch;
   files: string;
 }
@@ -146,15 +146,17 @@ function dependencySelections(glob: string): DependencySelection[] {
     const parts = alternative.split("/");
     // A terminal file wildcard cannot grant priority to a directory of the same name.
     const dirs = parts.at(-1) === "**" ? parts : parts.slice(0, -1);
+    const prefixes: string[] = [];
     for (const [index, part] of dirs.entries()) {
-      if (!part.split(/[()|]/).includes(DEPENDENCY_DIR) || !matchesGlob(DEPENDENCY_DIR, part)) {
-        continue;
-      }
+      // A single segment can select an ancestor directly. A globstar alone is speculative.
+      if (part === "**" || !matchesGlob(DEPENDENCY_DIR, part)) continue;
+      prefixes.push(parts.slice(0, index + 1).join("/"));
+      if (!part.split(/[()|]/).includes(DEPENDENCY_DIR)) continue;
       // Force this occurrence so a sibling extglob alternative cannot grant priority.
       const named = parts.slice();
       named[index] = DEPENDENCY_DIR;
       selections.push({
-        prefix: named.slice(0, index + 1).join("/"),
+        prefixes: prefixes.slice(),
         directories: new Minimatch(named.slice(0, dirs.length).join("/"), {
           nonegate: true,
           nocomment: true,
@@ -307,10 +309,13 @@ function collectCandidates(
             walk.implicit.push({ ...pattern, base: segments });
             continue;
           }
-          // A wildcard may lead to a named inner tree. Search it before broad-only walks.
+          // Search globstar-only ancestors before broad-only walks.
           if (phase === "direct") {
             const tree = segments.slice(0, dependency + 1).join("/");
-            if (!reachable.some(({ prefix }) => matchesGlob(tree, prefix))) {
+            const direct = reachable.some(({ prefixes }) =>
+              prefixes.some((prefix) => matchesGlob(tree, prefix)),
+            );
+            if (!direct) {
               walk.possible.push({ ...pattern, base: segments });
               continue;
             }

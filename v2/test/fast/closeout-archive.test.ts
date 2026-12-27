@@ -250,6 +250,11 @@ describe("closeout archive", () => {
       include: ["work:**/!(node_modules|{node_modules,vendor})/*.md", "artifacts:**"],
     });
     expect(paths(negated)).toEqual(["artifacts/report.md"]);
+    const speculative = write({
+      include: ["work:store/**/pkg/node_modules/**", "artifacts:**"],
+    });
+    expect(speculative.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    expect(paths(speculative)).toEqual(["artifacts/report.md"]);
 
     const nested = "vendor/node_modules/pkg/node_modules/dep.js";
     put(join(work, nested), "d");
@@ -269,6 +274,16 @@ describe("closeout archive", () => {
       expect
         .soft(paths(shallow), glob)
         .toEqual(["artifacts/report.md", "work/vendor/node_modules/selected.md"]);
+    }
+
+    renameSync(join(pkg, "node_modules"), join(artifacts, "large"));
+    for (const prefix of ["*/n*", "*/*", "**/n*", "*/{n*,lib}", "*/@(n*|lib)"]) {
+      const direct = write({
+        include: [`work:${prefix}/pkg/node_modules/**`, "artifacts:**"],
+        maxBytes: 1,
+      });
+      expect(direct.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+      expect.soft(paths(direct), prefix).toEqual([`work/${nested}`]);
     }
   });
 
