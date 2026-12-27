@@ -115,7 +115,7 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
       // Installed before startup; restoreAllMocks cannot remove this delivery boundary.
       Object.defineProperty(this, "sendWithAttempt", {
         value: async (_id: string, _request: SendMessageRequest): Promise<never> => {
-          throw new Error("Router contract has no agent delivery");
+          return externalEffects.block("sendWithAttempt");
         },
       });
     }
@@ -125,7 +125,7 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
     override async spawn(
       ..._args: Parameters<typeof actual.SessionService.prototype.spawn>
     ): Promise<SessionView> {
-      throw new Error("Router contract has no agent launches");
+      return externalEffects.block("spawn");
     }
   }
   return { ...actual, SessionService: ContractSessionService };
@@ -133,21 +133,21 @@ vi.mock("../../src/session-service.js", async (importOriginal) => {
 
 // Review metadata before re-pinning declarations/DTOs; implementation-only edits keep pins.
 const reviewedFingerprints = {
-  "server.ts": "f7b71e2fe0d97104bf218d8247c1dba07bac20cb63ac8921f23a4201964152f6",
-  "types.ts": "80294138bbd78ffda788a4e894457e2ec6d35f5a7f296a30e07fa35c21620942",
-  "cron-job-editor.ts": "d9ca80944e4df49fe3dd7e7ac1a6dd4caf48fb0b0f945f8cfe0919eea539aa5d",
-  "session-service.ts": "18d632bee8a85bdb87aa8807ce04883f1a8b81ed978d4abdd4d8f3381559dc36",
-  "session-summary.ts": "0328e7f43f64fe6a8ceaf23485c73263936dfa69cf34392f017e81d865e02ddf",
-  "session-transitions.ts": "50f8b1d30af858c9f70c8ee7bafed96a3f20160646cb2f3e3337445467c2c9aa",
-  "session-slots.ts": "c5972af942c104cbb3ebe6948468b1b0f977c9c994344dcf76de1fe06aaf8db2",
-  "task-status.ts": "ad2243bcc2824b46345493e9ebe8f3bba6bad8c28370803fe7f7c4182bcf6c54",
-  "session-lifecycle.ts": "dcf0ca654e9e5a9ce004192941b38e82a0d04ace4e14079d9caa0791d90e3743",
-  "session-memory.ts": "bb5223638aa9d8031596be01f3df43a022fd72950988c933e16426cde18092e3",
-  "shared-memory.ts": "9a496e7b9a69ac19afe48e8789ccec99535469edc0eb17bc8d251aee540571ee",
+  "server.ts": "641fe63d67324924542d8a40c336c2131de6ff83156189f9150e978e878f85e1",
+  "types.ts": "9b3628a531df8d64bbdb258cbdd1f9589173f4713b98ea39e63fdf8df79fce46",
+  "cron-job-editor.ts": "34a060066910e2843508a2a9634e1764b6f0d9c0bade9bf8c4ea0685177c3697",
+  "session-service.ts": "d5da757dfaa7ce0f7d7246c82775db419b6289c66c425693703f2d5edabec40a",
+  "session-summary.ts": "d6d21ca45c395d433b571e0b7754df6ff9ee8ee542921149b3b3cc081325d383",
+  "session-transitions.ts": "8dcf87d5df8349d75a1f6e259b6dff31f655203bb4b41ed2c077302c315d1637",
+  "session-slots.ts": "4d2ae693809f85ab745df4ca6988e09e76d162c32d8ee149bf2faa11eef2974c",
+  "task-status.ts": "2d0c77b84040fc95592c533ad5120d3c70ff64fc48bbb2e7bba548d02a1668c9",
+  "session-lifecycle.ts": "994e7010076334b1a91a4e3632fdc727595d8001bce7c30bcdfb057a53b8593d",
+  "session-memory.ts": "4aa22afde6b7de149ddd693df708496a62543bbb2ba1fad874272e48357cf74f",
+  "shared-memory.ts": "a77231341518c8269fefe01001e61b820316edda7434cb06dffb681cda5e077a",
   "wake-schedule.ts": "003b784810cde4eb8867082a93515a70a205c368832777c66c32fea27d302581",
-  "agents/models.ts": "f927bd56120642ecb209d10127c177871423a88eedb7545f826a4eb1dc524147",
-  "todo.ts": "1da65753e0476da0418e5747e427f023ca35d460dea80e07c8cc9a8630ab20bd",
-  "auto-ping.ts": "69f48d0549b294c6cfcc2d61f7407a6aaf1a4fb4864999e50a058b24f707f132",
+  "agents/models.ts": "566560048b5fc95cec200b1f011d903a765be56b580e0cc74f5d3c580ab179ce",
+  "todo.ts": "ea1b3506fa267f590fa6aaa3403c20519c0a279c27be0486729d19ec82e68c41",
+  "auto-ping.ts": "e94a79f741deb3a7a10b215339f56eb64d56b538012a770d429609347d437a2c",
   "review-interface.ts": "bd1fbc16cd1c59898374a7f95c3d9f9d9816c5df06739f9795bbfc9922d33127",
   "review-interface-consent.ts": "46de249d06d62280a9d596776097b5cc34c002d248a957dfe3544cbb8bbe81ae",
 };
@@ -185,16 +185,16 @@ describe("daemon MCP operation contracts", () => {
       (entry) =>
         `${entry.method} ${entry.path.replace(/\{([^}]+)\}/g, (_match, name: string) => (entry.catchAllPathParams?.includes(name) ? "{*}" : "{}"))}`,
     ).sort();
-    expect(routes).toHaveLength(136);
+    expect(routes).toHaveLength(137);
     expect(contracts).toEqual(routes);
-    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(136);
+    expect(new Set(DAEMON_OPERATIONS.map((entry) => entry.operationId)).size).toBe(137);
     expect(getDaemonOperation("issue_auth_lease")).toBeUndefined();
     expect(getDaemonOperation("release_auth_lease")).toBeUndefined();
     expect(
       DAEMON_OPERATIONS.filter((entry) => entry.agentHidden)
         .map((entry) => entry.operationId)
         .sort(),
-    ).toEqual(["issue_auth_lease", "release_auth_lease"]);
+    ).toEqual(["issue_auth_lease", "release_auth_lease", "rename_session_branch"]);
     expect(getDaemonOperation("get_latest_snapshots_by_link")?.query).toContainEqual(
       expect.objectContaining({ name: "link", type: "string[]", required: true }),
     );
@@ -228,6 +228,17 @@ describe("daemon MCP operation contracts", () => {
     expect(getDaemonOperation("get_source_info")?.responses[0]?.description).toContain(
       "SourceInfoDiagnostics when diagnostics=1",
     );
+  });
+
+  it("branch binding: rename stays CLI-only", () => {
+    expect(AGENT_OPERATIONS.some((entry) => entry.operationId === "rename_session_branch")).toBe(
+      false,
+    );
+    expect(getDaemonOperation("rename_session_branch")).toBeUndefined();
+    expect(() => describeDaemonOperations({ operationId: "rename_session_branch" })).toThrow();
+    expect(
+      DAEMON_OPERATIONS.find((entry) => entry.operationId === "rename_session_branch")?.examples,
+    ).toEqual([]);
   });
 
   it.each(Object.entries(reviewedFingerprints))(
@@ -758,10 +769,13 @@ describe("catalog examples at the real daemon router", () => {
   it("keeps agent delivery blocked after restoring spies", async () => {
     const { server } = await fixture();
     try {
+      expect(externalEffects.calls).toEqual([]);
       vi.restoreAllMocks();
       await expect(
         server.send("test-contract", { message: "Must not reach an agent", queue: false }),
-      ).rejects.toThrow("Router contract has no agent delivery");
+      ).rejects.toThrow("Router contract attempted external effect: sendWithAttempt");
+      expect(externalEffects.calls).toEqual(["sendWithAttempt"]);
+      externalEffects.calls.length = 0;
     } finally {
       await server.stop();
     }

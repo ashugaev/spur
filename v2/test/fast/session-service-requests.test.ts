@@ -10,6 +10,7 @@ import {
   createSessionStore,
   createAgentSubmitAckBindingMock,
   disposeSessionServiceHarness,
+  killTmuxSessionMock,
   loadConfigMock,
   isProcessRunningInTmuxMock,
   loadSessionServiceModule,
@@ -25,9 +26,12 @@ import {
   resumeAgentSubmitAckBindingMock,
   retireTelegramRequestChoicesMock,
   runningSession,
+  sendDesktopNotificationMock,
   sendMenuSelectionKeysMock,
   sendMessageToTmuxMock,
+  sendSubmitKeyToTmuxMock,
   sendTelegramReplyMock,
+  timerPromisesSleepMock,
   writeInterfaceConsentMock,
   writeTelegramOfferMock,
 } from "../helpers/session-service-harness.js";
@@ -1235,6 +1239,410 @@ describe("SessionService requests", () => {
       consentRepositoryMock.mockResolvedValue("owner/repo");
       readCurrentBranchMock.mockResolvedValue(runningSession().branch);
     }
+
+    async function staleConsentFixture() {
+      const store = createSessionStore(
+        runningSession({
+          agentLaunchId: "launch-a",
+          agentSessionId: "native-a",
+          taskStatusRevision: 40,
+        }),
+      );
+      loadConfigMock.mockReturnValue({ ...baseConfig(), staleAfterMinutes: 720 });
+      const idleAt = Date.now();
+      mockClaudeJsonlState("waiting", { lastMtimeMs: idleAt });
+      mockTimerPromisesSleepWithFakeTimers();
+      allowConsent();
+      let paneAlive = true;
+      killTmuxSessionMock.mockImplementation(async () => {
+        paneAlive = false;
+      });
+      isProcessRunningInTmuxMock.mockImplementation(async () => paneAlive);
+      const service = await createService();
+      const internals = service as unknown as {
+        parkStaleSession(view: { id: string }): Promise<void>;
+        pollAttentionStates(baseline: boolean): Promise<void>;
+      };
+      const current = () => {
+        const record = store.get("api-1");
+        if (!record) throw new Error("missing fixture session");
+        return record;
+      };
+      return {
+        service,
+        store,
+        current,
+        idleAt,
+        park: () => internals.parkStaleSession({ id: "api-1" }),
+        poll: () => internals.pollAttentionStates(false),
+        declare: async () => {
+          await service.writeTaskStatus("api-1", { ...consentDeclaration, revision: 40 });
+          const consent: InterfaceConsent | null = readInterfaceConsentMock();
+          if (!consent) throw new Error("missing fixture consent");
+          return consent;
+        },
+      };
+    }
+
+    it("prevents stale park while the current interface consent is pending", async () => {
+      const f = await staleConsentFixture();
+      const attention = vi.fn();
+      const unsubscribe = f.service.attentionEvents.subscribe(attention);
+      try {
+        const consent = await f.declare();
+        const before = (await f.service.get("api-1")).request;
+        expect(before).toMatchObject({ kind: "consent", id: consent.challenge });
+        await f.poll();
+        expect(attention).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        const writes = writeInterfaceConsentMock.mock.calls.length;
+        const record = structuredClone(f.current());
+
+        vi.setSystemTime(Date.parse(consent.expiresAt) - 1);
+        await f.poll();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        await f.park();
+        expect(killTmuxSessionMock).not.toHaveBeenCalled();
+        expect(f.current()).toEqual(record);
+        expect(Date.now()).toBe(Date.parse(consent.expiresAt) - 1);
+        expect((await f.service.get("api-1")).request).toEqual(before);
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(writeInterfaceConsentMock).toHaveBeenCalledTimes(writes);
+        expect(attention).toHaveBeenCalledTimes(1);
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+        f.service.dispose();
+      }
+    });
+
+    it.each([
+      ["no consent", {}, {}],
+      ["expiry", {}, {}],
+      ["old launch", { agentLaunchId: "launch-b" }, {}],
+      ["old revision", { taskStatusRevision: 41 }, {}],
+      ["wrong workspace", { workspaceId: "other-workspace" }, {}],
+      ["wrong branch", { branch: "other-branch" }, {}],
+      ["wrong challenge", {}, { challenge: "other" }],
+      ["wrong session", {}, { session: "other" }],
+      ["wrong project", {}, { projectId: "other" }],
+    ] as const)("allows stale park with %s", async (condition, recordChange, consentChange) => {
+      const f = await staleConsentFixture();
+      try {
+        const consent = condition === "no consent" ? undefined : await f.declare();
+        f.store.set("api-1", { ...f.current(), ...recordChange });
+        if (consent) readInterfaceConsentMock.mockReturnValue({ ...consent, ...consentChange });
+        const at =
+          condition === "expiry" && consent
+            ? Date.parse(consent.expiresAt)
+            : f.idleAt + 720 * 60_000;
+        vi.setSystemTime(at);
+        const writes = writeInterfaceConsentMock.mock.calls.length;
+        await f.park();
+        expect(killTmuxSessionMock).toHaveBeenCalledExactlyOnceWith("api-1");
+        expect(f.current()).toMatchObject({ status: "stopped", stopReason: "stale_timeout" });
+        expect(writeInterfaceConsentMock).toHaveBeenCalledTimes(writes);
+        expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+        expect(sendTelegramReplyMock).not.toHaveBeenCalled();
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    async function queuedConsentFixture(coldInput = false) {
+      mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+      const messages = ["first queued message", "second queued message"];
+      const store = createSessionStore();
+      allowConsent();
+      const service = await createService();
+      store.set(
+        "api-1",
+        runningSession({
+          agentLaunchId: "launch-a",
+          agentSessionId: "native-a",
+          taskStatusRevision: 23,
+          queuedMessages: {
+            messages,
+            awaitingPrompt: false,
+            ...(coldInput ? { coldInput: { messages, agentSessionId: "native-a" } } : {}),
+          },
+        }),
+      );
+      const internals = service as unknown as {
+        tryDeliverQueuedMessage(id: string): Promise<boolean>;
+        deliverQueuedMessage(...args: unknown[]): Promise<SessionRecord | null>;
+        readRuntimeSnapshot(...args: unknown[]): Promise<{
+          processAlive: boolean;
+          probeUnresponsive: boolean;
+        }>;
+        ensureSessionReadyForSend(...args: unknown[]): Promise<unknown>;
+        withPaneWriteLock<T>(pane: string, task: () => Promise<T>): Promise<T>;
+        scheduleDeliveryRunner(id: string): void;
+        ensureDeliveryRunner(id: string): void;
+        reconcileConsentBestEffort(id: string): Promise<void>;
+      };
+      holdFinalAnswerDelivery(service);
+      vi.spyOn(internals, "scheduleDeliveryRunner").mockImplementation(() => {});
+      vi.spyOn(internals, "ensureDeliveryRunner").mockImplementation(() => {});
+      vi.spyOn(internals, "reconcileConsentBestEffort").mockResolvedValue(undefined);
+      return {
+        messages,
+        service,
+        internals,
+        current: () => {
+          const record = store.get("api-1");
+          if (!record) throw new Error("missing fixture session");
+          return record;
+        },
+        drain: () => internals.tryDeliverQueuedMessage("api-1"),
+        declare: async (revision = 23) => {
+          await service.writeTaskStatus("api-1", { ...consentDeclaration, revision });
+          const consent: InterfaceConsent | null = readInterfaceConsentMock();
+          if (!consent) throw new Error("missing fixture consent");
+          return consent;
+        },
+      };
+    }
+
+    it.each([
+      "before the attempt",
+      "during settle",
+      "waiting for the pane lock",
+      "before input",
+    ] as const)("holds ordinary queued delivery when consent is declared %s", async (when) => {
+      const f = await queuedConsentFixture();
+      let releasePane = () => {};
+      const paneHeld = new Promise<void>((resolve) => {
+        releasePane = resolve;
+      });
+      let paneOwner: Promise<void> | undefined;
+      let consent: InterfaceConsent | undefined;
+      const declare = async () => {
+        consent = structuredClone(await f.declare());
+      };
+      try {
+        if (when === "before the attempt") await declare();
+        if (when === "during settle") {
+          mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() });
+          timerPromisesSleepMock.mockImplementationOnce(async (ms) => {
+            await declare();
+            await vi.advanceTimersByTimeAsync(ms);
+          });
+        }
+        if (when === "before input") {
+          createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+            await declare();
+            return null;
+          });
+        }
+        if (when === "waiting for the pane lock") {
+          const drain = f.internals.deliverQueuedMessage.bind(f.internals);
+          vi.spyOn(f.internals, "deliverQueuedMessage").mockImplementationOnce(async (...args) => {
+            paneOwner = f.internals.withPaneWriteLock("api-1", () => paneHeld);
+            const waiting = drain(...args);
+            try {
+              await declare();
+            } finally {
+              releasePane();
+            }
+            return waiting;
+          });
+        }
+        const result = await f.drain();
+        expect(consent).toMatchObject({ decision: "pending", generation: 1 });
+        expect(f.current()).toMatchObject({
+          taskStatusRevision: 23,
+          taskStatus: { consentChallenge: consent?.challenge },
+          queuedMessages: { messages: f.messages, awaitingPrompt: false },
+        });
+        expect(result).toBe(false);
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(readInterfaceConsentMock()).toEqual(consent);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        releasePane();
+        await paneOwner;
+        f.service.dispose();
+      }
+    });
+
+    it("holds automatic recovery when consent is declared during the readiness probe", async () => {
+      const f = await queuedConsentFixture();
+      let consent: InterfaceConsent | undefined;
+      const probe = f.internals.readRuntimeSnapshot.bind(f.internals);
+      vi.spyOn(f.internals, "readRuntimeSnapshot").mockImplementationOnce(async (...args) => {
+        const runtime = await probe(...args);
+        consent = await f.declare();
+        return { ...runtime, processAlive: false, probeUnresponsive: false };
+      });
+      const recover = vi
+        .spyOn(f.internals, "ensureSessionReadyForSend")
+        .mockRejectedValueOnce(new Error("recovery reached"));
+      try {
+        const result = await f.drain();
+        expect(consent).toMatchObject({ decision: "pending", generation: 1 });
+        expect(recover).not.toHaveBeenCalled();
+        expect(result).toBe(false);
+        expect(f.current()).toMatchObject({
+          agentLaunchId: "launch-a",
+          taskStatusRevision: 23,
+          taskStatus: { consentChallenge: consent?.challenge },
+          queuedMessages: { messages: f.messages, awaitingPrompt: false },
+        });
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it("rejects a human Codex override when consent expires after blocking input", async () => {
+      createSessionStore(
+        runningSession({ agent: "codex", launchCommand: "codex", agentLaunchId: "launch-a" }),
+      );
+      allowConsent();
+      captureTmuxPaneOrEmptyMock.mockResolvedValue(CODEX_DIALOG);
+      sendMenuSelectionKeysMock.mockImplementationOnce(async () => {
+        captureTmuxPaneOrEmptyMock.mockResolvedValue("");
+      });
+      mockTimerPromisesSleepWithFakeTimers();
+      const service = await createService();
+      let expiresAt: string | undefined;
+      createAgentSubmitAckBindingMock.mockImplementationOnce(async () => {
+        await service.writeTaskStatus("api-1", consentDeclaration);
+        const consent: InterfaceConsent | null = readInterfaceConsentMock();
+        if (!consent) throw new Error("missing fixture consent");
+        expiresAt = consent.expiresAt;
+        readInterfaceConsentMock.mockImplementationOnce(() => {
+          // The input check reads a pending consent. The caller's next check sees expiry.
+          void Promise.resolve().then(() => vi.setSystemTime(new Date(consent.expiresAt)));
+          return consent;
+        });
+        return null;
+      });
+      try {
+        const result = await service
+          .send("api-1", { message: "use the cache instead" }, { human: true })
+          .then(
+            () => ({ kind: "returned" }),
+            (error: unknown) => ({ kind: "rejected", error }),
+          );
+        expect(expiresAt).toBe(new Date().toISOString());
+        expect(sendMenuSelectionKeysMock).toHaveBeenCalledExactlyOnceWith("api-1", 3);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(result).toMatchObject({
+          kind: "rejected",
+          error: {
+            statusCode: 409,
+            message: "Answer the pending interface consent before queueing a message.",
+          },
+        });
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it.each([
+      ["ordinary", "approved"],
+      ["cold", "rejected"],
+    ] as const)("resumes the %s queue in order after consent is %s", async (kind, decision) => {
+      const f = await queuedConsentFixture(kind === "cold");
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      createAgentSubmitAckBindingMock.mockResolvedValue({
+        baseline,
+        scan: vi.fn().mockResolvedValue({ found: true, lastScannedFile: baseline.file }),
+      });
+      try {
+        const { challenge, generation } = await f.declare();
+        const pending = structuredClone(f.current());
+        expect(await f.drain()).toBe(false);
+        expect(f.current()).toEqual(pending);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+        const answer = { kind: "consent_decision", challenge, decision } as const;
+        await f.service.answerRequest("api-1", answer);
+        const reply = `Answer to your interface approval request: ${decision}`;
+        expect(readInterfaceConsentMock()).toMatchObject({ challenge, generation, decision });
+        expect(f.current().queuedMessages?.messages).toEqual([...f.messages, reply]);
+        for (const message of [...f.messages, reply]) {
+          vi.setSystemTime(Date.now() + 5_000);
+          mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 2_000 });
+          expect(f.current().queuedMessages?.messages[0]).toBe(message);
+          expect(await f.drain()).toBe(true);
+        }
+        expect(await f.drain()).toBe(false);
+        expect(sendMessageToTmuxMock.mock.calls.map(([, message]) => message)).toEqual([
+          ...f.messages,
+          reply,
+        ]);
+        expect(f.current().queuedMessageTyped).toBeUndefined();
+        expect(f.current().queuedMessages?.coldInput).toBeUndefined();
+      } finally {
+        f.service.dispose();
+      }
+    });
+
+    it.each(["expired consent", "declared question"] as const)(
+      "drains an ordinary queued message with %s",
+      async (control) => {
+        const f = await queuedConsentFixture();
+        try {
+          if (control === "expired consent") {
+            const consent = await f.declare();
+            vi.setSystemTime(new Date(consent.expiresAt));
+            mockClaudeJsonlState("waiting", { lastMtimeMs: Date.now() - 5_000 });
+          } else {
+            await f.service.writeTaskStatus("api-1", { ...declaration, revision: 23 });
+          }
+          expect(await f.drain()).toBe(true);
+          expect(sendMessageToTmuxMock.mock.calls.map(([, message]) => message)).toEqual([
+            f.messages[0],
+          ]);
+          expect(f.current()).toMatchObject({
+            taskStatusRevision: 24,
+            queuedMessages: { messages: f.messages.slice(1) },
+          });
+          expect(f.current().taskStatus).toBeUndefined();
+        } finally {
+          f.service.dispose();
+        }
+      },
+    );
+
+    it("retains a typed receipt without resending Enter when consent arrives during ack", async () => {
+      const f = await queuedConsentFixture();
+      mockTimerPromisesSleepWithFakeTimers();
+      const baseline = { agent: "claude", file: join(TEST_DATA_DIR, "turn.jsonl"), size: 0 };
+      let consent: InterfaceConsent | undefined;
+      const scan = vi.fn().mockResolvedValue({ found: false, lastScannedFile: baseline.file });
+      scan.mockImplementationOnce(async () => {
+        consent = await f.declare(24);
+        return { found: false, lastScannedFile: baseline.file };
+      });
+      createAgentSubmitAckBindingMock.mockResolvedValue({ baseline, scan });
+      try {
+        expect(await f.drain()).toBe(true);
+        expect(consent).toMatchObject({ generation: 1, decision: "pending" });
+        const held = structuredClone(f.current());
+        expect(held).toMatchObject({
+          taskStatusRevision: 24,
+          taskStatus: { consentChallenge: consent?.challenge },
+          queuedMessageTyped: { message: f.messages[0], ackBaseline: baseline },
+          submitUnconfirmedAt: expect.any(String),
+          queuedMessages: { messages: f.messages.slice(1), awaitingPrompt: true },
+        });
+        expect(await f.drain()).toBe(false);
+        expect(f.current()).toEqual(held);
+        expect(sendMessageToTmuxMock.mock.calls.map(([, message]) => message)).toEqual([
+          f.messages[0],
+        ]);
+        expect(sendSubmitKeyToTmuxMock).not.toHaveBeenCalled();
+      } finally {
+        f.service.dispose();
+      }
+    });
 
     it("shows the next question after delivery retires the consent declaration", async () => {
       allowConsent();

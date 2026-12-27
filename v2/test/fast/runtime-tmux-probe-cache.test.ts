@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as abortableDelay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -938,11 +939,13 @@ describe("runtime-tmux shared probe cache", () => {
   });
 
   const psDeadlineAbort = () =>
-    Object.assign(new Error("The operation was aborted due to timeout"), {
-      name: "AbortError",
-      code: "ABORT_ERR",
-      cause: Object.assign(new Error("timed out"), { name: "TimeoutError" }),
-    });
+    abortableDelay(
+      0,
+      { stdout: "", stderr: "" },
+      {
+        signal: AbortSignal.abort(new DOMException("timed out", "TimeoutError")),
+      },
+    );
 
   it("T1: the ps exec carries a deadline signal, no timeout, and keeps maxBuffer", async () => {
     let options: Parameters<ExecFileAsync>[2];
@@ -969,9 +972,7 @@ describe("runtime-tmux shared probe cache", () => {
   });
 
   it("T2: a ps deadline abort reads unresponsive:true, unknown to the boolean wrapper, one fork per TTL", async () => {
-    const mock = installPsMock(async () => {
-      throw psDeadlineAbort();
-    });
+    const mock = installPsMock(psDeadlineAbort);
     const { probeTmuxProcessMatch, isProcessRunningInTmux } =
       await import("../../src/runtime-tmux.js");
 
@@ -979,7 +980,7 @@ describe("runtime-tmux shared probe cache", () => {
       alive: false,
       matchedByName: false,
       unresponsive: true,
-      diagnostic: expect.stringContaining("ps failed:"),
+      diagnostic: "ps failed: The operation was aborted",
     });
     await expect(isProcessRunningInTmux("api-1", ["node"])).rejects.toMatchObject({
       name: "TmuxProbeUnknownError",
@@ -988,16 +989,16 @@ describe("runtime-tmux shared probe cache", () => {
   });
 
   it("T3: an AbortError without a TimeoutError cause stays unknown but not a timeout", async () => {
-    installPsMock(async () => {
-      throw Object.assign(new Error("aborted"), { name: "AbortError", code: "ABORT_ERR" });
-    });
+    installPsMock(() =>
+      abortableDelay(0, { stdout: "", stderr: "" }, { signal: AbortSignal.abort() }),
+    );
     const { probeTmuxProcessMatch } = await import("../../src/runtime-tmux.js");
 
     await expect(probeTmuxProcessMatch("api-1", ["node"])).resolves.toEqual({
       alive: false,
       matchedByName: false,
       unresponsive: false,
-      diagnostic: expect.stringContaining("ps failed:"),
+      diagnostic: "ps failed: The operation was aborted",
     });
   });
 
@@ -1019,9 +1020,7 @@ describe("runtime-tmux shared probe cache", () => {
   });
 
   it("T9: a tmux read deadline abort reads unresponsive unknown, never absent", async () => {
-    execFileAsyncMock.mockImplementation(async () => {
-      throw psDeadlineAbort();
-    });
+    execFileAsyncMock.mockImplementation(psDeadlineAbort);
     const { getTmuxSessionPresence, getTmuxPanePresence, probeTmuxProcessMatch } =
       await import("../../src/runtime-tmux.js");
 

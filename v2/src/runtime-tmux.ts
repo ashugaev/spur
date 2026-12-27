@@ -257,14 +257,22 @@ export async function tmuxSessionExists(
 // both fields from it has no such gap.
 export async function getTmuxSessionPresence(
   sessionName: string,
-  options?: { fresh?: boolean },
-): Promise<{ present: boolean; unresponsive: boolean; diagnostic?: string }> {
+  options?: { fresh?: boolean; alongside?: string },
+): Promise<{
+  present: boolean;
+  alongsidePresent?: boolean;
+  unresponsive: boolean;
+  diagnostic?: string;
+}> {
   if (options?.fresh) {
     fleetSessionCache.delete(FLEET_SESSION_CACHE_KEY);
   }
   const snapshot = await getFleetSessionSnapshot();
   return {
     present: snapshot.names.has(sessionName),
+    ...(options?.alongside === undefined
+      ? {}
+      : { alongsidePresent: snapshot.names.has(options.alongside) }),
     // unresponsive is only ever set true alongside readable:false in the
     // snapshot's own catch block, never otherwise — no `!snapshot.readable`
     // guard needed here.

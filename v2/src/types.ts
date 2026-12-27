@@ -2353,6 +2353,12 @@ export interface HandoffSessionResponse extends SessionView {
   replayed?: true;
 }
 
+export interface SessionBranchRenameRequest {
+  name: string;
+  project: string;
+  cwdRoot: string;
+}
+
 export interface UpdateSessionSlotsRequest {
   title?: string;
   clearTitle?: boolean;
