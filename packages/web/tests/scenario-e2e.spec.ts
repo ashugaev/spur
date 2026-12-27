@@ -526,7 +526,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
 
     await page.goto(`/sessions/${session.id}`);
     await selectSessionChat(page);
-    const textarea = page.getByPlaceholder("Message... Voice ⌘ + .");
+    const textarea = page.getByRole("tabpanel", { name: "Chat", exact: true }).getByRole("textbox");
     await expect(textarea).toBeVisible();
     await textarea.focus();
     await textarea.press("Meta+.");
