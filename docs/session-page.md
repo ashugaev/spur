@@ -16,6 +16,7 @@ Swipe horizontally to find an agent, then tap its tab. The selected tab scrolls 
 - Tap the ToDo progress line or a prompt section for task details.
 - View six active items, then 50 more per tap. Expand history for resolved items.
 - Open Terminal, Chat, Widgets or Artifacts full screen. Widgets and Artifacts appear when populated.
+- Tap a widget title to expand or collapse it. Collapsing a widget keeps its draft.
 - Use Back to return to the task. Close Tags or Runtime with ×.
 
 ## Desktop and tablet
