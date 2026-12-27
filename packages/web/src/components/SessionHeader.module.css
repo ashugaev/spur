@@ -609,9 +609,9 @@
 
   .contextTabs {
     display: grid;
-    flex: none;
+    min-width: 0;
+    flex: 1;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    border-bottom: 1px solid var(--color-border-default);
   }
 
   .contextTabs [role="tab"] {

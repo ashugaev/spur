@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
 import { FOCUS_RING_CLASS } from "@/design/classes";
 import { focusableElements } from "@/hooks/useDialogFocus";
@@ -165,16 +166,23 @@ export function SessionSheet({
         role="dialog"
       >
         <div className="mx-auto mb-1 mt-2 h-1 w-9 shrink-0 bg-[var(--color-input-border)]" />
-        <Segmented<SessionTab>
-          className={styles.contextTabs}
-          idPrefix={id}
-          label="Session context"
-          onChange={onSelect}
-          options={tabs.map((value) => ({ value, label: value }))}
-          role="tab"
-          size="session"
-          value={tab}
-        />
+        <div className="flex shrink-0 border-b border-[var(--color-border-default)]">
+          <Segmented<SessionTab>
+            className={styles.contextTabs}
+            idPrefix={id}
+            label="Session context"
+            onChange={onSelect}
+            options={tabs.map((value) => ({ value, label: value }))}
+            role="tab"
+            size="session"
+            value={tab}
+          />
+          <IconCloseButton
+            label="Close session context"
+            onClick={() => onSelect(null)}
+            sizeClass="size-11 focus-visible:-outline-offset-2"
+          />
+        </div>
         <div
           aria-labelledby={segmentedTabId(id, tab)}
           className={`${styles.contextPanel} ${FOCUS_RING_CLASS} min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere] focus-visible:-outline-offset-1`}

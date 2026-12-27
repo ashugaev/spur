@@ -467,6 +467,24 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
   });
 
+  it("closes session context from a different tab and returns focus to the opening chip", async () => {
+    render(<SessionDetail sessionId="api-a1" />);
+    await screen.findByRole("button", { name: "Agent actions" });
+    switchToPhone();
+    const task = screen.getByRole("button", { name: /^Task/ });
+    fireEvent.click(task);
+    const sheet = screen.getByRole("dialog", { name: "Session context" });
+    fireEvent.click(within(sheet).getByRole("tab", { name: "Runtime" }));
+    const close = within(sheet).getByRole("button", { name: "Close session context" });
+    expect(within(sheet).getByRole("tablist")).not.toContainElement(close);
+    expect(close).toHaveClass("size-11");
+    close.focus();
+    fireEvent.click(close);
+    expect(sheet).not.toBeInTheDocument();
+    expect(task).toHaveFocus();
+    expect(document.documentElement.style.overflow).toBe("");
+  });
+
   it("dismisses Outputs with Escape when an inline snippet uses an open dialog", async () => {
     render(<SessionDetail sessionId="api-a1" />);
     await screen.findByRole("button", { name: "Agent actions" });
