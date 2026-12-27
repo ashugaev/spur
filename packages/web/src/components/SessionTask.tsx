@@ -147,7 +147,7 @@ function TaskHeading({ session, detail = false }: { session: DashboardSession; d
           href={tracker.url}
           target="_blank"
           rel="noreferrer"
-          className={`${FOCUS_RING_CLASS} ${HARD_WRAP_TEXT_CLASS} inline-flex items-center hover:underline ${detail ? "min-h-11" : "-mt-1 min-h-6"}`}
+          className={`${FOCUS_RING_CLASS} ${HARD_WRAP_TEXT_CLASS} inline-flex min-h-11 items-center hover:underline ${detail ? "" : "-mt-3"}`}
         >
           {tracker.label === "jira" ? "Jira" : "Tracker"} {extractLinkId(tracker)}
         </a>
@@ -199,7 +199,7 @@ function TaskSummary({
       {total || error ? (
         <button
           type="button"
-          className={`${FOCUS_RING_CLASS} relative flex h-9 w-full items-center gap-2 px-4 text-left`}
+          className={`${FOCUS_RING_CLASS} relative flex min-h-11 w-full items-center gap-2 px-4 text-left`}
           onClick={(event) => onOpen(event.currentTarget)}
         >
           <TodoIcon />
@@ -240,13 +240,15 @@ function TaskSummary({
           >
             <span className={`block ${HARD_WRAP_TEXT_CLASS}`}>{view.task}</span>
           </button>
+        ) : !total && !rows.some((row) => row.text) ? (
+          <p className="py-2">No task description yet.</p>
         ) : null}
         {rows.map(({ label, text }) =>
           text ? (
             <button
               key={label}
               type="button"
-              className={`${FOCUS_RING_CLASS} flex min-h-7.5 w-full items-center gap-2 text-left`}
+              className={`${FOCUS_RING_CLASS} flex min-h-11 w-full items-center gap-2 text-left`}
               onClick={(event) => onOpen(event.currentTarget)}
             >
               <span className="w-19 shrink-0">{label}</span>

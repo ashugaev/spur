@@ -77,6 +77,7 @@ describe("SessionTask", () => {
       "https://example.org/browse/APP-123",
     );
     expect(screen.getByText("1/2")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Tracker APP-123" })).toHaveClass("min-h-11");
     expect(screen.getByText("Update mobile")).toHaveClass(
       "whitespace-pre-wrap",
       "[overflow-wrap:anywhere]",
@@ -84,11 +85,41 @@ describe("SessionTask", () => {
     expect(screen.getByText("2 queued after this turn")).toBeVisible();
     for (const label of ["Need approval", "Update mobile", "Handoff", "Auto-close", "Steps"]) {
       const trigger = screen.getByText(label).closest("button");
+      expect(trigger).toHaveClass("min-h-11");
       fireEvent.click(screen.getByText(label));
       expect(open).toHaveBeenLastCalledWith(trigger);
     }
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
+  });
+
+  it("explains an empty phone task without inventing progress or prompt actions", () => {
+    const empty = session({
+      prompt: "",
+      originalTaskPrompt: "",
+      queuedMessages: undefined,
+      selfDestruct: undefined,
+      slots: undefined,
+    });
+    render(
+      <SessionTask
+        session={empty}
+        onCopy={vi.fn()}
+        onOpen={vi.fn()}
+        todo={{
+          ...todo,
+          projection: {
+            revision: "empty",
+            status: "resolved",
+            counts: { total: 0, open: 0, held: 0, completed: 0, cancelled: 0 },
+            items: [],
+            finishOverrides: [],
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("No task description yet.")).toBeVisible();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("copies original sections and reveals raw text only when requested", () => {
