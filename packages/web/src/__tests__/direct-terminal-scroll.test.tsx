@@ -348,6 +348,22 @@ function dispatchTouch(
 }
 
 describe("DirectTerminal embedded lifetime", () => {
+  it("keeps phone commands and arrow controls reachable with connection status", async () => {
+    const { DirectTerminal } = await import("@/components/DirectTerminal");
+    render(<DirectTerminal sessionId="phone" phone hideHeader showConnectionStatusInToolbar />);
+    const controls = screen.getByTestId("direct-terminal-controls");
+    const toolbar = within(controls);
+    await waitFor(() => expect(toolbar.getByRole("status")).toHaveTextContent("Terminal connected"));
+    expect(toolbar.getByRole("button", { name: "Enter" }).parentElement).toHaveClass(
+      "[&_button]:min-h-11",
+      "[&_button]:min-w-11",
+    );
+    fireEvent.click(toolbar.getByRole("button", { name: "Open arrow controls" }));
+    expect(toolbar.getByRole("menu", { name: "Arrow controls" })).toHaveClass("bottom-full");
+    expect(toolbar.getByRole("menuitem", { name: "Arrow Up" })).toBeVisible();
+    expect(wsInstances).toHaveLength(1);
+  });
+
   it("announces inline connection changes in the toolbar without restoring the header", async () => {
     const { DirectTerminal } = await import("@/components/DirectTerminal");
     const view = render(

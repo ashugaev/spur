@@ -12,8 +12,8 @@ describe("ConversationView", () => {
         phone
         fillAvailableHeight
         entries={[
-          { kind: "tool", name: "Read", inputSummary: "first" },
-          { kind: "tool", name: "Read", inputSummary: "second" },
+          { kind: "tool", name: "Read", inputSummary: "first", timestampMs: 0 },
+          { kind: "tool", name: "Read", inputSummary: "second", timestampMs: 420_000 },
           { kind: "message", role: "user", text: "Next" },
           { kind: "message", role: "assistant", text: "Done" },
           { kind: "tool", name: "Search" },
@@ -26,6 +26,7 @@ describe("ConversationView", () => {
       />,
     );
     expect(screen.getByText("first")).not.toBeVisible();
+    expect(screen.getByText("7m")).toBeVisible();
     fireEvent.click(screen.getByText("2 tool calls"));
     expect(screen.getByText("second")).toBeVisible();
     expect(screen.getByText("You")).toBeVisible();
@@ -38,6 +39,8 @@ describe("ConversationView", () => {
       <ConversationView
         phone
         entries={[
+          { kind: "tool", name: "Read", timestampMs: 0 },
+          { kind: "tool", name: "Write", timestampMs: Number.MAX_VALUE },
           { kind: "message", role: "user", text: "Next", timestampMs: Number.MAX_VALUE },
           {
             kind: "message",
@@ -54,6 +57,7 @@ describe("ConversationView", () => {
       />,
     );
     expect(screen.getByText("You")).toHaveTextContent(/^You$/);
+    expect(screen.getByText("2 tool calls")).toHaveTextContent(/^2 tool calls$/);
     expect(screen.getByText("Next")).toBeVisible();
     expect(screen.getByText("Done")).toBeVisible();
     expect(screen.getByText("09:15")).toBeVisible();

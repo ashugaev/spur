@@ -11,6 +11,7 @@ import {
   useState,
   type Dispatch,
   type ReactNode,
+  type Ref,
   type SetStateAction,
 } from "react";
 import { createPortal } from "react-dom";
@@ -42,6 +43,7 @@ import {
   type DashboardSession,
   type RequestAnswerValue,
   type RequestOption,
+  type RequestQuestion,
   type SessionRequest,
   type SessionRequestAnswer,
   type SpurSessionArtifact,
@@ -426,6 +428,7 @@ function TextAnswerRow({
   const submit = () => {
     if (text.trim() && !disabled) onSubmit(text.trim());
   };
+  const actionSize = inline ? "size-11" : "size-8 max-sm:size-11";
   return (
     <div
       className={`flex items-center gap-2 pr-2 ${
@@ -435,7 +438,7 @@ function TextAnswerRow({
       <input
         aria-label={label}
         aria-invalid={failed || undefined}
-        className={`h-8 min-w-0 flex-1 bg-transparent placeholder:text-[var(--color-text-tertiary)] max-sm:h-11 ${FOCUS_RING_CLASS} ${
+        className={`min-w-0 flex-1 bg-transparent placeholder:text-[var(--color-text-tertiary)] ${inline ? "h-11" : "h-8 max-sm:h-11"} ${FOCUS_RING_CLASS} ${
           failed ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"
         }`}
         data-ask-text="true"
@@ -462,7 +465,7 @@ function TextAnswerRow({
       {voice.canUseVoice ? (
         <VoiceControls
           borderless
-          className={`${ICON_BUTTON_CLASS} h-8 w-8 border-transparent text-[var(--color-text-tertiary)] max-sm:h-11 max-sm:w-11`}
+          className={`${ICON_BUTTON_CLASS} ${actionSize} border-transparent text-[var(--color-text-tertiary)]`}
           groupClassName="flex items-center gap-1"
           voice={voice}
         />
@@ -470,7 +473,7 @@ function TextAnswerRow({
       <button
         aria-busy={busy || undefined}
         aria-label="Send answer"
-        className={`${ICON_BUTTON_CLASS} h-8 w-8 text-[var(--color-text-secondary)] max-sm:h-11 max-sm:w-11`}
+        className={`${ICON_BUTTON_CLASS} ${actionSize} text-[var(--color-text-secondary)]`}
         disabled={disabled || !text.trim()}
         type="button"
         onClick={submit}
@@ -701,7 +704,7 @@ function QuestionSteps({
       <button
         aria-busy={sending?.key === key || undefined}
         aria-checked={current?.multiSelect ? isChecked : undefined}
-        className={`grid min-h-10 w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 ${inline ? "px-3" : "px-4"} py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default max-sm:min-h-11 ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
+        className={`grid w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 ${inline ? "min-h-11 px-3" : "min-h-10 px-4 max-sm:min-h-11"} py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
           picked ? "disabled:opacity-100" : "disabled:opacity-50"
         } ${error ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"}`}
         data-ask-option="true"
@@ -1194,11 +1197,23 @@ export function requestPrompt(request: SessionRequest): string {
   return request.questions[request.current]?.question ?? "";
 }
 
+export function isInlineQuestion(
+  request: SessionRequest | undefined,
+): request is Extract<SessionRequest, { kind: "question" }> & { questions: [RequestQuestion] } {
+  return (
+    request?.kind === "question" &&
+    request.questions.length === 1 &&
+    !request.questions[0].multiSelect &&
+    request.questions[0].images.length === 0
+  );
+}
+
 interface NeedsInputCardProps {
   session: DashboardSession;
   onOpen?: () => void;
   onRevealDelivery?: () => void;
   inline?: boolean;
+  inlineQuestionRef?: Ref<HTMLElement>;
   dialogOpen?: boolean;
   onAnswered?: () => void;
   onSent?: (total: number) => void;
@@ -1221,6 +1236,7 @@ function SessionQuestions({
   onOpen,
   onRevealDelivery,
   inline,
+  inlineQuestionRef,
   dialogOpen,
   onAnswered,
   onSent,
@@ -1237,28 +1253,22 @@ function SessionQuestions({
       return next;
     });
   // Keep the submitting stepper across resize so a late refusal retains its Retry action.
-  const [inlineSubmission, setInlineSubmission] = useState<{ id: string; fromPhone: boolean }>();
+  const [inlineSubmission, setInlineSubmission] = useState<string>();
   const single =
-    !dialogOpen && (inline || (session.request && session.request.id === inlineSubmission?.id))
+    !dialogOpen && (inline || (session.request && session.request.id === inlineSubmission))
       ? requestAnswers.authoritativeRequest(session)
       : undefined;
   const consumed = requestAnswers.consumed(session);
   const delivery = requestAnswers.unsettled(session);
   // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
-  const showInline =
-    onAnswered &&
-    single?.kind === "question" &&
-    single.questions.length === 1 &&
-    !single.questions[0].multiSelect &&
-    single.questions[0].images.length === 0 &&
-    (!consumed || delivery !== undefined);
-  // Reveal delivery once on widening. Subsequent desktop tab choices belong to the user.
+  const showInline = onAnswered && isInlineQuestion(single) && (!consumed || delivery !== undefined);
+  // Reveal delivery once per layout transition. Subsequent pane choices belong to the user.
   const wasInline = useRef(inline);
   useLayoutEffect(() => {
-    const widened = wasInline.current && !inline;
+    const changed = wasInline.current !== inline;
     wasInline.current = inline;
-    if (widened && showInline && inlineSubmission?.fromPhone && delivery) onRevealDelivery?.();
-  }, [inline, showInline, inlineSubmission, delivery, onRevealDelivery]);
+    if (changed && showInline && single.id === inlineSubmission) onRevealDelivery?.();
+  }, [inline, showInline, single, inlineSubmission, onRevealDelivery]);
   return (
     <>
       {Array.from(drafts, ([id, text]) =>
@@ -1282,13 +1292,15 @@ function SessionQuestions({
       {showInline ? (
         <section
           aria-label="Agent questions"
-          className="border border-[var(--color-border-strong)]"
+          className={`border border-[var(--color-border-strong)] ${FOCUS_RING_CLASS}`}
+          ref={inlineQuestionRef}
+          tabIndex={-1}
         >
           <QuestionSteps
             inlineDraft={{
               text: drafts.get(single.id) ?? "",
               setText: (value) => updateDraft(single.id, value),
-              onSubmit: () => setInlineSubmission({ id: single.id, fromPhone: Boolean(inline) }),
+              onSubmit: () => setInlineSubmission(single.id),
             }}
             key={single.id}
             request={single}

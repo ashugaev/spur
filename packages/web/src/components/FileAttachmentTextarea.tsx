@@ -116,7 +116,7 @@ export function FileAttachmentTextarea({
         <div
           className={
             toolbar
-              ? "flex items-center [&_button]:size-11 [&_button]:border-0"
+              ? "flex flex-1 items-center justify-between [&_button]:size-11 [&_button]:border-0"
               : "pointer-events-auto flex items-center gap-1.5"
           }
         >

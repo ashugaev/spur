@@ -83,6 +83,9 @@ describe("FileAttachmentTextarea", () => {
     expect(screen.getByRole("button", { name: "Queue" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Clear text" })).toHaveClass("min-h-11", "min-w-11");
     expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
+    const tools = screen.getByRole("button", { name: "Attach file" }).parentElement;
+    expect(tools).toHaveClass("flex-1", "justify-between");
+    expect(tools).toContainElement(screen.getByRole("button", { name: "Start voice recording" }));
     fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
     expect(voice.toggleRecording).toHaveBeenCalledOnce();
     expect(screen.getByRole("textbox")).toHaveValue("Draft");

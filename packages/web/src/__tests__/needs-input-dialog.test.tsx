@@ -1,6 +1,11 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NeedsInputCard, NeedsInputDialog, needsInputLabel } from "@/components/NeedsInputDialog";
+import {
+  isInlineQuestion,
+  NeedsInputCard,
+  NeedsInputDialog,
+  needsInputLabel,
+} from "@/components/NeedsInputDialog";
 import { requestAnswers } from "@/lib/request-answers";
 import type { DashboardSession, SessionRequest, SpurSessionArtifact } from "@/lib/types";
 
@@ -170,6 +175,30 @@ describe("needsInputLabel", () => {
 describe("inline phone questions", () => {
   const single = { ...request, questions: [request.questions[1]], answers: [], current: 0 };
 
+  it("exposes one focus target for simple questions and keeps complex flows in the dialog", () => {
+    const inlineQuestionRef: { current: HTMLElement | null } = { current: null };
+    const question = single.questions[0];
+    expect(isInlineQuestion(single)).toBe(true);
+    expect(isInlineQuestion(request)).toBe(false);
+    expect(isInlineQuestion(undefined)).toBe(false);
+    expect(isInlineQuestion({ ...single, questions: [{ ...question, multiSelect: true }] })).toBe(
+      false,
+    );
+    expect(isInlineQuestion({ ...single, questions: [{ ...question, images: ["file"] }] })).toBe(
+      false,
+    );
+    render(
+      <NeedsInputCard
+        inline
+        inlineQuestionRef={inlineQuestionRef}
+        session={makeSession(single)}
+        onAnswered={vi.fn()}
+      />,
+    );
+    inlineQuestionRef.current?.focus();
+    expect(screen.getByRole("region", { name: "Agent questions" })).toHaveFocus();
+  });
+
   it("keeps voice input but omits the desktop shortcut from the inline placeholder", async () => {
     vi.spyOn(global, "fetch").mockResolvedValueOnce(Response.json({ available: true }));
     render(<NeedsInputCard inline session={makeSession(single)} onAnswered={vi.fn()} />);
@@ -207,9 +236,11 @@ describe("inline phone questions", () => {
     const session = makeSession(single);
     const onSent = vi.fn();
     const onAnswered = vi.fn();
+    const onRevealDelivery = vi.fn();
     const card = (inline: boolean) => (
       <NeedsInputCard
         inline={inline}
+        onRevealDelivery={onRevealDelivery}
         session={requestAnswers.project(session)}
         onAnswered={onAnswered}
         onSent={onSent}
@@ -223,6 +254,9 @@ describe("inline phone questions", () => {
     expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
     expect(onSent).not.toHaveBeenCalled();
     rerender(card(true));
+    expect(onRevealDelivery).toHaveBeenCalledTimes(2);
+    rerender(card(true));
+    expect(onRevealDelivery).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
     expect(screen.getByRole("button", { name: /Tabs in header/ })).toBeDisabled();
     release();
@@ -271,7 +305,7 @@ describe("inline phone questions", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed");
     const replacement = makeSession({ ...single, id: "replacement" });
     rerender(card(replacement, false));
-    expect(onRevealDelivery).toHaveBeenCalledOnce();
+    expect(onRevealDelivery).toHaveBeenCalledTimes(2);
     rerender(card(replacement, true));
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("textbox")).toBeEnabled();
@@ -284,9 +318,11 @@ describe("inline phone questions", () => {
     const { bodies, release } = mockAnswers([400, 200], true);
     const session = makeSession(single);
     const onSent = vi.fn();
+    const onRevealDelivery = vi.fn();
     const card = (inline: boolean) => (
       <NeedsInputCard
         inline={inline}
+        onRevealDelivery={onRevealDelivery}
         session={requestAnswers.project(session)}
         onAnswered={vi.fn()}
         onSent={onSent}
@@ -305,6 +341,8 @@ describe("inline phone questions", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
     release();
     expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
+    rerender(card(true));
+    expect(onRevealDelivery).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("textbox")).toBe(input);
     expect(input).toHaveValue("typed answer");
     expect(bodies).toHaveLength(1);

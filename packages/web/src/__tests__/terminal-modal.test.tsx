@@ -6,15 +6,29 @@ vi.mock("@/components/DirectTerminal", () => ({
     onClose,
     title,
     model,
+    hideHeader,
+    showConnectionStatusInToolbar,
+    sessionId,
   }: {
     onClose: () => void;
     title?: string;
     model?: string;
+    hideHeader: boolean;
+    showConnectionStatusInToolbar: boolean;
+    sessionId: string;
   }) => (
-    <div data-testid="direct-terminal" data-model={model} data-title={title}>
-      <button onClick={onClose} type="button">
-        close
-      </button>
+    <div
+      data-testid="direct-terminal"
+      data-model={model}
+      data-title={title}
+      data-session={sessionId}
+    >
+      {showConnectionStatusInToolbar ? <span>Connection status</span> : null}
+      {hideHeader ? null : (
+        <button onClick={onClose} type="button">
+          close
+        </button>
+      )}
     </div>
   ),
 }));
@@ -53,6 +67,39 @@ function makeSession(): DashboardSession {
 }
 
 describe("TerminalModal", () => {
+  it("uses the phone Back bar with a single terminal and keeps connection status accessible", () => {
+    const onClose = vi.fn();
+    const { unmount } = render(<TerminalModal phone session={makeSession()} onClose={onClose} />);
+    expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-session", "tmux-1");
+    expect(screen.getByText("Connection status")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "close" })).toBeNull();
+    expect(screen.getByRole("dialog")).toHaveClass(
+      "pt-[var(--safe-top)]",
+      "pb-[var(--safe-bottom)]",
+    );
+    expect(document.documentElement.style.overflow).toBe("hidden");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    unmount();
+    expect(document.documentElement.style.overflow).toBe("");
+  });
+
+  it("retains the sidecar target and default header", () => {
+    render(
+      <TerminalModal
+        session={makeSession()}
+        tmuxSessionOverride="sidecar-web"
+        titleSuffix="web"
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-session", "sidecar-web");
+    expect(screen.getByRole("button", { name: "close" })).toBeVisible();
+    expect(screen.queryByText("Connection status")).toBeNull();
+  });
+
   it("renders the mocked DirectTerminal", () => {
     render(<TerminalModal session={makeSession()} onClose={() => undefined} />);
     expect(screen.getByTestId("direct-terminal")).toBeInTheDocument();

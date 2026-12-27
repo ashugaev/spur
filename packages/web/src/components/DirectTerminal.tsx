@@ -62,6 +62,7 @@ interface DirectTerminalProps {
   /** Embedded in a dialog that already carries a title and close button. */
   hideHeader?: boolean;
   showConnectionStatusInToolbar?: boolean;
+  phone?: boolean;
   /** Phone-only Esc, up and down keys under the terminal, for native CLI prompts; Enter is in the control row. */
   keyBar?: boolean;
   visible?: boolean;
@@ -263,6 +264,7 @@ export function DirectTerminal({
   closeButtonClassName,
   hideHeader = false,
   showConnectionStatusInToolbar = false,
+  phone = false,
   keyBar = false,
   visible = true,
   autoFocus = true,
@@ -1134,7 +1136,12 @@ export function DirectTerminal({
         )}
         data-testid="direct-terminal-controls"
       >
-        <div className="flex flex-wrap items-center gap-1 sm:flex-nowrap">
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-1",
+            phone ? "[&_button]:min-h-11 [&_button]:min-w-11" : "sm:flex-nowrap",
+          )}
+        >
           <div className="relative" ref={hotkeyMenuRef}>
             <button
               aria-expanded={hotkeysOpen}
@@ -1149,7 +1156,10 @@ export function DirectTerminal({
             {hotkeysOpen ? (
               <div
                 aria-label={`${agent} shortcuts`}
-                className="absolute bottom-9 left-0 z-20 flex max-h-72 min-w-[18rem] flex-col overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] p-1 shadow-overlay"
+                className={cn(
+                  "absolute bottom-full left-0 z-20 mb-1 flex min-w-[18rem] flex-col overflow-y-auto border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] p-1 shadow-overlay",
+                  phone ? "max-h-[min(18rem,50dvh)]" : "max-h-72",
+                )}
                 role="menu"
               >
                 <div className="border-b border-[var(--color-border-subtle)] px-2 py-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]">
@@ -1287,7 +1297,7 @@ export function DirectTerminal({
             {arrowsOpen ? (
               <div
                 aria-label="Arrow controls"
-                className="absolute bottom-9 right-0 z-20 flex flex-col items-end gap-1"
+                className="absolute bottom-full right-0 z-20 mb-1 flex flex-col items-end gap-1"
                 role="menu"
               >
                 {TERMINAL_ARROW_CONTROLS.map((arrow) => (
@@ -1307,7 +1317,7 @@ export function DirectTerminal({
           </div>
           <div className="relative ml-2">
             {voice.recording && !voice.voiceModalOpen ? (
-              <div className="absolute bottom-9 right-0 z-20 flex flex-col items-end gap-1">
+              <div className="absolute bottom-full right-0 z-20 mb-1 flex flex-col items-end gap-1">
                 <button
                   aria-label="Edit voice transcript"
                   className={terminalFloatingVoiceButtonClass}
@@ -1359,7 +1369,7 @@ export function DirectTerminal({
                 )}
                 groupClassName="absolute bottom-0 right-0 z-20 flex flex-col items-end gap-1"
                 onRetrySend={submitVoiceDraft}
-                slotClassName="relative h-8 w-8 sm:w-10"
+                slotClassName={phone ? "relative size-11" : "relative h-8 w-8 sm:w-10"}
               />
             )}
           </div>

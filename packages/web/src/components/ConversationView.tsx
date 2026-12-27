@@ -77,6 +77,10 @@ function messagesAsEntries(messages: ConversationMessage[]): TranscriptEntry[] {
   }));
 }
 
+function validTimestamp(ms: number | undefined): ms is number {
+  return ms !== undefined && Number.isFinite(new Date(ms).getTime());
+}
+
 function MessageEntryRow({
   entry,
   phoneAgent,
@@ -84,8 +88,6 @@ function MessageEntryRow({
   entry: Extract<TranscriptEntry, { kind: "message" }>;
   phoneAgent?: string;
 }) {
-  const timestamp =
-    phoneAgent && entry.timestampMs !== undefined ? new Date(entry.timestampMs) : null;
   return (
     <div
       className={
@@ -103,9 +105,9 @@ function MessageEntryRow({
       {phoneAgent ? (
         <div className="mb-1.5 flex items-center gap-2 text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
           {entry.role === "user" ? "You" : phoneAgent}
-          {timestamp && Number.isFinite(timestamp.getTime()) ? (
+          {validTimestamp(entry.timestampMs) ? (
             <span className="text-meta font-normal tracking-normal">
-              {formatClockTime(timestamp.toISOString())}
+              {formatClockTime(new Date(entry.timestampMs).toISOString())}
             </span>
           ) : null}
         </div>
@@ -398,12 +400,17 @@ export function ConversationView({
         calls.push(<ToolEntryRow key={startIndex + index} entry={next} />);
         next = items[index + 1];
       }
+      const start = entry.timestampMs;
+      const end = items[index].timestampMs;
       rows.push(
         <details key={key}>
           <summary
             className={`${FOCUS_RING_CLASS} min-h-11 cursor-pointer py-3 text-[var(--color-text-secondary)]`}
           >
             {calls.length} tool calls
+            {validTimestamp(start) && validTimestamp(end) && end > start ? (
+              <span className="float-right text-label">{formatDuration(end - start)}</span>
+            ) : null}
           </summary>
           {calls}
         </details>,
@@ -445,7 +452,7 @@ export function ConversationView({
         ref={scrollRef}
         onScroll={handleScroll}
         data-testid="conversation-scroll"
-        className={`flex flex-col overflow-y-auto overflow-x-hidden ${phone ? "gap-3.5 px-3 py-3.5" : "gap-2 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3"} ${fillAvailableHeight ? "min-h-0 flex-1" : "max-h-[50dvh] lg:max-h-[min(60dvh,40rem)]"}`}
+        className={`flex flex-col overflow-y-auto overflow-x-hidden ${phone ? "gap-3.5 px-4 py-3.5" : "gap-2 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] p-3"} ${fillAvailableHeight ? "min-h-0 flex-1" : "max-h-[50dvh] lg:max-h-[min(60dvh,40rem)]"}`}
       >
         {isLoadingOlder ? (
           <div
