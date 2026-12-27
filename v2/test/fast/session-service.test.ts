@@ -85421,6 +85421,10 @@ describe("SessionService", () => {
             ? vi.spyOn(internals, "ensureDeliveryRunner").mockImplementation(() => {})
             : undefined;
           if (dashboardRefresh) await internals.refreshDashboardCacheEntry(row);
+          const previousHistory =
+            compatible && !dashboardRead
+              ? structuredClone((await service.get(row.id)).stateHistory)
+              : undefined;
           const previousDashboard = internals.dashboardCache.get(row.id);
           const previousState = internals.stateCache.get(row.id);
           if (attentionSweep) {
@@ -85468,10 +85472,10 @@ describe("SessionService", () => {
               expect(view).toMatchObject({ id: row.id, status: "running", lifecycle: receipt });
               expect(lifecycle.snapshot(row.id)).toBe(receipt);
               expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
-              if (!dashboardRead)
-                expect(view && "stateHistory" in view ? view.stateHistory : undefined).toEqual(
-                  row.stateHistory,
-                );
+              if (!dashboardRead) {
+                expect(previousHistory?.at(-1)).toMatchObject({ state: "error" });
+                expect(view).toMatchObject({ stateHistory: previousHistory });
+              }
               if (committedSend) {
                 expect(
                   view && "queuedMessages" in view ? view.queuedMessages : undefined,
