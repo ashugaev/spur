@@ -29,6 +29,16 @@ function render(ui: ReactElement) {
   return rtlRender(ui, { wrapper: TestProviders });
 }
 
+async function selectChat() {
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat", exact: true }));
+}
+
+async function renderChat(ui: ReactElement) {
+  const view = render(ui);
+  await selectChat();
+  return view;
+}
+
 function sessionActionsTrigger() {
   return (
     screen.queryByRole("button", { name: "Agent actions" }) ??
@@ -1093,7 +1103,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByPlaceholderText(/^Message\.\.\./)).toBeInTheDocument();
@@ -1205,7 +1215,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
@@ -1254,7 +1264,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
@@ -1304,7 +1314,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
@@ -1358,7 +1368,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
@@ -1402,7 +1412,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
@@ -1512,7 +1522,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByPlaceholderText(/^Message\.\.\./)).toBeInTheDocument();
@@ -1567,7 +1577,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Start voice recording" })).toBeInTheDocument();
@@ -2426,7 +2436,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("link", { name: "isolated-daemon" })).toHaveAttribute(
@@ -3315,7 +3325,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /dialog/i })).toBeInTheDocument();
@@ -3398,7 +3408,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /dialog/i })).toBeInTheDocument();
@@ -3436,7 +3446,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     // Wait for the conversation fetch (hasMore: true) to land, not just the
     // static heading — the scroll handler's guard needs hasMore already set.
@@ -3506,6 +3516,7 @@ describe("SessionDetail voice input", () => {
       await act(async () => {
         render(<SessionDetail sessionId="api-a1" />);
       });
+      fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       expect(screen.getByText("Original prompt")).toBeInTheDocument();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(4_000);
@@ -3603,6 +3614,7 @@ describe("SessionDetail voice input", () => {
       await act(async () => {
         render(<SessionDetail sessionId="api-a1" />);
       });
+      fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       expect(screen.getByText("Original prompt")).toBeInTheDocument();
       const scrollEl = screen.getByTestId("conversation-scroll");
       Object.defineProperty(scrollEl, "scrollTop", {
@@ -3705,7 +3717,7 @@ describe("SessionDetail voice input", () => {
         }
         throw new Error(`Unexpected fetch: ${url}`);
       });
-      const { rerender } = render(<SessionDetail sessionId="api-a1" />);
+      const { rerender } = await renderChat(<SessionDetail sessionId="api-a1" />);
       await screen.findByText("Original prompt");
       const scrollEl = screen.getByTestId("conversation-scroll");
       Object.defineProperty(scrollEl, "scrollTop", {
@@ -3724,6 +3736,7 @@ describe("SessionDetail voice input", () => {
 
       if (cancellation === "session") {
         rerender(<SessionDetail sessionId="api-b2" />);
+        await selectChat();
         await waitFor(() =>
           expect(fetchMock).toHaveBeenCalledWith(
             "/api/sessions/api-b2/conversation",
@@ -3825,7 +3838,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByText("Original prompt")).toBeInTheDocument();
@@ -3913,6 +3926,7 @@ describe("SessionDetail voice input", () => {
       await act(async () => {
         ({ unmount } = render(<SessionDetail sessionId="api-a1" />));
       });
+      fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       expect(screen.getByText("page-200")).toBeInTheDocument();
       const scroll = pagingScroll();
       return { scroll, requests, unmount };
@@ -4121,7 +4135,7 @@ describe("SessionDetail voice input", () => {
         }
         throw new Error(`Unexpected fetch: ${url}`);
       });
-      const { rerender, unmount } = render(<SessionDetail sessionId="api-a1" />);
+      const { rerender, unmount } = await renderChat(<SessionDetail sessionId="api-a1" />);
       try {
         await waitFor(() => {
           expect(screen.getByText("Original prompt")).toBeInTheDocument();
@@ -4132,6 +4146,7 @@ describe("SessionDetail voice input", () => {
         });
         expect(screen.getByLabelText("Loading older messages")).toBeInTheDocument();
         rerender(<SessionDetail sessionId="api-b2" />);
+        await selectChat();
         await waitFor(() => {
           expect(fetchedUrls).toContain("/api/sessions/api-b2/conversation");
           expect(screen.getByText("page-200")).toBeInTheDocument();
@@ -4186,7 +4201,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const dialogSection = (await screen.findByRole("heading", { name: /dialog/i })).parentElement;
     const queuedSection = (await screen.findByRole("heading", { name: /queued messages/i }))
@@ -4240,7 +4255,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const dialogSection = (await screen.findByRole("heading", { name: /dialog/i })).parentElement;
     expect(dialogSection).not.toBeNull();
@@ -4317,7 +4332,7 @@ describe("SessionDetail voice input", () => {
         throw new Error(`Unexpected fetch: ${url}`);
       });
 
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       await screen.findByRole("heading", { name: /dialog/i });
 
@@ -4380,7 +4395,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     expect(await screen.findByRole("heading", { name: "Summary" })).toBeInTheDocument();
     expect(screen.getByText("first item")).toBeInTheDocument();
@@ -4406,7 +4421,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "Queued follow up" } });
@@ -4450,7 +4465,7 @@ describe("SessionDetail voice input", () => {
         }
         throw new Error(`Unexpected fetch: ${url}`);
       });
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       const queue = screen.getByRole("button", { name: "Queue" });
@@ -4502,7 +4517,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "Draft to clear" } });
@@ -4527,7 +4542,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await screen.findByPlaceholderText(/^Message\.\.\./);
     expect(screen.getByRole("button", { name: /^send now$/i })).toHaveTextContent("⌘ + ⏎");
@@ -4553,7 +4568,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "Immediate hotkey send" } });
@@ -4593,7 +4608,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText("Message... Voice ⌘ + .");
 
@@ -4628,7 +4643,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "First line" } });
@@ -4659,7 +4674,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "Maybe lost" } });
@@ -4732,7 +4747,7 @@ describe("SessionDetail voice input", () => {
 
     it("shows the ask card above Message with waiting time, progress and the current prompt", async () => {
       mockRequestFetch(200);
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const card = await screen.findByRole("region", { name: "Agent questions" });
       expect(within(card).getByText("Your turn")).toBeInTheDocument();
@@ -4746,7 +4761,7 @@ describe("SessionDetail voice input", () => {
 
     it("Answer opens the ask modal; the last pick posts its index and shows Answers sent", async () => {
       const posts = mockRequestFetch(200);
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const card = await screen.findByRole("region", { name: "Agent questions" });
       fireEvent.click(within(card).getByRole("button", { name: "Answer" }));
@@ -4768,7 +4783,7 @@ describe("SessionDetail voice input", () => {
 
     it("composer Send now answers the pending question", async () => {
       const posts = mockRequestFetch(200);
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Use the account zone" } });
@@ -4791,7 +4806,7 @@ describe("SessionDetail voice input", () => {
         reject = fail;
       });
       const posts = mockRequestFetch(200, response);
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "My unconfirmed draft" } });
       fireEvent.click(screen.getByRole("button", { name: "Send now" }));
@@ -4817,7 +4832,7 @@ describe("SessionDetail voice input", () => {
 
     it("composer keeps the text and sends nothing when the question was answered meanwhile", async () => {
       const posts = mockRequestFetch(409);
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       const sessionLoads = () =>
@@ -4899,7 +4914,7 @@ describe("SessionDetail voice input", () => {
         throw new Error(`Unexpected fetch: ${url}`);
       });
 
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       expect(
         await screen.findByText("Agent did not confirm: “/pr-comments-fix 986”"),
@@ -4940,7 +4955,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "After the turn" } });
@@ -4969,7 +4984,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
     fireEvent.change(textarea, { target: { value: "Send immediately" } });
@@ -5030,7 +5045,7 @@ describe("SessionDetail voice input", () => {
 
     it("shows the hold, blocks Send now and row send, and queues from the hotkey", async () => {
       const fetchMock = mockPendingLaunchFetch();
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       expect(
         await screen.findByText(/Agent has not confirmed the last prompt/),
@@ -5053,7 +5068,7 @@ describe("SessionDetail voice input", () => {
 
     it("submits the pending prompt from the banner and clears the hold", async () => {
       const fetchMock = mockPendingLaunchFetch();
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       fireEvent.click(await screen.findByRole("button", { name: "Submit prompt" }));
 
@@ -5100,7 +5115,7 @@ describe("SessionDetail voice input", () => {
 
     it("labels the session starting, keeps Queue, and disables Send now with the reason", async () => {
       mockSpawningSessionFetch();
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Queued while starting" } });
@@ -5139,7 +5154,7 @@ describe("SessionDetail voice input", () => {
         }
         throw new Error(`Unexpected fetch: ${url}`);
       });
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       expect(
         await screen.findByRole("button", { name: "Send queued message #1 now" }),
@@ -5152,7 +5167,7 @@ describe("SessionDetail voice input", () => {
 
     it("queues from the primary hotkey instead of sending now", async () => {
       const fetchMock = mockSpawningSessionFetch();
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Queued by hotkey" } });
@@ -5175,7 +5190,7 @@ describe("SessionDetail voice input", () => {
             headers: { "content-type": "application/json" },
           }),
       );
-      render(<SessionDetail sessionId="api-a1" />);
+      await renderChat(<SessionDetail sessionId="api-a1" />);
 
       const textarea = await screen.findByPlaceholderText(/^Message\.\.\./);
       fireEvent.change(textarea, { target: { value: "Refused" } });
@@ -5214,7 +5229,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /queued messages/i })).toBeInTheDocument();
@@ -5251,7 +5266,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /queued messages/i })).toBeInTheDocument();
@@ -5275,7 +5290,7 @@ describe("SessionDetail voice input", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /dialog/i })).toBeInTheDocument();
@@ -5522,6 +5537,7 @@ describe("SessionDetail polling", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(4_000);
     });
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     expect(heldPollSignal?.aborted).toBe(false);
 
     fireEvent.change(screen.getByPlaceholderText(/^Message\.\.\./), {
@@ -9707,7 +9723,7 @@ describe("SessionDetail links", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
 
     await waitFor(() => {
       expect(screen.getByRole("link", { name: "docs" })).toHaveAttribute("href", docsUrl);
@@ -10471,6 +10487,7 @@ describe("SessionDetail lifecycle operation", () => {
       );
       render(<SessionDetail sessionId="api-a1" />);
       await advance();
+      fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       fireEvent.change(screen.getByPlaceholderText(/^Message\.\.\./), {
         target: { value: "Wait for settlement" },
       });
@@ -10956,7 +10973,7 @@ describe("SessionDetail snippets", () => {
       queued: ["follow-up"],
       files: { [`snippet.${SID}.picker.html`]: manifestHtml("picker", "Picker") },
     });
-    render(<SessionDetail sessionId={SID} />);
+    await renderChat(<SessionDetail sessionId={SID} />);
     const dialogHeading = await screen.findByRole("heading", { name: /dialog/i });
     const queued = screen.getByRole("heading", { name: /queued messages/i });
     fireEvent.click(screen.getByRole("tab", { name: /^Widgets/ }));
@@ -11149,6 +11166,7 @@ describe("SessionDetail functional panes", () => {
   it("keeps all four real panes, empty states, draft and attachments through switching", async () => {
     render(<SessionDetail sessionId="api-a1" />);
     const chat = await screen.findByRole("tab", { name: "Chat" });
+    fireEvent.click(chat);
     expect(chat).toHaveAttribute("aria-selected", "true");
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual([
       "Terminal",
@@ -11166,7 +11184,6 @@ describe("SessionDetail functional panes", () => {
     expect(screen.getByRole("tabpanel", { name: /^Widgets/ })).toHaveTextContent("No widgets.");
     fireEvent.click(screen.getByRole("tab", { name: /^Artifacts/ }));
     expect(screen.getByRole("tabpanel", { name: /^Artifacts/ })).toHaveTextContent("No artifacts.");
-    expect(terminalMounted).not.toHaveBeenCalled();
     fireEvent.click(chat);
     expect(screen.getByPlaceholderText(/^Message/)).toBe(message);
     expect(message).toHaveValue("Retain this draft");
@@ -11176,6 +11193,7 @@ describe("SessionDetail functional panes", () => {
 
   it("keeps the transcript scroll container and composer mounted in fluid desktop Chat", async () => {
     render(<SessionDetail sessionId="api-a1" />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
     const transcript = await screen.findByTestId("conversation-scroll");
     const composer = screen.getByPlaceholderText(/^Message/);
     expect(transcript).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
@@ -11190,10 +11208,15 @@ describe("SessionDetail functional panes", () => {
     expect(screen.getByPlaceholderText(/^Message/)).toBe(composer);
   });
 
-  it("retains one main terminal and its draft through pane changes and same-instance fullscreen", async () => {
+  it("opens the native terminal by default and retains its draft through pane changes and fullscreen", async () => {
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Terminal" }));
+    expect(await screen.findByRole("tab", { name: "Terminal" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     const draft = await screen.findByRole("textbox", { name: "Native terminal draft" });
+    expect(draft).toBeVisible();
+    expect(window.location.search).toBe("");
     expect(screen.queryByText(/^Direct terminal title /)).not.toBeInTheDocument();
     fireEvent.change(draft, { target: { value: "native input" } });
     fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
@@ -11296,6 +11319,8 @@ describe("SessionDetail functional panes", () => {
 
   it("resets selected-agent drafts, files and terminal ownership on a route change", async () => {
     const view = render(<SessionDetail sessionId="api-a1" />);
+    const terminal = await screen.findByRole("textbox", { name: "Native terminal draft" });
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     const message = await screen.findByPlaceholderText(/^Message/);
     fireEvent.change(message, { target: { value: "Only for the first agent" } });
     fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, {
@@ -11326,20 +11351,23 @@ describe("SessionDetail functional panes", () => {
     });
     await waitFor(() => expect(read).toHaveBeenCalledWith(oldFile));
 
-    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
-    await screen.findByRole("textbox", { name: "Native terminal draft" });
     current = sessionFixture({ id: "api-b2", tmuxSession: "api-b2" });
     view.rerender(<SessionDetail sessionId="api-b2" />);
     await screen.findByLabelText("claude api-b2");
-    expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("textbox", { name: "Native terminal draft" })).not.toBe(
+      terminal,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     expect(screen.getByPlaceholderText(/^Message/)).toHaveValue("");
     expect(screen.queryByText("first-agent.txt")).not.toBeInTheDocument();
-    expect(terminalDisposed).toHaveBeenCalledOnce();
-    expect(terminalMounted).toHaveBeenCalledOnce();
+    expect(terminalDisposed.mock.calls).toEqual([["api-a1"]]);
+    expect(terminalMounted.mock.calls).toEqual([["api-a1"], ["api-b2"]]);
 
     current = sessionFixture();
     view.rerender(<SessionDetail sessionId="api-a1" />);
     await screen.findByLabelText("claude api-a1");
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.change(document.querySelector<HTMLInputElement>('input[type="file"]')!, {
       target: { files: [new File(["current"], "current-draft.txt", { type: "text/plain" })] },
     });
@@ -11364,7 +11392,7 @@ describe("SessionDetail functional panes", () => {
     fireEvent.click(close);
     expect(window.location.search).toBe("?project=api");
     expect(window.location.hash).toBe("#context");
-    expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("button", { name: "Open pane fullscreen" })).toHaveFocus();
     const count = push.mock.calls.length;
     act(() => {
@@ -11376,10 +11404,13 @@ describe("SessionDetail functional panes", () => {
     expect(terminalMounted).toHaveBeenCalledOnce();
   });
 
-  it("retains a selectable unavailable Terminal with real recovery and no attachment", async () => {
+  it("opens an unavailable Terminal by default with real recovery and no attachment", async () => {
     current = sessionFixture({ status: "stopped", state: "stopped", runtimeAlive: false });
     render(<SessionDetail sessionId="api-a1" />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Terminal" }));
+    expect(await screen.findByRole("tab", { name: "Terminal" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(screen.getByRole("tabpanel", { name: "Terminal" })).toHaveTextContent(
       "Terminal unavailable",
     );
@@ -11442,7 +11473,7 @@ describe("SessionDetail usage limit override", () => {
       sessionId: "api-a1",
       resetAt: null,
     });
-    render(<SessionDetail sessionId="api-a1" />);
+    await renderChat(<SessionDetail sessionId="api-a1" />);
     fireEvent.change(await screen.findByPlaceholderText(/^Message\.\.\./), {
       target: { value: "continue" },
     });

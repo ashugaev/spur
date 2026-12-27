@@ -9,6 +9,7 @@ import {
   makeWorkingSession,
   mockSessions,
   installApiRouteGuardsOnContext,
+  selectSessionChat,
   type ProjectInfo,
 } from "./fixtures.js";
 
@@ -445,6 +446,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "Message voice transcript");
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await page.getByRole("button", { name: /stop voice recording/i }).click();
 
@@ -465,6 +467,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "unused", { onRequest: () => (transcribeCalls += 1) });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await page.getByRole("button", { name: /cancel voice recording/i }).click();
 
@@ -483,11 +486,13 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "Recovered message recording", { failFirstAttempts: 3 });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await page.getByRole("button", { name: /stop voice recording/i }).click();
 
     await expect(page.getByText(/Failed to transcribe audio after 3 attempts/i)).toBeVisible();
     await page.reload();
+    await selectSessionChat(page);
     await expect(page.getByRole("button", { name: /retry failed voice recording/i })).toBeVisible();
     await page.getByRole("button", { name: /retry failed voice recording/i }).click();
 
@@ -503,6 +508,7 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceStatus(page);
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
 
     await expect(
@@ -519,8 +525,9 @@ test.describe("scenario migration E2E: session composer voice", () => {
     await mockVoiceTranscribe(page, "Message hotkey transcript");
 
     await page.goto(`/sessions/${session.id}`);
-    await expect(page.getByPlaceholder("Message... Voice ⌘ + .")).toBeVisible();
-    const textarea = page.locator("textarea").first();
+    await selectSessionChat(page);
+    const textarea = page.getByPlaceholder("Message... Voice ⌘ + .");
+    await expect(textarea).toBeVisible();
     await textarea.focus();
     await textarea.press("Meta+.");
     await expect(page.getByRole("button", { name: /stop voice recording/i })).toBeVisible();

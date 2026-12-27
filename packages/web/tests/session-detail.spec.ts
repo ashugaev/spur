@@ -16,6 +16,7 @@ import {
   mockPrStatusFor,
   mockSpawnDefaults,
   installApiRouteGuardsOnContext,
+  selectSessionChat,
 } from "./fixtures.js";
 
 type ElementBox = {
@@ -353,7 +354,7 @@ async function expectTerminalAvailability(page: Page, available: boolean) {
     await expect(terminal).toContainText("Terminal unavailable");
     await expect(surface).toHaveCount(0);
   }
-  await page.getByRole("tab", { name: "Chat", exact: true }).click();
+  await selectSessionChat(page);
 }
 
 function sessionStatus(page: Page): Locator {
@@ -1541,6 +1542,7 @@ test.describe("S2: Actions bar", () => {
       });
       await mockTerminalWebSocket(page);
       await page.goto(`/sessions/${session.id}`);
+      if (width === 1440) await selectSessionChat(page);
 
       await expect(page.getByText("Conversation stays first.")).toBeVisible();
       await expect(page.getByText("A visible session error")).toBeVisible();
@@ -1585,14 +1587,19 @@ test.describe("S2: Actions bar", () => {
     });
   }
 
-  test("the Terminal tab opens an attachable session inline", async ({ page }) => {
+  test("desktop entry opens an attachable Terminal inline by default", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s2-1" });
     await mockSessionDetail(page, session);
     await mockTerminalWebSocket(page);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
+    await expect(page.getByRole("tab", { name: "Terminal", exact: true })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
+    await expect(terminal).toBeVisible();
+    await expect(page).not.toHaveURL(/terminal=/);
     await expect(terminal.getByTestId("direct-terminal-surface")).toHaveAttribute(
       "data-ws-status",
       "connected",
@@ -1632,6 +1639,7 @@ test.describe("S2: Actions bar", () => {
     await mockSessionDetail(page, session);
     await mockSessionConversation(page, session.id, "waiting");
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await expect(page.locator("header").getByText("completed", { exact: true })).toBeVisible();
     await expect(page.getByPlaceholder("Message...")).toBeEnabled();
     await expect(page.getByRole("button", { name: "Close Session" })).toHaveAttribute(
@@ -1811,6 +1819,7 @@ test.describe("S2: Actions bar", () => {
     });
     await page.goto(`/sessions/${session.id}`);
     await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await selectSessionChat(page);
     await expect(page.getByText("Which target?")).toBeVisible();
     await expect(page.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
     await page
@@ -1873,6 +1882,7 @@ test.describe("S2: Actions bar", () => {
     });
     await page.goto(`/sessions/${session.id}`);
     await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await selectSessionChat(page);
     await expect(page.getByRole("button", { name: "Send queued message #1 now" })).toBeDisabled();
     const composer = page.getByPlaceholder("Message...");
     await composer.fill(message);
@@ -2278,12 +2288,11 @@ test.describe("S2: Actions bar", () => {
     expect(completeBodies[1].operationId).not.toBe(completeBodies[0].operationId);
   });
 
-  test("the Terminal tab shows an unavailable session when completed", async ({ page }) => {
+  test("desktop entry opens the unavailable Terminal when completed", async ({ page }) => {
     const session = makeCompletedSession({ id: "detail-s2-6" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
 
-    await page.getByRole("tab", { name: "Terminal", exact: true }).click();
     const terminal = page.getByRole("tabpanel", { name: "Terminal", exact: true });
     await expect(terminal).toContainText("Terminal unavailable");
     await expect(terminal.getByTestId("direct-terminal-surface")).toHaveCount(0);
@@ -3095,6 +3104,7 @@ test.describe("S2b: Conversation dialog", () => {
     });
     try {
       await page.goto(`/sessions/${session.id}`);
+      await selectSessionChat(page);
       await expect(page.getByText("tail message 99", { exact: true })).toBeVisible();
       const scroll = page.getByTestId("conversation-scroll");
       const requested = page.waitForRequest((request) =>
@@ -3232,6 +3242,7 @@ test.describe("S2b: Conversation dialog", () => {
       state: "waiting",
     });
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByRole("heading", { name: /dialog/i })).toBeVisible();
     await expect(page.getByRole("heading", { name: /queued messages/i })).toBeVisible();
@@ -3287,6 +3298,7 @@ test.describe("S3: Message section", () => {
       await route.fulfill({ json: { sessionId: session.id, queued: true } });
     });
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const composer = page.getByPlaceholder("Message...");
     const queue = page.getByRole("button", { name: /^queue$/i });
@@ -3364,6 +3376,7 @@ test.describe("S3: Message section", () => {
         };
       });
       await page.goto(`/sessions/${session.id}`);
+      await selectSessionChat(page);
       const composer = page.getByPlaceholder("Message...");
       const dropFile = (oversized: boolean) =>
         composer.evaluate((element, oversized) => {
@@ -3410,14 +3423,16 @@ test.describe("S3: Message section", () => {
     const session = makeWorkingSession({ id: "detail-s3-1", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
-    await expect(page.locator("textarea")).toBeVisible();
+    await expect(page.getByPlaceholder("Message...")).toBeVisible();
   });
 
   test("Queue and Send now buttons are disabled when textarea is empty", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-s3-2", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByRole("button", { name: /^queue$/i })).toBeDisabled();
     await expect(page.getByRole("button", { name: /^send now$/i })).toBeDisabled();
@@ -3448,6 +3463,7 @@ test.describe("S3: Message section", () => {
       });
     });
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await page.getByRole("button", { name: "Slash" }).click();
     await page.getByRole("menuitem", { name: /\/status/i }).click();
@@ -3459,6 +3475,7 @@ test.describe("S3: Message section", () => {
     const session = makeWorkingSession({ id: "detail-s3-clear", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const textarea = page.getByPlaceholder("Message...");
     await textarea.fill("Message to clear");
@@ -3472,6 +3489,7 @@ test.describe("S3: Message section", () => {
     const session = makeCompletedSession({ id: "detail-s3-3" });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByText(/not accepting input/i)).toBeVisible();
   });
@@ -3480,8 +3498,9 @@ test.describe("S3: Message section", () => {
     const session = makeWorkingSession({ id: "drop-1", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
-    const textarea = page.locator("textarea");
+    const textarea = page.getByPlaceholder("Message...");
     await expect(textarea).toBeVisible();
 
     const dataTransfer = await page.evaluateHandle(() => {
@@ -3498,13 +3517,12 @@ test.describe("S3: Message section", () => {
     const session = makeWorkingSession({ id: "paste-1", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
-    const textarea = page.locator("textarea");
+    const textarea = page.getByPlaceholder("Message...");
     await expect(textarea).toBeVisible();
 
-    await page.evaluate(() => {
-      const ta = document.querySelector("textarea");
-      if (!ta) return;
+    await textarea.evaluate((ta) => {
       const dt = new DataTransfer();
       dt.items.add(new File(["PNG"], "paste.png", { type: "image/png" }));
       const ev = new ClipboardEvent("paste", {
@@ -3531,13 +3549,12 @@ test.describe("S3: Message section", () => {
       });
     });
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
-    const textarea = page.locator("textarea").first();
+    const textarea = page.getByPlaceholder("Message...");
     await expect(textarea).toBeVisible();
 
-    await page.evaluate(() => {
-      const ta = document.querySelector("textarea");
-      if (!ta) return;
+    await textarea.evaluate((ta) => {
       const dt = new DataTransfer();
       dt.items.add(new File(["%PDF"], "report.pdf", { type: "application/pdf" }));
       const ev = new ClipboardEvent("paste", {
@@ -3561,6 +3578,7 @@ test.describe("S3: Message section", () => {
     const session = makeWorkingSession({ id: "attach-send-1", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const queueBtn = page.getByRole("button", { name: /^queue$/i });
     const sendNowBtn = page.getByRole("button", { name: /^send now$/i });
@@ -3572,7 +3590,7 @@ test.describe("S3: Message section", () => {
       dt.items.add(new File(["PNG"], "attach.png", { type: "image/png" }));
       return dt;
     });
-    await page.locator("textarea").dispatchEvent("drop", { dataTransfer });
+    await page.getByPlaceholder("Message...").dispatchEvent("drop", { dataTransfer });
 
     await expect(queueBtn).not.toBeDisabled({ timeout: 5000 });
     await expect(sendNowBtn).not.toBeDisabled({ timeout: 5000 });
@@ -3592,6 +3610,7 @@ test.describe("S3: Message section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await page.getByRole("textbox").fill("Queued follow up");
     await page.getByRole("button", { name: /^queue$/i }).click();
@@ -3622,6 +3641,7 @@ test.describe("S3: Message section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await page.getByRole("textbox").fill("Queued spinner check");
     const queueIdle = page.getByRole("button", { name: /^queue$/i });
@@ -3645,6 +3665,7 @@ test.describe("S3: Message section", () => {
     const session = makeWorkingSession({ id: "detail-s3-hotkeys-1", runtimeAlive: true });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByRole("button", { name: /^queue$/i })).not.toContainText("⌘ + ⏎");
     await expect(page.getByRole("button", { name: /^send now$/i })).toContainText("⌘ + ⏎");
@@ -3664,6 +3685,7 @@ test.describe("S3: Message section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const textarea = page.getByRole("textbox");
     await textarea.fill("Direct with hotkey");
@@ -3691,6 +3713,7 @@ test.describe("S3: Message section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const textarea = page.getByRole("textbox");
     await textarea.fill("first line");
@@ -3715,6 +3738,7 @@ test.describe("S3: Message section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await page.getByRole("textbox").fill("Send immediately");
     await page.getByRole("button", { name: /^send now$/i }).click();
@@ -3753,6 +3777,7 @@ test.describe("S3: Message section", () => {
       return route.fulfill({ json: { ok: true } });
     });
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const chat = page.getByRole("tabpanel", { name: "Chat", exact: true });
     const draft = chat.getByRole("textbox");
@@ -3800,6 +3825,7 @@ test.describe("S3: Message section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await page.getByRole("button", { name: /start voice recording/i }).click();
     await expect(page.getByRole("button", { name: /stop voice recording/i })).toBeVisible();
     await expect(page.getByRole("button", { name: /cancel voice recording/i })).toBeVisible();
@@ -3930,6 +3956,7 @@ test.describe("S3b: Queued messages section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByRole("heading", { name: /queued messages/i })).toBeVisible();
     const items = page.getByRole("list", { name: /queued messages list/i }).getByRole("listitem");
@@ -3949,6 +3976,7 @@ test.describe("S3b: Queued messages section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByRole("heading", { name: /queued messages/i })).toBeVisible();
     await expect(page.getByText(/queued messages will send automatically/i)).toBeVisible();
@@ -3997,6 +4025,7 @@ test.describe("S3b: Queued messages section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.getByText("first follow-up")).toBeVisible();
     await expect(page.getByText("second follow-up")).toBeVisible();
@@ -4040,6 +4069,7 @@ test.describe("S3b: Queued messages section", () => {
     });
 
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await page.getByLabel("Send queued message #1 now").click();
 
@@ -4060,6 +4090,7 @@ test.describe("S4: Links section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     // Links section header
     await expect(page.getByText("Links").first()).toBeVisible();
@@ -4113,6 +4144,7 @@ test.describe("S4: Links section", () => {
       canMerge: false,
     }));
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await expect(page.locator(`a[href="${docsUrl}"]`)).toHaveCount(1);
     await expect(page.locator(`a[href="${githubUrl}"]`)).toHaveCount(1);
@@ -4134,6 +4166,7 @@ test.describe("S4: Links section", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     const link = page.getByRole("link", { name: "docs" });
     await expect(link).toHaveAttribute("target", "_blank");
@@ -5836,6 +5869,7 @@ test.describe("S5: Runtime sidebar", () => {
     await expect(page.getByLabel("Tokens: unavailable")).toHaveText("—");
     await capture("unavailable");
     await page.goto("/sessions/detail-s5-token-exhausted");
+    await selectSessionChat(page);
     await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("2K / 2K")).toBeVisible();
     await page.getByLabel("Tokens: 2,000").focus();
@@ -5844,11 +5878,13 @@ test.describe("S5: Runtime sidebar", () => {
     await expect(page.getByText("Not accepting input. Restore to continue.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Restore" })).toHaveCount(0);
     await page.goto("/sessions/detail-s5-main-only-exhausted");
+    await selectSessionChat(page);
     await revealDetails(page, "Runtime & Access");
     await expect(page.getByText("100 / 100")).toBeVisible();
     await expect(page.getByText("Not accepting input. Token budget limit hit.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Restore" })).toHaveCount(0);
     await page.goto("/sessions/detail-s5-token-warn-only");
+    await selectSessionChat(page);
     await revealDetails(page, "Runtime & Access");
     const warnOnlyCount = page.getByLabel("Tokens: 100", { exact: true });
     await expect(warnOnlyCount).toHaveAttribute("style", /--color-status-error/);
@@ -5896,6 +5932,7 @@ test.describe("S5: Runtime sidebar", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await revealDetails(page, "Runtime & Access");
     const runtime = page.getByText("Runtime & Access", { exact: true }).locator("..");
@@ -6026,6 +6063,7 @@ test.describe("S5: Runtime sidebar", () => {
       await page.goto(`/sessions/${session.id}`);
       const status = sessionStatus(page);
       await expect(status).toContainText("BUDGET LIMITED");
+      await selectSessionChat(page);
       await expect(page.getByText("Not accepting input. Token budget limit hit.")).toBeVisible();
       await capture("limited");
       const pendingRead = page.waitForResponse(async (response) => {
@@ -6116,6 +6154,7 @@ test.describe("S5: Runtime sidebar", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
 
     await revealDetails(page, "Runtime & Access");
     await page.getByLabel("Tokens: at least 20").focus();
@@ -6156,6 +6195,7 @@ test.describe("S5: Runtime sidebar", () => {
     });
     await mockSessionDetail(page, session);
     await page.goto(`/sessions/${session.id}`);
+    await selectSessionChat(page);
     await revealDetails(page, "Runtime & Access");
     const count = page.getByLabel("Tokens: at least 20");
     await expect(count).toHaveText("≥20 / 100");
@@ -6204,6 +6244,7 @@ test.describe("S5: Runtime sidebar", () => {
         await route.fulfill({ status: 200, json: session });
       });
       await page.goto(`/sessions/${session.id}`);
+      await selectSessionChat(page);
       await expect(sessionStatus(page)).toContainText("BUDGET LIMITED");
       await expect(page.getByRole("button", { name: "Continue anyway" })).toHaveCount(0);
       const artifacts = process.env.SPUR_SESSION_ARTIFACTS_DIR;
@@ -6285,6 +6326,7 @@ for (const touch of [false, true]) {
         await page.goto(`/sessions/${session.id}`);
         expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(touch);
 
+        await selectSessionChat(page);
         await page.getByRole("tab", { name: "Chat", exact: true }).press("ArrowRight");
         const selected = page.getByRole("tab", { name: /^Widgets/ });
         await expect(selected).toBeFocused();
@@ -6611,7 +6653,6 @@ test.describe("S6: Terminal modal from detail page", () => {
     await page.goto(`/sessions/${session.id}`);
 
     const terminalTab = page.getByRole("tab", { name: "Terminal", exact: true });
-    await terminalTab.click();
 
     await expect(page).not.toHaveURL(/terminal=/);
     await expect(terminalTab).toHaveAttribute("aria-selected", "true");
