@@ -11366,6 +11366,52 @@ describe("SessionDetail snippets", () => {
     expect(screen.getByTitle("Picker")).toBe(frame);
   });
 
+  it("collapses a removed phone widget and leaves Widgets when the last file disappears", async () => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      query === "(width < 744px)"
+        ? (Object.assign(new EventTarget(), { matches: true }) as MediaQueryList)
+        : matchMedia(query),
+    );
+    const one = `snippet.${SID}.first.html`;
+    const two = `snippet.${SID}.second.html`;
+    const artifacts = [artifact(one), artifact(two)];
+    mockSession({
+      artifacts,
+      files: { [one]: manifestHtml("first", "First"), [two]: manifestHtml("second", "Second") },
+    });
+    render(<SessionDetail sessionId={SID} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Widgets/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Widget: First" }));
+    const frame = await screen.findByTitle("First");
+    expect(frame).toBeVisible();
+    const poll = async () => {
+      const now = Date.now() + 60000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+    artifacts.shift();
+    await poll();
+    expect(frame).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Widget: Second" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    artifacts.unshift(artifact(one));
+    await poll();
+    expect(screen.getByRole("button", { name: "Widget: First" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    artifacts.length = 0;
+    await poll();
+    expect(screen.queryByRole("dialog", { name: "Widgets" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Widgets/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Runtime" })).toBeVisible();
+  });
+
   it("keeps a phone widget draft across tabs, dismissal and rotation without activating the hidden frame", async () => {
     const matchMedia = window.matchMedia.bind(window);
     const phone = Object.assign(new EventTarget(), { matches: true });
@@ -11379,8 +11425,11 @@ describe("SessionDetail snippets", () => {
     );
     const file = `snippet.${SID}.picker.html`;
     const fetch = mockSession({
-      artifacts: [artifact(file)],
-      files: { [file]: manifestHtml("picker", "Picker") },
+      artifacts: [artifact(file), artifact(`snippet.${SID}.invalid.html`)],
+      files: {
+        [file]: manifestHtml("picker", "Picker"),
+        [`snippet.${SID}.invalid.html`]: manifestHtml("invalid", "Invalid", 1),
+      },
     });
     const { rerender } = render(<SessionDetail sessionId={SID} />);
     const outputs = await screen.findByRole("button", { name: /^Widgets/ });
@@ -11391,9 +11440,30 @@ describe("SessionDetail snippets", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     fireEvent.click(outputs);
     const frame = await screen.findByTitle<HTMLIFrameElement>("Picker");
+    const row = () => screen.getByRole("button", { name: "Widget: Picker" });
+    expect(row()).toHaveAttribute("aria-expanded", "false");
+    expect(row()).toHaveTextContent(/widget · \d\d:\d\d/);
+    expect(frame).not.toBeVisible();
+    expect(frame.closest("[inert]")).not.toBeNull();
+    fireEvent.click(row());
+    expect(row()).toHaveAttribute("aria-expanded", "true");
+    expect(frame).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Picker fullscreen" })).toBeVisible();
     const input = frame.contentDocument!.createElement("input");
     frame.contentDocument!.body.append(input);
     input.value = "in progress";
+    const failed = screen.getByRole("button", { name: /^Widget: snippet\..*invalid\.html/ });
+    expect(failed).toHaveAccessibleDescription("Manifest invalid");
+    fireEvent.click(failed);
+    expect(screen.getByText("/protocolVersion")).toBeVisible();
+    expect(frame).not.toBeVisible();
+    fireEvent.click(row());
+    expect(screen.getByText("/protocolVersion")).not.toBeVisible();
+    expect(frame).toBeVisible();
+    fireEvent.click(row());
+    expect(frame).not.toBeVisible();
+    fireEvent.click(row());
+    expect(frame.contentDocument!.querySelector("input")).toBe(input);
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     fireEvent.click(taskChip);
     const task = screen.getByRole("button", { name: "Back" });
@@ -11414,6 +11484,8 @@ describe("SessionDetail snippets", () => {
     expect(frame.closest("[inert]")).not.toBeNull();
     fireEvent.click(outputs);
     expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
+    expect(row()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(row());
     expect(screen.getByTitle("Picker")).toBe(frame);
     expect(frame.closest("[inert]")).toBeNull();
     expect(frame.contentDocument!.querySelector("input")?.value).toBe("in progress");
@@ -11435,12 +11507,14 @@ describe("SessionDetail snippets", () => {
     const reopened = screen.getByRole("button", { name: /^Widgets/ });
     fireEvent.click(reopened);
     expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
+    expect(row()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(row());
     expect(screen.getByTitle("Picker")).toBe(frame);
     expect(frame.contentDocument!.querySelector("input")?.value).toBe("in progress");
     expect(loads()).toHaveLength(1);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(reopened).toHaveFocus();
-    rerender(<SessionDetail sessionId="api-other" />);
+    await act(async () => rerender(<SessionDetail sessionId="api-other" />));
     expect(frame).not.toBeInTheDocument();
   });
 

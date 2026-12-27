@@ -3743,7 +3743,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     inert={!showWidgets || undefined}
                     className={
                       phone
-                        ? "p-4 [&>section>h2]:sr-only"
+                        ? "[&>section>h2]:sr-only"
                         : snippetPartition.owned.length === 1
                           ? styles.singleWidget
                           : undefined
@@ -3758,6 +3758,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     {snippetSessionView && hasWidgets ? (
                       <SnippetsSection
                         files={snippetPartition.owned}
+                        presentation={
+                          visiblePane !== "widgets" ? "hidden" : phone ? "list" : "panels"
+                        }
                         session={snippetSessionView}
                         sessionId={session.id}
                       />

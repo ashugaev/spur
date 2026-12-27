@@ -407,6 +407,20 @@ describe("SnippetPanel structure", () => {
     );
   });
 
+  it("leaves the native modal when the widget pane hides without reloading the frame", async () => {
+    const s = setup();
+    const { rerender } = render(<SnippetPanel {...s.props} />);
+    const frame = await screen.findByTitle("Picker");
+    const overflow = document.body.style.overflow;
+    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    expect(document.body.style.overflow).toBe("hidden");
+    rerender(<SnippetPanel {...s.props} visible={false} />);
+    expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);
+    expect(document.body.style.overflow).toBe(overflow);
+    rerender(<SnippetPanel {...s.props} />);
+    expect(screen.getByTitle("Picker")).toBe(frame);
+  });
+
   it("never renders open or autofocus on the dialog or close button", async () => {
     const s = setup();
     await mount(s);

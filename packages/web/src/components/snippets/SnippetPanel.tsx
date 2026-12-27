@@ -394,6 +394,7 @@ export interface SnippetPanelProps {
   html: string;
   updatedAt?: string;
   session: SnippetSessionUpdate;
+  visible?: boolean;
   // Bridge seam: tests replace the browser-backed deps (channel, request, poller, storage, clocks).
   bridge?: Partial<SnippetHostDeps>;
   // Outcome of each file handed to the controller (a lower revision is refused there).
@@ -406,6 +407,7 @@ export function SnippetPanel({
   html,
   updatedAt,
   session,
+  visible = true,
   bridge,
   onApplyResult,
 }: SnippetPanelProps) {
@@ -530,12 +532,17 @@ export function SnippetPanel({
   const fullscreen = state?.fullscreen ?? false;
   useEffect(() => {
     if (!fullscreen) return;
+    // A native modal stays in the top layer even when rotation hides its pane.
+    if (!visible) {
+      closeFullscreen();
+      return;
+    }
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = previous;
     };
-  }, [fullscreen]);
+  }, [fullscreen, visible]);
 
   const running = state?.phase === "connecting" || state?.phase === "connected";
   const srcDoc = useMemo(
