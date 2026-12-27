@@ -1,144 +1,91 @@
 "use client";
 
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useId,
-  useRef,
-  type HTMLAttributes,
-  type ReactNode,
-} from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, type ReactNode, type RefObject } from "react";
+import { ActivityDot, getActivityConfig } from "@/components/ActivityDot";
 import { IconCloseButton } from "@/components/IconCloseButton";
-import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
-import { FOCUS_RING_CLASS } from "@/design/classes";
+import { ArtifactFileIcon } from "@/components/icons/ArtifactFileIcon";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { SessionHeaderIcon, WidgetsIcon } from "@/components/icons/SessionHeaderIcons";
+import { TerminalIcon } from "@/components/icons/TerminalIcon";
+import { FOCUS_RING_CLASS, ICON_BUTTON_CLASS } from "@/design/classes";
+import { toneColor } from "@/design/tone";
 import { focusableElements } from "@/hooks/useDialogFocus";
-import styles from "./SessionHeader.module.css";
+import { cn } from "@/lib/cn";
+import { truncateMiddle } from "@/lib/format";
+import { isTerminalSession, type DashboardSession } from "@/lib/types";
+import styles from "./SessionContext.module.css";
 
-const tabs = ["Task", "PR", "Outputs", "Runtime"] as const;
 const nestedOverlay = '[role="menu"], [role="dialog"], [role="tooltip"]';
-export type SessionTab = (typeof tabs)[number];
 
-export const SessionContext = createContext<{
-  tab: SessionTab | null;
-  panel: HTMLDivElement | null;
-} | null>(null);
-
-/** Preserve each section's desktop position and mount it once in the selected phone panel. */
-export function SessionSection({
-  tab,
-  as: Element = "div",
-  ...props
-}: HTMLAttributes<HTMLElement> & { tab: SessionTab; as?: "div" | "section" | "details" }) {
-  const context = useContext(SessionContext);
-  if (!context) return <Element {...props} />;
-  if (context.tab !== tab || !context.panel) return null;
-  return createPortal(
-    Element === "details" ? <details open {...props} /> : <Element {...props} />,
-    context.panel,
+function paneStops(pane: HTMLElement) {
+  return focusableElements(pane, { includeFrames: true }).filter(
+    (element) =>
+      element.tabIndex >= 0 &&
+      !element.closest("[hidden], [inert], details:not([open]) > :not(summary)"),
   );
 }
 
-export function SessionChips({
-  chips,
-  onOpen,
-}: {
-  chips: Record<SessionTab, { label: string; content: ReactNode }>;
-  onOpen: (tab: SessionTab, button: HTMLButtonElement) => void;
-}) {
-  return (
-    <nav
-      aria-label="Session context"
-      className="flex shrink-0 gap-1.5 overflow-x-auto border-b border-[var(--color-border-default)] px-3 py-2"
-    >
-      {tabs.map((tab) => (
-        <button
-          aria-haspopup="dialog"
-          aria-label={chips[tab].label}
-          className={`${FOCUS_RING_CLASS} relative inline-flex h-9 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 text-meta text-[var(--color-text-secondary)] hover:bg-[var(--color-hover-overlay)] after:absolute after:inset-x-0 after:-inset-y-1.25 [&_b]:text-[var(--color-text-primary)]`}
-          key={tab}
-          onClick={(event) => onOpen(tab, event.currentTarget)}
-          type="button"
-        >
-          {chips[tab].content}
-        </button>
-      ))}
-    </nav>
-  );
-}
-
-/** Keep widgets in one DOM location. On desktop the sheet wrappers generate no boxes. */
-export function SessionSheet({
-  children,
-  onSelect,
-  panelRef,
-  opener,
-  covered,
-}: {
-  children: ReactNode;
-  onSelect: (tab: SessionTab | null) => void;
-  panelRef: (panel: HTMLDivElement | null) => void;
-  opener: HTMLElement | null;
-  covered: boolean;
-}) {
-  const id = useId();
-  const sheetRef = useRef<HTMLDivElement>(null);
+/** The terminal owns Escape. Other phone panes dismiss after nested overlays. */
+export function useSessionPaneFocus(
+  ref: RefObject<HTMLDivElement | null>,
+  open: boolean,
+  covered: boolean,
+  opener: HTMLElement | null,
+  onClose?: () => void,
+) {
   const lastFocus = useRef<HTMLElement | null>(null);
-  const pointerDismissedChild = useRef(false);
-  const context = useContext(SessionContext);
-  const tab = context?.tab ?? null;
-  const open = tab !== null;
-  const inactive = context && (!open || covered);
   useEffect(() => {
-    if (!open) return;
-    // Child dialogs own body overflow and can outlive the sheet on resize.
-    const root = document.documentElement;
-    const overflow = root.style.overflow;
-    root.style.overflow = "hidden";
-    const sheet = sheetRef.current;
+    const pane = ref.current;
+    if (!open || !pane) return;
+    const page = pane.closest<HTMLElement>("[data-session-page]");
+    const overflow = page?.style.overflowY;
+    if (page) page.style.overflowY = "hidden";
     const rememberFocus = (event: FocusEvent) => {
       if (event.target instanceof HTMLElement) lastFocus.current = event.target;
     };
-    sheet?.addEventListener("focusin", rememberFocus);
-    sheet?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus();
+    pane.addEventListener("focusin", rememberFocus);
     return () => {
-      sheet?.removeEventListener("focusin", rememberFocus);
-      root.style.overflow = overflow;
-      if (opener?.isConnected) opener.focus();
+      pane.removeEventListener("focusin", rememberFocus);
+      if (page) page.style.overflowY = overflow ?? "";
+      lastFocus.current = null;
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
     };
-  }, [open, opener]);
-
-  useEffect(() => {
-    if (!tab) return;
-    const panel = sheetRef.current?.querySelector('[role="tabpanel"]');
-    if (panel) panel.scrollTop = 0;
-  }, [tab]);
+  }, [ref, open, opener]);
 
   useEffect(() => {
     if (!open || covered) return;
-    if (document.activeElement === document.body && lastFocus.current?.isConnected)
-      lastFocus.current.focus();
+    // Transfer the lock to the covering dialog, which may outlive this pane on resize.
+    const root = document.documentElement;
+    const overflow = root.style.overflow;
+    root.style.overflow = "hidden";
+    return () => {
+      root.style.overflow = overflow;
+    };
+  }, [open, covered]);
+
+  useEffect(() => {
+    const pane = ref.current;
+    if (!open || covered || !pane) return;
+    if (!pane.contains(document.activeElement)) {
+      const previous = lastFocus.current;
+      const stops = paneStops(pane);
+      (previous && stops.includes(previous) ? previous : stops[0])?.focus({ preventScroll: true });
+    }
     const onKeyDown = (event: KeyboardEvent) => {
-      const sheet = sheetRef.current;
-      if (!sheet || event.defaultPrevented || (event.key !== "Tab" && event.key !== "Escape"))
-        return;
+      if (event.defaultPrevented || (event.key !== "Tab" && event.key !== "Escape")) return;
       const target = document.activeElement;
       if (
-        (target && target !== document.body && !sheet.contains(target)) ||
-        sheet.querySelector('dialog:modal, [aria-modal="true"]')
+        (target && target !== document.body && !pane.contains(target)) ||
+        pane.querySelector('dialog:modal, [aria-modal="true"]')
       )
         return;
       if (event.key === "Escape") {
-        if (sheet.querySelector(nestedOverlay)) return;
+        if (!onClose || pane.querySelector(nestedOverlay)) return;
         event.preventDefault();
-        onSelect(null);
+        onClose();
         return;
       }
-      const stops = focusableElements(sheet, { includeFrames: true }).filter(
-        (element) =>
-          element.tabIndex >= 0 && !element.closest("[inert], details:not([open]) > :not(summary)"),
-      );
+      const stops = paneStops(pane);
       const first = stops[0];
       const last = stops.at(-1);
       if (target === document.body || target === (event.shiftKey ? first : last)) {
@@ -146,81 +93,165 @@ export function SessionSheet({
         (event.shiftKey ? last : first)?.focus();
       }
     };
-    // Inspect nested popovers before their document handlers dismiss them.
+    // Inspect popovers before their document listeners dismiss them.
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, covered, onSelect]);
+  }, [ref, open, covered, onClose]);
+}
 
+export function SessionSheet({
+  title,
+  children,
+  onClose,
+  opener,
+  covered = false,
+}: {
+  title: "Runtime" | "Tags";
+  children: ReactNode;
+  onClose: () => void;
+  opener: HTMLElement | null;
+  covered?: boolean;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const pointerDismissedChild = useRef(false);
+  useSessionPaneFocus(ref, true, covered, opener, onClose);
   return (
     <div
-      className={
-        open
-          ? "fixed inset-0 z-50 flex items-end bg-[var(--color-modal-backdrop)] pt-[max(2.75rem,var(--safe-top))]"
-          : context
-            ? "hidden"
-            : "contents"
-      }
-      hidden={Boolean(context && !open)}
-      inert={inactive || undefined}
-      aria-hidden={inactive || undefined}
+      className="fixed inset-0 z-50 flex items-end bg-[var(--color-modal-backdrop)]"
+      inert={covered || undefined}
+      aria-hidden={covered || undefined}
       onPointerDownCapture={() => {
-        if (!open) return;
-        pointerDismissedChild.current = Boolean(sheetRef.current?.querySelector(nestedOverlay));
+        pointerDismissedChild.current = Boolean(ref.current?.querySelector(nestedOverlay));
       }}
       onClick={(event) => {
         if (event.target === event.currentTarget && !covered && !pointerDismissedChild.current)
-          onSelect(null);
+          onClose();
         pointerDismissedChild.current = false;
       }}
     >
       <div
-        aria-label={open ? "Session context" : undefined}
-        aria-modal={open || undefined}
-        className={
-          open
-            ? "flex h-[640px] max-h-full w-full flex-col border-t border-[var(--color-border-strong)] bg-[var(--color-bg-base)] pb-[var(--safe-bottom)] shadow-modal"
-            : "contents"
-        }
-        ref={sheetRef}
-        role={open ? "dialog" : undefined}
+        aria-label={title}
+        aria-modal="true"
+        className={cn(
+          "flex max-h-[78%] w-full flex-col border-t border-[var(--color-border-strong)] bg-[var(--color-bg-base)] pb-[max(1.5rem,var(--safe-bottom))] shadow-modal",
+          title === "Runtime" ? "h-[640px]" : "min-h-[min(360px,78%)]",
+        )}
+        ref={ref}
+        role="dialog"
       >
-        {tab ? (
-          <>
-            <div className="mx-auto mb-1 mt-2 h-1 w-9 shrink-0 bg-[var(--color-input-border)]" />
-            <div className="flex shrink-0 border-b border-[var(--color-border-default)]">
-              <Segmented<SessionTab>
-                className={styles.contextTabs}
-                idPrefix={id}
-                label="Session context"
-                onChange={onSelect}
-                options={tabs.map((value) => ({ value, label: value }))}
-                role="tab"
-                size="session"
-                value={tab}
-              />
-              <IconCloseButton
-                label="Close session context"
-                onClick={() => onSelect(null)}
-                sizeClass="size-11 focus-visible:-outline-offset-2"
-              />
-            </div>
-          </>
-        ) : null}
-        <div
-          aria-labelledby={tab ? segmentedTabId(id, tab) : undefined}
-          className={
-            open
-              ? `${styles.contextPanel} ${FOCUS_RING_CLASS} min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere] focus-visible:-outline-offset-1`
-              : "contents"
-          }
-          id={open ? segmentedPanelId(id) : undefined}
-          ref={context ? panelRef : undefined}
-          role={open ? "tabpanel" : undefined}
-          tabIndex={open ? 0 : undefined}
-        >
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border-default)] px-4 py-2.5">
+          <h2 className="text-meta font-bold uppercase tracking-label text-[var(--color-text-primary)]">
+            {title}
+          </h2>
+          <IconCloseButton
+            label={`Close ${title.toLowerCase()}`}
+            onClick={onClose}
+            sizeClass="relative size-8 after:absolute after:-inset-1.5"
+          />
+        </div>
+        <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere]">
           {children}
         </div>
       </div>
     </div>
+  );
+}
+
+export type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
+
+export function SessionPaneBar({
+  session,
+  title,
+  onBack,
+  showState,
+}: {
+  session: Pick<DashboardSession, "id" | "state" | "status">;
+  title: "Task" | Capitalize<SessionPane>;
+  onBack: () => void;
+  showState: boolean;
+}) {
+  const activity = isTerminalSession(session) ? "closed" : session.state;
+  const config = getActivityConfig(activity);
+  return (
+    <>
+      <div className="flex h-13 shrink-0 items-center gap-2 border-b border-[var(--color-border-default)] pl-2 pr-3 text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]">
+        <button
+          aria-label="Back"
+          className={`${ICON_BUTTON_CLASS} relative mr-1.5 size-8 shrink-0 after:absolute after:-inset-1.5 [&_svg]:size-4`}
+          onClick={onBack}
+          type="button"
+        >
+          <SessionHeaderIcon>
+            <path d="m15 5-7 7 7 7" strokeWidth="2" />
+          </SessionHeaderIcon>
+        </button>
+        <ActivityDot activity={activity} dotOnly />
+        <span className="truncate" title={session.id}>
+          {truncateMiddle(session.id, 18)}
+        </span>
+        {showState ? (
+          <span className="ml-auto shrink-0" style={{ color: toneColor(config.tone) }}>
+            {config.label}
+          </span>
+        ) : null}
+      </div>
+      {title === "Widgets" || title === "Artifacts" ? (
+        <h2 className="shrink-0 border-b border-[var(--color-border-default)] px-4 py-2 text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
+          {title}
+        </h2>
+      ) : null}
+    </>
+  );
+}
+
+export function SessionPaneButtons({
+  canAttach,
+  needsInput,
+  widgets,
+  artifacts,
+  onOpen,
+}: {
+  canAttach: boolean;
+  needsInput: boolean;
+  widgets: number;
+  artifacts: number;
+  onOpen: (pane: SessionPane, button: HTMLButtonElement) => void;
+}) {
+  function button(pane: SessionPane, label: string, icon: ReactNode, count?: number) {
+    return (
+      <button
+        data-session-pane={pane}
+        aria-haspopup="dialog"
+        className={cn(
+          FOCUS_RING_CLASS,
+          styles.paneButton,
+          pane === "chat" && needsInput
+            ? "text-[var(--color-status-error)]"
+            : "text-[var(--color-text-secondary)]",
+        )}
+        onClick={(event) => onOpen(pane, event.currentTarget)}
+        type="button"
+      >
+        {icon}
+        <span className="flex max-w-full flex-wrap items-baseline justify-center gap-x-1 text-label">
+          <span className="uppercase tracking-label">{label}</span>
+          {count !== undefined ? (
+            <span className="text-[var(--color-text-tertiary)]">{count}</span>
+          ) : null}
+        </span>
+      </button>
+    );
+  }
+
+  return (
+    <nav
+      aria-label="Agent views"
+      className="grid auto-cols-fr grid-flow-col border-b border-[var(--color-border-default)]"
+    >
+      {canAttach ? button("terminal", "Terminal", <TerminalIcon strokeWidth={1.5} />) : null}
+      {button("chat", "Chat", <ChatIcon />)}
+      {widgets > 0 ? button("widgets", "Widgets", <WidgetsIcon />, widgets) : null}
+      {artifacts > 0 ? button("artifacts", "Artifacts", <ArtifactFileIcon />, artifacts) : null}
+    </nav>
   );
 }
