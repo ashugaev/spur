@@ -24,6 +24,7 @@ const draft: SpawnDraft = {
   selfDestructConditions: "After CI passes",
   steps: ["Implement", "Test"],
   trackerUrl: "https://example.com/issues/1",
+  trackerProjectId: "api",
   sessionMode: "manager",
   preflightBatchId: "00000000-0000-4000-8000-000000000001",
   preflightBatchProjectId: "api",
@@ -69,7 +70,12 @@ describe("spawn draft storage", () => {
   });
 
   it("migrates a v3 draft without claiming a pre-flight batch", () => {
-    const { preflightBatchId: _batchId, preflightBatchProjectId: _projectId, ...legacy } = draft;
+    const {
+      preflightBatchId: _batchId,
+      preflightBatchProjectId: _projectId,
+      trackerProjectId: _trackerProjectId,
+      ...legacy
+    } = draft;
     window.localStorage.setItem(
       SPAWN_DRAFT_STORAGE_KEY,
       JSON.stringify({ ...legacy, version: 3, savedAt: NOW }),

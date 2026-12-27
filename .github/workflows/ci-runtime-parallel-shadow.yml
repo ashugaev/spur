@@ -1,0 +1,277 @@
+name: Runtime Parallel Shadow
+run-name: Runtime shadow ${{ inputs.mode }} ${{ inputs.candidate_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact merge-candidate commit SHA (40 lowercase hex characters)
+        required: true
+        type: string
+      mode:
+        description: Runtime comparison mode
+        required: true
+        type: choice
+        options:
+          - independent
+          - sharded
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+  SHADOW_MODE: ${{ inputs.mode }}
+  SPUR_BUILD_RESTART: "0"
+
+jobs:
+  independent:
+    name: Shadow Runtime (independent)
+    if: inputs.mode == 'independent'
+    runs-on: ubuntu-latest
+    env:
+      SHADOW_LANE: full
+    outputs: &runtime-outputs
+      receipt: ${{ steps.coverage.outputs.receipt }}
+    steps: &runtime
+      - name: Validate candidate SHA
+        shell: bash
+        run: |
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Expected a full lowercase candidate commit SHA" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - name: Verify candidate checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: pnpm/action-setup@v5
+        with:
+          dest: ${{ runner.temp }}/pnpm-setup
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: companion/auth-proxy/go.mod
+          cache: false
+      - name: Check tmux
+        run: tmux -V
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir v2 build
+      - name: Verify Runtime file selection
+        id: selection
+        working-directory: v2
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from collections import Counter
+          from pathlib import Path
+
+          root = Path.cwd()
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "runtime-shadow"
+          evidence.mkdir()
+          lane = os.environ["SHADOW_LANE"]
+
+          def discover(name, selectors=()):
+              output = evidence / f"{name}-discovery.json"
+              subprocess.run(
+                  ["pnpm", "exec", "vitest", "list", "--config", "vitest.runtime.config.ts",
+                   "--filesOnly", f"--json={output}", *selectors],
+                  check=True,
+              )
+              return sorted(str(Path(row["file"]).relative_to(root))
+                            for row in json.loads(output.read_text()))
+
+          all_files = discover("full")
+          if not all_files or len(set(all_files)) != len(all_files):
+              raise SystemExit(f"Empty or duplicate Runtime discovery: {all_files}")
+          selected = all_files
+          if lane != "full":
+              lifecycle = "test/runtime/cli-lifecycle.runtime.test.ts"
+              if lifecycle not in all_files:
+                  raise SystemExit(f"Missing lifecycle file: {lifecycle}")
+              other_files = [file for file in all_files if file != lifecycle]
+              if not other_files:
+                  raise SystemExit("Second shard has no file selectors")
+              cli = discover("cli", [lifecycle])
+              other = discover("other", other_files)
+              if cli != [lifecycle] or other != other_files or Counter(cli + other) != Counter(all_files):
+                  raise SystemExit(f"Shard selection mismatch: {cli=} {other=} {all_files=}")
+              selected = {"cli": cli, "other": other}[lane]
+
+          (evidence / "selected-files.txt").write_text("".join(f"{file}\n" for file in selected))
+          metadata = {key: os.environ.get(key) for key in (
+              "CANDIDATE_SHA", "SHADOW_MODE", "SHADOW_LANE", "GITHUB_RUN_ID",
+              "GITHUB_RUN_ATTEMPT", "ImageOS", "ImageVersion",
+          )}
+          (evidence / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
+          print(f"{lane}: {len(selected)}/{len(all_files)} Runtime files")
+          print("\n".join(selected))
+          PY
+      - name: Run Runtime tests
+        shell: bash
+        working-directory: v2
+        run: |
+          evidence="$RUNNER_TEMP/runtime-shadow"
+          selectors=()
+          if [[ "$SHADOW_LANE" != full ]]; then
+            mapfile -t selectors < "$evidence/selected-files.txt"
+          fi
+          sandbox=$(mktemp -d /tmp/spur-shadow.XXXXXXXX)
+          trap 'rm -rf -- "$sandbox"' EXIT
+          mkdir "$sandbox/home" "$sandbox/tmp" "$sandbox/tmux"
+          go_cache=$(go env GOCACHE)
+          go_modules=$(go env GOMODCACHE)
+          # Fixture children inherit this environment, including the Actions orphan cleanup ID.
+          env -i PATH="$PATH" HOME="$sandbox/home" TMPDIR="$sandbox/tmp" TMUX_TMPDIR="$sandbox/tmux" \
+            CI=true RUNNER_TRACKING_ID="${RUNNER_TRACKING_ID:?}" SPUR_BUILD_RESTART=0 \
+            GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            GOCACHE="$go_cache" GOMODCACHE="$go_modules" \
+            pnpm exec vitest run --config vitest.runtime.config.ts --no-file-parallelism \
+            --reporter=verbose --reporter=json --outputFile.json="$evidence/tests.json" "${selectors[@]}"
+      - name: Verify executed Runtime coverage
+        id: coverage
+        working-directory: v2
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "runtime-shadow"
+          expected = (evidence / "selected-files.txt").read_text().splitlines()
+          report = json.loads((evidence / "tests.json").read_text())
+          results = report["testResults"]
+          actual = sorted(str(Path(file["name"]).relative_to(root)) for file in results)
+          if actual != expected:
+              raise SystemExit(f"Runtime report file mismatch: {expected=} {actual=}")
+          if not report["success"] or any(
+              file["status"] != "passed" or not file["assertionResults"]
+              or any(test["status"] != "passed" for test in file["assertionResults"])
+              for file in results
+          ):
+              raise SystemExit("Runtime report contains failed, skipped, or empty test results")
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if sha != os.environ["CANDIDATE_SHA"]:
+              raise SystemExit("Runtime checkout no longer matches candidate SHA")
+          discovery = json.loads((evidence / "full-discovery.json").read_text())
+          receipt = {
+              "lane": os.environ["SHADOW_LANE"],
+              "mode": os.environ["SHADOW_MODE"],
+              "sha": sha,
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "canonical": sorted(str(Path(row["file"]).relative_to(root)) for row in discovery),
+              "actual": actual,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("receipt=" + json.dumps(receipt, separators=(",", ":")), file=output)
+          print(f"Verified {report['numPassedTests']} passing tests in {len(actual)} files")
+          PY
+      - name: Upload Runtime evidence
+        if: ${{ !cancelled() && steps.selection.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-shadow-${{ env.SHADOW_LANE }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/runtime-shadow
+          if-no-files-found: error
+          retention-days: 7
+
+  sharded-cli:
+    name: Shadow Runtime (shard 1 of 2)
+    if: inputs.mode == 'sharded'
+    runs-on: ubuntu-latest
+    env:
+      SHADOW_LANE: cli
+    outputs: *runtime-outputs
+    steps: *runtime
+
+  sharded-other:
+    name: Shadow Runtime (shard 2 of 2)
+    if: inputs.mode == 'sharded'
+    runs-on: ubuntu-latest
+    env:
+      SHADOW_LANE: other
+    outputs: *runtime-outputs
+    steps: *runtime
+
+  result:
+    name: Shadow Runtime comparison result
+    if: ${{ always() }}
+    needs: [independent, sharded-cli, sharded-other]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check selected lane results
+        shell: bash
+        env:
+          FULL: ${{ needs.independent.result }}
+          CLI: ${{ needs.sharded-cli.result }}
+          OTHER: ${{ needs.sharded-other.result }}
+        run: |
+          {
+            printf 'Candidate: %s\n\n' "$CANDIDATE_SHA"
+            printf 'Mode: %s\n\n' "$SHADOW_MODE"
+            printf 'Independent: %s\n\nShard 1: %s\n\nShard 2: %s\n' "$FULL" "$CLI" "$OTHER"
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$SHADOW_MODE:$FULL:$CLI:$OTHER" in
+            independent:success:skipped:skipped|sharded:skipped:success:success) ;;
+            *) echo "Selected Runtime lanes did not all succeed" >&2; exit 1 ;;
+          esac
+      - name: Verify current attempt coverage
+        env:
+          FULL_RECEIPT: ${{ needs.independent.outputs.receipt }}
+          CLI_RECEIPT: ${{ needs.sharded-cli.outputs.receipt }}
+          OTHER_RECEIPT: ${{ needs.sharded-other.outputs.receipt }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import PurePosixPath
+
+          def files(receipt, key, lane):
+              items = receipt.get(key)
+              if not isinstance(items, list) or not items or any(
+                  not isinstance(item, str) or not PurePosixPath(item).parts
+                  or PurePosixPath(item).is_absolute() or ".." in PurePosixPath(item).parts
+                  or str(PurePosixPath(item)) != item for item in items
+              ) or items != sorted(set(items)):
+                  raise SystemExit(f"{lane} returned invalid {key} file paths")
+              return items
+
+          mode = os.environ["SHADOW_MODE"]
+          lanes = {"independent": ["full"], "sharded": ["cli", "other"]}[mode]
+          canonical_lists = []
+          actual = Counter()
+          for lane in lanes:
+              try:
+                  receipt = json.loads(os.environ[f"{lane.upper()}_RECEIPT"])
+              except json.JSONDecodeError:
+                  raise SystemExit(f"{lane} did not return a valid coverage receipt") from None
+              identity = {
+                  "lane": lane,
+                  "mode": mode,
+                  "sha": os.environ["CANDIDATE_SHA"],
+                  "run_id": os.environ["GITHUB_RUN_ID"],
+                  "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              }
+              if not isinstance(receipt, dict) or any(receipt.get(key) != value for key, value in identity.items()):
+                  raise SystemExit(f"{lane} receipt identity mismatch; rerun all jobs")
+              canonical_lists.append(files(receipt, "canonical", lane))
+              actual.update(files(receipt, "actual", lane))
+
+          canonical = canonical_lists[0]
+          if any(files_list != canonical for files_list in canonical_lists) or actual != Counter(canonical):
+              raise SystemExit("Runtime receipts do not cover the same full discovery exactly once")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"\nVerified {len(canonical)} Runtime files in attempt {os.environ['GITHUB_RUN_ATTEMPT']}.",
+                    file=summary)
+          PY

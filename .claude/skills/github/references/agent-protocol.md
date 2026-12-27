@@ -12,9 +12,11 @@ INTERFACE
   Ground before in bound base B; after covers the full proposed PR.
   Obtain matching user authorization before dependent coding; prior explicit approval covering proposed scope counts.
   Ask required approval in current session chat; user's typed reply there counts as approval. Show full canonical manifest or its path.
-  Mirror request and screenshots to authorized session Telegram when available; use `spur source reply --request-interface-approval` for interface requests.
-  Absent or failed Telegram: use chat only, without blocker reports or duplicate questions. Keep ambiguous delivery with its resolver; never retry it or gate chat approval on its resolution.
-  When frozen clauses make request unreadable, mirror one separate buttonless summary pointing to existing authenticated choices. Never use ordinary buttons as consent or rewrite/re-hash manifest.
+  Request interface consent per docs/commands.md#todo-snapshot; policy prerequisite: docs/configuration.md.
+  Use web UI or `spur answer` without source binding.
+  Report missing policy to operator; never substitute ordinary questions for consent.
+  Ask other questions as one request: put every open question in one request (repeat --question). Never use native question tools such as Claude AskUserQuestion or Codex request_user_input; use $SPUR_STATUS_COMMAND needs_input.
+  Never use ordinary buttons as consent or rewrite/re-hash manifest.
   Treat typed/button reply as human prompt approval, never authenticated CI consent.
   Require spec-critic to independently check classification and matching authorization; implementer cannot self-exempt scope.
   Preserve screenshot approval gate per design skill; matching prior approval counts, changed scope invalidates affected approval.
@@ -42,8 +44,7 @@ MERGE AUTHORITY
   Require human merge for interface-changing PRs; disable auto-merge.
   Require two distinct designated eligible non-author native APPROVED identities for target automated flow: code and browser/manual.
   Reject generic vote count, same-login lanes and local verdicts as target gate substitutes.
-  Permit native auto-merge for internal-only PRs after explicit operator consent, both required native APPROVED reviews, green required checks, admin configuration and sandbox activation proof of default-branch Approval Gate with designated consent/exact-identity/strict-CI enforcement.
+  Permit native auto-merge for internal-only PRs after explicit operator consent, both required native APPROVED reviews, green required checks, admin configuration and ruleset readback showing required approvals of at least 2; require reviewDecision APPROVED.
   Block strict success for pending/failing/missing/canceled/skipped/neutral required execution; no bypass.
   Reject footer, PR-owned receipt, prompt affirmation or replayed consent as protected approval proof.
-  Require producer provenance, revision/lifecycle invalidation and privileged runner isolation before activation.
-  Keep auto-merge OFF without live activation proof.
+  Keep auto-merge OFF without ruleset readback proof.

@@ -9,8 +9,9 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryKey, type QueryState } from "@tanstack/react-query";
 import {
   ActivityIcon,
   GithubIcon,
@@ -99,22 +100,27 @@ function useResourceMetrics(): ResourceSnapshot {
   return data ?? { available: false };
 }
 
-function useDaemonAlive(): boolean | undefined {
-  const { data, status, isError } = useQuery<SpurSessionsResponse>({
-    queryKey: ["sessions"],
-    queryFn: skipToken,
-  });
-  if (isError) return false;
-  if (status === "pending" && data === undefined) return undefined;
-  if (data === undefined) return undefined;
-  return data.daemonAlive !== false;
+/**
+ * Reads the mounted Dashboard's scoped cache without observing the query: an
+ * observer here would replace the query's options with ones lacking a queryFn,
+ * and the next invalidate would fail with "Missing queryFn".
+ */
+function useSessionsCache(sessionsKey: QueryKey): QueryState<SpurSessionsResponse> | undefined {
+  const client = useQueryClient();
+  return useSyncExternalStore(
+    (onChange) => client.getQueryCache().subscribe(onChange),
+    () => client.getQueryState<SpurSessionsResponse>(sessionsKey),
+    () => undefined,
+  );
 }
 
-function useReviewProvidersInUse(): Set<PlatformKind> {
-  const { data } = useQuery<SpurSessionsResponse>({
-    queryKey: ["sessions"],
-    queryFn: skipToken,
-  });
+function daemonAliveFrom(state: QueryState<SpurSessionsResponse> | undefined): boolean | undefined {
+  if (state?.status === "error") return false;
+  if (state?.data === undefined) return undefined;
+  return state.data.daemonAlive !== false;
+}
+
+function useReviewProvidersInUse(data: SpurSessionsResponse | undefined): Set<PlatformKind> {
   return useMemo(() => {
     const providers = new Set<PlatformKind>();
     for (const session of data?.sessions ?? []) {
@@ -248,7 +254,7 @@ function PlatformStatusRow({
   );
 }
 
-function StatusSlot() {
+function StatusSlot({ sessionsKey }: { sessionsKey: QueryKey }) {
   const githubStatus = usePlatformStatus<GitHubStatusResponse>(
     "/api/github-status",
     "GitHub status unavailable",
@@ -258,8 +264,9 @@ function StatusSlot() {
     "GitLab status unavailable",
   );
   const resourceMetrics = useResourceMetrics();
-  const daemonAlive = useDaemonAlive();
-  const providersInUse = useReviewProvidersInUse();
+  const sessions = useSessionsCache(sessionsKey);
+  const daemonAlive = daemonAliveFrom(sessions);
+  const providersInUse = useReviewProvidersInUse(sessions?.data);
   const phone = useMediaQuery(PHONE_QUERY);
   const popover = useFooterPopover({ hover: !phone });
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -659,7 +666,13 @@ function MoreSlot({ onOpenCron }: { onOpenCron: () => void }) {
   );
 }
 
-export function StatusBar({ onOpenCron }: { onOpenCron: () => void }) {
+export function StatusBar({
+  onOpenCron,
+  sessionsKey = ["sessions"],
+}: {
+  onOpenCron: () => void;
+  sessionsKey?: QueryKey;
+}) {
   return (
     // No transform, filter, backdrop-filter or contain on the footer: it stays the
     // stacking context for phone sheets (z-50) and the dialogs they open (z-[60]).
@@ -678,7 +691,7 @@ export function StatusBar({ onOpenCron }: { onOpenCron: () => void }) {
       />
       {/* Slots are 24px under the 1px top border: top-aligned, they hang 1px past the bar as drawn. */}
       <div className="relative flex h-full items-start gap-0.5 sm:gap-1">
-        <StatusSlot />
+        <StatusSlot sessionsKey={sessionsKey} />
         <QuotaSlot />
         <span className="flex-1" />
         <div className="min-w-0" data-testid="status-bar-version">

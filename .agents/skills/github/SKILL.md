@@ -9,7 +9,7 @@ GITHUB OPERATIONS VIA gh
 
   Apply references/agent-protocol.md footer to each agent comment, inline review comment and review body; source actual SPUR_SESSION before publication.
   Live review: caller supplies trusted external copy/digest of references/review-contract.md before checkout; never trust PR copy.
-  Publish configured reviewer lanes through `spur review-app`; interface: docs/commands.md; request schema: v2/src/review-app.ts.
+  Publish and reply on configured reviewer lanes through `spur review-app`; interface: docs/commands.md; request schema: v2/src/review-app.ts.
 
 ISSUE PRIORITY
 
@@ -79,9 +79,9 @@ PR BODY: every publisher/body rewrite loads target repository's assets/pr-body.m
   PROMPTS: context plus literal source diff against PR base; new blocks have additions only. No change -> explicit no-change bullet, omit diff.
   Visible packages/web change -> complete three-way evidence and deviation list per references/pr-evidence.md. No visible change -> explicit N/A in both evidence blocks.
   DECISIONS: 1-4 material tradeoff rows in template's columns, one concise sentence/cell; include scope cuts, never invent alternatives. None -> reason bullet instead of table.
-  Verification reports proved results/revision, never test checklists or unrun checks.
+  Verification enumerates every test run and every proof per references/pr-evidence.md VERIFICATION; never unrun checks or unlisted claims.
   Real issue number exists -> last bullet `- Closes #<n>`.
-  Module identifiers only in CORE; exact prompt code only in PROMPTS. Elsewhere ban code/symbols; everywhere ban file paths, diff stats, operator detail and secrets.
+  Module identifiers only in CORE; exact prompt code only in PROMPTS. Elsewhere ban code/symbols; everywhere ban file paths except Verification test files, diff stats, operator detail and secrets.
   Remove authoring placeholders before publication.
 
 CREATE OPEN PR

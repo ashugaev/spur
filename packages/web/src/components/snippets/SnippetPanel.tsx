@@ -725,11 +725,13 @@ function SnippetVoice({
   const suspended = useRef(false);
   const currentLayout = useRef(layout);
   currentLayout.current = layout;
-  const eligible = () => {
+  const eligible = (purpose: "placement" | "existing-claim" = "placement") => {
     if (suspended.current) return [];
     const frame = frameRef.current;
     const region = regionRef.current;
-    return frame && region ? placeVoiceSlots(frame, region, currentLayout.current) : [];
+    return frame && region
+      ? placeVoiceSlots(frame, region, currentLayout.current, Date.now(), purpose)
+      : [];
   };
   const voice = useVoiceInput({
     contextKey: `snippet-chat:${sessionId}:${mountKey}`,
@@ -738,7 +740,7 @@ function SnippetVoice({
       if (
         take &&
         take.generation === generation.current &&
-        eligible().some((slot) => slot.target === take.target)
+        eligible("existing-claim").some((slot) => slot.target === take.target)
       )
         host.insertVoiceText(take.target, mountKey, text);
     },
@@ -754,16 +756,22 @@ function SnippetVoice({
     void live.current.voice.discardRetainedTake();
     live.current.voice.clearVoiceError();
   }, []);
+  const measure = useCallback(() => {
+    const next = live.current.eligible();
+    const take = claim.current;
+    if (
+      take &&
+      !next.some((slot) => slot.target === take.target) &&
+      !live.current.eligible("existing-claim").some((slot) => slot.target === take.target)
+    )
+      cancel();
+    setSlots((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next));
+  }, [cancel]);
   useEffect(() => {
     const frame = frameRef.current;
     const region = regionRef.current;
     if (!frame || !region) return;
     let scheduled = 0;
-    const measure = () => {
-      const next = live.current.eligible();
-      if (claim.current && !next.some((slot) => slot.target === claim.current?.target)) cancel();
-      setSlots((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next));
-    };
     const invalidate = () => {
       if (!scheduled)
         scheduled = requestAnimationFrame(() => {
@@ -836,12 +844,10 @@ function SnippetVoice({
       live.current.voice.cancelRecording();
       void live.current.voice.discardRetainedTake();
     };
-  }, [cancel, frameRef, regionRef, host, mountKey]);
+  }, [cancel, frameRef, regionRef, host, measure, mountKey]);
   // A snapshot invalidates placement without rebuilding the controller or its observers.
   useEffect(() => {
-    const next = eligible();
-    if (claim.current && !next.some((slot) => slot.target === claim.current?.target)) cancel();
-    setSlots((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next));
+    measure();
     if (!layout) return;
     const expiry = window.setTimeout(
       () => {
@@ -851,7 +857,7 @@ function SnippetVoice({
       Math.max(0, layout.receivedAt + 750 - Date.now()),
     );
     return () => clearTimeout(expiry);
-  }, [layout, cancel]);
+  }, [layout, cancel, measure]);
   useEffect(() => {
     if (voice.hasRetainedTake && !claim.current) {
       void voice.discardRetainedTake();

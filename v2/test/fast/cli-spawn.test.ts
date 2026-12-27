@@ -400,4 +400,18 @@ describe("spawn", () => {
     expect(postJsonMock.mock.calls[0]?.[2]).not.toHaveProperty("idempotencyKey");
     expect(writeStdoutMock.mock.calls.flat().join("\n")).not.toContain("idempotency key");
   });
+
+  describe("spawn task option", () => {
+    it("sends --task as taskId", async () => {
+      postJsonMock.mockResolvedValue(cardView);
+      await parseCli(["spawn", "api", "ship it", "--task", "7"]);
+      expect(postJsonMock.mock.calls[0]?.[2]).toMatchObject({ taskId: "7" });
+    });
+
+    it("omits taskId by default", async () => {
+      postJsonMock.mockResolvedValue(cardView);
+      await parseCli(["spawn", "api", "ship it"]);
+      expect(postJsonMock.mock.calls[0]?.[2]).not.toHaveProperty("taskId");
+    });
+  });
 });

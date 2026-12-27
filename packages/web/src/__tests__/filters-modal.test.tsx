@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
+import { dashboardReadResponse } from "./fixtures/dashboard-responses";
 
 function render(ui: ReactElement, options?: RenderOptions) {
   const client = new QueryClient({
@@ -79,13 +80,14 @@ const tagCatalogResponse = {
   ],
 };
 
-function mockFetch(sessions: unknown = sessionsResponse) {
+function mockFetch(fixture = sessionsResponse) {
   vi.spyOn(global, "fetch").mockImplementation(async (input) => {
     const url = typeof input === "string" ? input : (input as Request).url;
     if (url === "/api/runtime/resources") return new Response(JSON.stringify({ available: false }));
     if (url === "/api/runtime/voice")
       return new Response(JSON.stringify({ available: false, language: "" }));
-    if (url === "/api/sessions") return new Response(JSON.stringify(sessions));
+    const dashboardResponse = dashboardReadResponse(url, fixture);
+    if (dashboardResponse) return dashboardResponse;
     if (url === "/api/tags") return new Response(JSON.stringify(tagCatalogResponse));
     throw new Error(`Unexpected fetch: ${url}`);
   });
@@ -126,6 +128,7 @@ describe("Filters modal", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Working:/ }));
     // Project
     fireEvent.click(screen.getByRole("button", { name: /^API:/ }));
+    await screen.findByRole("button", { name: /^bug:/ });
     // Agent
     fireEvent.click(screen.getByRole("button", { name: /^claude:/ }));
     // Tag
@@ -161,8 +164,8 @@ describe("Filters modal", () => {
     openFilters();
     fireEvent.click(screen.getByRole("button", { name: /^Web:/ }));
 
-    await waitFor(() => expect(screen.queryByText("api-1")).not.toBeInTheDocument());
-    expect(screen.getByText("web-1")).toBeInTheDocument();
+    expect(await screen.findByText("web-1")).toBeInTheDocument();
+    expect(screen.queryByText("api-1")).not.toBeInTheDocument();
   });
 
   it("toggles the Agent section (multi-select) and narrows the session list", async () => {

@@ -184,6 +184,8 @@ let execState: ExecState;
 const initialSpurConfig = process.env["SPUR_CONFIG"];
 
 beforeEach(() => {
+  // Unit fixtures live under the supplied home unless a test selects XDG explicitly.
+  vi.stubEnv("XDG_CONFIG_HOME", undefined);
   // `collectHostInstallChecks`'s new instance-config-derived checks (F1/C1/
   // C2/E1/E2) read `loadInstanceConfigReadOnly()`, which resolves via
   // `SPUR_CONFIG`/the real `homedir()` — decoupled from this file's `home`
@@ -334,6 +336,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   if (initialSpurConfig === undefined) {
     delete process.env["SPUR_CONFIG"];

@@ -22,7 +22,7 @@ const outputPath = take("--output");
 
 if (!userConfigPath || !basePath || !outputPath) {
   throw new Error(
-    "Usage: write-isolated-instance-config --user-config <path> --base <path> --output <path>",
+    "Usage: write-isolated-instance-config --user-config <path> --base <path> --output <path> [--host-auth]",
   );
 }
 
@@ -30,4 +30,5 @@ writeIsolatedInstanceConfig({
   userConfigPath,
   basePath,
   outputPath,
+  hostAuth: args.includes("--host-auth"),
 });

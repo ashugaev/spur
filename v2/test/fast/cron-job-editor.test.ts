@@ -199,6 +199,49 @@ describe("CronJob YAML editor", () => {
     });
   });
 
+  it("pauses and resumes without rewriting the schedule or spawn blocks", async () => {
+    const f = await fixture();
+    const draft = readCronJobDraft(f.context, ID);
+    expect(draft.enabled).toBe(true);
+    saveCronJobDraft(f.context, ID, { ...update(draft), enabled: true });
+    expect(await readFile(f.path, "utf8")).toBe(f.text);
+    const paused = saveCronJobDraft(f.context, ID, { ...update(draft), enabled: false });
+    expect(paused.enabled).toBe(false);
+    const disk = await readFile(f.path, "utf8");
+    expect(disk).toContain("schedule: '0 3 * * *' # daily schedule");
+    expect(disk).toContain(SPAWN);
+    expect(disk).toContain("enabled: false");
+    const reopened = readCronJobDraft(f.context, ID);
+    expect(reopened.enabled).toBe(false);
+    expect(saveCronJobDraft(f.context, ID, update(reopened)).enabled).toBe(false);
+    expect(await readFile(f.path, "utf8")).toBe(disk);
+    expectCode(
+      () => saveCronJobDraft(f.context, ID, { ...update(draft), enabled: true }),
+      409,
+      "config_changed",
+    );
+    saveCronJobDraft(f.context, ID, { ...update(reopened), enabled: true });
+    expect(readCronJobDraft(f.context, ID).enabled).toBe(true);
+  });
+
+  it.each(["send", "none"])("edits source settings for a %s action", async (action) => {
+    const f = await fixture();
+    const sourceOnly = cronJobIdentity(new URLSearchParams("project=demo&source=nightly"));
+    const disk =
+      action === "send"
+        ? f.text.replace(SPAWN, "        send: {prompt: send only}")
+        : f.text.split("    triggers:")[0]!;
+    await writeFile(f.path, disk);
+    const draft = readCronJobDraft(f.context, sourceOnly);
+    expect(draft).not.toHaveProperty("triggerId");
+    expect(draft.blocks).toEqual([]);
+    expect(draft.sourceTriggerIds).toEqual(action === "send" ? ["audit", "sibling"] : []);
+    const result = saveCronJobDraft(f.context, sourceOnly, { ...update(draft), enabled: false });
+    expect(result).toMatchObject({ enabled: false, blocks: [] });
+    if (action === "send") expect(await readFile(f.path, "utf8")).toContain("prompt: send only");
+    expect(readCronJobDraft(f.context, sourceOnly).enabled).toBe(false);
+  });
+
   it("rejects same-size stale writes and a second competing UI save", async () => {
     const f = await fixture();
     const draft = readCronJobDraft(f.context, ID);
@@ -252,6 +295,16 @@ describe("CronJob YAML editor", () => {
   it("rejects malformed payloads, identity changes and unsupported action", async () => {
     const f = await fixture();
     const body = update(readCronJobDraft(f.context, ID));
+    for (const enabled of ["false", null]) {
+      expectCode(() => saveCronJobDraft(f.context, ID, { ...body, enabled }), 400, "invalid_body");
+    }
+    const sourceOnly = cronJobIdentity(new URLSearchParams("project=demo&source=nightly"));
+    expectCode(() => saveCronJobDraft(f.context, sourceOnly, body), 400, "invalid_body");
+    expectCode(
+      () => cronJobIdentity(new URLSearchParams("project=demo&source=nightly&trigger=")),
+      400,
+      "invalid_identity",
+    );
     expectCode(
       () => saveCronJobDraft(f.context, ID, { ...body, configPath: "/other" }),
       400,
@@ -279,6 +332,12 @@ describe("CronJob YAML editor", () => {
     await writeFile(f.path, f.text.replace(SPAWN, "        send: {prompt: send only}"));
     expectCode(() => readCronJobDraft(f.context, ID), 422, "unsupported_action");
     expectCode(() => cronJobIdentity(new URLSearchParams("project=demo")), 400, "invalid_identity");
+  });
+
+  it("refuses an anchored enabled scalar", async () => {
+    const f = await fixture();
+    await writeFile(f.path, f.text.replace("runOnStart: false", "enabled: &enabled false"));
+    expectCode(() => readCronJobDraft(f.context, ID), 422, "unsupported_yaml");
   });
 
   it.each([

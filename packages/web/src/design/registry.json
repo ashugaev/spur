@@ -1,5 +1,5 @@
 {
-  "version": "2.4.0",
+  "version": "2.6.0",
   "surfaces": ["--color-bg-base", "--color-bg-surface", "--color-bg-elevated"],
   "overlays": ["--color-hover-overlay"],
   "tokens": {
@@ -351,6 +351,9 @@
     }
   },
   "recipes": {
+    "SESSION_VIEW_TAB_CLASS": {
+      "since": "2.5.0"
+    },
     "INPUT_CLASS": {
       "since": "1.0.0"
     },

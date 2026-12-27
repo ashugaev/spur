@@ -9,6 +9,8 @@ import { getBuildId } from "./build-identity.js";
 import { readMcpTunnelStatus } from "./mcp-tunnel.js";
 import { getVersion } from "./version.js";
 import { encodeMcpResult, MCP_RESULT_BYTES } from "./mcp-results.js";
+import { SESSION_SUMMARY_MAX_LIMIT, SESSION_SUMMARY_SCOPES } from "./session-summary.js";
+import { SESSION_STATES } from "./types.js";
 
 const id = z.string().min(1).max(1024);
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -221,9 +223,15 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
     "list_sessions",
     "List daemon sessions with daemon filters.",
     {
-      view: z.enum(["full", "dashboard"]).optional(),
+      view: z.enum(["full", "dashboard", "summary"]).optional(),
       includeCompleted: z.boolean().optional(),
       link: z.array(z.string()).optional(),
+      project: z.array(z.string().min(1).max(256)).max(64).optional(),
+      state: z.array(z.enum(SESSION_STATES)).optional(),
+      scope: z.enum(SESSION_SUMMARY_SCOPES).optional(),
+      limit: z.number().int().min(1).max(SESSION_SUMMARY_MAX_LIMIT).optional(),
+      cursor: z.string().max(2048).optional(),
+      search: z.string().max(512).optional(),
     },
     false,
     (input, signal) =>
@@ -231,11 +239,10 @@ export function createMcpWrapper(gateway: McpGateway): McpServer {
         {
           operationId: "list_sessions",
           query: {
-            ...(input.view ? { view: input.view } : {}),
+            ...input,
             ...(input.includeCompleted !== undefined
               ? { includeCompleted: input.includeCompleted ? "1" : "0" }
               : {}),
-            ...(input.link ? { link: input.link } : {}),
           },
         },
         signal,

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir, totalmem } from "node:os";
 import { isIP } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, parseDocument } from "yaml";
 import { Cron } from "croner";
 import { deriveMinimumIntervalMs } from "./event-sources/cron.js";
 import { CLOSEOUT_ROOTS } from "./closeout-archive.js";
@@ -72,7 +72,7 @@ import {
   DEFAULT_USER_ACTION_LOG_RETAIN_ARCHIVES,
   DEFAULT_USER_ACTION_LOG_SHARD_HOT_BYTES,
 } from "./user-action-log.js";
-import { DEFAULT_MCP_PORT, DEFAULT_UI_PORT, defaultMcpPort } from "./ports.js";
+import { DEFAULT_MCP_PORT, DEFAULT_SERVER_PORT, DEFAULT_UI_PORT, defaultMcpPort } from "./ports.js";
 import { readInstalledInstancePath } from "./installed-instance.js";
 import { DEFAULT_PROJECT_PREFLIGHT_PROMPT } from "./preflight-contract.js";
 import { parseSpawnOverrides } from "./spawn-overrides.js";
@@ -82,11 +82,11 @@ import { normalizeSelfDestructConfig } from "./self-destruct.js";
 import { SHEPHERD_PROJECT_ID } from "./shepherd.js";
 import { assertProjectIdentityNotReserved } from "./page-identity.js";
 import { BUILTIN_SIDECARS } from "./sidecars/builtins.js";
+import { endpointSchema } from "./auth-proxy.js";
 
 export const DEFAULT_PROJECT_CONFIG_FILES = ["spur.yaml", "spur.yml"] as const;
 const DEFAULT_INSTANCE_CONFIG_PATH = join(homedir(), ".spur", "config.yaml");
 const DEFAULT_SERVER_HOST = "127.0.0.1";
-const DEFAULT_SERVER_PORT = 4310;
 const DEFAULT_DATA_DIR = "~/.spur";
 const DEFAULT_WORKTREE_DIR = "~/.spur/worktrees";
 const DEFAULT_VOICE_MODEL_PATH = "~/.cache/whisper.cpp/ggml-base.bin";
@@ -744,6 +744,7 @@ function parseCronSource(
     type: "cron",
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
     schedule: asString(raw["schedule"], `${label}.schedule`),
+    enabled: asOptionalBoolean(raw["enabled"], `${label}.enabled`) ?? true,
   };
 }
 
@@ -1000,6 +1001,9 @@ function parseBacklog(
     query: asString(raw["query"], `${label}.query`),
     intervalMs: asOptionalNumber(raw["intervalMs"], `${label}.intervalMs`) ?? 60_000,
     runOnStart: asOptionalBoolean(raw["runOnStart"], `${label}.runOnStart`) ?? false,
+    hideLinkedTasksAfterClose:
+      asOptionalBoolean(raw["hideLinkedTasksAfterClose"], `${label}.hideLinkedTasksAfterClose`) ??
+      false,
   };
 }
 
@@ -1697,6 +1701,7 @@ function parseSidecars(
       entryRaw["idleTtlMinutes"],
       `${entryLabel}.idleTtlMinutes`,
     );
+    const stopCommand = asOptionalString(entryRaw["stopCommand"], `${entryLabel}.stopCommand`);
     result[name] = {
       command,
       autoStart,
@@ -1704,6 +1709,7 @@ function parseSidecars(
       ...(env ? { env } : {}),
       ...(ports ? { ports } : {}),
       ...(idleTtlMinutes !== undefined ? { idleTtlMinutes } : {}),
+      ...(stopCommand !== undefined ? { stopCommand } : {}),
     };
   }
   validateSidecarDependencies(label, result);
@@ -2179,6 +2185,10 @@ function parseAuthRotation(value: unknown): AppConfig["authRotation"] {
     return DEFAULT_AUTH_ROTATION;
   }
   const root = asObject(value, "authRotation");
+  const leaseUrl = asOptionalString(root["leaseUrl"], "authRotation.leaseUrl");
+  if (leaseUrl !== undefined && !endpointSchema.safeParse(leaseUrl).success) {
+    throw new Error("authRotation.leaseUrl must be http://127.0.0.1:<port>");
+  }
   return {
     autoRotateOnRateLimit:
       asOptionalBoolean(root["autoRotateOnRateLimit"], "authRotation.autoRotateOnRateLimit") ??
@@ -2192,6 +2202,7 @@ function parseAuthRotation(value: unknown): AppConfig["authRotation"] {
     switchAuth:
       asOptionalBoolean(root["switchAuth"], "authRotation.switchAuth") ??
       DEFAULT_AUTH_ROTATION.switchAuth,
+    ...(leaseUrl !== undefined ? { leaseUrl } : {}),
   };
 }
 
@@ -2584,8 +2595,28 @@ function parseConfigFile(
   configPath: string,
   mode: ConfigMode,
   defaults?: ConfigDefaults,
+  sessionScoped = false,
 ): AppConfig {
-  return parseConfigDocument(configPath, readFileSync(configPath, "utf-8"), mode, defaults);
+  return parseConfigDocument(
+    configPath,
+    readFileSync(configPath, "utf-8"),
+    mode,
+    defaults,
+    sessionScoped,
+  );
+}
+
+// A session-scoped load reports YAML errors by position only: the library message embeds file lines.
+function parseSessionScopedYaml(text: string): unknown {
+  const document = parseDocument(text);
+  const error = document.errors[0];
+  if (error) {
+    const position = error.linePos?.[0];
+    throw new Error(
+      `invalid YAML${position ? ` at line ${position.line}, column ${position.col}` : ""} (${error.code})`,
+    );
+  }
+  return document.toJS() as unknown;
 }
 
 function parseConfigDocument(
@@ -2593,9 +2624,10 @@ function parseConfigDocument(
   text: string,
   mode: ConfigMode,
   defaults?: ConfigDefaults,
+  sessionScoped = false,
 ): AppConfig {
   const configDir = dirname(configPath);
-  const raw = parseYaml(text) as unknown;
+  const raw = sessionScoped ? parseSessionScopedYaml(text) : (parseYaml(text) as unknown);
   const root = asObject(raw, "config");
 
   const resolvedDefaults = defaults ?? defaultConfigDefaults(configDir);
@@ -2618,7 +2650,18 @@ function parseConfigDocument(
   const normalizedProjects: Record<string, ProjectConfig> = {};
   const prefixOwners = new Map<string, string>();
   for (const [projectId, projectValue] of Object.entries(projectsRaw ?? {})) {
-    const parsedProject = parseProject(configDir, projectId, projectValue);
+    // Session worktrees never read these sections; their unresolved ${VAR} tokens must not reject the file.
+    const parsedProject = parseProject(
+      configDir,
+      projectId,
+      sessionScoped && projectValue && typeof projectValue === "object"
+        ? Object.fromEntries(
+            Object.entries(projectValue).filter(
+              ([key]) => key !== "sources" && key !== "triggers" && key !== "backlog",
+            ),
+          )
+        : projectValue,
+    );
     const existingOwner = prefixOwners.get(parsedProject.sessionPrefix);
     if (existingOwner) {
       throw new Error(
@@ -3083,12 +3126,17 @@ export function resolveConfigPath(input?: string): string {
   );
 }
 
-export function loadProjectConfig(input?: string, defaults?: AppConfig): AppConfig {
+export function loadProjectConfig(
+  input?: string,
+  defaults?: AppConfig,
+  options?: { sessionScoped?: boolean },
+): AppConfig {
   const configPath = resolveConfigPath(input);
   return parseConfigFile(
     configPath,
     "project",
     defaults ? projectConfigDefaults(defaults) : undefined,
+    options?.sessionScoped === true,
   );
 }
 

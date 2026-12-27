@@ -4,6 +4,7 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -395,8 +396,38 @@ export interface BranchDestination {
   branch: string;
 }
 
+interface ReflogEntry {
+  sha: string;
+  time: number;
+  subject: string;
+}
+
+// Only a clean ENOENT means "absent"; any other fs error propagates so the caller withholds.
+function readIfPresent<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+// Parses `log -g --date=unix --format=%H%x09%gd%x09%gs`, newest entry first.
+function parseReflog(output: string): ReflogEntry[] {
+  return output.split("\n").flatMap((line) => {
+    const [sha, selector, ...subject] = line.split("\t");
+    const time = /@\{(\d+)\}$/.exec(selector ?? "")?.[1];
+    return sha && time ? [{ sha, time: Number(time), subject: subject.join("\t") }] : [];
+  });
+}
+
 export type BranchDestinationContext =
-  | { status: "known"; push: BranchDestination | null; upstream: BranchDestination | null }
+  | {
+      status: "known";
+      push: BranchDestination | null;
+      upstream: BranchDestination | null;
+      pushed: BranchDestination | null;
+    }
   | { status: "unknown" };
 
 export async function readBranchDestination(
@@ -506,18 +537,17 @@ export async function readBranchDestination(
       pushSpecs.length === 0
     )
       return { status: "unknown" };
+    const canonicalFetch = (remote: string): boolean => {
+      const fetches = config.get(`remote.${remote}.fetch`) ?? [];
+      const canonical = `refs/heads/*:refs/remotes/${remote}/*`;
+      return fetches.length === 1 && (fetches[0] === canonical || fetches[0] === `+${canonical}`);
+    };
     const location = async (
       remote: string,
       remoteBranch: string,
       pushing: boolean,
     ): Promise<BranchDestination> => {
-      const fetches = config.get(`remote.${remote}.fetch`) ?? [];
-      const canonical = `refs/heads/*:refs/remotes/${remote}/*`;
-      if (
-        !remoteBranch ||
-        fetches.length !== 1 ||
-        (fetches[0] !== canonical && fetches[0] !== `+${canonical}`)
-      )
+      if (!remoteBranch || !canonicalFetch(remote))
         throw new Error("Unproven remote fetch mapping");
       const urls = await runGit(
         repoPath,
@@ -529,14 +559,110 @@ export async function readBranchDestination(
       if (!url) throw new Error("Ambiguous remote URL");
       return { url, branch: remoteBranch };
     };
-    return {
-      status: "known",
-      push: pushRemote && pushBranch ? await location(pushRemote, pushBranch, true) : null,
-      upstream:
-        trackedRemote && trackedRef
-          ? await location(trackedRemote, trackedRef.slice(11), false)
-          : null,
+    const push = pushRemote && pushBranch ? await location(pushRemote, pushBranch, true) : null;
+    const upstream =
+      trackedRemote && trackedRef
+        ? await location(trackedRemote, trackedRef.slice(11), false)
+        : null;
+    // An explicit `git push <remote> <branch>` leaves no configured push ref; the remote-tracking
+    // reflog is the only proof of where it went.
+    const readPushed = async (): Promise<BranchDestination | null> => {
+      try {
+        // Another remote whose fetch refspec writes into refs/remotes/<remote>/ also records
+        // "update by push" there, so the tracking ref no longer names its own remote.
+        // Includes url-less remotes (e.g. pushurl only): they can still be pushed to.
+        const fetchRemotes = [...config.keys()].flatMap((key) => {
+          const match = /^remote\.(.+)\.fetch$/.exec(key);
+          return match?.[1] ? [match[1]] : [];
+        });
+        const exclusive = (remote: string): boolean => {
+          const base = `refs/remotes/${remote}/`;
+          return fetchRemotes.every(
+            (other) =>
+              other === remote ||
+              (config.get(`remote.${other}.fetch`) ?? []).every((spec) => {
+                const destination = (spec.startsWith("+") ? spec.slice(1) : spec).split(":")[1];
+                if (!destination) return true;
+                const [head = "", ...glob] = destination.split("*");
+                return glob.length > 0
+                  ? !head.startsWith(base) && !base.startsWith(head)
+                  : !destination.startsWith(base);
+              }),
+          );
+        };
+        const candidates = remoteNames.filter(
+          (remote) => canonicalFetch(remote) && exclusive(remote),
+        );
+        if (candidates.length === 0) return null;
+        // `git remote` lists config remotes only. A name with no parsed `remote.<name>.*` key was
+        // mangled by the config parse, so its fetch map is unproven.
+        const configured = new Set(
+          [...config.keys()].flatMap((key) => {
+            const match = /^remote\.(.+)\.[^.]+$/.exec(key);
+            return match?.[1] ? [match[1]] : [];
+          }),
+        );
+        const listed = (await runGit(repoPath, ["remote"], GIT_READ_TIMEOUT_MS))
+          .split("\n")
+          .filter(Boolean);
+        if (listed.some((name) => !configured.has(name))) return null;
+        const gitDir = resolve(
+          repoPath,
+          await runGit(repoPath, ["rev-parse", "--git-common-dir"], GIT_READ_TIMEOUT_MS),
+        );
+        // Git still honors $GIT_DIR/remotes and $GIT_DIR/branches files, which `git remote` omits.
+        const hasLegacyRemotes = (dir: string): boolean =>
+          (readIfPresent(() => readdirSync(join(gitDir, dir))) ?? []).length > 0;
+        if (hasLegacyRemotes("remotes") || hasLegacyRemotes("branches")) return null;
+        const reflog = async (refName: string): Promise<ReflogEntry[]> =>
+          parseReflog(
+            await runGit(
+              repoPath,
+              ["log", "-g", "--date=unix", "--format=%H%x09%gd%x09%gs", refName, "--"],
+              GIT_READ_TIMEOUT_MS,
+            ),
+          );
+        let branchLog: ReflogEntry[] | undefined;
+        const proven: string[] = [];
+        for (const remote of candidates) {
+          const trackingRef = `refs/remotes/${remote}/${branch}`;
+          // for-each-ref and `reflog exists` both hide a broken ref, so test the reflog file.
+          if (readIfPresent(() => statSync(join(gitDir, "logs", trackingRef))) === undefined)
+            continue;
+          const pushEntry = (await reflog(trackingRef)).find(
+            (entry) => entry.subject === "update by push",
+          );
+          if (!pushEntry) continue;
+          // The branch itself must have pointed at the pushed commit when the push happened.
+          branchLog ??= await reflog(ref);
+          // Reflog times have 1s resolution: any entry in the push's second may precede it.
+          const before = branchLog.find((entry) => entry.time < pushEntry.time);
+          if (
+            !branchLog.some(
+              (entry) =>
+                entry.sha === pushEntry.sha && (entry === before || entry.time === pushEntry.time),
+            )
+          )
+            continue;
+          try {
+            await runGit(
+              repoPath,
+              ["merge-base", "--is-ancestor", pushEntry.sha, ref],
+              GIT_READ_TIMEOUT_MS,
+            );
+          } catch (error) {
+            if ((error as { code?: unknown }).code === 1) continue;
+            throw error;
+          }
+          proven.push(remote);
+        }
+        const [only] = proven;
+        return proven.length === 1 && only ? await location(only, branch, true) : null;
+      } catch {
+        return null;
+      }
     };
+    return { status: "known", push, upstream, pushed: push ? null : await readPushed() };
   } catch {
     return { status: "unknown" };
   }
@@ -544,7 +670,12 @@ export async function readBranchDestination(
 
 export async function readBranchPushUrl(repoPath: string, branch: string): Promise<string | null> {
   const context = await readBranchDestination(repoPath, branch);
-  return context.status === "known" && context.push?.branch === branch ? context.push.url : null;
+  if (context.status !== "known") return null;
+  return context.push
+    ? context.push.branch === branch
+      ? context.push.url
+      : null
+    : (context.pushed?.url ?? null);
 }
 
 function normalizeBranchHint(value: string | undefined): string | undefined {

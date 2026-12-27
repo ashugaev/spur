@@ -6,6 +6,7 @@ import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { ModelReasoningField } from "@/components/ModelReasoningField";
+import { QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { RecoverActionDialog } from "@/components/RecoverActionDialog";
 import { SpawnModal } from "@/components/SpawnModal";
 import { SwitchAuthDialog } from "@/components/SwitchAuthDialog";
@@ -17,7 +18,12 @@ import {
   mergeAttachmentsWithinLimit,
   type FileAttachment,
 } from "@/lib/file-attachments";
-import { errorMessage, readApiErrorMessage } from "@/lib/json-payload";
+import {
+  errorMessage,
+  readApiErrorMessage,
+  readResponsePayload,
+  responseErrorMessage,
+} from "@/lib/json-payload";
 import {
   initialReasoningIntent,
   serializeReasoningIntent,
@@ -31,9 +37,11 @@ import {
   PRIMARY_SUBMIT_HINT,
 } from "@/lib/submit-hotkeys";
 import {
+  isQuotaBlockedPayload,
   isTerminalSession,
   toDashboardSession,
   type DashboardSession,
+  type QuotaBlockedPayload,
   type SessionNotRestorablePayload,
   type SpurSessionView,
 } from "@/lib/types";
@@ -80,6 +88,8 @@ interface SessionActionDialogsOptions {
   loadFull?: boolean;
   /** Mirrors handoff/respawn busy into the page's own busy state. */
   onBusyChange?: (busy: SessionDialogBusy) => void;
+  deskTitle?: "Desk agent" | "Spawn agent";
+  deskErrorDismissInk?: "primary";
 }
 
 /** Handoff, Edit & Respawn, Desk agent, Switch auth, and Recover: shared by detail and dashboard. */
@@ -92,6 +102,8 @@ export function useSessionActionDialogs({
   pageBusy,
   loadFull = false,
   onBusyChange,
+  deskTitle = "Desk agent",
+  deskErrorDismissInk,
 }: SessionActionDialogsOptions) {
   // Snapshot from open time; the live row wins while the page still lists it,
   // unless the snapshot is a pinned full read.
@@ -167,8 +179,13 @@ export function useSessionActionDialogs({
   const [deskSpawnSteps, setDeskSpawnSteps] = useState<{ id: number; value: string }[]>([]);
   const [deskSpawnAttachments, setDeskSpawnAttachments] = useState<FileAttachment[]>([]);
   const [deskSpawning, setDeskSpawning] = useState(false);
+  /** account_cooldown refusal text shown in the desk modal with Create anyway. */
+  const [deskSpawnQuotaError, setDeskSpawnQuotaError] = useState<string | null>(null);
+  const [deskSpawnForcing, setDeskSpawnForcing] = useState(false);
+  const [respawnQuotaPayload, setRespawnQuotaPayload] = useState<QuotaBlockedPayload | null>(null);
   const deskSpawningRef = useRef(false);
   const deskSpawnPromptRef = useRef<HTMLTextAreaElement>(null);
+  const deskSpawnReturnFocusRef = useRef<(() => void) | null>(null);
   const deskSpawnStepIdRef = useRef(0);
   const deskSpawnHistory = useInputHistory(DESK_SPAWN_PROMPT_HISTORY_STORAGE_KEY);
   const deskSpawnVoice = useVoiceInput({
@@ -185,6 +202,7 @@ export function useSessionActionDialogs({
       setRespawnPrompt((current) => (current.trim() ? `${current}\n${text}` : text)),
   });
   const handoffNotesRef = useRef<HTMLTextAreaElement>(null);
+  const handoffReturnFocusRef = useRef<(() => void) | null>(null);
   const handoffVoice = useVoiceInput({
     contextKey: `handoff:${sessionKey}`,
     onTranscribed: (text) =>
@@ -276,7 +294,8 @@ export function useSessionActionDialogs({
     setRespawnOpen(true);
   };
 
-  const openHandoff = (target: DashboardSession) => {
+  const openHandoff = (target: DashboardSession, returnFocus?: () => void) => {
+    handoffReturnFocusRef.current = returnFocus ?? null;
     setTarget(target);
     setHandoffNotes("");
     const defaultAgent =
@@ -289,7 +308,15 @@ export function useSessionActionDialogs({
     setHandoffOpen(true);
   };
 
-  const openDeskSpawn = (target: DashboardSession) => {
+  const closeHandoff = () => {
+    const returnFocus = handoffReturnFocusRef.current;
+    handoffReturnFocusRef.current = null;
+    setHandoffOpen(false);
+    returnFocus?.();
+  };
+
+  const openDeskSpawn = (target: DashboardSession, returnFocus?: () => void) => {
+    deskSpawnReturnFocusRef.current = returnFocus ?? null;
     setTarget(target);
     setDeskSpawnAgent(target.agent);
     setDeskSpawnModel(null);
@@ -300,7 +327,15 @@ export function useSessionActionDialogs({
     setDeskSpawnPlanMode(false);
     setDeskSpawnSteps([]);
     setDeskSpawnAttachments([]);
+    setDeskSpawnQuotaError(null);
     setDeskSpawnOpen(true);
+  };
+
+  const closeDeskSpawn = () => {
+    const returnFocus = deskSpawnReturnFocusRef.current;
+    deskSpawnReturnFocusRef.current = null;
+    setDeskSpawnOpen(false);
+    returnFocus?.();
   };
 
   const openSwitchAuth = (target: DashboardSession) => {
@@ -330,7 +365,7 @@ export function useSessionActionDialogs({
     await openRespawn(target);
   };
 
-  const handleRespawn = async () => {
+  const handleRespawn = async (forceQuota = false) => {
     if (respawningRef.current || !session || !respawnAgent) return;
     const target = session;
     const agent = respawnAgent;
@@ -351,13 +386,19 @@ export function useSessionActionDialogs({
       const response = await fetch(`/api/sessions/${encodeURIComponent(target.id)}/respawn`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
       });
       if (!response.ok) {
-        throw new Error(await readApiErrorMessage(response, "Failed to respawn session"));
+        const failure = await readResponsePayload(response);
+        if (isQuotaBlockedPayload(failure)) {
+          setRespawnQuotaPayload(failure);
+          return;
+        }
+        throw new Error(responseErrorMessage(failure, "Failed to respawn session"));
       }
       const data = (await response.json()) as SpurSessionView;
       respawnHistory.saveEntry(nextPrompt);
+      setRespawnQuotaPayload(null);
       setRespawnOpen(false);
       onCreated(data);
     };
@@ -432,6 +473,7 @@ export function useSessionActionDialogs({
         throw new Error(await readApiErrorMessage(response, "Failed to hand off session"));
       }
       const data = (await response.json()) as SpurSessionView;
+      handoffReturnFocusRef.current = null;
       setHandoffOpen(false);
       onCreated(data);
     } catch (handoffError) {
@@ -441,11 +483,12 @@ export function useSessionActionDialogs({
     }
   };
 
-  const handleDeskSpawn = async () => {
+  const handleDeskSpawn = async (forceQuota = false) => {
     if (!session || deskSpawningRef.current) return;
     const nextPrompt = deskSpawnPrompt.trim();
     deskSpawningRef.current = true;
     setDeskSpawning(true);
+    setDeskSpawnForcing(forceQuota);
     try {
       const payload = buildDeskSpawnPayload(
         {
@@ -464,20 +507,32 @@ export function useSessionActionDialogs({
       const response = await fetch("/api/spawn", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(forceQuota ? { ...payload, forceQuota: true } : payload),
       });
       if (!response.ok) {
-        throw new Error(await readApiErrorMessage(response, "Failed to spawn desk agent"));
+        const failure = await readResponsePayload(response);
+        const message = responseErrorMessage(failure, "Failed to spawn desk agent");
+        // A cooldown refusal stays in the modal with Create anyway; other errors toast.
+        if (isQuotaBlockedPayload(failure) && failure.code === "account_cooldown") {
+          setDeskSpawnQuotaError(message);
+          return;
+        }
+        throw new Error(message);
       }
       const created = (await response.json()) as SpurSessionView;
       deskSpawnHistory.saveEntry(nextPrompt);
+      setDeskSpawnQuotaError(null);
+      deskSpawnReturnFocusRef.current = null;
       setDeskSpawnOpen(false);
       onCreated(created);
     } catch (deskError) {
+      // A later non-cooldown failure must not keep offering Create anyway.
+      setDeskSpawnQuotaError(null);
       showErrorToast(errorMessage(deskError, "Failed to spawn desk agent"));
     } finally {
       deskSpawningRef.current = false;
       setDeskSpawning(false);
+      setDeskSpawnForcing(false);
     }
   };
 
@@ -523,7 +578,7 @@ export function useSessionActionDialogs({
           className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-modal-backdrop)]"
           onClick={(event) => {
             if (event.target === event.currentTarget && busy !== "handoff") {
-              setHandoffOpen(false);
+              closeHandoff();
             }
           }}
         >
@@ -551,7 +606,7 @@ export function useSessionActionDialogs({
               <button
                 className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
                 disabled={busy === "handoff"}
-                onClick={() => setHandoffOpen(false)}
+                onClick={closeHandoff}
                 type="button"
               >
                 ✕
@@ -629,7 +684,7 @@ export function useSessionActionDialogs({
                   <button
                     className="border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-secondary)] transition hover:text-[var(--color-text-primary)] disabled:opacity-50"
                     disabled={busy === "handoff"}
-                    onClick={() => setHandoffOpen(false)}
+                    onClick={closeHandoff}
                     type="button"
                   >
                     Cancel
@@ -792,12 +847,26 @@ export function useSessionActionDialogs({
             setDeskSpawnReasoningIntent(initialReasoningIntent(false));
             setDeskSpawnModelResolved(false);
           }}
-          onClose={() => setDeskSpawnOpen(false)}
+          onClose={closeDeskSpawn}
           onPromptChange={setDeskSpawnPrompt}
           onRemoveAttachment={(index) =>
             setDeskSpawnAttachments((current) =>
               current.filter((_, currentIndex) => currentIndex !== index),
             )
+          }
+          error={
+            deskSpawnQuotaError
+              ? {
+                  message: deskSpawnQuotaError,
+                  onDismiss: () => setDeskSpawnQuotaError(null),
+                  dismissInk: deskErrorDismissInk,
+                  action: {
+                    label: "Create anyway",
+                    onClick: () => void handleDeskSpawn(true),
+                    busy: deskSpawnForcing,
+                  },
+                }
+              : undefined
           }
           onSubmit={() => void handleDeskSpawn()}
           prompt={deskSpawnPrompt}
@@ -810,8 +879,17 @@ export function useSessionActionDialogs({
           submitDisabled={deskSpawning || !deskSpawnModelResolved}
           submitLabel="Spawn"
           submitting={deskSpawning}
-          title="Desk agent"
+          title={deskTitle}
           voice={deskSpawnVoice}
+        />
+      ) : null}
+      {respawnQuotaPayload ? (
+        <QuotaOverrideDialog
+          busy={busy === "respawn"}
+          onCancel={() => setRespawnQuotaPayload(null)}
+          onConfirm={() => void handleRespawn(true)}
+          payload={respawnQuotaPayload}
+          verb="Respawn"
         />
       ) : null}
     </>

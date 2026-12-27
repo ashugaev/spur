@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parse as parseYaml } from "yaml";
 import { afterEach, describe, expect, it } from "vitest";
+import { parseConfigText } from "../../src/config.js";
 import {
   buildIsolatedProjectConfig,
   isolatedTelegramProjectBoundary,
   projectUsesCurrentRepository,
+  writeIsolatedProjectConfig,
 } from "../../src/isolated-project-config.js";
 
 function createRepo(prefix: string): string {
@@ -165,6 +167,8 @@ describe("isolated project config", () => {
         - local
     env:
       FOO: bar
+    spawn:
+      steps: [a, b]
   other:
     path: /tmp/not-this-repo
     defaultBranch: release
@@ -174,6 +178,8 @@ describe("isolated project config", () => {
       - gh-pr-review-spawn
     env:
       BAZ: qux
+    spawn:
+      steps: [a, b]
 `,
       repoDir,
       "feature/current-worktree",
@@ -192,6 +198,7 @@ describe("isolated project config", () => {
     // current-repo: listeners removed, overrides still applied, other fields kept
     expect(apiProject.sources).toBeUndefined();
     expect(apiProject.triggers).toBeUndefined();
+    expect(apiProject.spawn).toBeUndefined();
     expect(apiProject.path).toBe(repoDir);
     expect(apiProject.defaultBranch).toBe("feature/current-worktree");
     expect(apiProject.symlinks).toEqual([
@@ -209,10 +216,67 @@ describe("isolated project config", () => {
     // non-current-repo: listeners removed, nothing else rewritten
     expect(otherProject.sources).toBeUndefined();
     expect(otherProject.triggers).toBeUndefined();
+    expect(otherProject.spawn).toBeUndefined();
     expect(otherProject.path).toBe("/tmp/not-this-repo");
     expect(otherProject.defaultBranch).toBe("release");
     expect(otherProject.env).toEqual({ BAZ: "qux" });
     expect(otherProject.symlinks).toBeUndefined();
+  });
+
+  it("keeps non-step spawn fields when dropping default steps", () => {
+    const repoDir = createRepo("spur-isolated-project-config-");
+    cleanupPaths.push(repoDir);
+
+    const output = buildIsolatedProjectConfig(
+      `projects:
+  api:
+    path: ${repoDir}
+    spawn:
+      steps: [a]
+      keepMe: x
+  other:
+    path: /tmp/not-this-repo
+    spawn:
+      steps: [a]
+      keepMe: x
+`,
+      repoDir,
+      undefined,
+      { project: "api" },
+    );
+
+    const parsed = parseYaml(output) as {
+      projects: Record<string, Record<string, unknown>>;
+    };
+    expect(parsed.projects["api"]?.["spawn"]).toEqual({ keepMe: "x" });
+    expect(parsed.projects["other"]?.["spawn"]).toEqual({ keepMe: "x" });
+  });
+
+  it("produces a config the parser reads without default spawn steps", () => {
+    const repoDir = createRepo("spur-isolated-project-config-");
+    cleanupPaths.push(repoDir);
+
+    const output = buildIsolatedProjectConfig(
+      `projects:\n  api:\n    path: ${repoDir}\n    spawn:\n      steps: [a, b]\n`,
+      repoDir,
+    );
+
+    const config = parseConfigText(join(repoDir, "project.yaml"), output);
+    expect(config.projects["api"]?.spawn?.steps).toBeUndefined();
+  });
+
+  it("leaves the connected config file untouched", () => {
+    const repoDir = createRepo("spur-isolated-project-config-");
+    cleanupPaths.push(repoDir);
+    const inputPath = join(repoDir, "spur.yaml");
+    const outputPath = join(repoDir, "project.yaml");
+    const source = `projects:\n  api:\n    path: ${repoDir}\n    spawn:\n      steps: [a, b]\n`;
+    writeFileSync(inputPath, source, "utf8");
+
+    writeIsolatedProjectConfig({ inputPath, outputPath, currentWorktreePath: repoDir });
+
+    expect(readFileSync(inputPath, "utf8")).toBe(source);
+    expect(readFileSync(outputPath, "utf8")).not.toContain("steps");
   });
 
   it("leaves projects without listener fields unaffected", () => {

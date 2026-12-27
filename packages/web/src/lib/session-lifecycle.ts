@@ -160,14 +160,21 @@ export class SessionLifecycleConsumer {
     return row;
   }
 
-  acceptMutation(row: SpurSessionView, owner: LifecycleIntent): SpurSessionView | null {
+  acceptMutation(
+    row: SpurSessionView,
+    owner: LifecycleIntent,
+    read?: LifecycleRead,
+  ): SpurSessionView | null {
     if (!this.isCurrent(owner)) return null;
-    return this.acceptUpdate(row);
+    return this.acceptUpdate(row, read, true);
   }
 
-  acceptUpdate(row: SpurSessionView, read?: LifecycleRead): SpurSessionView | null {
-    if (read && (read.generation !== this.generation || read.sequence < this.acceptedSequence))
-      return null;
+  acceptUpdate(
+    row: SpurSessionView,
+    read?: LifecycleRead,
+    allowNewerReceipt = false,
+  ): SpurSessionView | null {
+    if (read && read.generation !== this.generation) return null;
     const snapshot = readLifecycleSnapshot(row.lifecycle);
     if (
       !snapshot ||
@@ -175,6 +182,14 @@ export class SessionLifecycleConsumer {
       (snapshot.operation && !snapshot.operation.targetIds.includes(row.id))
     )
       return null;
+    if (read && read.sequence < this.acceptedSequence) {
+      // Another scope can publish unrelated rows while a mutation resolves.
+      // Only a higher receipt revision can win across that sequence boundary.
+      return allowNewerReceipt &&
+        snapshot.revision > (this.rows.get(row.id)?.lifecycle.revision ?? 0)
+        ? this.acceptRow(row)
+        : null;
+    }
     this.acceptedSequence = read?.sequence ?? ++this.sequence;
     return this.acceptRow(row);
   }
@@ -186,6 +201,8 @@ export class SessionLifecycleConsumer {
       rows.some(
         (row) =>
           readLifecycleSnapshot(row.lifecycle)?.instanceId !== this.instanceId ||
+          this.rows.get(row.id)?.status !== row.status ||
+          (this.rows.get(row.id)?.lifecycle.revision ?? 0) > row.lifecycle.revision ||
           this.pending(row.id),
       )
     )
@@ -247,7 +264,11 @@ export class SessionLifecycleConsumer {
   }
 
   project(rows: readonly SpurSessionView[]): SpurSessionView[] {
-    const result = [...rows];
+    const result = rows.flatMap((row) => {
+      if (this.instanceId && row.lifecycle.instanceId !== this.instanceId) return [];
+      const current = this.rows.get(row.id);
+      return [current && current.lifecycle.revision >= row.lifecycle.revision ? current : row];
+    });
     for (const [id, intent] of this.intents)
       if (!result.some((row) => row.id === id)) result.push(intent.source);
     return result.map((row) => projectLifecycleSession(row, this.pending(row.id)));

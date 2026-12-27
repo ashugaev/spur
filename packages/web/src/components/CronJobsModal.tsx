@@ -189,22 +189,21 @@ function JobDetail({
       <section className={SECTION_CLASS}>
         <div className="flex items-center justify-between gap-3">
           <h3 className={SECTION_HEADING_CLASS}>Settings</h3>
-          {action?.kind === "spawn" ? (
-            <button
-              className="border border-[var(--color-border-default)] px-2 py-1 font-bold uppercase text-[var(--color-text-primary)] outline-none hover:border-[var(--color-accent)] focus-visible:border-[var(--color-accent)]"
-              onClick={(event) => onEdit(row, event.currentTarget)}
-              type="button"
-            >
-              Edit YAML
-            </button>
-          ) : (
-            <span className={SECONDARY_TEXT}>
-              {action?.kind === "send" ? "Send triggers are read-only" : "No spawn trigger to edit"}
-            </span>
-          )}
+          <button
+            className="border border-[var(--color-border-default)] px-2 py-1 font-bold uppercase text-[var(--color-text-primary)] outline-none hover:border-[var(--color-accent)] focus-visible:border-[var(--color-accent)]"
+            onClick={(event) => onEdit(row, event.currentTarget)}
+            type="button"
+          >
+            Edit YAML
+          </button>
         </div>
         <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-3 gap-y-1">
           <Setting label="Cron">{row.source.schedule}</Setting>
+          {row.paused ? (
+            <Setting label="Schedule">
+              <span className={SECONDARY_TEXT}>Paused</span>
+            </Setting>
+          ) : null}
           <Setting label="Run on start">{row.source.runOnStart ? "yes" : "no"}</Setting>
           <Setting label="Action">{actionSummary(row)}</Setting>
           {blocks.map((block, index) => (
@@ -303,6 +302,7 @@ function JobRow({
             >
               {row.name}
             </span>
+            {row.paused ? <span className={`shrink-0 ${SECONDARY_TEXT}`}>Paused</span> : null}
             {marker ? (
               <span className={`shrink-0 ${ATTENTION_TEXT}`} title={marker}>
                 •
@@ -490,12 +490,13 @@ export function CronJobsModal({
                 data={state.data}
                 key={projectId}
                 onEdit={(row, button) => {
-                  if (!row.trigger) return;
                   editButtonRef.current = button;
                   setEditing({
                     projectId: row.projectId,
                     sourceId: row.source.sourceId,
-                    triggerId: row.trigger.triggerId,
+                    ...(row.trigger?.action.kind === "spawn"
+                      ? { triggerId: row.trigger.triggerId }
+                      : {}),
                   });
                 }}
               />

@@ -18,8 +18,10 @@ concurrency:
 jobs:
   release:
     name: Release
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     steps:
+      - name: Verify native release build environment
+        run: test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0

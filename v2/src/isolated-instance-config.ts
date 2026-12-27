@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { DEFAULT_SERVER_PORT } from "./ports.js";
 
 function isMapping(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -68,22 +69,31 @@ function resolveModelsCodexHome(
   return { ...models, codexHome: resolve(userConfigDir, codexHome) };
 }
 
+/** The host daemon on loopback; user server.host is ignored, the port falls back to 4310. */
+function hostLeaseUrl(userDoc: Record<string, unknown>): string {
+  const port = isMapping(userDoc.server) ? userDoc.server.port : undefined;
+  const valid = typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+  return `http://127.0.0.1:${valid ? port : DEFAULT_SERVER_PORT}`;
+}
+
 export function buildIsolatedInstanceConfig(args: {
   baseYaml: string;
   userYaml: string | null;
   userConfigDir: string;
   userConfigPath: string;
+  hostAuth?: boolean;
 }): string {
   const baseParsed = parseYaml(args.baseYaml) as unknown;
   const baseDoc: Record<string, unknown> = isMapping(baseParsed) ? baseParsed : {};
+  const userDoc =
+    args.userYaml === null ? {} : parseUserDocument(args.userYaml, args.userConfigPath);
+  const hostAuth = args.hostAuth ? { authRotation: { leaseUrl: hostLeaseUrl(userDoc) } } : {};
 
   if (args.userYaml === null) {
-    return stringifyYaml(baseDoc);
+    return stringifyYaml({ ...baseDoc, ...hostAuth });
   }
 
-  const userDoc = parseUserDocument(args.userYaml, args.userConfigPath);
-
-  const merged: Record<string, unknown> = { ...baseDoc };
+  const merged: Record<string, unknown> = { ...baseDoc, ...hostAuth };
   const voice = userDoc.voice;
   if (voice !== undefined) {
     merged.voice = isMapping(voice) ? resolveVoiceModelPath(voice, args.userConfigDir) : voice;
@@ -99,6 +109,7 @@ export function writeIsolatedInstanceConfig(args: {
   userConfigPath: string;
   basePath: string;
   outputPath: string;
+  hostAuth: boolean;
 }): void {
   const baseYaml = readFileSync(args.basePath, "utf8");
   const userYaml = readUserYaml(args.userConfigPath);
@@ -108,6 +119,7 @@ export function writeIsolatedInstanceConfig(args: {
     userYaml,
     userConfigDir,
     userConfigPath: args.userConfigPath,
+    hostAuth: args.hostAuth,
   });
   writeFileSync(args.outputPath, output, "utf8");
 }

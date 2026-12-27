@@ -44,7 +44,10 @@ function instanceYaml(f: Fixture, projects: string): string {
   ].join("\n");
 }
 
-function demoProject(f: Fixture, extra: { schedule?: string; prompt?: string } = {}) {
+function demoProject(
+  f: Fixture,
+  extra: { schedule?: string; prompt?: string; enabled?: boolean } = {},
+) {
   return [
     "  demo:",
     `    path: ${f.repo}`,
@@ -52,6 +55,7 @@ function demoProject(f: Fixture, extra: { schedule?: string; prompt?: string } =
     "      nightly:",
     "        type: cron",
     `        schedule: "${extra.schedule ?? "0 3 * * *"}"`,
+    ...(extra.enabled === undefined ? [] : [`        enabled: ${extra.enabled}`]),
     "      chat:",
     "        type: telegram",
     "        token: secret-token-x",
@@ -146,6 +150,7 @@ describe("cron jobs view", () => {
       {
         sourceId: "nightly",
         schedule: "0 3 * * *",
+        enabled: true,
         runOnStart: false,
         disk: "same",
         recentTicks: [],
@@ -260,6 +265,19 @@ describe("cron jobs drift", () => {
     expect(project?.sources[0]?.triggers[0]?.disk).toBe("same");
   });
 
+  it.each([true, false])("reports loaded enabled=%s when disk has the inverse", async (enabled) => {
+    const f = await fixture();
+    await writeFile(f.bootstrapPath, instanceYaml(f, demoProject(f, { enabled })));
+    const running = loadRunning(f.bootstrapPath);
+    await writeFile(f.bootstrapPath, instanceYaml(f, demoProject(f, { enabled: !enabled })));
+    const response = await view(f, running);
+    expect(response.projects[0]?.sources[0]).toMatchObject({
+      enabled,
+      disk: "changed",
+      triggers: [{ triggerId: "audit", disk: "same" }],
+    });
+  });
+
   it("flags a changed trigger prompt", async () => {
     const { response } = await drifted({ prompt: "new prompt" });
     const source = response.projects[0]?.sources[0];
@@ -290,7 +308,7 @@ describe("cron jobs drift", () => {
     await writeFile(
       f.bootstrapPath,
       project(
-        "      fresh: {type: cron, schedule: '0 2 * * *'}",
+        "      fresh: {type: cron, schedule: '0 2 * * *', enabled: false}",
         "      fresh-job: {source: fresh, event: 'cron:tick', spawn: {prompt: fresh}}",
       ),
     );
@@ -306,6 +324,7 @@ describe("cron jobs drift", () => {
     expect(sources[1]?.triggers.map((trigger) => [trigger.triggerId, trigger.disk])).toEqual([
       ["fresh-job", "added"],
     ]);
+    expect(sources[1]?.enabled).toBe(false);
     expect(response.projects[0]?.owner).toMatchObject({ changed: true });
   });
 

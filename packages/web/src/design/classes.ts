@@ -42,3 +42,6 @@ export const HARD_WRAP_TEXT_CLASS = "min-w-0 whitespace-pre-wrap [overflow-wrap:
 
 export const STATUS_CARD_CLASS =
   "border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] p-4 shadow-raised";
+
+export const SESSION_VIEW_TAB_CLASS =
+  "relative -mb-px inline-flex min-h-8 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap border border-transparent px-3 text-label focus-visible:outline-[var(--color-accent)]";

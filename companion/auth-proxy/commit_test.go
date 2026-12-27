@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,27 +269,41 @@ func TestDeviceStagingNeverInAuthDir(t *testing.T) {
 	}
 }
 
-// A sign-in cancelled after the credential registered never gets its verified mark.
+type observedErrContext struct {
+	context.Context
+	beforeErr func()
+}
+
+func (c observedErrContext) Err() error {
+	c.beforeErr()
+	return c.Context.Err()
+}
+
+// A sign-in cancelled at the verified-mark check never gets its mark.
 func TestCancelBeforeVerifiedMarkNeverBecomesReady(t *testing.T) {
 	f := newLoginFixture(t)
-	if _, err := f.l.setAPIKey(context.Background(), "account-a", claude, strings.Repeat("key", 8)); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "credential saved", func() bool {
-		stored, err := f.l.store.List(context.Background())
-		return err == nil && len(stored) == 1
-	})
-	// Hold the router lock so the attempt, once registered, waits to write its mark; cancel meanwhile.
-	f.r.mu.Lock()
-	waitFor(t, "credential registered", func() bool {
-		auth, ok := f.l.manager.GetByID("account-a.json")
-		return ok && usableAuth(auth) && len(cliproxy.GlobalModelRegistry().GetModelsForClient(auth.ID)) > 0
-	})
-	time.Sleep(300 * time.Millisecond)
 	f.l.mu.Lock()
-	f.l.attempts["account-a"].cancel()
+	ctx, attempt := f.l.claim(context.Background(), "account-a", methodAPIKey, loginStatus{})
 	f.l.mu.Unlock()
-	f.r.mu.Unlock()
+	staged := buildAPIKeyRecord("account-a", claude, strings.Repeat("key", 8))
+
+	// The commit only checks Err after successful registration at the verified-mark write.
+	cancelledAtMark := false
+	err := f.l.commit(observedErrContext{ctx, func() {
+		auth, ok := f.l.manager.GetByID("account-a.json")
+		if ok && usableAuth(auth) && len(cliproxy.GlobalModelRegistry().GetModelsForClient(auth.ID)) > 0 {
+			cancelledAtMark = true
+			attempt.cancel()
+		}
+	}}, "account-a", claude, attempt, staged)
+	f.l.finish("account-a", attempt, err)
+	if !cancelledAtMark || !errors.Is(err, context.Canceled) {
+		t.Fatalf("commit did not observe cancellation at the verified mark: %v", err)
+	}
+	stored, err := f.l.store.List(context.Background())
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("registered credential did not survive cancellation at the mark: count=%d, err=%v", len(stored), err)
+	}
 	final := f.await(t, "account-a")
 	if final.Status == "ready" {
 		t.Fatalf("cancelled sign-in finished ready: %+v", final)

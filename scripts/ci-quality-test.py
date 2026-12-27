@@ -138,7 +138,8 @@ def main():
         if canceled:
             return 128 + canceled
         # Handlers only record state: signals during Popen cannot lose ownership.
-        child = subprocess.Popen(["pnpm", "test"], close_fds=True,
+        child = subprocess.Popen(["node", str(Path(__file__).with_name("ci-quality-suites.mjs"))],
+                                 close_fds=True,
                                  start_new_session=True)
         # Leave the exited leader waitable until cleanup: its reserved PID also
         # prevents the owned process-group number being recycled before signaling.

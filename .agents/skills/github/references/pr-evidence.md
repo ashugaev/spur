@@ -4,6 +4,12 @@ PR EVIDENCE
   Visible packages/web changes require complete BEFORE / DESIGN / AFTER evidence; tester captures, designer compares, publisher uploads.
   No visible change: replace evidence table and conformance fields with explicit N/A bullets; no images or deviation placeholders.
 
+VERIFICATION
+
+  - One bullet per test run: named test file, passed/total count, revision H.
+  - One bullet per proof: live run id, Telegram message ids, screenshot or artifact.
+  - Claim without its listed test or proof: delete the claim.
+
 INVENTORY
 
   - Inventory every affected component state: union of actual used design and current source, including undrawn states and unchanged branches affected by shared styles/layout.

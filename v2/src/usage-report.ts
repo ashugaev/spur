@@ -568,21 +568,15 @@ function safeListSessions(dataDir: string): ReturnType<typeof listSessions> {
 
 export async function buildUsageReport(deps: UsageReportDeps): Promise<UsageReport> {
   const sessions = safeListSessions(deps.dataDir);
-  const accounts = claudeAccounts(deps.dataDir);
   const defaultDir = join(deps.homeDir, ".claude");
-  if (
-    !accounts.some((account) => account.configDir === defaultDir) &&
-    (await fileExists(join(defaultDir, ".credentials.json")))
-  ) {
-    accounts.unshift({ id: "default", label: "default", configDir: defaultDir, createdAt: "" });
-  }
   const managed = deps.managedAccounts ?? [];
   const managedProviders = new Set(
     managed.filter((account) => account.status === "ready").map((account) => account.provider),
   );
-  const hostAccounts = managedProviders.has("claude")
-    ? accounts.filter((account) => account.configDir !== defaultDir)
-    : accounts;
+  const hostAccounts: ClaudeAccount[] =
+    !managedProviders.has("claude") && (await fileExists(join(defaultDir, ".credentials.json")))
+      ? [{ id: "default", label: "default", configDir: defaultDir, createdAt: "" }]
+      : [];
   const [hostQuotas, tokens] = await Promise.all([
     Promise.all([
       ...hostAccounts.map((account) =>

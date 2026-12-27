@@ -14,6 +14,7 @@ import {
 export function FileAttachmentTextarea({
   value,
   onChange,
+  onClear,
   placeholder,
   attachments,
   onAddFiles,
@@ -28,6 +29,7 @@ export function FileAttachmentTextarea({
 }: {
   value: string;
   onChange: (value: string) => void;
+  onClear?: () => void;
   placeholder: string;
   attachments: FileAttachment[];
   onAddFiles: (files: FileList | File[] | null) => void;
@@ -66,12 +68,13 @@ export function FileAttachmentTextarea({
         ref={textareaRef}
         value={value}
       />
-      {value.length > 0 && !voice?.recording ? (
+      {(value.length > 0 || onClear) && !voice?.recording ? (
         <button
           aria-label={effectiveClearLabel}
           className={`${COMPOSER_TOOL_BUTTON_CLASS} absolute right-2 top-2`}
           onClick={() => {
-            onChange("");
+            if (onClear) onClear();
+            else onChange("");
             textareaRef?.current?.focus();
           }}
           title={effectiveClearLabel}

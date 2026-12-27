@@ -138,6 +138,19 @@ function ids(records: SessionRecord[]): string[] {
 }
 
 describe("session directory listing cache", () => {
+  it("scans only requested project directories and preserves unscoped cache entries", async () => {
+    const dataDir = await newDataDir();
+    seedFleet(dataDir, 3, 40);
+    writeSession(dataDir, session("web-1", "web", "dashboard"));
+    ageSubdirs(dataDir);
+    expect(listSessions(dataDir)).toHaveLength(4);
+
+    resetReads();
+    expect(ids(listSessions(dataDir, ["api"]))).toEqual(["api-0", "api-1", "api-2"]);
+    expect(ids(listSessions(dataDir))).toEqual(["api-0", "api-1", "api-2", "web-1"]);
+    expect(dirReads.byPath.get(projectDir(dataDir, "web")) ?? 0).toBe(0);
+  });
+
   it("readdirs only the root on a second listing of an unchanged fleet", async () => {
     const dataDir = await newDataDir();
     seedFleet(dataDir, 3, 40);

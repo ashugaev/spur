@@ -91,6 +91,9 @@ describe("measureDiskBudget", () => {
     const artifacts = report.roots.find((r) => r.id === "session-artifacts");
     expect(artifacts?.reclaimedBy).toBe("artifacts-gc");
     expect(artifacts?.reclaimedByDiskGc).toBe(false);
+    const tools = report.roots.find((r) => r.id === "session-tools");
+    expect(tools?.reclaimedBy).toBe("daemon");
+    expect(tools?.reclaimedByDiskGc).toBe(false);
   });
 
   it("worktree-build-caches aggregates bytes across the injected worktree list", async () => {

@@ -1,0 +1,568 @@
+.row {
+  position: relative;
+  display: flex;
+  height: 48px;
+  align-items: center;
+  gap: 14px;
+  padding-inline: 16px 12px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.crumb {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.menu {
+  color: var(--color-text-primary);
+}
+
+.menu a[role="menuitem"] {
+  color: inherit;
+  text-decoration: none;
+}
+
+.menu a[href="#session-services"],
+.strip a[href="#session-services"] {
+  color: var(--color-status-attention);
+}
+
+.project {
+  color: var(--color-text-tertiary);
+}
+
+.back {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  color: var(--color-text-primary);
+}
+
+.back::after {
+  position: absolute;
+  inset: -5px;
+  content: "";
+}
+
+.back svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2;
+}
+
+.crumb .back {
+  margin-inline-end: 6px;
+}
+
+.project:hover,
+.back:hover,
+.deskTab:hover {
+  color: var(--color-text-primary);
+  text-decoration: none;
+}
+
+.title {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 4px;
+  color: var(--color-text-primary);
+  font-size: var(--text-title);
+  font-weight: 700;
+  letter-spacing: var(--tracking-label);
+  text-align: start;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.title:hover {
+  background: var(--color-hover-overlay);
+}
+
+.titleTip {
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  width: max-content;
+  max-width: min(460px, calc(100vw - 2rem));
+  overflow-wrap: anywhere;
+}
+
+.access {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 14px;
+  margin-inline-start: auto;
+}
+
+.tabletTagCount {
+  display: none;
+}
+
+.desk {
+  position: relative;
+  display: flex;
+  height: 32px;
+  gap: 2px;
+  padding-inline: 6px 12px;
+}
+
+.deskTab[aria-current="page"] {
+  color: var(--color-text-primary);
+}
+
+.deskTab[data-desk-closed] {
+  color: var(--color-text-tertiary);
+}
+
+.deskTab[data-desk-closed] svg {
+  opacity: 0.6;
+}
+
+.deskTab {
+  color: var(--color-text-secondary);
+}
+
+.selectedDeskTab {
+  position: relative;
+  z-index: 1;
+  margin-bottom: -1px;
+  padding-bottom: 2px;
+  border-color: var(--desk-tone);
+  border-bottom: 0;
+  background: var(--color-bg-base);
+  box-shadow: inset 0 0 0 40px var(--desk-tint);
+  color: var(--color-text-primary);
+}
+
+.selectedDeskTab > span > svg,
+.selectedDeskTab [role="menu"] svg {
+  color: var(--color-text-secondary);
+}
+
+.agentMenuTrigger {
+  color: var(--desk-tone);
+}
+
+.closeMenuAction {
+  color: var(--color-text-secondary);
+}
+
+.selectedDeskTab .closeMenuAction svg {
+  color: var(--color-status-ready);
+}
+
+.selectedDeskTab [role="menu"] .killMenuIcon {
+  color: var(--color-status-error);
+}
+
+.deskMoreTarget:hover,
+.deskMoreTarget[aria-expanded="true"] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.strip {
+  display: flex;
+  min-height: 50px;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 16px;
+  border-block-start: 1px solid var(--desk-tone);
+  border-block-end: 1px solid var(--desk-edge);
+  background: var(--desk-tint);
+  color: var(--desk-tone);
+  font-size: var(--text-label);
+  font-weight: 700;
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+.phoneDesk {
+  position: relative;
+  min-height: 44px;
+  border-color: var(--desk-edge);
+  padding-inline: 8px;
+  color: var(--color-text-primary);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.phoneDesk::before {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.stripAction:enabled {
+  border-color: var(--color-text-secondary);
+  background: var(--color-bg-base);
+  color: var(--color-text-primary);
+}
+
+.stripAction:enabled:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.stripActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+.stripControl {
+  position: relative;
+  display: inline-flex;
+  min-height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.paneBar {
+  display: flex;
+  min-height: 37px;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--color-border-default);
+  background: var(--color-bg-surface);
+}
+
+.paneBarFullscreen {
+  padding-block: 8px;
+}
+
+.paneFullscreenExit {
+  width: 28px;
+  height: 28px;
+  border-color: var(--color-input-border);
+}
+
+.paneFullscreenExit > svg {
+  width: 16px;
+  height: 16px;
+  stroke-linecap: butt;
+  stroke-width: 2;
+}
+
+.inlinePanePage {
+  /* Leave the footer space reserved by the body outside the pane grid. */
+  min-height: 0;
+  height: calc(100dvh - 1.5rem);
+  padding-bottom: 0;
+}
+
+.inlinePaneGrid {
+  min-height: 0;
+  flex: 1 1 0;
+  grid-template-rows: auto minmax(16rem, 1fr);
+}
+
+@media (width >= 64rem) {
+  .inlinePaneGrid {
+    grid-template-rows: minmax(16rem, 1fr);
+  }
+}
+
+.inlinePane {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  align-self: stretch;
+}
+
+.terminalPane,
+.chatPane,
+.widgetsPane {
+  min-height: 0;
+  flex: 1;
+}
+
+.chatPane:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.chatPane,
+.widgetsPane {
+  overflow-y: auto;
+}
+
+/* Let a single widget grow from its reported height. Stacks and native
+   fullscreen dialogs keep their own sizing and scroll behavior. */
+.singleWidget:not([hidden]) {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+}
+
+.singleWidget > section,
+.singleWidget > section > div,
+.singleWidget > section > div > div,
+.singleWidget [data-snippet-panel],
+.singleWidget dialog[open]:not(:modal),
+.singleWidget dialog:not(:modal) :global(.snippet-frame-region) {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.singleWidget dialog:not(:modal) iframe {
+  flex: 1 0 auto;
+}
+
+.chatTranscript:not([hidden], :empty) {
+  display: flex;
+  min-height: min(10rem, 60%);
+  flex: 1 1 0;
+  flex-direction: column;
+}
+
+.chatTranscript:empty {
+  display: none;
+}
+
+.fullscreenPane {
+  position: fixed;
+  z-index: 90;
+  inset: 0;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: max(0.5rem, var(--safe-top)) max(0.5rem, var(--safe-right))
+    max(0.5rem, var(--safe-bottom)) max(0.5rem, var(--safe-left));
+  background: var(--color-bg-base);
+}
+
+.terminalFullscreenPane {
+  overflow: hidden;
+  padding: 0;
+  background: var(--color-terminal-bg);
+}
+
+.inlinePane > .paneBar,
+.fullscreenPane > .paneBar {
+  flex-shrink: 0;
+}
+
+.sidecarPopover {
+  position: fixed;
+  z-index: 40;
+  width: min(28rem, calc(100vw - 1rem));
+  max-height: calc(100dvh - 1rem);
+  overflow-y: auto;
+  color: var(--color-text-primary);
+  text-transform: none;
+}
+
+@media (width >= 40rem) {
+  /* Keep the workspace centered, but let the status strip paint edge to edge. */
+  .sessionPage {
+    --session-inset: 1.25rem;
+    padding-inline: 0;
+  }
+
+  .sessionPage .row,
+  .sessionPage .desk,
+  .workspace {
+    margin-inline: var(--session-inset);
+  }
+
+  .sessionPage .row,
+  .sessionPage .desk {
+    padding-inline: 0;
+  }
+
+  .sessionPage .strip {
+    padding-inline: var(--session-inset);
+  }
+
+  .desktopMenuTarget {
+    position: relative;
+  }
+
+  .desktopMenuTarget::after {
+    position: absolute;
+    inset: -3px;
+    content: "";
+  }
+
+  .wakeTarget {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+    justify-content: center;
+  }
+
+  .paneFullscreen {
+    position: relative;
+  }
+}
+
+@media (width >= 64rem) {
+  .sessionPage {
+    --session-inset: max(1.5rem, (100% - 1500px) / 2 + 1.5rem);
+  }
+}
+
+@media (pointer: coarse) and (width >= 40rem) {
+  .deskMoreTarget {
+    margin-inline-start: 8px;
+  }
+
+  .desktopMenuTarget::after {
+    inset: -11px;
+  }
+
+  .wakeTarget::after {
+    position: absolute;
+    inset: -6px;
+    content: "";
+  }
+
+  .paneFullscreen::after {
+    position: absolute;
+    inset: -5px;
+    content: "";
+  }
+
+  .paneFullscreenExit::after {
+    inset: -7px;
+  }
+
+  .paneBar [role="tab"]::after {
+    position: absolute;
+    inset: -5px 0;
+    content: "";
+  }
+
+  .paneBar [role="tab"][aria-selected="true"]::after {
+    bottom: -6px;
+  }
+
+  .stripControl::after {
+    position: absolute;
+    inset: -6px 0;
+    content: "";
+  }
+}
+
+@media (width < 75rem) {
+  .row,
+  .access {
+    gap: 8px;
+  }
+
+  .project,
+  .branch,
+  .extraTag,
+  .desktopTagCount {
+    display: none;
+  }
+
+  .tabletTagCount {
+    display: inline-flex;
+  }
+}
+
+@media (width < 50rem) {
+  .wakeCountdown {
+    display: none;
+  }
+}
+
+@media (width < 40rem) {
+  .row {
+    display: grid;
+    height: auto;
+    min-height: 48px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 8px;
+    row-gap: 0;
+    padding-inline: 0;
+    border: 0;
+  }
+
+  .crumb {
+    min-height: 48px;
+    gap: 3px;
+  }
+
+  .crumb .back {
+    margin-inline: 6px 9px;
+  }
+
+  .back::after {
+    inset: -7px;
+  }
+
+  .title {
+    display: -webkit-box;
+    min-height: 44px;
+    overflow-wrap: anywhere;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    letter-spacing: var(--tracking-body);
+    text-transform: none;
+    white-space: normal;
+  }
+
+  .titleTip {
+    max-width: calc(100vw - 4rem);
+    pointer-events: none;
+  }
+
+  .tags,
+  .desk,
+  .wakeTime,
+  .service,
+  .emptyPhoneAccess {
+    display: none;
+  }
+
+  .actionMenu {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .access {
+    min-width: 0;
+    min-height: 44px;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    overflow-x: auto;
+    margin-inline-start: 0;
+  }
+
+  .access > * {
+    flex-shrink: 0;
+  }
+
+  .access > span > a {
+    position: relative;
+  }
+
+  .access > span > a::before {
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline: 0;
+    block-size: 44px;
+    margin-block-start: -22px;
+    content: "";
+  }
+
+  .strip {
+    height: 44px;
+    min-height: 44px;
+  }
+}

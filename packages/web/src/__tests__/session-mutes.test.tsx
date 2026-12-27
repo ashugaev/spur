@@ -44,12 +44,12 @@ describe("SessionMutes", () => {
     );
   });
 
-  it("shows a MUTED count chip and lists kind, subject and until label", async () => {
+  it("shows the muted count and lists kind, subject and until label", async () => {
     mockProjection({ records: [untilChange], history: [untilChange] });
     render(<SessionMutes sessionId="api-1" />);
 
-    const chip = await screen.findByRole("button", { name: "Muted pings 1" });
-    expect(chip).toHaveTextContent("Muted 1");
+    const chip = await screen.findByRole("menuitem", { name: "Muted pings 1" });
+    expect(chip).toHaveTextContent("Muted notifications · 1");
     fireEvent.click(chip);
     const dialog = screen.getByRole("dialog", { name: "Auto-ping mutes" });
     expect(dialog).toHaveTextContent("ci failed");
@@ -63,19 +63,19 @@ describe("SessionMutes", () => {
     mockProjection({ records: [forever], history: [forever] });
     render(<SessionMutes sessionId="api-1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Muted pings 1" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Muted pings 1" }));
     const dialog = screen.getByRole("dialog");
     expect(dialog).toHaveTextContent("forever");
     expect(dialog).toHaveTextContent("trigger is wrong for this session");
   });
 
-  it("shows a dim MUTES chip with history only", async () => {
+  it("shows the history entry when only ended mutes exist", async () => {
     mockProjection({ records: [], history: [ended("h1", "resumed"), ended("h2", "expired")] });
     render(<SessionMutes sessionId="api-1" />);
 
-    expect(screen.queryByRole("button", { name: /Muted pings/ })).not.toBeInTheDocument();
-    const chip = await screen.findByRole("button", { name: "Mute history" });
-    expect(chip).toHaveTextContent("Mutes");
+    expect(screen.queryByRole("menuitem", { name: /Muted pings/ })).not.toBeInTheDocument();
+    const chip = await screen.findByRole("menuitem", { name: "Mute history" });
+    expect(chip).toHaveTextContent("Mute history");
     fireEvent.click(chip);
     const history = screen.getByRole("region", { name: "History" });
     expect(history).toHaveTextContent("Ended resumed");
@@ -89,7 +89,7 @@ describe("SessionMutes", () => {
     mockProjection({ records: [], history: [older, newer] });
     render(<SessionMutes sessionId="api-1" />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Mute history" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Mute history" }));
     const history = screen.getByRole("region", { name: "History" });
     const rows = within(history).getAllByRole("listitem");
     expect(rows[0]).toHaveTextContent("Ended expired");
@@ -102,7 +102,7 @@ describe("SessionMutes", () => {
     mockProjection({ records: [untilChange], history: [] });
     render(<SessionMutes sessionId="api-1" />);
 
-    const chip = await screen.findByRole("button", { name: "Muted pings 1" });
+    const chip = await screen.findByRole("menuitem", { name: "Muted pings 1" });
     fireEvent.click(chip);
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     fireEvent.click(chip);

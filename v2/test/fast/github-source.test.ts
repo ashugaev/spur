@@ -228,7 +228,7 @@ async function legacyGhAdapter(cwd: string, ...args: string[]): Promise<string> 
         },
       ],
     },
-    reviewThreads: {
+    reviewThreads: record.reviewThreads ?? {
       nodes: [
         {
           isResolved: false,
@@ -308,7 +308,7 @@ describe("github source", () => {
     vi.useRealTimers();
   });
   it.each(["deferred-error", "deferred-success", "runOnStart-error", "runOnStart-success"])(
-    "drains %s query, registry/log effects and accounting before stop",
+    "drains %s query accounting and error log before stop, drops an aborted poll's registry effects",
     async (mode) => {
       setGhEventSink("/tmp/spur-data");
       readReviewSourceSnapshotsMock.mockReturnValue(new Map());
@@ -389,7 +389,8 @@ describe("github source", () => {
       expect(stopped).toBe(true);
       expect(effectsAtStop).toMatchObject({
         accounting: 1,
-        ...(mode.endsWith("error") ? { errors: 1 } : { registry: 1 }),
+        errors: mode.endsWith("error") ? 1 : 0,
+        registry: 0,
       });
       expect(
         logSpurEventMock.mock.calls.filter(([, entry]) => entry.event === "gh.poll_cycle"),
@@ -400,7 +401,7 @@ describe("github source", () => {
             ([, entry]) => entry.event === "source.work_item_poll.error",
           ),
         ).toBe(true);
-      else expect(recordWorkItemMock).toHaveBeenCalled();
+      else expect(recordWorkItemMock).not.toHaveBeenCalled();
       const calls = ghTransportMock.mock.calls.length,
         events = logSpurEventMock.mock.calls.length;
       flushGhPollCycles();
@@ -1075,6 +1076,60 @@ describe("github source", () => {
     // letting the trigger retry prune() discard it on a busy worker. Dedup is the
     // snapshot's job now, so generation must never mark issue comments seen.
     expect(recordCommentSeenMock).not.toHaveBeenCalled();
+    handle.stop();
+  });
+
+  it("drops an in-flight poll's results when the source is aborted: no emit, no snapshot write", async () => {
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+    listSessionsMock.mockReturnValue([makeSession()]);
+    trackSeenComments();
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    ghMock.mockImplementation(async (_cwd: string, ...args: string[]) => {
+      await gate;
+      if (args[0] === "pr" && args[1] === "view") {
+        return JSON.stringify({
+          number: 42,
+          title: "Fix CI alert",
+          url: "https://github.com/acme/api/pull/42",
+          reviewDecision: null,
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          statusCheckRollup: [{ name: "workflow", conclusion: "SUCCESS" }],
+        });
+      }
+      if (args[1] === "issues/comments") {
+        return JSON.stringify([{ id: 9001, body: "first pass please", user: { login: "alice" } }]);
+      }
+      return "[]";
+    });
+
+    const abort = new AbortController();
+    const emit = vi.fn();
+    const handle = await githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: { type: "github", intervalMs: 60_000, runOnStart: true, emitExisting: false },
+      deferInitialSync: true,
+      emit,
+      signal: abort.signal,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+    handle.runOnStart?.();
+    await flushPollCycle();
+    expect(ghMock).toHaveBeenCalled();
+
+    abort.abort();
+    openGate();
+    await flushPollCycle();
+    await flushPollCycle();
+
+    expect(emit).not.toHaveBeenCalled();
+    expect(writeReviewSourceSnapshotMock).not.toHaveBeenCalled();
     handle.stop();
   });
 
@@ -2613,6 +2668,136 @@ describe("github source", () => {
     handle.stop();
   });
 
+  describe("review comment redelivery", () => {
+    function mockCommentPoll(view: string, reviewComments: unknown[] = []): void {
+      ghMock
+        .mockResolvedValueOnce(view)
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce(JSON.stringify(reviewComments))
+        .mockResolvedValueOnce("[]")
+        .mockResolvedValueOnce("[]");
+    }
+
+    type ThreadComment = { id: number; body: string; line: number | null; login: string };
+    function thread(id: string, isResolved: boolean, ...comments: ThreadComment[]) {
+      return {
+        id,
+        isResolved,
+        comments: {
+          nodes: comments.map((comment) => ({
+            databaseId: comment.id,
+            body: comment.body,
+            path: "src/a.ts",
+            line: comment.line,
+            author: { login: comment.login },
+          })),
+        },
+      };
+    }
+    function threadsView(...threads: ReturnType<typeof thread>[]): string {
+      return prView({ reviewThreads: { nodes: threads } });
+    }
+
+    async function deliveredPerPoll(polls: number): Promise<string[][]> {
+      const emit = vi.fn();
+      const handle = await startRepollable(emit);
+      const delivered: string[][] = [];
+      for (let poll = 0; poll < polls; poll += 1) {
+        emit.mockClear();
+        handle.runOnStart?.();
+        await flushPollCycle();
+        delivered.push(
+          emit.mock.calls
+            .filter(([name]) => name === "github:comment")
+            .flatMap(([, payload]) => (payload as { signals: ReviewSignal[] }).signals)
+            .map((signal) => signal.text),
+        );
+      }
+      handle.stop();
+      expect(ghMock).toHaveBeenCalledTimes(polls * 5);
+      return delivered;
+    }
+
+    it("does not re-deliver a review comment when a push only moves or outdates its line", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      const comment = (line: number | null, body = "tighten this") => [
+        { id: 7001, body, path: "src/a.ts", line, user: { login: "alice" } },
+      ];
+      mockCommentPoll(prView(), comment(12));
+      mockCommentPoll(prView(), comment(15));
+      mockCommentPoll(prView(), comment(null));
+      mockCommentPoll(prView(), comment(null, "tighten this and that"));
+
+      expect(await deliveredPerPoll(4)).toEqual([
+        ['New review comment from alice on src/a.ts:12: "tighten this"'],
+        [],
+        [],
+        ['New review comment from alice on src/a.ts: "tighten this and that"'],
+      ]);
+    });
+
+    it("keeps a resolved thread silent on initial replay while delivering an open one", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+      listSessionsMock.mockReturnValue([makeSession()]);
+      mockCommentPoll(
+        threadsView(
+          thread("T_OPEN", false, { id: 7001, body: "tighten this", line: 12, login: "alice" }),
+          thread("T_DONE", true, { id: 7101, body: "rename it", line: 40, login: "alice" }),
+        ),
+      );
+
+      expect(await deliveredPerPoll(1)).toEqual([
+        ['New review comment from alice on src/a.ts:12: "tighten this"'],
+      ]);
+    });
+
+    it("keeps the root of a thread resolved between polls silent but delivers its new reply", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      mockCommentPoll(threadsView());
+      mockCommentPoll(
+        threadsView(
+          thread(
+            "T2",
+            true,
+            { id: 7201, body: "drop this", line: 8, login: "alice" },
+            { id: 7202, body: "and this too", line: 8, login: "bob" },
+          ),
+        ),
+      );
+
+      expect(await deliveredPerPoll(2)).toEqual([
+        [],
+        ['New review comment from bob on src/a.ts:8: "and this too"'],
+      ]);
+    });
+
+    it("delivers only a new reply in a resolved thread, not its drifted or edited comments", async () => {
+      readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
+      listSessionsMock.mockReturnValue([makeSession()]);
+      const first = { id: 7101, body: "rename it", line: 40, login: "alice" };
+      mockCommentPoll(threadsView(thread("T1", false, first)));
+      mockCommentPoll(threadsView(thread("T1", true, { ...first, line: 44, body: "rename it!" })));
+      mockCommentPoll(
+        threadsView(
+          thread(
+            "T1",
+            true,
+            { ...first, line: 44, body: "rename it!" },
+            { id: 7102, body: "still wrong", line: 44, login: "bob" },
+          ),
+        ),
+      );
+
+      expect(await deliveredPerPoll(3)).toEqual([
+        ['New review comment from alice on src/a.ts:40: "rename it"'],
+        [],
+        ['New review comment from bob on src/a.ts:44: "still wrong"'],
+      ]);
+    });
+  });
+
   it("does not wake on bot-authored issue comments", async () => {
     readReviewSourceSnapshotsMock.mockReturnValue(new Map([["api-a1b2", storedSnapshot([])]]));
     listSessionsMock.mockReturnValue([makeSession()]);
@@ -3643,6 +3828,57 @@ describe("github source", () => {
       repo: "acme/api",
     });
 
+    handle.stop();
+  });
+
+  it("drops an in-flight work-item search when the source is aborted: no registry write, no emit", async () => {
+    readReviewSourceSnapshotsMock.mockReturnValue(new Map());
+    listSessionsMock.mockReturnValue([]);
+    readWorkItemRegistryMock.mockReturnValue(new Set(["acme/api#1"]));
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    ghMock.mockImplementation(async () => {
+      await gate;
+      return JSON.stringify([
+        {
+          number: 7,
+          title: "Work item",
+          url: "https://github.com/acme/api/pull/7",
+          repository: { nameWithOwner: "acme/api" },
+        },
+      ]);
+    });
+    const abort = new AbortController();
+    const emit = vi.fn();
+
+    const starting = githubSourceModule.start({
+      sourceId: "pr-watch",
+      projectId: "api",
+      dataDir: "/tmp/spur-data",
+      config: {
+        type: "github",
+        intervalMs: 60_000,
+        runOnStart: false,
+        emitExisting: false,
+        query: "repo:acme/api",
+      },
+      emit,
+      signal: abort.signal,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      resolveWebBaseUrl: () => Promise.resolve("http://127.0.0.1:5555"),
+    });
+    await flushPollCycle();
+    expect(ghMock).toHaveBeenCalled();
+
+    abort.abort();
+    openGate();
+    const handle = await starting;
+    await flushPollCycle();
+
+    expect(recordWorkItemMock).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalledWith("github:work_item.new", expect.anything());
     handle.stop();
   });
 

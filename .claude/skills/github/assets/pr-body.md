@@ -52,4 +52,5 @@
 
 **VERIFIED**
 
-- <Verification result and revision proved>
+- <Test file> — <passed>/<total> at <revision>
+- <Proof: live run id, Telegram message ids, or artifact>

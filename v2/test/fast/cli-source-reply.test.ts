@@ -153,29 +153,17 @@ describe("source reply CLI", () => {
     );
   });
 
-  it("sends a semantic proposal without manufacturing approval", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "spur-interface-cli-"));
-    const path = join(directory, "manifest.json");
-    const manifest = { version: 1, repository: "owner/repo", baseBranch: "main", surfaces: [] };
-    try {
-      await writeFile(path, JSON.stringify(manifest));
-      await parseSourceReply([
+  it("leaves interface approval to task-status", async () => {
+    await expect(
+      parseSourceReply([
         "source",
         "reply",
         "Review interface",
         "--request-interface-approval",
-        path,
-        "--json",
-      ]);
-      expect(postJsonMock).toHaveBeenCalledWith(
-        "/tmp/dist/cli.js",
-        "/sessions/api-1/source-reply",
-        { message: "Review interface", requestInterfaceApproval: manifest },
-        "/tmp/spur.yaml",
-      );
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+        "/tmp/manifest.json",
+      ]),
+    ).rejects.toThrow();
+    expect(postJsonMock).not.toHaveBeenCalled();
   });
 
   it("maps repeated --button flags to labels and values", async () => {
@@ -226,14 +214,11 @@ describe("source reply CLI", () => {
     );
   });
 
-  it("posts repeated --image files as base64 with their base names next to the manifest", async () => {
+  it("posts repeated --image files as base64 with their base names", async () => {
     const directory = await mkdtemp(join(tmpdir(), "spur-image-cli-"));
-    const manifestPath = join(directory, "manifest.json");
-    const manifest = { version: 1, repository: "owner/repo", baseBranch: "main", surfaces: [] };
     const first = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
     const second = Buffer.from([0xff, 0xd8, 0xff]);
     try {
-      await writeFile(manifestPath, JSON.stringify(manifest));
       await writeFile(join(directory, "a.png"), first);
       await writeFile(join(directory, "b.jpg"), second);
       await parseSourceReply([
@@ -244,8 +229,6 @@ describe("source reply CLI", () => {
         join(directory, "a.png"),
         "--image",
         join(directory, "b.jpg"),
-        "--request-interface-approval",
-        manifestPath,
         "--json",
       ]);
       expect(postJsonMock).toHaveBeenCalledWith(
@@ -253,7 +236,6 @@ describe("source reply CLI", () => {
         "/sessions/api-1/source-reply",
         {
           message: "Review",
-          requestInterfaceApproval: manifest,
           images: [
             { name: "a.png", data: first.toString("base64") },
             { name: "b.jpg", data: second.toString("base64") },

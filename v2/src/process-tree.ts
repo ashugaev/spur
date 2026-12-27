@@ -412,7 +412,7 @@ export async function readProcessIdentity(pid: number): Promise<string | null> {
 // identity. Null when unreadable or either field is not a finite positive int.
 export async function readProcessStat(
   pid: number,
-): Promise<{ sid: number; identity: string } | null> {
+): Promise<{ sid: number; identity: string; live: boolean; foreground: boolean } | null> {
   const fields = await readProcStatFields(pid);
   const sid = Number.parseInt(fields?.[3] ?? "", 10);
   const identity = fields?.[19];
@@ -422,7 +422,18 @@ export async function readProcessStat(
   if (!/^\d+$/.test(identity) || Number.parseInt(identity, 10) <= 0) {
     return null;
   }
-  return { sid, identity };
+  const live = /^[RSDTtKWPI]$/.test(fields?.[0] ?? "");
+  const foreground = fields?.[4] !== "0" && fields?.[2] === fields?.[5];
+  return { sid, identity, live, foreground };
+}
+
+// Preserve argv boundaries so a shell's quoted command cannot match an agent.
+export async function readProcessCommand(pid: number): Promise<string[]> {
+  try {
+    return (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0", 2);
+  } catch {
+    return [];
+  }
 }
 
 // Pids whose kernel session id is `sid`, from one `ps -o pid= -s <sid>` fork

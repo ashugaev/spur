@@ -118,9 +118,24 @@ type router struct {
 	projectMu    sync.Mutex
 	projecting   map[string]bool // API-key ids with a projection running; true when a hook arrived meanwhile
 	fatal        error
+	// quotaSeen is the last provider quota refusal per account, seeded with the process start for a
+	// persisted active cooldown. An automatic clear needs a usage read started after it.
+	quotaSeen map[string]time.Time
+	blocked   chan cooldownBlocked
+	// blockedAt is the last cooldownBlocked event per account, for the once-per-minute bound.
+	blockedAt map[string]time.Time
 }
 
+// cooldownBlocked is the unsolicited control event for a request refused on an active cooldown.
+type cooldownBlocked struct {
+	Event     string `json:"event"`
+	AccountID string `json:"accountId"`
+}
+
+const cooldownBlockedInterval = time.Minute
+
 func openRouter(dir string) (*router, error) {
+	start := time.Now()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -140,7 +155,7 @@ func openRouter(dir string) (*router, error) {
 		_ = lock.Close()
 		return nil, errors.New("another auth proxy owns this data directory")
 	}
-	r := &router{ctx: context.Background(), dir: dir, lock: lock, accounts: map[string]accountInput{}, pools: map[provider]poolInput{}, requests: map[string]*admission{}, removing: map[string]bool{}, projecting: map[string]bool{}, rotations: make(chan rotation, 64)}
+	r := &router{ctx: context.Background(), dir: dir, lock: lock, accounts: map[string]accountInput{}, pools: map[provider]poolInput{}, requests: map[string]*admission{}, removing: map[string]bool{}, projecting: map[string]bool{}, rotations: make(chan rotation, 64), quotaSeen: map[string]time.Time{}, blocked: make(chan cooldownBlocked, 64), blockedAt: map[string]time.Time{}}
 	r.state = runtimeState{Schema: stateSchema, DataDir: dir, Sessions: map[string]binding{}, Cooldowns: map[string]time.Time{}, Verified: map[string]time.Time{}, Broken: map[string]time.Time{}}
 	path := filepath.Join(dir, "auth-proxy-state.json")
 	raw, err := os.ReadFile(path)
@@ -169,6 +184,12 @@ func openRouter(dir string) (*router, error) {
 	if err != nil {
 		r.close()
 		return nil, fmt.Errorf("auth proxy state unavailable: %w", err)
+	}
+	// The refusal time of a persisted cooldown is unknown; the process start is a bound after it.
+	for id, until := range r.state.Cooldowns {
+		if until.After(start) {
+			r.quotaSeen[id] = start
+		}
 	}
 	return r, nil
 }
@@ -356,11 +377,21 @@ func (r *router) markBroken(id string) {
 	_ = r.persistLocked()
 }
 
+func (r *router) accountReadyLocked(id string, p provider) bool {
+	return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p)
+}
+
 func (r *router) eligibleLocked(id string, p provider) bool {
-	return !r.removing[id] && r.accounts[id].Provider == p && r.readyAccount != nil && r.readyAccount(id, p) && !r.state.Cooldowns[id].After(time.Now())
+	return r.accountReadyLocked(id, p) && !r.state.Cooldowns[id].After(time.Now())
 }
 
 func (r *router) register(sessionID string, p provider, accountID *string, change bool) (registration, error) {
+	return r.bind(sessionID, p, accountID, change, false, nil)
+}
+
+// bind registers or switches a session. Force honors a ready pin, existing binding, or default
+// before quota rotation. A fresh auto binding can prefer eligible alternatives with known headroom.
+func (r *router) bind(sessionID string, p provider, accountID *string, change, force bool, preferred *quotaPreference) (registration, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.configured || r.fatal != nil || !safeID.MatchString(sessionID) || !p.valid() {
@@ -399,14 +430,89 @@ func (r *router) register(sessionID string, p provider, accountID *string, chang
 	if err := r.rebaseDefaultLocked(&b); err != nil {
 		return registration{}, err
 	}
-	if err := r.rotateLocked(&b, nil); err != nil {
-		return registration{}, err
+	if !exists && !force && mode == "auto" && pool.AutoRotate && preferred != nil &&
+		pool.DefaultAccountID != nil && *pool.DefaultAccountID == preferred.ExhaustedDefaultID {
+		candidates := make(map[string]bool, len(preferred.EligibleAccountIDs))
+		for _, id := range preferred.EligibleAccountIDs {
+			candidates[id] = true
+		}
+		if next := r.nextEligibleLocked(p, sessionID, b.Session.EffectiveAccountID, candidates); next != "" {
+			b.Session.EffectiveAccountID = next
+		}
+	}
+	if current := b.Session.EffectiveAccountID; force && r.accountReadyLocked(current, p) {
+		delete(r.state.Cooldowns, current)
+	} else if err := r.rotateLocked(&b, nil); err != nil {
+		var cooldown cooldownError
+		if !force || !errors.As(err, &cooldown) {
+			return registration{}, err
+		}
+		target := r.forceFallbackLocked(p)
+		if target == "" {
+			return registration{}, err
+		}
+		delete(r.state.Cooldowns, target)
+		b.Session.EffectiveAccountID = target
 	}
 	r.state.Sessions[sessionID] = b
 	if err := r.persistLocked(); err != nil {
 		return registration{}, errors.New("could not persist authorization")
 	}
 	return registration{sessionSummary: b.Session, Endpoint: r.state.Endpoint, Token: b.Token}, nil
+}
+
+// forceFallbackLocked chooses a cooled backup when an auto binding has no ready current account.
+func (r *router) forceFallbackLocked(p provider) string {
+	target := ""
+	for id, a := range r.accounts {
+		until := r.state.Cooldowns[id]
+		if !r.accountReadyLocked(id, p) || !until.After(time.Now()) {
+			continue
+		}
+		if target == "" {
+			target = id
+			continue
+		}
+		best, other := r.state.Cooldowns[target], r.accounts[target]
+		if until.Before(best) || until.Equal(best) && (a.CreatedAt < other.CreatedAt || a.CreatedAt == other.CreatedAt && id < target) {
+			target = id
+		}
+	}
+	return target
+}
+
+// clearCooldown ends an active cooldown. observedAt nil clears unconditionally; otherwise the clear
+// needs a usage read started after the last quota refusal. active reports a cooldown still in force.
+func (r *router) clearCooldown(id string, observedAt *time.Time) (cleared, active bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, known := r.accounts[id]; !known {
+		return false, false, errors.New("unknown provider account")
+	}
+	if !r.state.Cooldowns[id].After(time.Now()) {
+		return false, false, nil
+	}
+	if observedAt != nil && !observedAt.After(r.quotaSeen[id]) {
+		return false, true, nil
+	}
+	delete(r.state.Cooldowns, id)
+	if err = r.persistLocked(); err != nil {
+		return false, false, errors.New("could not persist cooldown")
+	}
+	return true, false, nil
+}
+
+// noteCooldownBlockedLocked queues one cooldownBlocked event per account per minute; a full queue drops it.
+func (r *router) noteCooldownBlockedLocked(id string) {
+	now := time.Now()
+	if id == "" || now.Sub(r.blockedAt[id]) < cooldownBlockedInterval {
+		return
+	}
+	select {
+	case r.blocked <- cooldownBlocked{Event: "cooldownBlocked", AccountID: id}:
+		r.blockedAt[id] = now
+	default:
+	}
 }
 
 func equalIDs(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }

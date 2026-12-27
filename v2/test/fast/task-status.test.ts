@@ -37,6 +37,64 @@ describe("task-status", () => {
     ]) {
       expect(() => parseTaskStatusRequest(value)).toThrow();
     }
+    expect(() => parseTaskStatusRequest({ state: "needs_input", agentLaunchId: "a" })).toThrow(
+      'retain the revision "$SPUR_STATUS_COMMAND" --json reads at task start',
+    );
+  });
+
+  it("carries questions only on needs_input", () => {
+    const questions = [{ question: "Ship?", options: [{ text: "Yes", value: "yes" }], images: [] }];
+    expect(
+      parseTaskStatusRequest({ state: "needs_input", revision: 1, agentLaunchId: "a", questions }),
+    ).toEqual({ state: "needs_input", revision: 1, agentLaunchId: "a", questions });
+    for (const value of [
+      { state: "completed", revision: 1, agentLaunchId: "a", questions },
+      { state: "needs_input", revision: 1, agentLaunchId: "a", questions: [{ question: " " }] },
+      { state: "needs_input", revision: 1, agentLaunchId: "a", questions: [] },
+      { state: "needs_input", revision: 1, agentLaunchId: "a", interfaceManifest: {} },
+    ]) {
+      expect(() => parseTaskStatusRequest(value)).toThrow();
+    }
+    const request = {
+      id: "r1",
+      askedAt: "2026-11-15T00:00:00.000Z",
+      questions: [
+        ...questions,
+        { question: "Notes?", options: [], images: [] },
+        { question: "More?", options: [], images: [] },
+      ],
+      answers: [{ kind: "option" as const, value: "yes" }],
+    };
+    const declared = { ...task.taskStatus, state: "needs_input" as const, request };
+    expect(normalizeTaskStatus(declared)).toEqual(declared);
+    // An answer that does not fit its question, or answers covering every
+    // question, invalidate the stored request.
+    for (const answers of [
+      [{ kind: "option", value: "nope" }],
+      [{ kind: "options", values: ["yes"] }],
+      [
+        { kind: "option", value: "yes" },
+        { kind: "text", text: "a" },
+        { kind: "text", text: "b" },
+      ],
+    ])
+      expect(normalizeTaskStatus({ ...declared, request: { ...request, answers } })).toEqual({
+        ...task.taskStatus,
+        state: "needs_input",
+      });
+    expect(
+      normalizeTaskStatus({ ...declared, request: { ...request, askedAt: undefined } }),
+    ).toEqual({ ...task.taskStatus, state: "needs_input" });
+    expect(normalizeTaskStatus({ ...declared, request: { question: "no id" } })).toEqual({
+      ...task.taskStatus,
+      state: "needs_input",
+    });
+    expect(normalizeTaskStatus({ ...task.taskStatus, request })).toEqual(task.taskStatus);
+    expect(readTaskStatus({ ...task, taskStatus: declared })).toEqual({
+      revision: 2,
+      state: "needs_input",
+      request,
+    });
   });
 
   it("drops malformed persisted declarations", () => {

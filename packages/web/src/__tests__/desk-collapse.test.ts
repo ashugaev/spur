@@ -74,6 +74,27 @@ describe("collapseDeskRows", () => {
     expect(rows[0].lane).toBe("respond");
   });
 
+  it("keeps a parked desk with historical diagnostics in Stopped", () => {
+    const root = baseView("parked-root", {
+      status: "stopped",
+      state: "stopped",
+      runtimeAlive: false,
+      error: "Session status detection failed: tmux probe aborted",
+    });
+    const child = baseView("parked-child", {
+      deskId: root.id,
+      status: "stopped",
+      state: "stale",
+      runtimeAlive: false,
+      error: "historical runtime diagnostic",
+    });
+    const rows = collapseDeskRows([root, child].map((session) => toDashboardSession(session)));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].lane).toBe("stopped");
+    expect(rows[0].deskMemberCount).toBe(2);
+    expect(rows[0].session.error).toBeTruthy();
+  });
+
   it("uses error lane when any member has error evidence", () => {
     const root = baseView("root-error", { state: "needs_input", prompt: "blocked" });
     const child = baseView("child-error", {

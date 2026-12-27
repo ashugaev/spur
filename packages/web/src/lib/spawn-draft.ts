@@ -31,6 +31,7 @@ export interface SpawnDraft {
   selfDestructConditions: string;
   steps: string[];
   trackerUrl: string | null;
+  trackerProjectId?: string | null;
   sessionMode: string | null;
   preflightBatchId?: string | null;
   preflightBatchProjectId?: string | null;
@@ -92,6 +93,9 @@ function isStoredSpawnDraft(value: unknown, now: number): value is StoredSpawnDr
     Array.isArray(draft.steps) &&
     draft.steps.every((step) => typeof step === "string") &&
     (draft.trackerUrl === null || typeof draft.trackerUrl === "string") &&
+    (draft.trackerProjectId === undefined ||
+      draft.trackerProjectId === null ||
+      typeof draft.trackerProjectId === "string") &&
     (draft.sessionMode === null || typeof draft.sessionMode === "string") &&
     (draft.version === 3 ||
       ((draft.preflightBatchId === null || typeof draft.preflightBatchId === "string") &&

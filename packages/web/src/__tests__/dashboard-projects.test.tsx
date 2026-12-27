@@ -441,7 +441,10 @@ describe("Dashboard project create/delete", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, language: "" }));
       }
-      if (url === "/api/sessions") {
+      if (
+        url.startsWith("/api/sessions?") &&
+        new URL(url, window.location.href).searchParams.get("project") === "api"
+      ) {
         return new Response(
           JSON.stringify({
             projects: [
@@ -1493,7 +1496,10 @@ describe("Dashboard project create/delete", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, language: "" }));
       }
-      if (url === "/api/sessions") {
+      if (
+        url.startsWith("/api/sessions?") &&
+        new URL(url, window.location.href).searchParams.get("project") === "web"
+      ) {
         return new Response(
           JSON.stringify({
             projects: [
@@ -1685,7 +1691,10 @@ describe("Dashboard project create/delete", () => {
       if (url === "/api/runtime/voice") {
         return new Response(JSON.stringify({ available: false, language: "" }));
       }
-      if (url === "/api/sessions") {
+      if (
+        url.startsWith("/api/sessions?") &&
+        new URL(url, window.location.href).searchParams.get("project") === "web"
+      ) {
         return new Response(
           JSON.stringify({
             projects: [

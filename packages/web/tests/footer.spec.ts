@@ -173,18 +173,16 @@ test.describe("footer at 1440 mouse", () => {
     page,
   }) => {
     await mockFooter(page);
-    await page.route("**/api/runtime/info", (route) =>
-      route.fulfill(json({ version: "0.0.0", lifecycleInstanceId: "test-instance" })),
-    );
+    await page.route("**/api/runtime/info", (route) => route.fulfill(json({ version: "1.4.2" })));
     await page.route("**/api/runtime/versions", (route) =>
       route.fulfill(
         json({
-          current: "0.0.0",
+          current: "1.4.2",
           autoUpdate: true,
           available: [
-            { tag: "0.0.1", publishedAt: "2026-01-01T00:00:00.000Z" },
-            { tag: "0.0.0", publishedAt: "2025-12-01T00:00:00.000Z" },
-            { tag: "0.0.0-old", publishedAt: "2025-11-01T00:00:00.000Z" },
+            { tag: "1.5.0", publishedAt: "2026-01-01T00:00:00.000Z" },
+            { tag: "1.4.2", publishedAt: "2025-12-01T00:00:00.000Z" },
+            { tag: "1.4.1", publishedAt: "2025-11-01T00:00:00.000Z" },
           ],
         }),
       ),
@@ -198,14 +196,13 @@ test.describe("footer at 1440 mouse", () => {
     expect(rects.map((rect) => rect.height)).toEqual([29, 24, 29]);
     expect(rects[1]!.y - (rects[0]!.y + rects[0]!.height)).toBe(8);
     expect(rects[2]!.y - (rects[1]!.y + rects[1]!.height)).toBe(8);
-    await expect(popover.locator("li b").first()).toHaveText("v0.0.1");
-    const switchButton = popover.getByRole("button", { name: "Switch Spur to 0.0.1" });
+    await expect(popover.locator("li b").first()).toHaveText("v1.5.0");
+    const switchButton = popover.getByRole("button", { name: "Switch Spur to 1.5.0" });
     const switchRect = await box(switchButton);
     expect(switchRect.width).toBeCloseTo(58.8, 0);
     expect(switchRect.height).toBe(25);
     await expect(switchButton).toHaveCSS("letter-spacing", "0.8px");
     expect(rects[0]!.x + rects[0]!.width - (switchRect.x + switchRect.width)).toBeCloseTo(6, 0);
-    await expect(page.getByTestId("version-alert-icon")).toHaveAttribute("fill", "none");
   });
 
   test("popover widths: version 320, more 240, usage 400 and accounts 400", async ({ page }) => {

@@ -9,6 +9,7 @@ projects:
     defaultAgent: claude
     defaultModels:
       claude: sonnet
+      codex: gpt-6.2-sol
       cursor: auto
     symlinks:
       - .env

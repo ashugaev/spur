@@ -25,7 +25,7 @@ Route to minimize expected cost per successful task, not per-run tokens. Score e
   3 strong-end-to-end       `developer` on a strong-model override (Agent/Task `model` param), recon + implement in one context, no spec handed off
 
   Spur runtime (CLI, daemon, sessions) touched          `tester` loads the `spur` skill
-  Telegram source, agent sends, or Telegram suffix touched   manager runs `telegram-e2e` after `tester`, before close-out
+  Telegram touched (source, agent sends, buttons, questions/answers, notices, suffix)   manager runs full live `telegram-e2e` after `tester`, before close-out: test bot plus MTProto test user, every changed scenario; never skip or defer to CI; busy or unavailable test bot blocks close-out until resolved
   New/changed visible `packages/web` UI                 `design-author` before `architect`; proposed UI screenshot + approval evidence per `design`, any runtime
   Visible change in `packages/web`                      `designer`; `tester` opens the local site with browser tooling, saves screenshots to artifacts, self-analyzes
   `SKILL.md`, agent definitions, `AGENTS.md`/`CLAUDE.md`, `.cursor/BUGBOT.md` touched   `skill-writer` (caveman pass) before `reviewer`
@@ -49,7 +49,7 @@ PROCESS
      Apply .agents/skills/github/references/agent-protocol.md product/interface gates; route independent classification/approval check before dependent coding.
   2  Per-todo plan: score with `shallow-scoring` for a tier. Build the team from tier plus property modifiers. Track each todo in Spur ToDo.
   3  Execute the canonical gate order above, one delegation per step. Critic selects one approach. Clarify only when ambiguity changes implementation, one batched round.
-       - Design (before architect, visible UI only): save proposed UI screenshot to artifacts; ask in session chat; mirror through available Telegram per agent-protocol.md. Reuse matching approval; missing approval stops dependent implementation.
+       - Design (before architect, visible UI only): save proposed UI screenshot to artifacts; ask in session chat, declare request per agent-protocol.md. Reuse matching approval; missing approval stops dependent implementation.
        - Docs: same change as the surface; never stale or missing.
        - Close-out: mandatory after any code change, never without an open PR.
   4  Gate retry loop: run reviewer/tester/fix cycles while in-scope defects remain. `CHANGES_REQUESTED`/`FAIL` -> `developer` fixes -> same gate reruns. `SPEC_CHANGES_REQUESTED`/`SPEC_REJECTED` -> `architect` fixes, never `developer` -> `spec-critic` reruns. No verdict at all — subagent died, returned empty, no parsable verdict — is never a pass: rerun the same gate, no fix cycle first. Downstream gates run only when their input changed. Stop only for true external blocker, user cancellation, or new out-of-scope work requiring user decision; name blocker in Missing.
@@ -64,8 +64,8 @@ RULES
   - Collapse phases for trivial work; do not skip the skill.
   - One manager step = one Spur ToDo item = one phase = one owner = one output; each dispatched gate comes from the ledger, never invented ad hoc.
   - Refine the ledger as work reveals itself (tier raised, review finding, new user request): add the item before the work, never retroactively.
-  - Ask in current chat for missing facts or approval; name required action and continue independent work. Follow agent-protocol.md for optional Telegram mirroring.
-  - Run only named test files for changed modules/direct callers locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers.
+  - Ask in current chat for missing facts or approval; name required action and continue independent work. Declare approval requests per agent-protocol.md; any source answers.
+  - Run only named test files for changed modules/direct callers, plus required named checks from AGENTS.md ALWAYS-ON RULES, locally; GitHub CI owns full suites, package/repo build, typecheck, lint and e2e. Enforce for workers, reviewers and testers.
   - Require isolated-sidecar manual/browser proof only for actual runtime/UI-flow changes, limited to affected flows/providers; use static checks for prompt/docs/tooling changes.
   - Block release without required changed-flow proof and required green CI on final revision; owner alone reads CI at authorized merge gate.
   - Reviewers/workers never inspect, query or wait for CI; owner never polls CI. Consume completion notifications.

@@ -253,17 +253,35 @@ it("holds queued/unconfirmed submissions and reports question, terminal and canc
     path === `/sessions/${session.id}`
       ? { value: { ...session, state: "needs_input" } }
       : undefined;
+  const ready = await wait(
+    gateway,
+    { sessionId: session.id, after, timeoutMs: 100 },
+    AbortSignal.timeout(1000),
+  );
+  expect(ready).toMatchObject({
+    reason: "ready",
+    state: "needs_input",
+    question: { operationId: "get_conversation" },
+  });
+  expect(ready).not.toHaveProperty("answer.request");
+  const request = {
+    kind: "question",
+    id: "r1",
+    question: "Deploy now?",
+    options: [{ text: "Yes", value: "deploy" }],
+    images: [],
+  };
+  fixture.state.override = (path) =>
+    path === `/sessions/${session.id}`
+      ? { value: { ...session, state: "needs_input", request } }
+      : undefined;
   expect(
     await wait(
       gateway,
       { sessionId: session.id, after, timeoutMs: 100 },
       AbortSignal.timeout(1000),
     ),
-  ).toMatchObject({
-    reason: "ready",
-    state: "needs_input",
-    question: { operationId: "get_conversation" },
-  });
+  ).toMatchObject({ answer: { operationId: "answer_question", request } });
   fixture.state.override = (path) =>
     path === `/sessions/${session.id}` ? { value: { ...session, status: "completed" } } : undefined;
   expect(

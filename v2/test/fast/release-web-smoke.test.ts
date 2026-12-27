@@ -224,9 +224,25 @@ test("release workflow invokes the helper and preserves subsequent build/test/pu
     "utf8",
   );
   const definition = parse(content) as {
-    jobs: { release: { steps: { name?: string; run?: string; env?: Record<string, string> }[] } };
+    jobs: {
+      release: {
+        "runs-on": string;
+        steps: { name?: string; run?: string; env?: Record<string, string> }[];
+      };
+    };
   };
+  expect(definition.jobs.release["runs-on"]).toBe("ubuntu-24.04");
   const steps = definition.jobs.release.steps;
+  expect(steps[0]).toEqual({
+    name: "Verify native release build environment",
+    run: 'test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.39"',
+  });
+  const ciDefinition = parse(
+    await readFile(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8"),
+  ) as { jobs: { "install-candidate": { "runs-on": string } } };
+  expect(ciDefinition.jobs["install-candidate"]["runs-on"]).toBe(
+    definition.jobs.release["runs-on"],
+  );
   const index = steps.findIndex((step) => step.name === "Verify bundled web boots");
   expect(index).toBeGreaterThan(0);
   expect(steps[index]).toEqual({

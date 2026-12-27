@@ -93,6 +93,18 @@ describe("VoiceInput", () => {
     expect(cancelButton).toBeDisabled();
   });
 
+  it("keeps Tab and Shift+Tab inside the voice confirmation", () => {
+    render(<VoiceConfirmModal historyEntries={[]} onInsert={vi.fn()} voice={createVoice()} />);
+    const dialog = screen.getByRole("dialog", { name: "Confirm voice input" });
+    const first = within(dialog).getByRole("button", { name: "Close voice draft" });
+    const last = within(dialog).getByRole("button", { name: /Insert/ });
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+  });
+
   it("ignores Cmd+Enter and Escape while a send is in flight", () => {
     const voice = createVoice({ voiceBusy: "sending" });
 
