@@ -422,6 +422,33 @@ describe("SessionDetail desktop dialog return focus", () => {
     });
   }
 
+  it("restores Runtime and its phone opener after closing a sidecar terminal", async () => {
+    const fetch = vi.mocked(global.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const sidecars = [{ name: "demo", alive: true, tmuxSession: "shared--demo" }];
+    fetch.mockImplementation(async (input, init) =>
+      String(input) === "/api/sessions/api-a1"
+        ? Response.json(sessionFixture({ sidecars }))
+        : fallback(input, init),
+    );
+    phone = true;
+    render(<SessionDetail sessionId="api-a1" />);
+    const opener = await screen.findByRole("button", { name: "Runtime" });
+    fireEvent.click(opener);
+    const sheet = screen.getByRole("dialog", { name: "Runtime" });
+    const terminal = within(sheet).getByRole("button", { name: "Terminal" });
+    terminal.focus();
+    fireEvent.click(terminal);
+    expect(screen.queryByRole("dialog", { name: "Runtime" })).toBeNull();
+    expect(screen.getByText("Direct terminal shared--demo")).toBeVisible();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Close terminal" }));
+    expect(screen.getByRole("dialog", { name: "Runtime" })).toBe(sheet);
+    expect(terminal).toHaveFocus();
+    fireEvent.keyDown(terminal, { key: "Escape" });
+    expect(opener).toHaveFocus();
+  });
+
   it("keeps a pending phone wake disabled across resize and reopening", async () => {
     const intervalWake = {
       nextDueAt: "2026-04-02T10:00:00.000Z",
