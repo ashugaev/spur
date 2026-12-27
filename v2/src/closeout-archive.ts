@@ -204,11 +204,14 @@ function collectCandidates(
   unreadable: CloseoutManifest["skipped"],
 ): Candidate[] {
   const found: Candidate[] = [];
+  // Brace alternatives may span paths. Keep extglobs intact to check polarity.
   const deferDependencies =
     !base.includes(DEPENDENCY_DIR) &&
     !glob
-      .split("/")
-      .some((part) => part.includes(DEPENDENCY_DIR) && matchesGlob(DEPENDENCY_DIR, part));
+      .split(/[/,{}]/)
+      .some(
+        (part) => part.split(/[()|]/).includes(DEPENDENCY_DIR) && matchesGlob(DEPENDENCY_DIR, part),
+      );
   const consider = (relPath: string): void => {
     if (!matchesGlob(relPath, glob)) return;
     const candidate = { root, path: relPath, glob };

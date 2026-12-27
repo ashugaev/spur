@@ -247,15 +247,28 @@ describe("closeout archive", () => {
     expect(paths(write())).toEqual(["artifacts/report.md", dependency]);
   });
 
-  it.each(["node_modules", "{node_modules,vendor}", "@(node_modules|vendor)"])(
-    "preserves priority for explicit dependency selection via %s",
-    (segment) => {
-      put(join(work, "store", "node_modules", "dep.js"), "d");
-      put(join(artifacts, "report.md"), "a");
-      const manifest = write({ include: [`work:**/${segment}/**`, "artifacts:**"], maxBytes: 1 });
-      expect(paths(manifest)).toEqual(["work/store/node_modules/dep.js"]);
-    },
-  );
+  it.each([
+    "**/node_modules/**",
+    "**/{node_modules,vendor}/**",
+    "**/@(node_modules|vendor)/**",
+    "**/{node_modules/**,vendor/**}",
+    "**/{store/node_modules,other}/**",
+    "**/{@(node_modules|frontend)/**,vendor/**}",
+  ])("preserves priority for explicit dependency selection via %s", (glob) => {
+    put(join(work, "store", "node_modules", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    const manifest = write({ include: [`work:${glob}`, "artifacts:**"], maxBytes: 1 });
+    expect(paths(manifest)).toEqual(["work/store/node_modules/dep.js"]);
+  });
+
+  it("defers wildcard matches alongside similarly named alternatives", () => {
+    put(join(work, "store", "node_modules", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    for (const group of ["{not_node_modules,node_modules-old,*}", "@(not_node_modules|*)"]) {
+      const include = [`work:**/${group}/**`, "artifacts:**"];
+      expect(paths(write({ include, maxBytes: 1 }))).toEqual(["artifacts/report.md"]);
+    }
+  });
 
   it("removes stale temp dirs and keeps one version per write", async () => {
     const closeoutDir = join(sessionDir, "closeout");
