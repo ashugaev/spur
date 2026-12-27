@@ -343,6 +343,8 @@ describe("inline phone questions", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
     rerender(card(true));
     expect(onRevealDelivery).toHaveBeenCalledTimes(2);
+    rerender(card(false));
+    expect(onRevealDelivery).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("textbox")).toBe(input);
     expect(input).toHaveValue("typed answer");
     expect(bodies).toHaveLength(1);

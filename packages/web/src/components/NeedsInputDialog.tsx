@@ -1267,8 +1267,10 @@ function SessionQuestions({
   useLayoutEffect(() => {
     const changed = wasInline.current !== inline;
     wasInline.current = inline;
-    if (changed && showInline && single.id === inlineSubmission) onRevealDelivery?.();
-  }, [inline, showInline, single, inlineSubmission, onRevealDelivery]);
+    if (changed && showInline && single.id === inlineSubmission && (inline || delivery)) {
+      onRevealDelivery?.();
+    }
+  }, [inline, showInline, single, inlineSubmission, delivery, onRevealDelivery]);
   return (
     <>
       {Array.from(drafts, ([id, text]) =>
