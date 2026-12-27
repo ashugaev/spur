@@ -21795,7 +21795,19 @@ export class SessionService {
     if (isTerminalSessionStatus(session.status))
       throw new InvalidSourceReplyInputError(`Session ${sessionId} is ${session.status}`);
     const stored = readTelegramReplyTarget(this.config.dataDir, sessionId);
-    if (origin && session.handoffSourceId) {
+    const existing = this.telegramReplyTarget(session, stored);
+    const threadId = existing?.messageThreadId;
+    const reusable =
+      existing && threadId !== undefined && !this.telegramTopicHasOtherOwner(session, existing);
+    // Completed handoffs retire the predecessor's target. Only an exact inbound
+    // match can reuse the successor's topic without validating the predecessor.
+    const inbound =
+      reusable &&
+      origin?.projectId === existing.projectId &&
+      origin.sourceId === existing.sourceId &&
+      origin.chatId === existing.chatId &&
+      origin.messageThreadId === threadId;
+    if (origin && session.handoffSourceId && !inbound) {
       const predecessor = readSession(this.config.dataDir, session.handoffSourceId);
       if (!predecessor) {
         throw new InvalidSourceReplyInputError("Telegram handoff unavailable: source missing");
@@ -21832,19 +21844,14 @@ export class SessionService {
       });
       return { kind: "disabled" };
     }
-    const existing = this.telegramReplyTarget(session, stored);
-    if (
-      existing &&
-      existing.messageThreadId !== undefined &&
-      !this.telegramTopicHasOtherOwner(session, existing)
-    ) {
+    if (reusable) {
       retireTelegramLegacyState(this.config.dataDir, projectId, sourceId, sessionId, existing);
       return {
         kind: "topic",
         projectId,
         sourceId,
         chatId: existing.chatId,
-        messageThreadId: existing.messageThreadId,
+        messageThreadId: threadId,
       };
     }
     const name = telegramTopicName({
