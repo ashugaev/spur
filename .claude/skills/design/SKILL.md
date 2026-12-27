@@ -1,6 +1,6 @@
 ---
 name: design
-description: Prepare proposed UI screenshots and approval evidence before visible packages/web changes. Use when producing UI previews or defining their handoff contract.
+description: Verifies Claude Artifact links and project exports. Use for design source retrieval, UI previews and approval evidence before visible packages/web changes. Excludes publishing.
 ---
 
 DESIGN: screenshot contract; workflow in docs/design-workflow.md.
@@ -20,14 +20,28 @@ CONTRAST: every actionable element (button, icon, link, control) and its label.
 
 CLAUDE ARTIFACTS
 
-  Use interactive Claude Code with claude.ai subscription login. Artifacts default off in -p and Agent SDK.
-  Treat Spur proxy replies as proof of model access only.
-  - Preserve requested page fragment from chat URL.
-  - Give Claude Code shared artifact URL or attach via /artifacts.
-  - Ask it to save source files under HANDOFF without editing or publishing.
-  - Confirm source only after locating requested page and matching all supplied hashes.
-  - On mismatch, stop handoff and request matching source.
-  Request shared artifact URL for unresolved chat links, ZIP export for unreadable artifacts.
+  Preserve /artifact/<slug>#page-…, /code/artifact/… and chat URLs intact, including queries and fragments.
+  Use supplied ZIP immediately.
+  Save source read-only under HANDOFF. Never edit or publish upstream.
+  Reject proxy replies, HTTP 200 viewer shells and gallery listings as proof of source access.
+
+  WITHOUT SOURCE
+  - Use interactive Claude Code with eligible direct claude.ai login.
+  - Choose Design name → Hand off to Claude Code when offered, otherwise /artifacts or supported shared URL.
+  - Expect Artifacts off by default in terminal -p, Agent SDK and MCP server contexts.
+  - See https://code.claude.com/docs/en/artifacts.md#read-an-artifact-shared-with-you
+  - If unreadable, request Share or ⋯ → Export → Entire project (.zip) from current edited project.
+  - Skip migrated original exports missing later edits.
+
+  VERIFY BEFORE HANDOFF
+  - Verify every supplied hash against raw bytes before transformation.
+  - Stop on mismatch and request matching source.
+  - Check README omissions, canvas.json, spec.md and actual files.
+  - Prefer explicit current canvas/spec revisions over superseded boards.
+  - Render requested page. Bind missing page IDs via canvas, spec and rendered content.
+  - Ask on unresolved page or revision. Never substitute stale archives.
+  - Record locator, source, revision, hashes, page evidence and uncertainty in design-spec.md.
+  - Never infer live revision from export snapshot.
 
 USER DESIGN: treat supplied designs (Figma, Claude Artifact, HTML, screenshot) as approved specs.
 
