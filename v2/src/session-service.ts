@@ -18881,31 +18881,35 @@ export class SessionService {
         continue;
       }
       const classified = await this.classifySessionRecord(member, { scanPane: false });
-      const state = stoppedListWindowsAbort(classified.session)
+      const latest = readSession(this.config.dataDir, member.id);
+      const recovered =
+        latest && supersededRunningListWindowsAbort(classified, latest) ? latest : undefined;
+      const record = recovered ?? classified.session;
+      const state = stoppedListWindowsAbort(record)
         ? projectReportingState(
-            classified.session,
+            record,
             classified,
-            this.heldObservationFailure(
-              readSession(this.config.dataDir, member.id) ?? classified.session,
-              classified.heldFailures ?? [],
-            ),
+            this.heldObservationFailure(latest ?? record, classified.heldFailures ?? []),
           )
         : classified.state;
-      const prior = this.priorPsDeadlineView(classified.session, classified);
+      // Project the recovered row without stabilizing the obsolete sample.
+      const prior = recovered
+        ? this.supersededRecoveryView(recovered)
+        : this.priorPsDeadlineView(record, classified);
       members.push({
-        id: classified.session.id,
-        agent: classified.session.agent,
-        status: classified.session.status,
+        id: record.id,
+        agent: record.agent,
+        status: record.status,
         state:
           prior?.state ??
           projectTaskStatus(
-            classified.session,
+            record,
             state,
-            this.stabilizeState(classified.session, state),
+            this.stabilizeState(record, state),
             classified.runtime.runtimeAlive,
             classified.workspacePresent,
           ),
-        runtimeAlive: classified.runtime.runtimeAlive,
+        runtimeAlive: recovered === undefined && classified.runtime.runtimeAlive,
       });
     }
     return members;
