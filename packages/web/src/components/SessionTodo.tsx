@@ -48,12 +48,12 @@ function TodoItem({
   const status = statusGlyph(item);
   const held = item.status === "held";
   return (
-    <li className="bg-[var(--color-bg-surface)]">
+    <li className="bg-[var(--color-bg-surface)] max-sm:bg-transparent">
       <button
         type="button"
         aria-expanded={expanded}
         aria-controls={panelId}
-        className={`${FOCUS_RING_CLASS} flex w-full items-start gap-2 px-2.5 py-2 text-left`}
+        className={`${FOCUS_RING_CLASS} flex w-full items-start gap-2 px-2.5 py-2 text-left max-sm:min-h-11 max-sm:px-0`}
         onClick={() => setExpanded((value) => !value)}
       >
         <span
@@ -133,19 +133,18 @@ function TodoItem({
   );
 }
 
-export function SessionTodo({ sessionId }: { sessionId: string }) {
+export function useSessionTodo(sessionId: string | undefined) {
   const [projection, setProjection] = useState<SpurTodoProjection | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [allExpanded, setAllExpanded] = useState(false);
 
   useEffect(() => {
     setProjection(null);
     setError(null);
-    setAllExpanded(false);
   }, [sessionId]);
 
   const load = useCallback(
     async (signal: AbortSignal): Promise<PollOutcome> => {
+      if (!sessionId) return "ok";
       try {
         const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/todo`, {
           cache: "no-store",
@@ -176,16 +175,34 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
   usePoll(load, 5_000);
 
   const resolved = projection ? projection.counts.completed + projection.counts.cancelled : 0;
+  return { projection, error, resolved };
+}
+
+export function SessionTodo({
+  sessionId,
+  todo: { projection, error, resolved },
+  phone = false,
+}: {
+  sessionId: string;
+  todo: ReturnType<typeof useSessionTodo>;
+  phone?: boolean;
+}) {
+  const [allExpanded, setAllExpanded] = useState(false);
+  useEffect(() => setAllExpanded(false), [sessionId]);
+
   const currentItem = projection?.items.find((item) => item.status === "open");
-  const visibleItems =
-    projection?.items.filter(
-      (item) => item.status === "held" || (!allExpanded && item === currentItem),
-    ) ?? [];
+  const active =
+    projection?.items.filter((item) => item.status === "held" || item.status === "open") ?? [];
+  const visibleItems = phone
+    ? allExpanded
+      ? []
+      : active.slice(0, 8)
+    : active.filter((item) => item.status === "held" || (!allExpanded && item === currentItem));
   return (
     <section aria-labelledby="session-todo-heading">
       <h2
         id="session-todo-heading"
-        className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-secondary)]"
+        className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-secondary)] max-sm:sr-only"
       >
         ToDo
         <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
@@ -225,10 +242,30 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
               <span>{resolved} resolved</span>
             </div>
           </div>
+          {phone ? (
+            <div aria-hidden="true" className="flex h-1.5 gap-0.5">
+              {(
+                [
+                  ["completed", "bg-[var(--color-status-ready)]"],
+                  ["cancelled", "bg-[var(--color-border-strong)]"],
+                  ["held", "bg-[var(--color-status-attention)]"],
+                  ["open", "bg-[var(--color-border-default)]"],
+                ] as const
+              ).map(([status, color]) =>
+                projection.counts[status] > 0 ? (
+                  <span
+                    className={color}
+                    key={status}
+                    style={{ flex: projection.counts[status] }}
+                  />
+                ) : null,
+              )}
+            </div>
+          ) : null}
           {visibleItems.length > 0 ? (
             <ol
               aria-label="Spur ToDo items"
-              className="divide-y divide-[var(--color-border-subtle)] border border-[var(--color-border-default)]"
+              className="divide-y divide-[var(--color-border-subtle)] border border-[var(--color-border-default)] max-sm:border-0"
             >
               {visibleItems.map((item) => (
                 <TodoItem
@@ -246,6 +283,7 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
             onToggle={(event) => setAllExpanded(event.currentTarget.open)}
           >
             <summary
+              tabIndex={0}
               className={`${FOCUS_RING_CLASS} cursor-pointer py-2 uppercase tracking-meta text-[var(--color-text-secondary)]`}
             >
               All tasks &amp; history
@@ -256,7 +294,7 @@ export function SessionTodo({ sessionId }: { sessionId: string }) {
                 className="divide-y divide-[var(--color-border-subtle)] border border-[var(--color-border-default)]"
               >
                 {projection.items
-                  .filter((item) => item.status !== "held")
+                  .filter((item) => phone || item.status !== "held")
                   .map((item) => (
                     <TodoItem
                       key={`${sessionId}:${item.id}`}

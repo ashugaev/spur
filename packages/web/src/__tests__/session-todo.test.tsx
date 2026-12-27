@@ -1,7 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SessionTodo } from "@/components/SessionTodo.js";
+import { SessionTodo as TodoView, useSessionTodo } from "@/components/SessionTodo.js";
 import type { SpurTodoProjection } from "@/lib/types.js";
+
+function SessionTodo({ sessionId, phone }: { sessionId: string; phone?: boolean }) {
+  return <TodoView sessionId={sessionId} todo={useSessionTodo(sessionId)} phone={phone} />;
+}
 
 const projection: SpurTodoProjection = {
   revision: "event-2",
@@ -58,6 +62,24 @@ afterEach(() => {
 });
 
 describe("SessionTodo", () => {
+  it("shows eight active items on a phone, then exposes all items without duplicating holds", async () => {
+    const items = Array.from({ length: 9 }, (_, index) => ({
+      ...projection.items[0],
+      id: `item-${index}`,
+      text: `Phone task ${index}`,
+    }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ ...projection, items, counts: { ...projection.counts, held: 9, total: 9 } }),
+    );
+    render(<SessionTodo sessionId="api-1" phone />);
+    expect(await screen.findByText("Phone task 0")).toBeVisible();
+    expect(screen.getByText("Phone task 7")).toBeVisible();
+    expect(screen.queryByText("Phone task 8")).toBeNull();
+    fireEvent.click(screen.getByText("All tasks & history"));
+    expect(await screen.findByText("Phone task 8")).toBeVisible();
+    expect(screen.getAllByText("Phone task 0")).toHaveLength(1);
+  });
+
   it("sends no todo fetch while the tab is hidden and one on visible", async () => {
     vi.useFakeTimers();
     setVisibility("hidden");

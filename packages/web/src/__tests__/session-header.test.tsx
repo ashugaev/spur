@@ -72,6 +72,39 @@ afterEach(() => {
 });
 
 describe("session header", () => {
+  it("measures the clamped phone label inside the full-height rename button", () => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === PHONE_QUERY,
+    }));
+    renderHeader();
+    const rename = screen.getByRole("button", { name: `Rename: ${longTitle}` });
+    const label = within(rename).getByText(longTitle);
+    expect(label).toHaveClass("line-clamp-2");
+    Object.defineProperties(label, { scrollHeight: { value: 60 }, clientHeight: { value: 32 } });
+    fireEvent.focus(rename);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(longTitle);
+  });
+
+  it.each([true, false])("exposes a phone terminal only when eligible=%s", (eligible) => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === PHONE_QUERY,
+    }));
+    const onTerminal = vi.fn();
+    renderHeader(sessionFixture(), { terminalEligible: eligible, onTerminal });
+    const button = screen.queryByRole("button", { name: "Terminal" });
+    if (!eligible) {
+      expect(button).toBeNull();
+      return;
+    }
+    fireEvent.click(button!);
+    expect(onTerminal).toHaveBeenCalledOnce();
+    expect(button?.closest("header")).toBeInTheDocument();
+  });
+
   it.each([
     ["working", "working"],
     ["starting", "working"],

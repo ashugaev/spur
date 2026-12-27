@@ -32,6 +32,8 @@ import { isCiFailingWhileRunning, prStatusIndicator } from "@/lib/pr-status-shap
 interface SessionLinkBadgeProps {
   link: SpurSessionLink;
   prInfo?: PrInfo;
+  /** Render only the status inside an existing button. */
+  displayOnly?: boolean;
 }
 
 function hoverClassForLink(link: SpurSessionLink): string {
@@ -68,7 +70,12 @@ export function useSessionLinkPrInfo(link: SpurSessionLink | undefined) {
   return usePrInfo(link && isReviewLinkLabel(link.label) ? link.url : undefined);
 }
 
-export function SessionLinkBadge({ link, prInfo: providedPrInfo }: SessionLinkBadgeProps) {
+export function SessionLinkBadge({
+  link,
+  prInfo: providedPrInfo,
+  displayOnly,
+}: SessionLinkBadgeProps) {
+  const Badge = displayOnly ? "span" : "a";
   const isPr = isReviewLinkLabel(link.label);
   const reviewProvider = isPr ? reviewProviderFromUrl(link.url) : null;
   const fetchedPrInfo = useSessionLinkPrInfo(providedPrInfo ? undefined : link);
@@ -93,7 +100,10 @@ export function SessionLinkBadge({ link, prInfo: providedPrInfo }: SessionLinkBa
 
   return (
     <span className="relative inline-flex">
-      <a className={classes} href={link.url} rel="noreferrer" target="_blank">
+      <Badge
+        className={classes}
+        {...(displayOnly ? {} : { href: link.url, rel: "noreferrer", target: "_blank" })}
+      >
         {isPr ? (
           reviewProvider === "gitlab" ? (
             <GitlabIcon />
@@ -120,7 +130,7 @@ export function SessionLinkBadge({ link, prInfo: providedPrInfo }: SessionLinkBa
                 activeCard={activeCard}
                 onActiveCardChange={setActiveCard}
                 slot={slot}
-                rows={checkRows}
+                rows={displayOnly ? [] : checkRows}
                 fallbackTitle={statusTitle(prInfo, github, ciRunning)}
               >
                 {indicator.kind === "review" ? (
@@ -141,7 +151,7 @@ export function SessionLinkBadge({ link, prInfo: providedPrInfo }: SessionLinkBa
                 activeCard={activeCard}
                 onActiveCardChange={setActiveCard}
                 slot={slot}
-                rows={reviewerCardRows(prInfo.reviewers)}
+                rows={displayOnly ? [] : reviewerCardRows(prInfo.reviewers)}
                 fallbackTitle={reviewersSummary(prInfo)}
               >
                 <ReviewersBadge info={prInfo} />
@@ -153,7 +163,7 @@ export function SessionLinkBadge({ link, prInfo: providedPrInfo }: SessionLinkBa
             />
           </>
         ) : null}
-      </a>
+      </Badge>
       <span ref={setSlot} />
     </span>
   );

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useId, useState, type ReactNode } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { ChatIcon } from "@/components/icons/ChatIcon";
+import { TerminalIcon } from "@/components/icons/TerminalIcon";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { SessionSidecarShortcuts } from "@/components/SessionSidecars";
 import { useMediaQuery, PHONE_QUERY } from "@/hooks/useMediaQuery";
@@ -83,6 +84,7 @@ interface SessionHeaderProps {
   onComplete: () => Promise<unknown>;
   onKill: () => Promise<unknown>;
   terminalEligible?: boolean;
+  onTerminal?: (button: HTMLButtonElement) => void;
   onRestore?: () => Promise<unknown>;
   onReopen?: () => Promise<unknown>;
   onRecover?: () => void;
@@ -180,10 +182,10 @@ function SessionTitle({
 }) {
   const tooltipId = useId();
   const [tooltip, setTooltip] = useState(false);
-  const inspectTitle = (button: HTMLButtonElement) =>
-    setTooltip(
-      button.scrollWidth > button.clientWidth || button.scrollHeight > button.clientHeight,
-    );
+  const inspectTitle = (button: HTMLButtonElement) => {
+    const label = button.firstElementChild ?? button;
+    setTooltip(label.scrollWidth > label.clientWidth || label.scrollHeight > label.clientHeight);
+  };
 
   return (
     <h1
@@ -213,7 +215,7 @@ function SessionTitle({
         title={tooltip ? undefined : title}
         type="button"
       >
-        {title}
+        {phone ? <span className="line-clamp-2">{title}</span> : title}
       </button>
       {tooltip ? (
         <span
@@ -506,15 +508,15 @@ export function SessionHeader(props: SessionHeaderProps) {
   } = props;
   const branch = session.branch;
   const phone = useMediaQuery(PHONE_QUERY);
-  const actions = stripActions(props);
-  const hiddenActions = new Set(phone ? [] : actions.map((action) => action.id));
+  const actions = phone ? [] : stripActions(props);
+  const hiddenActions = new Set(actions.map((action) => action.id));
   const mutationDisabled = busyAction !== null || Boolean(session.lifecyclePending);
   const agentMenu = <SessionActions {...props} hiddenActions={hiddenActions} phone={phone} />;
   const stripControls = (
     <>
       {wake}
-      <ServiceIssue session={session} onReveal={props.onServices} />
-      {props.onSidecarTerminal && props.onSidecarAction ? (
+      {!phone ? <ServiceIssue session={session} onReveal={props.onServices} /> : null}
+      {!phone && props.onSidecarTerminal && props.onSidecarAction ? (
         <SessionSidecarShortcuts
           session={session}
           canAttach={Boolean(props.terminalEligible)}
@@ -590,7 +592,7 @@ export function SessionHeader(props: SessionHeaderProps) {
         <div className={cn(styles.tags, "shrink-0")}>
           <TagEditor session={session} variant="header" />
         </div>
-        <div className={cn(styles.access, links.length === 0 && !wake && styles.emptyPhoneAccess)}>
+        <div className={styles.access}>
           {links.map((link) => (
             <SessionLinkBadge key={link.url} link={link} />
           ))}
@@ -610,8 +612,17 @@ export function SessionHeader(props: SessionHeaderProps) {
               {truncateMiddle(branch, 34)}
             </button>
           ) : null}
-          {phone ? wake : null}
         </div>
+        {phone && props.terminalEligible && props.onTerminal ? (
+          <button
+            aria-label="Terminal"
+            className={cn(ICON_BUTTON_CLASS, "size-11 text-[var(--color-text-secondary)]")}
+            onClick={(event) => props.onTerminal?.(event.currentTarget)}
+            type="button"
+          >
+            <TerminalIcon className="size-4.5" strokeWidth={1.5} />
+          </button>
+        ) : null}
         {phone ? agentMenu : null}
       </div>
       <SessionDesk

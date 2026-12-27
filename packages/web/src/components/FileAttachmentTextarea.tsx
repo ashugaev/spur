@@ -26,6 +26,7 @@ export function FileAttachmentTextarea({
   clearLabel,
   textareaRef,
   adaptiveHeight = false,
+  toolbar,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -41,15 +42,23 @@ export function FileAttachmentTextarea({
   clearLabel?: string;
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   adaptiveHeight?: boolean;
+  /** Place these actions alongside attachment and voice controls in a compact composer. */
+  toolbar?: React.ReactNode;
 }) {
   const hasVoice = Boolean(voice?.canUseVoice);
   const effectiveClearLabel = clearLabel ?? (ariaLabel ? `Clear ${ariaLabel}` : "Clear text");
 
   return (
-    <div className={`relative ${adaptiveHeight ? "min-h-[calc(6em+4rem+2px)] flex-1" : ""}`}>
+    <div
+      className={`relative ${toolbar ? "border border-[var(--color-input-border)] bg-[var(--color-input-bg)] focus-within:border-[var(--color-accent)]" : adaptiveHeight ? "min-h-[calc(6em+4rem+2px)] flex-1" : ""}`}
+    >
       <textarea
         aria-label={ariaLabel}
-        className={`w-full ${adaptiveHeight ? "h-full min-h-[calc(6em+4rem+2px)] resize-none overflow-y-auto leading-[1.5]" : `resize-y ${minHeightClass}`} ${INPUT_CLASS} pb-14 ${hasVoice ? "pr-[6rem]" : "pr-[3.25rem]"}`}
+        className={
+          toolbar
+            ? "block h-14 min-h-11 w-full resize-y bg-transparent py-2 pl-3 pr-12 outline-none"
+            : `w-full ${adaptiveHeight ? "h-full min-h-[calc(6em+4rem+2px)] resize-none overflow-y-auto leading-[1.5]" : `resize-y ${minHeightClass}`} ${INPUT_CLASS} pb-14 ${hasVoice ? "pr-[6rem]" : "pr-[3.25rem]"}`
+        }
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={onKeyDown}
         onPaste={(event) => {
@@ -84,15 +93,33 @@ export function FileAttachmentTextarea({
         </button>
       ) : null}
 
-      <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-end justify-between gap-2">
-        <div className="pointer-events-auto flex min-w-0 max-w-[calc(100%-6rem)] gap-1.5 overflow-x-auto">
+      <div
+        className={
+          toolbar
+            ? "flex flex-wrap items-center justify-between border-t border-[var(--color-border-subtle)] p-0.5"
+            : "pointer-events-none absolute inset-x-2 bottom-2 flex items-end justify-between gap-2"
+        }
+      >
+        <div
+          className={
+            toolbar
+              ? "flex min-w-0 basis-full gap-1.5 overflow-x-auto empty:hidden"
+              : "pointer-events-auto flex min-w-0 max-w-[calc(100%-6rem)] gap-1.5 overflow-x-auto"
+          }
+        >
           <FileAttachmentPreviewStrip
             attachments={attachments}
             onRemoveAttachment={onRemoveAttachment}
           />
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-1.5">
+        <div
+          className={
+            toolbar
+              ? "flex items-center [&_button]:size-11 [&_button]:border-0"
+              : "pointer-events-auto flex items-center gap-1.5"
+          }
+        >
           <FilePickerButton onAddFiles={onAddFiles} />
           {voice ? (
             <VoiceControls
@@ -100,11 +127,16 @@ export function FileAttachmentTextarea({
               groupClassName="absolute bottom-0 right-0 z-10 flex flex-col items-center gap-1.5"
               recordingActionGroupClassName="absolute bottom-9 right-0 z-10 flex flex-col items-center gap-1.5"
               showRecordingCancel
-              slotClassName="relative inline-flex h-8 w-8 items-end justify-end"
+              slotClassName={
+                toolbar
+                  ? "relative inline-flex size-11 items-end justify-end"
+                  : "relative inline-flex h-8 w-8 items-end justify-end"
+              }
               voice={voice}
             />
           ) : null}
         </div>
+        {toolbar}
       </div>
     </div>
   );

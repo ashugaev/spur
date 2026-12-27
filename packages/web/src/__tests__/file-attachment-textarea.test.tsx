@@ -66,6 +66,27 @@ function makeVoiceInput(overrides: Partial<UseVoiceInput> = {}): UseVoiceInput {
 }
 
 describe("FileAttachmentTextarea", () => {
+  it("keeps compact toolbar, attachment and voice actions next to the draft", () => {
+    const voice = makeVoiceInput();
+    render(
+      <FileAttachmentTextarea
+        attachments={[]}
+        onAddFiles={vi.fn()}
+        onChange={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        placeholder="Message"
+        toolbar={<button type="button">Queue</button>}
+        value="Draft"
+        voice={voice}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Queue" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
+    expect(voice.toggleRecording).toHaveBeenCalledOnce();
+    expect(screen.getByRole("textbox")).toHaveValue("Draft");
+  });
+
   beforeEach(() => {
     filesFromDataTransferMock.mockReset();
   });

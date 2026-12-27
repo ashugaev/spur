@@ -25,6 +25,7 @@ import { StatusBar } from "@/components/StatusBar";
 import { EmptyState } from "@/components/EmptyState";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
+import { IconSliders } from "@/components/icons/IconSliders";
 import { FiltersModal } from "@/components/FiltersModal";
 import { NeedsInputDialog } from "@/components/NeedsInputDialog";
 import { GithubRateLimitDialog } from "@/components/GithubRateLimitDialog";
@@ -442,27 +443,6 @@ function IconStop() {
       strokeLinejoin="round"
     >
       <rect x="5" y="5" width="14" height="14" />
-    </svg>
-  );
-}
-
-function IconSliders() {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-[13px] w-[13px]"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeLinecap="round"
-    >
-      <line x1="4" y1="6" x2="20" y2="6" />
-      <line x1="4" y1="12" x2="20" y2="12" />
-      <line x1="4" y1="18" x2="20" y2="18" />
-      <circle cx="9" cy="6" r="2" fill="var(--color-bg-base)" />
-      <circle cx="16" cy="12" r="2" fill="var(--color-bg-base)" />
-      <circle cx="11" cy="18" r="2" fill="var(--color-bg-base)" />
     </svg>
   );
 }

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
+import { SessionContext, SessionSection } from "@/components/SessionContext";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { errorMessage, readApiErrorMessage } from "@/lib/json-payload";
 import { toDashboardSession, type DashboardSession, type SpurSessionView } from "@/lib/types";
@@ -71,6 +72,11 @@ export function WakeControls({
 }: WakeControlsProps) {
   const summaries = useMemo(() => getWakeSummaries(session), [session]);
   const [open, setOpen] = useState(false);
+  const context = useContext(SessionContext);
+  const visible = !context || context.tab === "Runtime";
+  useEffect(() => {
+    if (!visible) setOpen(false);
+  }, [visible]);
   const [drafts, setDrafts] = useState<Partial<Record<WakeTarget, string>>>({});
   const [busyTarget, setBusyTarget] = useState<WakeTarget | null>(null);
   const [busyAction, setBusyAction] = useState<"save" | "wake" | null>(null);
@@ -296,35 +302,38 @@ export function WakeControls({
     </div>
   ) : null;
 
+  // Keep the pending wake owner mounted across tab, sheet and breakpoint changes.
   return (
-    <div className="relative inline-flex" ref={containerRef}>
-      <button
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label={wakeAriaLabel(summaries)}
-        aria-description={headerWakeDescription}
-        className={cn(
-          "inline-flex items-center gap-1 whitespace-nowrap text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] max-sm:size-11 max-sm:justify-center",
-          styles.wakeTarget,
-          FOCUS_RING_CLASS,
-        )}
-        onClick={() => setOpen((value) => !value)}
-        ref={buttonRef}
-        title={headerWakeDescription}
-        type="button"
-      >
-        <WakeIcon recurring={summaries.some((summary) => summary.kind !== "one-shot")} />
-        <span className={styles.wakeTime}>
-          {countdown === "due now" ? countdown : wakeTime}
-          {countdown !== "due now" ? (
-            <span className={styles.wakeCountdown}> · {countdown}</span>
-          ) : null}
-          {summaries.length > 1 ? (
-            <span className={styles.wakeCountdown}> +{summaries.length - 1}</span>
-          ) : null}
-        </span>
-      </button>
-      {popover}
-    </div>
+    <SessionSection tab="Runtime" className="contents">
+      <div className="relative inline-flex" ref={containerRef}>
+        <button
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label={wakeAriaLabel(summaries)}
+          aria-description={headerWakeDescription}
+          className={cn(
+            "inline-flex items-center gap-1 whitespace-nowrap text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] max-sm:size-11 max-sm:justify-center",
+            styles.wakeTarget,
+            FOCUS_RING_CLASS,
+          )}
+          onClick={() => setOpen((value) => !value)}
+          ref={buttonRef}
+          title={headerWakeDescription}
+          type="button"
+        >
+          <WakeIcon recurring={summaries.some((summary) => summary.kind !== "one-shot")} />
+          <span className={styles.wakeTime}>
+            {countdown === "due now" ? countdown : wakeTime}
+            {countdown !== "due now" ? (
+              <span className={styles.wakeCountdown}> · {countdown}</span>
+            ) : null}
+            {summaries.length > 1 ? (
+              <span className={styles.wakeCountdown}> +{summaries.length - 1}</span>
+            ) : null}
+          </span>
+        </button>
+        {popover}
+      </div>
+    </SessionSection>
   );
 }

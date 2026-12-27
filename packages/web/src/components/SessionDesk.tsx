@@ -12,6 +12,9 @@ import {
   type ReactNode,
 } from "react";
 import { ActivityDot, getActivityConfig } from "@/components/ActivityDot";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { formatWaiting, requestPrompt } from "@/components/NeedsInputDialog";
+import { requestAnswers } from "@/lib/request-answers";
 import {
   SESSION_MENU_ITEM_CLASS,
   SessionHeaderMenu,
@@ -345,7 +348,11 @@ export function SessionDesk({
   }, [phone, session.id, tabs]);
 
   const overflow = phone ? tabs : tabs.filter((member) => visibleIds && !visibleIds.has(member.id));
-  const config = getActivityConfig(activity);
+  const request =
+    phone && !requestAnswers.consumed(session)
+      ? requestAnswers.authoritativeRequest(session)
+      : undefined;
+  const config = getActivityConfig(request ? "waiting" : activity);
   const style = {
     "--desk-tone": toneColor(config.tone),
     "--desk-tint": toneBg(config.tone),
@@ -453,15 +460,29 @@ export function SessionDesk({
         </div>
       </nav>
       <div className={styles.strip} data-session-strip>
-        <span className="size-1.5 shrink-0 rounded-dot bg-current" aria-hidden="true" />
+        {request ? (
+          <ChatIcon className="size-3.5" />
+        ) : (
+          <span className="size-1.5 shrink-0 rounded-dot bg-current" aria-hidden="true" />
+        )}
         <span className="flex items-center gap-3" role="status">
-          {config.label}
+          {request ? "Your turn" : config.label}
+          {request && request.kind !== "menu" ? (
+            <span className="text-meta font-normal normal-case tracking-normal text-[var(--color-text-secondary)]">
+              {formatWaiting(request.askedAt)}
+            </span>
+          ) : null}
           {!session.runtimeAlive && !isTerminalSession(session) ? (
             <span className="text-[var(--color-status-error)]">offline</span>
           ) : null}
         </span>
-        {!phone ? <div className={styles.stripActions}>{stripControls}</div> : null}
+        <div className={styles.stripActions}>{stripControls}</div>
         {deskMenu(true)}
+        {request ? (
+          <span className="line-clamp-2 basis-full text-body font-normal normal-case tracking-normal text-[var(--color-text-primary)] [overflow-wrap:anywhere]">
+            {requestPrompt(request)}
+          </span>
+        ) : null}
       </div>
     </div>
   );

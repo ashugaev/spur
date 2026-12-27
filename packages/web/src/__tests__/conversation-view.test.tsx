@@ -6,6 +6,33 @@ import { ConversationView } from "@/components/ConversationView";
 import type { TranscriptEntry } from "@/lib/types";
 
 describe("ConversationView", () => {
+  it("groups consecutive phone tool calls, retaining their contents and message authors", () => {
+    render(
+      <ConversationView
+        phone
+        fillAvailableHeight
+        entries={[
+          { kind: "tool", name: "Read", inputSummary: "first" },
+          { kind: "tool", name: "Read", inputSummary: "second" },
+          { kind: "message", role: "user", text: "Next" },
+          { kind: "message", role: "assistant", text: "Done" },
+          { kind: "tool", name: "Search" },
+        ]}
+        messages={[]}
+        durationMs={0}
+        isWorking={false}
+        agent="claude"
+        onAnswer={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("first")).not.toBeVisible();
+    fireEvent.click(screen.getByText("2 tool calls"));
+    expect(screen.getByText("second")).toBeVisible();
+    expect(screen.getByText("You")).toBeVisible();
+    expect(screen.getByText("claude")).toBeVisible();
+    expect(screen.getByText("Search")).toBeVisible();
+  });
+
   it("renders nothing when there are no entries or messages", () => {
     const { container } = render(
       <ConversationView
