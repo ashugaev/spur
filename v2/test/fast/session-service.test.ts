@@ -65389,6 +65389,42 @@ describe("SessionService", () => {
         }
       });
 
+      it("accepts inbound messages only in the assigned successor topic", async () => {
+        const { service, targets, bindings } = await setupReportingHandoff();
+        try {
+          const { id } = await service.handoff("shp-1", { agent: "cursor" });
+          targets.delete("shp-1");
+          const origin = {
+            projectId: "api",
+            sourceId: "reporting",
+            chatId: -1001,
+            messageThreadId: 66,
+          };
+          await expect(service.ensureTelegramTopic(id, origin)).resolves.toEqual({
+            kind: "topic",
+            ...origin,
+          });
+          for (const mismatch of [
+            { projectId: "other" },
+            { sourceId: "unrelated" },
+            { chatId: -2002 },
+            { messageThreadId: 22 },
+          ]) {
+            const wrongOrigin = { ...origin, ...mismatch };
+            await expect(service.ensureTelegramTopic(id, wrongOrigin)).rejects.toThrow(
+              "Telegram handoff unavailable:",
+            );
+          }
+          bindings.delete("-1001:66");
+          await expect(service.ensureTelegramTopic(id, origin)).rejects.toThrow(
+            "Telegram handoff unavailable:",
+          );
+          expect(createTelegramTopicMock).toHaveBeenCalledTimes(1);
+        } finally {
+          service.dispose();
+        }
+      });
+
       it("keeps an unbound predecessor unbound despite unrelated configured forums", async () => {
         const { service, targets, bindings } = await setupReportingHandoff();
         targets.clear();
