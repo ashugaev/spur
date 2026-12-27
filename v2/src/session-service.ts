@@ -917,15 +917,23 @@ const LEGACY_RUNTIME_DIAGNOSTICS = [
   "tmux process failed:",
 ];
 
+function isUnnamedListWindowsAbort(
+  error: string | undefined,
+  source: SessionRecord["errorSource"],
+) {
+  return (
+    error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT &&
+    (source === "runtime_probe" || source === undefined)
+  );
+}
+
 function stoppedListWindowsAbort(
   session: Pick<SessionRecord, "status" | "error" | "errorSource">,
   error = session.error,
   source = session.errorSource,
 ): { resource?: string } | undefined {
   if (session.status !== "stopped" || !error) return undefined;
-  if (error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT) {
-    return source === "runtime_probe" || source === undefined ? {} : undefined;
-  }
+  if (isUnnamedListWindowsAbort(error, source)) return {};
   const suffix = ": " + LIST_WINDOWS_ABORT;
   if (
     source === "other" &&
@@ -2092,9 +2100,24 @@ interface SessionStateResult {
 
 interface ClassifiedSessionObservation extends SessionStateResult {
   heldFailures?: HeldObservationFailure[];
+  supersededAbortOrigin?: SessionRecord;
 }
 
 // A restore can clear the retained abort while the status stays running.
+function runningListWindowsAbortChanged(session: SessionRecord, current: SessionRecord | null) {
+  return (
+    current?.status === "running" &&
+    session.status === "running" &&
+    isUnnamedListWindowsAbort(session.error, session.errorSource) &&
+    !session.serverErrorAt &&
+    (current.error !== session.error ||
+      current.errorSource !== session.errorSource ||
+      Boolean(current.serverErrorAt) ||
+      current.agentLaunchId !== session.agentLaunchId ||
+      !sameSessionRuntimeOwner(current, session))
+  );
+}
+
 function supersededRunningListWindowsAbort(
   {
     session,
@@ -2104,26 +2127,18 @@ function supersededRunningListWindowsAbort(
     serverError,
     serverErrorEvidence,
     runtime,
+    supersededAbortOrigin,
   }: ClassifiedSessionObservation,
   current: SessionRecord | null,
 ): boolean {
   return (
-    current?.status === "running" &&
-    session.status === "running" &&
     state === "error" &&
     source === "status" &&
-    session.error === STATUS_DETECTION_ERROR_PREFIX + LIST_WINDOWS_ABORT &&
-    session.errorSource === "runtime_probe" &&
-    !session.serverErrorAt &&
     !workspaceDiagnostic &&
     !serverError &&
     serverErrorEvidence === undefined &&
     (runtime.diagnostic === undefined || runtime.diagnostic === LIST_WINDOWS_ABORT) &&
-    (current.error !== session.error ||
-      current.errorSource !== session.errorSource ||
-      Boolean(current.serverErrorAt) ||
-      current.agentLaunchId !== session.agentLaunchId ||
-      !sameSessionRuntimeOwner(current, session))
+    runningListWindowsAbortChanged(supersededAbortOrigin ?? session, current)
   );
 }
 
@@ -35768,6 +35783,25 @@ export class SessionService {
         options?.journalPolicy,
         { heldFailures, psDeadline: psDeadline && !workspace.diagnostic },
       );
+      if (
+        runtime.probeUnresponsive &&
+        runtimeDiagnostic === LIST_WINDOWS_ABORT &&
+        !workspace.diagnostic &&
+        runningListWindowsAbortChanged(session, effectiveSession)
+      ) {
+        // Retention rejected the obsolete sample. Reconciliation must not
+        // attach it to the replacement record that retention returned.
+        return {
+          session: effectiveSession,
+          runtime,
+          state: "error",
+          source: "status",
+          workspacePresent: workspace.exists,
+          serverError: false,
+          agentActivityAt: null,
+          supersededAbortOrigin: session,
+        };
+      }
       if (
         workspace.diagnostic &&
         runtime.diagnostic === LIST_WINDOWS_ABORT &&
