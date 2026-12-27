@@ -905,6 +905,36 @@ export async function copyCodexAgentDefinitions(codexHome: string): Promise<void
   await cp(userAgentsDir, join(codexHome, "agents"), { recursive: true, force: true });
 }
 
+const MANAGED_CODEX_HOME_MODE = 0o700;
+
+async function ensurePrivateCodexHome(codexDir: string): Promise<void> {
+  await mkdir(codexDir, { recursive: true, mode: MANAGED_CODEX_HOME_MODE });
+  const home = await open(
+    codexDir,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    const current = await home.stat();
+    const uid = process.geteuid?.();
+    if (uid === undefined || current.uid !== uid) {
+      throw new Error("Cannot verify managed Codex home ownership");
+    }
+    if ((current.mode & 0o7777) !== MANAGED_CODEX_HOME_MODE) {
+      await home.chmod(MANAGED_CODEX_HOME_MODE);
+    }
+    const verified = await home.stat();
+    if ((verified.mode & 0o7777) !== MANAGED_CODEX_HOME_MODE) {
+      throw new Error("Managed Codex home permissions must be 0700");
+    }
+    const named = await lstat(codexDir);
+    if (!named.isDirectory() || named.dev !== verified.dev || named.ino !== verified.ino) {
+      throw new Error("Managed Codex home changed during setup");
+    }
+  } finally {
+    await home.close();
+  }
+}
+
 export async function ensureCodexHooksConfig(
   sessionToolDir: string,
   trustedProjects: readonly string[] = [],
@@ -918,7 +948,11 @@ export async function ensureCodexHooksConfig(
 ): Promise<string> {
   const codexDir = codexHookHomePath(sessionToolDir);
   const hooksPath = join(codexDir, CODEX_HOOKS_FILE);
-  await mkdir(codexDir, { recursive: true });
+  if (options?.managedAuth) {
+    await ensurePrivateCodexHome(codexDir);
+  } else {
+    await mkdir(codexDir, { recursive: true });
+  }
   const existingContent = await readFile(hooksPath, "utf8").catch(() => "");
   const next = parseCodexHooksDocument(existingContent);
   if (options?.restrictWrites) {

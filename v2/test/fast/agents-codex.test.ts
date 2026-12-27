@@ -7,13 +7,15 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
-vi.mock("node:fs", () => ({
+vi.mock("node:fs", async (importOriginal) => ({
+  constants: (await importOriginal<typeof Fs>()).constants,
   existsSync: vi.fn(),
   createReadStream: vi.fn(),
 }));
 
 vi.mock("node:fs/promises", () => ({
   mkdir: vi.fn(),
+  open: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
   cp: vi.fn(),
@@ -39,6 +41,7 @@ vi.mock("../../src/agents/worktree-path.js", () => ({
 import { createReadStream, existsSync } from "node:fs";
 import {
   mkdir,
+  open,
   readFile,
   writeFile,
   cp,
@@ -422,6 +425,16 @@ describe("parseCodexHooksDocument (via ensureCodexHooksConfig)", () => {
   });
 
   it("removes host credential links for managed authorization while retaining hooks", async () => {
+    const directory = {
+      uid: process.geteuid?.(),
+      mode: 0o700,
+      dev: 1,
+      ino: 2,
+      isDirectory: () => true,
+    };
+    const fakeHandle = { stat: vi.fn().mockResolvedValue(directory), close: vi.fn() };
+    vi.mocked(open).mockResolvedValueOnce(fakeHandle as unknown as FsPromises.FileHandle);
+    mockLstat.mockResolvedValueOnce(directory);
     await ensureCodexHooksConfig("/session/tool", [], { managedAuth: true });
     expect(rm).toHaveBeenCalledWith("/session/tool/codex-home/auth.json", { force: true });
     expect(rm).toHaveBeenCalledWith("/session/tool/codex-home/.credentials.json", { force: true });
