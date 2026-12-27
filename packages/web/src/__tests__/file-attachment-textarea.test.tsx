@@ -81,10 +81,32 @@ describe("FileAttachmentTextarea", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Queue" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Clear text" })).toHaveClass("min-h-11", "min-w-11");
     expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Start voice recording" }));
     expect(voice.toggleRecording).toHaveBeenCalledOnce();
     expect(screen.getByRole("textbox")).toHaveValue("Draft");
+  });
+
+  it.each([
+    { recording: true, label: "Stop voice recording" },
+    { recording: false, label: "Play failed voice recording" },
+  ])("keeps $label in the toolbar flow", ({ recording, label }) => {
+    render(
+      <FileAttachmentTextarea
+        attachments={[]}
+        onAddFiles={vi.fn()}
+        onChange={vi.fn()}
+        onRemoveAttachment={vi.fn()}
+        placeholder="Message"
+        toolbar={<button type="button">Queue</button>}
+        value="Draft"
+        voice={makeVoiceInput({ recording, hasRetainedTake: !recording })}
+      />,
+    );
+    const controls = screen.getByRole("button", { name: label }).parentElement;
+    expect(controls).toHaveClass("flex");
+    expect(controls).not.toHaveClass("absolute", "flex-col");
   });
 
   beforeEach(() => {

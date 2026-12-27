@@ -80,7 +80,7 @@ export function FileAttachmentTextarea({
       {(value.length > 0 || onClear) && !voice?.recording ? (
         <button
           aria-label={effectiveClearLabel}
-          className={`${COMPOSER_TOOL_BUTTON_CLASS} absolute right-2 top-2`}
+          className={`${COMPOSER_TOOL_BUTTON_CLASS} absolute ${toolbar ? "right-1 top-1 min-h-11 min-w-11" : "right-2 top-2"}`}
           onClick={() => {
             if (onClear) onClear();
             else onChange("");
@@ -124,13 +124,19 @@ export function FileAttachmentTextarea({
           {voice ? (
             <VoiceControls
               className={COMPOSER_TOOL_BUTTON_CLASS}
-              groupClassName="absolute bottom-0 right-0 z-10 flex flex-col items-center gap-1.5"
-              recordingActionGroupClassName="absolute bottom-9 right-0 z-10 flex flex-col items-center gap-1.5"
+              groupClassName={
+                toolbar
+                  ? "flex"
+                  : "absolute bottom-0 right-0 z-10 flex flex-col items-center gap-1.5"
+              }
+              recordingActionGroupClassName={
+                toolbar
+                  ? "flex"
+                  : "absolute bottom-9 right-0 z-10 flex flex-col items-center gap-1.5"
+              }
               showRecordingCancel
               slotClassName={
-                toolbar
-                  ? "relative inline-flex size-11 items-end justify-end"
-                  : "relative inline-flex h-8 w-8 items-end justify-end"
+                toolbar ? undefined : "relative inline-flex h-8 w-8 items-end justify-end"
               }
               voice={voice}
             />
