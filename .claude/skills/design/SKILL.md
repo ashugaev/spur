@@ -36,9 +36,9 @@ CLAUDE ARTIFACTS
   VERIFY BEFORE HANDOFF
   - Verify every supplied hash against raw bytes before transformation.
   - Stop on mismatch and request matching source.
-  - Check README omissions, canvas.json, spec.md and actual files.
+  - Inspect actual files. Check README omissions, canvas.json and spec.md when present.
   - Prefer explicit current canvas/spec revisions over superseded boards.
-  - Render requested page. Bind missing page IDs via canvas, spec and rendered content.
+  - Render requested page. Resolve missing page IDs from available metadata and rendered content.
   - Ask on unresolved page or revision. Never substitute stale archives.
   - Record locator, source, revision, hashes, page evidence and uncertainty in design-spec.md.
   - Never infer live revision from export snapshot.
