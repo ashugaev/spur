@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionTodo as TodoView, useSessionTodo } from "@/components/SessionTodo.js";
 import type { SpurTodoProjection } from "@/lib/types.js";
 
-function SessionTodo({ sessionId, phone }: { sessionId: string; phone?: boolean }) {
-  return <TodoView sessionId={sessionId} todo={useSessionTodo(sessionId)} phone={phone} />;
+function SessionTodo({ sessionId }: { sessionId: string }) {
+  return <TodoView sessionId={sessionId} todo={useSessionTodo(sessionId)} />;
 }
 
 const projection: SpurTodoProjection = {
@@ -62,7 +62,7 @@ afterEach(() => {
 });
 
 describe("SessionTodo", () => {
-  it("prioritizes human holds, shows six active items, and pages each phone list by fifty", async () => {
+  function renderPhoneLedger() {
     const items: SpurTodoProjection["items"] = Array.from({ length: 550 }, (_, index) => ({
       ...projection.items[0],
       id: `item-${index}`,
@@ -79,33 +79,40 @@ describe("SessionTodo", () => {
       },
       projection.items[0],
     );
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      Response.json({
-        ...projection,
-        items,
-        counts: { total: 552, held: 2, open: 498, completed: 52, cancelled: 0 },
-      }),
+    const ledger = {
+      ...projection,
+      items,
+      counts: { total: 552, held: 2, open: 498, completed: 52, cancelled: 0 },
+    };
+    render(
+      <TodoView sessionId="api-1" phone todo={{ projection: ledger, resolved: 52, error: null }} />,
     );
-    render(<SessionTodo sessionId="api-1" phone />);
-    const active = within(await screen.findByRole("list", { name: "Spur ToDo items" }));
-    expect(active.getAllByRole("listitem")).toHaveLength(6);
-    expect(active.getAllByRole("listitem")[0]).toHaveTextContent(
-      "Human action: Choose command name",
-    );
-    expect(active.getAllByRole("listitem")[1]).toHaveTextContent("External hold");
-    expect(active.getByText("Need product input")).toBeVisible();
+  }
+
+  it("prioritizes human holds and pages six initial phone items by fifty", () => {
+    renderPhoneLedger();
+    const active = screen.getByRole("list", { name: "Spur ToDo items" });
+    expect(active.children).toHaveLength(6);
+    expect(active.children[0]).toHaveTextContent("Human action: Choose command name");
+    expect(active.children[1]).toHaveTextContent("External hold");
+    expect(within(active).getByText("Need product input")).toBeVisible();
     fireEvent.click(screen.getByText(/50 more · 494 left/));
-    expect(active.getAllByRole("listitem")).toHaveLength(56);
+    expect(active.children).toHaveLength(56);
+  });
+
+  it("pages phone history independently and exposes audit details without a second poll", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    renderPhoneLedger();
     expect(screen.queryByText("Phone task 498")).toBeNull();
     fireEvent.click(screen.getByText(/52 done/));
-    const history = within(screen.getByRole("list", { name: "Resolved Spur ToDo items" }));
-    expect(history.getAllByRole("listitem")).toHaveLength(50);
+    const history = screen.getByRole("list", { name: "Resolved Spur ToDo items" });
+    expect(history.children).toHaveLength(50);
     fireEvent.click(screen.getByText(/2 more/));
-    expect(history.getAllByRole("listitem")).toHaveLength(52);
-    fireEvent.click(history.getByText("Phone task 549"));
-    expect(history.getByText("item-549")).toBeVisible();
+    expect(history.children).toHaveLength(52);
+    fireEvent.click(within(history).getByText("Phone task 549"));
+    expect(within(history).getByText("item-549")).toBeVisible();
     expect(screen.getAllByText("Choose the public command")).toHaveLength(1);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("sends no todo fetch while the tab is hidden and one on visible", async () => {

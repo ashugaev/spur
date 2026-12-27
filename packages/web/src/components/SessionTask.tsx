@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 import { FOCUS_RING_CLASS, HARD_WRAP_TEXT_CLASS, ICON_BUTTON_CLASS } from "@/design/classes";
 import { formatRelativeTime } from "@/lib/format";
 import { extractLinkId, isTrackerLinkLabel } from "@/lib/link-icons";
-import { parseSessionPromptView } from "@/lib/session-prompt";
+import { parseSessionPromptView, type SessionPromptView } from "@/lib/session-prompt";
 import type { DashboardSession } from "@/lib/types";
 import { CopyIcon } from "./icons/CopyIcon";
 import { SessionHeaderIcon } from "./icons/SessionHeaderIcons";
@@ -21,8 +21,6 @@ type TaskProps = PromptProps & {
   todo: ReturnType<typeof useSessionTodo>;
   onOpen?: (button: HTMLButtonElement) => void;
 };
-
-type PromptView = ReturnType<typeof parseSessionPromptView>;
 
 function PromptSection({
   label,
@@ -78,7 +76,7 @@ function PromptSections({
   phone = false,
   attachments,
 }: {
-  view: PromptView;
+  view: SessionPromptView;
   onCopy: PromptProps["onCopy"];
   phone?: boolean;
   attachments?: ReactNode;
@@ -182,7 +180,7 @@ function TaskSummary({
   session: DashboardSession;
   todo: TaskProps["todo"];
   onOpen: NonNullable<TaskProps["onOpen"]>;
-  view: PromptView;
+  view: SessionPromptView;
   stepCount: number;
 }) {
   const { projection, resolved, error } = todo;
@@ -279,11 +277,12 @@ export function SessionTask({ session, todo, onCopy, onOpen }: TaskProps) {
   const attachments = session.artifacts.filter((file) =>
     session.startupAttachmentIds.includes(file.id),
   );
+  const hasRawPrompt = session.prompt.trim().length > 0;
   return (
     <div className="space-y-4 px-4 pb-4 text-meta">
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2">
         <TaskHeading session={session} detail />
-        {session.prompt.trim() ? (
+        {hasRawPrompt ? (
           <button
             className={`${FOCUS_RING_CLASS} min-h-11 text-[var(--color-accent)]`}
             type="button"
@@ -295,7 +294,7 @@ export function SessionTask({ session, todo, onCopy, onOpen }: TaskProps) {
         ) : null}
       </div>
       <div className="divide-y divide-[var(--color-border-subtle)]">
-        {showRaw && session.prompt.trim() ? (
+        {showRaw && hasRawPrompt ? (
           <PromptSection label="Raw prompt" value={session.prompt} onCopy={onCopy} phone />
         ) : null}
         <PromptSections

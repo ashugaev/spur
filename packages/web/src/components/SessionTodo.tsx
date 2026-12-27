@@ -37,14 +37,13 @@ function statusGlyph(item: SpurTodoProjection["items"][number]): { glyph: string
 function TodoItem({
   item,
   overrides,
-  compact = false,
-  phone = false,
+  variant = "full",
 }: {
   item: SpurTodoProjection["items"][number];
   overrides: SpurTodoProjection["finishOverrides"];
-  compact?: boolean;
-  phone?: boolean;
+  variant?: "full" | "compact" | "phone";
 }) {
+  const phone = variant === "phone";
   const [expanded, setExpanded] = useState(false);
   const panelId = `todo-audit-${item.id}`;
   const status = statusGlyph(item);
@@ -68,7 +67,7 @@ function TodoItem({
           {status.glyph}
         </span>
         <span className="min-w-0 flex-1">
-          {!compact || expanded ? (
+          {variant === "full" || expanded ? (
             <span
               className={`block font-mono text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
             >
@@ -80,7 +79,7 @@ function TodoItem({
           >
             {item.text}
           </span>
-          {!compact || held || expanded ? (
+          {variant === "full" || held || expanded ? (
             <span
               className={`block text-[var(--color-text-secondary)] ${phone ? "text-meta" : ""} ${held || expanded ? HARD_WRAP_TEXT_CLASS : "truncate"}`}
             >
@@ -210,7 +209,7 @@ function PhoneTodoList({
         className="divide-y divide-[var(--color-border-subtle)]"
       >
         {items.slice(0, limit).map((item) => (
-          <TodoItem key={item.id} item={item} overrides={overrides} compact phone />
+          <TodoItem key={item.id} item={item} overrides={overrides} variant="phone" />
         ))}
       </ol>
       {remaining > 0 ? (
@@ -347,14 +346,14 @@ export function SessionTodo({
           {visibleItems.length > 0 ? (
             <ol
               aria-label="Spur ToDo items"
-              className="divide-y divide-[var(--color-border-subtle)] border border-[var(--color-border-default)] max-sm:border-0"
+              className="divide-y divide-[var(--color-border-subtle)] border border-[var(--color-border-default)]"
             >
               {visibleItems.map((item) => (
                 <TodoItem
                   key={`${sessionId}:${item.id}`}
                   item={item}
                   overrides={projection.finishOverrides}
-                  compact
+                  variant="compact"
                 />
               ))}
             </ol>
