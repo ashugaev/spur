@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type * as FsPromises from "node:fs/promises";
 import {
   chmod,
   lstat,
@@ -12,6 +13,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import type * as Os from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,8 +27,8 @@ import { setupAgentHooks } from "../../src/agents/index.js";
 
 const { syntheticHome } = vi.hoisted(() => ({ syntheticHome: { path: "" } }));
 vi.mock("node:os", async (importOriginal) => {
-  const os = await importOriginal<typeof import("node:os")>();
-  const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  const os = await importOriginal<typeof Os>();
+  const fs = await vi.importActual<typeof FsPromises>("node:fs/promises");
   const path = await import("node:path");
   syntheticHome.path = await fs.mkdtemp(path.join(os.tmpdir(), "spur-codex-fixture-"));
   return { ...os, homedir: () => syntheticHome.path };
@@ -142,7 +144,7 @@ console.log(JSON.stringify({ mode, args: process.argv.slice(2) }));
     async (failure) => {
       await mkdir(home, { recursive: true });
       await chmod(home, 0o755);
-      const realFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      const realFs = await vi.importActual<typeof FsPromises>("node:fs/promises");
       vi.mocked(open).mockImplementationOnce(async (...args) => {
         const handle = await realFs.open(...args);
         vi.spyOn(handle, "chmod").mockImplementation(async () => {
