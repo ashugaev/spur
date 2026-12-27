@@ -3775,6 +3775,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     sentTotal={answersSent}
                     inline={phone}
                     dialogOpen={askOpen}
+                    onRevealDelivery={() => setPane("chat")}
                     onAnswered={() => void loadSession()}
                     onSent={(total) => {
                       if (

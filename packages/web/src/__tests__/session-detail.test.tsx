@@ -422,6 +422,79 @@ describe("SessionDetail desktop dialog return focus", () => {
     });
   }
 
+  function switchToDesktop() {
+    act(() => {
+      phone = false;
+      for (const listener of phoneListeners) listener({ matches: false } as MediaQueryListEvent);
+    });
+  }
+
+  it.each([
+    ["Artifacts", "pending"],
+    ["Widgets", "unknown"],
+    ["Terminal", "pending"],
+    ["Artifacts", "unsent"],
+    ["Widgets", "accepted"],
+    ["Artifacts", "refused"],
+  ] as const)("restores the correct pane after %s and a %s phone answer", async (pane, outcome) => {
+    const session = sessionFixture({
+      state: "needs_input",
+      request: {
+        kind: "question",
+        id: `resize-${pane}-${outcome}`,
+        askedAt: new Date().toISOString(),
+        questions: [
+          {
+            question: "Where?",
+            options: [{ text: "Here", value: "here" }],
+            images: [],
+            imageBytes: [],
+          },
+        ],
+        current: 0,
+        answers: [],
+      },
+    });
+    let finish!: (response: Response) => void;
+    const reply = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const fetch = vi.mocked(global.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sessions/api-a1") return Response.json(session);
+      if (url === "/api/sessions/api-a1/answer") return reply;
+      return fallback(input, init);
+    });
+    render(<SessionDetail sessionId="api-a1" />);
+    const originalTab = new RegExp(`^${pane}`);
+    fireEvent.click(await screen.findByRole("tab", { name: originalTab }));
+    switchToPhone();
+    const option = screen.getByRole("button", { name: /1 Here/ });
+    if (outcome !== "unsent") fireEvent.click(option);
+    if (outcome !== "pending" && outcome !== "unsent") {
+      const status = outcome === "accepted" ? 200 : outcome === "refused" ? 400 : 503;
+      await act(async () => finish(Response.json({}, { status })));
+    }
+    switchToDesktop();
+    if (outcome === "pending" || outcome === "unknown") {
+      expect(screen.getByRole("tab", { name: "Chat", selected: true })).toBeVisible();
+      expect(option).toBeDisabled();
+      if (outcome === "pending") expect(screen.getByText("Sending answer…")).toBeVisible();
+      else expect(screen.getByText(/Delivery unconfirmed/)).toBeVisible();
+      fireEvent.click(screen.getByRole("tab", { name: originalTab }));
+      if (outcome === "pending") {
+        await act(async () => finish(Response.json({}, { status: 503 })));
+        expect(screen.getByText(/Delivery unconfirmed/)).not.toBeVisible();
+      }
+    }
+    expect(screen.getByRole("tab", { name: originalTab, selected: true })).toBeVisible();
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith("/answer"))).toHaveLength(
+      outcome === "unsent" ? 0 : 1,
+    );
+  });
+
   it("keeps draft and transcript through sheet tabs, restores focus and unlocks on resize or route change", async () => {
     const view = render(<SessionDetail sessionId="api-a1" />);
     await screen.findByRole("button", { name: "Agent actions" });
@@ -450,10 +523,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(input).toHaveValue("unsent draft");
     expect(screen.getByTestId("conversation-scroll")).toBe(transcript);
     fireEvent.click(screen.getByRole("button", { name: "Runtime" }));
-    act(() => {
-      phone = false;
-      for (const listener of phoneListeners) listener({ matches: false } as MediaQueryListEvent);
-    });
+    switchToDesktop();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.documentElement.style.overflow).toBe("");
     expect(screen.getByRole("tab", { name: "Chat" })).toBeVisible();

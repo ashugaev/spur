@@ -6,6 +6,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type Dispatch,
@@ -1196,6 +1197,7 @@ export function requestPrompt(request: SessionRequest): string {
 interface NeedsInputCardProps {
   session: DashboardSession;
   onOpen?: () => void;
+  onRevealDelivery?: () => void;
   inline?: boolean;
   dialogOpen?: boolean;
   onAnswered?: () => void;
@@ -1217,6 +1219,7 @@ export function NeedsInputCard(props: NeedsInputCardProps) {
 function SessionQuestions({
   session,
   onOpen,
+  onRevealDelivery,
   inline,
   dialogOpen,
   onAnswered,
@@ -1234,12 +1237,13 @@ function SessionQuestions({
       return next;
     });
   // Keep the submitting stepper across resize so a late refusal retains its Retry action.
-  const [inlineSubmission, setInlineSubmission] = useState<string>();
+  const [inlineSubmission, setInlineSubmission] = useState<{ id: string; fromPhone: boolean }>();
   const single =
-    !dialogOpen && (inline || (session.request && session.request.id === inlineSubmission))
+    !dialogOpen && (inline || (session.request && session.request.id === inlineSubmission?.id))
       ? requestAnswers.authoritativeRequest(session)
       : undefined;
   const consumed = requestAnswers.consumed(session);
+  const delivery = requestAnswers.unsettled(session);
   // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
   const showInline =
     onAnswered &&
@@ -1247,7 +1251,14 @@ function SessionQuestions({
     single.questions.length === 1 &&
     !single.questions[0].multiSelect &&
     single.questions[0].images.length === 0 &&
-    (!consumed || requestAnswers.unsettled(session) !== undefined);
+    (!consumed || delivery !== undefined);
+  // Reveal delivery once on widening. Subsequent desktop tab choices belong to the user.
+  const wasInline = useRef(inline);
+  useLayoutEffect(() => {
+    const widened = wasInline.current && !inline;
+    wasInline.current = inline;
+    if (widened && showInline && inlineSubmission?.fromPhone && delivery) onRevealDelivery?.();
+  }, [inline, showInline, inlineSubmission, delivery, onRevealDelivery]);
   return (
     <>
       {Array.from(drafts, ([id, text]) =>
@@ -1277,7 +1288,7 @@ function SessionQuestions({
             inlineDraft={{
               text: drafts.get(single.id) ?? "",
               setText: (value) => updateDraft(single.id, value),
-              onSubmit: () => setInlineSubmission(single.id),
+              onSubmit: () => setInlineSubmission({ id: single.id, fromPhone: Boolean(inline) }),
             }}
             key={single.id}
             request={single}

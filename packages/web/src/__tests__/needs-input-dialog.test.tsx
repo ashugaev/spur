@@ -236,11 +236,13 @@ describe("inline phone questions", () => {
     const { bodies } = mockAnswers([0]);
     const session = makeSession(single);
     const onAnswered = vi.fn();
+    const onRevealDelivery = vi.fn();
     const card = (current: DashboardSession, inline: boolean, dialogOpen = false) => (
       <>
         <NeedsInputCard
           inline={inline}
           dialogOpen={dialogOpen}
+          onRevealDelivery={onRevealDelivery}
           session={current}
           onAnswered={onAnswered}
           onOpen={vi.fn()}
@@ -257,6 +259,7 @@ describe("inline phone questions", () => {
     await screen.findByText(/Delivery unconfirmed/);
     const projected = requestAnswers.project(session);
     rerender(card(projected, false));
+    expect(onRevealDelivery).toHaveBeenCalledOnce();
     expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed");
     expect(screen.getByRole("textbox")).toHaveValue("keep this draft");
     expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
@@ -266,7 +269,10 @@ describe("inline phone questions", () => {
     expect(screen.getByRole("textbox")).toHaveValue("keep this draft");
     expect(screen.getByRole("textbox")).toBeDisabled();
     expect(screen.getByRole("alert")).toHaveTextContent("Delivery unconfirmed");
-    rerender(card(makeSession({ ...single, id: "replacement" }), true));
+    const replacement = makeSession({ ...single, id: "replacement" });
+    rerender(card(replacement, false));
+    expect(onRevealDelivery).toHaveBeenCalledOnce();
+    rerender(card(replacement, true));
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("textbox")).toBeEnabled();
     expect(screen.getByRole("textbox")).toHaveValue("");
