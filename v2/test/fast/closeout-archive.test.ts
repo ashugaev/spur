@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -243,6 +243,17 @@ describe("closeout archive", () => {
       include: ["work:**/!(node_modules|{node_modules,vendor})/*.md", "artifacts:**"],
     });
     expect(paths(negated)).toEqual(["artifacts/report.md"]);
+
+    const pkg = join(work, "vendor", "node_modules", "pkg.md");
+    mkdirSync(pkg);
+    renameSync(join(work, "store", "node_modules"), join(pkg, "node_modules"));
+    for (const glob of ["*/node_modules/*.md", "vendor/node_modules/*.md", "*/node_modules/*"]) {
+      const shallow = write({ include: [`work:${glob}`, "artifacts:**"] });
+      expect.soft(paths(shallow), glob).toEqual([
+        "artifacts/report.md",
+        "work/vendor/node_modules/selected.md",
+      ]);
+    }
   });
 
   it("spends bytes on reports before implicitly selected dependencies", () => {
@@ -272,16 +283,31 @@ describe("closeout archive", () => {
     expect(paths(manifest)).toEqual(["work/store/node_modules/dep.js"]);
   });
 
-  it.each(["*/node_modules/**", "{vendor/node_modules,store/**}/**"])(
+  it.each([
+    "*/node_modules/**",
+    "{vendor/node_modules,store/**}/**",
+    "!(store)/node_modules/**",
+    "**/node_modules/**/*.js",
+    "*/n*/pkg/node_modules/**",
+    "*/*/pkg/node_modules/**",
+    "**/vendor/*/pkg/node_modules/**",
+  ])(
     "preserves priority throughout the dependency subtree selected by %s",
     (glob) => {
       put(join(work, "vendor", "node_modules", "pkg", "node_modules", "dep.js"), "d");
       put(join(artifacts, "report.md"), "a");
-      put(join(work, "store", "pkg", "node_modules", "other.js"), "s");
+      put(join(work, "store", "pkg", "node_modules", "other.txt"), "s");
       const manifest = write({ include: [`work:${glob}`, "artifacts:**"], maxBytes: 1 });
       expect(paths(manifest)).toEqual(["work/vendor/node_modules/pkg/node_modules/dep.js"]);
     },
   );
+
+  it("treats a leading hash in a dependency selection as a literal", () => {
+    put(join(work, "#vendor", "node_modules", "pkg", "dep.js"), "d");
+    put(join(artifacts, "report.md"), "a");
+    const include = ["work:#vendor/node_modules/**", "artifacts:**"];
+    expect(paths(write({ include, maxBytes: 1 }))).toEqual(["work/#vendor/node_modules/pkg/dep.js"]);
+  });
 
   it("defers wildcard matches alongside similarly named alternatives", () => {
     put(join(work, "store", "node_modules", "dep.js"), "d");
@@ -291,6 +317,20 @@ describe("closeout archive", () => {
       expect(paths(write({ include, maxBytes: 1 }))).toEqual(["artifacts/report.md"]);
     }
   });
+
+  it.each(["dep.js", "pkg/node_modules/dep.js"])(
+    "defers dependencies reached only by a broad alternative: %s",
+    (path) => {
+      put(join(work, "vendor", "node_modules", path), "d");
+      put(join(artifacts, "report.md"), "a");
+      const include = ["work:{*/node_modules/*.md,**/*.js}", "artifacts:**"];
+      expect(paths(write({ include, maxBytes: 1 }))).toEqual(["artifacts/report.md"]);
+      expect(paths(write({ include }))).toEqual([
+        "artifacts/report.md",
+        `work/vendor/node_modules/${path}`,
+      ]);
+    },
+  );
 
   it("removes stale temp dirs and keeps one version per write", async () => {
     const closeoutDir = join(sessionDir, "closeout");

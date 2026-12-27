@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, matchesGlob, relative, sep } from "node:path";
-import { expand } from "brace-expansion";
+import { braceExpand, Minimatch } from "minimatch";
 import { AGENT_HISTORY_ARTIFACT_PREFIX } from "./agent-history-delta.js";
 import type {
   CloseoutManifest,
@@ -105,6 +105,7 @@ interface Pattern {
   root: CloseoutRoot;
   glob: string;
   base: string[];
+  deferred?: true;
 }
 
 function parsePattern(pattern: string): Pattern {
@@ -123,20 +124,35 @@ function literalBase(glob: string): string[] {
   return base;
 }
 
-// Match the path up to the named directory, keeping each alternative's ancestors
-// and extglob exclusions together. A wildcard in another arm grants no priority.
-function dependencyPrefixes(glob: string): string[] {
+// Require the same alternative to name the dependency tree and select its contents.
+type DependencySelection = (tree: string, path: string, directory: boolean) => boolean;
+
+function dependencySelections(glob: string): DependencySelection[] {
   if (!glob.includes(DEPENDENCY_DIR)) return [];
-  const prefixes = new Set<string>();
-  for (const alternative of expand(glob)) {
+  const selections: DependencySelection[] = [];
+  for (const alternative of braceExpand(glob)) {
     const parts = alternative.split("/");
-    for (const [index, part] of parts.entries()) {
-      if (part.split(/[()|]/).includes(DEPENDENCY_DIR) && matchesGlob(DEPENDENCY_DIR, part)) {
-        prefixes.add(parts.slice(0, index + 1).join("/"));
-      }
+    // A terminal file wildcard cannot grant priority to a directory of the same name.
+    const dirs = parts.at(-1) === "**" ? parts : parts.slice(0, -1);
+    // A single directory wildcard can lead to an explicitly named nested dependency.
+    // A globstar alone would send every unrelated dependency tree through the first pass.
+    const prefixes: string[] = [];
+    let named = 0;
+    for (const [index, part] of dirs.entries()) {
+      if (part === "**" || !matchesGlob(DEPENDENCY_DIR, part)) continue;
+      prefixes.push(dirs.slice(0, index + 1).join("/"));
+      if (part.split(/[()|]/).includes(DEPENDENCY_DIR)) named = prefixes.length;
     }
+    if (!named) continue;
+    prefixes.length = named;
+    const directories = new Minimatch(dirs.join("/"), { nonegate: true, nocomment: true });
+    selections.push(
+      (tree, path, directory) =>
+        prefixes.some((prefix) => matchesGlob(tree, prefix)) &&
+        (directory ? directories.match(path, true) : matchesGlob(path, alternative)),
+    );
   }
-  return [...prefixes];
+  return selections;
 }
 
 function byPath(a: Candidate, b: Candidate): number {
@@ -214,14 +230,14 @@ class WalkBudgetError extends Error {
 
 function collectCandidates(
   sessionId: string,
-  { root, glob, base }: Pattern,
+  { root, glob, base, deferred }: Pattern,
   rootDir: string,
   pending: Pattern[],
   budget: { left: number },
   unreadable: CloseoutManifest["skipped"],
 ): Candidate[] {
   const found: Candidate[] = [];
-  const explicit = base.includes(DEPENDENCY_DIR) ? [] : dependencyPrefixes(glob);
+  const explicit = deferred ? [] : dependencySelections(glob);
   const consider = (relPath: string): void => {
     if (!matchesGlob(relPath, glob)) return;
     const candidate = { root, path: relPath, glob };
@@ -264,18 +280,21 @@ function collectCandidates(
       }
       const segments = [...dirSegments, entry.name];
       const kind = entryKind(entry, join(rootDir, ...segments));
+      if (kind === "directory" && entry.name.startsWith(".")) continue;
+      const dependency = (kind === "directory" ? segments : dirSegments).indexOf(DEPENDENCY_DIR);
+      if (!deferred && dependency !== -1 && (kind === "directory" || kind === "file")) {
+        const tree = segments.slice(0, dependency + 1).join("/");
+        const path = segments.join("/");
+        if (!explicit.some((selected) => selected(tree, path, kind === "directory"))) {
+          if (kind === "directory" || matchesGlob(path, glob)) {
+            pending.push({ root, glob, base: segments, deferred: true });
+          }
+          continue;
+        }
+      }
       if (kind === "file") {
         consider(segments.join("/"));
       } else if (kind === "directory") {
-        if (entry.name.startsWith(".")) continue;
-        // Defer only the outermost dependency tree. Nested directories inherit its priority.
-        if (entry.name === DEPENDENCY_DIR && !dirSegments.includes(DEPENDENCY_DIR)) {
-          const path = segments.join("/");
-          if (!explicit.some((prefix) => matchesGlob(path, prefix))) {
-            pending.push({ root, glob, base: segments });
-            continue;
-          }
-        }
         stack.push(segments);
       } else if (kind === "unknown") {
         unreadable.push({ root, path: segments.join("/"), bytes: 0, reason: "unreadable" });
