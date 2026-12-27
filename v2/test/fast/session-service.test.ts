@@ -41052,6 +41052,7 @@ describe("SessionService", () => {
   // this pins the session-service plumbing only; the runtime-tmux AC10 test
   // pins the second-fork fix.
   const PS_TIMED_OUT = { alive: false, matchedByName: false, unresponsive: true };
+  const PS_ABORT_DIAGNOSTIC = "ps failed: The operation was aborted";
 
   it("AC4: a timeout-killed ps fork with healthy tmux legs reads probeUnresponsive:true", async () => {
     probeTmuxProcessMatchMock.mockReset().mockResolvedValue(PS_TIMED_OUT);
@@ -41097,35 +41098,319 @@ describe("SessionService", () => {
     expect(probeTmuxProcessMatchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("AC7: a ps timeout kill preserves a running record and persists probe_unresponsive", async () => {
+  it("AC7: a ps deadline abort preserves the last state without publishing a transition", async () => {
     const sessions = createSessionStore();
     sessions.set("api-1", runningSession({ id: "api-1" }));
-    readAgentHookStateMock.mockReturnValue({
-      state: "waiting",
-      updatedAt: "2026-03-18T10:04:59.000Z",
-    });
+    mockClaudeJsonlState("waiting");
     const { SessionService } = await loadSessionServiceModule();
     const service = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
 
-    await service.get("api-1");
+    try {
+      const first = await service.get("api-1");
+      expect(first.state).toBe("waiting");
+      const before = structuredClone(sessions.get("api-1"));
+      const publish = vi.spyOn(
+        service as unknown as { updateStateHistory(): Promise<SessionStateTransition[]> },
+        "updateStateHistory",
+      );
+      probeTmuxProcessMatchMock.mockReset().mockResolvedValue({
+        ...PS_TIMED_OUT,
+        diagnostic: PS_ABORT_DIAGNOSTIC,
+      });
+      writeSessionMock.mockClear();
+      const second = await service.get("api-1");
+      expect(second).toMatchObject({ status: "running", state: first.state, runtimeAlive: true });
+      expect(second.error).toBeUndefined();
+      expect(second.stateHistory).toEqual(first.stateHistory);
+      expect(sessions.get("api-1")).toEqual(before);
+      expect(writeSessionMock).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+      expect(removeWorktreeMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
 
-    probeTmuxProcessMatchMock.mockReset().mockResolvedValue(PS_TIMED_OUT);
-    logSpurEventMock.mockClear();
-    const second = await service.get("api-1");
-
-    expect(second.status).toBe("running");
-    expect(sessions.get("api-1")?.error).toContain("runtime state unknown");
-    expect(killTmuxSessionMock).not.toHaveBeenCalled();
-    expect(removeWorktreeMock).not.toHaveBeenCalled();
-    expect(logSpurEventUncollapsedMock).toHaveBeenCalledWith(
-      TEST_DATA_DIR,
-      expect.objectContaining({
-        event: "session.runtime.probe_unresponsive",
-        level: "error",
-        sessionId: "api-1",
+  it("clears the rate limit without journaling a live ps deadline or scheduling delivery", async () => {
+    const sessions = createSessionStore(
+      runningSession({
+        rateLimitedAt: "2026-03-18T10:00:00.000Z",
+        queuedMessages: { messages: ["continue queued work"], awaitingPrompt: false },
       }),
     );
-    service.dispose();
+    mockClaudeSessionStatus("waiting", "idle");
+    mockClaudeJsonlState("waiting");
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    const service = await createDisposedSessionService();
+    const publish = vi.spyOn(
+      service as unknown as { updateStateHistory(): Promise<SessionStateTransition[]> },
+      "updateStateHistory",
+    );
+
+    try {
+      expect(await service.clearRateLimit("api-1", true, "cli")).toMatchObject({
+        state: "working",
+        deliveryScheduled: false,
+      });
+      expect(sessions.get("api-1")?.rateLimitedAt).toBeUndefined();
+      expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["continue queued work"]);
+      expect((await service.get("api-1")).state).toBe("working");
+      expect(publish).not.toHaveBeenCalled();
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: true,
+        matchedByName: true,
+        unresponsive: false,
+      });
+      expect((await service.get("api-1")).state).toBe("waiting");
+      await waitForRealTime(() => expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1));
+      await waitForRealTime(() =>
+        expect(sessions.get("api-1")?.queuedMessages?.messages ?? []).toEqual([]),
+      );
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps delivery gated when rate-limit clear encounters a ps deadline and a provider error", async () => {
+    const record = runningSession({
+      rateLimitedAt: "2026-03-18T10:00:00.000Z",
+      serverErrorAt: "2026-03-18T10:03:00.000Z",
+      queuedMessages: { messages: ["keep queued"], awaitingPrompt: false },
+    });
+    const sessions = createSessionStore(record);
+    mockClaudeJsonlState("waiting");
+    const service = await createDisposedSessionService();
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    try {
+      expect(await service.clearRateLimit(record.id, true, "cli")).toMatchObject({
+        state: "error",
+        deliveryScheduled: false,
+      });
+      expect(sessions.get(record.id)?.rateLimitedAt).toBeUndefined();
+      expect(sessions.get(record.id)).toMatchObject({
+        serverErrorAt: record.serverErrorAt,
+        queuedMessages: record.queuedMessages,
+      });
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("keeps PR discovery eligible during a live ps deadline without emitting attention", async () => {
+    const session = runningSession({ worktree: false });
+    createSessionStore(session);
+    mockClaudeJsonlState("waiting");
+    const service = await createDisposedSessionService();
+    const internals = service as unknown as SessionServiceInternals & {
+      checkPrForSession(session: SessionRecord, state: SessionState): Promise<void>;
+      notifyAttention(
+        view: SessionView,
+        state: "error" | "needs_input" | "rate_limited",
+      ): Promise<void>;
+    };
+    const discovery = vi.spyOn(internals, "checkPrForSession").mockResolvedValue();
+    const notify = vi.spyOn(internals, "notifyAttention").mockResolvedValue();
+
+    expect((await service.get(session.id)).state).toBe("waiting");
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    await internals.pollAttentionStates(false);
+
+    expect(discovery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: session.id }),
+      "waiting",
+    );
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("keeps a plain ps abort with identical text visible as a diagnostic", async () => {
+    const sessions = createSessionStore(runningSession({ id: "api-1" }));
+    const service = await createDisposedSessionService();
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      unresponsive: false,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    try {
+      expect(await service.get("api-1")).toMatchObject({ state: "error", status: "running" });
+      expect(sessions.get("api-1")).toMatchObject({
+        error: `Session status detection failed: ${PS_ABORT_DIAGNOSTIC}`,
+        errorSource: "runtime_probe",
+      });
+      expect(killTmuxSessionMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each(["question", "completed", "consent"] as const)(
+    "fences cold ps deadline task projection against the current %s",
+    async (kind) => {
+      const { SessionTransitions } = await import("../../src/session-transitions.js");
+      const { proposeConsent } = await import("../../src/review-interface-consent.js");
+      const base = runningSession({ agentLaunchId: "launch-a", taskStatusRevision: 3 });
+      const state = kind === "completed" ? "completed" : "needs_input";
+      const consent = {
+        ...proposeConsent(
+          {
+            session: base.id,
+            projectId: base.project,
+            branch: base.branch,
+            baseBranch: "main",
+            repository: "owner/repo",
+            manifest: { version: 1, repository: "owner/repo", baseBranch: "main", surfaces: [] },
+          },
+          null,
+        ),
+        manifestArtifact: "fixture.json",
+        summary: "Fixture consent",
+      };
+      if (kind === "consent") readInterfaceConsentMock.mockReturnValue(consent);
+      const record: SessionRecord = {
+        ...base,
+        taskStatus: {
+          state,
+          revision: 3,
+          agentLaunchId: "launch-a",
+          updatedAt: base.updatedAt,
+          ...(kind === "question"
+            ? {
+                request: {
+                  id: "current-question",
+                  askedAt: base.updatedAt,
+                  questions: [{ question: "Which target?", options: [], images: [] }],
+                  answers: [],
+                },
+              }
+            : {}),
+          ...(kind === "consent" ? { consentChallenge: consent.challenge } : {}),
+        },
+      };
+      const journal = new SessionTransitions(TEST_DATA_DIR);
+      journal.observeStatus(record, []);
+      journal.observeState(record, state, []);
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        ...PS_TIMED_OUT,
+        diagnostic: PS_ABORT_DIAGNOSTIC,
+      });
+      const views = () =>
+        Promise.all([
+          service.get(record.id),
+          sessionServiceInternals(service).enrichDashboard(record),
+        ]);
+      try {
+        for (const view of await views()) {
+          expect(view).toMatchObject({ state, stateSource: "task_status" });
+          if (kind === "question")
+            expect(view).toMatchObject({ request: { kind, id: "current-question" } });
+          if (kind === "consent")
+            expect(view).toMatchObject({ request: { kind, id: consent.challenge } });
+        }
+        if (kind === "consent") {
+          readInterfaceConsentMock.mockReturnValue({ ...consent, decision: "rejected" });
+        } else {
+          sessions.set(record.id, { ...record, taskStatusRevision: 4 });
+        }
+        const current = sessions.get(record.id) ?? record;
+        for (const view of [
+          await service.get(record.id),
+          await sessionServiceInternals(service).enrichDashboard(current),
+        ]) {
+          expect(view).toMatchObject({ state: "working" });
+          expect(view).not.toHaveProperty("request");
+        }
+        expect(new SessionTransitions(TEST_DATA_DIR).observedState(record.id)).toBe(state);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
+
+  it("does not reuse a prior launch state after a ps deadline on the replacement", async () => {
+    const record = runningSession({ agentLaunchId: "launch-a" });
+    const sessions = createSessionStore(record);
+    const service = await createDisposedSessionService();
+    mockClaudeJsonlState("waiting");
+    try {
+      expect((await service.get(record.id)).state).toBe("waiting");
+      const replacement = { ...record, agentLaunchId: "launch-b" };
+      sessions.set(record.id, replacement);
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        ...PS_TIMED_OUT,
+        diagnostic: PS_ABORT_DIAGNOSTIC,
+      });
+      expect(await service.get(record.id)).toMatchObject({ state: "working", status: "running" });
+      expect(await sessionServiceInternals(service).enrichDashboard(replacement)).toMatchObject({
+        state: "working",
+      });
+      expect(sessions.get(record.id)).toEqual(replacement);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("preserves a provider marker during a ps deadline", async () => {
+    const record = runningSession({ serverErrorAt: "2026-03-18T10:03:00.000Z" });
+    const sessions = createSessionStore(record);
+    const service = await createDisposedSessionService();
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    try {
+      expect(await service.get(record.id)).toMatchObject({ state: "error", status: "running" });
+      expect(sessions.get(record.id)).toEqual(record);
+      expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("rechecks a filtered summary after a ps deadline dashboard observation", async () => {
+    const { parseSessionSummaryQuery } = await import("../../src/session-summary.js");
+    const record = runningSession();
+    createSessionStore(record);
+    const service = await createDisposedSessionService();
+    probeTmuxProcessMatchMock.mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
+    try {
+      await sessionServiceInternals(service).runDashboardCacheTick();
+      expect(await service.list({ view: "dashboard" })).toContainEqual(
+        expect.objectContaining({ id: record.id, state: "working" }),
+      );
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        alive: true,
+        matchedByName: true,
+        unresponsive: false,
+      });
+      mockClaudeJsonlState("waiting");
+      const summary = await service.listSummary(
+        parseSessionSummaryQuery(new URLSearchParams({ scope: "all", state: "waiting" })),
+        [],
+        new AbortController().signal,
+      );
+      expect(summary.sessions).toContainEqual(
+        expect.objectContaining({ id: record.id, state: "waiting" }),
+      );
+    } finally {
+      service.dispose();
+    }
   });
 
   describe("probe_unresponsive log dedupe", () => {
@@ -41293,7 +41578,10 @@ describe("SessionService", () => {
       ...runningSession({ id: "api-1" }),
       queuedMessages: { messages: ["first queued"], awaitingPrompt: false },
     });
-    probeTmuxProcessMatchMock.mockReset().mockResolvedValue(PS_TIMED_OUT);
+    probeTmuxProcessMatchMock.mockReset().mockResolvedValue({
+      ...PS_TIMED_OUT,
+      diagnostic: PS_ABORT_DIAGNOSTIC,
+    });
 
     const delivered = await sessionServiceInternals(service).tryDeliverQueuedMessage("api-1");
 
@@ -41302,15 +41590,81 @@ describe("SessionService", () => {
     expect(killTmuxSessionMock).not.toHaveBeenCalled();
     expect(createTmuxSessionMock).not.toHaveBeenCalled();
     expect(sessions.get("api-1")?.queuedMessages?.messages).toEqual(["first queued"]);
+    expect(sessions.get("api-1")?.error).toBeUndefined();
     expect(logSpurEventMock).toHaveBeenCalledWith(
       TEST_DATA_DIR,
       expect.objectContaining({
         event: "session.message.delivery_failed",
         sessionId: "api-1",
-        message: expect.stringContaining("runtime probe (tmux or ps) timed out"),
+        message: expect.stringContaining(PS_ABORT_DIAGNOSTIC),
       }),
     );
   });
+
+  it.each([false, true])(
+    "rearms a verified live ps deadline only after the same restore settles, replacement=%s",
+    async (replacement) => {
+      const record = runningSession({
+        agent: "claude",
+        agentLaunchId: "retained-launch",
+        queuedMessages: { messages: ["queued after restore"], awaitingPrompt: true },
+      });
+      const sessions = createSessionStore(record);
+      const service = await createDisposedSessionService();
+      const internals = sessionServiceInternals(service);
+      const lifecycle = (service as unknown as { lifecycle: SessionLifecycleRegister }).lifecycle;
+      const restore = lifecycle.begin("restore", [record.id]);
+      const rearm = vi
+        .spyOn(
+          service as unknown as { scheduleDeliveryRunner(id: string): void },
+          "scheduleDeliveryRunner",
+        )
+        .mockImplementation(() => {});
+      probeTmuxProcessMatchMock.mockResolvedValue({
+        ...PS_TIMED_OUT,
+        diagnostic: PS_ABORT_DIAGNOSTIC,
+      });
+      try {
+        const error = await internals
+          .sendAgentMessage({ ...record, agent: "claude" }, "not typed")
+          .catch((caught: unknown) => caught);
+        expect(error).toMatchObject({
+          name: "TmuxProbeUnknownError",
+          message: PS_ABORT_DIAGNOSTIC,
+        });
+        await internals.retainLaunchedError(record, error);
+        expect(rearm).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.error).toBeUndefined();
+        lifecycle.settle(
+          restore,
+          false,
+          () => "failed",
+          () => true,
+        );
+        if (replacement) {
+          const next = lifecycle.begin("restore", [record.id]);
+          lifecycle.settle(
+            next,
+            true,
+            () => "succeeded",
+            () => true,
+          );
+        }
+        probeTmuxProcessMatchMock.mockResolvedValue({
+          alive: true,
+          matchedByName: true,
+          unresponsive: false,
+        });
+        mockClaudeJsonlState("waiting");
+        await service.get(record.id);
+        expect(rearm).toHaveBeenCalledTimes(replacement ? 0 : 1);
+        expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
+        expect(sessions.get(record.id)?.queuedMessages?.messages).toEqual(["queued after restore"]);
+      } finally {
+        service.dispose();
+      }
+    },
+  );
 
   it("runs a bound service and persists its optional port", async () => {
     const workspacePath = resolve(".");
@@ -42360,13 +42714,16 @@ describe("SessionService", () => {
   });
 
   it.each(
-    (["direct", "queued", "flush"] as const).flatMap((origin) =>
-      (["late-ack", "no-ack", "new-launch", "completed", "lifecycle"] as const).map((ack) => ({
+    (["direct", "queued", "flush"] as const).flatMap((origin) => [
+      ...(["late-ack", "no-ack", "new-launch", "completed", "lifecycle"] as const).map((ack) => ({
         origin,
         ack,
+        kind: "malformed",
       })),
-    ),
-  )("retains $origin post-paste baseline: $ack", async ({ origin, ack }) => {
+      ...(["late-ack", "no-ack"] as const).map((ack) => ({ origin, ack, kind: "deadline" })),
+    ]),
+  )("retains $origin post-paste baseline: $ack/$kind", async ({ origin, ack, kind }) => {
+    const psDeadline = kind === "deadline";
     const sessions = createSessionStore();
     const service = await createDisposedSessionService();
     const text = `post-paste ${origin} ${ack}`;
@@ -42379,7 +42736,7 @@ describe("SessionService", () => {
     });
     sessions.set(record.id, record);
     mockClaudeJsonlState("waiting");
-    const file = join(TEST_ARTIFACTS_ROOT, `late-probe-${origin}-${ack}.jsonl`);
+    const file = join(TEST_ARTIFACTS_ROOT, `late-probe-${origin}-${ack}-${kind}.jsonl`);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(
       file,
@@ -42435,8 +42792,10 @@ describe("SessionService", () => {
           return {
             alive: false,
             matchedByName: false,
-            unresponsive: false,
-            diagnostic: "ps failed: malformed process table output after paste",
+            unresponsive: psDeadline,
+            diagnostic: psDeadline
+              ? PS_ABORT_DIAGNOSTIC
+              : "ps failed: malformed process table output after paste",
           };
         }
         return { alive: true, matchedByName: true, unresponsive: false };
@@ -42483,6 +42842,7 @@ describe("SessionService", () => {
       }
       releaseProbe();
       await attempt;
+      if (psDeadline) expect(sessions.get(record.id)?.error).toBeUndefined();
       if (ack === "late-ack") {
         appendFileSync(
           file,
@@ -43147,10 +43507,9 @@ describe("SessionService", () => {
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         expect(sessions.get(record.id)).toMatchObject({
           status: "running",
-          error: `Session status detection failed: ${diagnostic}`,
-          errorSource: "runtime_probe",
           queuedMessages: { messages: ["queued after recovery"], awaitingPrompt: true },
         });
+        expect(sessions.get(record.id)?.error).toBeUndefined();
         probeTmuxProcessMatchMock.mockResolvedValue({
           alive: false,
           matchedByName: false,
@@ -43158,7 +43517,7 @@ describe("SessionService", () => {
           diagnostic,
         });
         readCodexRolloutStateMock.mockResolvedValue({ rollout: null, rateLimit: null });
-        expect((await service.get(record.id)).state).toBe("error");
+        expect((await service.get(record.id)).state).not.toBe("error");
         await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
         expect(sendMessageToTmuxMock).not.toHaveBeenCalled();
         expect(createTmuxSessionMock).toHaveBeenCalledTimes(launches);
@@ -43172,6 +43531,7 @@ describe("SessionService", () => {
         });
         mockAgentWaitingState("codex");
         expect((await service.get(record.id)).state).toBe("waiting");
+        await sessionServiceInternals(service).tryDeliverQueuedMessage(record.id);
         await vi.waitFor(() => {
           expect(sendMessageToTmuxMock).toHaveBeenCalledTimes(1);
           expect(sessions.get(record.id)?.queuedMessages?.messages ?? []).toEqual([]);
