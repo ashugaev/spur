@@ -134,7 +134,7 @@ function literalBase(glob: string): string[] {
 }
 
 interface DependencySelection {
-  prefixes: string[];
+  prefix: string;
   directories: Minimatch;
   files: string;
 }
@@ -146,17 +146,15 @@ function dependencySelections(glob: string): DependencySelection[] {
     const parts = alternative.split("/");
     // A terminal file wildcard cannot grant priority to a directory of the same name.
     const dirs = parts.at(-1) === "**" ? parts : parts.slice(0, -1);
-    const prefixes: string[] = [];
     for (const [index, part] of dirs.entries()) {
-      // A single segment can select an ancestor directly. A globstar alone is speculative.
-      if (part === "**" || !matchesGlob(DEPENDENCY_DIR, part)) continue;
-      prefixes.push(parts.slice(0, index + 1).join("/"));
-      if (!part.split(/[()|]/).includes(DEPENDENCY_DIR)) continue;
+      if (!part.split(/[()|]/).includes(DEPENDENCY_DIR) || !matchesGlob(DEPENDENCY_DIR, part)) {
+        continue;
+      }
       // Force this occurrence so a sibling extglob alternative cannot grant priority.
       const named = parts.slice();
       named[index] = DEPENDENCY_DIR;
       selections.push({
-        prefixes: prefixes.slice(),
+        prefix: named.slice(0, index + 1).join("/"),
         directories: new Minimatch(named.slice(0, dirs.length).join("/"), {
           nonegate: true,
           nocomment: true,
@@ -236,9 +234,10 @@ function nestedRoot(
   return path;
 }
 
+type WalkPhase = "direct" | "possible" | "implicit";
+
 interface ArchiveWalk {
   sessionId: string;
-  direct: Pattern[];
   possible: Pattern[];
   implicit: Pattern[];
   left: number;
@@ -246,12 +245,49 @@ interface ArchiveWalk {
   found: Candidate[];
 }
 
-function collectCandidates(
+function walkIncludes(
+  patterns: Pattern[],
+  roots: Record<CloseoutRoot, string | null>,
+  walk: ArchiveWalk,
+): void {
+  function* scan(queue: Pattern[], phase: WalkPhase): Generator<void> {
+    for (const pattern of queue) {
+      const rootDir = roots[pattern.root];
+      if (rootDir !== null) yield* collectCandidates(pattern, rootDir, walk, phase);
+      if (walk.left < 0) return;
+    }
+  }
+
+  // Give direct includes and possible ancestors turns under one entry limit. Two possible
+  // walks let a small match pass a large dead end while bounding retained readdir arrays.
+  const possible = new Set<Generator<void>>();
+  let next = 0;
+  const direct = scan(patterns, "direct");
+  let done = false;
+  while (!done || possible.size || next < walk.possible.length) {
+    if (!done) done = direct.next().done === true;
+    if (walk.left < 0) return;
+    while (possible.size < 2 && next < walk.possible.length) {
+      possible.add(scan([walk.possible[next++]], "possible"));
+    }
+    for (const search of possible) {
+      if (search.next().done) possible.delete(search);
+      if (walk.left < 0) return;
+    }
+  }
+
+  const implicit = scan(walk.implicit, "implicit");
+  while (!implicit.next().done) {
+    if (walk.left < 0) return;
+  }
+}
+
+function* collectCandidates(
   pattern: Pattern,
   rootDir: string,
   walk: ArchiveWalk,
-  phase: "direct" | "possible" | "implicit",
-): void {
+  phase: WalkPhase,
+): Generator<void> {
   const { root, glob, base, explicit, index } = pattern;
   const consider = (segments: string[]): void => {
     const path = segments.join("/");
@@ -293,6 +329,8 @@ function collectCandidates(
       continue;
     }
     for (const entry of entries) {
+      // Pause before charging so every resumed entry, including a skipped one, costs one turn.
+      yield;
       walk.left -= 1;
       if (walk.left < 0) return;
       const segments = [...dirSegments, entry.name];
@@ -309,13 +347,10 @@ function collectCandidates(
             walk.implicit.push({ ...pattern, base: segments });
             continue;
           }
-          // Search globstar-only ancestors before broad-only walks.
+          // A wildcard ancestor may lead to a named tree, or have no matching child at all.
           if (phase === "direct") {
             const tree = segments.slice(0, dependency + 1).join("/");
-            const direct = reachable.some(({ prefixes }) =>
-              prefixes.some((prefix) => matchesGlob(tree, prefix)),
-            );
-            if (!direct) {
+            if (!reachable.some(({ prefix }) => matchesGlob(tree, prefix))) {
               walk.possible.push({ ...pattern, base: segments });
               continue;
             }
@@ -487,24 +522,14 @@ function buildArchive(
 
   const walk: ArchiveWalk = {
     sessionId: input.sessionId,
-    direct: patterns,
     possible: [],
     implicit: [],
     left: CLOSEOUT_WALK_MAX_ENTRIES,
     unreadable: manifest.skipped,
     found: [],
   };
-  passes: for (const phase of ["direct", "possible", "implicit"] as const) {
-    for (const pattern of walk[phase]) {
-      const rootDir = roots[pattern.root];
-      if (rootDir === null) continue;
-      collectCandidates(pattern, rootDir, walk, phase);
-      if (walk.left < 0) {
-        problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
-        break passes;
-      }
-    }
-  }
+  walkIncludes(patterns, roots, walk);
+  if (walk.left < 0) problems.push(`Walk stopped after ${CLOSEOUT_WALK_MAX_ENTRIES} entries`);
 
   // Deduplicate after sorting so the highest-priority selection owns each file.
   const seen = new Set<string>();

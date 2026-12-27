@@ -250,11 +250,13 @@ describe("closeout archive", () => {
       include: ["work:**/!(node_modules|{node_modules,vendor})/*.md", "artifacts:**"],
     });
     expect(paths(negated)).toEqual(["artifacts/report.md"]);
-    const speculative = write({
-      include: ["work:store/**/pkg/node_modules/**", "artifacts:**"],
-    });
-    expect(speculative.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
-    expect(paths(speculative)).toEqual(["artifacts/report.md"]);
+    for (const prefix of ["store/n*", "*/n*", "store/**", "**/n*", "store/**/*"]) {
+      const unmatched = write({
+        include: [`work:${prefix}/pkg/node_modules/**`, "artifacts:**"],
+      });
+      expect(unmatched.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+      expect.soft(paths(unmatched), prefix).toEqual(["artifacts/report.md"]);
+    }
 
     const nested = "vendor/node_modules/pkg/node_modules/dep.js";
     put(join(work, nested), "d");
@@ -276,15 +278,49 @@ describe("closeout archive", () => {
         .toEqual(["artifacts/report.md", "work/vendor/node_modules/selected.md"]);
     }
 
-    renameSync(join(pkg, "node_modules"), join(artifacts, "large"));
+    const large = join(work, "store", "node_modules");
+    renameSync(join(pkg, "node_modules"), large);
+    const competing = write({
+      roots: { workspace: large },
+      include: [
+        "work:store/n*/pkg/node_modules/**",
+        "work:vendor/n*/pkg/node_modules/**",
+        "workspace:**",
+      ],
+      maxBytes: 1,
+    });
+    expect(competing.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
+    expect(paths(competing)).toEqual([`work/${nested}`]);
+    renameSync(large, join(artifacts, "large"));
     for (const prefix of ["*/n*", "*/*", "**/n*", "*/{n*,lib}", "*/@(n*|lib)"]) {
+      const later = prefix === "*/n*" ? "artifacts:**" : "artifacts:**/*.md";
       const direct = write({
-        include: [`work:${prefix}/pkg/node_modules/**`, "artifacts:**"],
+        include: [`work:${prefix}/pkg/node_modules/**`, later],
         maxBytes: 1,
       });
       expect(direct.error).toContain(String(CLOSEOUT_WALK_MAX_ENTRIES));
       expect.soft(paths(direct), prefix).toEqual([`work/${nested}`]);
     }
+    renameSync(join(artifacts, "large", "f0.txt"), join(artifacts, "f0.txt"));
+    const exact = write({ include: ["artifacts:large/*.md"] });
+    expect(exact.error).toBeUndefined();
+  });
+
+  it("skips empty and symlinked wildcard ancestors before a later match", () => {
+    mkdirSync(join(work, "empty", "node_modules"), { recursive: true });
+    mkdirSync(join(work, "linked", "node_modules"), { recursive: true });
+    put(join(base, "outside", "node_modules", "other.js"), "x");
+    symlinkSync(join(base, "outside"), join(work, "linked", "node_modules", "pkg"));
+    const selected = "vendor/node_modules/pkg/node_modules/dep.js";
+    put(join(work, selected), "d");
+    const manifest = write({
+      include: [
+        "work:empty/n*/pkg/node_modules/**",
+        "work:linked/n*/pkg/node_modules/**",
+        "work:vendor/n*/pkg/node_modules/**",
+      ],
+    });
+    expect(paths(manifest)).toEqual([`work/${selected}`]);
   });
 
   it("spends bytes on reports before implicitly selected dependencies", () => {
