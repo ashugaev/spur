@@ -40,7 +40,7 @@ import {
 import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { Skeleton } from "@/components/Skeleton";
 import { WakeControls } from "@/components/WakeControls";
-import { TagsContext, type TagChange } from "@/components/TagsContext";
+import { TagsContext, useSessionTags, type TagsContextValue } from "@/components/TagsContext";
 import { focusableElements } from "@/hooks/useDialogFocus";
 import { PHONE_QUERY, SESSION_PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { useTagCatalogQuery } from "@/hooks/useTagCatalog";
@@ -153,7 +153,6 @@ import {
   type SpurSidecarPortConflictCandidate,
   type SpurSidecarStopResponse,
   type SpurSessionView,
-  type SpurSessionsResponse,
   type SpurUpdateSessionSlotsResponse,
 } from "@/lib/types";
 import { partitionSnippetArtifacts } from "@/lib/snippets/snippet-manifest";
@@ -1742,9 +1741,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
   const phone = useMediaQuery(SESSION_PHONE_QUERY);
   const queryClient = useQueryClient();
+  const [tags, tagVersion] = useSessionTags(queryClient);
   const [rawSession, setSession] = useState<DashboardSession | null>(null);
-  const [pendingTags, setPendingTags] = useState<{ owner: string; tags: string[] }>();
-  const tagRequest = useRef<typeof pendingTags>(undefined);
   const identity = JSON.stringify([
     sessionId,
     rawSession?.lifecycle?.instanceId,
@@ -1753,9 +1751,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const answerVersion = useRequestAnswers();
   const session = useMemo(() => {
     if (!rawSession || rawSession.id !== sessionId) return null;
-    const projected = requestAnswers.project(rawSession);
-    return pendingTags?.owner === identity ? { ...projected, tags: pendingTags.tags } : projected;
-  }, [answerVersion, rawSession, sessionId, identity, pendingTags]);
+    return tags.project(requestAnswers.project(rawSession));
+  }, [answerVersion, rawSession, sessionId, tags, tagVersion]);
   const [message, setMessage] = useState("");
   const draftGeneration = useRef(0);
   const [admittedDraft, setAdmittedDraft] = useState<{ sessionId: string; generation: number }>();
@@ -1832,8 +1829,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     setOpenPrAction(null);
     setPrCheckUnavailable(null);
     closePhoneView();
-    setPendingTags(undefined);
-    tagRequest.current = undefined;
   }, [identity, closePhoneView]);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -2006,6 +2001,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       loadRequestIdRef.current = requestId;
       const consumer = lifecycleRef.current;
       const read = consumer.beginRead();
+      const tagRead = tags.beginRead();
       try {
         const response = await fetch(`/api/sessions/${encodeURIComponent(requestedSessionId)}`, {
           cache: "no-store",
@@ -2036,6 +2032,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               )
                 return "ok";
               if (info.lifecycleInstanceId && consumer.accept(info.lifecycleInstanceId, [], read)) {
+                tags.observe(info.lifecycleInstanceId, [], tagRead, true);
                 rawSessionRef.current = null;
                 sessionRef.current = null;
                 lifecycleActionRef.current = null;
@@ -2061,6 +2058,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (!payload.lifecycle) throw new Error("Invalid session lifecycle snapshot");
         const accepted = consumer.accept(payload.lifecycle.instanceId, [payload], read)?.[0];
         if (!accepted) return "ok";
+        if (accepted === payload) tags.observe(payload.lifecycle.instanceId, [payload], tagRead, true);
         const reconciling = lifecycleReconcileRef.current;
         if (reconciling && accepted === payload) {
           consumer.releaseUnmatched(reconciling);
@@ -2096,7 +2094,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         return "failed";
       }
     },
-    [dismissLoadErrorToast, publishLifecycleSession, sessionId, showErrorToast],
+    [dismissLoadErrorToast, publishLifecycleSession, sessionId, showErrorToast, tags],
   );
   const loadSession = usePoll(fetchSession, POLL_INTERVAL_MS);
   const applySessionUpdate = useCallback(() => {
@@ -2104,87 +2102,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   }, [loadSession]);
 
   const { data: tagCatalog, status: catalogStatus, refetch: reloadCatalog } = useTagCatalogQuery();
-  const applyTags = useCallback(
-    async (targetSessionId: string, change: TagChange) => {
-      const target = sessionRef.current;
-      if (target?.id !== targetSessionId || tagRequest.current) return;
-      const tags = [...new Set([...target.tags, ...(change.add ?? [])])].filter(
-        (name) => !change.remove?.includes(name),
-      );
-      const request = { owner: identity, tags };
-      tagRequest.current = request;
-      setPendingTags(request);
-      const cache = { queryKey: ["sessions"] };
-      void queryClient.cancelQueries(cache);
-      const updateCache = (next: string[]) => {
-        queryClient.setQueriesData<SpurSessionsResponse>(
-          cache,
-          (current) =>
-            current && {
-              ...current,
-              sessions: current.sessions.map((row) =>
-                row.id === targetSessionId &&
-                row.lifecycle.instanceId === target.lifecycle?.instanceId &&
-                (next === tags ||
-                  (row.slots?.tags?.length === tags.length &&
-                    row.slots.tags.every((name, i) => name === tags[i])))
-                  ? { ...row, slots: { links: [], ...row.slots, tags: next } }
-                  : row,
-              ),
-            },
-        );
-      };
-      updateCache(tags);
-      try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}/tags`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(change),
-        });
-        if (!response.ok) {
-          throw new Error(await readApiErrorMessage(response, "Failed to update tags"));
-        }
-        const payload = (await readResponsePayload(
-          response,
-        )) as SpurUpdateSessionSlotsResponse | null;
-        if (tagRequest.current !== request || currentSessionIdRef.current !== targetSessionId)
-          return;
-        if (
-          payload?.id === targetSessionId &&
-          payload.lifecycle?.instanceId === target.lifecycle?.instanceId
-        ) {
-          const accepted = lifecycleRef.current.acceptUpdate(payload);
-          if (accepted) {
-            publishLifecycleSession(accepted);
-            updateCache(accepted.slots?.tags ?? []);
-          }
-        }
-      } catch (tagError) {
-        if (tagRequest.current !== request) return;
-        updateCache(target.tags);
-        setPendingTags(undefined);
-        showErrorToast(errorMessage(tagError, "Failed to update tags"));
-      } finally {
-        void queryClient.invalidateQueries(cache);
-        if (tagRequest.current === request) await loadSession();
-        if (tagRequest.current === request) {
-          tagRequest.current = undefined;
-          setPendingTags(undefined);
-        }
-      }
-    },
-    [identity, loadSession, publishLifecycleSession, queryClient, showErrorToast],
-  );
-  const tagsContextValue = useMemo(
+  const tagsContextValue = useMemo<TagsContextValue>(
     () => ({
       catalog: tagCatalog ?? [],
       catalogStatus,
       reloadCatalog: () => {
         void reloadCatalog();
       },
-      applyTags,
+      isPending: tags.isPending,
+      applyTags: async (target, change) => {
+        await tags.apply(target, change, showErrorToast);
+        if (currentSessionIdRef.current === target.id) void loadSession();
+      },
     }),
-    [tagCatalog, catalogStatus, reloadCatalog, applyTags],
+    [tagCatalog, catalogStatus, reloadCatalog, tags, tagVersion, showErrorToast, loadSession],
   );
 
   useEffect(() => {

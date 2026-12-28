@@ -2,23 +2,34 @@
 
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { SessionSheet } from "@/components/SessionContext";
-import { useTags } from "@/components/TagsContext";
-import { CheckIcon } from "@/components/icons/CheckIcon";
+import { useTags, type TagsContextValue } from "@/components/TagsContext";
 import { SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { CHECKBOX_CLASS, FOCUS_RING_CLASS } from "@/design/classes";
 import { CHIP_CLASS, tagChipStyle } from "@/design/tag";
-import type { DashboardSession } from "@/lib/types";
+import type { SessionTagTarget } from "@/lib/session-tags";
 import { cn } from "@/lib/cn";
 import styles from "./SessionHeader.module.css";
 
 export type TagEditorVariant = "dots" | "header" | "sheet";
 
-interface TagEditorProps {
-  session: Pick<DashboardSession, "id" | "tags">;
-  variant: TagEditorVariant;
-  disabled?: boolean;
+interface TagSheetControls {
+  opener: HTMLElement | null;
+  onOpen: (opener: HTMLElement) => void;
+  onClose: () => void;
 }
+
+type TagEditorProps = { session: SessionTagTarget; disabled?: boolean } & (
+  | { variant: "sheet"; sheet: TagSheetControls }
+  | { variant: "dots" | "header"; sheet?: never }
+);
+
+type EditorControls = Pick<TagsContextValue, "catalog" | "catalogStatus" | "reloadCatalog"> & {
+  applied: string[];
+  pending: boolean;
+  disabled?: boolean;
+  toggle: (name: string) => void;
+};
 
 // Show at most this many dots before collapsing the rest into a "+N" indicator
 // so a heavily tagged session never widens the dashboard row.
@@ -41,14 +52,10 @@ function PlusIcon() {
   );
 }
 
-function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" | "disabled">) {
-  const { catalog, catalogStatus, reloadCatalog, applyTags } = useTags();
-  const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
+function MobileTagEditor({ applied, catalog, catalogStatus, reloadCatalog, pending, disabled, toggle, sheet }: EditorControls & { sheet: TagSheetControls }) {
+  const { opener, onOpen, onClose } = sheet;
   const [filter, setFilter] = useState("");
-  const [pending, setPending] = useState(false);
-  const inFlight = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const applied = session.tags ?? [];
   const needle = filter.trim().toLowerCase();
   const byName = new Map(catalog.map((tag) => [tag.name, tag]));
   const swatchColor = (name: string) => byName.get(name)?.color ?? "var(--color-text-tertiary)";
@@ -65,7 +72,7 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
     const lastTag = applied.at(-1);
     if (event.key === "Backspace" && !filter && lastTag) {
       event.preventDefault();
-      void toggle(lastTag);
+      toggle(lastTag);
       return;
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -80,33 +87,17 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
     entries[(next + entries.length) % entries.length]?.focus();
   }
 
-  async function toggle(name: string) {
-    if (inFlight.current || disabled) return;
-    inFlight.current = true;
-    setPending(true);
-    try {
-      await applyTags(session.id, applied.includes(name) ? { remove: [name] } : { add: [name] });
-    } finally {
-      inFlight.current = false;
-      setPending(false);
-    }
-  }
-
   return (
     <>
-      <button
+      {applied.length > 0 ? <button
         aria-expanded={Boolean(opener)}
         aria-haspopup="dialog"
         aria-label={`Tags · ${applied.length}`}
         className={cn(styles.tagTrigger, "uppercase tracking-label", FOCUS_RING_CLASS)}
         disabled={disabled}
-        onClick={(event) => {
-          setOpener(event.currentTarget);
-          setFilter("");
-        }}
+        onClick={(event) => onOpen(event.currentTarget)}
         type="button"
       >
-        {applied.length === 0 ? "Tags" : null}
         {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
           <span
             aria-hidden="true"
@@ -115,10 +106,13 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
             style={{ background: swatchColor(name) }}
           />
         ))}
-        {applied.length > 0 ? <span>{applied.length}</span> : null}
-      </button>
+        <span>{applied.length}</span>
+      </button> : null}
       {opener ? (
-        <SessionSheet title="Tags" onClose={() => setOpener(null)} opener={opener}>
+        <SessionSheet title="Tags" opener={opener} onClose={() => {
+          setFilter("");
+          onClose();
+        }}>
           {applied.length > 0 ? (
             <div
               aria-label="Selected tags"
@@ -193,26 +187,19 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
                   className="flex min-h-11 cursor-pointer items-center gap-2 px-2 hover:bg-[var(--color-hover-overlay)]"
                   key={tag.name}
                 >
-                  <span className="relative flex shrink-0 items-center justify-center">
-                    <input
-                      aria-label={tag.name}
-                      checked={selected}
-                      className={cn(CHECKBOX_CLASS, styles.tagCheck)}
-                      disabled={pending || disabled}
-                      onChange={() => void toggle(tag.name)}
-                      onKeyDown={(event) => {
-                        if (event.key !== "Enter") return;
-                        event.preventDefault();
-                        void toggle(tag.name);
-                      }}
-                      type="checkbox"
-                    />
-                    {selected ? (
-                      <span className="pointer-events-none absolute inline-flex text-[var(--color-bg-base)]">
-                        <CheckIcon className="size-2.5" />
-                      </span>
-                    ) : null}
-                  </span>
+                  <input
+                    aria-label={tag.name}
+                    checked={selected}
+                    className={CHECKBOX_CLASS}
+                    disabled={pending || disabled}
+                    onChange={() => toggle(tag.name)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") return;
+                      event.preventDefault();
+                      toggle(tag.name);
+                    }}
+                    type="checkbox"
+                  />
                   <span
                     aria-hidden="true"
                     className="size-2 shrink-0"
@@ -248,24 +235,35 @@ function MobileTagEditor({ session, disabled }: Pick<TagEditorProps, "session" |
   );
 }
 
-export function TagEditor(props: TagEditorProps) {
-  return props.variant === "sheet" ? (
-    <MobileTagEditor {...props} />
-  ) : (
-    <PopoverTagEditor {...props} />
-  );
+export function TagEditor({ session, variant, disabled, sheet }: TagEditorProps) {
+  const { applyTags, isPending, ...catalogState } = useTags();
+  const applied = session.tags ?? [];
+  const controls = {
+    ...catalogState,
+    applied,
+    pending: isPending(session),
+    disabled,
+    toggle: (name: string) => {
+      if (disabled || isPending(session)) return;
+      const selected = applied.includes(name);
+      const add = selected ? [] : [name];
+      const remove = selected ? [name] : [];
+      if (variant !== "sheet") applyTags(session, { add, remove });
+      else applyTags(session, selected ? { remove } : { add });
+    },
+  };
+  return variant === "sheet"
+    ? <MobileTagEditor {...controls} sheet={sheet} />
+    : <PopoverTagEditor {...controls} variant={variant} />;
 }
 
-function PopoverTagEditor({ session, variant, disabled }: TagEditorProps) {
-  const { catalog, applyTags } = useTags();
+function PopoverTagEditor({ applied, catalog, variant, disabled, pending, toggle }: EditorControls & { variant: "dots" | "header" }) {
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
 
   const colorByName = useMemo(
     () => new Map(catalog.map((tag) => [tag.name, tag.color] as const)),
     [catalog],
   );
-  const applied = session.tags ?? [];
   const available = useMemo(
     () => catalog.filter((tag) => !applied.includes(tag.name)),
     [catalog, applied],
@@ -277,15 +275,9 @@ function PopoverTagEditor({ session, variant, disabled }: TagEditorProps) {
     contentDeps: [applied.length, available.length],
   });
 
-  async function change(add: string[], remove: string[]) {
-    if (busy) return;
-    setBusy(true);
+  function change(name: string) {
     setOpen(false);
-    try {
-      await applyTags(session.id, { add, remove });
-    } finally {
-      setBusy(false);
-    }
+    toggle(name);
   }
 
   function colorFor(name: string): string {
@@ -318,8 +310,8 @@ function PopoverTagEditor({ session, variant, disabled }: TagEditorProps) {
                 <button
                   aria-label={`Remove tag ${name}`}
                   className="ml-1 shrink-0 leading-none"
-                  disabled={busy}
-                  onClick={() => change([], [name])}
+                  disabled={pending || disabled}
+                  onClick={() => change(name)}
                   type="button"
                 >
                   ×
@@ -334,9 +326,9 @@ function PopoverTagEditor({ session, variant, disabled }: TagEditorProps) {
         available.map((tag) => (
           <button
             className="block w-full px-2 py-1.5 text-left transition hover:bg-[var(--color-hover-overlay)]"
-            disabled={busy}
+            disabled={pending || disabled}
             key={tag.name}
-            onClick={() => change([tag.name], [])}
+            onClick={() => change(tag.name)}
             role="menuitem"
             type="button"
           >
@@ -400,7 +392,7 @@ function PopoverTagEditor({ session, variant, disabled }: TagEditorProps) {
             "gap-1 transition hover:border-[var(--color-border-default)] hover:text-[var(--color-text-secondary)] disabled:opacity-50",
             FOCUS_RING_CLASS,
           )}
-          disabled={busy || disabled}
+          disabled={pending || disabled}
           onClick={() => setOpen((value) => !value)}
           ref={buttonRef}
           type="button"
@@ -421,7 +413,7 @@ function PopoverTagEditor({ session, variant, disabled }: TagEditorProps) {
         aria-haspopup="menu"
         aria-label="Manage tags"
         className="inline-flex items-center text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-secondary)]"
-        disabled={busy}
+        disabled={pending || disabled}
         onClick={() => setOpen((value) => !value)}
         ref={buttonRef}
         type="button"

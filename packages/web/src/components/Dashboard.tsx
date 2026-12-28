@@ -109,7 +109,7 @@ import {
   type QuotaBlockedPayload,
   isQuotaBlockedPayload,
 } from "@/lib/types";
-import { TagsContext, type TagChange } from "@/components/TagsContext";
+import { TagsContext, useSessionTags, type TagsContextValue } from "@/components/TagsContext";
 import { useBackendConnection } from "@/lib/backend-connection-context";
 import { useVersionSwitch } from "@/lib/version-switch-context";
 import { tagCatalogQueryKey, useTagCatalog } from "@/hooks/useTagCatalog";
@@ -1333,6 +1333,7 @@ export function Dashboard() {
   );
 
   const queryClient = useQueryClient();
+  const [tags, tagVersion] = useSessionTags(queryClient);
   const answerVersion = useRequestAnswers();
   const showHistory = activeStatFilter === "done";
   const [searchForRead, setSearchForRead] = useState("");
@@ -1390,6 +1391,7 @@ export function Dashboard() {
     structuralSharing: false,
     queryFn: async ({ signal }) => {
       const startedAt = Date.now();
+      const tagRead = tags.beginRead();
       let read = lifecycleRef.current.beginRead();
       let superseded = false;
       const previous = queryClient.getQueryData<DashboardSessionsSnapshot>(sessionsQueryKey);
@@ -1406,8 +1408,9 @@ export function Dashboard() {
         }
         if (read.generation !== consumer.generation) read = consumer.beginRead();
         publishTransitions();
+        tags.observe(result.lifecycleInstanceId, rows.filter((row, index) => row === result.sessions[index]), tagRead);
         for (const row of rows) requestAnswers.observe(row);
-        return rows.map((row) => requestAnswers.project(row));
+        return rows.map((row) => tags.projectSnapshot(requestAnswers.project(row)));
       };
       const historyScope = [...CLOSED_SESSIONS_QUERY_KEY, projectId, searchForRead] as const;
       const readClosedBoard = async (
@@ -1558,7 +1561,12 @@ export function Dashboard() {
   });
   const facetQuery = useQuery({
     queryKey: ["dashboard-project-facets", searchForRead],
-    queryFn: ({ signal }) => readDashboardSessions("", searchForRead, "active", signal),
+    queryFn: async ({ signal }) => {
+      const read = tags.beginRead();
+      const snapshot = await readDashboardSessions("", searchForRead, "active", signal);
+      tags.observe(snapshot.lifecycleInstanceId, snapshot.sessions, read);
+      return { ...snapshot, sessions: snapshot.sessions.map((row) => tags.projectSnapshot(row)) };
+    },
     enabled: filtersOpen && !!projectId,
   });
   useEffect(
@@ -1581,8 +1589,8 @@ export function Dashboard() {
   }, [lifecycleVersion, showErrorToast]);
   const rawSessions = data?.sessions ?? [];
   const effectiveRawSessions = useMemo(
-    () => lifecycleRef.current.project(rawSessions).map((row) => requestAnswers.project(row)),
-    [answerVersion, lifecycleVersion, rawSessions],
+    () => lifecycleRef.current.project(rawSessions).map((row) => tags.projectSnapshot(requestAnswers.project(row))),
+    [answerVersion, lifecycleVersion, rawSessions, tags, tagVersion],
   );
   const readingSessionPages = sessionsFetching && !!data?.nextCursor;
   const backlogOwners = useMemo(
@@ -1867,7 +1875,7 @@ export function Dashboard() {
             .project(facetRows)
             .filter((row) => row.project !== projectId)
             .map((row) =>
-              toDashboardSession(requestAnswers.project(row), projectNameMap.get(row.project)),
+              toDashboardSession(tags.projectSnapshot(requestAnswers.project(row)), projectNameMap.get(row.project)),
             ),
           ...projectSessions,
         ]
@@ -1881,6 +1889,8 @@ export function Dashboard() {
     data?.lifecycleInstanceId,
     projectNameMap,
     projectSessions,
+    tags,
+    tagVersion,
   ]);
 
   const allProjectsCount = useMemo(
@@ -2747,30 +2757,11 @@ export function Dashboard() {
     setEditProjectDeleting(false);
   };
 
-  const handleApplyTags = useCallback(
-    async (sessionId: string, change: TagChange) => {
-      try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tags`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(change),
-        });
-        if (!response.ok) {
-          const payload = (await response.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(payload?.error ?? `Failed to update tags (${response.status})`);
-        }
-        await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      } catch (tagError) {
-        showErrorToast(errorMessage(tagError, "Failed to update tags"));
-      }
-    },
-    [queryClient, sessionsQueryKey, showErrorToast],
-  );
-
-  const tagsContextValue = useMemo(
-    () => ({ catalog: tagCatalog, applyTags: handleApplyTags }),
-    [tagCatalog, handleApplyTags],
-  );
+  const tagsContextValue = useMemo<TagsContextValue>(() => ({
+    catalog: tagCatalog,
+    isPending: tags.isPending,
+    applyTags: (session, change) => { void tags.apply(session, change, showErrorToast); },
+  }), [tagCatalog, tags, tagVersion, showErrorToast]);
 
   const reserveTransitions = (sessions: readonly SpurSessionView[], action: SessionTransition) => {
     const owner = lifecycleRef.current.reserve(sessions, action);

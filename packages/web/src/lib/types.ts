@@ -1362,6 +1362,10 @@ export interface SpawnOverrides {
 
 export type WorkspaceMode = "worktree" | "shared";
 
+export function sessionDeskKey(session: Pick<SpurSessionView, "workspaceId" | "deskId" | "id">) {
+  return session.workspaceId?.trim() || session.deskId?.trim() || session.id;
+}
+
 export function toDashboardSession(
   session: SpurSessionView,
   projectName = session.project,
@@ -1444,7 +1448,7 @@ export function toDashboardSession(
     workspaceAccess: session.workspaceAccess,
     // `workspaceId` is the daemon's own name for the group; `deskId` is the
     // legacy alias it still sends for one release.
-    deskKey: session.workspaceId?.trim() || session.deskId?.trim() || session.id,
+    deskKey: sessionDeskKey(session),
     deskId: session.deskId,
     deskGroupMembers: session.deskGroupMembers,
     ...(session.auth ? { auth: session.auth } : {}),
