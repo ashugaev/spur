@@ -63,8 +63,8 @@ CLOSE-OUT GATE, mandatory after any code change
   2  Uncommitted files -> route to developer for commit. Never auto-commit here.
   3  Implementation diff from branch base empty -> SKIPPED.
   4  git push -u origin "$(git branch --show-current)"
-  5  Prepare or verify immutable body/handoff per PR BODY and references/pr-evidence.md.
-  6  gh pr view succeeds -> mark drafts ready; gh pr edit with --body-file and --attach per references/pr-evidence.md; confirm OPEN, non-draft; comment HEAD SHA. Fails -> CREATE OPEN PR.
+  5  Prepare immutable body and feedback handoff per PR BODY and references/pr-evidence.md.
+  6  Existing PR: mark draft ready, publish per references/pr-evidence.md ITERATIONS, confirm OPEN, non-draft. Include HEAD SHA in iteration comment or separate update. No PR -> CREATE OPEN PR.
   7  Problem parked out of scope during the task -> file it per ISSUE REPORTING below.
   8  Return the PR url, plus any issue url filed at step 7.
 
@@ -77,7 +77,7 @@ PR BODY: every publisher/body rewrite loads target repository's assets/pr-body.m
   CORE: important module labels and decisive logic, never touched-file inventory.
   FLOW: application interaction, not implementation chronology.
   PROMPTS: context plus literal source diff against PR base; new blocks have additions only. No change -> explicit no-change bullet, omit diff.
-  Visible packages/web change -> complete three-way evidence and deviation list per references/pr-evidence.md. No visible change -> explicit N/A in both evidence blocks.
+  Visible packages/web change -> three-way evidence and deviations per references/pr-evidence.md. Feedback uses assets/pr-iteration.md. Nonvisual PR -> explicit N/A in both evidence blocks.
   DECISIONS: 1-4 material tradeoff rows in template's columns, one concise sentence/cell; include scope cuts, never invent alternatives. None -> reason bullet instead of table.
   Verification enumerates every test run and every proof per references/pr-evidence.md VERIFICATION; never unrun checks or unlisted claims.
   Real issue number exists -> last bullet `- Closes #<n>`.

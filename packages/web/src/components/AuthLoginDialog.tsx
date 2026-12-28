@@ -336,12 +336,7 @@ export function AuthLoginDialog({
           {view === "verified" ? null : (
             <TerminalIconButton disabled={busy} onClick={() => cancelMutation.mutate("terminal")} />
           )}
-          <IconCloseButton
-            disabled={busy}
-            idleTextClass="text-[var(--color-text-secondary)]"
-            label="Close sign-in"
-            onClick={dismiss}
-          />
+          <IconCloseButton disabled={busy} label="Close sign-in" onClick={dismiss} />
         </div>
         <div className="flex flex-col gap-2 normal-case tracking-normal text-[var(--color-text-secondary)]">
           {view === "picker" ? (

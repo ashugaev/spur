@@ -1,9 +1,9 @@
-import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionDetail } from "@/components/SessionDetail";
-import type { SpurSessionView } from "@/lib/types";
+import type { SpurSessionsResponse, SpurSessionView } from "@/lib/types";
 
 // Mount the real SessionDetail so its actual tag flow — POST to
 // /api/sessions/:id/tags, error parsing, error toast on failure, loadSession()
@@ -65,6 +65,89 @@ describe("SessionDetail tag flow", () => {
     window.history.replaceState(null, "", "/sessions/api-a1");
   });
 
+  it.each(["rejected", "accepted"] as const)(
+    "keeps the phone sheet, tag count and list cache in sync through a stale poll and %s change",
+    async (outcome) => {
+      const matchMedia = window.matchMedia.bind(window);
+      vi.spyOn(window, "matchMedia").mockImplementation((query) => {
+        const media = matchMedia(query);
+        if (query === "(width < 744px)") Object.defineProperty(media, "matches", { value: true });
+        return media;
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const key = ["sessions", "api"];
+      client.setQueryData<SpurSessionsResponse>(key, {
+        lifecycleInstanceId: "test-instance",
+        sessions: [sessionFixture([])],
+      });
+      const cached = () => client.getQueryData<SpurSessionsResponse>(key)?.sessions[0].slots?.tags;
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      let current = sessionFixture([]);
+      const posts: string[] = [];
+      vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/sessions/api-a1") return Response.json(current);
+        if (url === "/api/tags") return Response.json({ tags: tagCatalog });
+        if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
+          posts.push(String(init.body));
+          return pending;
+        }
+        if (url.endsWith("/conversation")) return new Response(null, { status: 404 });
+        return Response.json({ available: false });
+      });
+      rtlRender(
+        <QueryClientProvider client={client}>
+          <SessionDetail sessionId="api-a1" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Task actions" }));
+      expect(screen.queryByLabelText("Tags · 0")).not.toBeInTheDocument();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Add tag" }));
+      const bug = await screen.findByRole("checkbox", { name: "bug" });
+      fireEvent.click(bug);
+      expect(bug).toBeChecked();
+      expect(bug).toBeDisabled();
+      expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
+      expect(cached()).toEqual(["bug"]);
+      fireEvent.keyDown(bug, { key: "Enter" });
+      expect(posts).toEqual([JSON.stringify({ add: ["bug"] })]);
+
+      current = { ...current, slots: { title: "Poll arrived", links: [], tags: [] } };
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60000);
+      fireEvent(document, new Event("visibilitychange"));
+      await screen.findByText("Poll arrived");
+      clock.mockRestore();
+      expect(bug).toBeChecked();
+      expect(screen.getByLabelText("Tags · 1")).toBeInTheDocument();
+      expect(cached()).toEqual(["bug"]);
+
+      const accepted = outcome === "accepted";
+      const tags = accepted ? ["bug", "docs"] : [];
+      current = sessionFixture(tags);
+      await act(async () =>
+        finish(
+          accepted
+            ? Response.json(current)
+            : Response.json({ error: "Tag rejected" }, { status: 409 }),
+        ),
+      );
+      await waitFor(() => expect(bug).toBeEnabled());
+      expect(cached()).toEqual(tags);
+      if (accepted) {
+        expect(screen.getByLabelText(`Tags · ${tags.length}`)).toBeInTheDocument();
+        expect(bug).toBeChecked();
+        expect(screen.getByRole("checkbox", { name: "docs" })).toBeChecked();
+      } else {
+        expect(bug).not.toBeChecked();
+        expect(screen.queryByLabelText("Tags · 0")).not.toBeInTheDocument();
+        expect(screen.getByText(/Tag rejected/)).toBeInTheDocument();
+      }
+    },
+  );
+
   it("renders full-name chips from session.tags", async () => {
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : (input as Request).url;
@@ -105,7 +188,7 @@ describe("SessionDetail tag flow", () => {
       if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
         postBody = JSON.parse(String(init.body));
         applied = ["bug"];
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return Response.json(sessionFixture(applied));
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -127,8 +210,8 @@ describe("SessionDetail tag flow", () => {
     expect(await screen.findByText("bug")).toBeInTheDocument();
   });
 
-  it("shows an error toast and leaves chips unchanged when the POST fails", async () => {
-    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+  it.each([409, 502])("handles a %i tag response safely", async (status) => {
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : (input as Request).url;
       if (url === "/api/sessions/api-a1") {
         return new Response(JSON.stringify(sessionFixture([])), { status: 200 });
@@ -141,8 +224,8 @@ describe("SessionDetail tag flow", () => {
       if (url === "/api/tags")
         return new Response(JSON.stringify({ tags: tagCatalog }), { status: 200 });
       if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
-        return new Response(JSON.stringify({ error: "Tag update rejected" }), {
-          status: 500,
+        return new Response(JSON.stringify({ error: "Tag update failed" }), {
+          status,
           headers: { "content-type": "application/json" },
         });
       }
@@ -154,9 +237,18 @@ describe("SessionDetail tag flow", () => {
     fireEvent.click(await screen.findByLabelText("Manage tags"));
     fireEvent.click(await screen.findByText("A defect to fix"));
 
-    expect(await screen.findByText("Tag update rejected")).toBeInTheDocument();
-    // No chip was added: the popover closed and the session still carries no tags,
-    // so "bug" appears nowhere (neither as a chip nor as an open add option).
-    expect(screen.queryByText("bug")).not.toBeInTheDocument();
+    if (status === 409) {
+      expect(await screen.findByText(/Tag update failed.*try again/)).toBeInTheDocument();
+      expect(screen.queryByText("bug")).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Manage tags")).toBeEnabled();
+    } else {
+      expect(await screen.findByText(/Tag update failed.*Refresh/)).toBeInTheDocument();
+      await waitFor(() => {
+        const detailReads = fetchMock.mock.calls.filter(([url]) => url === "/api/sessions/api-a1");
+        expect(detailReads.length).toBeGreaterThanOrEqual(3);
+      });
+      expect(screen.getByText("bug")).toBeInTheDocument();
+      expect(screen.getByLabelText("Manage tags")).toBeDisabled();
+    }
   });
 });

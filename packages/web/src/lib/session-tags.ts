@@ -1,0 +1,375 @@
+import type { QueryClient } from "@tanstack/react-query";
+import { readApiErrorMessage, readResponsePayload } from "./json-payload";
+import { readLifecycleSnapshot } from "./session-lifecycle";
+import {
+  isTerminalSession,
+  sessionDeskKey,
+  type DashboardSession,
+  type SpurSessionView,
+} from "./types";
+
+export interface TagChange {
+  add?: string[];
+  remove?: string[];
+}
+
+export type SessionTagTarget = Pick<
+  DashboardSession,
+  "id" | "deskKey" | "status" | "lifecycle" | "tags"
+>;
+type TagSnapshot = { sessions: SpurSessionView[] };
+type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[] };
+type TagEdit = {
+  caller: string;
+  deskKey: string;
+  change: TagChange;
+  tags: string[];
+  confirmed: string[];
+  read: number;
+  phase: "sending" | "unknown" | "settled";
+  matchingRead?: true;
+  summaryTags?: Map<string, string[]>;
+  verifying?: true;
+};
+
+const CACHE_KEYS = [["sessions"], ["dashboard-project-facets"]];
+
+function ownerKey(row: Pick<SessionTagTarget, "id" | "deskKey" | "status">): string {
+  return isTerminalSession(row) ? `terminal:${row.id}` : `desk:${row.deskKey}`;
+}
+
+function snapshotKey(row: SpurSessionView): string {
+  return ownerKey({ id: row.id, status: row.status, deskKey: sessionDeskKey(row) });
+}
+
+function sameTags(first: string[], second: string[]): boolean {
+  return first.length === second.length && first.every((tag, index) => tag === second[index]);
+}
+
+function reflectsChange(tags: string[], { add, remove }: TagChange): boolean {
+  return (
+    !add?.some((tag) => !remove?.includes(tag) && !tags.includes(tag)) &&
+    !remove?.some((tag) => tags.includes(tag))
+  );
+}
+
+function applyChange(tags: string[], { add, remove }: TagChange): string[] {
+  return [...new Set([...tags, ...(add ?? [])])].filter((tag) => !remove?.includes(tag));
+}
+
+function readReceipt(value: unknown): Receipt | undefined {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("id" in value) ||
+    typeof value.id !== "string"
+  ) {
+    return;
+  }
+  const lifecycle = readLifecycleSnapshot("lifecycle" in value ? value.lifecycle : undefined);
+  if (!lifecycle) return;
+  const slots = "slots" in value ? value.slots : undefined;
+  if (slots !== undefined && (typeof slots !== "object" || slots === null || Array.isArray(slots)))
+    return;
+  const tags = slots && "tags" in slots ? slots.tags : undefined;
+  if (tags !== undefined && (!Array.isArray(tags) || !tags.every((tag) => typeof tag === "string")))
+    return;
+  const deskKey = sessionDeskKey({
+    id: value.id,
+    workspaceId:
+      "workspaceId" in value && typeof value.workspaceId === "string"
+        ? value.workspaceId
+        : undefined,
+    deskId: "deskId" in value && typeof value.deskId === "string" ? value.deskId : undefined,
+  });
+  return { id: value.id, deskKey, instanceId: lifecycle.instanceId, tags: tags ?? [] };
+}
+
+export class SessionTags {
+  private instanceId: string | undefined;
+  private retired = new Set<string>();
+  private reads = 0;
+  private instanceRead = 0;
+  private revision = 0;
+  private edits = new Map<string, TagEdit>();
+  private pendingByDesk = new Map<string, TagEdit>();
+  private listeners = new Set<() => void>();
+  private errorListeners = new Set<(message: string) => void>();
+  private queuedErrors: string[] = [];
+
+  constructor(private readonly client: QueryClient) {}
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  snapshot = () => this.revision;
+
+  subscribeToErrors(listener: (message: string) => void) {
+    this.errorListeners.add(listener);
+    for (const message of this.queuedErrors.splice(0)) listener(message);
+    return () => {
+      this.errorListeners.delete(listener);
+    };
+  }
+
+  private reportError(message: string) {
+    const listener = [...this.errorListeners].at(-1);
+    if (listener) listener(message);
+    else this.queuedErrors.push(message);
+  }
+
+  beginRead() {
+    return ++this.reads;
+  }
+
+  private publish() {
+    this.revision++;
+    for (const listener of this.listeners) listener();
+  }
+
+  private acceptInstance(instanceId: string, read: number) {
+    if (this.retired.has(instanceId)) return false;
+    if (instanceId !== this.instanceId) {
+      if (read < this.instanceRead) return false;
+      if (this.instanceId) {
+        this.retired.add(this.instanceId);
+        for (const edit of this.pendingByDesk.values()) edit.tags = edit.confirmed;
+        if (this.pendingByDesk.size) this.patchCaches();
+      }
+      this.instanceId = instanceId;
+      this.edits.clear();
+      this.pendingByDesk.clear();
+      this.queuedErrors = [];
+      this.publish();
+    }
+    this.instanceRead = Math.max(read, this.instanceRead);
+    return true;
+  }
+
+  observe(instanceId: string, rows: readonly SpurSessionView[], read: number, detail = false) {
+    if (!instanceId || !this.acceptInstance(instanceId, read)) return;
+    // One authoritative observation per desk and read; prefer the caller over a cached sibling.
+    for (const [key, edit] of this.edits) {
+      if (read <= edit.read) continue;
+      if (!detail && edit.phase === "unknown") {
+        this.verifyChangedSummary(instanceId, key, edit, rows);
+        continue;
+      }
+      const row =
+        rows.find((row) => row.id === edit.caller && snapshotKey(row) === key) ??
+        rows.find((row) => snapshotKey(row) === key);
+      if (!row || row.lifecycle.instanceId !== instanceId) continue;
+      const tags = row.slots?.tags ?? [];
+      // The dashboard summary can serve a warm sibling snapshot after a workspace write.
+      if (!detail && !sameTags(tags, edit.confirmed)) {
+        void this.verify(instanceId, key, edit, row.id);
+        continue;
+      }
+      this.observeTags(edit, tags, read);
+    }
+  }
+
+  private verifyChangedSummary(
+    instanceId: string,
+    key: string,
+    edit: TagEdit,
+    rows: readonly SpurSessionView[],
+  ) {
+    if (edit.verifying) return;
+    const summary = new Map(edit.summaryTags);
+    let changedId: string | undefined;
+    for (const row of rows) {
+      if (row.lifecycle.instanceId !== instanceId || snapshotKey(row) !== key) continue;
+      const tags = row.slots?.tags ?? [];
+      const seen = summary.get(row.id);
+      summary.set(row.id, tags);
+      if ((!seen || !sameTags(seen, tags)) && !sameTags(edit.confirmed, tags)) {
+        changedId ??= row.id;
+      }
+    }
+    if (changedId) void this.verify(instanceId, key, edit, changedId, summary);
+    else edit.summaryTags = summary;
+  }
+
+  project<T extends SessionTagTarget>(row: T): T {
+    const edit = this.editFor(row);
+    return edit && !sameTags(edit.tags, row.tags) ? { ...row, tags: edit.tags } : row;
+  }
+
+  projectSnapshot(row: SpurSessionView): SpurSessionView {
+    const edit = row.lifecycle.instanceId === this.instanceId && this.edits.get(snapshotKey(row));
+    return edit && !sameTags(edit.tags, row.slots?.tags ?? [])
+      ? { ...row, slots: { links: [], ...row.slots, tags: edit.tags } }
+      : row;
+  }
+
+  isPending = (row: SessionTagTarget): boolean =>
+    row.lifecycle?.instanceId === this.instanceId && this.pendingByDesk.has(row.deskKey);
+
+  private editFor(row: SessionTagTarget) {
+    return row.lifecycle?.instanceId === this.instanceId
+      ? this.edits.get(ownerKey(row))
+      : undefined;
+  }
+
+  private patchCaches() {
+    for (const queryKey of CACHE_KEYS) {
+      this.client.setQueriesData<TagSnapshot>({ queryKey }, (snapshot) => {
+        if (!snapshot) return snapshot;
+        const sessions = snapshot.sessions.map((row) => this.projectSnapshot(row));
+        return sessions.some((row, i) => row !== snapshot.sessions[i])
+          ? { ...snapshot, sessions }
+          : snapshot;
+      });
+    }
+  }
+
+  private reconcile(edit: TagEdit, tags: string[]) {
+    const changed = edit.phase !== "settled" || !sameTags(edit.tags, tags);
+    edit.tags = tags;
+    edit.phase = "settled";
+    if (this.pendingByDesk.get(edit.deskKey) === edit) this.pendingByDesk.delete(edit.deskKey);
+    if (changed) {
+      this.patchCaches();
+      this.publish();
+    }
+  }
+
+  private observeTags(edit: TagEdit, tags: string[], read: number) {
+    edit.read = read;
+    edit.confirmed = tags;
+    if (edit.phase === "settled") return this.reconcile(edit, tags);
+    // A matching read can reflect another client's write. Keep delivery unconfirmed.
+    if (reflectsChange(tags, edit.change)) edit.matchingRead = true;
+    if (edit.phase !== "unknown") return;
+    const visible = edit.matchingRead ? tags : applyChange(tags, edit.change);
+    if (sameTags(edit.tags, visible)) return;
+    edit.tags = visible;
+    this.patchCaches();
+    this.publish();
+  }
+
+  async apply(row: SessionTagTarget, change: TagChange) {
+    const instanceId = row.lifecycle?.instanceId;
+    if (!instanceId || instanceId !== this.instanceId || this.isPending(row)) return;
+    const key = ownerKey(row);
+    const confirmed = this.project(row).tags;
+    const tags = applyChange(confirmed, change);
+    if (sameTags(confirmed, tags)) return;
+    const edit: TagEdit = {
+      caller: row.id,
+      deskKey: row.deskKey,
+      change,
+      tags,
+      confirmed,
+      read: this.reads,
+      phase: "sending",
+    };
+    const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
+    this.edits.set(key, edit);
+    this.pendingByDesk.set(row.deskKey, edit);
+    this.patchCaches();
+    this.publish();
+    const path = `/api/sessions/${encodeURIComponent(row.id)}`;
+    let failure: string | undefined;
+    try {
+      const response = await fetch(`${path}/tags`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(change),
+      });
+      if (!ownsEdit()) return;
+      if (response.ok) {
+        const receipt = readReceipt(await readResponsePayload(response));
+        if (!ownsEdit()) return;
+        if (
+          receipt?.id === row.id &&
+          receipt.instanceId === instanceId &&
+          receipt.deskKey === row.deskKey
+        ) {
+          edit.read = this.reads;
+          if (!edit.matchingRead) edit.confirmed = receipt.tags;
+          this.reconcile(edit, edit.confirmed);
+          return;
+        }
+      } else {
+        failure = await readApiErrorMessage(response, `Failed to update tags (${response.status})`);
+        if (!ownsEdit()) return;
+        if (response.status >= 400 && response.status < 500) {
+          edit.read = this.reads;
+          this.reconcile(edit, edit.confirmed);
+          this.reportError(`${failure}. Check the tag and try again.`);
+          return;
+        }
+      }
+    } catch {
+      // A failed transport does not tell us whether the daemon wrote the tags.
+    } finally {
+      if (ownsEdit() && edit.phase === "settled") this.invalidate();
+    }
+    if (!ownsEdit()) return;
+    edit.phase = "unknown";
+    edit.read = this.reads;
+    this.reportError(
+      failure
+        ? `${failure}. Refresh to check the tags.`
+        : "Tag change unconfirmed. Refresh to check the tags.",
+    );
+    await this.verify(instanceId, key, edit, row.id);
+    if (ownsEdit()) this.invalidate();
+  }
+
+  private async verify(
+    instanceId: string,
+    key: string,
+    edit: TagEdit,
+    id: string,
+    summary?: Map<string, string[]>,
+  ) {
+    if (edit.verifying) return;
+    edit.verifying = true;
+    const read = this.beginRead();
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+        cache: "no-store",
+      });
+      if (!response.ok) return;
+      const receipt = readReceipt(await readResponsePayload(response));
+      if (
+        this.instanceId !== instanceId ||
+        this.edits.get(key) !== edit ||
+        receipt?.id !== id ||
+        receipt.instanceId !== instanceId ||
+        receipt.deskKey !== edit.deskKey ||
+        read <= edit.read
+      )
+        return;
+      // A failed or superseded read leaves the next poll eligible to check the same summary.
+      if (summary) edit.summaryTags = summary;
+      this.observeTags(edit, receipt.tags, read);
+    } catch {
+      // A later read can refresh the displayed tags; it cannot settle the write.
+    } finally {
+      delete edit.verifying;
+    }
+  }
+
+  private invalidate() {
+    for (const queryKey of CACHE_KEYS) void this.client.invalidateQueries({ queryKey });
+  }
+}
+
+const controllers = new WeakMap<QueryClient, SessionTags>();
+
+export function sessionTags(client: QueryClient): SessionTags {
+  let controller = controllers.get(client);
+  if (!controller) {
+    controller = new SessionTags(client);
+    controllers.set(client, controller);
+  }
+  return controller;
+}
