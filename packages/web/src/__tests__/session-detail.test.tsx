@@ -2811,7 +2811,12 @@ describe("SessionDetail voice input", () => {
     });
     render(<SessionDetail sessionId="api-a1" />);
     const railStart = await screen.findByRole("button", { name: "Start sidecar dev" });
-    fireEvent.click(screen.getByRole("button", { name: "Sidecars · 3" }));
+    const trigger = screen.getByRole("button", { name: "Sidecars · 3" });
+    const icon = trigger.querySelector("svg");
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(icon?.querySelector('path[d="M8.5 12h7"]')).toBeInTheDocument();
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
     const shortcuts = within(screen.getByRole("dialog", { name: "Sidecars" }));
     const stripStart = shortcuts.getByRole("button", { name: "Start sidecar dev" });
     act(() => {

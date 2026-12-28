@@ -18,6 +18,7 @@ import {
   PlayIcon,
   RestoreIcon,
 } from "@/components/icons/SessionActionIcons";
+import { SidecarIcon } from "@/components/icons/SidecarIcon";
 import { StopSquareIcon } from "@/components/VoiceInput";
 import { DataRow, RowIconButton } from "@/components/DataRow";
 import { SessionLinkBadge, useSessionLinkPrInfo } from "@/components/SessionLinkBadge";
@@ -215,20 +216,7 @@ function RunningSidecarIndicator({
         title={label}
         type="button"
       >
-        <svg
-          aria-hidden="true"
-          className="h-3 w-3"
-          fill="none"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth="1.5"
-          viewBox="0 0 24 24"
-        >
-          <path d="M9.5 7.5h-1.5a4.5 4.5 0 0 0 0 9h1.5" />
-          <path d="M14.5 7.5h1.5a4.5 4.5 0 0 1 0 9h-1.5" />
-          <path d="M8.5 12h7" />
-        </svg>
+        <SidecarIcon className="h-3 w-3" />
       </button>
       {open ? (
         <span

@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
-import { TerminalIcon } from "@/components/icons/TerminalIcon";
+import { SidecarIcon } from "@/components/icons/SidecarIcon";
 import { ArtifactOpenExternalIcon } from "@/components/icons/ArtifactOpenExternalIcon";
 import { StopSquareIcon } from "@/components/VoiceInput";
 import { Spinner } from "@/components/icons/Spinner";
@@ -176,7 +176,7 @@ export function SessionSidecarShortcuts(props: SidecarProps) {
         ref={buttonRef}
         type="button"
       >
-        <TerminalIcon />
+        <SidecarIcon />
         <span className="max-sm:hidden">Sidecars · {session.sidecars.length}</span>
       </button>
       {open ? (
