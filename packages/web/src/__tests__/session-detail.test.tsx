@@ -94,7 +94,6 @@ vi.mock("@/components/DirectTerminal", () => ({
   DirectTerminal: ({
     onClose,
     closeButtonRef,
-    closeButtonClassName,
     hideHeader,
     phone,
     requestAction,
@@ -103,7 +102,6 @@ vi.mock("@/components/DirectTerminal", () => ({
   }: {
     onClose?: () => void;
     closeButtonRef?: RefObject<HTMLButtonElement | null>;
-    closeButtonClassName?: string;
     hideHeader?: boolean;
     phone?: boolean;
     requestAction?: { label: string; onOpen: () => void };
@@ -127,12 +125,7 @@ vi.mock("@/components/DirectTerminal", () => ({
           </button>
         ) : null}
         {onClose ? (
-          <button
-            ref={closeButtonRef}
-            className={closeButtonClassName}
-            onClick={onClose}
-            type="button"
-          >
+          <button ref={closeButtonRef} onClick={onClose} type="button">
             {phone ? "Back" : "Close terminal"}
           </button>
         ) : null}
@@ -975,7 +968,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     return { origin, dialog };
   }
 
-  it.each(["Cancel", "✕", "backdrop"])(
+  it.each(["Cancel", "Close handoff", "backdrop"])(
     "returns desktop Handoff dialog focus after one refused request and %s",
     async (dismissal) => {
       let release!: (response: Response) => void;
@@ -995,6 +988,10 @@ describe("SessionDetail desktop dialog return focus", () => {
       submit.focus();
       fireEvent.click(submit);
       expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      const dismiss = within(dialog).getByRole("button", { name: "Close handoff" });
+      expect(dismiss).toBeDisabled();
+      expect(dismiss).toHaveClass("size-8");
+      expect(dismiss.querySelector("svg")).toHaveAttribute("stroke-width", "2");
       fireEvent.click(dialog);
       expect(dialog).toBeInTheDocument();
       await act(async () =>
@@ -6974,7 +6971,7 @@ describe("SessionDetail artifacts", () => {
     expect(screen.getByRole("button", { name: "Previous artifact" })).toBeDisabled();
     expect(screen.queryByText(/^\d+ \/ \d+$/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Close artifact preview" })).toHaveClass(
-      "text-[var(--color-text-tertiary)]",
+      "text-[var(--color-text-secondary)]",
     );
     expect(
       within(screen.getByRole("dialog")).getByRole("link", { name: "Download shot.png" }),
@@ -12134,7 +12131,6 @@ describe("SessionDetail functional panes", () => {
     const dialog = screen.getByRole("dialog", { name: "Terminal api-a1" });
     const close = within(dialog).getByRole("button", { name: "Close terminal", exact: true });
     expect(dialog).toHaveClass(styles.terminalFullscreenPane);
-    expect(close).toHaveClass(styles.paneFullscreenExit);
     expect(dialog).toContainElement(draft);
     expect(close).toHaveFocus();
     expect(screen.queryByRole("button", { name: "Exit fullscreen" })).not.toBeInTheDocument();
@@ -12328,7 +12324,7 @@ describe("SessionDetail functional panes", () => {
       within(dialog).queryByRole("button", { name: "Close terminal" }),
     ).not.toBeInTheDocument();
     const close = within(dialog).getByRole("button", { name: "Exit fullscreen" });
-    expect(close).toHaveClass(styles.paneFullscreenExit);
+    expect(close).toHaveClass("size-8");
     fireEvent.click(close);
     expect(screen.queryByRole("dialog", { name: "Terminal api-a1" })).not.toBeInTheDocument();
     expect(terminalMounted).not.toHaveBeenCalled();

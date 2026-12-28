@@ -597,7 +597,7 @@ describe("NeedsInputDialog questions", () => {
     await waitFor(() =>
       expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus(),
     );
-    expect(within(dialog).getByRole("button", { name: "Close dialog" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Close dialog" })).toHaveClass("size-8");
   });
 
   it("binds a draft to its question: a 409 text stays unsent when another source answers", async () => {

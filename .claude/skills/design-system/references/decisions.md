@@ -19,3 +19,4 @@ Append-only log of user design feedback turned into rules. Newest last. Each ent
   2026-12-28  empty controls clutter the phone agent page       hide empty shortcuts, retain progress and first-add actions                          patterns.md STATES
   2026-12-28  no hotkey hints on phones                         hide shortcut hints, keep keyboard access and terminal key buttons                   patterns.md COPY
   2026-12-28  restore the chain on the sidecar list button         SidecarIcon for sidecar lists, external-link icon for direct service links                patterns.md ICONS
+  2026-12-28  inconsistent Handoff close icon                   use IconCloseButton across overlay and modal headers                                 patterns.md OVERLAYS

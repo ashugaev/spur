@@ -114,7 +114,10 @@ describe("Filters modal", () => {
 
     openFilters();
     expect(screen.getByRole("dialog", { name: "Filters" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Close filters" })).toHaveTextContent("esc");
+    expect(screen.getByRole("button", { name: "Close filters" })).toHaveAttribute(
+      "title",
+      "Close filters (Esc)",
+    );
   });
 
   it("uses a close icon on phones and still accepts Escape", async () => {
@@ -126,7 +129,8 @@ describe("Filters modal", () => {
     render(<Dashboard />);
     fireEvent.click(await screen.findByRole("button", { name: "Filters" }));
     const close = screen.getByRole("button", { name: "Close filters" });
-    expect(close).not.toHaveTextContent("esc");
+    expect(close).toHaveAttribute("title", "Close filters");
+    expect(close).toHaveClass("after:size-11");
     expect(close.querySelector("svg")).toBeTruthy();
     fireEvent.keyDown(close, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Filters" })).toBeNull();

@@ -1323,15 +1323,7 @@ export function ArtifactLightbox({
               >
                 <ArtifactDownloadIcon />
               </a>
-              <IconCloseButton
-                idleTextClass={
-                  isPhone
-                    ? "text-[var(--color-text-secondary)]"
-                    : "text-[var(--color-text-tertiary)]"
-                }
-                label="Close artifact preview"
-                onClick={onClose}
-              />
+              <IconCloseButton label="Close artifact preview" onClick={onClose} />
             </div>
           </div>
         )}
@@ -1738,8 +1730,6 @@ function RuntimeContainer({
 const chipClass = `${FOCUS_RING_CLASS} ${styles.phoneTarget} inline-flex h-6 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] px-2 uppercase hover:bg-[var(--color-hover-overlay)]`;
 type PhonePane = keyof typeof phoneTitles | "runtime" | "sidecars";
 const DEFAULT_SESSION_PANE: SessionPane = "terminal";
-
-const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
 
 export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
@@ -3606,7 +3596,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   }
                 >
                   {fullscreen ? (
-                    <span className="font-bold uppercase">{activePane}</span>
+                    <span className="mr-auto font-bold uppercase">{activePane}</span>
                   ) : (
                     <Segmented
                       idPrefix={paneId}
@@ -3634,32 +3624,28 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       ]}
                     />
                   )}
-                  <button
-                    aria-label={fullscreen ? "Exit fullscreen" : "Open pane fullscreen"}
-                    className={
-                      fullscreen
-                        ? `${PANE_FULLSCREEN_EXIT_CLASS} ml-auto`
-                        : `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`
-                    }
-                    onClick={() => {
-                      if (fullscreen) closeFullscreen();
-                      else if (activePane === "terminal" && canAttach)
-                        syncTerminalFilter(session.id);
-                      else setExpandedPane(activePane);
-                    }}
-                    ref={fullscreen ? exitFullscreenRef : fullscreenButtonRef}
-                    type="button"
-                  >
-                    <SessionHeaderIcon>
-                      <path
-                        d={
-                          fullscreen
-                            ? "M6 6l12 12M18 6 6 18"
-                            : "M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"
-                        }
-                      />
-                    </SessionHeaderIcon>
-                  </button>
+                  {fullscreen ? (
+                    <IconCloseButton
+                      label="Exit fullscreen"
+                      onClick={closeFullscreen}
+                      ref={exitFullscreenRef}
+                    />
+                  ) : (
+                    <button
+                      aria-label="Open pane fullscreen"
+                      className={`${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`}
+                      onClick={() => {
+                        if (activePane === "terminal" && canAttach) syncTerminalFilter(session.id);
+                        else setExpandedPane(activePane);
+                      }}
+                      ref={fullscreenButtonRef}
+                      type="button"
+                    >
+                      <SessionHeaderIcon>
+                        <path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5" />
+                      </SessionHeaderIcon>
+                    </button>
+                  )}
                 </div>
               ) : null}
               <div
@@ -3684,9 +3670,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     phone={phone}
                     onClose={mainTerminalOpen ? closeFullscreen : undefined}
                     closeButtonRef={mainTerminalOpen ? exitFullscreenRef : undefined}
-                    closeButtonClassName={
-                      mainTerminalOpen ? `${PANE_FULLSCREEN_EXIT_CLASS} ms-1` : undefined
-                    }
                     hideHeader={!mainTerminalOpen}
                     showConnectionStatusInToolbar={phone || !mainTerminalOpen}
                     visible={terminalVisible}
@@ -4472,18 +4455,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       Logs {session.id}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    aria-label="Close logs"
-                    className="border border-transparent text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] focus-visible:border-[var(--color-accent)] focus-visible:outline-none"
+                  <IconCloseButton
+                    label="Close logs"
                     onClick={() => {
                       logsRequestId.current += 1;
                       setLogsRetrying(false);
                       setLogsOpen(false);
                     }}
-                  >
-                    ✕
-                  </button>
+                  />
                 </div>
                 <div className="flex-1 overflow-y-auto px-4 py-4">
                   {logsError ? (
@@ -4613,18 +4592,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         on that port.
                       </p>
                     </div>
-                    <button
-                      aria-label="Close port conflict"
-                      className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)] disabled:opacity-50"
+                    <IconCloseButton
+                      label="Close port conflict"
                       disabled={busyAction !== null}
                       onClick={() => {
                         setSidecarPortConflict(null);
                         setSelectedClearPort(null);
                       }}
-                      type="button"
-                    >
-                      ✕
-                    </button>
+                    />
                   </div>
                   <div className="space-y-3">
                     <label className="block">

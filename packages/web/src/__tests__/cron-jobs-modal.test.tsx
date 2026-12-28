@@ -306,22 +306,23 @@ describe("CronJob editor", () => {
     );
     const { rerender } = render(modal(false));
     const close = screen.getByRole("button", { name: "Close cron" });
-    expect(close).toHaveTextContent("esc");
+    expect(close).toHaveAttribute("title", "Close cron (Esc)");
     close.focus();
     rerender(modal(true));
     expect(close).toHaveFocus();
-    expect(close).not.toHaveTextContent("esc");
+    expect(close).toHaveAttribute("title", "Close cron");
+    expect(close).toHaveClass("after:size-11");
     expect(close.querySelector("svg")).toBeTruthy();
     await openEditor();
     const back = screen.getByRole("button", { name: "Close cron editor" });
-    expect(back).not.toHaveTextContent("esc");
+    expect(back).toHaveAttribute("title", "Close cron editor");
     expect(back.querySelector("svg")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Block 1 prompt"), { target: { value: "Unsaved" } });
     fireEvent.click(back);
     expect(confirm).toHaveBeenCalledOnce();
     expect(onClose).not.toHaveBeenCalled();
     rerender(modal(false));
-    expect(back).toHaveTextContent("esc");
+    expect(back).toHaveAttribute("title", "Close cron editor (Esc)");
     expect(screen.getByLabelText("Block 1 prompt")).toHaveValue("Unsaved");
   });
 

@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { CheckIcon } from "@/components/icons/CheckIcon";
-import { CloseIcon } from "@/components/icons/CloseIcon";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { LoadingBar } from "@/components/LoadingBar";
@@ -652,15 +652,7 @@ export function SnippetPanel({
         ref={attachDialog}
       >
         <div className="snippet-fs-header flex items-center gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2 max-[744px]:min-h-11">
-          <button
-            aria-label="Exit fullscreen"
-            className={ICON_BUTTON}
-            onClick={closeFullscreen}
-            ref={closeRef}
-            type="button"
-          >
-            <CloseIcon className="h-3 w-3" />
-          </button>
+          <IconCloseButton label="Exit fullscreen" onClick={closeFullscreen} ref={closeRef} />
           <span className="min-w-0 truncate font-bold uppercase tracking-label text-[var(--color-text-primary)]">
             {state.manifest.title}
           </span>

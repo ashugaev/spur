@@ -162,11 +162,7 @@ export function SessionSheet({
           <h2 className="text-meta font-bold uppercase tracking-label text-[var(--color-text-primary)]">
             {title}
           </h2>
-          <IconCloseButton
-            label={`Close ${title.toLowerCase()}`}
-            onClick={onClose}
-            sizeClass={PHONE_ICON_TARGET}
-          />
+          <IconCloseButton label={`Close ${title.toLowerCase()}`} onClick={onClose} />
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-3.5 [overflow-wrap:anywhere]">
           {children}

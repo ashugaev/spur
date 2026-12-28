@@ -1377,6 +1377,9 @@ describe("DirectTerminal scroll integration", () => {
       onClose: vi.fn(),
       title,
     });
+    const close = screen.getByRole("button", { name: "Close terminal" });
+    expect(close).toHaveClass("size-8");
+    expect(close.querySelector("svg")).toHaveClass("h-3.5", "w-3.5");
 
     const statusDot = screen.getByTestId("direct-terminal-header-status-dot");
     await waitFor(() => {

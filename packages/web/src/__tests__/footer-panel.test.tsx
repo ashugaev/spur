@@ -79,7 +79,7 @@ describe("FooterPanel", () => {
     expect(screen.getByTestId("sheet-scrim")).toBeInTheDocument();
   });
 
-  it("panel header closes with esc text on a mouse", () => {
+  it("panel header shows the Escape hint in its tooltip on a mouse", () => {
     stubMedia([]);
     open("panel");
     const dialog = screen.getByRole("dialog", { name: "Usage" });
@@ -88,17 +88,17 @@ describe("FooterPanel", () => {
       "max-h-[min(640px,calc(100dvh_-_1.5rem_-_var(--footer-popover-margin)))]",
     );
     const close = screen.getByRole("button", { name: "Close usage" });
-    expect(close).toHaveTextContent("esc");
+    expect(close).toHaveAttribute("title", "Close usage (Esc)");
     fireEvent.click(close);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("panel header closes with a 40px X on touch", () => {
+  it("keeps the panel header close target at 40px on touch", () => {
     stubMedia([TOUCH_POINTER_QUERY]);
     open("panel");
     const close = screen.getByRole("button", { name: "Close usage" });
-    expect(close).not.toHaveTextContent("esc");
-    expect(close.className).toContain("h-10 w-10");
+    expect(close).toHaveAttribute("title", "Close usage");
+    expect(close).toHaveClass("size-8", "touch:after:size-10");
   });
 
   it("shows an icon for a phone host even above the sheet width with a mouse", () => {
@@ -111,7 +111,8 @@ describe("FooterPanel", () => {
     const trigger = screen.getByRole("button", { name: "Trigger" });
     fireEvent.click(trigger);
     const close = screen.getByRole("button", { name: "Close usage" });
-    expect(close).not.toHaveTextContent("esc");
+    expect(close).toHaveAttribute("title", "Close usage");
+    expect(close).toHaveClass("after:size-11");
     expect(close.querySelector("svg")).toBeTruthy();
     fireEvent.click(close);
     expect(trigger).toHaveFocus();

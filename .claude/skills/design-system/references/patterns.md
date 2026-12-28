@@ -74,6 +74,7 @@ STATES
 OVERLAYS
 
   Modal: backdrop, elevated surface, modal shadow, Esc closes.
+  Use IconCloseButton for overlay and modal header dismissal, including fullscreen exit. Keep Back and domain actions distinct.
   Menu, popover, hover card: strong edge, overlay shadow, popover layer.
   Toast: above modals. Blocking overlay: above toasts.
 

@@ -5,6 +5,7 @@ import { AGENT_OPTIONS, type AgentName } from "@/lib/agents";
 import { AgentSelect } from "@/components/AgentSelect";
 import { BusyContent } from "@/components/BusyContent";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { ModelReasoningField } from "@/components/ModelReasoningField";
 import { QuotaOverrideDialog } from "@/components/QuotaOverrideDialog";
 import { RecoverActionDialog } from "@/components/RecoverActionDialog";
@@ -610,14 +611,11 @@ export function useSessionActionDialogs({
               >
                 Handoff
               </h2>
-              <button
-                className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
+              <IconCloseButton
+                label="Close handoff"
                 disabled={busy === "handoff"}
                 onClick={closeHandoff}
-                type="button"
-              >
-                ✕
-              </button>
+              />
             </div>
             {prLink ? (
               <div

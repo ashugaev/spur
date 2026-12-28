@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { Spinner } from "@/components/icons/Spinner";
-import { ShortcutCloseButton } from "@/components/ShortcutHints";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { CHECKBOX_CLASS, INPUT_CLASS } from "@/design/classes";
 import { AGENT_OPTIONS } from "@/lib/agents";
 import {
@@ -217,11 +217,7 @@ export function CronJobEditor({
           <span className="uppercase tracking-label">Cron</span> /{" "}
           {identity.triggerId ?? identity.sourceId}
         </h2>
-        <ShortcutCloseButton
-          label="Close cron editor"
-          className="uppercase text-[var(--color-text-secondary)] focus-visible:text-[var(--color-accent)]"
-          onClick={requestBack}
-        />
+        <IconCloseButton label="Close cron editor" onClick={requestBack} escapeHint />
       </div>
       {loading ? (
         <div

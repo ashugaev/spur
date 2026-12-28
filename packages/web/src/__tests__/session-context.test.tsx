@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SessionPaneBar, SessionPaneButtons, SessionSheet } from "@/components/SessionContext";
 import headerStyles from "@/components/SessionHeader.module.css";
+import { ShortcutHints } from "@/components/ShortcutHints";
 
 describe("SessionPaneButtons", () => {
   it("keeps Chat visible without a terminal, widgets or files", () => {
@@ -93,15 +94,17 @@ describe("SessionSheet", () => {
     opener.focus();
     const onClose = vi.fn();
     const { unmount } = render(
-      <SessionSheet title="Runtime" opener={opener} onClose={onClose}>
-        <button>Copy path</button>
-        <button hidden>Hidden</button>
-      </SessionSheet>,
+      <ShortcutHints phone>
+        <SessionSheet title="Runtime" opener={opener} onClose={onClose}>
+          <button>Copy path</button>
+          <button hidden>Hidden</button>
+        </SessionSheet>
+      </ShortcutHints>,
     );
     const sheet = screen.getByRole("dialog", { name: "Runtime" });
     expect(sheet).toHaveAttribute("aria-modal", "true");
     const close = within(sheet).getByRole("button", { name: "Close runtime" });
-    expect(close).toHaveClass("size-8", headerStyles.phoneTarget);
+    expect(close).toHaveClass("size-8", "after:size-11");
     expect(close).toHaveFocus();
     expect(document.documentElement.style.overflow).toBe("hidden");
     fireEvent.keyDown(close, { key: "Tab", shiftKey: true });

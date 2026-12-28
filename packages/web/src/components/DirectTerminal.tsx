@@ -21,6 +21,7 @@ import type { FitAddon as FitAddonType } from "@xterm/addon-fit";
 import type { Terminal as TerminalType } from "xterm";
 import { FOCUS_RING_CLASS, SAFE_GAP_X_CLASS } from "@/design/classes";
 import { ChatIcon } from "@/components/icons/ChatIcon";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { Spinner } from "@/components/icons/Spinner";
 import { getTerminalTheme } from "@/design/colors";
 import { cn } from "@/lib/cn";
@@ -62,7 +63,6 @@ interface DirectTerminalProps {
   title?: string;
   onClose?: () => void;
   closeButtonRef?: RefObject<HTMLButtonElement | null>;
-  closeButtonClassName?: string;
   /** Embedded in a dialog that already carries a title and close button. */
   hideHeader?: boolean;
   showConnectionStatusInToolbar?: boolean;
@@ -267,7 +267,6 @@ export function DirectTerminal({
   title,
   onClose,
   closeButtonRef,
-  closeButtonClassName,
   hideHeader = false,
   showConnectionStatusInToolbar = false,
   phone = false,
@@ -1110,27 +1109,7 @@ export function DirectTerminal({
             {model ? ` • ${model}` : null}
           </div>
           {onClose && !phone ? (
-            <button
-              ref={closeButtonRef}
-              aria-label="Close terminal"
-              className={
-                closeButtonClassName ??
-                "inline-flex h-7 w-7 shrink-0 items-center justify-center text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)]"
-              }
-              onClick={onClose}
-              type="button"
-            >
-              <svg
-                aria-hidden="true"
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                viewBox="0 0 24 24"
-              >
-                <path d="M6 6l12 12M18 6L6 18" />
-              </svg>
-            </button>
+            <IconCloseButton ref={closeButtonRef} label="Close terminal" onClick={onClose} />
           ) : null}
         </div>
       )}

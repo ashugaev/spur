@@ -425,7 +425,7 @@ describe("SnippetPanel structure", () => {
     expect(dlg.tagName).toBe("DIALOG");
     expect(frame.tagName).toBe("IFRAME");
     expect(close).toBe(screen.getByRole("button", { name: "Exit fullscreen" }));
-    expect(close).toHaveClass("max-[744px]:after:-inset-[10px]");
+    expect(close).toHaveClass("size-8");
     expect(dlg.firstElementChild).toContainElement(close);
     fireEvent.click(close);
     expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);

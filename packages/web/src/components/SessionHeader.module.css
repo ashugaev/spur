@@ -224,19 +224,6 @@
   padding-block: 8px;
 }
 
-.paneFullscreenExit {
-  width: 28px;
-  height: 28px;
-  border-color: var(--color-input-border);
-}
-
-.paneFullscreenExit > svg {
-  width: 16px;
-  height: 16px;
-  stroke-linecap: butt;
-  stroke-width: 2;
-}
-
 .inlinePanePage {
   /* Leave the footer space reserved by the body outside the pane grid. */
   min-height: 0;
@@ -418,10 +405,6 @@
     position: absolute;
     inset: -5px;
     content: "";
-  }
-
-  .paneFullscreenExit::after {
-    inset: -7px;
   }
 
   .paneBar [role="tab"]::after {

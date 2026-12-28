@@ -366,12 +366,7 @@ function Strip({
       >
         {state === "elsewhere" ? null : counter}
       </span>
-      <IconCloseButton
-        idleTextClass="border-transparent text-[var(--color-text-secondary)]"
-        label="Close dialog"
-        sizeClass="h-7 w-7 max-sm:h-11 max-sm:w-11"
-        onClick={onClose}
-      />
+      <IconCloseButton label="Close dialog" onClick={onClose} />
     </div>
   );
 }

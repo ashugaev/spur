@@ -36,6 +36,7 @@ STRUCTURE
   E21  delayed or view-local tag changes            review                  TagEditor, patterns.md STATES
   E22  empty phone agent shortcuts without actions  review                  patterns.md STATES
   E23  visible or announced keyboard hints on phones  review                patterns.md COPY
+  E24  custom overlay header close controls         review                  IconCloseButton, patterns.md OVERLAYS
 
 
 PROMOTING A REVIEW CHECK TO THE GUARD

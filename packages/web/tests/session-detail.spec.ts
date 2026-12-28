@@ -6427,10 +6427,10 @@ for (const touch of [false, true]) {
           const dialog = page.getByRole("dialog", { name: `${pane.toLowerCase()} ${session.id}` });
           const close = dialog.getByRole("button", { name: "Exit fullscreen", exact: true });
           await expectHitRegion(close);
-          await expect(close).toHaveCSS("width", "28px");
-          await expect(close).toHaveCSS("height", "28px");
+          await expect(close).toHaveCSS("width", "32px");
+          await expect(close).toHaveCSS("height", "32px");
           await expect(close).toHaveCSS("border-top-width", "1px");
-          await expect(close.locator("svg")).toHaveCSS("width", "16px");
+          await expect(close.locator("svg")).toHaveCSS("width", "14px");
           await expect(close.locator("..")).toHaveCSS("padding-bottom", "8px");
           await close.press("Escape");
           await expect(fullscreen).toBeFocused();
@@ -6777,10 +6777,10 @@ test.describe("S6: Terminal modal from detail page", () => {
       await terminal.evaluate((node) => getComputedStyle(node).backgroundColor),
     );
     const close = dialog.getByRole("button", { name: "Close terminal", exact: true });
-    await expect(close).toHaveCSS("width", "28px");
-    await expect(close).toHaveCSS("height", "28px");
+    await expect(close).toHaveCSS("width", "32px");
+    await expect(close).toHaveCSS("height", "32px");
     await expect(close).toHaveCSS("border-top-width", "1px");
-    await expect(close.locator("svg")).toHaveCSS("width", "16px");
+    await expect(close.locator("svg")).toHaveCSS("width", "14px");
     await expect(header).toHaveCSS("padding-bottom", "8px");
     await expect(close).toBeFocused();
     await expect(dialog.getByTestId("direct-terminal-surface")).toHaveCSS("padding-left", "6px");
