@@ -122,7 +122,7 @@ async function open(
     await page.getByRole("textbox", { name: "Prompt...", exact: true }).fill("Verify reasoning");
   } else if (surface === "Desk spawn") {
     await page
-      .getByRole("combobox", { name: phone ? "Agent" : "Desk spawn agent" })
+      .getByRole("combobox", { name: phone ? "Agent" : "Desk spawn agent", exact: true })
       .selectOption(agent);
     await page
       .getByRole("textbox", { name: phone ? "Agent prompt" : "Desk agent prompt" })
@@ -350,7 +350,8 @@ test.describe("Reasoning selector browser intent", () => {
     test(`${surface}: incompatible model resets surface intent`, async ({ page }) => {
       const select = await open(page, surface);
       await select.selectOption("high");
-      await page.getByRole("button", { name: `${surface} model` }).click();
+      const name = surface === "Desk spawn" ? /^(Desk spawn|Agent) model$/ : `${surface} model`;
+      await page.getByRole("button", { name, exact: true }).click();
       await page.getByRole("menuitem", { name: /Unsupported model/ }).click();
       await expect(select).toBeDisabled();
       await expect(select.locator("option")).toHaveText("Reasoning · Not supported");
