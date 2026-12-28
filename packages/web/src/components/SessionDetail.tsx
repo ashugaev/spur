@@ -18,7 +18,6 @@ import {
 import { BusyContent } from "@/components/BusyContent";
 import { PendingLaunchBanner } from "@/components/PendingLaunchBanner";
 import { SubmitFailedBanner } from "@/components/SubmitFailedBanner";
-import { CenteredLoader } from "@/components/CenteredLoader";
 import { TokenCount } from "@/components/TokenCount";
 import { SessionLoadState, type SessionLoadFailure } from "@/components/SessionLoadState";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
@@ -28,7 +27,8 @@ import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOve
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { artifactUrl, useSessionActionDialogs } from "@/components/SessionActionDialogs";
 import { TitleEditDialog } from "@/components/TitleEditDialog";
-import { SessionBackLink, SessionHeader, SessionHeaderSkeleton } from "@/components/SessionHeader";
+import { SessionBackLink, SessionHeader } from "@/components/SessionHeader";
+import { SessionLoading } from "@/components/SessionLoading";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import {
   SessionPaneBar,
@@ -3302,7 +3302,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       data-session-page
       className={cn(
         "mx-auto flex min-h-dvh w-full flex-col px-2 py-4",
-        session
+        session || !error
           ? styles.sessionPage
           : "max-w-[1500px] max-sm:min-h-[calc(100dvh-1.5rem)] sm:px-5 lg:px-6",
         fluidInlinePane && styles.inlinePanePage,
@@ -4700,10 +4700,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           <SessionLoadState failure={error} onRetry={loadSession} />
         </>
       ) : (
-        <>
-          <SessionHeaderSkeleton projectId={projectId} />
-          <CenteredLoader className="flex-1" label="Loading session" />
-        </>
+        <SessionLoading projectId={projectId} />
       )}
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </main>

@@ -8906,6 +8906,43 @@ describe("SessionDetail load state", () => {
     window.history.replaceState(null, "", "/sessions/api-a1");
   });
 
+  it("shows one project-aware loader only while the first session is pending", async () => {
+    let release!: () => void;
+    const gate = () => new Promise<void>((resolve) => (release = resolve));
+    let polls = 0;
+    vi.spyOn(global, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "/api/sessions/api-a1") {
+        polls++;
+        await gate();
+        return Response.json(sessionFixture());
+      }
+      if (url === "/api/sessions/api-a1/conversation") return Response.json(conversationFixture());
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<SessionDetail sessionId="api-a1" projectId="my project" />);
+    const loading = screen.getByRole("status", { name: "Loading session" });
+    expect(screen.getByRole("status")).toBe(loading);
+    expect(screen.getByRole("main")).toHaveClass(styles.sessionPage);
+    expect(screen.getByRole("link", { name: "Back to dashboard" })).toHaveAttribute(
+      "href",
+      "/?project=my%20project",
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+    await act(async () => release());
+    const title = await screen.findByRole("heading", { name: "Fix auth" });
+    expect(loading).not.toBeInTheDocument();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(polls).toBe(2);
+    expect(title).toBeVisible();
+    expect(screen.queryByRole("status", { name: "Loading session" })).toBeNull();
+    await act(async () => release());
+  });
+
   it.each(["Daemon is starting", `Session not found\n${"detail".repeat(80)}`])(
     "preserves load error detail and recovers with Retry: %s",
     async (detail) => {
@@ -8933,6 +8970,7 @@ describe("SessionDetail load state", () => {
       render(<SessionDetail sessionId="api-a1" />);
       const testId = isStarting ? "session-load-starting" : "session-load-failed";
       const card = await screen.findByTestId(testId);
+      expect(screen.queryByRole("status", { name: "Loading session" })).toBeNull();
       if (!isStarting) {
         expect(card).toHaveTextContent(detail.replace(/\n/, " "));
       }
