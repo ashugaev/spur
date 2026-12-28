@@ -27,6 +27,10 @@ export function useTags(): TagsContextValue {
 
 export function useSessionTags(client: QueryClient) {
   const controller = sessionTags(client);
-  const version = useSyncExternalStore(controller.subscribe, controller.snapshot, controller.snapshot);
+  const version = useSyncExternalStore(
+    controller.subscribe,
+    controller.snapshot,
+    controller.snapshot,
+  );
   return [controller, version] as const;
 }

@@ -669,7 +669,11 @@ export function useSessionActionDialogs({
                 onAddFiles={() => {}}
                 onChange={setHandoffNotes}
                 onRemoveAttachment={() => {}}
-                placeholder={voicePlaceholder("Optional notes for the next agent...", handoffVoice, showHints)}
+                placeholder={voicePlaceholder(
+                  "Optional notes for the next agent...",
+                  handoffVoice,
+                  showHints,
+                )}
                 textareaRef={handoffNotesRef}
                 value={handoffNotes}
                 voice={handoffVoice}

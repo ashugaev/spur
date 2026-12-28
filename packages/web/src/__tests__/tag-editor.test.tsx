@@ -22,10 +22,18 @@ function renderEditor(
   function Editor() {
     const [opener, setOpener] = useState<HTMLElement | null>(null);
     if (variant !== "sheet") return <TagEditor session={session} variant={variant} />;
-    return <>
-      {tags.length === 0 ? <button onClick={(event) => setOpener(event.currentTarget)}>Add tag</button> : null}
-      <TagEditor session={session} variant="sheet" sheet={{ opener, onOpen: setOpener, onClose: () => setOpener(null) }} />
-    </>;
+    return (
+      <>
+        {tags.length === 0 ? (
+          <button onClick={(event) => setOpener(event.currentTarget)}>Add tag</button>
+        ) : null}
+        <TagEditor
+          session={session}
+          variant="sheet"
+          sheet={{ opener, onOpen: setOpener, onClose: () => setOpener(null) }}
+        />
+      </>
+    );
   }
   return render(
     <TagsContext.Provider value={value}>
@@ -77,14 +85,20 @@ describe("TagEditor dots variant", () => {
     expect(screen.queryByText("A defect to fix")).toBeNull();
 
     fireEvent.click(screen.getByText("Documentation only"));
-    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: ["docs"], remove: [] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), {
+      add: ["docs"],
+      remove: [],
+    });
   });
 
   it("removes an applied tag from the popover", () => {
     renderEditor(["bug"], "dots");
     fireEvent.click(screen.getByLabelText("Manage tags"));
     fireEvent.click(screen.getByLabelText("Remove tag bug"));
-    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: [], remove: ["bug"] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), {
+      add: [],
+      remove: ["bug"],
+    });
   });
 
   it("closes the popover on Escape", () => {
@@ -126,7 +140,9 @@ describe("TagEditor phone sheet", () => {
     const option = within(dialog).getByRole("checkbox", { name: "bug" });
     expect(option).toHaveFocus();
     fireEvent.keyDown(option, { key: "Enter" });
-    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: ["bug"] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), {
+      add: ["bug"],
+    });
   });
 
   it("permits orphan removal during a catalog error", () => {
@@ -138,14 +154,16 @@ describe("TagEditor phone sheet", () => {
     expect(reloadCatalog).toHaveBeenCalledOnce();
     const option = screen.getByRole("checkbox", { name: "retired" });
     fireEvent.click(option);
-    expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), { remove: ["retired"] });
+    expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), {
+      remove: ["retired"],
+    });
   });
 
   it("distinguishes loading the catalog from an empty result", () => {
     renderEditor([], "sheet", { catalogStatus: "pending" });
     expect(screen.queryByRole("button", { name: "Tags · 0" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add tag" }));
-    expect(screen.getByRole("status")).toHaveTextContent("Loading tags");
+    expect(screen.getByRole("status", { name: "Loading tags" })).toHaveTextContent(/^$/);
     expect(screen.queryByText("No tags")).not.toBeInTheDocument();
   });
 
@@ -169,7 +187,9 @@ describe("TagEditor phone sheet", () => {
     expect(applyTags).not.toHaveBeenCalled();
     fireEvent.change(filter, { target: { value: "" } });
     fireEvent.keyDown(filter, { key: "Backspace" });
-    expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), { remove: ["docs"] });
+    expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), {
+      remove: ["docs"],
+    });
   });
 });
 
@@ -192,7 +212,10 @@ describe("TagEditor header variant", () => {
     renderEditor(["bug"], "header");
     fireEvent.click(screen.getByLabelText("Manage tags"));
     fireEvent.click(screen.getByText("Documentation only"));
-    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: ["docs"], remove: [] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), {
+      add: ["docs"],
+      remove: [],
+    });
   });
 
   it("stays visible at all widths (not hidden below sm)", () => {

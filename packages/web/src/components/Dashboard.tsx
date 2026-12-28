@@ -1584,9 +1584,10 @@ export function Dashboard() {
   }, [lifecycleVersion, showErrorToast]);
   const rawSessions = data?.sessions ?? [];
   const effectiveRawSessions = useMemo(
-    () => lifecycleRef.current.project(rawSessions).map((row) =>
-      tags.projectSnapshot(requestAnswers.project(row)),
-    ),
+    () =>
+      lifecycleRef.current
+        .project(rawSessions)
+        .map((row) => tags.projectSnapshot(requestAnswers.project(row))),
     [answerVersion, lifecycleVersion, rawSessions, tags, tagVersion],
   );
   const readingSessionPages = sessionsFetching && !!data?.nextCursor;
@@ -2761,7 +2762,9 @@ export function Dashboard() {
     () => ({
       catalog: tagCatalog,
       isPending: tags.isPending,
-      applyTags: (session, change) => { void tags.apply(session, change); },
+      applyTags: (session, change) => {
+        void tags.apply(session, change);
+      },
     }),
     [tagCatalog, tags, tagVersion],
   );
@@ -3227,7 +3230,7 @@ export function Dashboard() {
     terminalDetail.lifecycle?.revision === listedTerminal.lifecycle?.revision &&
     terminalDetail.updatedAt >= listedTerminal.updatedAt
       ? terminalDetail
-      : listedTerminal ?? terminalDetail;
+      : (listedTerminal ?? terminalDetail);
   const terminalSession =
     terminalCandidate?.runtimeAlive &&
     !isTerminalSession(terminalCandidate) &&

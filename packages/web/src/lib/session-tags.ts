@@ -45,7 +45,10 @@ function sameTags(first: string[], second: string[]): boolean {
 
 function readReceipt(value: unknown): Receipt | undefined {
   if (
-    typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "string"
+    typeof value !== "object" ||
+    value === null ||
+    !("id" in value) ||
+    typeof value.id !== "string"
   ) {
     return;
   }
@@ -59,8 +62,10 @@ function readReceipt(value: unknown): Receipt | undefined {
     return;
   const deskKey = sessionDeskKey({
     id: value.id,
-    workspaceId: "workspaceId" in value && typeof value.workspaceId === "string"
-      ? value.workspaceId : undefined,
+    workspaceId:
+      "workspaceId" in value && typeof value.workspaceId === "string"
+        ? value.workspaceId
+        : undefined,
     deskId: "deskId" in value && typeof value.deskId === "string" ? value.deskId : undefined,
   });
   return { id: value.id, deskKey, instanceId: lifecycle.instanceId, tags: tags ?? [] };
@@ -136,7 +141,8 @@ export class SessionTags {
     // One authoritative observation per desk and read; prefer the caller over a cached sibling.
     for (const [key, edit] of this.edits) {
       if (read <= edit.read) continue;
-      const row = rows.find((row) => row.id === edit.caller && snapshotKey(row) === key) ??
+      const row =
+        rows.find((row) => row.id === edit.caller && snapshotKey(row) === key) ??
         rows.find((row) => snapshotKey(row) === key);
       if (!row || row.lifecycle.instanceId !== instanceId) continue;
       const tags = row.slots?.tags ?? [];
@@ -167,7 +173,9 @@ export class SessionTags {
     row.lifecycle?.instanceId === this.instanceId && this.pendingByDesk.has(row.deskKey);
 
   private editFor(row: SessionTagTarget) {
-    return row.lifecycle?.instanceId === this.instanceId ? this.edits.get(ownerKey(row)) : undefined;
+    return row.lifecycle?.instanceId === this.instanceId
+      ? this.edits.get(ownerKey(row))
+      : undefined;
   }
 
   private patchCaches() {
@@ -227,7 +235,11 @@ export class SessionTags {
       if (response.ok) {
         const receipt = readReceipt(await readResponsePayload(response));
         if (!ownsEdit()) return;
-        if (receipt?.id === row.id && receipt.instanceId === instanceId && receipt.deskKey === row.deskKey) {
+        if (
+          receipt?.id === row.id &&
+          receipt.instanceId === instanceId &&
+          receipt.deskKey === row.deskKey
+        ) {
           edit.read = this.reads;
           edit.confirmed = receipt.tags;
           this.reconcile(edit, receipt.tags);
@@ -251,9 +263,11 @@ export class SessionTags {
     if (!ownsEdit()) return;
     edit.phase = "unknown";
     edit.read = this.reads;
-    this.reportError(failure
-      ? `${failure}. Refresh to check the tags.`
-      : "Tag change unconfirmed. Refresh to check the tags.");
+    this.reportError(
+      failure
+        ? `${failure}. Refresh to check the tags.`
+        : "Tag change unconfirmed. Refresh to check the tags.",
+    );
     await this.verify(instanceId, key, edit, row.id);
     if (ownsEdit()) this.invalidate();
   }
@@ -263,13 +277,20 @@ export class SessionTags {
     edit.verifying = true;
     const read = this.beginRead();
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { cache: "no-store" });
+      const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+        cache: "no-store",
+      });
       if (!response.ok) return;
       const receipt = readReceipt(await readResponsePayload(response));
       if (
-        this.instanceId !== instanceId || this.edits.get(key) !== edit || receipt?.id !== id ||
-        receipt.instanceId !== instanceId || receipt.deskKey !== edit.deskKey || read <= edit.read
-      ) return;
+        this.instanceId !== instanceId ||
+        this.edits.get(key) !== edit ||
+        receipt?.id !== id ||
+        receipt.instanceId !== instanceId ||
+        receipt.deskKey !== edit.deskKey ||
+        read <= edit.read
+      )
+        return;
       edit.read = read;
       edit.confirmed = receipt.tags;
       if (edit.phase !== "sending") this.reconcile(edit, receipt.tags);

@@ -3658,7 +3658,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               >
                 {canAttach &&
                 terminalIdentity &&
-                (mainTerminalOpen || terminalAsk || (!phone && terminalOpenedFor === terminalIdentity)) ? (
+                (mainTerminalOpen ||
+                  terminalAsk ||
+                  (!phone && terminalOpenedFor === terminalIdentity)) ? (
                   <DirectTerminal
                     key={terminalIdentity}
                     sessionId={session.tmuxSession!}

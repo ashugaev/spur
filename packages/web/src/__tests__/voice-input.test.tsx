@@ -90,7 +90,10 @@ describe("VoiceInput", () => {
     expect(mic).toHaveAttribute("title", "Start voice recording");
     expect(mic).not.toHaveAttribute("aria-keyshortcuts");
     expect(screen.getByText("Recording")).toBeVisible();
-    expect(within(dialog).getByRole("textbox")).toHaveAttribute("placeholder", "Edit transcription...");
+    expect(within(dialog).getByRole("textbox")).toHaveAttribute(
+      "placeholder",
+      "Edit transcription...",
+    );
     expect(dialog).not.toHaveTextContent("⌘");
     fireEvent.keyDown(dialog, { key: "Enter", metaKey: true });
     expect(onInsert).toHaveBeenCalledWith("terminal hotkey insert");

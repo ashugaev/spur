@@ -37,13 +37,18 @@ describe("shared session tags", () => {
     const frozen: SpurSessionView = { ...view("desk-closed", ["frozen"]), status: "completed" };
     const unrelated = view("unrelated");
     const keys = [["sessions"], ["sessions", "closed", "test"], ["dashboard-project-facets"]];
-    for (const key of keys) client.setQueryData(key, { revision: "history", sessions: [first, sibling, frozen, unrelated] });
+    for (const key of keys)
+      client.setQueryData(key, {
+        revision: "history",
+        sessions: [first, sibling, frozen, unrelated],
+      });
     controller.observe("first", [first, sibling, frozen, unrelated], controller.beginRead());
 
     const post = Promise.withResolvers<Response>();
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       if (url === "/api/sessions/desk-first/tags") return post.promise;
-      if (url === "/api/sessions/unrelated/tags") return Response.json(view("unrelated", ["separate"]));
+      if (url === "/api/sessions/unrelated/tags")
+        return Response.json(view("unrelated", ["separate"]));
       throw new Error(`Unexpected fetch: ${String(url)}`);
     });
     const editing = controller.apply(toDashboardSession(first), { add: ["bug"] });
@@ -57,7 +62,12 @@ describe("shared session tags", () => {
     for (const key of keys) {
       const cache = client.getQueryData<{ revision: string; sessions: SpurSessionView[] }>(key);
       expect(cache?.revision).toBe("history");
-      expect(cache?.sessions.map((row) => row.slots?.tags)).toEqual([["bug"], ["bug"], ["frozen"], ["separate"]]);
+      expect(cache?.sessions.map((row) => row.slots?.tags)).toEqual([
+        ["bug"],
+        ["bug"],
+        ["frozen"],
+        ["separate"],
+      ]);
     }
 
     const late = controller.beginRead();
@@ -66,7 +76,9 @@ describe("shared session tags", () => {
     const stale = { ...sibling, slots: { title: "Concurrent title", links: [], tags: [] } };
     controller.observe("first", [stale], late, true);
     expect(controller.projectSnapshot(stale).slots).toEqual({
-      title: "Concurrent title", links: [], tags: ["bug", "server"],
+      title: "Concurrent title",
+      links: [],
+      tags: ["bug", "server"],
     });
     expect(controller.isPending(toDashboardSession(first))).toBe(false);
   });
@@ -104,7 +116,10 @@ describe("shared session tags", () => {
     expect(controller.isPending(toDashboardSession(source))).toBe(true);
     expect(report).toHaveBeenCalledWith("Tag change unconfirmed. Refresh to check the tags.");
     await controller.apply(toDashboardSession(source), { remove: ["bug"] });
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/api/sessions/desk-first/tags", "/api/sessions/desk-first"]);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      "/api/sessions/desk-first/tags",
+      "/api/sessions/desk-first",
+    ]);
     const sibling = view("desk-sibling", ["bug"]);
     fetch.mockResolvedValueOnce(Response.json(sibling));
     controller.observe("first", [sibling], controller.beginRead());
@@ -135,13 +150,16 @@ describe("shared session tags", () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first");
     controller.observe("first", [source], controller.beginRead());
-    const fetch = vi.spyOn(globalThis, "fetch")
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(Response.json(view(source.id, ["first edit"])))
       .mockResolvedValueOnce(Response.json(view(source.id, ["external edit"])));
     await controller.apply(toDashboardSession(source), { add: ["first edit"] });
     controller.observe("first", [source], controller.beginRead());
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["first edit"]);
     expect(fetch.mock.calls[1]?.[0]).toBe(`/api/sessions/${source.id}`);
-    await vi.waitFor(() => expect(controller.project(toDashboardSession(source)).tags).toEqual(["external edit"]));
+    await vi.waitFor(() =>
+      expect(controller.project(toDashboardSession(source)).tags).toEqual(["external edit"]),
+    );
   });
 });
