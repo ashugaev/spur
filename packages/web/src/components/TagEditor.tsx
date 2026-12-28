@@ -36,11 +36,11 @@ type EditorControls = Pick<TagsContextValue, "catalog" | "catalogStatus" | "relo
 const MAX_DOTS = 4;
 const MAX_PHONE_TAGS = 3;
 
-function PlusIcon() {
+export function TagPlusIcon({ className = "h-2.5 w-2.5" }: { className?: string }) {
   return (
     <svg
       aria-hidden="true"
-      className="h-2.5 w-2.5"
+      className={className}
       fill="none"
       stroke="currentColor"
       strokeLinecap="round"
@@ -397,7 +397,7 @@ function PopoverTagEditor({ applied, catalog, variant, disabled, pending, toggle
           ref={buttonRef}
           type="button"
         >
-          <PlusIcon />
+          <TagPlusIcon />
           Tag
         </button>
         {popover}
@@ -420,7 +420,7 @@ function PopoverTagEditor({ applied, catalog, variant, disabled, pending, toggle
       >
         {applied.length === 0 ? (
           <span className="inline-flex h-4 w-4 items-center justify-center border border-[var(--color-border-subtle)]">
-            <PlusIcon />
+            <TagPlusIcon />
           </span>
         ) : (
           <span className="inline-flex items-center">

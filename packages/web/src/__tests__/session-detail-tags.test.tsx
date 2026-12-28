@@ -103,7 +103,9 @@ describe("SessionDetail tag flow", () => {
           <SessionDetail sessionId="api-a1" />
         </QueryClientProvider>,
       );
-      fireEvent.click(await screen.findByLabelText("Tags · 0"));
+      fireEvent.click(await screen.findByRole("button", { name: "Task actions" }));
+      expect(screen.queryByLabelText("Tags · 0")).not.toBeInTheDocument();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Add tag" }));
       const bug = await screen.findByRole("checkbox", { name: "bug" });
       fireEvent.click(bug);
       expect(bug).toBeChecked();
@@ -134,13 +136,14 @@ describe("SessionDetail tag flow", () => {
       );
       await waitFor(() => expect(bug).toBeEnabled());
       expect(cached()).toEqual(tags);
-      expect(screen.getByLabelText(`Tags · ${tags.length}`)).toBeInTheDocument();
       if (accepted) {
+        expect(screen.getByLabelText(`Tags · ${tags.length}`)).toBeInTheDocument();
         expect(bug).toBeChecked();
         expect(screen.getByRole("checkbox", { name: "docs" })).toBeChecked();
       } else {
         expect(bug).not.toBeChecked();
-        expect(screen.getByText("Tag rejected")).toBeInTheDocument();
+        expect(screen.queryByLabelText("Tags · 0")).not.toBeInTheDocument();
+        expect(screen.getByText(/Tag rejected/)).toBeInTheDocument();
       }
     },
   );
@@ -185,7 +188,7 @@ describe("SessionDetail tag flow", () => {
       if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
         postBody = JSON.parse(String(init.body));
         applied = ["bug"];
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return Response.json(sessionFixture(applied));
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -234,9 +237,9 @@ describe("SessionDetail tag flow", () => {
     fireEvent.click(await screen.findByLabelText("Manage tags"));
     fireEvent.click(await screen.findByText("A defect to fix"));
 
-    expect(await screen.findByText("Tag update rejected")).toBeInTheDocument();
+    expect(await screen.findByText(/Tag update rejected.*Refresh/)).toBeInTheDocument();
     // No chip was added: the popover closed and the session still carries no tags,
     // so "bug" appears nowhere (neither as a chip nor as an open add option).
-    expect(screen.queryByText("bug")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("bug")).not.toBeInTheDocument());
   });
 });

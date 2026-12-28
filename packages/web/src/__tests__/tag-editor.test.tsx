@@ -1,8 +1,9 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TagEditor } from "@/components/TagEditor.js";
 import { TagsContext, type TagsContextValue } from "@/components/TagsContext.js";
-import type { DashboardSession } from "@/lib/types.js";
+import type { SessionTagTarget } from "@/lib/session-tags.js";
 
 const applyTags = vi.fn().mockResolvedValue(undefined);
 
@@ -16,11 +17,19 @@ function renderEditor(
   variant: "dots" | "header" | "sheet",
   catalogState: Pick<TagsContextValue, "catalogStatus" | "reloadCatalog"> = {},
 ) {
-  const session = { id: "api-a1", tags } as unknown as DashboardSession;
-  const value: TagsContextValue = { catalog, applyTags, ...catalogState };
+  const session: SessionTagTarget = { id: "api-a1", deskKey: "api-a1", status: "running", tags };
+  const value: TagsContextValue = { catalog, applyTags, isPending: () => false, ...catalogState };
+  function Editor() {
+    const [opener, setOpener] = useState<HTMLElement | null>(null);
+    if (variant !== "sheet") return <TagEditor session={session} variant={variant} />;
+    return <>
+      {tags.length === 0 ? <button onClick={(event) => setOpener(event.currentTarget)}>Add tag</button> : null}
+      <TagEditor session={session} variant="sheet" sheet={{ opener, onOpen: setOpener, onClose: () => setOpener(null) }} />
+    </>;
+  }
   return render(
     <TagsContext.Provider value={value}>
-      <TagEditor session={session} variant={variant} />
+      <Editor />
     </TagsContext.Provider>,
   );
 }
@@ -68,14 +77,14 @@ describe("TagEditor dots variant", () => {
     expect(screen.queryByText("A defect to fix")).toBeNull();
 
     fireEvent.click(screen.getByText("Documentation only"));
-    expect(applyTags).toHaveBeenCalledWith("api-a1", { add: ["docs"], remove: [] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: ["docs"], remove: [] });
   });
 
   it("removes an applied tag from the popover", () => {
     renderEditor(["bug"], "dots");
     fireEvent.click(screen.getByLabelText("Manage tags"));
     fireEvent.click(screen.getByLabelText("Remove tag bug"));
-    expect(applyTags).toHaveBeenCalledWith("api-a1", { add: [], remove: ["bug"] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: [], remove: ["bug"] });
   });
 
   it("closes the popover on Escape", () => {
@@ -116,13 +125,11 @@ describe("TagEditor phone sheet", () => {
     const option = within(dialog).getByRole("checkbox", { name: "bug" });
     expect(option).toHaveFocus();
     fireEvent.keyDown(option, { key: "Enter" });
-    expect(applyTags).toHaveBeenCalledWith("api-a1", { add: ["bug"] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: ["bug"] });
   });
 
-  it("permits orphan removal during a catalog error and blocks duplicate changes", async () => {
+  it("permits orphan removal during a catalog error", () => {
     const reloadCatalog = vi.fn();
-    const response = Promise.withResolvers<void>();
-    applyTags.mockReturnValueOnce(response.promise);
     renderEditor(["retired"], "sheet", { catalogStatus: "error", reloadCatalog });
     fireEvent.click(screen.getByRole("button", { name: "Tags · 1" }));
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load tags.");
@@ -130,16 +137,13 @@ describe("TagEditor phone sheet", () => {
     expect(reloadCatalog).toHaveBeenCalledOnce();
     const option = screen.getByRole("checkbox", { name: "retired" });
     fireEvent.click(option);
-    fireEvent.click(option);
-    expect(applyTags).toHaveBeenCalledExactlyOnceWith("api-a1", { remove: ["retired"] });
-    expect(option).toBeDisabled();
-    await act(async () => response.resolve());
-    expect(option).not.toBeDisabled();
+    expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), { remove: ["retired"] });
   });
 
   it("distinguishes loading the catalog from an empty result", () => {
     renderEditor([], "sheet", { catalogStatus: "pending" });
-    fireEvent.click(screen.getByRole("button", { name: "Tags · 0" }));
+    expect(screen.queryByRole("button", { name: "Tags · 0" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add tag" }));
     expect(screen.getByRole("status")).toHaveTextContent("Loading tags");
     expect(screen.queryByText("No tags")).not.toBeInTheDocument();
   });
@@ -164,7 +168,7 @@ describe("TagEditor phone sheet", () => {
     expect(applyTags).not.toHaveBeenCalled();
     fireEvent.change(filter, { target: { value: "" } });
     fireEvent.keyDown(filter, { key: "Backspace" });
-    expect(applyTags).toHaveBeenCalledExactlyOnceWith("api-a1", { remove: ["docs"] });
+    expect(applyTags).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "api-a1" }), { remove: ["docs"] });
   });
 });
 
@@ -187,7 +191,7 @@ describe("TagEditor header variant", () => {
     renderEditor(["bug"], "header");
     fireEvent.click(screen.getByLabelText("Manage tags"));
     fireEvent.click(screen.getByText("Documentation only"));
-    expect(applyTags).toHaveBeenCalledWith("api-a1", { add: ["docs"], remove: [] });
+    expect(applyTags).toHaveBeenCalledWith(expect.objectContaining({ id: "api-a1" }), { add: ["docs"], remove: [] });
   });
 
   it("stays visible at all widths (not hidden below sm)", () => {

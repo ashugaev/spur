@@ -1,23 +1,31 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { readApiErrorMessage, readResponsePayload } from "./json-payload";
 import { readLifecycleSnapshot } from "./session-lifecycle";
-import { isTerminalSession, sessionDeskKey, type DashboardSession, type SpurSessionView } from "./types";
+import {
+  isTerminalSession,
+  sessionDeskKey,
+  type DashboardSession,
+  type SpurSessionView,
+} from "./types";
 
 export interface TagChange {
   add?: string[];
   remove?: string[];
 }
 
-export type SessionTagTarget = Pick<DashboardSession, "id" | "deskKey" | "status" | "lifecycle" | "tags">;
+export type SessionTagTarget = Pick<
+  DashboardSession,
+  "id" | "deskKey" | "status" | "lifecycle" | "tags"
+>;
 type TagSnapshot = { sessions: SpurSessionView[] };
-type Receipt = { id: string; instanceId: string; tags: string[] };
+type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[] };
 type TagEdit = {
   caller: string;
+  deskKey: string;
   tags: string[];
   confirmed: string[];
   read: number;
   phase: "sending" | "unknown" | "settled";
-  awaitingList: boolean;
   verifying?: true;
 };
 
@@ -36,8 +44,11 @@ function sameTags(first: string[], second: string[]): boolean {
 }
 
 function readReceipt(value: unknown): Receipt | undefined {
-  if (typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "string")
+  if (
+    typeof value !== "object" || value === null || !("id" in value) || typeof value.id !== "string"
+  ) {
     return;
+  }
   const lifecycle = readLifecycleSnapshot("lifecycle" in value ? value.lifecycle : undefined);
   if (!lifecycle) return;
   const slots = "slots" in value ? value.slots : undefined;
@@ -46,7 +57,13 @@ function readReceipt(value: unknown): Receipt | undefined {
   const tags = slots && "tags" in slots ? slots.tags : undefined;
   if (tags !== undefined && (!Array.isArray(tags) || !tags.every((tag) => typeof tag === "string")))
     return;
-  return { id: value.id, instanceId: lifecycle.instanceId, tags: tags ?? [] };
+  const deskKey = sessionDeskKey({
+    id: value.id,
+    workspaceId: "workspaceId" in value && typeof value.workspaceId === "string"
+      ? value.workspaceId : undefined,
+    deskId: "deskId" in value && typeof value.deskId === "string" ? value.deskId : undefined,
+  });
+  return { id: value.id, deskKey, instanceId: lifecycle.instanceId, tags: tags ?? [] };
 }
 
 export class SessionTags {
@@ -56,16 +73,35 @@ export class SessionTags {
   private instanceRead = 0;
   private revision = 0;
   private edits = new Map<string, TagEdit>();
+  private pendingByDesk = new Map<string, TagEdit>();
   private listeners = new Set<() => void>();
+  private errorListeners = new Set<(message: string) => void>();
+  private queuedErrors: string[] = [];
 
   constructor(private readonly client: QueryClient) {}
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+    return () => {
+      this.listeners.delete(listener);
+    };
   };
 
   snapshot = () => this.revision;
+
+  subscribeToErrors(listener: (message: string) => void) {
+    this.errorListeners.add(listener);
+    for (const message of this.queuedErrors.splice(0)) listener(message);
+    return () => {
+      this.errorListeners.delete(listener);
+    };
+  }
+
+  private reportError(message: string) {
+    const listener = [...this.errorListeners].at(-1);
+    if (listener) listener(message);
+    else this.queuedErrors.push(message);
+  }
 
   beginRead() {
     return ++this.reads;
@@ -80,9 +116,15 @@ export class SessionTags {
     if (this.retired.has(instanceId)) return false;
     if (instanceId !== this.instanceId) {
       if (read < this.instanceRead) return false;
-      if (this.instanceId) this.retired.add(this.instanceId);
+      if (this.instanceId) {
+        this.retired.add(this.instanceId);
+        for (const edit of this.pendingByDesk.values()) edit.tags = edit.confirmed;
+        if (this.pendingByDesk.size) this.patchCaches();
+      }
       this.instanceId = instanceId;
       this.edits.clear();
+      this.pendingByDesk.clear();
+      this.queuedErrors = [];
       this.publish();
     }
     this.instanceRead = Math.max(read, this.instanceRead);
@@ -94,19 +136,15 @@ export class SessionTags {
     // One authoritative observation per desk and read; prefer the caller over a cached sibling.
     for (const [key, edit] of this.edits) {
       if (read <= edit.read) continue;
-      const row = rows.find((row) => row.id === edit.caller && snapshotKey(row) === key)
-        ?? rows.find((row) => snapshotKey(row) === key);
+      const row = rows.find((row) => row.id === edit.caller && snapshotKey(row) === key) ??
+        rows.find((row) => snapshotKey(row) === key);
       if (!row || row.lifecycle.instanceId !== instanceId) continue;
       const tags = row.slots?.tags ?? [];
-      if (edit.phase !== "sending" && !detail && edit.awaitingList) {
-        // List reads can retain a warm dashboard snapshot after a workspace write.
-        if (!sameTags(tags, edit.confirmed)) {
-          void this.verify(instanceId, key, edit, row.id);
-          continue;
-        }
-        edit.awaitingList = false;
+      // The dashboard summary can serve a warm sibling snapshot after a workspace write.
+      if (!detail && (edit.phase === "unknown" || !sameTags(tags, edit.confirmed))) {
+        void this.verify(instanceId, key, edit, row.id);
+        continue;
       }
-      if (edit.phase === "unknown" && !detail && row.id !== edit.caller) continue;
       edit.read = read;
       edit.confirmed = tags;
       if (edit.phase !== "sending") this.reconcile(edit, tags);
@@ -125,10 +163,8 @@ export class SessionTags {
       : row;
   }
 
-  isPending = (row: SessionTagTarget): boolean => {
-    const edit = this.editFor(row);
-    return !!edit && edit.phase !== "settled";
-  };
+  isPending = (row: SessionTagTarget): boolean =>
+    row.lifecycle?.instanceId === this.instanceId && this.pendingByDesk.has(row.deskKey);
 
   private editFor(row: SessionTagTarget) {
     return row.lifecycle?.instanceId === this.instanceId ? this.edits.get(ownerKey(row)) : undefined;
@@ -139,7 +175,9 @@ export class SessionTags {
       this.client.setQueriesData<TagSnapshot>({ queryKey }, (snapshot) => {
         if (!snapshot) return snapshot;
         const sessions = snapshot.sessions.map((row) => this.projectSnapshot(row));
-        return sessions.some((row, i) => row !== snapshot.sessions[i]) ? { ...snapshot, sessions } : snapshot;
+        return sessions.some((row, i) => row !== snapshot.sessions[i])
+          ? { ...snapshot, sessions }
+          : snapshot;
       });
     }
   }
@@ -148,13 +186,14 @@ export class SessionTags {
     const changed = edit.phase !== "settled" || !sameTags(edit.tags, tags);
     edit.tags = tags;
     edit.phase = "settled";
+    if (this.pendingByDesk.get(edit.deskKey) === edit) this.pendingByDesk.delete(edit.deskKey);
     if (changed) {
       this.patchCaches();
       this.publish();
     }
   }
 
-  async apply(row: SessionTagTarget, change: TagChange, showError: (message: string) => void) {
+  async apply(row: SessionTagTarget, change: TagChange) {
     const instanceId = row.lifecycle?.instanceId;
     if (!instanceId || instanceId !== this.instanceId || this.isPending(row)) return;
     const key = ownerKey(row);
@@ -163,9 +202,17 @@ export class SessionTags {
       (tag) => !change.remove?.includes(tag),
     );
     if (sameTags(confirmed, tags)) return;
-    const edit: TagEdit = { caller: row.id, tags, confirmed, read: this.reads, phase: "sending", awaitingList: false };
+    const edit: TagEdit = {
+      caller: row.id,
+      deskKey: row.deskKey,
+      tags,
+      confirmed,
+      read: this.reads,
+      phase: "sending",
+    };
     const ownsEdit = () => this.instanceId === instanceId && this.edits.get(key) === edit;
     this.edits.set(key, edit);
+    this.pendingByDesk.set(row.deskKey, edit);
     this.patchCaches();
     this.publish();
     const path = `/api/sessions/${encodeURIComponent(row.id)}`;
@@ -180,10 +227,9 @@ export class SessionTags {
       if (response.ok) {
         const receipt = readReceipt(await readResponsePayload(response));
         if (!ownsEdit()) return;
-        if (receipt?.id === row.id && receipt.instanceId === instanceId) {
+        if (receipt?.id === row.id && receipt.instanceId === instanceId && receipt.deskKey === row.deskKey) {
           edit.read = this.reads;
           edit.confirmed = receipt.tags;
-          edit.awaitingList = true;
           this.reconcile(edit, receipt.tags);
           return;
         }
@@ -193,7 +239,7 @@ export class SessionTags {
         if (response.status >= 400 && response.status < 500) {
           edit.read = this.reads;
           this.reconcile(edit, edit.confirmed);
-          showError(`${failure}. Check the tag and try again.`);
+          this.reportError(`${failure}. Check the tag and try again.`);
           return;
         }
       }
@@ -205,7 +251,9 @@ export class SessionTags {
     if (!ownsEdit()) return;
     edit.phase = "unknown";
     edit.read = this.reads;
-    showError(failure ? `${failure}. Refresh to check the tags.` : "Tag change unconfirmed. Refresh to check the tags.");
+    this.reportError(failure
+      ? `${failure}. Refresh to check the tags.`
+      : "Tag change unconfirmed. Refresh to check the tags.");
     await this.verify(instanceId, key, edit, row.id);
     if (ownsEdit()) this.invalidate();
   }
@@ -218,12 +266,13 @@ export class SessionTags {
       const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { cache: "no-store" });
       if (!response.ok) return;
       const receipt = readReceipt(await readResponsePayload(response));
-      if (this.instanceId !== instanceId || this.edits.get(key) !== edit || receipt?.id !== id
-        || receipt.instanceId !== instanceId || read <= edit.read) return;
+      if (
+        this.instanceId !== instanceId || this.edits.get(key) !== edit || receipt?.id !== id ||
+        receipt.instanceId !== instanceId || receipt.deskKey !== edit.deskKey || read <= edit.read
+      ) return;
       edit.read = read;
       edit.confirmed = receipt.tags;
-      edit.awaitingList = true;
-      this.reconcile(edit, receipt.tags);
+      if (edit.phase !== "sending") this.reconcile(edit, receipt.tags);
     } catch {
       // A later poll can reconcile; no POST is replayed.
     } finally {

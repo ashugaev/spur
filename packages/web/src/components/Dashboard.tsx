@@ -1334,6 +1334,7 @@ export function Dashboard() {
 
   const queryClient = useQueryClient();
   const [tags, tagVersion] = useSessionTags(queryClient);
+  useEffect(() => tags.subscribeToErrors(showErrorToast), [tags, showErrorToast]);
   const answerVersion = useRequestAnswers();
   const showHistory = activeStatFilter === "done";
   const [searchForRead, setSearchForRead] = useState("");
@@ -1408,7 +1409,11 @@ export function Dashboard() {
         }
         if (read.generation !== consumer.generation) read = consumer.beginRead();
         publishTransitions();
-        tags.observe(result.lifecycleInstanceId, rows.filter((row, index) => row === result.sessions[index]), tagRead);
+        tags.observe(
+          result.lifecycleInstanceId,
+          rows.filter((row, index) => row === result.sessions[index]),
+          tagRead,
+        );
         for (const row of rows) requestAnswers.observe(row);
         return rows.map((row) => tags.projectSnapshot(requestAnswers.project(row)));
       };
@@ -1589,7 +1594,9 @@ export function Dashboard() {
   }, [lifecycleVersion, showErrorToast]);
   const rawSessions = data?.sessions ?? [];
   const effectiveRawSessions = useMemo(
-    () => lifecycleRef.current.project(rawSessions).map((row) => tags.projectSnapshot(requestAnswers.project(row))),
+    () => lifecycleRef.current.project(rawSessions).map((row) =>
+      tags.projectSnapshot(requestAnswers.project(row)),
+    ),
     [answerVersion, lifecycleVersion, rawSessions, tags, tagVersion],
   );
   const readingSessionPages = sessionsFetching && !!data?.nextCursor;
@@ -1875,7 +1882,10 @@ export function Dashboard() {
             .project(facetRows)
             .filter((row) => row.project !== projectId)
             .map((row) =>
-              toDashboardSession(tags.projectSnapshot(requestAnswers.project(row)), projectNameMap.get(row.project)),
+              toDashboardSession(
+                tags.projectSnapshot(requestAnswers.project(row)),
+                projectNameMap.get(row.project),
+              ),
             ),
           ...projectSessions,
         ]
@@ -2757,11 +2767,14 @@ export function Dashboard() {
     setEditProjectDeleting(false);
   };
 
-  const tagsContextValue = useMemo<TagsContextValue>(() => ({
-    catalog: tagCatalog,
-    isPending: tags.isPending,
-    applyTags: (session, change) => { void tags.apply(session, change, showErrorToast); },
-  }), [tagCatalog, tags, tagVersion, showErrorToast]);
+  const tagsContextValue = useMemo<TagsContextValue>(
+    () => ({
+      catalog: tagCatalog,
+      isPending: tags.isPending,
+      applyTags: (session, change) => { void tags.apply(session, change); },
+    }),
+    [tagCatalog, tags, tagVersion],
+  );
 
   const reserveTransitions = (sessions: readonly SpurSessionView[], action: SessionTransition) => {
     const owner = lifecycleRef.current.reserve(sessions, action);
