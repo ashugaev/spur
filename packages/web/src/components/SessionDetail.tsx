@@ -3281,6 +3281,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const wake = wakeSummary ? <span className="contents" ref={setWakeAnchor} /> : null;
 
   const RuntimeFields = phone ? "div" : "details";
+  const runningSidecarCount = session?.sidecars.filter((sidecar) => sidecar.alive).length ?? 0;
   const sidecars =
     session && session.sidecars.length > 0 ? (
       <SessionSidecarRows
@@ -3417,28 +3418,51 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               <>
                 <nav
                   aria-label="Agent"
-                  className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--color-border-default)] px-3 py-2.5 text-meta"
+                  className="flex shrink-0 items-center gap-1.5 border-b border-[var(--color-border-default)] px-3 text-meta"
                 >
-                  {wake}
-                  {counts?.total ? (
-                    <button
-                      data-session-pane="task"
-                      aria-label={`Task, ${todo.resolved} of ${counts.total} resolved, ${counts.held} held`}
-                      type="button"
-                      className={chipClass}
-                      onClick={(event) => openPhoneView("task", event.currentTarget)}
-                    >
-                      <TodoIcon />
-                      <b>
-                        {todo.resolved}/{counts.total}
-                      </b>
-                      {counts.held ? (
-                        <span className="text-[var(--color-status-attention)]">
-                          Ⅱ {counts.held}
-                        </span>
-                      ) : null}
-                    </button>
-                  ) : null}
+                  <div className="flex h-11 min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
+                    {wake}
+                    {counts?.total ? (
+                      <button
+                        data-session-pane="task"
+                        aria-label={`Task, ${todo.resolved} of ${counts.total} resolved, ${counts.held} held`}
+                        type="button"
+                        className={chipClass}
+                        onClick={(event) => openPhoneView("task", event.currentTarget)}
+                      >
+                        <TodoIcon />
+                        <b>
+                          {todo.resolved}/{counts.total}
+                        </b>
+                        {counts.held ? (
+                          <span className="text-[var(--color-status-attention)]">
+                            Ⅱ {counts.held}
+                          </span>
+                        ) : null}
+                      </button>
+                    ) : null}
+                    {sidecars ? (
+                      <button
+                        type="button"
+                        aria-label={`Sidecars · ${session.sidecars.length}`}
+                        aria-description={`${runningSidecarCount} running`}
+                        aria-haspopup="dialog"
+                        aria-expanded={sidecarsOpen}
+                        className={chipClass}
+                        onClick={(event) => openPhoneView("sidecars", event.currentTarget)}
+                      >
+                        <SidecarIcon
+                          className={
+                            runningSidecarCount > 0
+                              ? "size-3.5 text-[var(--color-status-ready)]"
+                              : undefined
+                          }
+                        />
+                        <span className="max-[360px]:sr-only">Sidecars</span>
+                        {session.sidecars.length}
+                      </button>
+                    ) : null}
+                  </div>
                   <button
                     type="button"
                     aria-label="Runtime"
@@ -3447,20 +3471,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   >
                     <IconInfo />
                   </button>
-                  {sidecars ? (
-                    <button
-                      type="button"
-                      aria-label={`Sidecars · ${session.sidecars.length}`}
-                      aria-haspopup="dialog"
-                      aria-expanded={sidecarsOpen}
-                      className={chipClass}
-                      onClick={(event) => openPhoneView("sidecars", event.currentTarget)}
-                    >
-                      <SidecarIcon />
-                      <span className="max-[360px]:sr-only">Sidecars</span>
-                      {session.sidecars.length}
-                    </button>
-                  ) : null}
                 </nav>
                 <SessionPaneButtons
                   canAttach={Boolean(canAttach)}

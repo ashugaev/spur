@@ -483,6 +483,10 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(screen.queryByRole("button", { name: /ToDo|0 of 0/ })).toBeNull();
     expect(screen.queryByText("0/0")).toBeNull();
     const runtime = screen.getByRole("button", { name: "Runtime" });
+    const agentRow = screen.getByRole("navigation", { name: "Agent" });
+    expect(within(agentRow).getAllByRole("button")).toEqual([runtime]);
+    expect(agentRow.firstElementChild).toHaveClass("flex-1", "h-11");
+    expect(agentRow.lastElementChild).toBe(runtime);
     expect(runtime.querySelector("svg circle")).toBeTruthy();
     fireEvent.click(runtime);
     const sheet = screen.getByRole("dialog", { name: "Runtime" });
@@ -514,7 +518,12 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(icon).toHaveAttribute("aria-hidden", "true");
     expect(icon?.querySelector('path[d="M8.5 12h7"]')).toBeInTheDocument();
     const agentRow = screen.getByRole("navigation", { name: "Agent" });
-    expect(agentRow).toHaveClass("py-2.5");
+    expect(agentRow).toHaveClass("gap-1.5", "px-3");
+    expect(agentRow).not.toHaveClass("overflow-x-auto");
+    expect(agentRow.firstElementChild).toHaveClass("h-11", "min-w-0", "flex-1", "overflow-x-auto");
+    expect(agentRow.firstElementChild).toContainElement(opener);
+    const runtime = within(agentRow).getByRole("button", { name: "Runtime" });
+    expect(agentRow.lastElementChild).toBe(runtime);
     for (const chip of within(agentRow).getAllByRole("button")) {
       expect(chip).toHaveClass(styles.phoneTarget);
     }
@@ -522,9 +531,10 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(readyLink).toHaveAttribute("href", sidecars[0].url);
     expect(readyLink).toHaveTextContent("Open");
     expect(readyLink.querySelector('path[d="M14 4h6v6"]')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Runtime" }));
+    fireEvent.click(runtime);
     expect(screen.getByRole("dialog", { name: "Runtime" })).not.toHaveTextContent("Sidecars");
     fireEvent.click(screen.getByRole("button", { name: "Close runtime" }));
+    expect(runtime).toHaveFocus();
     fireEvent.click(opener);
     const sheet = screen.getByRole("dialog", { name: "Sidecars" });
     expect(within(sheet).getByRole("link", { name: "Open" })).toHaveAttribute(
@@ -565,6 +575,10 @@ describe("SessionDetail desktop dialog return focus", () => {
     const url = "https://example.com/demo";
     let sidecars: NonNullable<SpurSessionView["sidecars"]> = [demo];
     const payload = () => Response.json(sessionFixture({ sidecars }));
+    let start!: (response: Response) => void;
+    const starting = new Promise<Response>((resolve) => {
+      start = resolve;
+    });
     let stop!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => {
       stop = resolve;
@@ -578,10 +592,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     };
     fetch.mockImplementation(async (input, init) => {
       if (String(input) === "/api/sessions/api-a1") return payload();
-      if (String(input).endsWith("/demo/start")) {
-        sidecars = [{ ...demo, alive: true }];
-        return payload();
-      }
+      if (String(input).endsWith("/demo/start")) return starting;
       if (String(input).endsWith("/demo/stop")) return pending;
       return fallback(input, init);
     });
@@ -589,19 +600,31 @@ describe("SessionDetail desktop dialog return focus", () => {
     render(<SessionDetail sessionId="api-a1" />);
     const opener = await screen.findByRole("button", { name: "Sidecars · 1" });
     const link = () => screen.queryByRole("link", { name: "Open sidecar demo" });
+    const expectRunning = (count: number) => {
+      const ready = "text-[var(--color-status-ready)]";
+      expect(opener).toHaveAccessibleDescription(`${count} running`);
+      expect(opener).not.toHaveClass(ready);
+      expect(opener.querySelector("svg")?.classList.contains(ready)).toBe(count > 0);
+    };
+    expectRunning(0);
     expect(link()).toBeNull();
     fireEvent.click(opener);
     fireEvent.click(screen.getByRole("button", { name: "Start sidecar demo" }));
+    expectRunning(0);
+    sidecars = [{ ...demo, alive: true }];
+    await act(async () => start(payload()));
     const close = () => fireEvent.click(screen.getByRole("button", { name: "Close sidecars" }));
     await screen.findByRole("button", { name: "Stop sidecar demo" });
     expect(screen.queryByRole("link", { name: "Open" })).toBeNull();
     close();
+    expectRunning(1);
     expect(link()).toBeNull();
     sidecars = [
       { ...demo, alive: true, url },
       { name: "app", tmuxSession: "app", alive: false, url: "https://example.com/app" },
     ];
     await refresh();
+    expectRunning(1);
     expect(link()).toHaveAttribute("href", url);
     expect(link()).toHaveTextContent("demo");
     expect(screen.getByRole("link", { name: "Open sidecar app" })).toHaveAttribute(
@@ -616,9 +639,15 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(link()).toBeNull();
     sidecars = [demo];
     await act(async () => stop(payload()));
+    expectRunning(0);
     expect(screen.queryByRole("link", { name: /Open sidecar/ })).toBeNull();
+    sidecars = [{ ...demo, url }];
+    await refresh();
+    expectRunning(0);
+    expect(link()).toHaveAttribute("href", url);
     sidecars = [{ ...demo, alive: true, url: url + "/new" }];
     await refresh();
+    expectRunning(1);
     expect(link()).toHaveAttribute("href", url + "/new");
   });
 

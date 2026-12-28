@@ -20,7 +20,10 @@ describe("Session route loading", () => {
     const status = screen.getByRole("status");
     expect(status).toHaveAccessibleName("Loading session");
     // The agent controls reserve 44px for touch plus the bottom rule.
-    expect(status.getElementsByClassName("h-[45px]")).toHaveLength(1);
+    const agentRow = status.getElementsByClassName("h-[45px]")[0];
+    expect(agentRow).toHaveClass("px-3", "gap-1.5");
+    expect(agentRow.children).toHaveLength(4);
+    expect(agentRow.lastElementChild).toHaveClass("ml-auto", "w-11", "shrink-0");
     expect(screen.getByRole("link", { name: "Back to dashboard" })).toHaveAttribute(
       "href",
       dashboard,

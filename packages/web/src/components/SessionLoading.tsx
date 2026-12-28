@@ -45,8 +45,11 @@ export function SessionLoading({ projectId }: { projectId?: string }) {
             <Bar width="84px" />
           </div>
           <div className={phone}>
-            <div className={`${row} ${rule} h-[45px]`}>
+            <div className={`flex h-[45px] items-center gap-1.5 px-3 ${rule}`}>
               <Lines widths={["56px", "70px", "48px"]} />
+              <div className="ml-auto w-11 shrink-0">
+                <Bar width="100%" />
+              </div>
             </div>
             <div className={`${row} ${rule} h-[53px] justify-around`}>
               <Lines widths={["16%", "13%", "18%", "17%"]} />
