@@ -28111,18 +28111,28 @@ describe("SessionService", () => {
       "clearing during a native Claude prompt",
       "clearing during a native Codex prompt",
       "clearing during a staged native Codex prompt",
+      "clearing during a staged native Claude prompt",
+      "clearing during a staged Codex prompt whose pane cache expires",
       "replacing the launch behind a staged native Codex prompt",
       "ToDo clear and redeclare",
       "repeating pending consent",
     ] as const;
     it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
-      const nativeClaude = change === "clearing during a native Claude prompt";
+      const stagedNativeClaude = change === "clearing during a staged native Claude prompt";
+      const expiredPaneCache =
+        change === "clearing during a staged Codex prompt whose pane cache expires";
+      const nativeClaude =
+        stagedNativeClaude || change === "clearing during a native Claude prompt";
       const replacedNativeLaunch =
         change === "replacing the launch behind a staged native Codex prompt";
       const stagedNative =
-        replacedNativeLaunch || change === "clearing during a staged native Codex prompt";
-      const nativeCodex = stagedNative || change === "clearing during a native Codex prompt";
+        stagedNativeClaude ||
+        expiredPaneCache ||
+        replacedNativeLaunch ||
+        change === "clearing during a staged native Codex prompt";
+      const nativeCodex =
+        (stagedNative && !stagedNativeClaude) || change === "clearing during a native Codex prompt";
       const native = nativeClaude || nativeCodex;
       const todo = change === "ToDo clear and redeclare";
       const consent = change === "repeating pending consent";
@@ -28290,6 +28300,7 @@ describe("SessionService", () => {
             vi.useRealTimers();
           }
         }
+        if (expiredPaneCache) vi.setSystemTime(Date.now() + 16_000);
         release();
         await sweep;
         await drainAttentionRetries(internals);
@@ -28303,6 +28314,7 @@ describe("SessionService", () => {
         const alerts = duringPrLookup || keepsEdge ? 1 : 2;
         expect(anchorAlerts()).toHaveLength(alerts);
       } finally {
+        if (expiredPaneCache) vi.useRealTimers();
         release();
         await sweep;
         service.dispose();

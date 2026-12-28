@@ -1778,6 +1778,7 @@ type AttentionState = AttentionKind;
 /** `<attention>:<request id>`: a new question while already needs_input is a new edge. */
 type AttentionEdge = `${AttentionState}:${string}`;
 const BARE_DECLARATION_EDGE: AttentionEdge = "needs_input:task-status:bare";
+const DETECTED_INPUT_EDGE: AttentionEdge = "needs_input:";
 type BackgroundSpawnAttemptResult = "completed" | "retry";
 /**
  * `submit_unconfirmed` marks the one send path that resolves without knowing the
@@ -10478,7 +10479,6 @@ export class SessionService {
       this.prCheckGitBudget = { spentMs: 0 };
       const createBatch = () => ({
         attention: new Map<string, AttentionEdge>(),
-        nativePrompts: new Map<string, NonNullable<SessionView["nativePrompt"]>>(),
         runStates: new Map<string, SessionState>(),
         owners: new Map<
           string,
@@ -10537,13 +10537,9 @@ export class SessionService {
             owner.taskStatusWrite !== this.taskStatusWrites.get(id) ||
             current.taskStatusRevision !== owner.session.taskStatusRevision ||
             !isDeepStrictEqual(current.taskStatus, owner.session.taskStatus);
-          if (taskStatusChanged) {
-            // A delivered native prompt does not belong to the declaration.
-            const prompt = batch.nativePrompts.get(id);
-            if (!prompt || this.nativePromptOf(current, "needs_input", "status") !== prompt) {
-              continue;
-            }
-          }
+          // A detected prompt's marker belongs to the observed runtime. The next
+          // observation retires it when the prompt goes away.
+          if (taskStatusChanged && attention !== DETECTED_INPUT_EDGE) continue;
           if (attention === undefined) this.attentionStates.delete(id);
           else this.attentionStates.set(id, attention);
           if (runState === undefined) this.lastObservedRunStates.delete(id);
@@ -10658,14 +10654,13 @@ export class SessionService {
         const edge: AttentionEdge =
           launchHoldAt !== undefined
             ? `${attention}:launch-hold:${launchHoldAt}`
-            : attention === "needs_input" && !view.request && view.stateSource === "task_status"
-              ? BARE_DECLARATION_EDGE
+            : attention === "needs_input" && !view.request
+              ? view.stateSource === "task_status"
+                ? BARE_DECLARATION_EDGE
+                : DETECTED_INPUT_EDGE
               : `${attention}:${view.request?.id ?? ""}`;
         const dispatch = async (): Promise<void> => {
           batch.attention.set(view.id, edge);
-          if (view.nativePrompt && !view.request && launchHoldAt === undefined) {
-            batch.nativePrompts.set(view.id, view.nativePrompt);
-          }
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
