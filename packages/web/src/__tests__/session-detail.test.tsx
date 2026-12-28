@@ -493,6 +493,11 @@ describe("SessionDetail desktop dialog return focus", () => {
     phone = true;
     render(<SessionDetail sessionId="api-a1" />);
     const opener = await screen.findByRole("button", { name: "Sidecars · 1" });
+    const agentRow = screen.getByRole("navigation", { name: "Agent" });
+    expect(agentRow).toHaveClass("py-2.5");
+    for (const chip of within(agentRow).getAllByRole("button")) {
+      expect(chip).toHaveClass(styles.phoneTarget);
+    }
     const readyLink = screen.getByRole("link", { name: "Open sidecar demo" });
     expect(readyLink).toHaveAttribute("href", sidecars[0].url);
     expect(readyLink).toHaveTextContent("Open");
@@ -506,6 +511,12 @@ describe("SessionDetail desktop dialog return focus", () => {
       sidecars[0].url,
     );
     const terminal = within(sheet).getByRole("button", { name: "Terminal" });
+    expect(terminal.parentElement?.parentElement).toHaveClass("items-center");
+    expect(terminal).toHaveClass(styles.phoneTarget);
+    expect(within(sheet).getByRole("link", { name: "Open" })).toHaveClass(styles.phoneTarget);
+    expect(within(sheet).getByRole("button", { name: "Stop sidecar demo" })).toHaveClass(
+      styles.phoneTarget,
+    );
     fireEvent.click(terminal);
     expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
     expect(screen.getByText("Direct terminal shared--demo")).toBeVisible();
@@ -519,7 +530,9 @@ describe("SessionDetail desktop dialog return focus", () => {
     switchToDesktop();
     expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
     expect(screen.getByRole("link", { name: "Open sidecar demo" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Stop sidecar demo" })).toBeVisible();
+    const desktopStop = screen.getByRole("button", { name: "Stop sidecar demo" });
+    expect(desktopStop).toBeVisible();
+    expect(desktopStop).not.toHaveClass(styles.phoneTarget);
     switchToPhone();
     expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
   });
@@ -7083,6 +7096,7 @@ describe("SessionDetail artifacts", () => {
       });
       render(<SessionDetail sessionId="api-a1" />);
       const trigger = await screen.findByRole("button", { name: "Interval wake scheduled" });
+      expect(trigger).toHaveClass(styles.phoneTarget);
       fireEvent.click(trigger);
       expect(screen.getByRole("dialog", { name: "Wake controls" })).toBeVisible();
       fireEvent.keyDown(trigger, { key: "Escape" });

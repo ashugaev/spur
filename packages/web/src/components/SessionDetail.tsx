@@ -1733,7 +1733,7 @@ function RuntimeContainer({
     </div>
   );
 }
-const chipClass = `${FOCUS_RING_CLASS} relative inline-flex h-6 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] px-2 uppercase hover:bg-[var(--color-hover-overlay)] after:absolute after:inset-x-0 after:-inset-y-2.5`;
+const chipClass = `${FOCUS_RING_CLASS} ${styles.phoneTarget} inline-flex h-6 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] px-2 uppercase hover:bg-[var(--color-hover-overlay)]`;
 type PhonePane = keyof typeof phoneTitles | "runtime" | "sidecars";
 
 const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
@@ -3398,7 +3398,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               <>
                 <nav
                   aria-label="Agent"
-                  className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--color-border-default)] px-3 py-2 text-meta"
+                  className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--color-border-default)] px-3 py-2.5 text-meta"
                 >
                   {wake}
                   {counts?.total ? (

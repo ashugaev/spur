@@ -315,7 +315,7 @@ export function WakeControls({
           "inline-flex items-center gap-1 whitespace-nowrap text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)]",
           inputFieldEdges
             ? styles.wakeTarget
-            : "relative h-6 border border-[var(--color-border-default)] px-2 text-meta after:absolute after:inset-x-0 after:-inset-y-2.5",
+            : `${styles.phoneTarget} h-6 border border-[var(--color-border-default)] px-2 text-meta`,
           FOCUS_RING_CLASS,
         )}
         onClick={() => setOpen((value) => !value)}

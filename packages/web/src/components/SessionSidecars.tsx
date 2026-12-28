@@ -68,10 +68,12 @@ export function SessionSidecarRows({
           pendingSidecars?.has(sc.name) ||
           busyAction === `sidecar:start:${sc.name}` ||
           busyAction === `sidecar:stop:${sc.name}`;
-        const linkClass = `${FOCUS_RING_CLASS} border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] ${phone ? "relative after:absolute after:inset-x-0 after:-inset-y-2.5" : ""}`;
+        const linkClass = `${FOCUS_RING_CLASS} border border-[var(--color-border-strong)] px-2 py-0.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] ${phone ? styles.phoneTarget : ""}`;
         return (
           <div key={sc.name} className="border-b border-[var(--color-border-subtle)] py-1.5">
-            <div className="flex flex-wrap items-start justify-between gap-2">
+            <div
+              className={`flex flex-wrap justify-between gap-2 ${phone ? "items-center" : "items-start"}`}
+            >
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
                 <span
                   className={`inline-block h-2 w-2 shrink-0 rounded-dot ${sc.alive ? "bg-[var(--color-status-ready)]" : "bg-[var(--color-text-tertiary)]"}`}
@@ -126,7 +128,7 @@ export function SessionSidecarRows({
                 <button
                   aria-label={`${sc.alive ? "Stop" : "Start"} sidecar ${sc.name}`}
                   aria-busy={pending || undefined}
-                  className={`${ICON_BUTTON_CLASS} h-6 w-6 ${phone ? "relative after:absolute after:-inset-2.5" : ""}`}
+                  className={`${ICON_BUTTON_CLASS} h-6 w-6 ${phone ? styles.phoneTarget : ""}`}
                   disabled={pending}
                   onClick={() => void onAction(sc.name, sc.alive ? "stop" : "start")}
                   type="button"
