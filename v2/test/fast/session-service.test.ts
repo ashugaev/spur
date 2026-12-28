@@ -28348,6 +28348,122 @@ describe("SessionService", () => {
       },
     );
 
+    it.each(["same launch", "replaced launch"] as const)(
+      "checks a 1.2s observation on the next tick only for the %s",
+      async (mode) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const record = runningSession({
+          worktree: false,
+          agentLaunchId: "launch-a",
+          taskStatusRevision: 1,
+          taskStatus: {
+            state: "needs_input",
+            agentLaunchId: "launch-a",
+            revision: 1,
+            updatedAt: new Date().toISOString(),
+            request: {
+              id: "current-question",
+              askedAt: new Date().toISOString(),
+              questions: [{ question: "Which target?", options: [], images: [] }],
+              answers: [],
+            },
+          },
+        });
+        const sessions = createSessionStore(record);
+        let attentionReads = 0;
+        const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+          async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+            if (options?.signal) {
+              attentionReads += 1;
+              await new Promise<void>((resolve) => setTimeout(resolve, 1_200));
+            }
+            return readRuntime(session, options);
+          },
+        );
+        const start = Date.now();
+        try {
+          const first = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(1_500);
+          await first;
+          expect(internals.attentionStates.has(record.id)).toBe(false);
+          expect(attentionReads).toBe(1);
+
+          if (mode === "replaced launch") {
+            sessions.set(record.id, { ...record, agentLaunchId: "launch-b" });
+          }
+          vi.setSystemTime(start + 5_000);
+          const second = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(1_500);
+          await second;
+          expect(attentionReads).toBe(mode === "same launch" ? 1 : 2);
+          expect(internals.attentionStates.get(record.id)).toBe(
+            mode === "same launch" ? "needs_input:current-question" : undefined,
+          );
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("checks the ninth workspace across ticks despite a recurring 2.5s shared runtime read", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const ids = Array.from({ length: 9 }, (_, index) => `fleet-${index}`);
+      createSessionStore(
+        ...ids.map((id) =>
+          runningSession({
+            id,
+            worktree: false,
+            agentLaunchId: "launch",
+            taskStatusRevision: 1,
+            taskStatus: {
+              state: "needs_input",
+              agentLaunchId: "launch",
+              revision: 1,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        ),
+      );
+      let flight: { result: Promise<void>; expiresAt: number } | undefined;
+      const joined: string[] = [];
+      const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+      vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+        async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+          if (options?.signal) {
+            joined.push(session.id);
+            if (!flight || flight.expiresAt <= Date.now()) {
+              flight = {
+                result: new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+                expiresAt: Date.now() + 4_500,
+              };
+            }
+            await flight.result;
+          }
+          return readRuntime(session, options);
+        },
+      );
+      const start = Date.now();
+      try {
+        for (let tick = 0; tick < 3; tick += 1) {
+          vi.setSystemTime(start + tick * 5_000);
+          const sweep = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(3_000);
+          await sweep;
+          if (tick === 0) {
+            expect(joined).toHaveLength(8);
+            expect(joined).not.toContain("fleet-8");
+          } else if (tick === 1) {
+            expect(joined[8]).toBe("fleet-8");
+          }
+        }
+        expect(internals.attentionStates.get("fleet-8")).toBe("needs_input:");
+        expect(internals.attentionMonitorRunning).toBe(false);
+      } finally {
+        service.dispose();
+      }
+    });
+
     it("keeps healthy workspaces progressing across ticks with all runtime slots stalled", async () => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);

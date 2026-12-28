@@ -2011,7 +2011,17 @@ interface SessionRuntimeSnapshot {
 type PsDeadlineRuntime = SessionRuntimeSnapshot & {
   psDeadline?: true;
   psDeadlineOwner?: { session: SessionRecord; revision: number };
+  paneChildFallback?: boolean;
 };
+
+interface DeferredAttentionRuntime {
+  runtime: PsDeadlineRuntime;
+  session: SessionRecord;
+  statusEpoch: number | undefined;
+  lifecycleRevision: number;
+  configGeneration: number;
+  expiresAt: number;
+}
 
 function isLivePsDeadline(session: Pick<SessionRecord, "status">, runtime: SessionRuntimeSnapshot) {
   return (
@@ -4934,6 +4944,8 @@ export class SessionService {
   private attentionMonitorTimer: NodeJS.Timeout | null = null;
   private attentionMonitorRunning = false;
   private readonly attentionRuntimeReads = new Map<string, AbortController>();
+  private readonly deferredAttentionRuntime = new Map<string, DeferredAttentionRuntime>();
+  private attentionRuntimeNextWorkspace: string | undefined;
   // Ticks the re-entrancy guard dropped while the CURRENTLY running sweep was
   // in flight. Zeroed by pollAttentionStates at the point the guard PASSES
   // (the sweep that starts owns the counter for its own duration), incremented
@@ -5572,6 +5584,7 @@ export class SessionService {
     cancelPendingPrLookups();
     this.deliveryStopped = true;
     for (const controller of this.attentionRuntimeReads.values()) controller.abort();
+    this.deferredAttentionRuntime.clear();
     this.detachedOrphanSweepAbort.abort();
     this.sessionToolsSweepAbort.abort();
     this.codexPaneLimitObservedAt.clear();
@@ -10432,6 +10445,11 @@ export class SessionService {
       // liveIds, so nothing the loop is about to populate for a live id is at
       // risk of being evicted on this same pass.
       const liveIds = new Set(liveSessions.map((session) => session.id));
+      for (const [id, deferred] of this.deferredAttentionRuntime) {
+        if (!liveIds.has(id) || deferred.expiresAt < Date.now()) {
+          this.deferredAttentionRuntime.delete(id);
+        }
+      }
       this.pruneSessionScopedState(liveIds);
       this.pruneFullViewCache(new Set(allSessions.map((session) => session.id)));
       const claudeAccounts = await this.computeClaudeAccountsView();
@@ -10644,8 +10662,16 @@ export class SessionService {
         if (records) records.push(record);
         else workspaces.set(id, [record]);
       }
+      const workspaceRows = [...workspaces.entries()];
+      const nextWorkspace = this.attentionRuntimeNextWorkspace;
+      this.attentionRuntimeNextWorkspace = undefined;
+      const start = workspaceRows.findIndex(([id]) => id === nextWorkspace);
+      const ordered =
+        start > 0
+          ? [...workspaceRows.slice(start), ...workspaceRows.slice(0, start)]
+          : workspaceRows;
       const results = await Promise.allSettled(
-        Array.from(workspaces.values(), (records) =>
+        ordered.map(([, records]) =>
           observationGate.run(async () => {
             for (const record of records) {
               if (this.isDeliveryStopped()) return;
@@ -33900,22 +33926,8 @@ export class SessionService {
           )
         : { alive: false, unresponsive: false };
     options?.signal?.throwIfAborted();
-    // Fires once on the transition into the pane-child fallback answering
-    // ALIVE instead of every readRuntimeSnapshot call — see
-    // paneChildFallbackNotified's own comment for the event-volume math.
-    if (processProbe.alive && processProbe.via === "pane_child") {
-      if (!this.paneChildFallbackNotified.has(session.id)) {
-        this.paneChildFallbackNotified.add(session.id);
-        this.logEvent("session.runtime.pane_child_fallback", {
-          level: "warn",
-          sessionId: session.id,
-          message: `Session ${session.id}: the pane-child fallback supplied the ALIVE verdict for tmux session ${session.tmuxSession}`,
-          details: { tmuxSession: session.tmuxSession, agent: session.agent },
-        });
-      }
-    } else {
-      this.paneChildFallbackNotified.delete(session.id);
-    }
+    const paneChildFallback = processProbe.alive && processProbe.via === "pane_child";
+    if (!options?.signal) this.recordPaneChildFallback(session, paneChildFallback);
     // Guarded so neither call can force a snapshot that was never fetched:
     // sessionsUnresponsive only matters when the session read itself came up
     // absent, panesUnresponsive only when the pane read came up dead.
@@ -33938,7 +33950,26 @@ export class SessionService {
         diagnostic !== undefined,
       ...(diagnostic ? { diagnostic } : {}),
       ...(processUnresponsive && diagnostic === PS_ABORT_DIAGNOSTIC ? { psDeadline: true } : {}),
+      ...(options?.signal ? { paneChildFallback } : {}),
     };
+  }
+
+  private recordPaneChildFallback(
+    session: Pick<SessionRecord, "id" | "tmuxSession" | "agent">,
+    used: boolean,
+  ): void {
+    if (!used) {
+      this.paneChildFallbackNotified.delete(session.id);
+      return;
+    }
+    if (this.paneChildFallbackNotified.has(session.id)) return;
+    this.paneChildFallbackNotified.add(session.id);
+    this.logEvent("session.runtime.pane_child_fallback", {
+      level: "warn",
+      sessionId: session.id,
+      message: `Session ${session.id}: the pane-child fallback supplied the ALIVE verdict for tmux session ${session.tmuxSession}`,
+      details: { tmuxSession: session.tmuxSession, agent: session.agent },
+    });
   }
 
   private async readAttentionRuntimeSnapshot(
@@ -33946,32 +33977,85 @@ export class SessionService {
     fresh = false,
   ): Promise<PsDeadlineRuntime> {
     const workspaceId = workspaceIdOf(session);
+    if (this.isDeliveryStopped() || this.attentionRuntimeReads.has(workspaceId)) {
+      throw new AttentionRuntimeReadDeferred();
+    }
+    const statusEpoch = this.statusEpochs.get(session.id);
+    const lifecycle = this.lifecycle.snapshot(session.id);
+    const configGeneration = this.configGeneration;
+    const saved = this.deferredAttentionRuntime.get(session.id);
+    this.deferredAttentionRuntime.delete(session.id);
+    const current = saved && !fresh ? readSession(this.config.dataDir, session.id) : null;
     if (
-      this.isDeliveryStopped() ||
-      this.attentionRuntimeReads.has(workspaceId) ||
-      this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT
+      saved &&
+      current &&
+      saved.expiresAt >= Date.now() &&
+      saved.statusEpoch === statusEpoch &&
+      saved.lifecycleRevision === lifecycle.revision &&
+      lifecycle.operation?.phase !== "pending" &&
+      saved.configGeneration === configGeneration &&
+      saved.session.status === session.status &&
+      saved.session.status === current.status &&
+      saved.session.agentLaunchId === session.agentLaunchId &&
+      saved.session.agentLaunchId === current.agentLaunchId &&
+      sameSessionRuntimeOwner(saved.session, session) &&
+      sameSessionRuntimeOwner(saved.session, current)
     ) {
+      this.recordPaneChildFallback(session, saved.runtime.paneChildFallback === true);
+      return saved.runtime;
+    }
+    if (this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT) {
+      this.attentionRuntimeNextWorkspace ??= workspaceId;
       throw new AttentionRuntimeReadDeferred();
     }
     const controller = new AbortController();
     this.attentionRuntimeReads.set(workspaceId, controller);
-    // A shared read may outlive its caller. Charge it to this workspace
-    // until it settles, and fence its continuation after abort.
-    const pending = this.readRuntimeSnapshot(session, { fresh, signal: controller.signal }).finally(
-      () => this.attentionRuntimeReads.delete(workspaceId),
-    );
+    const startedAt = Date.now();
+    let expired = false;
+    // Late success is a single-use candidate for a later sweep. Keep the
+    // underlying read charged to its workspace until it actually settles.
+    const pending = this.readRuntimeSnapshot(session, { fresh, signal: controller.signal })
+      .then((runtime) => {
+        const completedAt = Date.now();
+        if (
+          expired &&
+          !fresh &&
+          !controller.signal.aborted &&
+          runtime.runtimeAlive &&
+          runtime.paneUsable &&
+          runtime.processAlive &&
+          !runtime.probeUnresponsive &&
+          completedAt - startedAt <= ATTENTION_POLL_INTERVAL_MS
+        ) {
+          if (this.deferredAttentionRuntime.size >= ATTENTION_RUNTIME_READ_LIMIT) {
+            const oldest = this.deferredAttentionRuntime.keys().next();
+            if (!oldest.done) this.deferredAttentionRuntime.delete(oldest.value);
+          }
+          this.deferredAttentionRuntime.set(session.id, {
+            runtime,
+            session,
+            statusEpoch,
+            lifecycleRevision: lifecycle.revision,
+            configGeneration,
+            expiresAt: completedAt + ATTENTION_POLL_INTERVAL_MS,
+          });
+        }
+        return runtime;
+      })
+      .finally(() => this.attentionRuntimeReads.delete(workspaceId));
+    let deadline: NodeJS.Timeout | undefined;
     const deferred = new Promise<never>((_, reject) => {
-      controller.signal.addEventListener(
-        "abort",
-        () => reject(new AttentionRuntimeReadDeferred()),
-        {
-          once: true,
-        },
-      );
+      const defer = () => reject(new AttentionRuntimeReadDeferred());
+      controller.signal.addEventListener("abort", defer, { once: true });
+      deadline = setTimeout(() => {
+        expired = true;
+        defer();
+      }, ATTENTION_RUNTIME_READ_DEADLINE_MS);
     });
-    const deadline = setTimeout(() => controller.abort(), ATTENTION_RUNTIME_READ_DEADLINE_MS);
     try {
-      return await Promise.race([pending, deferred]);
+      const runtime = await Promise.race([pending, deferred]);
+      this.recordPaneChildFallback(session, runtime.paneChildFallback === true);
+      return runtime;
     } finally {
       clearTimeout(deadline);
     }
