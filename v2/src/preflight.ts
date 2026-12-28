@@ -545,17 +545,21 @@ async function runClaudePreflight(
     };
   } catch (error) {
     if (!(error instanceof PreflightExecError)) throw error;
-    const usage = parseClaudePreflightOutput(error.stdout).usage;
+    const stdoutUsage = parseClaudePreflightOutput(error.stdout).usage;
     const { code, killed, signal, stderr } = error.cause ?? {};
-    if (
-      typeof code === "number" &&
-      !killed &&
-      !signal &&
-      (isClaudeLoginExpired(error.stdout) || isClaudeLoginExpired(describeExecOutput(stderr)))
-    ) {
-      rethrowWithUsage(new ClaudePreflightLoginExpiredError(authorization !== undefined), usage);
+    if (typeof code === "number" && !killed && !signal) {
+      const stderrOutput = describeExecOutput(stderr);
+      const stdoutExpired = isClaudeLoginExpired(error.stdout);
+      const stderrExpired = isClaudeLoginExpired(stderrOutput);
+      if (stdoutExpired || stderrExpired) {
+        const usage =
+          (stdoutExpired ? stdoutUsage : undefined) ??
+          (stderrExpired ? parseClaudePreflightOutput(stderrOutput).usage : undefined) ??
+          stdoutUsage;
+        rethrowWithUsage(new ClaudePreflightLoginExpiredError(authorization !== undefined), usage);
+      }
     }
-    return rethrowWithUsage(error, usage);
+    return rethrowWithUsage(error, stdoutUsage);
   } finally {
     if (tempDir) {
       await rm(tempDir, {

@@ -34663,6 +34663,102 @@ describe("SessionService", () => {
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each(["host branch", "host defer", "managed pin", "explicit branch"] as const)(
+      "resumes a %s workspace checkpoint after preflight is disabled and the pool changes",
+      async (mode) => {
+        isolateSessionSlotTool();
+        mockClaudeJsonlState("waiting");
+        const config = durableConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: {
+            api: { ...config.projects.api, preflight: { prompt: "Choose a branch" } },
+          },
+        });
+        setRecoveryMemory(20_000_000_000);
+        const sessions = createSessionStore();
+        const { SessionService } = await loadSessionServiceModule();
+        const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
+        const pinned = mode === "managed pin";
+        const explicitBranch = mode === "explicit branch";
+        const accounts = ["accepted-pin", "new-ready"].map((id) => ({
+          id,
+          provider: "claude",
+          createdAt: "2026-03-18T09:00:00.000Z",
+        }));
+        if (pinned) {
+          authAccountsReadMock.mockReturnValue({
+            schema: 1,
+            accounts,
+            pools: {
+              claude: { defaultAccountId: "accepted-pin", defaultGeneration: 0, autoRotate: false },
+            },
+          });
+        }
+        runSpawnPreflightMock.mockResolvedValue(
+          mode === "host defer"
+            ? { noProjectBranchRequirements: true }
+            : { branch: "feature/checkpoint" },
+        );
+        const accepted = await first.spawnInBackground({
+          project: "api",
+          prompt: "checkpoint authorization",
+          ...(pinned ? { authAccountId: "accepted-pin" } : {}),
+          ...(explicitBranch ? { branch: "feature/checkpoint" } : {}),
+        });
+        await first.settleBackgroundSpawns();
+        const checkpoint = writeSessionMock.mock.calls.find(
+          ([, record]) =>
+            record.id === accepted.id && record.spawnIntent?.phase === "workspace_ready",
+        )?.[1];
+        if (!checkpoint) throw new Error("Missing durable workspace checkpoint");
+        expect(JSON.stringify(checkpoint)).not.toContain("fixture-routing-key");
+        expect(JSON.stringify(checkpoint)).not.toContain("http://127.0.0.1:9999");
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(explicitBranch ? 0 : 1);
+        first.dispose();
+        await first.settleBackgroundSpawns();
+
+        sessions.set(accepted.id, clone(checkpoint));
+        loadConfigMock.mockReturnValue(config);
+        authProxyRegisterSessionMock.mockClear();
+        createTmuxSessionMock.mockClear();
+        tmuxSessionExistsMock.mockResolvedValue(false);
+        createTmuxSessionMock.mockImplementation(async () => {
+          tmuxSessionExistsMock.mockResolvedValue(true);
+        });
+        authAccountsReadMock.mockReturnValue({
+          schema: 1,
+          accounts,
+          pools: {
+            claude: { defaultAccountId: "new-ready", defaultGeneration: 1, autoRotate: true },
+          },
+        });
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: accounts.map(({ id, provider }) => ({ id, provider, status: "ready" })),
+          sessions: [],
+        });
+        const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
+        try {
+          await (restored as unknown as DurableService).runMemoryShedTick();
+          await restored.settleBackgroundSpawns();
+          expect(sessions.get(accepted.id)).toMatchObject({ status: "running" });
+          expect(runSpawnPreflightMock).toHaveBeenCalledTimes(explicitBranch ? 0 : 1);
+          expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          if (pinned || explicitBranch) {
+            expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
+            expect(authProxyRegisterSessionMock).toHaveBeenCalledWith(
+              expect.objectContaining({ accountId: pinned ? "accepted-pin" : null }),
+            );
+          } else {
+            expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+            expect(sessions.get(accepted.id)).not.toHaveProperty("auth");
+          }
+        } finally {
+          restored.dispose();
+        }
+      },
+    );
+
     it.each(["unavailable", "incomplete", "pane unavailable"] as const)(
       "holds %s launch evidence and progresses after a later conclusive absence probe",
       async (evidence) => {

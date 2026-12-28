@@ -20130,13 +20130,15 @@ export class SessionService {
       sessionId,
     } = prepared;
     let stage = attempt > 1 ? `retry.${attempt}.preflight` : "preflight";
-    const usesClaudePreflight =
+    // Recovery of an owned worktree must use the accepted binding even if
+    // preflight is no longer configured.
+    const keepsAcceptedClaudeAuthorization =
       agent === "claude" &&
       !request.branch &&
       !request.reuseWorkspaceSessionId &&
       prepared.worktree &&
-      project.preflight !== undefined &&
-      prompt.length > 0;
+      (prepared.reuseWorkspacePath !== undefined ||
+        (project.preflight !== undefined && prompt.length > 0));
     const registerSavedClaudeAuthorization = () =>
       this.withWorkspaceLifecycleLocks(sessionId, async () => {
         this.assertSpawnNotKilled(sessionId);
@@ -20177,7 +20179,7 @@ export class SessionService {
       }
       const sessionToolDir = this.prepareSessionTools(sessionId, agent, request.project);
       const usesSavedClaudeAuthorization =
-        usesClaudePreflight &&
+        keepsAcceptedClaudeAuthorization &&
         (prepared.placeholder.auth !== undefined ||
           typeof requestedAuthAccount(request, agent) === "string");
       let resolvedBranch = prepared.resolvedBranch;
@@ -20424,7 +20426,7 @@ export class SessionService {
       );
       const saved = prepared.placeholder.auth;
       let authRegistration: AuthRegistration | undefined;
-      if (usesClaudePreflight) {
+      if (keepsAcceptedClaudeAuthorization) {
         // Keep the accepted host or managed route across attempts.
         if (usesSavedClaudeAuthorization) {
           authRegistration = await registerSavedClaudeAuthorization();

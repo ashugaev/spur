@@ -1061,37 +1061,55 @@ describe("runSpawnPreflight", () => {
     ).rejects.toThrow(/claude preflight failed \(command not found: .*\): no output/);
   });
 
-  it("reports an expired Claude login without the provider envelope or raw cause", async () => {
-    const stdout = JSON.stringify({
-      type: "result",
-      subtype: "success",
-      is_error: true,
-      terminal_reason: "api_error",
-      result:
-        "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again",
-      duration_api_ms: 0,
-      usage: { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
-      session_id: "synthetic-private-id",
-    });
-    mockExecFileAsync.mockRejectedValueOnce(
-      Object.assign(new Error("Command failed: synthetic private prompt"), { code: 1, stdout }),
-    );
+  it.each(["stdout", "stderr", "both", "stderr without usage"] as const)(
+    "accounts for expired Claude login on %s without exposing the provider envelope",
+    async (stream) => {
+      const envelope = JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: true,
+        terminal_reason: "api_error",
+        result:
+          "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again",
+        duration_api_ms: 0,
+        ...(stream === "stderr without usage"
+          ? {}
+          : { usage: { input_tokens: 2, cache_read_input_tokens: 0, output_tokens: 1 } }),
+        session_id: "synthetic-private-id",
+      });
+      const stdout =
+        stream === "stderr" || stream === "stderr without usage"
+          ? JSON.stringify({
+              type: "result",
+              is_error: false,
+              result: "unrelated",
+              usage: { input_tokens: 12, cache_read_input_tokens: 0, output_tokens: 1 },
+            })
+          : envelope;
+      mockExecFileAsync.mockRejectedValueOnce(
+        Object.assign(new Error("Command failed: synthetic private prompt"), {
+          code: 1,
+          stdout,
+          stderr: stream === "stdout" ? "Synthetic warning" : envelope,
+        }),
+      );
 
-    const error = runSpawnPreflight({
-      agent: "claude",
-      projectId: "api",
-      project: PROJECT,
-      baseBranch: "main",
-      worktree: true,
-      prompt: "synthetic private prompt",
-    });
-    await expect(error).rejects.toBeInstanceOf(ClaudePreflightLoginExpiredError);
-    await expect(error).rejects.toMatchObject({
-      message: "Claude login expired. Run `claude auth login` and retry.",
-      usage: { totalTokens: 0 },
-    });
-    await expect(error).rejects.not.toHaveProperty("cause");
-  });
+      const error = runSpawnPreflight({
+        agent: "claude",
+        projectId: "api",
+        project: PROJECT,
+        baseBranch: "main",
+        worktree: true,
+        prompt: "synthetic private prompt",
+      });
+      await expect(error).rejects.toBeInstanceOf(ClaudePreflightLoginExpiredError);
+      await expect(error).rejects.toMatchObject({
+        message: "Claude login expired. Run `claude auth login` and retry.",
+        usage: { totalTokens: stream === "stderr without usage" ? 13 : 3 },
+      });
+      await expect(error).rejects.not.toHaveProperty("cause");
+    },
+  );
 
   it.each([
     {
