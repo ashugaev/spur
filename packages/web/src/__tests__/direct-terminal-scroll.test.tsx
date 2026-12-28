@@ -366,6 +366,13 @@ describe("DirectTerminal embedded lifetime", () => {
       const button = screen.getByRole("button", { name: action.label });
       const arrows = screen.getByRole("button", { name: "Open arrow controls" });
       expect(button).toHaveAttribute("aria-haspopup", "dialog");
+      expect(button).toHaveClass("text-[var(--color-status-attention)]");
+      expect(button).not.toHaveClass("text-[var(--color-text-secondary)]");
+      const group = button.parentElement!;
+      expect(group).toHaveClass("ml-auto", "shrink-0");
+      expect(group).toContainElement(
+        await screen.findByRole("button", { name: "Start voice recording" }),
+      );
       expect(button.nextElementSibling).toContainElement(arrows);
       fireEvent.click(button);
       expect(action.onOpen).toHaveBeenCalledOnce();
@@ -420,6 +427,10 @@ describe("DirectTerminal embedded lifetime", () => {
     const enter = toolbar.getByRole("button", { name: "Enter" });
     expect(enter.parentElement).toHaveClass("gap-1.5");
     expect(enter).toHaveClass("min-h-9.5", "min-w-9.5", "after:absolute", "after:-inset-1");
+    fireEvent.click(toolbar.getByRole("button", { name: "Open claude terminal actions" }));
+    expect(toolbar.queryByText("Shift+Tab")).toBeNull();
+    fireEvent.click(toolbar.getByRole("menuitem", { name: /Switch mode/i }));
+    expect(wsSend).toHaveBeenCalledWith("\x1b[Z");
     fireEvent.click(toolbar.getByRole("button", { name: "Open arrow controls" }));
     expect(toolbar.getByRole("menu", { name: "Arrow controls" })).toHaveClass("bottom-full");
     expect(toolbar.getByRole("menuitem", { name: "Arrow Up" })).toBeVisible();
@@ -1010,6 +1021,7 @@ describe("DirectTerminal scroll integration", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open claude shortcuts" }));
     expect(screen.getByRole("menu", { name: "claude shortcuts" })).toBeInTheDocument();
+    expect(screen.getByText("Shift+Tab")).toBeVisible();
     expect(screen.getByRole("menuitem", { name: /^Esc /i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Switch mode/i })).toBeInTheDocument();
 
