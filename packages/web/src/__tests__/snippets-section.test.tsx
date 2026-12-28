@@ -19,8 +19,8 @@ vi.mock("@/components/snippets/SnippetPanel", () => ({
       <span>{message}</span>
     </div>
   ),
-  SnippetPanel: ({ manifest }: { manifest: { revision: number } }) => (
-    <div>loaded revision {manifest.revision}</div>
+  SnippetPanel: ({ manifest, visible }: { manifest: { revision: number }; visible: boolean }) => (
+    <div hidden={!visible}>loaded revision {manifest.revision}</div>
   ),
 }));
 
@@ -114,6 +114,24 @@ describe("SnippetsSection stale loads", () => {
     );
     render(renderSection(1));
     await waitFor(() => expect(screen.getByText("loaded revision 1")).toBeInTheDocument());
+  });
+
+  it("shows the live panel immediately and preserves it while hidden", async () => {
+    const fetch = vi.fn(async () => new Response(html(1)));
+    vi.stubGlobal("fetch", fetch);
+    const section = (visible: boolean) => (
+      <SnippetsSection files={files(1)} session={SESSION} sessionId={SID} visible={visible} />
+    );
+    const { rerender } = render(section(true));
+    expect(screen.getByRole("status")).toHaveTextContent("Loading widget");
+    const panel = await screen.findByText("loaded revision 1");
+    expect(panel).toBeVisible();
+    expect(screen.queryByRole("button")).toBeNull();
+    rerender(section(false));
+    expect(panel).not.toBeVisible();
+    rerender(section(true));
+    expect(panel).toBeVisible();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("times out a hung fetch after SNIPPET_FETCH_TIMEOUT_MS", async () => {

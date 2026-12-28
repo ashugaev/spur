@@ -389,7 +389,13 @@ describe("SnippetPanel structure", () => {
     const s = setup();
     await mount(s);
     expect(dialog.setInline).toHaveBeenCalledWith(document.querySelector("dialog"));
-    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    const expand = screen.getByRole("button", { name: "Open Picker fullscreen" });
+    expect(expand).toHaveClass("max-[744px]:after:-inset-[10px]");
+    expect(screen.getAllByText("Picker")[0]).toHaveClass(
+      "max-[744px]:[overflow-wrap:anywhere]",
+      "min-[744px]:truncate",
+    );
+    fireEvent.click(expand);
     expect(dialog.enterFullscreen).toHaveBeenCalledTimes(1);
     const [dlg, frame, close] = dialog.enterFullscreen.mock.calls[0] as [
       HTMLElement,
@@ -399,6 +405,7 @@ describe("SnippetPanel structure", () => {
     expect(dlg.tagName).toBe("DIALOG");
     expect(frame.tagName).toBe("IFRAME");
     expect(close).toBe(screen.getByRole("button", { name: "Exit fullscreen" }));
+    expect(close).toHaveClass("max-[744px]:after:-inset-[10px]");
     expect(dlg.firstElementChild).toContainElement(close);
     fireEvent.click(close);
     expect(dialog.exitFullscreen).toHaveBeenCalledTimes(1);

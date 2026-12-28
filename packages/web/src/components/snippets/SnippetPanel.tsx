@@ -15,6 +15,7 @@ import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { LoadingBar } from "@/components/LoadingBar";
 import { ChatVoiceView } from "@/components/ChatVoiceControls";
+import { ICON_BUTTON_CLASS } from "@/design/classes";
 import { useVoiceInput, type UseVoiceInput } from "@/hooks/useVoiceInput";
 import { placeVoiceSlots } from "@/lib/snippets/snippet-voice-layout";
 import { formatRelativeTime } from "@/lib/format";
@@ -142,7 +143,7 @@ function randomNonce(): string {
 const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-accent)]";
 const SECONDARY_BUTTON = `border border-[var(--color-border-strong)] px-3 py-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] ${FOCUS_RING}`;
-const ICON_BUTTON = `inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-secondary)] transition hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-text-primary)] ${FOCUS_RING}`;
+const ICON_BUTTON = `${ICON_BUTTON_CLASS} relative size-[26px] text-[var(--color-text-secondary)] max-[744px]:after:absolute max-[744px]:after:-inset-[10px]`;
 
 const CHIP_ERROR =
   "border border-[var(--color-status-error-border)] bg-[var(--color-status-error-bg)] px-2 py-0.5 text-label font-bold uppercase tracking-label text-[var(--color-status-error)]";
@@ -162,7 +163,7 @@ function PanelHeader({
     <div className="flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2">
       <div className="min-w-0">
         <div
-          className="truncate font-bold uppercase tracking-label text-[var(--color-text-primary)]"
+          className="font-bold uppercase tracking-label text-[var(--color-text-primary)] min-[744px]:truncate max-[744px]:[overflow-wrap:anywhere]"
           id={titleId}
         >
           {title}
@@ -648,7 +649,7 @@ export function SnippetPanel({
         }}
         ref={attachDialog}
       >
-        <div className="snippet-fs-header flex items-center gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2">
+        <div className="snippet-fs-header flex items-center gap-3 border-b border-[var(--color-border-subtle)] px-3 py-2 max-[744px]:min-h-11">
           <button
             aria-label="Exit fullscreen"
             className={ICON_BUTTON}
