@@ -1,32 +1,47 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { useTags } from "@/components/TagsContext";
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { SessionSheet } from "@/components/SessionContext";
+import { Skeleton } from "@/components/Skeleton";
+import { useTags, type TagsContextValue } from "@/components/TagsContext";
+import { SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
-import { FOCUS_RING_CLASS } from "@/design/classes";
+import { CHECKBOX_CLASS, FOCUS_RING_CLASS } from "@/design/classes";
 import { CHIP_CLASS, tagChipStyle } from "@/design/tag";
-import type { DashboardSession } from "@/lib/types";
+import type { SessionTagTarget } from "@/lib/session-tags";
 import { cn } from "@/lib/cn";
 import styles from "./SessionHeader.module.css";
 
-export type TagEditorVariant = "dots" | "header" | "menu";
+export type TagEditorVariant = "dots" | "header" | "sheet";
 
-interface TagEditorProps {
-  session: Pick<DashboardSession, "id" | "tags">;
-  variant: TagEditorVariant;
-  disabled?: boolean;
-  menuItemClassName?: string;
+interface TagSheetControls {
+  opener: HTMLElement | null;
+  onOpen: (opener: HTMLElement) => void;
+  onClose: () => void;
 }
+
+type TagEditorProps = { session: SessionTagTarget; disabled?: boolean } & (
+  | { variant: "sheet"; sheet: TagSheetControls }
+  | { variant: "dots" | "header"; sheet?: never }
+);
+
+type EditorControls = Pick<TagsContextValue, "catalog" | "catalogStatus" | "reloadCatalog"> & {
+  applied: string[];
+  pending: boolean;
+  disabled?: boolean;
+  toggle: (name: string) => void;
+};
 
 // Show at most this many dots before collapsing the rest into a "+N" indicator
 // so a heavily tagged session never widens the dashboard row.
 const MAX_DOTS = 4;
+const MAX_PHONE_TAGS = 3;
 
-function PlusIcon() {
+export function TagPlusIcon({ className = "h-2.5 w-2.5" }: { className?: string }) {
   return (
     <svg
       aria-hidden="true"
-      className="h-2.5 w-2.5"
+      className={className}
       fill="none"
       stroke="currentColor"
       strokeLinecap="round"
@@ -38,16 +53,238 @@ function PlusIcon() {
   );
 }
 
-export function TagEditor({ session, variant, disabled, menuItemClassName }: TagEditorProps) {
-  const { catalog, applyTags } = useTags();
+function MobileTagEditor({
+  applied,
+  catalog,
+  catalogStatus,
+  reloadCatalog,
+  pending,
+  disabled,
+  toggle,
+  sheet,
+}: EditorControls & { sheet: TagSheetControls }) {
+  const { opener, onOpen, onClose } = sheet;
+  const [filter, setFilter] = useState("");
+  const listRef = useRef<HTMLDivElement>(null);
+  const needle = filter.trim().toLowerCase();
+  const byName = new Map(catalog.map((tag) => [tag.name, tag]));
+  const swatchColor = (name: string) => byName.get(name)?.color ?? "var(--color-text-tertiary)";
+  const visible = [
+    ...applied.map(
+      (name) => byName.get(name) ?? { name, description: "", color: swatchColor(name) },
+    ),
+    ...catalog.filter((tag) => !applied.includes(tag.name)),
+  ].filter((tag) =>
+    [tag.name, tag.description].some((value) => value.toLowerCase().includes(needle)),
+  );
+
+  function onFilterKey(event: KeyboardEvent) {
+    const lastTag = applied.at(-1);
+    if (event.key === "Backspace" && !filter && lastTag) {
+      event.preventDefault();
+      toggle(lastTag);
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const entries = Array.from(
+      listRef.current?.querySelectorAll<HTMLInputElement>("input:enabled") ?? [],
+    );
+    if (entries.length === 0) return;
+    event.preventDefault();
+    const focused = entries.indexOf(document.activeElement as HTMLInputElement);
+    const next =
+      event.key === "ArrowDown" ? focused + 1 : focused < 0 ? entries.length - 1 : focused - 1;
+    entries[(next + entries.length) % entries.length]?.focus();
+  }
+
+  return (
+    <>
+      {applied.length > 0 ? (
+        <button
+          aria-expanded={Boolean(opener)}
+          aria-haspopup="dialog"
+          aria-label={`Tags · ${applied.length}`}
+          className={cn(styles.tagTrigger, "uppercase tracking-label", FOCUS_RING_CLASS)}
+          disabled={disabled}
+          onClick={(event) => onOpen(event.currentTarget)}
+          type="button"
+        >
+          {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
+            <span
+              aria-hidden="true"
+              className="size-2"
+              key={name}
+              style={{ background: swatchColor(name) }}
+            />
+          ))}
+          <span>{applied.length}</span>
+        </button>
+      ) : null}
+      {opener ? (
+        <SessionSheet
+          title="Tags"
+          opener={opener}
+          onClose={() => {
+            setFilter("");
+            onClose();
+          }}
+        >
+          {applied.length > 0 ? (
+            <div
+              aria-label="Selected tags"
+              className="mb-2 flex min-w-0 items-center gap-1"
+              role="group"
+            >
+              {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
+                <span
+                  className={cn(CHIP_CLASS, "min-w-0 max-w-28 shrink")}
+                  key={name}
+                  style={{ ...tagChipStyle(swatchColor(name)), color: "var(--color-text-primary)" }}
+                  title={name}
+                >
+                  <span className="truncate">{name}</span>
+                </span>
+              ))}
+              {applied.length > MAX_PHONE_TAGS ? (
+                <span
+                  className={cn(CHIP_CLASS, "shrink-0")}
+                  title={applied.slice(MAX_PHONE_TAGS).join(", ")}
+                >
+                  +{applied.length - MAX_PHONE_TAGS}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          <label className={styles.tagFilter}>
+            <span aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]">
+              <SessionHeaderIcon>
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-4-4" />
+              </SessionHeaderIcon>
+            </span>
+            <input
+              aria-label="Filter tags"
+              className={cn("min-w-0 flex-1 self-stretch bg-transparent", FOCUS_RING_CLASS)}
+              onChange={(event) => setFilter(event.target.value)}
+              onKeyDown={onFilterKey}
+              placeholder="Filter tags"
+              type="search"
+              value={filter}
+            />
+            <span className="shrink-0 text-meta text-[var(--color-text-secondary)]">
+              {applied.length} selected
+            </span>
+          </label>
+          {catalogStatus === "error" ? (
+            <div className="mb-2 flex items-center gap-2" role="alert">
+              <span>Could not load tags.</span>
+              {reloadCatalog ? (
+                <button
+                  className={cn("min-h-11", FOCUS_RING_CLASS)}
+                  onClick={reloadCatalog}
+                  type="button"
+                >
+                  Retry
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {catalogStatus === "pending" ? (
+            <Skeleton className="h-4 w-36" label="Loading tags" />
+          ) : null}
+          <div
+            aria-busy={pending || undefined}
+            className="mt-1 max-h-[260px] overflow-y-auto overscroll-contain"
+            onKeyDown={onFilterKey}
+            ref={listRef}
+          >
+            {visible.map((tag) => {
+              const selected = applied.includes(tag.name);
+              return (
+                <label
+                  className="flex min-h-11 cursor-pointer items-center gap-2 px-2 hover:bg-[var(--color-hover-overlay)]"
+                  key={tag.name}
+                >
+                  <input
+                    aria-label={tag.name}
+                    checked={selected}
+                    className={CHECKBOX_CLASS}
+                    disabled={pending || disabled}
+                    onChange={() => toggle(tag.name)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") return;
+                      event.preventDefault();
+                      toggle(tag.name);
+                    }}
+                    type="checkbox"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="size-2 shrink-0"
+                    style={{ background: tag.color }}
+                  />
+                  <span className="max-w-[48%] shrink-0 truncate text-[var(--color-text-primary)]">
+                    {tag.name}
+                  </span>
+                  <span
+                    className="min-w-0 truncate text-meta text-[var(--color-text-secondary)]"
+                    title={tag.description}
+                  >
+                    {tag.description}
+                  </span>
+                </label>
+              );
+            })}
+            {visible.length === 0 && catalogStatus !== "pending" && catalogStatus !== "error" ? (
+              <p className="text-[var(--color-text-secondary)]">
+                {catalog.length === 0 ? "No tags" : "No matching tags"}
+              </p>
+            ) : null}
+          </div>
+        </SessionSheet>
+      ) : null}
+    </>
+  );
+}
+
+export function TagEditor({ session, variant, disabled, sheet }: TagEditorProps) {
+  const { applyTags, isPending, ...catalogState } = useTags();
+  const applied = session.tags ?? [];
+  const controls = {
+    ...catalogState,
+    applied,
+    pending: isPending(session),
+    disabled,
+    toggle: (name: string) => {
+      if (disabled || isPending(session)) return;
+      const selected = applied.includes(name);
+      const add = selected ? [] : [name];
+      const remove = selected ? [name] : [];
+      if (variant !== "sheet") applyTags(session, { add, remove });
+      else applyTags(session, selected ? { remove } : { add });
+    },
+  };
+  return variant === "sheet" ? (
+    <MobileTagEditor {...controls} sheet={sheet} />
+  ) : (
+    <PopoverTagEditor {...controls} variant={variant} />
+  );
+}
+
+function PopoverTagEditor({
+  applied,
+  catalog,
+  variant,
+  disabled,
+  pending,
+  toggle,
+}: EditorControls & { variant: "dots" | "header" }) {
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
 
   const colorByName = useMemo(
     () => new Map(catalog.map((tag) => [tag.name, tag.color] as const)),
     [catalog],
   );
-  const applied = session.tags ?? [];
   const available = useMemo(
     () => catalog.filter((tag) => !applied.includes(tag.name)),
     [catalog, applied],
@@ -59,15 +296,9 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
     contentDeps: [applied.length, available.length],
   });
 
-  async function change(add: string[], remove: string[]) {
-    if (busy) return;
-    setBusy(true);
+  function change(name: string) {
     setOpen(false);
-    try {
-      await applyTags(session.id, { add, remove });
-    } finally {
-      setBusy(false);
-    }
+    toggle(name);
   }
 
   function colorFor(name: string): string {
@@ -100,8 +331,8 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
                 <button
                   aria-label={`Remove tag ${name}`}
                   className="ml-1 shrink-0 leading-none"
-                  disabled={busy}
-                  onClick={() => change([], [name])}
+                  disabled={pending || disabled}
+                  onClick={() => change(name)}
                   type="button"
                 >
                   ×
@@ -116,9 +347,9 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
         available.map((tag) => (
           <button
             className="block w-full px-2 py-1.5 text-left transition hover:bg-[var(--color-hover-overlay)]"
-            disabled={busy}
+            disabled={pending || disabled}
             key={tag.name}
-            onClick={() => change([tag.name], [])}
+            onClick={() => change(tag.name)}
             role="menuitem"
             type="button"
           >
@@ -141,24 +372,12 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
     </div>
   ) : null;
 
-  if (variant !== "dots") {
-    const compact = variant === "menu";
-    const visibleChips = compact ? [] : applied.slice(0, 3);
+  if (variant === "header") {
+    const visibleChips = applied.slice(0, 3);
     const chipClass =
       "inline-flex h-5 items-center border border-[var(--color-border-subtle)] px-1.5 text-label uppercase tracking-meta text-[var(--color-text-tertiary)]";
     return (
-      <div
-        className={cn("relative items-center gap-1", compact ? "flex" : "inline-flex")}
-        onKeyDown={(event) => {
-          if (open && compact && event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            setOpen(false);
-            buttonRef.current?.focus();
-          }
-        }}
-        ref={containerRef}
-      >
+      <div className="relative inline-flex items-center gap-1" ref={containerRef}>
         {visibleChips.map((name, index) => (
           <span
             className={cn(CHIP_CLASS, "max-w-32 shrink-0", index > 0 && styles.extraTag)}
@@ -169,7 +388,7 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
             <span className="truncate">{name}</span>
           </span>
         ))}
-        {!compact && applied.length > 3 ? (
+        {applied.length > 3 ? (
           <span
             className={cn(chipClass, styles.desktopTagCount)}
             title={applied.slice(3).join(", ")}
@@ -177,7 +396,7 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
             +{applied.length - 3}
           </span>
         ) : null}
-        {!compact && applied.length > 1 ? (
+        {applied.length > 1 ? (
           <span
             className={cn(chipClass, styles.tabletTagCount)}
             title={applied.slice(1).join(", ")}
@@ -189,23 +408,18 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
           aria-expanded={open}
           aria-haspopup="menu"
           aria-label="Manage tags"
-          className={
-            compact
-              ? menuItemClassName
-              : cn(
-                  chipClass,
-                  "gap-1 transition hover:border-[var(--color-border-default)] hover:text-[var(--color-text-secondary)] disabled:opacity-50",
-                  FOCUS_RING_CLASS,
-                )
-          }
-          disabled={busy || disabled}
+          className={cn(
+            chipClass,
+            "gap-1 transition hover:border-[var(--color-border-default)] hover:text-[var(--color-text-secondary)] disabled:opacity-50",
+            FOCUS_RING_CLASS,
+          )}
+          disabled={pending || disabled}
           onClick={() => setOpen((value) => !value)}
           ref={buttonRef}
-          role={compact ? "menuitem" : undefined}
           type="button"
         >
-          <PlusIcon />
-          {compact ? "Manage tags" : "Tag"}
+          <TagPlusIcon />
+          Tag
         </button>
         {popover}
       </div>
@@ -220,14 +434,14 @@ export function TagEditor({ session, variant, disabled, menuItemClassName }: Tag
         aria-haspopup="menu"
         aria-label="Manage tags"
         className="inline-flex items-center text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-secondary)]"
-        disabled={busy}
+        disabled={pending || disabled}
         onClick={() => setOpen((value) => !value)}
         ref={buttonRef}
         type="button"
       >
         {applied.length === 0 ? (
           <span className="inline-flex h-4 w-4 items-center justify-center border border-[var(--color-border-subtle)]">
-            <PlusIcon />
+            <TagPlusIcon />
           </span>
         ) : (
           <span className="inline-flex items-center">

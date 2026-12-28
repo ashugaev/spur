@@ -34,8 +34,7 @@ try {
   console.warn("[direct-terminal] node-pty is unavailable; web terminal connections will fail");
 }
 
-interface TerminalSession {
-  sessionId: string;
+interface TerminalConnection {
   pty: Pty;
   ws: WebSocket;
   seenInputIds: Set<string>;
@@ -84,7 +83,17 @@ interface AttachOptions {
 export function attachDirectTerminalWebSocket(server: Server, options: AttachOptions = {}) {
   const tmuxPath = options.tmuxPath ?? findTmux();
   const wss = new WebSocketServer({ noServer: true });
-  const sessions = new Map<string, TerminalSession>();
+  const connections = new Set<TerminalConnection>();
+
+  const detach = (connection: TerminalConnection, exit?: { exitCode: number }) => {
+    if (!connections.delete(connection)) return;
+    const { ws, pty } = connection;
+    if (ws.readyState === WebSocket.OPEN) {
+      if (exit) ws.close(1000, `Terminal ended (${exit.exitCode})`);
+      else ws.close();
+    }
+    if (!exit) pty.kill();
+  };
 
   // Single dispatcher owns all upgrade routing on this server: terminal traffic
   // goes to the WS server, everything else is forwarded (dev HMR) or destroyed
@@ -156,7 +165,8 @@ export function attachDirectTerminalWebSocket(server: Server, options: AttachOpt
       env: createTerminalEnvironment(),
     });
 
-    sessions.set(sessionId, { sessionId, pty, ws, seenInputIds: new Set() });
+    const connection: TerminalConnection = { pty, ws, seenInputIds: new Set() };
+    connections.add(connection);
     console.log("[direct-terminal] attached:", sessionId);
 
     pty.onData((data) => {
@@ -165,16 +175,10 @@ export function attachDirectTerminalWebSocket(server: Server, options: AttachOpt
       }
     });
 
-    pty.onExit(({ exitCode }) => {
-      if (sessions.get(sessionId)?.pty === pty) {
-        sessions.delete(sessionId);
-      }
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.close(1000, `Terminal ended (${exitCode})`);
-      }
-    });
+    pty.onExit((exit) => detach(connection, exit));
 
     ws.on("message", (data) => {
+      if (!connections.has(connection)) return;
       const message = data.toString("utf8");
       if (message.startsWith("{")) {
         try {
@@ -188,12 +192,8 @@ export function attachDirectTerminalWebSocket(server: Server, options: AttachOpt
             typeof parsed.id === "string" &&
             typeof parsed.data === "string"
           ) {
-            const session = sessions.get(sessionId);
-            if (!session) {
-              return;
-            }
-            if (!session.seenInputIds.has(parsed.id)) {
-              session.seenInputIds.add(parsed.id);
+            if (!connection.seenInputIds.has(parsed.id)) {
+              connection.seenInputIds.add(parsed.id);
               pty.write(parsed.data);
             }
             if (ws.readyState === WebSocket.OPEN) {
@@ -208,30 +208,15 @@ export function attachDirectTerminalWebSocket(server: Server, options: AttachOpt
       pty.write(message);
     });
 
-    ws.on("close", () => {
-      if (sessions.get(sessionId)?.pty === pty) {
-        sessions.delete(sessionId);
-      }
-      pty.kill();
-    });
-
-    ws.on("error", () => {
-      if (sessions.get(sessionId)?.pty === pty) {
-        sessions.delete(sessionId);
-      }
-      pty.kill();
-    });
+    ws.on("close", () => detach(connection));
+    ws.on("error", () => detach(connection));
   });
 
   return {
     wss,
     close() {
       server.off("upgrade", handleUpgrade);
-      for (const session of sessions.values()) {
-        session.ws.close();
-        session.pty.kill();
-      }
-      sessions.clear();
+      for (const connection of connections) detach(connection);
       wss.close();
     },
   };

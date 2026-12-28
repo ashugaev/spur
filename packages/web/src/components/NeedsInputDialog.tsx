@@ -6,15 +6,18 @@ import {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type Dispatch,
   type ReactNode,
+  type Ref,
   type SetStateAction,
 } from "react";
 import { createPortal } from "react-dom";
 import { BusyContent } from "@/components/BusyContent";
 import { IconCloseButton } from "@/components/IconCloseButton";
+import { AgentLogoIcon } from "@/components/icons/AgentLogoIcon";
 import { AlertIcon } from "@/components/icons/AlertIcon";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CheckIcon } from "@/components/icons/CheckIcon";
@@ -23,6 +26,7 @@ import { Spinner } from "@/components/icons/Spinner";
 import { artifactUrl } from "@/components/SessionActionDialogs";
 import type { ArtifactPreviewState } from "@/components/SessionDetail";
 import { VoiceControls, voicePlaceholder } from "@/components/VoiceInput";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import {
   DANGER_BUTTON_CLASS,
   FOCUS_RING_CLASS,
@@ -40,6 +44,7 @@ import {
   type DashboardSession,
   type RequestAnswerValue,
   type RequestOption,
+  type RequestQuestion,
   type SessionRequest,
   type SessionRequestAnswer,
   type SpurSessionArtifact,
@@ -361,12 +366,7 @@ function Strip({
       >
         {state === "elsewhere" ? null : counter}
       </span>
-      <IconCloseButton
-        idleTextClass="border-transparent text-[var(--color-text-secondary)]"
-        label="Close dialog"
-        sizeClass="h-7 w-7 max-sm:h-11 max-sm:w-11"
-        onClick={onClose}
-      />
+      <IconCloseButton label="Close dialog" onClick={onClose} />
     </div>
   );
 }
@@ -381,6 +381,7 @@ function ContextLine({ session }: { session: DashboardSession }) {
 }
 
 function Footer({ children }: { children: ReactNode }) {
+  if (!children) return null;
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--color-border-default)] px-4 py-2.5 text-meta text-[var(--color-text-tertiary)]">
       {children}
@@ -393,6 +394,7 @@ const KBD_CLASS = "border border-[var(--color-border-strong)] px-1 text-label";
 
 /** Text row: "Other answer" on a choice question, the answer on a text-only one. */
 function TextAnswerRow({
+  inline,
   sessionId,
   label,
   busy,
@@ -402,6 +404,7 @@ function TextAnswerRow({
   setText,
   onSubmit,
 }: {
+  inline: boolean;
   sessionId: string;
   label: string;
   busy: boolean;
@@ -413,6 +416,7 @@ function TextAnswerRow({
   setText: Dispatch<SetStateAction<string>>;
   onSubmit: (text: string) => void;
 }) {
+  const showShortcutHints = useShowShortcutHints();
   const voice = useVoiceInput({
     contextKey: `needs-input:${sessionId}`,
     onTranscribed: (spoken) =>
@@ -421,17 +425,22 @@ function TextAnswerRow({
   const submit = () => {
     if (text.trim() && !disabled) onSubmit(text.trim());
   };
+  const actionSize = inline ? "size-11" : "size-8 max-sm:size-11";
   return (
-    <div className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] py-2 pl-4 pr-2">
+    <div
+      className={`flex items-center gap-2 pr-2 ${
+        inline ? "py-0.5 pl-3" : "border-b border-[var(--color-border-subtle)] py-2 pl-4"
+      }`}
+    >
       <input
         aria-label={label}
         aria-invalid={failed || undefined}
-        className={`h-8 min-w-0 flex-1 bg-transparent placeholder:text-[var(--color-text-tertiary)] max-sm:h-11 ${FOCUS_RING_CLASS} ${
+        className={`min-w-0 flex-1 bg-transparent placeholder:text-[var(--color-text-tertiary)] ${inline ? "h-11" : "h-8 max-sm:h-11"} ${FOCUS_RING_CLASS} ${
           failed ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"
         }`}
         data-ask-text="true"
         disabled={disabled}
-        placeholder={voicePlaceholder(label, voice)}
+        placeholder={inline ? label : voicePlaceholder(label, voice, showShortcutHints)}
         type="text"
         value={text}
         onChange={(event) => setText(event.target.value)}
@@ -453,7 +462,7 @@ function TextAnswerRow({
       {voice.canUseVoice ? (
         <VoiceControls
           borderless
-          className={`${ICON_BUTTON_CLASS} h-8 w-8 border-transparent text-[var(--color-text-tertiary)] max-sm:h-11 max-sm:w-11`}
+          className={`${ICON_BUTTON_CLASS} ${actionSize} border-transparent text-[var(--color-text-tertiary)]`}
           groupClassName="flex items-center gap-1"
           voice={voice}
         />
@@ -461,7 +470,7 @@ function TextAnswerRow({
       <button
         aria-busy={busy || undefined}
         aria-label="Send answer"
-        className={`${ICON_BUTTON_CLASS} h-8 w-8 text-[var(--color-text-secondary)] max-sm:h-11 max-sm:w-11`}
+        className={`${ICON_BUTTON_CLASS} ${actionSize} text-[var(--color-text-secondary)]`}
         disabled={disabled || !text.trim()}
         type="button"
         onClick={submit}
@@ -488,14 +497,22 @@ function QuestionSteps({
   onClose,
   onAnswered,
   onSent,
+  inlineDraft,
 }: {
   session: DashboardSession;
   request: AskableRequest;
-  onClose: () => void;
+  onClose?: () => void;
   onAnswered: () => void;
   onSent?: (total: number) => void;
+  inlineDraft?: {
+    text: string;
+    setText: Dispatch<SetStateAction<string>>;
+    onSubmit: () => void;
+  };
 }) {
   useRequestAnswers();
+  const showShortcutHints = useShowShortcutHints();
+  const inline = inlineDraft !== undefined;
   const delivery = requestAnswers.unsettled({ ...session, request });
   const steps = askSteps(request);
   const [answers, setAnswers] = useState<RequestAnswerValue[]>(() =>
@@ -534,6 +551,7 @@ function QuestionSteps({
   }, [answers.length, live, request.id, sending]);
 
   useEffect(() => {
+    if (inline) return;
     if (sent || retired) {
       closeRef.current?.focus();
       return;
@@ -541,23 +559,26 @@ function QuestionSteps({
     bodyRef.current
       ?.querySelector<HTMLElement>("[data-ask-option]:not([disabled]), [data-ask-text]")
       ?.focus();
-  }, [retired, sent, step]);
+  }, [inline, retired, sent, step]);
 
   const current = steps[step];
   const shownAnswer = answers[step];
   const editable = !sent && !retired && step === answers.length && current !== undefined;
   const busy = sending !== null || delivery !== undefined;
-  const draft = drafts[step] ?? "";
+  const draft = inlineDraft?.text ?? drafts[step] ?? "";
   const checked = checkedBy[step] ?? [];
-  const setDraft: Dispatch<SetStateAction<string>> = (value) =>
-    setDrafts((current) => ({
-      ...current,
-      [step]: typeof value === "function" ? value(current[step] ?? "") : value,
-    }));
+  const setDraft: Dispatch<SetStateAction<string>> =
+    inlineDraft?.setText ??
+    ((value) =>
+      setDrafts((current) => ({
+        ...current,
+        [step]: typeof value === "function" ? value(current[step] ?? "") : value,
+      })));
 
   const post = async (pending: Pending) => {
     if (sendingRef.current) return;
     sendingRef.current = true;
+    inlineDraft?.onSubmit();
     setSending(pending);
     setFailed(null);
     try {
@@ -580,7 +601,11 @@ function QuestionSteps({
       const next = [...answers, pending.answer];
       setAnswers(next);
       setCheckedBy((current) => ({ ...current, [answers.length]: [] }));
-      setDrafts((current) => ({ ...current, [answers.length]: "" }));
+      if (inlineDraft) inlineDraft.setText("");
+      else if ("questionIndex" in pending.body) {
+        const { questionIndex } = pending.body;
+        setDrafts((current) => ({ ...current, [questionIndex]: "" }));
+      }
       setAnsweredElsewhere(null);
       onAnswered();
       if (next.length >= steps.length) {
@@ -641,7 +666,7 @@ function QuestionSteps({
     });
 
   useEffect(() => {
-    if (!editable || !current) return;
+    if (inline || !editable || !current) return;
     // Number keys pick (or toggle) options; typing in the text row is left alone.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.altKey || event.ctrlKey || event.metaKey || busy) return;
@@ -677,7 +702,7 @@ function QuestionSteps({
       <button
         aria-busy={sending?.key === key || undefined}
         aria-checked={current?.multiSelect ? isChecked : undefined}
-        className={`grid min-h-10 w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 px-4 py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default max-sm:min-h-11 ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
+        className={`grid w-full grid-cols-[22px_minmax(0,1fr)_16px] items-center gap-2.5 ${inline ? "min-h-11 px-3" : "min-h-10 px-4 max-sm:min-h-11"} py-2 text-left transition-colors hover:bg-[var(--color-hover-overlay)] disabled:cursor-default ${FOCUS_RING_CLASS} focus-visible:-outline-offset-1 ${
           picked ? "disabled:opacity-100" : "disabled:opacity-50"
         } ${error ? "text-[var(--color-status-error)]" : "text-[var(--color-text-primary)]"}`}
         data-ask-option="true"
@@ -736,14 +761,16 @@ function QuestionSteps({
 
   return (
     <>
-      <Strip
-        counter={counter}
-        state={sent ? "sent" : retired ? "elsewhere" : "ask"}
-        waiting={sent ? "just now" : waiting}
-        onClose={onClose}
-      />
-      <div className="min-h-0 flex-1 overflow-y-auto" ref={bodyRef}>
-        <ContextLine session={session} />
+      {onClose ? (
+        <Strip
+          counter={counter}
+          state={sent ? "sent" : retired ? "elsewhere" : "ask"}
+          waiting={sent ? "just now" : waiting}
+          onClose={onClose}
+        />
+      ) : null}
+      <div className={inline ? undefined : "min-h-0 flex-1 overflow-y-auto"} ref={bodyRef}>
+        {inline ? null : <ContextLine session={session} />}
         {answeredElsewhere && !sent && !retired ? (
           <div className="px-4 pt-1 text-meta text-[var(--color-text-tertiary)]" role="status">
             <p>
@@ -816,11 +843,24 @@ function QuestionSteps({
           </div>
         ) : current ? (
           <>
-            <span className="block px-4 pt-3 text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
-              {current.multiSelect ? "Pick any" : "Agent asks"}
-            </span>
+            <div className={inline ? "flex items-center gap-2 px-3 pt-2.5" : "px-4 pt-3"}>
+              {inline ? (
+                <span className="h-2 w-2 rounded-dot bg-[var(--color-status-attention)]" />
+              ) : null}
+              <span className="block text-label font-bold uppercase tracking-caps text-[var(--color-status-attention)]">
+                {current.multiSelect ? "Pick any" : "Agent asks"}
+              </span>
+              {inline ? (
+                <span className="flex items-center gap-1 text-meta text-[var(--color-text-secondary)]">
+                  {session.agent === "claude" || session.agent === "codex" ? (
+                    <AgentLogoIcon provider={session.agent} />
+                  ) : null}
+                  {waiting}
+                </span>
+              ) : null}
+            </div>
             <p
-              className={`${HARD_WRAP_TEXT_CLASS} px-4 pb-3 pt-1.5 text-title leading-normal text-[var(--color-text-primary)]`}
+              className={`${HARD_WRAP_TEXT_CLASS} ${inline ? "px-3 pt-2" : "px-4 pt-1.5"} pb-3 text-title leading-normal text-[var(--color-text-primary)]`}
             >
               {current.question}
             </p>
@@ -886,6 +926,7 @@ function QuestionSteps({
                     busy={sending?.key === "text"}
                     disabled={busy}
                     failed={failed?.pending.key === "text"}
+                    inline={inline}
                     label={current.options.length > 0 ? "Other answer" : "Answer"}
                     sessionId={session.id}
                     setText={setDraft}
@@ -898,8 +939,19 @@ function QuestionSteps({
           </>
         ) : null}
       </div>
+      {inline && delivery === "pending" ? (
+        <div aria-label="Sending answer" className={sending ? "sr-only" : undefined} role="status">
+          {sending ? null : (
+            <Footer>
+              <Spinner className="h-3 w-3" strokeWidth={1.5} />
+            </Footer>
+          )}
+        </div>
+      ) : null}
       <Footer>
-        {sent || retired ? (
+        {inline ? (
+          errorFooter
+        ) : sent || retired ? (
           <>
             <span className="flex-1" />
             <button
@@ -911,7 +963,11 @@ function QuestionSteps({
               Close
             </button>
           </>
-        ) : (
+        ) : !showShortcutHints &&
+          !errorFooter &&
+          editable &&
+          !current?.multiSelect &&
+          step === 0 ? null : (
           <>
             {step > 0 ? (
               <button
@@ -940,9 +996,11 @@ function QuestionSteps({
               </button>
             ) : current?.multiSelect ? (
               <>
-                <span className="max-sm:hidden">
-                  Pick any · <span className={KBD_CLASS}>Space</span> toggles
-                </span>
+                {showShortcutHints ? (
+                  <span className="max-sm:hidden">
+                    Pick any · <span className={KBD_CLASS}>Space</span> toggles
+                  </span>
+                ) : null}
                 <button
                   aria-busy={sending?.key === "multi" || undefined}
                   className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
@@ -955,7 +1013,7 @@ function QuestionSteps({
                   </BusyContent>
                 </button>
               </>
-            ) : (
+            ) : showShortcutHints ? (
               <span className="flex flex-wrap gap-3 max-sm:hidden">
                 {current && current.options.length > 0 ? (
                   <span>
@@ -972,7 +1030,7 @@ function QuestionSteps({
                   <span className={KBD_CLASS}>Esc</span> close
                 </span>
               </span>
-            )}
+            ) : null}
           </>
         )}
       </Footer>
@@ -1144,20 +1202,137 @@ function ConsentStep({
   );
 }
 
-/**
- * Detail card above Message: "Your turn", waiting time, progress and the current
- * prompt, with a button that opens the ask modal. Without a request (detected
- * needs_input) it reads "Needs input in terminal".
- */
-export function NeedsInputCard({
-  session,
-  onOpen,
-}: {
+export function requestPrompt(request: SessionRequest): string {
+  if (request.kind === "consent") return request.summary;
+  if (request.kind === "menu") return request.question;
+  return request.questions[request.current]?.question ?? "";
+}
+
+export function isInlineQuestion(
+  request: SessionRequest | undefined,
+): request is Extract<SessionRequest, { kind: "question" }> & { questions: [RequestQuestion] } {
+  return (
+    request?.kind === "question" &&
+    request.questions.length === 1 &&
+    !request.questions[0].multiSelect &&
+    request.questions[0].images.length === 0
+  );
+}
+
+interface NeedsInputCardProps {
   session: DashboardSession;
   onOpen?: () => void;
-}) {
+  onRevealDelivery?: () => void;
+  inline?: boolean;
+  inlineQuestionRef?: Ref<HTMLElement>;
+  dialogOpen?: boolean;
+  onAnswered?: () => void;
+  onSent?: (total: number) => void;
+  sentTotal?: number | null;
+}
+
+export function NeedsInputCard(props: NeedsInputCardProps) {
+  const { session } = props;
+  return (
+    <SessionQuestions
+      key={JSON.stringify([session.lifecycle?.instanceId, session.id])}
+      {...props}
+    />
+  );
+}
+
+/** Keep phone drafts recoverable when the request retires or the layout switches. */
+function SessionQuestions({
+  session,
+  onOpen,
+  onRevealDelivery,
+  inline,
+  inlineQuestionRef,
+  dialogOpen,
+  onAnswered,
+  onSent,
+  sentTotal,
+}: NeedsInputCardProps) {
   useRequestAnswers();
-  if (requestAnswers.consumed(session)) return null;
+  const [drafts, setDrafts] = useState(() => new Map<string, string>());
+  const updateDraft = (id: string, value: SetStateAction<string>) =>
+    setDrafts((current) => {
+      const text = typeof value === "function" ? value(current.get(id) ?? "") : value;
+      const next = new Map(current);
+      if (text) next.set(id, text);
+      else next.delete(id);
+      return next;
+    });
+  // Keep the submitting stepper across resize so a late refusal retains its Retry action.
+  const [inlineSubmission, setInlineSubmission] = useState<string>();
+  const single =
+    !dialogOpen && (inline || (session.request && session.request.id === inlineSubmission))
+      ? requestAnswers.authoritativeRequest(session)
+      : undefined;
+  const consumed = requestAnswers.consumed(session);
+  const delivery = requestAnswers.unsettled(session);
+  // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
+  const showInline =
+    onAnswered && isInlineQuestion(single) && (!consumed || delivery !== undefined);
+  // Reveal delivery once per layout transition. Subsequent pane choices belong to the user.
+  const wasInline = useRef(inline);
+  useLayoutEffect(() => {
+    const changed = wasInline.current !== inline;
+    wasInline.current = inline;
+    if (changed && showInline && single.id === inlineSubmission && (inline || delivery)) {
+      onRevealDelivery?.();
+    }
+  }, [inline, showInline, single, inlineSubmission, delivery, onRevealDelivery]);
+  return (
+    <>
+      {Array.from(drafts, ([id, text]) =>
+        (showInline && single.id === id) || !text.trim() ? null : (
+          <div
+            className="flex items-center gap-2 border border-[var(--color-border-default)] px-3 text-[var(--color-text-secondary)]"
+            key={id}
+            role="status"
+          >
+            <p className={`${HARD_WRAP_TEXT_CLASS} flex-1 select-text`} data-testid="unsent-draft">
+              Your draft: {text}
+            </p>
+            <IconCloseButton
+              label="Dismiss draft"
+              sizeClass="size-11"
+              onClick={() => updateDraft(id, "")}
+            />
+          </div>
+        ),
+      )}
+      {showInline ? (
+        <section
+          aria-label="Agent questions"
+          className={`border border-[var(--color-border-strong)] ${FOCUS_RING_CLASS}`}
+          ref={inlineQuestionRef}
+          tabIndex={-1}
+        >
+          <QuestionSteps
+            inlineDraft={{
+              text: drafts.get(single.id) ?? "",
+              setText: (value) => updateDraft(single.id, value),
+              onSubmit: () => setInlineSubmission(single.id),
+            }}
+            key={single.id}
+            request={single}
+            session={session}
+            onAnswered={onAnswered}
+            onSent={onSent}
+          />
+        </section>
+      ) : consumed ? null : !session.request && typeof sentTotal === "number" ? (
+        <NeedsInputSentCard total={sentTotal} />
+      ) : session.request || session.state === "needs_input" ? (
+        <RequestSummary session={session} onOpen={onOpen} />
+      ) : null}
+    </>
+  );
+}
+
+function RequestSummary({ session, onOpen }: Pick<NeedsInputCardProps, "session" | "onOpen">) {
   const request = session.request;
   if (!request || !onOpen) {
     return (
@@ -1166,12 +1341,6 @@ export function NeedsInputCard({
       </div>
     );
   }
-  const prompt =
-    request.kind === "consent"
-      ? request.summary
-      : request.kind === "menu"
-        ? request.question
-        : (request.questions[request.current]?.question ?? "");
   const counter =
     request.kind === "consent"
       ? "Consent"
@@ -1197,7 +1366,7 @@ export function NeedsInputCard({
           ) : null}
           <span className="ml-auto text-meta text-[var(--color-text-secondary)]">{counter}</span>
         </div>
-        <span className="truncate text-[var(--color-text-primary)]">{prompt}</span>
+        <span className="truncate text-[var(--color-text-primary)]">{requestPrompt(request)}</span>
       </div>
       <button
         aria-haspopup="dialog"
@@ -1212,7 +1381,7 @@ export function NeedsInputCard({
 }
 
 /** Detail card once this page sent the last answer of a request. */
-export function NeedsInputSentCard({ total }: { total: number }) {
+function NeedsInputSentCard({ total }: { total: number }) {
   return (
     <div className="flex items-center gap-1.5 border border-[var(--color-border-default)] px-3 py-2.5 text-[var(--color-text-secondary)]">
       <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-status-ready)]" />

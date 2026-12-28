@@ -2,10 +2,22 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "@/components/Dashboard";
+import type { DirectTerminal } from "@/components/DirectTerminal";
 import type { SpurSessionsResponse, SpurSessionView } from "@/lib/types";
 
 vi.mock("next/font/google", () => ({ JetBrains_Mono: () => ({ variable: "--font-mono" }) }));
-vi.mock("@/components/DirectTerminal", () => ({ DirectTerminal: () => <div /> }));
+vi.mock("@/components/DirectTerminal", () => ({
+  DirectTerminal: ({ requestAction, onClose }: React.ComponentProps<typeof DirectTerminal>) => (
+    <>
+      <button onClick={onClose}>Exit terminal</button>
+      {requestAction && (
+        <button disabled={requestAction.pending} onClick={requestAction.onOpen}>
+          {requestAction.label}
+        </button>
+      )}
+    </>
+  ),
+}));
 vi.mock("@/components/SessionLinkBadge", () => ({
   useSessionLinkPrInfo: () => ({ state: "merged", ciStatus: "success" }),
   SessionLinkBadge: () => null,
@@ -97,6 +109,156 @@ describe("Dashboard lifecycle callback ownership", () => {
     vi.restoreAllMocks();
     localStorage.clear();
     window.history.replaceState(null, "", "/");
+  });
+
+  const compact: SpurSessionView = { ...source, state: "needs_input", requestNeedsDetail: true };
+  const question: SpurSessionView = {
+    ...source,
+    state: "needs_input",
+    request: {
+      kind: "question",
+      id: "dashboard-question",
+      askedAt: source.createdAt,
+      questions: [{ question: "Deploy today?", images: [], options: [] }],
+      current: 0,
+      answers: [],
+    },
+  };
+  const terminal = () => screen.findByRole("dialog", { name: `Terminal ${source.id}` });
+  const launch = async () =>
+    within(await terminal()).getByRole("button", { name: "Answer agent question" });
+
+  it.each(["close", "switch", "restart"] as const)(
+    "discards delayed question hydration on terminal %s",
+    async (action) => {
+      window.history.replaceState(null, "", `/?terminal=${source.id}`);
+      const detail = deferred();
+      let row = compact;
+      let reads = 0;
+      const client = mount(async (input) => {
+        const url = String(input);
+        if (url === "/api/sessions") return list([row], row.lifecycle.instanceId);
+        if (url.endsWith("/opened")) return json(row);
+        if (url === "/api/sessions/other")
+          return json({ ...source, id: "other", tmuxSession: "other" });
+        if (url === `/api/sessions/${source.id}`) {
+          reads++;
+          return detail.promise;
+        }
+        return shell(url);
+      });
+      const button = await launch();
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+      expect(reads).toBe(1);
+      if (action === "restart") {
+        row = { ...compact, lifecycle: { ...compact.lifecycle, instanceId: "epoch-two" } };
+        await poll(client);
+        await waitFor(() => expect(button).not.toBeInTheDocument());
+      } else if (action === "switch") {
+        window.history.pushState(null, "", "/?terminal=other");
+        fireEvent.popState(window);
+        await screen.findByRole("dialog", { name: "Terminal other" });
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Exit terminal" }));
+      }
+      await act(async () => detail.resolve(json(question)));
+      expect(screen.queryByText("Deploy today?")).not.toBeInTheDocument();
+      expect(screen.queryByText(/Question changed/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("recovers from a failed compact read and closes the question on Back", async () => {
+    window.history.replaceState(null, "", `/?terminal=${source.id}`);
+    let reads = 0;
+    mount(async (input) => {
+      const url = String(input);
+      if (url === "/api/sessions") return list([compact]);
+      if (url.endsWith("/opened")) return json(compact);
+      if (url === `/api/sessions/${source.id}`)
+        return ++reads === 1 ? json({ error: "Read failed" }, 503) : json(question);
+      return shell(url);
+    });
+    fireEvent.click(await launch());
+    await screen.findByText("Read failed");
+    fireEvent.click(await launch());
+    await screen.findByText("Deploy today?");
+    window.history.replaceState(null, "", "/");
+    fireEvent.popState(window);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps clipped consent on the explicit Dashboard row route", async () => {
+    window.history.replaceState(null, "", `/?terminal=${source.id}`);
+    const consent: SpurSessionView = {
+      ...source,
+      state: "needs_input",
+      request: {
+        kind: "consent",
+        id: "dashboard-consent",
+        summary: "Change CLI",
+        surfaces: ["CLI"],
+        manifestArtifact: "interface.json",
+        askedAt: source.createdAt,
+        images: [],
+      },
+    };
+    mount(async (input) => {
+      const url = String(input);
+      if (url === "/api/sessions") return list([compact]);
+      if (url.endsWith("/opened")) return json(compact);
+      if (url === `/api/sessions/${source.id}`) return json(consent);
+      return shell(url);
+    });
+    fireEvent.click(await launch());
+    await screen.findByText("Review interface consent from the Dashboard session row.");
+    expect(screen.queryByText("Change CLI")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Exit terminal" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review interface consent" }));
+    await screen.findByText("Change CLI");
+  });
+
+  it("refreshes a filtered-out deep link after one answer and fences stale polls", async () => {
+    window.history.replaceState(null, "", `/?terminal=${source.id}`);
+    let reads = 0;
+    let posts = 0;
+    let lists = 0;
+    mount(async (input) => {
+      const url = String(input);
+      if (url === "/api/sessions") {
+        lists++;
+        return list([]);
+      }
+      if (url.endsWith("/opened")) return json(question);
+      if (url.endsWith("/answer")) {
+        posts++;
+        return json({ ok: true });
+      }
+      if (url === `/api/sessions/${source.id}`) {
+        reads++;
+        return json(question);
+      }
+      return shell(url);
+    });
+    const panel = await terminal();
+    fireEvent.click(await launch());
+    const dialog = within(await screen.findByRole("dialog", { name: "Questions from claude" }));
+    expect(panel).toHaveAttribute("inert");
+    expect(posts).toBe(0);
+    const before = { reads, lists };
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "Yes" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Send answer" }));
+    await waitFor(() => {
+      expect(reads).toBeGreaterThan(before.reads);
+      expect(lists).toBeGreaterThan(before.lists);
+    });
+    expect(posts).toBe(1);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(await terminal()).toBe(panel);
+    expect(panel).not.toHaveAttribute("inert");
+    expect(within(panel).queryByRole("button", { name: /Answer/ })).not.toBeInTheDocument();
+    expect(window.location.search).toBe(`?terminal=${source.id}`);
   });
 
   it.each(["newer receipt", "new epoch", "equal revision current state"])(

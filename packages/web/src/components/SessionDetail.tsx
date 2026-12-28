@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
 import { requestAnswers } from "@/lib/request-answers";
 import {
@@ -17,7 +18,6 @@ import {
 import { BusyContent } from "@/components/BusyContent";
 import { PendingLaunchBanner } from "@/components/PendingLaunchBanner";
 import { SubmitFailedBanner } from "@/components/SubmitFailedBanner";
-import { CenteredLoader } from "@/components/CenteredLoader";
 import { TokenCount } from "@/components/TokenCount";
 import { SessionLoadState, type SessionLoadFailure } from "@/components/SessionLoadState";
 import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
@@ -27,15 +27,25 @@ import { QUOTA_OVERRIDE_VERBS, QuotaOverrideDialog } from "@/components/QuotaOve
 import { OpenPrActionDialog } from "@/components/OpenPrActionDialog";
 import { artifactUrl, useSessionActionDialogs } from "@/components/SessionActionDialogs";
 import { TitleEditDialog } from "@/components/TitleEditDialog";
-import { SessionBackLink, SessionHeader, SessionHeaderSkeleton } from "@/components/SessionHeader";
+import { SessionBackLink, SessionHeader } from "@/components/SessionHeader";
+import { SessionLoading } from "@/components/SessionLoading";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
+import {
+  PHONE_PANE_CLASS,
+  SessionPaneBar,
+  SessionPaneButtons,
+  type SessionPane,
+  SessionSheet,
+  useSessionPaneFocus,
+} from "@/components/SessionContext";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
 import { Skeleton } from "@/components/Skeleton";
 import { WakeControls } from "@/components/WakeControls";
-import { TagsContext, type TagChange } from "@/components/TagsContext";
+import { TagsContext, useSessionTags, type TagsContextValue } from "@/components/TagsContext";
 import { focusableElements } from "@/hooks/useDialogFocus";
-import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
-import { useTagCatalog } from "@/hooks/useTagCatalog";
+import { PHONE_QUERY, SESSION_PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
+import { useTagCatalogQuery } from "@/hooks/useTagCatalog";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
 import { SessionSidecarRows } from "@/components/SessionSidecars";
@@ -47,6 +57,8 @@ import {
   type ArtifactSortState,
 } from "@/components/ArtifactList";
 import { ArtifactDownloadIcon } from "@/components/icons/ArtifactDownloadIcon";
+import { ArtifactFileIcon } from "@/components/icons/ArtifactFileIcon";
+import { CopyIcon } from "@/components/icons/CopyIcon";
 import { ArtifactOpenExternalIcon } from "@/components/icons/ArtifactOpenExternalIcon";
 import { ArtifactPreviewIcon } from "@/components/icons/ArtifactPreviewIcon";
 import { ConversationView } from "@/components/ConversationView";
@@ -54,12 +66,15 @@ import { SpurActionSummary } from "@/components/snippets/SpurActionSummary";
 import { browserSnippetStorage } from "@/components/snippets/SnippetPanel";
 import { SnippetsSection } from "@/components/snippets/SnippetsSection";
 import { pruneSnippetRecords } from "@/lib/snippets/snippet-store";
-import { TerminalModal } from "@/components/TerminalModal";
+import { terminalRequestAction, TerminalModal } from "@/components/TerminalModal";
 import { DirectTerminal } from "@/components/DirectTerminal";
 import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
+import { SidecarIcon } from "@/components/icons/SidecarIcon";
 import { TerminalIcon } from "@/components/icons/TerminalIcon";
 import { SessionHeaderIcon, WidgetsIcon } from "@/components/icons/SessionHeaderIcons";
 import { ChatIcon } from "@/components/icons/ChatIcon";
+import { IconInfo } from "@/components/icons/IconInfo";
+import { TodoIcon } from "@/components/icons/TodoIcon";
 import styles from "./SessionHeader.module.css";
 import { ToastViewport } from "@/components/Toast";
 import { IconActionButton } from "@/components/IconActionButton";
@@ -72,12 +87,13 @@ import { Spinner } from "@/components/icons/Spinner";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import {
+  isInlineQuestion,
   NeedsInputCard,
   NeedsInputDialog,
-  NeedsInputSentCard,
   postRequestAnswer,
 } from "@/components/NeedsInputDialog";
-import { SessionTodo } from "@/components/SessionTodo";
+import { SessionTodo, useSessionTodo } from "@/components/SessionTodo";
+import { PromptDetails, SessionTask } from "@/components/SessionTask";
 import {
   FOCUS_RING_CLASS,
   HARD_WRAP_TEXT_CLASS,
@@ -88,7 +104,6 @@ import { BG_BASE_HEX, SPARK_GLYPH_PATH } from "@/design/colors";
 import { cn } from "@/lib/cn";
 import { formatAbsoluteTime, formatBytes, formatRelativeTime, getSessionTitle } from "@/lib/format";
 import { ARTIFACT_HTML_SANDBOX, isHtmlMimeType } from "@/lib/artifact-html";
-import { parseSessionPromptView } from "@/lib/session-prompt";
 import { isReviewLinkLabel, isTrackerLinkLabel, reviewProviderFromUrl } from "@/lib/link-icons";
 import {
   buildSessionPath,
@@ -124,9 +139,6 @@ import {
 } from "@/lib/submit-hotkeys";
 import {
   canSendMessage,
-  canRecover,
-  canReopen,
-  isRestorable,
   isGithubPrCheckUnavailablePayload,
   isOpenPrActionRequiredPayload,
   isQuotaBlockedPayload,
@@ -191,72 +203,6 @@ function splitSessionLinks(links: DashboardSession["links"]): {
   }
 
   return { surfacedLinks, visibleLinks };
-}
-
-function ArtifactFileIcon({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg
-      aria-hidden="true"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.4"
-      viewBox="0 0 24 24"
-    >
-      <path d="M14 3H6v18h12V7z" />
-      <path d="M14 3v4h4" />
-    </svg>
-  );
-}
-
-function CopyIcon({ className = "h-3.5 w-3.5" }: { className?: string }) {
-  return (
-    <svg
-      aria-hidden="true"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      viewBox="0 0 16 16"
-    >
-      <path
-        d="M5.25 5.25V3.5A1.25 1.25 0 0 1 6.5 2.25h6A1.25 1.25 0 0 1 13.75 3.5v6a1.25 1.25 0 0 1-1.25 1.25H10.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-      />
-      <path
-        d="M3.5 5.25h6A1.25 1.25 0 0 1 10.75 6.5v6A1.25 1.25 0 0 1 9.5 13.75h-6A1.25 1.25 0 0 1 2.25 12.5v-6A1.25 1.25 0 0 1 3.5 5.25Z"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.5"
-      />
-    </svg>
-  );
-}
-
-function PromptSectionCopyButton({
-  label,
-  value,
-  onCopy,
-}: {
-  label: string;
-  value: string;
-  onCopy: (label: string, value: string) => void | Promise<void>;
-}) {
-  const copyLabel = label.toLowerCase();
-  return (
-    <button
-      aria-label={`Copy ${copyLabel}`}
-      className={`${ICON_BUTTON_CLASS} h-6 w-6 text-[var(--color-text-secondary)] active:scale-[0.97]`}
-      onClick={() => void onCopy(label, value)}
-      title={`Copy ${copyLabel}`}
-      type="button"
-    >
-      <CopyIcon className="h-3 w-3" />
-    </button>
-  );
 }
 
 function ArtifactImagePreviewIcon() {
@@ -614,8 +560,13 @@ function ArtifactCard({
         ? ArtifactImagePreviewIcon
         : ArtifactFileIcon;
   const polishedAttachedImage = variant === "attachedImage" && artifact.kind === "image";
-  const frameClass = polishedAttachedImage ? "h-48 sm:h-56" : "h-32";
+  const frameClass = polishedAttachedImage ? "h-48 sm:h-56" : "h-16 sm:h-32";
   const mediaFitClass = polishedAttachedImage ? "object-contain p-2" : "object-cover";
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const preview = () => {
+    previewButton.current?.focus({ preventScroll: true });
+    onPreview(artifact.id);
+  };
 
   return (
     <article
@@ -628,9 +579,7 @@ function ArtifactCard({
     >
       <div
         className={`relative isolate ${frameClass} cursor-zoom-in overflow-hidden border-b border-[var(--color-border-default)] bg-[var(--color-terminal-bg)]`}
-        onClick={() => {
-          onPreview(artifact.id);
-        }}
+        onClick={preview}
       >
         {artifact.kind === "image" ? (
           <>
@@ -726,10 +675,11 @@ function ArtifactCard({
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-[color:var(--color-modal-backdrop)] opacity-0 transition duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
           <button
             aria-label={`Preview ${artifact.name}`}
+            ref={previewButton}
             className={overlayButtonClass(true)}
             onClick={(event) => {
               event.stopPropagation();
-              onPreview(artifact.id);
+              preview();
             }}
             type="button"
           >
@@ -759,7 +709,7 @@ function ArtifactCard({
         </div>
       </div>
 
-      <div className="flex flex-col gap-1 px-3 py-2">
+      <div className="flex flex-col gap-1 px-3 py-2 max-sm:px-2 max-sm:py-1.5 max-sm:text-meta">
         <div
           className="overflow-hidden text-ellipsis whitespace-nowrap text-left font-mono text-[var(--color-text-primary)]"
           dir="rtl"
@@ -777,7 +727,7 @@ function ArtifactCard({
             </span>
           </div>
         ) : (
-          <div className="overflow-hidden text-ellipsis whitespace-nowrap text-label text-[var(--color-text-tertiary)]">
+          <div className="overflow-hidden text-ellipsis whitespace-nowrap text-label text-[var(--color-text-tertiary)] max-sm:sr-only">
             {formatBytes(artifact.size)} · {artifact.kind} ·{" "}
             {formatRelativeTime(artifact.updatedAt)}
           </div>
@@ -1373,15 +1323,7 @@ export function ArtifactLightbox({
               >
                 <ArtifactDownloadIcon />
               </a>
-              <IconCloseButton
-                idleTextClass={
-                  isPhone
-                    ? "text-[var(--color-text-secondary)]"
-                    : "text-[var(--color-text-tertiary)]"
-                }
-                label="Close artifact preview"
-                onClick={onClose}
-              />
+              <IconCloseButton label="Close artifact preview" onClick={onClose} />
             </div>
           </div>
         )}
@@ -1753,19 +1695,58 @@ async function readSidecarPortConflict(
   }
 }
 
-type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
+const phoneTitles = {
+  chat: "Chat",
+  widgets: "Widgets",
+  artifacts: "Artifacts",
+  task: "Task",
+} as const;
+const runtimeLabel =
+  "mb-1.5 text-label font-bold uppercase tracking-label text-[var(--color-text-tertiary)]";
 
-const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
+function RuntimeContainer({
+  phone,
+  children,
+  covered,
+  opener,
+  onClose,
+}: {
+  phone: boolean;
+  children: ReactNode;
+  covered: boolean;
+  opener: HTMLElement | null;
+  onClose: () => void;
+}) {
+  return phone ? (
+    <SessionSheet title="Runtime" opener={opener} onClose={onClose} covered={covered}>
+      {children}
+    </SessionSheet>
+  ) : (
+    <div inert={covered || undefined} className="contents lg:order-2 lg:block lg:space-y-4">
+      {children}
+    </div>
+  );
+}
+const chipClass = `${FOCUS_RING_CLASS} ${styles.phoneTarget} inline-flex h-6 min-w-11 shrink-0 items-center justify-center gap-1.5 border border-[var(--color-border-default)] px-2 uppercase hover:bg-[var(--color-hover-overlay)]`;
+type PhonePane = keyof typeof phoneTitles | "runtime" | "sidecars";
+const DEFAULT_SESSION_PANE: SessionPane = "terminal";
 
 export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const router = useRouter();
-  const phone = useMediaQuery(PHONE_QUERY);
+  const phone = useMediaQuery(SESSION_PHONE_QUERY);
+  const queryClient = useQueryClient();
+  const [tags, tagVersion] = useSessionTags(queryClient);
   const [rawSession, setSession] = useState<DashboardSession | null>(null);
+  const identity = JSON.stringify([
+    sessionId,
+    rawSession?.lifecycle?.instanceId,
+    rawSession?.deskKey,
+  ]);
   const answerVersion = useRequestAnswers();
-  const session = useMemo(
-    () => (rawSession ? requestAnswers.project(rawSession) : null),
-    [answerVersion, rawSession],
-  );
+  const session = useMemo(() => {
+    if (!rawSession || rawSession.id !== sessionId) return null;
+    return tags.project(requestAnswers.project(rawSession));
+  }, [answerVersion, rawSession, sessionId, tags, tagVersion]);
   const [message, setMessage] = useState("");
   const draftGeneration = useRef(0);
   const [admittedDraft, setAdmittedDraft] = useState<{ sessionId: string; generation: number }>();
@@ -1773,7 +1754,36 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     draftGeneration.current += 1;
     setMessage(value);
   };
-  const [pane, setPane] = useState<SessionPane>("chat");
+  const [pane, setPane] = useState<SessionPane>(DEFAULT_SESSION_PANE);
+  const todo = useSessionTodo(session?.id);
+  const [phoneView, setPhoneView] = useState<PhonePane | null>(null);
+  const contextOpener = useRef<HTMLElement | null>(null);
+  const inlineQuestionRef = useRef<HTMLElement>(null);
+  const openPhoneView = (view: PhonePane, opener: HTMLElement | null) => {
+    contextOpener.current = opener;
+    setPhoneView(view);
+  };
+  const closePhoneView = useCallback(() => setPhoneView(null), []);
+  useEffect(() => {
+    if (!phone) closePhoneView();
+  }, [phone, closePhoneView]);
+  const runtimeOpen = phone && phoneView === "runtime";
+  const sidecarsOpen = phone && phoneView === "sidecars";
+  const phonePane = phone && phoneView !== "runtime" && phoneView !== "sidecars" ? phoneView : null;
+  const pageRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const page = pageRef.current;
+    if (!phone || !viewport || !page) return;
+    // Mobile keyboards can resize only the visual viewport, leaving 100dvh unchanged.
+    const resize = () => page.style.setProperty("--session-height", `${viewport.height}px`);
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      page.style.removeProperty("--session-height");
+    };
+  }, [phone]);
   const [expandedPane, setExpandedPane] = useState<SessionPane | null>(null);
   const [terminalOpenedFor, setTerminalOpenedFor] = useState<string | null>(null);
   const [overlayContainer, setOverlayContainer] = useState<HTMLDivElement | null>(null);
@@ -1791,11 +1801,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       ? busyRequestAction
       : (lifecycleRef.current.pending(sessionId) ?? busyRequestAction);
   const [openPrAction, setOpenPrAction] = useState<{
+    identity: string;
+    owner: LifecycleIntent;
     action: "complete" | "kill";
     body?: Record<string, unknown>;
     payload: OpenPrActionRequiredPayload;
   } | null>(null);
   const [prCheckUnavailable, setPrCheckUnavailable] = useState<{
+    identity: string;
+    owner: LifecycleIntent;
     action: "complete" | "kill";
     body?: Record<string, unknown>;
     payload: GithubPrCheckUnavailablePayload;
@@ -1805,13 +1819,20 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     body?: Record<string, unknown>;
     payload: QuotaBlockedPayload;
   } | null>(null);
+  useEffect(() => {
+    setOpenPrAction(null);
+    setPrCheckUnavailable(null);
+    closePhoneView();
+  }, [identity, closePhoneView]);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [titleSaving, setTitleSaving] = useState(false);
   const titleReturnFocusRef = useRef<(() => void) | null>(null);
   const sendingRef = useRef(false);
   const [answerConflict, setAnswerConflict] = useState(false);
-  const [askOpen, setAskOpen] = useState(false);
+  const [askSource, setAskSource] = useState<
+    "chat" | { terminal: string; fullscreen: boolean } | null
+  >(null);
   // Question count of the request this page answered last; shown until a new request appears.
   const [answersSent, setAnswersSent] = useState<number | null>(null);
   const pendingRequestId = session?.request?.id;
@@ -1881,6 +1902,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     }
   };
   const { toasts, showSuccessToast, showErrorToast, dismissToast } = useToasts();
+  useEffect(() => tags.subscribeToErrors(showErrorToast), [tags, showErrorToast]);
   const sessionRef = useRef<DashboardSession | null>(null);
   const currentSessionIdRef = useRef(sessionId);
   currentSessionIdRef.current = sessionId;
@@ -1902,11 +1924,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   useEffect(() => {
     lifecycleRef.current = new SessionLifecycleConsumer();
-    setPane("chat");
+    setPane(DEFAULT_SESSION_PANE);
     setExpandedPane(null);
     setTerminalOpenedFor(null);
     setPendingSidecars(new Set());
-    setAskOpen(false);
+    setAskSource(null);
+    setAnswersSent(null);
     setMessage("");
     editAttachments([]);
     pendingAttachmentAdds.current = Promise.resolve();
@@ -1975,6 +1998,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       loadRequestIdRef.current = requestId;
       const consumer = lifecycleRef.current;
       const read = consumer.beginRead();
+      const tagRead = tags.beginRead();
       try {
         const response = await fetch(`/api/sessions/${encodeURIComponent(requestedSessionId)}`, {
           cache: "no-store",
@@ -2005,6 +2029,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               )
                 return "ok";
               if (info.lifecycleInstanceId && consumer.accept(info.lifecycleInstanceId, [], read)) {
+                tags.observe(info.lifecycleInstanceId, [], tagRead, true);
                 rawSessionRef.current = null;
                 sessionRef.current = null;
                 lifecycleActionRef.current = null;
@@ -2030,6 +2055,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (!payload.lifecycle) throw new Error("Invalid session lifecycle snapshot");
         const accepted = consumer.accept(payload.lifecycle.instanceId, [payload], read)?.[0];
         if (!accepted) return "ok";
+        if (accepted === payload)
+          tags.observe(payload.lifecycle.instanceId, [payload], tagRead, true);
         const reconciling = lifecycleReconcileRef.current;
         if (reconciling && accepted === payload) {
           consumer.releaseUnmatched(reconciling);
@@ -2065,35 +2092,28 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         return "failed";
       }
     },
-    [dismissLoadErrorToast, publishLifecycleSession, sessionId, showErrorToast],
+    [dismissLoadErrorToast, publishLifecycleSession, sessionId, showErrorToast, tags],
   );
   const loadSession = usePoll(fetchSession, POLL_INTERVAL_MS);
   const applySessionUpdate = useCallback(() => {
     void loadSession();
   }, [loadSession]);
 
-  const tagCatalog = useTagCatalog();
-  const applyTags = useCallback(
-    async (targetSessionId: string, change: TagChange) => {
-      try {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(targetSessionId)}/tags`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(change),
-        });
-        if (!response.ok) {
-          throw new Error(await readApiErrorMessage(response, "Failed to update tags"));
-        }
-        await loadSession();
-      } catch (tagError) {
-        showErrorToast(errorMessage(tagError, "Failed to update tags"));
-      }
-    },
-    [loadSession, showErrorToast],
-  );
-  const tagsContextValue = useMemo(
-    () => ({ catalog: tagCatalog, applyTags }),
-    [tagCatalog, applyTags],
+  const { data: tagCatalog, status: catalogStatus, refetch: reloadCatalog } = useTagCatalogQuery();
+  const tagsContextValue = useMemo<TagsContextValue>(
+    () => ({
+      catalog: tagCatalog ?? [],
+      catalogStatus,
+      reloadCatalog: () => {
+        void reloadCatalog();
+      },
+      isPending: tags.isPending,
+      applyTags: async (target, change) => {
+        await tags.apply(target, change);
+        if (currentSessionIdRef.current === target.id) void loadSession();
+      },
+    }),
+    [tagCatalog, catalogStatus, reloadCatalog, tags, tagVersion, loadSession],
   );
 
   useEffect(() => {
@@ -2216,6 +2236,16 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [session?.artifacts, session?.id],
   );
   const genericArtifacts = snippetPartition.generic;
+  // Defer phone widget startup until requested. Never reparent a live iframe on rotation.
+  const [widgetOwner, setWidgetOwner] = useState<string | null>(null);
+  const hasWidgets = snippetPartition.owned.length > 0;
+  const widgetKey = JSON.stringify([sessionId, session?.lifecycle?.instanceId]);
+  useEffect(() => {
+    if (!hasWidgets || session?.id !== sessionId) setWidgetOwner(null);
+    else if (!phone || phonePane === "widgets") setWidgetOwner(widgetKey);
+  }, [phone, hasWidgets, phonePane, session?.id, sessionId, widgetKey]);
+  const showWidgets = !phone || (hasWidgets && phonePane === "widgets");
+  const keepWidgets = showWidgets || (hasWidgets && widgetOwner === widgetKey);
   const snippetCanSend = session ? canSendMessage(session) : false;
   const snippetState = session?.state;
   const snippetStatus = session?.status;
@@ -2330,14 +2360,18 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           (action === "complete" || action === "kill") &&
           isOpenPrActionRequiredPayload(payload)
         ) {
-          setOpenPrAction({ action, body, payload });
+          if (!owner) return false;
+          setPrCheckUnavailable(null);
+          setOpenPrAction({ action, body, payload, identity, owner });
           return false;
         }
         if (
           (action === "complete" || action === "kill") &&
           isGithubPrCheckUnavailablePayload(payload)
         ) {
-          setPrCheckUnavailable({ action, body, payload });
+          if (!owner) return false;
+          setOpenPrAction(null);
+          setPrCheckUnavailable({ action, body, payload, identity, owner });
           return false;
         }
         if (
@@ -2410,6 +2444,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       if (!owner) await loadSession();
       return false;
     } finally {
+      if (action === "complete" && body?.scope === "desk")
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       if (isCurrentAction()) {
         if (owner) {
           lifecycleReconcileRef.current = owner;
@@ -2448,8 +2484,13 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     }
   };
 
+  const currentClose = (dialog: { identity: string; owner: LifecycleIntent }) =>
+    dialog.identity === identity &&
+    currentSessionIdRef.current === sessionId &&
+    lifecycleRef.current.isCurrent(dialog.owner);
+
   const handleOpenPrAction = async (prAction: OpenPrAction) => {
-    if (!openPrAction) return;
+    if (!openPrAction || !currentClose(openPrAction)) return;
     const dialog = openPrAction;
     const body = {
       ...(dialog.body ?? {}),
@@ -2468,7 +2509,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const handlePrCheckSkip = async () => {
-    if (!prCheckUnavailable) return;
+    if (!prCheckUnavailable || !currentClose(prCheckUnavailable)) return;
     const body = {
       ...(prCheckUnavailable.body ?? {}),
       skipPrCheck: true,
@@ -2490,7 +2531,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const handlePrCheckRetry = async () => {
-    if (!prCheckUnavailable) return;
+    if (!prCheckUnavailable || !currentClose(prCheckUnavailable)) return;
     const done = await handleAction(prCheckUnavailable.action, prCheckUnavailable.body, {
       skipKillConfirm: true,
     });
@@ -2510,7 +2551,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     },
     onForceKill: () => handleAction("kill", { force: true }, { skipKillConfirm: true }),
     pageBusy: busyAction !== null,
-    deskTitle: phone ? "Desk agent" : "Spawn agent",
+    deskTitle: "Spawn agent",
     deskErrorDismissInk: phone ? undefined : "primary",
     onBusyChange: setBusyAction,
   });
@@ -2740,7 +2781,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     }
   }, [error, session, title]);
 
-  const promptView = useMemo(() => (session ? parseSessionPromptView(session) : null), [session]);
   const openTitleEditor = useCallback(
     (returnFocus?: () => void) => {
       if (!session) return;
@@ -2757,8 +2797,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     const returnFocus = titleReturnFocusRef.current;
     titleReturnFocusRef.current = null;
     setTitleEditing(false);
-    if (!phone) returnFocus?.();
-  }, [phone]);
+    returnFocus?.();
+  }, []);
   const updateManualTitle = useCallback(
     async (nextTitle: string | null) => {
       if (!session || titleSaving) return;
@@ -2932,7 +2972,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     [selectArtifactOffset],
   );
   const selectNextArtifact = useCallback(() => selectArtifactOffset(1), [selectArtifactOffset]);
-  const { surfacedLinks, visibleLinks } = splitSessionLinks(session?.links ?? []);
+  const { surfacedLinks, visibleLinks: additionalLinks } = splitSessionLinks(session?.links ?? []);
+  const visibleLinks = phone ? [] : additionalLinks;
   const workspaceAccessItems = session?.workspaceAccess?.items ?? [];
 
   useEffect(() => {
@@ -2970,10 +3011,24 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         : artifactCategory === "system"
           ? systemArtifacts.length
           : agentArtifacts.length;
-    if (artifactCategory !== "agent" && activeCount === 0) {
-      setArtifactCategory("agent");
+    if (activeCount === 0) {
+      setArtifactCategory(
+        phone && !agentArtifacts.length
+          ? attachedArtifacts.length
+            ? "attached"
+            : systemArtifacts.length
+              ? "system"
+              : "agent"
+          : "agent",
+      );
     }
-  }, [artifactCategory, agentArtifacts.length, attachedArtifacts.length, systemArtifacts.length]);
+  }, [
+    phone,
+    artifactCategory,
+    agentArtifacts.length,
+    attachedArtifacts.length,
+    systemArtifacts.length,
+  ]);
 
   // The list's sort used to reset via `key={artifactCategory}` remounting
   // ArtifactList's own local state. Lifting that state up here means the
@@ -3003,13 +3058,57 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         session.sidecars.some((sc) => sc.tmuxSession === requestedTerminalSessionId))),
   );
   const terminalOpen = Boolean(canAttach && isSessionTerminal);
-  const mainTerminalOpen = !phone && terminalOpen && requestedTerminalSessionId === session?.id;
+  const mainTerminalOpen = terminalOpen && requestedTerminalSessionId === session?.id;
   const sidecarTerminalOpen = terminalOpen && !mainTerminalOpen;
   const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
-  const fullscreen = !phone && (mainTerminalOpen || expandedPane !== null);
+  const terminalIdentity = session?.tmuxSession
+    ? JSON.stringify([session.id, session.lifecycle?.instanceId, session.tmuxSession])
+    : null;
+  const terminalAsk = Boolean(
+    askSource &&
+    askSource !== "chat" &&
+    canAttach &&
+    activePane === "terminal" &&
+    !sidecarTerminalOpen &&
+    askSource.terminal === terminalIdentity &&
+    askSource.fullscreen === mainTerminalOpen,
+  );
+  const phoneTerminal = phone && (mainTerminalOpen || terminalAsk);
+  const visiblePane = phone && !phoneTerminal ? phonePane : activePane;
+  const terminalVisible = visiblePane === "terminal" && !sidecarTerminalOpen;
+  const askOpen = askSource === "chat" || terminalAsk;
+  useEffect(() => {
+    if (askSource && !askOpen) setAskSource(null);
+  }, [askSource, askOpen]);
+  const covered = Boolean(
+    selectedArtifact || sidecarTerminalOpen || sidecarPortConflict || askOpen || quotaOverride,
+  );
+  useSessionPaneFocus(
+    paneRef,
+    phoneTerminal || Boolean(phonePane),
+    covered,
+    phoneTerminal ? "terminal" : contextOpener.current,
+    phoneTerminal ? undefined : closePhoneView,
+  );
+  useEffect(() => {
+    if (
+      (sidecarsOpen && !session?.sidecars.length) ||
+      (phonePane === "widgets" && !hasWidgets) ||
+      (phonePane === "artifacts" && !genericArtifacts.length && !session?.artifactsTruncated)
+    )
+      closePhoneView();
+  }, [
+    phonePane,
+    sidecarsOpen,
+    session?.sidecars.length,
+    hasWidgets,
+    genericArtifacts.length,
+    session?.artifactsTruncated,
+    closePhoneView,
+  ]);
+  const fullscreen = mainTerminalOpen || (!phone && expandedPane !== null);
   const fluidInlinePane = Boolean(session) && !phone && !fullscreen && activePane !== "artifacts";
   const paneId = `session-${sessionId}-view`;
-  const terminalIdentity = session?.tmuxSession ? `${session.id}:${session.tmuxSession}` : null;
 
   useEffect(() => {
     if (phone || !canAttach || !terminalIdentity) {
@@ -3021,7 +3120,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   }, [activePane, canAttach, phone, terminalIdentity]);
 
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!fullscreen || phone) return;
     const previousOverflow = document.body.style.overflow;
     const previousFocus = document.activeElement;
     document.body.style.overflow = "hidden";
@@ -3040,7 +3139,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         fullscreenButtonRef.current?.focus();
       }
     };
-  }, [fullscreen]);
+  }, [fullscreen, phone]);
 
   useEffect(() => {
     if (!requestedTerminalSessionId || !session || typeof window === "undefined") return;
@@ -3073,7 +3172,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   };
 
   const revealServices = () => {
-    setPane("chat");
+    if (phone) {
+      openPhoneView("runtime", document.querySelector('a[href="#session-services"]'));
+    } else setPane("chat");
     window.requestAnimationFrame(() => {
       const section = document.getElementById("session-services");
       section?.scrollIntoView({ block: "nearest" });
@@ -3110,18 +3211,138 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const tokenBudgetBlocked = session ? isTokenBudgetBlocked(session) : false;
   const branch = session?.branch;
   const copyBranch = (value: string) => void copyLabeledValue("Branch", value);
+  const counts = todo.projection?.counts;
+  const emptyDraft = !message.trim() && attachments.length === 0;
+  const sendDisabled = alreadyAdmittedDraft || busyAction !== null || emptyDraft;
+  const phoneAction =
+    "relative h-8 min-w-11 justify-center border px-2 after:absolute after:inset-x-0 after:-inset-y-[7px]";
+  const messageActions = (
+    <div className={cn("flex flex-wrap items-center justify-end", phone ? "ml-auto" : "gap-2")}>
+      <SlashSuggestions
+        buttonClassName={phone ? `${FOCUS_RING_CLASS} size-11 border-0` : undefined}
+        endpoint={session ? `/api/sessions/${encodeURIComponent(sessionId)}/slash-commands` : null}
+        onSelect={(entry) => insertTextAtCursor(messageRef.current, entry.insertText, editMessage)}
+      />
+      <InputHistoryButton
+        anchorToViewport
+        className={phone ? `${ICON_BUTTON_CLASS} size-11 border-0` : undefined}
+        entries={messageHistory.entries}
+        onSelect={editMessage}
+      />
+      <button
+        aria-busy={busyAction === "send" || undefined}
+        aria-label={busyAction === "send" ? "Queueing message" : undefined}
+        type="button"
+        disabled={invalidColdDraft || sendDisabled}
+        onClick={() => void doSend({ queue: true })}
+        className={cn(
+          FOCUS_RING_CLASS,
+          "inline-flex items-center gap-2 border-[var(--color-border-strong)] py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50",
+          phone ? phoneAction : "border px-3",
+        )}
+      >
+        <BusyContent busy={busyAction === "send"}>Queue</BusyContent>
+      </button>
+      <button
+        aria-busy={busyAction === "send" || undefined}
+        aria-label={busyAction === "send" ? "Sending message" : phone ? "Send now" : undefined}
+        type="button"
+        disabled={sendNowBlocked || sendDisabled}
+        onClick={() => void doSend({ queue: false, interrupt: true })}
+        className={cn(
+          FOCUS_RING_CLASS,
+          "inline-flex items-center gap-2 bg-[var(--color-accent)] py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:opacity-50",
+          phone ? cn(phoneAction, "ml-1.5 border-[var(--color-accent)]") : "px-3",
+        )}
+      >
+        <BusyContent busy={busyAction === "send"}>
+          <span>{phone ? "Send" : "Send now"}</span>
+          {!phone ? (
+            <span
+              aria-hidden="true"
+              className="ml-2 whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-tertiary)]"
+            >
+              {PRIMARY_SUBMIT_HINT}
+            </span>
+          ) : null}
+        </BusyContent>
+      </button>
+    </div>
+  );
+  const [wakeAnchor, setWakeAnchor] = useState<HTMLSpanElement | null>(null);
+  const wake = wakeSummary ? <span className="contents" ref={setWakeAnchor} /> : null;
 
-  return (
+  const RuntimeFields = phone ? "div" : "details";
+  const runningSidecarCount = session?.sidecars.filter((sidecar) => sidecar.alive).length ?? 0;
+  const sidecars =
+    session && session.sidecars.length > 0 ? (
+      <SessionSidecarRows
+        session={session}
+        canAttach={Boolean(canAttach)}
+        busyAction={busyAction}
+        pendingSidecars={pendingSidecars}
+        onTerminal={syncTerminalFilter}
+        onAction={handleSidecarAction}
+        phone={phone}
+      />
+    ) : null;
+  const services =
+    session && session.services.length > 0 ? (
+      <section id="session-services" tabIndex={-1}>
+        <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+          Services
+          <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
+        </h2>
+        {session.services.map((service) => (
+          <div
+            key={service.serviceId}
+            className="data-row flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] px-2 py-2"
+          >
+            <div className="min-w-0 [overflow-wrap:anywhere]">
+              <span className="font-mono text-[var(--color-text-primary)]">
+                {service.serviceId}
+              </span>
+              <span className="ml-2 text-[var(--color-text-tertiary)]">{service.command}</span>
+            </div>
+            <span className="text-[var(--color-text-secondary)]">
+              {service.state}
+              {typeof service.port === "number" ? ` :${service.port}` : ""}
+            </span>
+          </div>
+        ))}
+      </section>
+    ) : null;
+
+  const page = (
     <main
+      ref={pageRef}
+      data-session-page
       className={cn(
         "mx-auto flex min-h-dvh w-full flex-col px-2 py-4",
-        session ? styles.sessionPage : "max-w-[1500px] sm:px-5 lg:px-6",
+        session || !error
+          ? styles.sessionPage
+          : "max-w-[1500px] max-sm:min-h-[calc(100dvh-1.5rem)] sm:px-5 lg:px-6",
+        !session && !error && "min-[744px]:min-h-[calc(100dvh-1.5rem)]",
         fluidInlinePane && styles.inlinePanePage,
       )}
     >
       {session ? (
         <>
-          <div inert={fullscreen || undefined}>
+          <div
+            inert={fullscreen || (phone && Boolean(phoneView)) || sidecarTerminalOpen || undefined}
+          >
+            {wakeSummary ? (
+              <WakeControls
+                key={identity}
+                anchor={wakeAnchor}
+                inputFieldEdges={!phone}
+                onRefresh={loadSession}
+                onSessionUpdated={applySessionUpdate}
+                session={session}
+                showErrorToast={showErrorToast}
+                showSuccessToast={showSuccessToast}
+              />
+            ) : null}
             <TagsContext.Provider value={tagsContextValue}>
               <SessionHeader
                 activity={
@@ -3135,10 +3356,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 copyIcon={<CopyIcon />}
                 deskSpawning={actionDialogs.deskSpawning}
                 key={session.id}
-                links={surfacedLinks}
+                links={phone ? [...surfacedLinks, ...additionalLinks] : surfacedLinks}
                 moreIcon={<KebabIcon />}
                 onAddAgent={(returnFocus) => actionDialogs.openDeskSpawn(session, returnFocus)}
                 onComplete={() => handleAction("complete")}
+                onCloseTask={async () => {
+                  if (!window.confirm("Close this task and all agents in the same workspace?"))
+                    return false;
+                  return handleAction("complete", { scope: "desk" });
+                }}
                 onCopyBranch={copyBranch}
                 onCopyId={() => void copyLabeledValue("Session id", session.id)}
                 onHandoff={(returnFocus) => actionDialogs.openHandoff(session, returnFocus)}
@@ -3159,8 +3385,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 onReopen={() => handleAction("reopen")}
                 onRecover={() => actionDialogs.openRecover(session)}
                 onAnswer={() => {
+                  if (phone) {
+                    openPhoneView("chat", document.querySelector('button[aria-label="Answer"]'));
+                    if (isInlineQuestion(requestAnswers.authoritativeRequest(session))) {
+                      window.requestAnimationFrame(() => inlineQuestionRef.current?.focus());
+                    } else setAskSource("chat");
+                    return;
+                  }
                   setPane("chat");
-                  setAskOpen(true);
+                  setAskSource("chat");
                 }}
                 onServices={revealServices}
                 onSidecarTerminal={syncTerminalFilter}
@@ -3170,20 +3403,86 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 requestBusy={busyRequestAction !== null}
                 session={session}
                 title={title}
-                wake={
-                  wakeSummary ? (
-                    <WakeControls
-                      inputFieldEdges={!phone}
-                      onRefresh={loadSession}
-                      onSessionUpdated={applySessionUpdate}
-                      session={session}
-                      showErrorToast={showErrorToast}
-                      showSuccessToast={showSuccessToast}
-                    />
-                  ) : null
-                }
+                wake={phone ? null : wake}
               />
             </TagsContext.Provider>
+            {phone ? (
+              <>
+                <nav
+                  aria-label="Agent"
+                  className="flex shrink-0 items-center gap-1.5 border-b border-[var(--color-border-default)] px-3 text-meta"
+                >
+                  <div className="flex h-11 min-w-0 flex-1 items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
+                    {wake}
+                    {counts?.total ? (
+                      <button
+                        data-session-pane="task"
+                        aria-label={`Task, ${todo.resolved} of ${counts.total} resolved, ${counts.held} held`}
+                        type="button"
+                        className={chipClass}
+                        onClick={(event) => openPhoneView("task", event.currentTarget)}
+                      >
+                        <TodoIcon />
+                        <b>
+                          {todo.resolved}/{counts.total}
+                        </b>
+                        {counts.held ? (
+                          <span className="text-[var(--color-status-attention)]">
+                            Ⅱ {counts.held}
+                          </span>
+                        ) : null}
+                      </button>
+                    ) : null}
+                    {sidecars ? (
+                      <button
+                        type="button"
+                        aria-label={`Sidecars · ${session.sidecars.length}`}
+                        aria-description={`${runningSidecarCount} running`}
+                        aria-haspopup="dialog"
+                        aria-expanded={sidecarsOpen}
+                        className={chipClass}
+                        onClick={(event) => openPhoneView("sidecars", event.currentTarget)}
+                      >
+                        <SidecarIcon
+                          className={
+                            runningSidecarCount > 0
+                              ? "size-3.5 text-[var(--color-status-ready)]"
+                              : undefined
+                          }
+                        />
+                        <span className="max-[360px]:sr-only">Sidecars</span>
+                        {session.sidecars.length}
+                      </button>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Runtime"
+                    className={chipClass}
+                    onClick={(event) => openPhoneView("runtime", event.currentTarget)}
+                  >
+                    <IconInfo />
+                  </button>
+                </nav>
+                <SessionPaneButtons
+                  canAttach={Boolean(canAttach)}
+                  needsInput={displayState === "needs_input"}
+                  widgets={snippetPartition.owned.length}
+                  artifacts={genericArtifacts.length}
+                  artifactsTruncated={session.artifactsTruncated}
+                  onOpen={(target, button) => {
+                    if (target === "terminal") syncTerminalFilter(session.id);
+                    else openPhoneView(target, button);
+                  }}
+                />
+                <SessionTask
+                  session={session}
+                  todo={todo}
+                  onOpen={(button) => openPhoneView("task", button)}
+                  onCopy={copyLabeledValue}
+                />
+              </>
+            ) : null}
           </div>
           {titleEditing ? (
             <TitleEditDialog
@@ -3193,77 +3492,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               onSave={saveTitleDraft}
               onCancel={closeTitleEditor}
             />
-          ) : null}
-          {phone &&
-          (canAttach || isRestorable(session) || canReopen(session) || canRecover(session)) ? (
-            <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-border-default)] py-3">
-              {canAttach ? (
-                <button
-                  type="button"
-                  className="border border-[var(--color-accent)] bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)]"
-                  onClick={() => syncTerminalFilter(session.id)}
-                >
-                  Terminal
-                </button>
-              ) : null}
-              {isRestorable(session) ? (
-                <button
-                  aria-busy={busyAction === "restore" || undefined}
-                  aria-label={
-                    busyAction === "restore"
-                      ? tokenBudgetBlocked
-                        ? "Approving and restoring session"
-                        : "Restoring session"
-                      : undefined
-                  }
-                  className={
-                    tokenBudgetBlocked
-                      ? "border border-[var(--color-status-attention)] px-3 py-1.5 font-bold uppercase text-[var(--color-status-attention)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                      : "border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                  }
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    void handleAction(
-                      "restore",
-                      tokenBudgetBlocked ? { overrideTokenBudget: true } : undefined,
-                    )
-                  }
-                  title={
-                    tokenBudgetBlocked
-                      ? "Ignore the token budget for this session and resume work"
-                      : undefined
-                  }
-                  type="button"
-                >
-                  <BusyContent busy={busyAction === "restore"}>
-                    {tokenBudgetBlocked ? "Continue anyway" : "Restore"}
-                  </BusyContent>
-                </button>
-              ) : null}
-              {canReopen(session) ? (
-                <button
-                  aria-busy={busyAction === "reopen" || undefined}
-                  aria-label={busyAction === "reopen" ? "Reopening session" : undefined}
-                  className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleAction("reopen")}
-                  title="Restart this closed session in place, keeping its id and history. Its Telegram topic and artifacts stay gone."
-                  type="button"
-                >
-                  <BusyContent busy={busyAction === "reopen"}>Reopen</BusyContent>
-                </button>
-              ) : null}
-              {canRecover(session) ? (
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => actionDialogs.openRecover(session)}
-                  className="border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                >
-                  Recover
-                </button>
-              ) : null}
-            </div>
           ) : null}
           {session.error ? (
             <div
@@ -3277,34 +3505,39 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           {/* Content */}
           <div
             data-session-workspace
+            hidden={phone && !phonePane && !runtimeOpen && !phoneTerminal}
             className={cn(
-              styles.workspace,
-              "mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start",
+              !phone && styles.workspace,
+              !phone &&
+                "mt-4 grid gap-4 [&>*]:min-w-0 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-start",
               fluidInlinePane && styles.inlinePaneGrid,
             )}
           >
             <div
+              hidden={phone && !phonePane && !phoneTerminal}
+              inert={terminalAsk || ((phonePane || phoneTerminal) && covered) || undefined}
+              aria-hidden={terminalAsk || ((phonePane || phoneTerminal) && covered) || undefined}
               aria-label={
-                fullscreen
-                  ? `${activePane === "terminal" ? "Terminal" : activePane} ${session.id}`
-                  : undefined
-              }
-              aria-modal={fullscreen || undefined}
-              className={
-                mainTerminalOpen
-                  ? `${styles.fullscreenPane} ${styles.terminalFullscreenPane}`
+                phonePane && !phoneTerminal
+                  ? phoneTitles[phonePane]
                   : fullscreen
-                    ? styles.fullscreenPane
-                    : cn(
-                        "order-2 min-w-0 lg:order-1",
-                        phone && "space-y-4",
-                        fluidInlinePane && styles.inlinePane,
-                      )
+                    ? `${activePane === "terminal" ? "Terminal" : activePane} ${session.id}`
+                    : undefined
+              }
+              aria-modal={Boolean(phonePane) || fullscreen || undefined}
+              className={
+                phoneTerminal || phonePane
+                  ? PHONE_PANE_CLASS
+                  : mainTerminalOpen
+                    ? `${styles.fullscreenPane} ${styles.terminalFullscreenPane}`
+                    : fullscreen
+                      ? styles.fullscreenPane
+                      : cn("order-2 min-w-0 lg:order-1", fluidInlinePane && styles.inlinePane)
               }
               ref={paneRef}
-              role={fullscreen ? "dialog" : undefined}
+              role={fullscreen || phonePane ? "dialog" : undefined}
               onKeyDown={(event) => {
-                if (!fullscreen || !(event.target instanceof HTMLElement)) return;
+                if (phone || !fullscreen || !(event.target instanceof HTMLElement)) return;
                 if (
                   event.target.closest(".xterm, iframe") ||
                   event.target.closest('dialog:modal, [role="dialog"]') !== event.currentTarget
@@ -3340,6 +3573,23 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 }
               }}
             >
+              {phonePane && !phoneTerminal ? (
+                <SessionPaneBar
+                  session={session}
+                  title={phoneTitles[phonePane]}
+                  onBack={closePhoneView}
+                />
+              ) : null}
+              {visiblePane === "task" ? (
+                <div className="min-h-0 flex-1 overflow-y-auto">
+                  <SessionTask
+                    key={identity}
+                    session={session}
+                    todo={todo}
+                    onCopy={copyLabeledValue}
+                  />
+                </div>
+              ) : null}
               {!phone && !mainTerminalOpen ? (
                 <div
                   className={
@@ -3347,7 +3597,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   }
                 >
                   {fullscreen ? (
-                    <span className="font-bold uppercase">{activePane}</span>
+                    <span className="mr-auto font-bold uppercase">{activePane}</span>
                   ) : (
                     <Segmented
                       idPrefix={paneId}
@@ -3375,45 +3625,43 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       ]}
                     />
                   )}
-                  <button
-                    aria-label={fullscreen ? "Exit fullscreen" : "Open pane fullscreen"}
-                    className={
-                      fullscreen
-                        ? `${PANE_FULLSCREEN_EXIT_CLASS} ml-auto`
-                        : `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`
-                    }
-                    onClick={() => {
-                      if (fullscreen) closeFullscreen();
-                      else if (activePane === "terminal" && canAttach)
-                        syncTerminalFilter(session.id);
-                      else setExpandedPane(activePane);
-                    }}
-                    ref={fullscreen ? exitFullscreenRef : fullscreenButtonRef}
-                    type="button"
-                  >
-                    <SessionHeaderIcon>
-                      <path
-                        d={
-                          fullscreen
-                            ? "M6 6l12 12M18 6 6 18"
-                            : "M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"
-                        }
-                      />
-                    </SessionHeaderIcon>
-                  </button>
+                  {fullscreen ? (
+                    <IconCloseButton
+                      label="Exit fullscreen"
+                      onClick={closeFullscreen}
+                      ref={exitFullscreenRef}
+                    />
+                  ) : (
+                    <button
+                      aria-label="Open pane fullscreen"
+                      className={`${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ml-auto size-11 sm:size-8`}
+                      onClick={() => {
+                        if (activePane === "terminal" && canAttach) syncTerminalFilter(session.id);
+                        else setExpandedPane(activePane);
+                      }}
+                      ref={fullscreenButtonRef}
+                      type="button"
+                    >
+                      <SessionHeaderIcon>
+                        <path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5" />
+                      </SessionHeaderIcon>
+                    </button>
+                  )}
                 </div>
               ) : null}
               <div
-                hidden={phone || activePane !== "terminal"}
+                hidden={visiblePane !== "terminal"}
                 role="tabpanel"
                 id={segmentedPanelId(paneId, "terminal")}
                 aria-label={fullscreen ? "Terminal" : undefined}
                 aria-labelledby={fullscreen ? undefined : segmentedTabId(paneId, "terminal")}
                 className={mainTerminalOpen ? "h-full min-h-0" : styles.terminalPane}
               >
-                {!phone &&
-                canAttach &&
-                (mainTerminalOpen || terminalOpenedFor === terminalIdentity) ? (
+                {canAttach &&
+                terminalIdentity &&
+                (mainTerminalOpen ||
+                  terminalAsk ||
+                  (!phone && terminalOpenedFor === terminalIdentity)) ? (
                   <DirectTerminal
                     key={terminalIdentity}
                     sessionId={session.tmuxSession!}
@@ -3421,16 +3669,18 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     agent={session.agent}
                     model={session.model}
                     activity={session.state}
-                    title={title}
+                    title={phone && title === session.id ? session.projectName : title}
+                    phone={phone}
                     onClose={mainTerminalOpen ? closeFullscreen : undefined}
                     closeButtonRef={mainTerminalOpen ? exitFullscreenRef : undefined}
-                    closeButtonClassName={
-                      mainTerminalOpen ? `${PANE_FULLSCREEN_EXIT_CLASS} ms-1` : undefined
-                    }
                     hideHeader={!mainTerminalOpen}
-                    showConnectionStatusInToolbar={!mainTerminalOpen}
-                    visible={activePane === "terminal" && !sidecarTerminalOpen}
-                    autoFocus={false}
+                    showConnectionStatusInToolbar={phone || !mainTerminalOpen}
+                    visible={terminalVisible}
+                    requestAction={terminalRequestAction(session, () =>
+                      setAskSource({ terminal: terminalIdentity, fullscreen: mainTerminalOpen }),
+                    )}
+                    requestOpen={terminalAsk}
+                    autoFocus={phone}
                     overlayContainer={overlayContainer}
                   />
                 ) : (
@@ -3442,7 +3692,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 )}
               </div>
               <div
-                hidden={!phone && activePane !== "chat" && activePane !== "widgets"}
+                hidden={visiblePane !== "chat" && visiblePane !== "widgets"}
                 role={phone || activePane === "widgets" ? undefined : "tabpanel"}
                 id={segmentedPanelId(paneId, "chat")}
                 aria-label={fullscreen ? "Chat" : undefined}
@@ -3451,18 +3701,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     ? undefined
                     : segmentedTabId(paneId, "chat")
                 }
-                className={
-                  phone ? "space-y-4" : activePane === "chat" ? styles.chatPane : styles.widgetsPane
-                }
+                className={visiblePane === "chat" ? styles.chatPane : styles.widgetsPane}
               >
-                <div
-                  hidden={!phone && activePane !== "chat"}
-                  className={phone ? undefined : styles.chatTranscript}
-                >
+                <div hidden={visiblePane !== "chat"} className={styles.chatTranscript}>
                   {/* Conversation dialog - all agents */}
                   <ConversationView
-                    fillAvailableHeight={!phone}
-                    visible={phone || activePane === "chat"}
+                    fillAvailableHeight
+                    phone={phone}
+                    visible={visiblePane === "chat"}
                     entries={conversation?.entries ?? []}
                     messages={conversation?.messages ?? []}
                     durationMs={conversation?.durationMs ?? 0}
@@ -3477,31 +3723,40 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     onAnswer={handleAnswer}
                   />
                 </div>
+                {keepWidgets ? (
+                  <div
+                    key={widgetKey}
+                    hidden={phone ? !showWidgets : activePane !== "widgets"}
+                    inert={!showWidgets || undefined}
+                    className={
+                      phone
+                        ? "p-4 [&>section>h2]:sr-only"
+                        : snippetPartition.owned.length === 1
+                          ? styles.singleWidget
+                          : undefined
+                    }
+                    role={phone ? undefined : "tabpanel"}
+                    id={segmentedPanelId(paneId, "widgets")}
+                    aria-label={fullscreen ? "Widgets" : undefined}
+                    aria-labelledby={
+                      phone || fullscreen ? undefined : segmentedTabId(paneId, "widgets")
+                    }
+                  >
+                    {snippetSessionView && hasWidgets ? (
+                      <SnippetsSection
+                        files={snippetPartition.owned}
+                        visible={visiblePane === "widgets"}
+                        session={snippetSessionView}
+                        sessionId={session.id}
+                      />
+                    ) : (
+                      <p className="p-4 text-[var(--color-text-secondary)]">No widgets.</p>
+                    )}
+                  </div>
+                ) : null}
                 <div
-                  hidden={phone ? snippetPartition.owned.length === 0 : activePane !== "widgets"}
-                  className={
-                    !phone && snippetPartition.owned.length === 1 ? styles.singleWidget : undefined
-                  }
-                  role={phone ? undefined : "tabpanel"}
-                  id={segmentedPanelId(paneId, "widgets")}
-                  aria-label={fullscreen ? "Widgets" : undefined}
-                  aria-labelledby={
-                    phone || fullscreen ? undefined : segmentedTabId(paneId, "widgets")
-                  }
-                >
-                  {snippetSessionView && snippetPartition.owned.length > 0 ? (
-                    <SnippetsSection
-                      files={snippetPartition.owned}
-                      session={snippetSessionView}
-                      sessionId={session.id}
-                    />
-                  ) : (
-                    <p className="p-4 text-[var(--color-text-secondary)]">No widgets.</p>
-                  )}
-                </div>
-                <div
-                  hidden={!phone && activePane !== "chat"}
-                  className={phone ? "space-y-4" : "shrink-0 space-y-4"}
+                  hidden={visiblePane !== "chat"}
+                  className={phone ? cn(styles.composer, "space-y-2") : "shrink-0 space-y-4"}
                 >
                   {/* Queued messages */}
                   {session.queuedMessages.messages.length > 0 ||
@@ -3525,7 +3780,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                                   <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
                                     #{index + 1}
                                   </div>
-                                  <div className="flex shrink-0 gap-1.5">
+                                  <div className="flex shrink-0 gap-1.5 max-sm:[&>button]:size-11">
                                     <IconActionButton
                                       label={`Send queued message #${index + 1} now`}
                                       busyLabel={`Sending queued message #${index + 1}…`}
@@ -3604,22 +3859,44 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     </section>
                   ) : null}
 
-                  {session.request ? (
-                    <NeedsInputCard session={session} onOpen={() => setAskOpen(true)} />
-                  ) : answersSent !== null ? (
-                    <NeedsInputSentCard total={answersSent} />
-                  ) : session.state === "needs_input" ? (
-                    <NeedsInputCard session={session} />
-                  ) : null}
+                  <NeedsInputCard
+                    session={session}
+                    sentTotal={answersSent}
+                    inline={phone}
+                    inlineQuestionRef={inlineQuestionRef}
+                    dialogOpen={askOpen}
+                    onRevealDelivery={() => {
+                      if (phone)
+                        openPhoneView("chat", document.querySelector('[data-session-pane="chat"]'));
+                      else setPane("chat");
+                    }}
+                    onAnswered={() => void loadSession()}
+                    onSent={(total) => {
+                      if (
+                        sessionRef.current?.id === session.id &&
+                        sessionRef.current.lifecycle?.instanceId ===
+                          session.lifecycle?.instanceId &&
+                        sessionRef.current.request?.id === pendingRequestId
+                      )
+                        setAnswersSent(total);
+                    }}
+                    onOpen={() => setAskSource("chat")}
+                  />
 
                   {/* Message */}
                   <section>
-                    <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+                    <h2
+                      className={
+                        phone
+                          ? "sr-only"
+                          : "flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]"
+                      }
+                    >
                       Message
                       <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
                     </h2>
                     {(canSendMessage(session) || coldComposer) && !tokenBudgetBlocked ? (
-                      <div className="space-y-2">
+                      <div className={phone ? "flex flex-col gap-2" : "space-y-2"}>
                         {launchPending ? (
                           <PendingLaunchBanner sessionId={sessionId} onSubmitted={loadSession} />
                         ) : null}
@@ -3632,6 +3909,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         ) : null}
                         <FileAttachmentTextarea
                           attachments={attachments}
+                          toolbar={phone ? messageActions : undefined}
                           clearLabel="Clear message"
                           minHeightClass="min-h-24"
                           onAddFiles={addFiles}
@@ -3659,7 +3937,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                                 current.filter((attachment) => attachment !== removed),
                               );
                           }}
-                          placeholder={voicePlaceholder("Message...", voice)}
+                          ariaLabel={phone ? "Message" : undefined}
+                          placeholder={
+                            phone
+                              ? session.request
+                                ? "Answer or add context"
+                                : "Message"
+                              : voicePlaceholder("Message...", voice, !phone)
+                          }
                           textareaRef={messageRef}
                           value={message}
                           voice={voice}
@@ -3677,7 +3962,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                             Question already answered from another source
                           </div>
                         ) : null}
-                        <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div
+                          className={cn(
+                            "flex flex-wrap items-start justify-between gap-2",
+                            phone &&
+                              !sessionStarting &&
+                              (!voice.voiceBusy || voice.recording) &&
+                              "hidden",
+                          )}
+                        >
                           <span className="min-w-0 flex-1 text-label text-[var(--color-text-tertiary)]">
                             {voice.voiceBusy && !voice.recording ? (
                               <VoiceStatusHint voice={voice} />
@@ -3685,65 +3978,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                               "Session is starting. Queued messages send after launch."
                             ) : null}
                           </span>
-                          <div className="flex flex-wrap items-center justify-end gap-2">
-                            <SlashSuggestions
-                              endpoint={
-                                session
-                                  ? `/api/sessions/${encodeURIComponent(sessionId)}/slash-commands`
-                                  : null
-                              }
-                              onSelect={(entry) =>
-                                insertTextAtCursor(
-                                  messageRef.current,
-                                  entry.insertText,
-                                  editMessage,
-                                )
-                              }
-                            />
-                            <InputHistoryButton
-                              anchorToViewport={!phone}
-                              entries={messageHistory.entries}
-                              onSelect={editMessage}
-                            />
-                            <button
-                              aria-busy={busyAction === "send" || undefined}
-                              aria-label={busyAction === "send" ? "Queueing message" : undefined}
-                              type="button"
-                              disabled={
-                                invalidColdDraft ||
-                                alreadyAdmittedDraft ||
-                                busyAction !== null ||
-                                (!message.trim() && attachments.length === 0)
-                              }
-                              onClick={() => void doSend({ queue: true })}
-                              className="inline-flex items-center gap-2 border border-[var(--color-border-strong)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] disabled:opacity-50"
-                            >
-                              <BusyContent busy={busyAction === "send"}>Queue</BusyContent>
-                            </button>
-                            <button
-                              aria-busy={busyAction === "send" || undefined}
-                              aria-label={busyAction === "send" ? "Sending message" : undefined}
-                              type="button"
-                              disabled={
-                                sendNowBlocked ||
-                                alreadyAdmittedDraft ||
-                                busyAction !== null ||
-                                (!message.trim() && attachments.length === 0)
-                              }
-                              onClick={() => void doSend({ queue: false, interrupt: true })}
-                              className="inline-flex items-center gap-2 bg-[var(--color-accent)] px-3 py-1.5 font-bold uppercase text-[var(--color-text-inverse)] transition hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
-                            >
-                              <BusyContent busy={busyAction === "send"}>
-                                <span>Send now</span>
-                                <span
-                                  aria-hidden="true"
-                                  className="ml-2 whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-tertiary)]"
-                                >
-                                  {PRIMARY_SUBMIT_HINT}
-                                </span>
-                              </BusyContent>
-                            </button>
-                          </div>
+                          {!phone ? messageActions : null}
                         </div>
                       </div>
                     ) : (
@@ -3782,37 +4017,12 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     </section>
                   ) : null}
 
-                  {session.services.length > 0 ? (
-                    <section id="session-services" tabIndex={-1}>
-                      <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                        Services
-                        <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-                      </h2>
-                      {session.services.map((service) => (
-                        <div
-                          key={`${session.id}-${service.serviceId}`}
-                          className="data-row flex items-center justify-between gap-3 border-b border-[var(--color-border-subtle)] px-2 py-2"
-                        >
-                          <div>
-                            <span className="font-mono text-[var(--color-text-primary)]">
-                              {service.serviceId}
-                            </span>
-                            <span className="ml-2 text-[var(--color-text-tertiary)]">
-                              {service.command}
-                            </span>
-                          </div>
-                          <span className="text-[var(--color-text-secondary)]">
-                            {service.state}
-                            {typeof service.port === "number" ? ` :${service.port}` : ""}
-                          </span>
-                        </div>
-                      ))}
-                    </section>
-                  ) : null}
+                  {!phone ? services : null}
                 </div>
               </div>
               <div
-                hidden={!phone && activePane !== "artifacts"}
+                hidden={visiblePane !== "artifacts"}
+                className={phone ? "min-h-0 flex-1 overflow-y-auto px-4 py-3.5" : undefined}
                 role={phone ? undefined : "tabpanel"}
                 id={segmentedPanelId(paneId, "artifacts")}
                 aria-label={fullscreen ? "Artifacts" : undefined}
@@ -3822,13 +4032,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               >
                 {genericArtifacts.length > 0 || session.artifactsTruncated ? (
                   <section>
-                    <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                      Artifacts
-                      <span className="text-[var(--color-text-secondary)]">
-                        {filteredArtifacts.length}
-                      </span>
-                      <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-                    </h2>
+                    {!phone ? (
+                      <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+                        Artifacts
+                        <span className="text-[var(--color-text-secondary)]">
+                          {filteredArtifacts.length}
+                        </span>
+                        <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
+                      </h2>
+                    ) : null}
                     <div className="mb-3 flex flex-wrap items-center gap-2">
                       <div
                         aria-label="Artifact view"
@@ -3863,7 +4075,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         >
                           {(
                             [
-                              ["agent", `Agent (${agentArtifacts.length})`],
+                              ...(!phone || agentArtifacts.length > 0
+                                ? ([["agent", `Agent (${agentArtifacts.length})`]] as const)
+                                : []),
                               ...(attachedArtifacts.length > 0
                                 ? ([
                                     ["attached", `Attached (${attachedArtifacts.length})`],
@@ -3979,254 +4193,247 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   </section>
                 ) : null}
 
-                {!phone && genericArtifacts.length === 0 && !session.artifactsTruncated ? (
+                {genericArtifacts.length === 0 && !session.artifactsTruncated ? (
                   <p className="p-4 text-[var(--color-text-secondary)]">No artifacts.</p>
                 ) : null}
               </div>
             </div>
 
-            <div
-              inert={fullscreen || undefined}
-              className="contents lg:order-2 lg:block lg:space-y-4"
-            >
-              <div className="order-1 min-w-0">
-                <SessionTodo sessionId={session.id} />
-              </div>
-              {promptView &&
-              (promptView.task || promptView.handoff || promptView.selfDestructLabel) ? (
-                <details
-                  key={`task-${session.id}`}
-                  className="order-3 min-w-0 border-t border-[var(--color-border-default)]"
-                >
-                  <summary
-                    className={`${FOCUS_RING_CLASS} cursor-pointer py-3 font-bold uppercase tracking-label text-[var(--color-text-secondary)]`}
-                  >
-                    Task &amp; Handoff
-                  </summary>
-                  <div className="space-y-3 pb-3">
-                    {promptView.task ? (
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
-                            Task
-                          </span>
-                          <PromptSectionCopyButton
-                            label="Task"
-                            value={promptView.task}
-                            onCopy={copyLabeledValue}
-                          />
-                        </div>
-                        <p
-                          className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
-                        >
-                          {promptView.task}
-                        </p>
-                      </div>
-                    ) : null}
-                    {promptView.handoff ? (
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
-                            Handoff
-                          </span>
-                          <PromptSectionCopyButton
-                            label="Handoff"
-                            value={[
-                              `From ${promptView.handoff.sourceAgent} · ${promptView.handoff.sourceSessionId}`,
-                              promptView.handoff.notes,
-                            ]
-                              .filter(Boolean)
-                              .join("\n\n")}
-                            onCopy={copyLabeledValue}
-                          />
-                        </div>
-                        <p
-                          className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
-                        >
-                          From {promptView.handoff.sourceAgent} ·{" "}
-                          {promptView.handoff.sourceSessionId}
-                        </p>
-                        {promptView.handoff.notes ? (
-                          <p
-                            className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
-                          >
-                            {promptView.handoff.notes}
-                          </p>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {promptView.selfDestructLabel ? (
-                      <div>
-                        <div className="flex items-center justify-between gap-2 [&>button]:text-[var(--color-text-secondary)] [&>button]:opacity-100">
-                          <span className="text-label font-bold uppercase tracking-label text-[var(--color-text-secondary)]">
-                            Auto-close conditions
-                          </span>
-                          <PromptSectionCopyButton
-                            label="Auto-close conditions"
-                            value={`Close this session when ${promptView.selfDestructLabel}.`}
-                            onCopy={copyLabeledValue}
-                          />
-                        </div>
-                        <p
-                          className={`mt-1 text-[var(--color-text-secondary)] ${HARD_WRAP_TEXT_CLASS}`}
-                        >
-                          Close this session when {promptView.selfDestructLabel}.
-                        </p>
-                      </div>
-                    ) : null}
-                  </div>
-                </details>
-              ) : null}
-
-              {/* Runtime sidebar */}
-              <details
-                key={`runtime-${session.id}`}
-                className="order-5 min-w-0 border-t border-[var(--color-border-default)]"
+            {!phone || runtimeOpen ? (
+              <RuntimeContainer
+                phone={phone}
+                opener={contextOpener.current}
+                onClose={closePhoneView}
+                covered={phone ? covered || phoneTerminal : fullscreen}
               >
-                <summary
-                  className={`${FOCUS_RING_CLASS} cursor-pointer py-3 font-bold uppercase tracking-label text-[var(--color-text-secondary)]`}
+                {!phone ? (
+                  <>
+                    <SessionTodo sessionId={session.id} todo={todo} />
+                    <PromptDetails key={session.id} session={session} onCopy={copyLabeledValue} />
+                  </>
+                ) : null}
+
+                {/* Runtime sidebar */}
+                <RuntimeFields
+                  key={`runtime-${session.id}`}
+                  className={
+                    phone
+                      ? "min-w-0 text-meta"
+                      : "order-5 min-w-0 border-t border-[var(--color-border-default)]"
+                  }
                 >
-                  Runtime &amp; Access
-                </summary>
-                <dl className="space-y-2 text-[var(--color-text-secondary)]">
-                  {(
-                    [
-                      [
-                        "Project",
-                        <span className={HARD_WRAP_TEXT_CLASS}>{session.projectName}</span>,
-                      ],
-                      ["Created", formatAbsoluteTime(session.createdAt)],
-                      ["Last activity", formatRelativeTime(session.lastActivityAt)],
-                      ["Worktree", session.worktree ? "isolated" : "shared"],
-                      ["Agent runtime", session.runtimeAlive ? "alive" : "offline"],
-                      ...(session.model ? [["Model", session.model]] : []),
-                      ...(branch
-                        ? [
-                            [
-                              "Branch",
-                              <button
-                                className={`${FOCUS_RING_CLASS} block max-w-full text-right hover:text-[var(--color-text-primary)]`}
-                                onClick={() => copyBranch(branch)}
-                                type="button"
-                              >
-                                <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
-                              </button>,
-                            ],
-                          ]
-                        : []),
-                      ["Workspace", session.workspaceExists ? "present" : "missing"],
-                      ["Tokens", <TokenCount session={session} sidebar />],
-                      ...(wakeSummary && wakeCountdown
-                        ? [
-                            ["Wake", wakeSummary.label],
-                            ["Next wake", wakeCountdown],
-                          ]
-                        : []),
-                      ...(wakeSummary?.intervalMs
-                        ? [["Wake interval", formatIntervalDuration(wakeSummary.intervalMs)]]
-                        : []),
-                      ...(wakeSummary?.dailyAt
-                        ? [["Wake daily at", wakeSummary.dailyAt.join(", ")]]
-                        : []),
-                    ] as Array<[string, ReactNode]>
-                  ).map(([label, value]) => (
-                    <div
-                      key={label}
-                      className={`flex items-center justify-between gap-4 border-b border-[var(--color-border-subtle)] py-1.5${label === "Project" || label === "Branch" ? " min-[75rem]:hidden" : ""}`}
+                  {phone ? (
+                    <>
+                      {branch || session.worktreePath ? (
+                        <>
+                          <h3 className={runtimeLabel}>Task</h3>
+                          <dl className="mb-4 grid grid-cols-[6rem_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 text-[var(--color-text-secondary)]">
+                            {branch ? (
+                              <>
+                                <dt>Branch</dt>
+                                <dd className="min-w-0">
+                                  <button
+                                    className={`${FOCUS_RING_CLASS} relative block min-h-6 max-w-full text-left after:absolute after:inset-x-0 after:-inset-y-2.5`}
+                                    type="button"
+                                    onClick={() => copyBranch(branch)}
+                                  >
+                                    <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
+                                  </button>
+                                </dd>
+                              </>
+                            ) : null}
+                            {session.worktreePath ? (
+                              <>
+                                <dt>Worktree</dt>
+                                <dd className="break-all">{session.worktreePath}</dd>
+                              </>
+                            ) : null}
+                          </dl>
+                        </>
+                      ) : null}
+                      <h3 className={runtimeLabel}>Agent</h3>
+                    </>
+                  ) : (
+                    <summary
+                      tabIndex={0}
+                      className={`${FOCUS_RING_CLASS} cursor-pointer py-3 font-bold uppercase tracking-label text-[var(--color-text-secondary)]`}
                     >
-                      <dt className="text-[var(--color-text-tertiary)]">{label}</dt>
-                      <dd className="min-w-0">{value}</dd>
-                    </div>
-                  ))}
-                </dl>
+                      <span className="mr-1.5 inline-flex align-middle">
+                        <IconInfo />
+                      </span>
+                      Runtime &amp; Access
+                    </summary>
+                  )}
+                  <dl
+                    className={cn(
+                      "text-[var(--color-text-secondary)]",
+                      phone ? "space-y-1.5 text-meta" : "space-y-2",
+                    )}
+                  >
+                    {(
+                      [
+                        ...(phone ? [["Agent", session.agent]] : []),
+                        [
+                          "Project",
+                          <span className={HARD_WRAP_TEXT_CLASS}>{session.projectName}</span>,
+                        ],
+                        ["Created", formatAbsoluteTime(session.createdAt)],
+                        ["Last activity", formatRelativeTime(session.lastActivityAt)],
+                        [
+                          phone ? "Worktree mode" : "Worktree",
+                          session.worktree ? "isolated" : "shared",
+                        ],
+                        ["Agent runtime", session.runtimeAlive ? "alive" : "offline"],
+                        ...(session.model ? [["Model", session.model]] : []),
+                        ...(!phone && branch
+                          ? [
+                              [
+                                "Branch",
+                                <button
+                                  className={`${FOCUS_RING_CLASS} block max-w-full text-right hover:text-[var(--color-text-primary)]`}
+                                  onClick={() => copyBranch(branch)}
+                                  type="button"
+                                >
+                                  <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
+                                </button>,
+                              ],
+                            ]
+                          : []),
+                        ["Workspace", session.workspaceExists ? "present" : "missing"],
+                        ...(session.tokenUsageView ||
+                        session.preflightTokenUsageView ||
+                        session.tokenBudgetView
+                          ? [["Tokens", <TokenCount session={session} sidebar />]]
+                          : []),
+                        ...(wakeSummary && wakeCountdown
+                          ? [
+                              ["Wake", wakeSummary.label],
+                              ["Next wake", wakeCountdown],
+                            ]
+                          : []),
+                        ...(wakeSummary?.intervalMs
+                          ? [["Wake interval", formatIntervalDuration(wakeSummary.intervalMs)]]
+                          : []),
+                        ...(wakeSummary?.dailyAt
+                          ? [["Wake daily at", wakeSummary.dailyAt.join(", ")]]
+                          : []),
+                      ] as Array<[string, ReactNode]>
+                    ).map(([label, value]) => (
+                      <div
+                        key={label}
+                        className={
+                          phone
+                            ? "grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-2.5 [overflow-wrap:anywhere]"
+                            : `flex items-center justify-between gap-4 border-b border-[var(--color-border-subtle)] py-1.5${label === "Project" || label === "Branch" ? " min-[75rem]:hidden" : ""}`
+                        }
+                      >
+                        <dt className="text-[var(--color-text-tertiary)]">{label}</dt>
+                        <dd className="min-w-0">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
 
-                <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
-                  <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                    Worktree path
-                  </div>
-                  <div className="mt-1 font-mono text-[var(--color-text-secondary)]">
-                    <span className="break-all">{session.worktreePath}</span>
-                  </div>
-                </div>
+                  {!phone && session.worktreePath ? (
+                    <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
+                      <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+                        Worktree path
+                      </div>
+                      <div className="mt-1 font-mono text-[var(--color-text-secondary)]">
+                        <span className="break-all">{session.worktreePath}</span>
+                      </div>
+                    </div>
+                  ) : null}
 
-                {wakeSummary?.stopCondition ? (
-                  <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
-                    <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                      Wake stop condition
+                  {wakeSummary?.stopCondition ? (
+                    <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
+                      <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+                        Wake stop condition
+                      </div>
+                      <div className="mt-1 text-[var(--color-text-secondary)]">
+                        {wakeSummary.stopCondition}
+                      </div>
                     </div>
-                    <div className="mt-1 text-[var(--color-text-secondary)]">
-                      {wakeSummary.stopCondition}
-                    </div>
-                  </div>
-                ) : null}
+                  ) : null}
 
-                {workspaceAccessItems.length > 0 ? (
-                  <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
-                    <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
-                      Workspace Access
-                    </div>
-                    <div className="mt-2 space-y-2">
-                      {workspaceAccessItems.map((item) => (
-                        <div
-                          key={`${item.kind}:${item.label}:${item.value}`}
-                          className="border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)] px-2.5 py-2"
-                        >
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="truncate text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]">
-                                {item.label}
+                  {workspaceAccessItems.length > 0 ? (
+                    <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
+                      <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
+                        Workspace Access
+                      </div>
+                      <div
+                        className={cn(
+                          "mt-2 space-y-2",
+                          phone &&
+                            "[&_a]:inline-flex [&_a]:min-h-11 [&_a]:items-center [&_button]:size-11",
+                        )}
+                      >
+                        {workspaceAccessItems.map((item) => (
+                          <div
+                            key={`${item.kind}:${item.label}:${item.value}`}
+                            className="border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)] px-2.5 py-2"
+                          >
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="truncate text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]">
+                                  {item.label}
+                                </div>
                               </div>
+                              {item.kind === "link" ? (
+                                <a
+                                  aria-label={`Open ${item.label}`}
+                                  className="border border-[var(--color-border-strong)] px-2 py-0.5 text-label font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
+                                  href={item.value}
+                                  rel="noreferrer"
+                                  target="_blank"
+                                >
+                                  Open
+                                </a>
+                              ) : (
+                                <button
+                                  aria-label={`Copy ${item.label}`}
+                                  type="button"
+                                  className="inline-flex h-7 w-7 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:border-[var(--color-accent)] hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-accent)] active:scale-[0.97]"
+                                  onClick={() => void copyLabeledValue(item.label, item.value)}
+                                >
+                                  <CopyIcon />
+                                </button>
+                              )}
                             </div>
-                            {item.kind === "link" ? (
-                              <a
-                                aria-label={`Open ${item.label}`}
-                                className="border border-[var(--color-border-strong)] px-2 py-0.5 text-label font-bold uppercase text-[var(--color-text-primary)] transition hover:bg-[var(--color-hover-overlay)] hover:no-underline"
-                                href={item.value}
-                                rel="noreferrer"
-                                target="_blank"
-                              >
-                                Open
-                              </a>
-                            ) : (
-                              <button
-                                aria-label={`Copy ${item.label}`}
-                                type="button"
-                                className="inline-flex h-7 w-7 items-center justify-center border border-[var(--color-border-strong)] text-[var(--color-text-primary)] transition hover:border-[var(--color-accent)] hover:bg-[var(--color-hover-overlay)] hover:text-[var(--color-accent)] active:scale-[0.97]"
-                                onClick={() => void copyLabeledValue(item.label, item.value)}
-                              >
-                                <CopyIcon />
-                              </button>
-                            )}
+                            <code className="mt-2 block whitespace-pre-wrap break-all font-mono text-[var(--color-text-secondary)]">
+                              {item.value}
+                            </code>
                           </div>
-                          <code className="mt-2 block whitespace-pre-wrap break-all font-mono text-[var(--color-text-secondary)]">
-                            {item.value}
-                          </code>
-                        </div>
-                      ))}
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                ) : null}
-              </details>
+                  ) : null}
+                </RuntimeFields>
+                {phone ? services : null}
 
-              {/* Sidecars */}
-              {session.sidecars.length > 0 ? (
-                <section className="order-4 min-w-0">
-                  <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
-                    Sidecars
-                    <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
-                  </h2>
-                  <SessionSidecarRows
-                    session={session}
-                    canAttach={Boolean(canAttach)}
-                    busyAction={busyAction}
-                    pendingSidecars={pendingSidecars}
-                    onTerminal={syncTerminalFilter}
-                    onAction={handleSidecarAction}
-                  />
-                </section>
-              ) : null}
-            </div>
+                {/* Sidecars */}
+                {!phone && sidecars ? (
+                  <section className="order-4 min-w-0">
+                    <h2 className="flex items-center gap-2 py-2 text-label font-bold uppercase tracking-caps text-[var(--color-text-tertiary)]">
+                      Sidecars
+                      <div className="flex-1 border-t border-[var(--color-border-subtle)]" />
+                    </h2>
+                    {sidecars}
+                  </section>
+                ) : null}
+              </RuntimeContainer>
+            ) : null}
           </div>
+
+          {sidecarsOpen && sidecars ? (
+            <SessionSheet
+              title="Sidecars"
+              onClose={closePhoneView}
+              opener={contextOpener.current}
+              covered={covered || phoneTerminal}
+            >
+              {sidecars}
+            </SessionSheet>
+          ) : null}
 
           {/* Logs modal */}
           <div className="relative z-[100]" ref={setOverlayContainer}>
@@ -4235,7 +4442,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 session={session}
                 overlayContainer={overlayContainer}
                 onAnswered={() => void loadSession()}
-                onClose={() => setAskOpen(false)}
+                onClose={() => setAskSource(null)}
                 onSent={setAnswersSent}
               />
             ) : null}
@@ -4251,18 +4458,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       Logs {session.id}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    aria-label="Close logs"
-                    className="border border-transparent text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] focus-visible:border-[var(--color-accent)] focus-visible:outline-none"
+                  <IconCloseButton
+                    label="Close logs"
                     onClick={() => {
                       logsRequestId.current += 1;
                       setLogsRetrying(false);
                       setLogsOpen(false);
                     }}
-                  >
-                    ✕
-                  </button>
+                  />
                 </div>
                 <div className="flex-1 overflow-y-auto px-4 py-4">
                   {logsError ? (
@@ -4324,28 +4527,19 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             ) : null}
 
             {/* Terminal modal */}
-            {sidecarTerminalOpen && canAttach ? (
+            {sidecarTerminalOpen && requestedTerminalSessionId ? (
               <TerminalModal
                 onClose={() => syncTerminalFilter(null)}
                 session={session}
-                tmuxSessionOverride={
-                  requestedTerminalSessionId !== session.id
-                    ? (requestedTerminalSessionId ?? undefined)
-                    : undefined
-                }
+                tmuxSessionOverride={requestedTerminalSessionId}
                 titleSuffix={
-                  requestedTerminalSessionId !== session.id
-                    ? // A workspace-shared sidecar's pane is named after the
-                      // workspace, not this session, so stripping this
-                      // session's own prefix would leave the whole name. The
-                      // sidecar view already carries both.
-                      (session.sidecars.find((sc) => sc.tmuxSession === requestedTerminalSessionId)
-                        ?.name ?? requestedTerminalSessionId?.replace(`${session.id}--`, ""))
-                    : undefined
+                  // Workspace-shared targets use the workspace prefix.
+                  session.sidecars.find((sc) => sc.tmuxSession === requestedTerminalSessionId)
+                    ?.name ?? requestedTerminalSessionId.replace(`${session.id}--`, "")
                 }
               />
             ) : null}
-            {openPrAction ? (
+            {openPrAction && currentClose(openPrAction) ? (
               <OpenPrActionDialog
                 busy={busyAction === openPrAction.action}
                 onAction={(action) => void handleOpenPrAction(action)}
@@ -4362,7 +4556,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 verb={QUOTA_OVERRIDE_VERBS[quotaOverride.action]}
               />
             ) : null}
-            {prCheckUnavailable ? (
+            {prCheckUnavailable && currentClose(prCheckUnavailable) ? (
               <GithubRateLimitDialog
                 busy={busyAction === prCheckUnavailable.action}
                 onCancel={() => setPrCheckUnavailable(null)}
@@ -4401,18 +4595,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                         on that port.
                       </p>
                     </div>
-                    <button
-                      aria-label="Close port conflict"
-                      className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)] disabled:opacity-50"
+                    <IconCloseButton
+                      label="Close port conflict"
                       disabled={busyAction !== null}
                       onClick={() => {
                         setSidecarPortConflict(null);
                         setSelectedClearPort(null);
                       }}
-                      type="button"
-                    >
-                      ✕
-                    </button>
+                    />
                   </div>
                   <div className="space-y-3">
                     <label className="block">
@@ -4527,12 +4717,10 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           <SessionLoadState failure={error} onRetry={loadSession} />
         </>
       ) : (
-        <>
-          <SessionHeaderSkeleton projectId={projectId} />
-          <CenteredLoader className="flex-1" label="Loading session" />
-        </>
+        <SessionLoading projectId={projectId} />
       )}
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </main>
   );
+  return <ShortcutHints phone={phone}>{page}</ShortcutHints>;
 }

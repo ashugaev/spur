@@ -9,6 +9,7 @@ import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { IconCloseButton } from "@/components/IconCloseButton";
 import { InputHistoryButton } from "@/components/InputHistory";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
 import { DANGER_BUTTON_CLASS, INPUT_CLASS } from "@/design/classes";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
@@ -98,6 +99,7 @@ export type SpawnModalMode =
     }
   | {
       kind: "desk";
+      phone?: boolean;
       model: ModelFieldControl;
       branch: FieldControl<string>;
       planMode: ToggleControl;
@@ -337,11 +339,11 @@ function ModeFields({
           <ModelReasoningField
             submitting={submitting}
             agent={agent}
-            ariaLabel="Desk spawn model"
+            ariaLabel={mode.phone ? "Agent model" : "Desk spawn model"}
             carry={mode.model.carry}
             onChange={mode.model.onChange}
             onValidityChange={mode.model.onResolvedChange}
-            reasoningLabel="Desk spawn reasoning"
+            reasoningLabel={mode.phone ? "Agent reasoning" : "Desk spawn reasoning"}
             reasoningIntent={mode.model.reasoningIntent}
             onReasoningChange={mode.model.onReasoningChange}
             projectReasoningEffort={mode.model.spawnDefaults.reasoningEffort}
@@ -402,8 +404,10 @@ export function SpawnModal({
   slashEndpoint,
   history,
 }: SpawnModalProps) {
+  const showShortcutHints = useShowShortcutHints();
   const noteSlot = mode.kind === "respawn" ? mode.noteSlot : undefined;
   const artifactSlot = mode.kind === "respawn" ? mode.artifactSlot : undefined;
+  const phone = mode.kind === "desk" && mode.phone;
 
   return (
     <div
@@ -416,7 +420,7 @@ export function SpawnModal({
       }}
     >
       <div
-        className="flex h-[100dvh] max-h-[100dvh] w-screen flex-col overflow-hidden bg-[var(--color-bg-base)] pb-[max(1rem,var(--safe-bottom))] pl-[max(1rem,var(--safe-left))] pr-[max(1rem,var(--safe-right))] pt-[max(1rem,var(--safe-top))] shadow-modal sm:h-[calc(100dvh-2rem)] sm:max-h-[44rem] sm:w-full sm:max-w-lg sm:border sm:border-[var(--color-border-default)] sm:p-5"
+        className={`flex h-[100dvh] max-h-[100dvh] w-screen flex-col overflow-hidden bg-[var(--color-bg-base)] pb-[max(1rem,var(--safe-bottom))] pl-[max(1rem,var(--safe-left))] pr-[max(1rem,var(--safe-right))] pt-[max(1rem,var(--safe-top))] shadow-modal ${phone ? "" : "sm:h-[calc(100dvh-2rem)] sm:max-h-[44rem] sm:w-full sm:max-w-lg sm:border sm:border-[var(--color-border-default)] sm:p-5"}`}
         onKeyDown={(event) => {
           if (isVoiceToggleHotkey(event)) {
             event.preventDefault();
@@ -463,7 +467,7 @@ export function SpawnModal({
             onChange={onPromptChange}
             onClear={onPromptClear}
             onRemoveAttachment={onRemoveAttachment}
-            placeholder={voicePlaceholder(promptPlaceholder, voice)}
+            placeholder={voicePlaceholder(promptPlaceholder, voice, showShortcutHints)}
             textareaRef={promptRef}
             value={prompt}
             voice={voice}
@@ -540,12 +544,14 @@ export function SpawnModal({
             >
               <BusyContent busy={submitting}>
                 <span>{submitLabel}</span>
-                <span
-                  aria-hidden="true"
-                  className="whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal"
-                >
-                  {PRIMARY_SUBMIT_HINT}
-                </span>
+                {showShortcutHints ? (
+                  <span
+                    aria-hidden="true"
+                    className="whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal"
+                  >
+                    {PRIMARY_SUBMIT_HINT}
+                  </span>
+                ) : null}
               </BusyContent>
             </button>
           </div>

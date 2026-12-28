@@ -139,6 +139,10 @@ describe("Dashboard project create/delete", () => {
 
     openProjectMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "+ New project" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close new project" }));
+    expect(screen.queryByLabelText("Display name")).not.toBeInTheDocument();
+    openProjectMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "+ New project" }));
     fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Demo" } });
     fireEvent.change(screen.getByLabelText("Session prefix"), { target: { value: "demo" } });
     fireEvent.change(screen.getByLabelText("Project path"), { target: { value: "/tmp/demo" } });
@@ -406,6 +410,10 @@ describe("Dashboard project create/delete", () => {
     });
 
     openProjectMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit Stub" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close project settings" }));
+    expect(screen.queryByRole("dialog", { name: "Project settings" })).not.toBeInTheDocument();
+    openProjectMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "Edit Stub" }));
     expect(screen.getByRole("dialog", { name: "Project settings" })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Edit project display name"), {
@@ -535,7 +543,7 @@ describe("Dashboard project create/delete", () => {
     });
 
     openProjectMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Edit Stub" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit Stub" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
 
     expect(deleteInit).toBeUndefined();

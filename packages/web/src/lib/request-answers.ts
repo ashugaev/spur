@@ -200,3 +200,12 @@ export class RequestAnswers {
 }
 
 export const requestAnswers = new RequestAnswers();
+
+export function canOpenRequest(session: DashboardSession): boolean {
+  return (
+    session.state === "needs_input" &&
+    Boolean(session.request || session.requestNeedsDetail) &&
+    !requestAnswers.consumed(session) &&
+    !requestAnswers.unsettled(session)
+  );
+}

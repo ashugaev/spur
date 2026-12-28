@@ -3905,44 +3905,33 @@ describe("Dashboard", () => {
   });
 
   it("flags unconfigured projects with an UNCONFIGURED badge and skips them in filter", async () => {
+    const fixture = {
+      projects: [
+        { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
+        { id: "stub", name: "Stub", configured: false, prefix: "stub", path: "/tmp/stub" },
+      ],
+      lifecycleInstanceId: "test-instance",
+      sessions: [],
+    };
     vi.spyOn(global, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "/api/runtime/resources")
         return new Response(JSON.stringify({ available: false }));
       if (url === "/api/runtime/voice")
         return new Response(JSON.stringify({ available: false, modelPath: "", language: "" }));
-      if (url === "/api/sessions") {
-        return new Response(
-          JSON.stringify({
-            projects: [
-              { id: "api", name: "API", configured: true, prefix: "api", path: "/repo/api" },
-              {
-                id: "stub",
-                name: "Stub",
-                configured: false,
-                prefix: "stub",
-                path: "/tmp/stub",
-              },
-            ],
-            lifecycleInstanceId: "test-instance",
-            sessions: [],
-          }),
-          { status: 200 },
-        );
-      }
+      const dashboardResponse = dashboardReadResponse(url, fixture);
+      if (dashboardResponse) return dashboardResponse;
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
     render(<Dashboard />);
-
-    await waitFor(() => {
-      expect(projectFilterButton()).toBeInTheDocument();
-    });
-
     openProjectMenu();
-    expect(screen.queryByRole("button", { name: "Stub" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /configure/i })).toBeNull();
-    expect(screen.getByText(/unconfigured/i)).toBeInTheDocument();
+    const menu = within(screen.getByRole("menu"));
+    expect(await menu.findByText(/^unconfigured$/i)).toBeVisible();
+    expect(menu.getByRole("menuitemradio", { name: "API" })).toBeVisible();
+    expect(menu.queryByRole("menuitemradio", { name: /Stub/ })).toBeNull();
+    expect(menu.getByRole("menuitem", { name: "Edit Stub" })).toBeVisible();
+    expect(menu.queryByRole("menuitem", { name: /configure/i })).toBeNull();
   });
 
   describe("spawn session mode picker", () => {

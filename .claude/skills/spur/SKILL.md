@@ -22,6 +22,7 @@ INTERFACES
   Session variables: `env | grep '^SPUR_'`.
   Agent launch identity contract: `docs/commands.md#session-tools-and-environment`.
   Session branch rename and repair: docs/commands.md#session-tools-and-environment; docs/daemon-api.md#session-routes.
+  New session branch upstreams: docs/commands.md#spawn.
   Manual-wake response fields: `docs/daemon-api.md`.
   Cold composer admission, readiness, and queue removal safeguards: `docs/daemon-api.md#session-routes`.
   Task outcomes, input blocking, completion, final-answer delivery: `docs/commands.md#todo-snapshot`; acceptance: `docs/daemon-api.md`.

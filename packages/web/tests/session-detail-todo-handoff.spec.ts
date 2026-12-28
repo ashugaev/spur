@@ -87,7 +87,16 @@ async function mockTodoPage(page: Page, sessionId: string, held = false) {
 }
 
 function row(page: Page, title: string) {
-  return page.getByRole("button", { name: new RegExp(title) });
+  return page
+    .getByRole("region", { name: "ToDo" })
+    .getByRole("button", { name: new RegExp(title) });
+}
+
+async function openPhoneTask(page: Page) {
+  await page.getByRole("button", { name: /^Task, 2 of 4 resolved/ }).click();
+  const task = page.getByRole("dialog", { name: "Task", exact: true });
+  await expect(task.getByRole("list", { name: "Spur ToDo items" })).toBeVisible();
+  return task;
 }
 
 test.describe("Spur ToDo handoff provenance", () => {
@@ -102,6 +111,7 @@ test.describe("Spur ToDo handoff provenance", () => {
         await page.evaluate((value) => {
           document.documentElement.setAttribute("data-theme", value);
         }, theme);
+        if (width === 390) await openPhoneTask(page);
 
         const item = row(page, "Inherited open item");
         await item.click();
@@ -170,13 +180,16 @@ test.describe("Spur ToDo handoff provenance", () => {
     await expect(page.getByRole("img", { name: "handed off" })).toHaveCount(1);
   });
 
-  test("keeps the inherited secondary line on one line at 390px", async ({ page }) => {
+  test("wraps inherited provenance on expansion inside the 390px task pane", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await mockTodoPage(page, "todo-handoff-phone");
     await page.goto("/sessions/todo-handoff-phone");
-    await page.getByText("All tasks & history", { exact: true }).click();
-
-    const line = row(page, "Inherited item with a transition").getByText(/^From api-1 · /);
+    const task = await openPhoneTask(page);
+    const button = row(page, "Inherited item with a transition");
+    const line = button.getByText(`From api-1 · ${longReason}`, { exact: true });
+    await expect(button).toHaveAttribute("aria-expanded", "false");
+    await expect(line).toHaveCount(0);
+    await button.click();
     await expect(line).toBeVisible();
     const metrics = await line.evaluate((element) => {
       const style = getComputedStyle(element);
@@ -186,14 +199,20 @@ test.describe("Spur ToDo handoff provenance", () => {
         overflowsX: element.scrollWidth > element.clientWidth,
       };
     });
-    expect(metrics.height).toBeLessThanOrEqual(metrics.lineHeight * 1.5);
-    expect(metrics.overflowsX).toBe(true);
-    const button = row(page, "Inherited item with a transition");
+    expect(metrics.height).toBeGreaterThan(metrics.lineHeight * 1.5);
+    expect(metrics.overflowsX).toBe(false);
     const buttonOverflow = await button.evaluate((element) => ({
       scrollWidth: element.scrollWidth,
       clientWidth: element.clientWidth,
     }));
     expect(buttonOverflow.scrollWidth).toBe(buttonOverflow.clientWidth);
+    await task.getByRole("button", { name: /1 handed off.*1 cancelled/ }).click();
+    await expect(row(page, "Handed-off source item").getByRole("img")).toHaveAccessibleName(
+      "handed off",
+    );
+    await expect(row(page, "Rolled-back inherited copy").getByRole("img")).toHaveAccessibleName(
+      "cancelled",
+    );
   });
 
   test("keeps held reasons and required action exposed on phone while history is folded", async ({
@@ -202,11 +221,16 @@ test.describe("Spur ToDo handoff provenance", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await mockTodoPage(page, "todo-held-phone", true);
     await page.goto("/sessions/todo-held-phone");
-    await expect(page.getByText(longReason, { exact: true })).toBeVisible();
+    const task = await openPhoneTask(page);
+    await expect(task.getByText(longReason, { exact: true })).toBeVisible();
     await expect(
-      page.getByText("From api-1 · Human action: Confirm the command name"),
+      task.getByText("From api-1 · Human action: Confirm the command name"),
     ).toBeVisible();
-    await expect(page.getByText("All tasks & history").locator("..")).not.toHaveAttribute("open");
+    await expect(task.getByRole("button", { name: /1 handed off.*1 cancelled/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await expect(row(page, "Handed-off source item")).toHaveCount(0);
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);
