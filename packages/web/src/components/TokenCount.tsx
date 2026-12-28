@@ -26,14 +26,17 @@ export function TokenCount({
   const cardRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const card = cardRef.current;
-    if (!card) return;
+    const anchor = card?.parentElement;
+    if (!card || !anchor) return;
     const place = () => {
-      card.style.transform = "";
-      const bounds = card.getBoundingClientRect();
-      const x = Math.max(0, 8 - bounds.left);
-      const above = -card.offsetHeight - (card.parentElement?.offsetHeight ?? 0);
-      const y = Math.max(8 - bounds.top, bounds.bottom > window.innerHeight - 8 ? above : 0);
-      card.style.transform = `translate(${x}px, ${y}px)`;
+      const margin = 8;
+      const bounds = anchor.getBoundingClientRect();
+      const { width, height } = card.getBoundingClientRect();
+      const left = align === "left" ? bounds.left : bounds.right - width;
+      const maxTop = window.innerHeight - height - margin;
+      const top = bounds.bottom <= maxTop ? bounds.bottom : bounds.top - height;
+      card.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - width - margin))}px`;
+      card.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`;
     };
     place();
     window.addEventListener("resize", place);
@@ -42,7 +45,7 @@ export function TokenCount({
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [hovered, focused, session]);
+  }, [align, hovered, focused, session]);
   const main = session.tokenUsageView?.status === "available" ? session.tokenUsageView : undefined;
   const preflight = session.preflightTokenUsageView;
   const measured = preflight && "totalTokens" in preflight ? preflight : undefined;
@@ -121,7 +124,7 @@ export function TokenCount({
           id={id}
           ref={cardRef}
           role="tooltip"
-          className={`absolute top-full z-50 block max-h-[calc(100dvh-16px)] w-72 overflow-auto border border-[var(--color-border-default)] bg-[var(--color-bg-base)] text-[var(--color-text-secondary)] shadow-overlay ${align === "left" ? "left-0" : "right-0"}`}
+          className="fixed z-50 block max-h-[calc(100dvh-16px)] w-72 max-w-[calc(100dvw-16px)] overflow-auto border border-[var(--color-border-default)] bg-[var(--color-bg-base)] text-[var(--color-text-secondary)] shadow-overlay"
         >
           <span className="block bg-[var(--color-bg-elevated)] p-3">
             {reportedRows.length > 0 ? (

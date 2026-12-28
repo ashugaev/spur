@@ -6005,15 +6005,20 @@ test.describe("S5: Runtime sidebar", () => {
     const phoneRuntime = await openPhoneRuntime(page);
     await phoneRuntime.getByLabel("Tokens: at least 100").focus();
     await expect
-      .poll(async () => {
-        const bounds = await card.boundingBox();
-        return bounds
-          ? bounds.x >= 0 &&
-              bounds.y >= 0 &&
-              bounds.x + bounds.width <= 390 &&
-              bounds.y + bounds.height <= 844
-          : false;
-      })
+      .poll(() =>
+        card.evaluate((element) => {
+          const { left, top, right, bottom } = element.getBoundingClientRect();
+          return (
+            left >= 0 &&
+            top >= 0 &&
+            right <= window.innerWidth &&
+            bottom <= window.innerHeight &&
+            [left + 4, right - 4].every((x) =>
+              [top + 4, bottom - 4].every((y) => element.contains(document.elementFromPoint(x, y))),
+            )
+          );
+        }),
+      )
       .toBe(true);
     if (artifacts) {
       mkdirSync(join(artifacts, "token-count"), { recursive: true });
