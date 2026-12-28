@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionTodo as TodoView, useSessionTodo } from "@/components/SessionTodo.js";
 import type { SpurTodoProjection } from "@/lib/types.js";
 
-function SessionTodo({ sessionId }: { sessionId: string }) {
-  return <TodoView sessionId={sessionId} todo={useSessionTodo(sessionId)} />;
+function SessionTodo({ sessionId, phone }: { sessionId: string; phone?: boolean }) {
+  return <TodoView sessionId={sessionId} phone={phone} todo={useSessionTodo(sessionId)} />;
 }
 
 const projection: SpurTodoProjection = {
@@ -157,7 +157,7 @@ describe("SessionTodo", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows an explicit empty-ledger message for a whole-session empty projection", async () => {
+  it.each([true, false])("omits the entire empty ledger (phone=%s)", async (phone) => {
     const empty: SpurTodoProjection = {
       revision: "event-0",
       status: "resolved",
@@ -168,9 +168,9 @@ describe("SessionTodo", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify(empty), { status: 200 }),
     );
-    render(<SessionTodo sessionId="api-1" />);
-    expect(await screen.findByText("No ToDo items yet.")).toBeInTheDocument();
-    expect(screen.queryByRole("list", { name: "Spur ToDo items" })).not.toBeInTheDocument();
+    const { container } = render(<SessionTodo sessionId="api-1" phone={phone} />);
+    expect(screen.getByLabelText("Loading ToDo")).toBeInTheDocument();
+    await waitFor(() => expect(container).toBeEmptyDOMElement());
   });
 
   it("keeps the last good projection when polling fails", async () => {

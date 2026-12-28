@@ -175,11 +175,13 @@ function TaskSummary({
   onOpen,
   view,
   stepCount,
+  attachmentCount,
 }: {
   todo: TaskProps["todo"];
   onOpen: NonNullable<TaskProps["onOpen"]>;
   view: SessionPromptView;
   stepCount: number;
+  attachmentCount: number;
 }) {
   const { projection, resolved, error } = todo;
   const current = projection && activeTodoItems(projection)[0];
@@ -191,13 +193,17 @@ function TaskSummary({
     },
     { label: "Auto-close", text: view.selfDestructLabel && `when ${view.selfDestructLabel}` },
     { label: "Steps", text: stepCount ? `${stepCount} queued after this turn` : null },
+    { label: "Attachments", text: !view.task && attachmentCount ? String(attachmentCount) : null },
   ];
+  const hasTask = !!view.task || rows.some((row) => row.text);
+  if (!hasTask && !total && !error) return null;
   return (
     <div className="text-meta tracking-normal text-[var(--color-text-secondary)]">
       {total || error ? (
         <button
           type="button"
           className={`${FOCUS_RING_CLASS} relative flex min-h-11 w-full items-center gap-2 px-4 text-left`}
+          data-session-pane="task"
           onClick={(event) => onOpen(event.currentTarget)}
         >
           <TodoIcon />
@@ -225,37 +231,39 @@ function TaskSummary({
           <Chevron />
         </button>
       ) : null}
-      <section
-        aria-label="Task"
-        className="border-t border-[var(--color-border-default)] px-4 py-3"
-      >
-        <TaskHeading />
-        {view.task ? (
-          <button
-            type="button"
-            className={`${FOCUS_RING_CLASS} min-h-11 w-full pb-3 pt-1 text-left`}
-            onClick={(event) => onOpen(event.currentTarget)}
-          >
-            <span className={`block ${HARD_WRAP_TEXT_CLASS}`}>{view.task}</span>
-          </button>
-        ) : !total && !rows.some((row) => row.text) ? (
-          <p className="py-2">No task description yet.</p>
-        ) : null}
-        {rows.map(({ label, text }) =>
-          text ? (
+      {hasTask ? (
+        <section
+          aria-label="Task"
+          className="border-t border-[var(--color-border-default)] px-4 py-3"
+        >
+          <TaskHeading />
+          {view.task ? (
             <button
-              key={label}
               type="button"
-              className={`${FOCUS_RING_CLASS} flex min-h-11 w-full items-center gap-2 text-left`}
+              data-session-pane="task"
+              className={`${FOCUS_RING_CLASS} min-h-11 w-full pb-3 pt-1 text-left`}
               onClick={(event) => onOpen(event.currentTarget)}
             >
-              <span className="w-19 shrink-0">{label}</span>
-              <span className="min-w-0 flex-1 truncate">{text}</span>
-              <Chevron />
+              <span className={`block ${HARD_WRAP_TEXT_CLASS}`}>{view.task}</span>
             </button>
-          ) : null,
-        )}
-      </section>
+          ) : null}
+          {rows.map(({ label, text }) =>
+            text ? (
+              <button
+                key={label}
+                data-session-pane="task"
+                type="button"
+                className={`${FOCUS_RING_CLASS} flex min-h-11 w-full items-center gap-2 text-left`}
+                onClick={(event) => onOpen(event.currentTarget)}
+              >
+                <span className="w-19 shrink-0">{label}</span>
+                <span className="min-w-0 flex-1 truncate">{text}</span>
+                <Chevron />
+              </button>
+            ) : null,
+          )}
+        </section>
+      ) : null}
     </div>
   );
 }
@@ -263,13 +271,21 @@ function TaskSummary({
 export function SessionTask({ session, todo, onCopy, onOpen }: TaskProps) {
   const [showRaw, setShowRaw] = useState(false);
   const view = parseSessionPromptView(session);
-  const steps = session.queuedMessages.pipelineMessages ?? [];
-  if (onOpen)
-    return <TaskSummary todo={todo} onOpen={onOpen} view={view} stepCount={steps.length} />;
+  const steps = session.queuedMessages.pipelineMessages?.filter((step) => step.trim()) ?? [];
   const attachments = session.artifacts.filter((file) =>
     session.startupAttachmentIds.includes(file.id),
   );
   const hasRawPrompt = session.prompt.trim().length > 0;
+  if (onOpen)
+    return (
+      <TaskSummary
+        todo={todo}
+        onOpen={onOpen}
+        view={view}
+        stepCount={steps.length}
+        attachmentCount={attachments.length}
+      />
+    );
   return (
     <div className="space-y-4 px-4 pb-4 text-meta">
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2">

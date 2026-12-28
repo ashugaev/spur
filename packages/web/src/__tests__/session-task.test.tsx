@@ -90,15 +90,15 @@ describe("SessionTask", () => {
     fetchSpy.mockRestore();
   });
 
-  it("explains an empty phone task without inventing progress or prompt actions", () => {
+  it("omits an empty phone task while preserving standalone errors and attachments", () => {
     const empty = session({
       prompt: "",
       originalTaskPrompt: "",
-      queuedMessages: undefined,
+      queuedMessages: { messages: [], awaitingPrompt: false, pipelineMessages: [" ", ""] },
       selfDestruct: undefined,
       slots: undefined,
     });
-    render(
+    const { container, rerender } = render(
       <SessionTask
         session={empty}
         onCopy={vi.fn()}
@@ -115,8 +115,39 @@ describe("SessionTask", () => {
         }}
       />,
     );
-    expect(screen.getByText("No task description yet.")).toBeVisible();
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(container).toBeEmptyDOMElement();
+    const open = vi.fn();
+    rerender(
+      <SessionTask
+        session={empty}
+        onCopy={vi.fn()}
+        onOpen={open}
+        todo={{ ...todo, error: "Offline" }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /ToDo unavailable/ }));
+    expect(screen.queryByRole("heading")).toBeNull();
+    expect(open).toHaveBeenCalledOnce();
+    const attachment = {
+      id: "file",
+      name: "task.md",
+      size: 1,
+      mimeType: "text/plain",
+      kind: "text",
+      origin: "intentional",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    } as const;
+    rerender(
+      <SessionTask
+        session={{ ...empty, artifacts: [attachment], startupAttachmentIds: ["file"] }}
+        onCopy={vi.fn()}
+        onOpen={open}
+        todo={todo}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Attachments 1/ }));
+    expect(open).toHaveBeenCalledTimes(2);
   });
 
   it("copies original sections and reveals raw text only when requested", () => {

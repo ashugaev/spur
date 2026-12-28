@@ -285,6 +285,7 @@ export function SessionTodo({
 }) {
   const [allExpanded, setAllExpanded] = useState(false);
   useEffect(() => setAllExpanded(false), [sessionId]);
+  if (!error && projection?.items.length === 0) return null;
 
   const currentItem = projection?.items.find((item) => item.status === "open");
   const visibleItems = phone
@@ -293,7 +294,10 @@ export function SessionTodo({
         (item) => item.status === "held" || (!allExpanded && item === currentItem),
       ) ?? []);
   return (
-    <section aria-labelledby="session-todo-heading">
+    <section
+      aria-labelledby="session-todo-heading"
+      className={phone ? undefined : "order-1 min-w-0"}
+    >
       <h2
         id="session-todo-heading"
         className={
@@ -318,11 +322,6 @@ export function SessionTodo({
         >
           ToDo unavailable: {error}
         </div>
-      ) : null}
-      {projection && projection.items.length === 0 ? (
-        <p className="border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3 py-2 text-[var(--color-text-tertiary)]">
-          No ToDo items yet.
-        </p>
       ) : null}
       {projection && projection.items.length > 0 && phone ? (
         <PhoneTodo key={sessionId} projection={projection} resolved={resolved} />
