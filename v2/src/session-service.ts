@@ -10471,6 +10471,26 @@ export class SessionService {
           carryPrevious(view.id);
           return;
         }
+        // A persisted request can change without a status epoch change
+        // while the observation waits for effects or PR discovery.
+        const request = view.request;
+        if (request?.kind === "question" || request?.kind === "consent") {
+          const current = readSession(this.config.dataDir, view.id);
+          if (!current || isTerminalSessionStatus(current.status)) return;
+          const consent = this.currentInterfaceConsent(current);
+          const pendingConsent = this.isPendingInterfaceConsent(consent);
+          const question = taskStatusView(current).request;
+          const matches =
+            request.kind === "consent"
+              ? pendingConsent && consent.challenge === request.id
+              : !pendingConsent &&
+                question?.id === request.id &&
+                question.answers.length === request.current;
+          if (!matches) {
+            carryPrevious(view.id);
+            return;
+          }
+        }
         const prevRunState = this.lastObservedRunStates.get(view.id);
         nextRunStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {

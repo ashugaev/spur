@@ -28097,6 +28097,93 @@ describe("SessionService", () => {
   });
 
   describe("attention-monitor overrun logging", () => {
+    it.each(["clear", "replace"] as const)(
+      "skips a queued attention request after a %s without a status change",
+      async (change) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const status = {
+          state: "needs_input" as const,
+          revision: 1,
+          agentLaunchId: "launch-a",
+          updatedAt: new Date().toISOString(),
+          request: {
+            id: "old-request",
+            askedAt: new Date().toISOString(),
+            questions: [{ question: "Which target?", options: [], images: [] }],
+            answers: [],
+          },
+        };
+        const target = runningSession({
+          id: "target",
+          worktree: false,
+          agentLaunchId: "launch-a",
+          taskStatusRevision: 1,
+          taskStatus: status,
+        });
+        const sessions = createSessionStore(runningSession({ id: "blocker" }), target);
+        let release!: () => void;
+        const blocked = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const monitor = internals as unknown as {
+          checkPrForSession(record: SessionRecord): Promise<void>;
+          enrichFullView(
+            record: SessionRecord,
+            ...args: unknown[]
+          ): Promise<{ view: { request?: { id: string } } }>;
+        };
+        let effectStarted = false;
+        vi.spyOn(monitor, "checkPrForSession").mockImplementation(async (record) => {
+          if (record.id === "blocker") {
+            effectStarted = true;
+            await blocked;
+          }
+        });
+        const enrich = monitor.enrichFullView.bind(monitor);
+        let observedRequest: string | undefined;
+        vi.spyOn(monitor, "enrichFullView").mockImplementation(async (record, ...args) => {
+          if (record.id === target.id) {
+            await vi.waitFor(() => expect(effectStarted).toBe(true));
+          }
+          const observation = await enrich(record, ...args);
+          if (record.id === target.id) observedRequest = observation.view.request?.id;
+          return observation;
+        });
+        sendDesktopNotificationMock.mockClear();
+        const sweep = internals.runAttentionMonitor(false);
+        try {
+          await vi.waitFor(() => expect(observedRequest).toBe("old-request"));
+          const { taskStatus: _oldStatus, ...current } = sessions.get(target.id)!;
+          sessions.set(target.id, {
+            ...current,
+            taskStatusRevision: 2,
+            ...(change === "replace"
+              ? {
+                  taskStatus: {
+                    ...status,
+                    revision: 2,
+                    request: { ...status.request, id: "new-request" },
+                  },
+                }
+              : {}),
+          });
+          release();
+          await sweep;
+          expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+          expect(internals.attentionStates.has(target.id)).toBe(false);
+          await internals.runAttentionMonitor(false);
+          expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(change === "replace" ? 1 : 0);
+          expect(internals.attentionStates.get(target.id)).toBe(
+            change === "replace" ? "needs_input:new-request" : undefined,
+          );
+        } finally {
+          release();
+          await sweep;
+          service.dispose();
+        }
+      },
+    );
+
     it("checks the healthy tail across ticks while the first sessions are stalled", async () => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       try {
