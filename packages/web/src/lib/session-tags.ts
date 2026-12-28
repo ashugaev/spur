@@ -22,10 +22,12 @@ type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[]
 type TagEdit = {
   caller: string;
   deskKey: string;
+  change: TagChange;
   tags: string[];
   confirmed: string[];
   read: number;
   phase: "sending" | "unknown" | "settled";
+  observedWrite?: true;
   verifying?: true;
 };
 
@@ -41,6 +43,13 @@ function snapshotKey(row: SpurSessionView): string {
 
 function sameTags(first: string[], second: string[]): boolean {
   return first.length === second.length && first.every((tag, index) => tag === second[index]);
+}
+
+function reflectsChange(tags: string[], { add, remove }: TagChange): boolean {
+  return (
+    !add?.some((tag) => !remove?.includes(tag) && !tags.includes(tag)) &&
+    !remove?.some((tag) => tags.includes(tag))
+  );
 }
 
 function readReceipt(value: unknown): Receipt | undefined {
@@ -151,9 +160,7 @@ export class SessionTags {
         void this.verify(instanceId, key, edit, row.id);
         continue;
       }
-      edit.read = read;
-      edit.confirmed = tags;
-      if (edit.phase !== "sending") this.reconcile(edit, tags);
+      this.observeTags(edit, tags, read);
     }
   }
 
@@ -201,6 +208,16 @@ export class SessionTags {
     }
   }
 
+  private observeTags(edit: TagEdit, tags: string[], read: number) {
+    edit.read = read;
+    edit.confirmed = tags;
+    if (edit.phase === "settled") return this.reconcile(edit, tags);
+    // A GET can complete on either side of a write whose POST reply is still missing.
+    if (reflectsChange(tags, edit.change)) edit.observedWrite = true;
+    if (edit.phase === "sending" || !edit.observedWrite) return;
+    this.reconcile(edit, tags);
+  }
+
   async apply(row: SessionTagTarget, change: TagChange) {
     const instanceId = row.lifecycle?.instanceId;
     if (!instanceId || instanceId !== this.instanceId || this.isPending(row)) return;
@@ -213,6 +230,7 @@ export class SessionTags {
     const edit: TagEdit = {
       caller: row.id,
       deskKey: row.deskKey,
+      change,
       tags,
       confirmed,
       read: this.reads,
@@ -241,8 +259,8 @@ export class SessionTags {
           receipt.deskKey === row.deskKey
         ) {
           edit.read = this.reads;
-          edit.confirmed = receipt.tags;
-          this.reconcile(edit, receipt.tags);
+          if (!edit.observedWrite) edit.confirmed = receipt.tags;
+          this.reconcile(edit, edit.confirmed);
           return;
         }
       } else {
@@ -261,6 +279,11 @@ export class SessionTags {
       if (ownsEdit() && edit.phase === "settled") this.invalidate();
     }
     if (!ownsEdit()) return;
+    if (edit.observedWrite) {
+      this.reconcile(edit, edit.confirmed);
+      this.invalidate();
+      return;
+    }
     edit.phase = "unknown";
     edit.read = this.reads;
     this.reportError(
@@ -291,9 +314,7 @@ export class SessionTags {
         read <= edit.read
       )
         return;
-      edit.read = read;
-      edit.confirmed = receipt.tags;
-      if (edit.phase !== "sending") this.reconcile(edit, receipt.tags);
+      this.observeTags(edit, receipt.tags, read);
     } catch {
       // A later poll can reconcile; no POST is replayed.
     } finally {

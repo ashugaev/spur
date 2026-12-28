@@ -128,6 +128,49 @@ describe("shared session tags", () => {
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug"]);
   });
 
+  it("holds an inverse edit until the unconfirmed write is visible in an authoritative read", async () => {
+    const controller = sessionTags(new QueryClient());
+    const source = view("desk-first", ["retired"]);
+    controller.observe("first", [source], controller.beginRead());
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ error: "Connection closed" }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json(source));
+
+    await controller.apply(toDashboardSession(source), { add: ["bug"], remove: ["retired"] });
+    expect(controller.isPending(toDashboardSession(source))).toBe(true);
+    await controller.apply(toDashboardSession(source), { remove: ["bug"] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    const partial = view(source.id, ["bug", "retired"]);
+    controller.observe("first", [partial], controller.beginRead(), true);
+    expect(controller.isPending(toDashboardSession(source))).toBe(true);
+    expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug"]);
+
+    const visible = view(source.id, ["external", "bug"]);
+    controller.observe("first", [visible], controller.beginRead(), true);
+    expect(controller.isPending(toDashboardSession(source))).toBe(false);
+    expect(controller.project(toDashboardSession(source)).tags).toEqual(["external", "bug"]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a newer observed tag set when the successful receipt arrives late", async () => {
+    const controller = sessionTags(new QueryClient());
+    const source = view("desk-first");
+    controller.observe("first", [source], controller.beginRead());
+    const post = Promise.withResolvers<Response>();
+    vi.spyOn(globalThis, "fetch").mockReturnValueOnce(post.promise);
+    const editing = controller.apply(toDashboardSession(source), { add: ["bug"] });
+
+    const observed = view("desk-sibling", ["bug", "external"]);
+    controller.observe("first", [observed], controller.beginRead(), true);
+    post.resolve(Response.json(view(source.id, ["bug"])));
+    await editing;
+
+    expect(controller.isPending(toDashboardSession(source))).toBe(false);
+    expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug", "external"]);
+  });
+
   it("ignores an old receipt after restart even when the new session has the same ID", async () => {
     const controller = sessionTags(new QueryClient());
     const old = view("desk-first");

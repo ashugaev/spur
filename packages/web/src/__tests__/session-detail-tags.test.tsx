@@ -210,8 +210,8 @@ describe("SessionDetail tag flow", () => {
     expect(await screen.findByText("bug")).toBeInTheDocument();
   });
 
-  it("shows an error toast and leaves chips unchanged when the POST fails", async () => {
-    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+  it.each([409, 502])("handles a %i tag response safely", async (status) => {
+    const fetchMock = vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : (input as Request).url;
       if (url === "/api/sessions/api-a1") {
         return new Response(JSON.stringify(sessionFixture([])), { status: 200 });
@@ -224,8 +224,8 @@ describe("SessionDetail tag flow", () => {
       if (url === "/api/tags")
         return new Response(JSON.stringify({ tags: tagCatalog }), { status: 200 });
       if (url === "/api/sessions/api-a1/tags" && init?.method === "POST") {
-        return new Response(JSON.stringify({ error: "Tag update rejected" }), {
-          status: 500,
+        return new Response(JSON.stringify({ error: "Tag update failed" }), {
+          status,
           headers: { "content-type": "application/json" },
         });
       }
@@ -237,9 +237,18 @@ describe("SessionDetail tag flow", () => {
     fireEvent.click(await screen.findByLabelText("Manage tags"));
     fireEvent.click(await screen.findByText("A defect to fix"));
 
-    expect(await screen.findByText(/Tag update rejected.*Refresh/)).toBeInTheDocument();
-    // No chip was added: the popover closed and the session still carries no tags,
-    // so "bug" appears nowhere (neither as a chip nor as an open add option).
-    await waitFor(() => expect(screen.queryByText("bug")).not.toBeInTheDocument());
+    if (status === 409) {
+      expect(await screen.findByText(/Tag update failed.*try again/)).toBeInTheDocument();
+      expect(screen.queryByText("bug")).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Manage tags")).toBeEnabled();
+    } else {
+      expect(await screen.findByText(/Tag update failed.*Refresh/)).toBeInTheDocument();
+      await waitFor(() => {
+        const detailReads = fetchMock.mock.calls.filter(([url]) => url === "/api/sessions/api-a1");
+        expect(detailReads.length).toBeGreaterThanOrEqual(3);
+      });
+      expect(screen.getByText("bug")).toBeInTheDocument();
+      expect(screen.getByLabelText("Manage tags")).toBeDisabled();
+    }
   });
 });
