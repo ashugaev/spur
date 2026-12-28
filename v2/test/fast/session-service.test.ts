@@ -28108,9 +28108,19 @@ describe("SessionService", () => {
       "identical status",
       "clearing a published edge",
       "redeclare during PR lookup",
+      "clearing during a native Claude prompt",
+      "clearing during a native Codex prompt",
+      "ToDo clear and redeclare",
+      "repeating pending consent",
     ] as const;
     it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const nativeClaude = change === "clearing during a native Claude prompt";
+      const nativeCodex = change === "clearing during a native Codex prompt";
+      const native = nativeClaude || nativeCodex;
+      const todo = change === "ToDo clear and redeclare";
+      const consent = change === "repeating pending consent";
+      const published = native || todo || change === "clearing a published edge";
       const launch = "original-launch";
       const asked = {
         state: "needs_input" as const,
@@ -28120,6 +28130,7 @@ describe("SessionService", () => {
       };
       const anchor = runningSession({
         id: "anchor",
+        ...(nativeCodex ? { agent: "codex" } : {}),
         worktree: false,
         agentLaunchId: launch,
         taskStatusRevision: 1,
@@ -28129,6 +28140,51 @@ describe("SessionService", () => {
         anchor,
         runningSession({ id: "sibling", workspaceId: anchor.id, worktree: false }),
       );
+      if (nativeClaude) mockClaudeJsonlState("needs_input");
+      if (nativeCodex) {
+        captureTmuxPaneMock.mockResolvedValue(
+          [
+            "  Field 1/1",
+            '  Allow the playwright MCP server to run tool "browser_navigate"?',
+            "  › 1. Allow                   Run the tool and continue.",
+            "    2. Allow for this session  Run the tool and remember this choice for this session.",
+            "    3. Always allow            Run the tool and remember this choice for future tool calls.",
+            "    4. Cancel                  Cancel this tool call",
+            "  enter to submit | esc to cancel",
+          ].join("\n"),
+        );
+      }
+      if (todo) await useRealTodoLedger();
+      const consentRequest = {
+        state: "needs_input" as const,
+        revision: 1,
+        agentLaunchId: launch,
+        questions: [{ question: "Allow the fixture flag?", options: [], images: [] }],
+        interfaceManifest: {
+          version: 1,
+          repository: "owner/repo",
+          baseBranch: "main",
+          surfaces: [
+            {
+              kind: "CLI",
+              id: "run",
+              before: ["No flags"],
+              after: ["Accept flag"],
+              constraints: [],
+            },
+          ],
+        },
+      };
+      if (consent) {
+        vi.stubEnv("SPUR_REVIEW_APP_CONFIG", undefined);
+        consentPolicyMock.mockResolvedValue({ repositories: ["owner/repo"] });
+        consentRepositoryMock.mockResolvedValue("owner/repo");
+        readCurrentBranchMock.mockResolvedValue(anchor.branch);
+        writeInterfaceConsentMock.mockImplementation((_dataDir: string, value: unknown) => {
+          readInterfaceConsentMock.mockReturnValue(value);
+        });
+        await service.writeTaskStatus(anchor.id, consentRequest);
+      }
       const fixture = internals as unknown as {
         attentionRuntimeAllowances: Map<
           string,
@@ -28145,12 +28201,17 @@ describe("SessionService", () => {
         checkPrForSession(record: SessionRecord, state: SessionState): Promise<void>;
       };
       sendDesktopNotificationMock.mockClear();
-      if (change === "clearing a published edge") {
+      const anchorAlerts = () =>
+        sendDesktopNotificationMock.mock.calls.filter(
+          ([notice]) => notice.title === "Spur needs input [anchor]",
+        );
+      if (published) {
         await internals.runAttentionMonitor(false);
-        expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:");
+        expect(internals.attentionStates.has(anchor.id)).toBe(true);
+        if (native) expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:");
       }
       fixture.attentionRuntimeAllowances.set(`${anchor.id}\0false`, {
-        session: anchor,
+        session: sessions.get(anchor.id)!,
         deadlineMs: 2_000,
         statusEpoch: undefined,
         lifecycleRevision: internals.lifecycle.snapshot(anchor.id).revision,
@@ -28184,7 +28245,7 @@ describe("SessionService", () => {
       const sweep = internals.runAttentionMonitor(false);
       try {
         await vi.waitFor(() => expect(waiting).toBe(true));
-        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(duringPrLookup ? 0 : 1);
+        expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
         if (change === "replaced launch") {
           sessions.set(anchor.id, {
             ...anchor,
@@ -28192,11 +28253,25 @@ describe("SessionService", () => {
             taskStatusRevision: 2,
             taskStatus: { ...asked, agentLaunchId: "replacement-launch", revision: 2 },
           });
+        } else if (consent) {
+          await service.writeTaskStatus(anchor.id, consentRequest);
+        } else if (native) {
+          await service.writeTaskStatus(anchor.id, {
+            state: "clear",
+            agentLaunchId: launch,
+            revision: 1,
+          });
         } else {
           vi.setSystemTime(new Date(asked.updatedAt));
           try {
             const owner = { agentLaunchId: launch, revision: 1 };
-            if (change !== "identical status") {
+            if (todo) {
+              await service.mutateTodo(
+                anchor.id,
+                { action: "add", text: "New work", reason: "Replace the declaration" },
+                { kind: "agent", agent: "claude", sessionId: anchor.id },
+              );
+            } else if (change !== "identical status") {
               await service.writeTaskStatus(anchor.id, { ...owner, state: "clear" });
             }
             await service.writeTaskStatus(anchor.id, { ...owner, state: "needs_input" });
@@ -28208,17 +28283,14 @@ describe("SessionService", () => {
         release();
         await sweep;
         await drainAttentionRetries(internals);
-        expect(internals.attentionStates.has(anchor.id)).toBe(change === "identical status");
-        expect(internals.lastObservedRunStates.has(anchor.id)).toBe(
-          change === "identical status" || change === "clearing a published edge",
-        );
-        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(duringPrLookup ? 0 : 1);
+        const keepsEdge = native || consent || change === "identical status";
+        expect(internals.attentionStates.has(anchor.id)).toBe(keepsEdge);
+        expect(internals.lastObservedRunStates.has(anchor.id)).toBe(keepsEdge || published);
+        expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
         await internals.runAttentionMonitor(false);
         await internals.runAttentionMonitor(false);
-        const alerts = duringPrLookup || change === "identical status" ? 1 : 2;
-        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual(
-          Array.from({ length: alerts }, () => "Spur needs input [anchor]"),
-        );
+        const alerts = duringPrLookup || keepsEdge ? 1 : 2;
+        expect(anchorAlerts()).toHaveLength(alerts);
       } finally {
         release();
         await sweep;
@@ -28921,7 +28993,7 @@ describe("SessionService", () => {
         const sweep = internals.runAttentionMonitor(false);
         try {
           await vi.waitFor(() =>
-            expect(internals.attentionStates.get("healthy")).toBe("needs_input:"),
+            expect(internals.attentionStates.get("healthy")).toBe("needs_input:task-status:bare"),
           );
           expect(active.size).toBe(3);
           await sweep;

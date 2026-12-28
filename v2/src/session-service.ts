@@ -1777,6 +1777,7 @@ type RestoreAuthorizationPlan = {
 type AttentionState = AttentionKind;
 /** `<attention>:<request id>`: a new question while already needs_input is a new edge. */
 type AttentionEdge = `${AttentionState}:${string}`;
+const BARE_DECLARATION_EDGE: AttentionEdge = "needs_input:task-status:bare";
 type BackgroundSpawnAttemptResult = "completed" | "retry";
 /**
  * `submit_unconfirmed` marks the one send path that resolves without knowing the
@@ -10648,7 +10649,9 @@ export class SessionService {
         const edge: AttentionEdge =
           launchHoldAt !== undefined
             ? `${attention}:launch-hold:${launchHoldAt}`
-            : `${attention}:${view.request?.id ?? ""}`;
+            : attention === "needs_input" && !view.request && view.stateSource === "task_status"
+              ? BARE_DECLARATION_EDGE
+              : `${attention}:${view.request?.id ?? ""}`;
         const dispatch = async (): Promise<void> => {
           batch.attention.set(view.id, edge);
           const holdAlreadyAlerted =
@@ -26073,6 +26076,10 @@ export class SessionService {
               manifest: request.interfaceManifest,
             })
           : undefined;
+      if (consentChallenge && currentConsentChallenge(session) === consentChallenge) {
+        await this.refreshDashboardCacheEntry(session);
+        return previous;
+      }
       // An identical re-declare keeps the request id, askedAt and answers, so
       // sources never notify twice and progress survives.
       if (
@@ -26101,14 +26108,19 @@ export class SessionService {
                 ...(consentChallenge ? { consentChallenge } : {}),
               },
             };
-      writeSession(this.config.dataDir, record);
-      this.taskStatusWrites.set(sessionId, Symbol());
-      if (previousBareAttention && this.attentionStates.get(sessionId) === "needs_input:") {
-        this.attentionStates.delete(sessionId);
-      }
+      this.writeTaskStatusRecord(session, record);
       await this.refreshDashboardCacheEntry(record);
       return taskStatusView(record);
     });
+  }
+
+  private writeTaskStatusRecord(previous: SessionRecord, record: SessionRecord): void {
+    writeSession(this.config.dataDir, record);
+    if (isDeepStrictEqual(previous.taskStatus, record.taskStatus)) return;
+    this.taskStatusWrites.set(record.id, Symbol());
+    if (this.attentionStates.get(record.id) === BARE_DECLARATION_EDGE) {
+      this.attentionStates.delete(record.id);
+    }
   }
 
   /**
@@ -26191,7 +26203,7 @@ export class SessionService {
       const projection = applyTodoMutation(this.config.dataDir, session, request, actor);
       if (request.action === "add" || request.action === "resume") {
         const latest = readSession(this.config.dataDir, sessionId) ?? session;
-        writeSession(this.config.dataDir, clearTaskStatus(latest));
+        this.writeTaskStatusRecord(latest, clearTaskStatus(latest));
         this.patchDashboardRequest(sessionId, undefined);
       }
       return projection;
