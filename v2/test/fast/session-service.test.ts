@@ -28097,6 +28097,1060 @@ describe("SessionService", () => {
   });
 
   describe("attention-monitor overrun logging", () => {
+    async function drainAttentionRetries(internals: SessionServiceInternals) {
+      const monitor = internals as unknown as { attentionRetryWorkspaces: Map<string, unknown> };
+      await vi.waitFor(() => expect(monitor.attentionRetryWorkspaces.size).toBe(0));
+    }
+
+    const attentionOwnerChanges = [
+      "replaced launch",
+      "redeclared status",
+      "identical status",
+      "clearing a published edge",
+      "redeclare during PR lookup",
+      "clearing during a native Claude prompt",
+      "clearing during a native Codex prompt",
+      "clearing during a staged native Codex prompt",
+      "clearing during a staged native Claude prompt",
+      "clearing during a staged Codex prompt whose pane cache expires",
+      "replacing the launch behind a staged native Codex prompt",
+      "clearing during a staged Claude menu",
+      "replacing the launch behind a staged Claude menu",
+      "ToDo clear and redeclare",
+      "repeating pending consent",
+    ] as const;
+    it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const stagedNativeClaude = change === "clearing during a staged native Claude prompt";
+      const expiredPaneCache =
+        change === "clearing during a staged Codex prompt whose pane cache expires";
+      const replacedMenuLaunch = change === "replacing the launch behind a staged Claude menu";
+      const stagedMenu = replacedMenuLaunch || change === "clearing during a staged Claude menu";
+      const nativeClaude =
+        stagedMenu || stagedNativeClaude || change === "clearing during a native Claude prompt";
+      const replacedNativeLaunch =
+        change === "replacing the launch behind a staged native Codex prompt";
+      const stagedNative =
+        stagedMenu ||
+        stagedNativeClaude ||
+        expiredPaneCache ||
+        replacedNativeLaunch ||
+        change === "clearing during a staged native Codex prompt";
+      const nativeCodex =
+        (stagedNative && !nativeClaude) || change === "clearing during a native Codex prompt";
+      const native = nativeClaude || nativeCodex;
+      const todo = change === "ToDo clear and redeclare";
+      const consent = change === "repeating pending consent";
+      const published = (native && !stagedNative) || todo || change === "clearing a published edge";
+      const launch = "original-launch";
+      const asked = {
+        state: "needs_input" as const,
+        agentLaunchId: launch,
+        revision: 1,
+        updatedAt: new Date().toISOString(),
+      };
+      const anchor = runningSession({
+        id: "anchor",
+        ...(nativeCodex ? { agent: "codex" } : {}),
+        ...(stagedMenu ? { agentSessionId: "anchor-transcript" } : {}),
+        worktree: false,
+        agentLaunchId: launch,
+        taskStatusRevision: 1,
+        taskStatus: asked,
+      });
+      const sessions = createSessionStore(
+        anchor,
+        runningSession({ id: "sibling", workspaceId: anchor.id, worktree: false }),
+      );
+      if (nativeClaude) mockClaudeJsonlState("needs_input");
+      let menu = stagedMenu ? claudeMenuRecord("original-menu") : undefined;
+      if (stagedMenu) {
+        readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => ({
+          state: id === "anchor-transcript" ? "needs_input" : "waiting",
+          reader: {
+            filePath: "test.jsonl",
+            lastOffset: 0,
+            lastMtimeMs: Date.now(),
+            tailRecords: id === "anchor-transcript" && menu ? [menu] : [],
+          },
+        }));
+      }
+      if (nativeCodex) {
+        captureTmuxPaneMock.mockResolvedValue(
+          [
+            "  Field 1/1",
+            '  Allow the playwright MCP server to run tool "browser_navigate"?',
+            "  › 1. Allow                   Run the tool and continue.",
+            "    2. Allow for this session  Run the tool and remember this choice for this session.",
+            "    3. Always allow            Run the tool and remember this choice for future tool calls.",
+            "    4. Cancel                  Cancel this tool call",
+            "  enter to submit | esc to cancel",
+          ].join("\n"),
+        );
+      }
+      if (todo) await useRealTodoLedger();
+      const consentRequest = {
+        state: "needs_input" as const,
+        revision: 1,
+        agentLaunchId: launch,
+        questions: [{ question: "Allow the fixture flag?", options: [], images: [] }],
+        interfaceManifest: {
+          version: 1,
+          repository: "owner/repo",
+          baseBranch: "main",
+          surfaces: [
+            {
+              kind: "CLI",
+              id: "run",
+              before: ["No flags"],
+              after: ["Accept flag"],
+              constraints: [],
+            },
+          ],
+        },
+      };
+      if (consent) {
+        vi.stubEnv("SPUR_REVIEW_APP_CONFIG", undefined);
+        consentPolicyMock.mockResolvedValue({ repositories: ["owner/repo"] });
+        consentRepositoryMock.mockResolvedValue("owner/repo");
+        readCurrentBranchMock.mockResolvedValue(anchor.branch);
+        writeInterfaceConsentMock.mockImplementation((_dataDir: string, value: unknown) => {
+          readInterfaceConsentMock.mockReturnValue(value);
+        });
+        await service.writeTaskStatus(anchor.id, consentRequest);
+      }
+      const fixture = internals as unknown as {
+        attentionRuntimeAllowances: Map<
+          string,
+          {
+            session: SessionRecord;
+            deadlineMs: number;
+            statusEpoch: number | undefined;
+            lifecycleRevision: number;
+            configGeneration: number;
+          }
+        >;
+        configGeneration: number;
+        enrichFullView(record: SessionRecord, ...args: unknown[]): Promise<unknown>;
+        checkPrForSession(record: SessionRecord, state: SessionState): Promise<void>;
+      };
+      sendDesktopNotificationMock.mockClear();
+      const anchorAlerts = () =>
+        sendDesktopNotificationMock.mock.calls.filter(
+          ([notice]) => notice.title === "Spur needs input [anchor]",
+        );
+      if (published) {
+        await internals.runAttentionMonitor(false);
+        expect(internals.attentionStates.has(anchor.id)).toBe(true);
+        if (native) expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:");
+      }
+      fixture.attentionRuntimeAllowances.set(`${anchor.id}\0false`, {
+        session: sessions.get(anchor.id)!,
+        deadlineMs: 2_000,
+        statusEpoch: undefined,
+        lifecycleRevision: internals.lifecycle.snapshot(anchor.id).revision,
+        configGeneration: fixture.configGeneration,
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let waiting = false;
+      const duringPrLookup = change === "redeclare during PR lookup";
+      if (duringPrLookup) {
+        const checkPr = fixture.checkPrForSession.bind(fixture);
+        vi.spyOn(fixture, "checkPrForSession").mockImplementation(async (record, state) => {
+          if (record.id === anchor.id) {
+            waiting = true;
+            await held;
+          }
+          return checkPr(record, state);
+        });
+      } else {
+        const enrich = fixture.enrichFullView.bind(fixture);
+        vi.spyOn(fixture, "enrichFullView").mockImplementation(async (record, ...args) => {
+          if (record.id === "sibling") {
+            waiting = true;
+            await held;
+          }
+          return enrich(record, ...args);
+        });
+      }
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await vi.waitFor(() => expect(waiting).toBe(true));
+        expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
+        if (stagedNative) expect(internals.attentionStates.has(anchor.id)).toBe(false);
+        if (change === "replaced launch") {
+          sessions.set(anchor.id, {
+            ...anchor,
+            agentLaunchId: "replacement-launch",
+            taskStatusRevision: 2,
+            taskStatus: { ...asked, agentLaunchId: "replacement-launch", revision: 2 },
+          });
+        } else if (consent) {
+          await service.writeTaskStatus(anchor.id, consentRequest);
+        } else if (native) {
+          await service.writeTaskStatus(anchor.id, {
+            state: "clear",
+            agentLaunchId: launch,
+            revision: 1,
+          });
+          if (replacedNativeLaunch || replacedMenuLaunch) {
+            sessions.set(anchor.id, { ...sessions.get(anchor.id)!, agentLaunchId: "new-launch" });
+          }
+        } else {
+          vi.setSystemTime(new Date(asked.updatedAt));
+          try {
+            const owner = { agentLaunchId: launch, revision: 1 };
+            if (todo) {
+              await service.mutateTodo(
+                anchor.id,
+                { action: "add", text: "New work", reason: "Replace the declaration" },
+                { kind: "agent", agent: "claude", sessionId: anchor.id },
+              );
+            } else if (change !== "identical status") {
+              await service.writeTaskStatus(anchor.id, { ...owner, state: "clear" });
+            }
+            await service.writeTaskStatus(anchor.id, { ...owner, state: "needs_input" });
+            expect(sessions.get(anchor.id)?.taskStatus).toEqual(asked);
+          } finally {
+            vi.useRealTimers();
+          }
+        }
+        if (expiredPaneCache) vi.setSystemTime(Date.now() + 16_000);
+        release();
+        await sweep;
+        await drainAttentionRetries(internals);
+        const keepsEdge =
+          (native && !replacedNativeLaunch && !replacedMenuLaunch) ||
+          consent ||
+          change === "identical status";
+        expect(internals.attentionStates.has(anchor.id)).toBe(keepsEdge);
+        if (stagedMenu && keepsEdge) {
+          expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:original-menu");
+        }
+        expect(internals.lastObservedRunStates.has(anchor.id)).toBe(keepsEdge || published);
+        expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
+        await internals.runAttentionMonitor(false);
+        await internals.runAttentionMonitor(false);
+        const alerts = duringPrLookup || keepsEdge ? 1 : 2;
+        expect(anchorAlerts()).toHaveLength(alerts);
+        if (stagedMenu) {
+          menu = claudeMenuRecord("replacement-menu");
+          await internals.runAttentionMonitor(false);
+          expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:replacement-menu");
+          expect(anchorAlerts()).toHaveLength(alerts + 1);
+        }
+      } finally {
+        if (expiredPaneCache) vi.useRealTimers();
+        release();
+        await sweep;
+        service.dispose();
+      }
+    });
+
+    it("checks the replacement launch in the sweep that was waiting on accounts", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const anchor = runningSession({
+        id: "anchor",
+        worktree: false,
+        agentLaunchId: "old-launch",
+        taskStatusRevision: 1,
+      });
+      const sessions = createSessionStore(anchor);
+      const fixture = internals as unknown as { computeClaudeAccountsView(): Promise<unknown> };
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const accounts = fixture.computeClaudeAccountsView.bind(fixture);
+      vi.spyOn(fixture, "computeClaudeAccountsView").mockImplementationOnce(async () => {
+        entered();
+        await held;
+        return accounts();
+      });
+      sendDesktopNotificationMock.mockClear();
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await started;
+        sessions.set(anchor.id, {
+          ...anchor,
+          agentLaunchId: "new-launch",
+          taskStatus: {
+            state: "needs_input",
+            revision: 1,
+            agentLaunchId: "new-launch",
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        release();
+        await sweep;
+        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
+          "Spur needs input [anchor]",
+        ]);
+      } finally {
+        release();
+        await sweep;
+        service.dispose();
+      }
+    });
+
+    function claudeMenuRecord(id: string) {
+      return parseJsonlRecord(
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id,
+                name: "AskUserQuestion",
+                input: {
+                  questions: [{ question: "Which target?", options: [{ label: "First" }] }],
+                },
+              },
+            ],
+          },
+        }),
+        Date.now(),
+      )!;
+    }
+
+    it.each(["clear", "replace", "clear bare declaration", "answer menu"] as const)(
+      "skips queued attention after %s without a status change",
+      async (change) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const status = {
+          state: "needs_input" as const,
+          revision: 1,
+          agentLaunchId: "launch-a",
+          updatedAt: new Date().toISOString(),
+          request: {
+            id: "old-request",
+            askedAt: new Date().toISOString(),
+            questions: [{ question: "Which target?", options: [], images: [] }],
+            answers: [],
+          },
+        };
+        const target = runningSession({
+          id: "target",
+          worktree: false,
+          agentLaunchId: "launch-a",
+          taskStatusRevision: 1,
+          ...(change !== "answer menu"
+            ? {
+                taskStatus:
+                  change === "clear bare declaration"
+                    ? {
+                        state: status.state,
+                        revision: status.revision,
+                        agentLaunchId: status.agentLaunchId,
+                        updatedAt: status.updatedAt,
+                      }
+                    : status,
+              }
+            : {}),
+        });
+        const sessions = createSessionStore(runningSession({ id: "blocker" }), target);
+        if (change === "answer menu") {
+          const menu = claudeMenuRecord("old-menu");
+          readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => ({
+            state: id === "target-transcript" ? "needs_input" : "waiting",
+            reader: {
+              filePath: "test.jsonl",
+              lastOffset: 0,
+              lastMtimeMs: Date.now(),
+              tailRecords: id === "target-transcript" ? [menu] : [],
+            },
+          }));
+          sessions.set(target.id, { ...target, agentSessionId: "target-transcript" });
+          vi.spyOn(service, "answerQuestion").mockResolvedValue(undefined);
+        }
+        let release!: () => void;
+        const blocked = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const monitor = internals as unknown as {
+          checkPrForSession(record: SessionRecord): Promise<void>;
+          enrichFullView(
+            record: SessionRecord,
+            ...args: unknown[]
+          ): Promise<{ view: { state: string; request?: { id: string } } }>;
+        };
+        let effectStarted = false;
+        vi.spyOn(monitor, "checkPrForSession").mockImplementation(async (record) => {
+          if (record.id === "blocker") {
+            effectStarted = true;
+            await blocked;
+          }
+        });
+        const enrich = monitor.enrichFullView.bind(monitor);
+        let observedRequest: string | undefined;
+        vi.spyOn(monitor, "enrichFullView").mockImplementation(async (record, ...args) => {
+          if (record.id === target.id) {
+            await vi.waitFor(() => expect(effectStarted).toBe(true));
+          }
+          const observation = await enrich(record, ...args);
+          if (record.id === target.id && observation.view.state === "needs_input")
+            observedRequest = observation.view.request?.id ?? "bare";
+          return observation;
+        });
+        sendDesktopNotificationMock.mockClear();
+        const sweep = internals.runAttentionMonitor(false);
+        try {
+          const expectedRequest =
+            change === "answer menu"
+              ? "old-menu"
+              : change === "clear bare declaration"
+                ? "bare"
+                : "old-request";
+          await vi.waitFor(() => expect(observedRequest).toBe(expectedRequest));
+          if (change === "answer menu") {
+            await service.answerRequest(target.id, {
+              kind: "menu",
+              menuId: "old-menu",
+              optionIndex: 0,
+            });
+          } else {
+            const { taskStatus: _oldStatus, ...current } = sessions.get(target.id)!;
+            sessions.set(target.id, {
+              ...current,
+              taskStatusRevision: 2,
+              ...(change === "replace"
+                ? {
+                    taskStatus: {
+                      ...status,
+                      revision: 2,
+                      request: { ...status.request, id: "new-request" },
+                    },
+                  }
+                : {}),
+            });
+          }
+          release();
+          await sweep;
+          expect(sendDesktopNotificationMock).not.toHaveBeenCalled();
+          expect(internals.attentionStates.has(target.id)).toBe(false);
+          await internals.runAttentionMonitor(false);
+          expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(change === "replace" ? 1 : 0);
+          expect(internals.attentionStates.get(target.id)).toBe(
+            change === "replace" ? "needs_input:new-request" : undefined,
+          );
+        } finally {
+          release();
+          await sweep;
+          service.dispose();
+        }
+      },
+    );
+
+    it.each(["answer", "replace"] as const)(
+      "lets healthy workspaces notify while menu refresh stalls before %s",
+      async (change) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const healthyIds = ["healthy-1", "healthy-2", "healthy-3", "healthy-tail"];
+        const menuSession = runningSession({
+          id: "menu",
+          agentSessionId: "menu-transcript",
+          worktree: false,
+        });
+        createSessionStore(
+          menuSession,
+          ...healthyIds.map((id) =>
+            runningSession({
+              id,
+              worktree: false,
+              agentLaunchId: "fixture-launch",
+              taskStatusRevision: 1,
+              taskStatus: {
+                state: "needs_input",
+                revision: 1,
+                agentLaunchId: "fixture-launch",
+                updatedAt: new Date().toISOString(),
+              },
+            }),
+          ),
+        );
+        let releaseRefresh!: () => void;
+        const refresh = new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        });
+        let reads = 0;
+        let refreshStarted = false;
+        let menu = claudeMenuRecord("old-menu");
+        readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => {
+          const isMenu = id === "menu-transcript";
+          if (isMenu && ++reads === 2) {
+            refreshStarted = true;
+            await refresh;
+          }
+          return {
+            state: isMenu ? "needs_input" : "waiting",
+            reader: {
+              filePath: "test.jsonl",
+              lastOffset: 0,
+              lastMtimeMs: Date.now(),
+              tailRecords: isMenu ? [menu] : [],
+            },
+          };
+        });
+        const prCheck = internals as unknown as {
+          checkPrForSession(record: SessionRecord): Promise<void>;
+        };
+        // Let the menu enter the shared effects first, like a locally fast
+        // observation ahead of rows whose runtime probes are still running.
+        const healthy = getTmuxSessionActivityMock.getMockImplementation()!;
+        getTmuxSessionActivityMock.mockImplementation(async (id) => {
+          if (healthyIds.includes(id)) await vi.waitFor(() => expect(refreshStarted).toBe(true));
+          return healthy(id);
+        });
+        vi.spyOn(prCheck, "checkPrForSession").mockResolvedValue(undefined);
+        vi.spyOn(service, "answerQuestion").mockResolvedValue(undefined);
+        sendDesktopNotificationMock.mockClear();
+        const sweep = internals.runAttentionMonitor(false);
+        try {
+          await vi.waitFor(() =>
+            expect(
+              sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title),
+            ).toContain("Spur needs input [healthy-tail]"),
+          );
+          expect(refreshStarted).toBe(true);
+          expect(internals.attentionMonitorRunning).toBe(true);
+          if (change === "answer") {
+            await service.answerRequest("menu", {
+              kind: "menu",
+              menuId: "old-menu",
+              optionIndex: 0,
+            });
+          } else {
+            menu = claudeMenuRecord("new-menu");
+          }
+          releaseRefresh();
+          await sweep;
+          expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual(
+            expect.arrayContaining(healthyIds.map((id) => `Spur needs input [${id}]`)),
+          );
+          expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(healthyIds.length);
+          expect(internals.attentionStates.has("menu")).toBe(false);
+          if (change === "replace") {
+            await internals.runAttentionMonitor(false);
+            expect(internals.attentionStates.get("menu")).toBe("needs_input:new-menu");
+            expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(healthyIds.length + 1);
+          }
+        } finally {
+          releaseRefresh();
+          await sweep;
+          service.dispose();
+        }
+      },
+    );
+
+    const slowRuntimeCases = [
+      "same launch",
+      "replaced launch",
+      "exited pane",
+      "slow absence",
+      "forced fresh",
+      "multi-stage forced fresh",
+    ] as const;
+
+    it.each(slowRuntimeCases)(
+      "rechecks current runtime without reusing the liveness result of a completed slow observation: %s",
+      async (mode) => {
+        if (mode === "exited pane" || mode === "slow absence")
+          mockTimerPromisesSleepWithFakeTimers();
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const monitorTimer = (
+          internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
+        ).attentionMonitorTimer;
+        if (monitorTimer) clearInterval(monitorTimer);
+        (internals as unknown as { stopDashboardCacheLoop(): void }).stopDashboardCacheLoop();
+        const multiStage = mode === "multi-stage forced fresh";
+        const forced = mode === "forced fresh" || multiStage;
+        const record = runningSession({
+          worktree: false,
+          agentLaunchId: "launch-a",
+          ...(forced ? { queuedMessages: { messages: [], awaitingPrompt: true } } : {}),
+          taskStatusRevision: 1,
+          taskStatus: {
+            state: "needs_input",
+            agentLaunchId: "launch-a",
+            revision: 1,
+            updatedAt: new Date().toISOString(),
+            request: {
+              id: "current-question",
+              askedAt: new Date().toISOString(),
+              questions: [{ question: "Which target?", options: [], images: [] }],
+              answers: [],
+            },
+          },
+        });
+        const sessions = createSessionStore(record);
+        const attentionReads: boolean[] = [];
+        let present = mode !== "slow absence";
+        if (forced) {
+          const delivery = internals as unknown as {
+            psDeadlineDelivery: Map<
+              string,
+              { session: SessionRecord; lifecycle: ReturnType<typeof internals.lifecycle.snapshot> }
+            >;
+          };
+          delivery.psDeadlineDelivery.set(record.id, {
+            session: record,
+            lifecycle: internals.lifecycle.snapshot(record.id),
+          });
+        }
+        const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+          async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+            if (options?.signal) {
+              attentionReads.push(options.fresh ?? false);
+              if (!forced || options.fresh) {
+                for (const stageMs of multiStage ? [2_750, 2_750] : [1_200]) {
+                  await new Promise<void>((resolve) => setTimeout(resolve, stageMs));
+                }
+              }
+            }
+            if (!present) {
+              return {
+                runtimeAlive: false,
+                paneUsable: false,
+                processAlive: false,
+                probeUnresponsive: false,
+                tmuxActivityAt: null,
+              };
+            }
+            return readRuntime(session, options);
+          },
+        );
+        const start = Date.now();
+        try {
+          const readWindowMs = multiStage ? 6_000 : 1_500;
+          const first = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(readWindowMs);
+          await first;
+          expect(internals.attentionStates.has(record.id)).toBe(false);
+          expect(attentionReads).toEqual(forced ? [false, true] : [false]);
+
+          if (mode === "replaced launch") {
+            sessions.set(record.id, { ...record, agentLaunchId: "launch-b" });
+          }
+          if (mode === "exited pane") present = false;
+          vi.setSystemTime(start + (multiStage ? 15_000 : 5_000));
+          const second = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(present ? readWindowMs : 5_000);
+          await second;
+          await drainAttentionRetries(internals);
+          expect(attentionReads).toEqual(forced ? [false, true, false, true] : [false, false]);
+          expect(internals.attentionStates.get(record.id)).toBe(
+            mode === "same launch" || forced ? "needs_input:current-question" : undefined,
+          );
+          if (mode === "exited pane" || mode === "slow absence") {
+            expect(internals.lastObservedRunStates.get(record.id)).toBe("stopped");
+          }
+        } finally {
+          service.dispose();
+        }
+      },
+    );
+
+    it("checks all 40 workspaces within seven sweeps despite a recurring 2.5s shared read", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const monitorTimer = (
+        internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
+      ).attentionMonitorTimer;
+      if (monitorTimer) clearInterval(monitorTimer);
+      const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
+      createSessionStore(
+        ...ids.map((id) =>
+          runningSession({
+            id,
+            worktree: false,
+            agentLaunchId: "launch",
+            taskStatusRevision: 1,
+            taskStatus: {
+              state: "needs_input",
+              agentLaunchId: "launch",
+              revision: 1,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        ),
+      );
+      let flight: { result: Promise<void>; expiresAt: number } | undefined;
+      const joined: string[] = [];
+      const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+      vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+        async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+          if (options?.signal) {
+            joined.push(session.id);
+            if (!flight || flight.expiresAt <= Date.now()) {
+              flight = {
+                result: new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+                expiresAt: Date.now() + 4_500,
+              };
+            }
+            await flight.result;
+          }
+          return readRuntime(session, options);
+        },
+      );
+      try {
+        for (let tick = 0; tick < 7; tick += 1) {
+          const sweep = internals.runAttentionMonitor(false);
+          // No scheduled callback runs between these explicit sweeps.
+          // Pending runtime reads can still complete during the skipped tick.
+          await vi.advanceTimersByTimeAsync(10_000);
+          await sweep;
+          if (tick === 0) {
+            expect(joined).toHaveLength(8);
+            expect(joined).not.toContain("fleet-8");
+          } else if (tick === 1) {
+            expect(joined.slice(8).find((id) => !joined.slice(0, 8).includes(id))).toBe("fleet-8");
+          }
+        }
+        expect(new Set(internals.attentionStates.keys())).toEqual(new Set(ids));
+        expect(internals.attentionMonitorRunning).toBe(false);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("keeps healthy workspaces progressing across ticks with all runtime slots stalled", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
+      const slow = ids.slice(0, 4);
+      const attempts: string[] = [];
+      const sessions = createSessionStore(
+        ...ids.map((id) => runningSession({ id, worktree: false })),
+      );
+      let release!: () => void;
+      const stalled = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      getTmuxSessionActivityMock.mockImplementation(async (id) => {
+        attempts.push(id);
+        if (slow.includes(id)) await stalled;
+        return new Date();
+      });
+      for (const id of slow) internals.attentionStates.set(id, "needs_input:previous");
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await vi.waitFor(() => expect(attempts).toEqual(slow));
+        await internals.runAttentionMonitor(false);
+        expect(internals.attentionMonitorRunning).toBe(true);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => expect(attempts).toContain("fleet-39"), { timeout: 500 });
+        await sweep;
+        for (let tick = 0; tick < 2; tick += 1) {
+          vi.setSystemTime(Date.now() + 5_000);
+          await internals.runAttentionMonitor(false);
+        }
+        expect(attempts.filter((id) => id === "fleet-39")).toHaveLength(3);
+        for (const id of slow) {
+          expect(attempts.filter((attempt) => attempt === id)).toHaveLength(1);
+          expect(internals.attentionStates.get(id)).toBe("needs_input:previous");
+          expect(internals.lastObservedRunStates.has(id)).toBe(false);
+        }
+        expect(internals.attentionMonitorRunning).toBe(false);
+
+        mockClaudeJsonlState("needs_input");
+        release();
+        await vi.advanceTimersByTimeAsync(0);
+        for (const id of slow) {
+          expect(internals.attentionStates.get(id)).toBe("needs_input:previous");
+          expect(internals.lastObservedRunStates.has(id)).toBe(false);
+          expect(sessions.get(id)?.status).toBe("running");
+        }
+        await internals.runAttentionMonitor(false);
+        await drainAttentionRetries(internals);
+        for (const id of slow) {
+          expect(attempts.filter((attempt) => attempt === id)).toHaveLength(2);
+          expect(internals.lastObservedRunStates.get(id)).toBe("needs_input");
+        }
+      } finally {
+        release();
+        await sweep;
+        service.dispose();
+      }
+    });
+
+    it.each([2, 3])(
+      "checks an ordinary workspace before extended retries finish %i slow stages",
+      async (stageCount) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const monitorTimer = (
+          internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
+        ).attentionMonitorTimer;
+        if (monitorTimer) clearInterval(monitorTimer);
+        const ids = ["slow-1", "slow-2", "slow-3", "slow-4"];
+        const sessions = createSessionStore(
+          ...ids.map((id) => runningSession({ id, worktree: false })),
+        );
+        const activeRetries = new Set<string>();
+        let retrying = false;
+        let peakRetries = 0;
+        const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+          async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+            if (options?.signal && ids.includes(session.id)) {
+              if (retrying) {
+                activeRetries.add(session.id);
+                peakRetries = Math.max(peakRetries, activeRetries.size);
+              }
+              try {
+                for (let stage = 0; stage < stageCount; stage += 1) {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 2_750));
+                }
+              } finally {
+                activeRetries.delete(session.id);
+              }
+            }
+            return readRuntime(session, options);
+          },
+        );
+        const duration = stageCount * 2_750;
+        const first = internals.runAttentionMonitor(false);
+        await vi.advanceTimersByTimeAsync(duration + 500);
+        await first;
+        sessions.set(
+          "healthy",
+          runningSession({
+            id: "healthy",
+            worktree: false,
+            agentLaunchId: "launch",
+            taskStatusRevision: 1,
+            taskStatus: {
+              state: "needs_input",
+              agentLaunchId: "launch",
+              revision: 1,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        );
+        sendDesktopNotificationMock.mockClear();
+        retrying = true;
+        const retry = internals.runAttentionMonitor(false);
+        try {
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
+            "Spur needs input [healthy]",
+          ]);
+          expect(activeRetries.size).toBe(3);
+          for (let tick = 1; tick <= (stageCount === 3 ? 3 : 1); tick += 1) {
+            await vi.advanceTimersByTimeAsync(tick === 1 ? 3_500 : 5_000);
+            const healthy = sessions.get("healthy")!;
+            const requestId = `raised-during-retry-${tick}`;
+            sessions.set("healthy", {
+              ...healthy,
+              taskStatusRevision: tick + 1,
+              taskStatus: {
+                ...healthy.taskStatus!,
+                revision: tick + 1,
+                request: {
+                  id: requestId,
+                  askedAt: new Date().toISOString(),
+                  questions: [{ question: "Which target?", options: [], images: [] }],
+                  answers: [],
+                },
+              },
+            });
+            await internals.runAttentionMonitor(false);
+            expect(activeRetries.size).toBeGreaterThan(0);
+            expect(internals.attentionStates.get("healthy")).toBe(`needs_input:${requestId}`);
+            expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(tick + 1);
+            expect(internals.attentionMonitorRunning).toBe(false);
+          }
+        } finally {
+          await vi.advanceTimersByTimeAsync(duration * 2 + 500);
+          await retry;
+          const remaining = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(duration * 2 + 500);
+          await remaining;
+          service.dispose();
+        }
+        expect(peakRetries).toBe(3);
+        for (const id of ids) expect(internals.lastObservedRunStates.get(id)).toBe("waiting");
+        expect(internals.attentionMonitorRunning).toBe(false);
+      },
+    );
+
+    it.each(["old launch", "unused forced read"] as const)(
+      "does not queue a healthy workspace behind retries for an allowance from an %s",
+      async (reason) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const ids = ["slow-1", "slow-2", "slow-3"];
+        const slow = ids.map((id) => runningSession({ id, worktree: false }));
+        const healthy = runningSession({
+          id: "healthy",
+          worktree: false,
+          agentLaunchId: "current",
+          taskStatusRevision: 1,
+          taskStatus: {
+            state: "needs_input",
+            agentLaunchId: "current",
+            revision: 1,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        createSessionStore(...slow, healthy);
+        const fixture = internals as unknown as {
+          attentionRuntimeAllowances: Map<
+            string,
+            {
+              session: SessionRecord;
+              deadlineMs: number;
+              statusEpoch: number | undefined;
+              lifecycleRevision: number;
+              configGeneration: number;
+            }
+          >;
+          configGeneration: number;
+        };
+        for (const record of [...slow, healthy]) {
+          const appliesToForcedRead = record === healthy && reason === "unused forced read";
+          fixture.attentionRuntimeAllowances.set(`${record.id}\0${appliesToForcedRead}`, {
+            session:
+              record === healthy && reason === "old launch"
+                ? { ...record, agentLaunchId: "retired" }
+                : record,
+            deadlineMs: 10_000,
+            statusEpoch: undefined,
+            lifecycleRevision: internals.lifecycle.snapshot(record.id).revision,
+            configGeneration: fixture.configGeneration,
+          });
+        }
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const active = new Set<string>();
+        const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+          async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+            if (options?.signal && ids.includes(session.id)) {
+              active.add(session.id);
+              await held;
+              active.delete(session.id);
+            }
+            return readRuntime(session, options);
+          },
+        );
+        const sweep = internals.runAttentionMonitor(false);
+        try {
+          await vi.waitFor(() =>
+            expect(internals.attentionStates.get("healthy")).toBe("needs_input:task-status:bare"),
+          );
+          expect(active.size).toBe(3);
+          await sweep;
+          expect(internals.attentionMonitorRunning).toBe(false);
+        } finally {
+          release();
+          await sweep;
+          await vi.advanceTimersByTimeAsync(0);
+          service.dispose();
+        }
+      },
+    );
+
+    it("checks the healthy tail across ticks while the first sessions are stalled", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      try {
+        const realTimers =
+          await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
+        const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
+        createSessionStore(...ids.map((id) => runningSession({ id, worktree: false })));
+        const slow = new Set(ids.slice(0, 3));
+        const monitor = internals as unknown as {
+          checkPrForSession(record: SessionRecord): Promise<void>;
+        };
+        for (let tick = 0; tick < 3; tick += 1) {
+          let releaseSlow!: () => void;
+          const stall = new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+          let finishTail!: () => void;
+          const tail = new Promise<void>((resolve) => {
+            finishTail = resolve;
+          });
+          const attempts: string[] = [];
+          const failedId = tick === 1 ? "fleet-0" : undefined;
+          if (failedId) internals.attentionStates.set(failedId, "needs_input:");
+          vi.spyOn(monitor, "checkPrForSession").mockImplementation(async (record) => {
+            if (record.id === "fleet-39") finishTail();
+          });
+          getTmuxSessionActivityMock.mockImplementation(async (id) => {
+            attempts.push(id);
+            if (slow.has(id)) await stall;
+            if (id === failedId) throw new Error("synthetic probe failure");
+            return new Date();
+          });
+          const sweep = internals.runAttentionMonitor(false);
+          try {
+            expect(
+              await Promise.race([tail.then(() => true), realTimers.setTimeout(2_000, false)]),
+              `tick ${tick}, reads: ${attempts.join(",")}`,
+            ).toBe(true);
+            vi.setSystemTime(Date.now() + 5_000);
+            await internals.runAttentionMonitor(false);
+            expect(internals.attentionMonitorRunning).toBe(true);
+          } finally {
+            releaseSlow();
+            await sweep;
+            await drainAttentionRetries(internals);
+          }
+          expect(attempts).toHaveLength(ids.length);
+          expect(new Set(attempts)).toEqual(new Set(ids));
+          expect(internals.attentionMonitorRunning).toBe(false);
+          expect(internals.attentionStates.get("fleet-0")).toBe(
+            failedId ? "needs_input:" : undefined,
+          );
+          vi.setSystemTime(Date.now() + 5_000);
+        }
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("drains an in-flight observation on shutdown and skips its queued workspace sibling", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      createSessionStore(
+        runningSession({ id: "anchor", worktree: false }),
+        runningSession({ id: "sibling", workspaceId: "anchor", worktree: false }),
+      );
+      const observations = vi.spyOn(
+        internals as unknown as {
+          enrichFullView(record: SessionRecord, ...args: unknown[]): Promise<unknown>;
+        },
+        "enrichFullView",
+      );
+      let releaseProbe!: () => void;
+      const probe = new Promise<void>((resolve) => {
+        releaseProbe = resolve;
+      });
+      getTmuxSessionActivityMock.mockClear().mockImplementation(async (id) => {
+        if (id === "anchor") await probe;
+        return new Date();
+      });
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await vi.waitFor(() => expect(getTmuxSessionActivityMock).toHaveBeenCalledWith("anchor"));
+        expect(observations.mock.calls.map(([record]) => record.id)).toEqual(["anchor"]);
+      } finally {
+        service.dispose();
+        releaseProbe();
+        await sweep;
+      }
+      expect(observations.mock.calls.map(([record]) => record.id)).toEqual(["anchor"]);
+      expect(internals.attentionMonitorRunning).toBe(false);
+    });
+
     async function bootServiceDrainedOfBaselineSweep() {
       mockClaudeJsonlState("waiting");
       const sessions = createSessionStore();
