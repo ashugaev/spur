@@ -39,7 +39,9 @@ export function SessionLoading({ projectId }: { projectId?: string }) {
           <div className="flex h-[43px] items-center gap-[22px] px-3.5 min-[744px]:h-8 min-[744px]:px-[var(--session-inset)]">
             <Lines widths={["27%", "21%", "19%"]} />
           </div>
-          <div className={`${row} h-12 border-y border-[var(--color-border-default)] bg-[var(--color-bg-surface)] min-[744px]:h-[50px]`}>
+          <div
+            className={`${row} h-12 border-y border-[var(--color-border-default)] bg-[var(--color-bg-surface)] min-[744px]:h-[50px]`}
+          >
             <Bar width="84px" />
           </div>
           <div className={phone}>
@@ -58,16 +60,23 @@ export function SessionLoading({ projectId }: { projectId?: string }) {
                 <Lines widths={["96%", "88%", "93%", "62%"]} />
               </div>
               {["46%", "38%", "56%"].map((width) => (
-                <div key={width} className="flex h-11 items-center gap-[26px] border-t border-[var(--color-border-subtle)]">
+                <div
+                  key={width}
+                  className="flex h-11 items-center gap-[26px] border-t border-[var(--color-border-subtle)]"
+                >
                   <Bar strong width="16%" />
                   <Bar width={width} />
                 </div>
               ))}
             </div>
           </div>
-          <div className={`${styles.workspace} mt-4 hidden gap-4 min-[744px]:grid lg:grid-cols-[minmax(0,1fr)_280px]`}>
+          <div
+            className={`${styles.workspace} mt-4 hidden gap-4 min-[744px]:grid lg:grid-cols-[minmax(0,1fr)_280px]`}
+          >
             <div>
-              <div className={`${rule} flex h-[37px] items-center gap-6 bg-[var(--color-bg-surface)] px-4`}>
+              <div
+                className={`${rule} flex h-[37px] items-center gap-6 bg-[var(--color-bg-surface)] px-4`}
+              >
                 <Lines widths={["76px", "54px", "68px", "57px"]} />
               </div>
               <div className="mt-[30px] mb-6 flex h-[clamp(218px,38vh,416px)] flex-col gap-9 border border-[var(--color-border-default)] px-[18px] py-[22px]">
@@ -86,14 +95,16 @@ export function SessionLoading({ projectId }: { projectId?: string }) {
               </div>
             </div>
             <div className="hidden lg:block">
-              {[["52px", "91%", "68%"], ["108px", "78%", "56%"], ["92px", "86%", "66%"]].map(
-                ([title, ...lines]) => (
-                  <div key={title} className={`${rule} grid gap-3 py-4`}>
-                    <Bar strong width={title} />
-                    <Lines widths={lines} />
-                  </div>
-                ),
-              )}
+              {[
+                ["52px", "91%", "68%"],
+                ["108px", "78%", "56%"],
+                ["92px", "86%", "66%"],
+              ].map(([title, ...lines]) => (
+                <div key={title} className={`${rule} grid gap-3 py-4`}>
+                  <Bar strong width={title} />
+                  <Lines widths={lines} />
+                </div>
+              ))}
             </div>
           </div>
         </div>

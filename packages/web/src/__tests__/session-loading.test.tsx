@@ -16,7 +16,7 @@ describe("Session route loading", () => {
     window.history.replaceState(null, "", `/sessions/agent${search}`);
     const { rerender } = render(<Loading />);
     const main = screen.getByRole("main");
-    expect(main).toHaveClass(styles.sessionPage);
+    expect(main).toHaveClass(styles.sessionPage, "min-[744px]:min-h-[calc(100dvh-1.5rem)]");
     expect(screen.getByRole("status")).toHaveAccessibleName("Loading session");
     expect(screen.getByRole("link", { name: "Back to dashboard" })).toHaveAttribute(
       "href",
