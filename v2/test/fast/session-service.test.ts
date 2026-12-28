@@ -28574,6 +28574,80 @@ describe("SessionService", () => {
       }
     });
 
+    it.each([2, 3])(
+      "checks an ordinary workspace before extended retries finish %i slow stages",
+      async (stageCount) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const monitorTimer = (
+          internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
+        ).attentionMonitorTimer;
+        if (monitorTimer) clearInterval(monitorTimer);
+        const ids = ["slow-1", "slow-2", "slow-3", "slow-4"];
+        const sessions = createSessionStore(
+          ...ids.map((id) => runningSession({ id, worktree: false })),
+        );
+        const activeRetries = new Set<string>();
+        let retrying = false;
+        let peakRetries = 0;
+        const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+          async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+            if (options?.signal && ids.includes(session.id)) {
+              if (retrying) {
+                activeRetries.add(session.id);
+                peakRetries = Math.max(peakRetries, activeRetries.size);
+              }
+              try {
+                for (let stage = 0; stage < stageCount; stage += 1) {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 2_750));
+                }
+              } finally {
+                activeRetries.delete(session.id);
+              }
+            }
+            return readRuntime(session, options);
+          },
+        );
+        const duration = stageCount * 2_750;
+        const first = internals.runAttentionMonitor(false);
+        await vi.advanceTimersByTimeAsync(duration + 500);
+        await first;
+        sessions.set(
+          "healthy",
+          runningSession({
+            id: "healthy",
+            worktree: false,
+            agentLaunchId: "launch",
+            taskStatusRevision: 1,
+            taskStatus: {
+              state: "needs_input",
+              agentLaunchId: "launch",
+              revision: 1,
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        );
+        sendDesktopNotificationMock.mockClear();
+        retrying = true;
+        const retry = internals.runAttentionMonitor(false);
+        try {
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
+            "Spur needs input [healthy]",
+          ]);
+          expect(activeRetries.size).toBe(3);
+          expect(internals.attentionMonitorRunning).toBe(true);
+        } finally {
+          await vi.advanceTimersByTimeAsync(duration * 2);
+          await retry;
+          service.dispose();
+        }
+        expect(peakRetries).toBe(3);
+        for (const id of ids) expect(internals.lastObservedRunStates.get(id)).toBe("waiting");
+        expect(internals.attentionMonitorRunning).toBe(false);
+      },
+    );
+
     it("checks the healthy tail across ticks while the first sessions are stalled", async () => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       try {
@@ -28582,6 +28656,9 @@ describe("SessionService", () => {
         const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
         createSessionStore(...ids.map((id) => runningSession({ id, worktree: false })));
         const slow = new Set(ids.slice(0, 3));
+        const monitor = internals as unknown as {
+          checkPrForSession(record: SessionRecord): Promise<void>;
+        };
         for (let tick = 0; tick < 3; tick += 1) {
           let releaseSlow!: () => void;
           const stall = new Promise<void>((resolve) => {
@@ -28594,17 +28671,20 @@ describe("SessionService", () => {
           const attempts: string[] = [];
           const failedId = tick === 1 ? "fleet-0" : undefined;
           if (failedId) internals.attentionStates.set(failedId, "needs_input:");
+          vi.spyOn(monitor, "checkPrForSession").mockImplementation(async (record) => {
+            if (record.id === "fleet-39") finishTail();
+          });
           getTmuxSessionActivityMock.mockImplementation(async (id) => {
             attempts.push(id);
             if (slow.has(id)) await stall;
             if (id === failedId) throw new Error("synthetic probe failure");
-            if (id === "fleet-39") finishTail();
             return new Date();
           });
           const sweep = internals.runAttentionMonitor(false);
           try {
             expect(
               await Promise.race([tail.then(() => true), realTimers.setTimeout(2_000, false)]),
+              `tick ${tick}, reads: ${attempts.join(",")}`,
             ).toBe(true);
             vi.setSystemTime(Date.now() + 5_000);
             await internals.runAttentionMonitor(false);

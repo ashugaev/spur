@@ -2024,6 +2024,7 @@ interface AttentionRuntimeAllowance {
   lifecycleRevision: number;
   configGeneration: number;
 }
+type AttentionRuntimeMode = "ordinary" | "retry";
 
 function isLivePsDeadline(session: Pick<SessionRecord, "status">, runtime: SessionRuntimeSnapshot) {
   return (
@@ -10598,7 +10599,10 @@ export class SessionService {
         await dispatch();
       };
       const effectGate = createConcurrencyGate(1);
-      const pollSession = async (record: SessionRecord): Promise<void> => {
+      const pollSession = async (
+        record: SessionRecord,
+        attentionRuntimeMode: AttentionRuntimeMode,
+      ): Promise<void> => {
         if (this.isDeliveryStopped()) return;
         try {
           // Account and earlier-row reads may have outlived this snapshot.
@@ -10619,7 +10623,7 @@ export class SessionService {
             claudeAccounts,
             allSessions,
             undefined,
-            true,
+            attentionRuntimeMode,
           );
           const observedEpoch = this.statusEpochs.get(record.id);
           const afterGate = await effectGate.run(async () => {
@@ -10659,6 +10663,7 @@ export class SessionService {
       // Bound concurrent observations across workspaces. Siblings share state
       // and run in order. Keep effects serial, including the sweep's git budget.
       const observationGate = createConcurrencyGate(ATTENTION_OBSERVATION_CONCURRENCY);
+      const retryGate = createConcurrencyGate(ATTENTION_OBSERVATION_CONCURRENCY - 1);
       const workspaces = new Map<string, SessionRecord[]>();
       for (const record of liveSessions) {
         const id = workspaceIdOf(record);
@@ -10675,14 +10680,25 @@ export class SessionService {
           ? [...workspaceRows.slice(start), ...workspaceRows.slice(0, start)]
           : workspaceRows;
       const results = await Promise.allSettled(
-        ordered.map(([, records]) =>
-          observationGate.run(async () => {
-            for (const record of records) {
-              if (this.isDeliveryStopped()) return;
-              await pollSession(record);
-            }
-          }),
-        ),
+        ordered.map(([id, records]) => {
+          const observe = (mode: AttentionRuntimeMode) =>
+            observationGate.run(async () => {
+              for (const record of records) {
+                if (this.isDeliveryStopped()) return;
+                await pollSession(record, mode);
+              }
+            });
+          // A read already pending can learn its allowance while queued.
+          // Extend retries only in workspaces that leave a slot for ordinary reads.
+          const mayRetry =
+            this.attentionRuntimeReads.has(id) ||
+            records.some(
+              (record) =>
+                this.attentionRuntimeAllowances.has(`${record.id}\0false`) ||
+                this.attentionRuntimeAllowances.has(`${record.id}\0true`),
+            );
+          return mayRetry ? retryGate.run(() => observe("retry")) : observe("ordinary");
+        }),
       );
       const failure = results.find((result) => result.status === "rejected");
       if (failure) throw failure.reason;
@@ -15846,7 +15862,7 @@ export class SessionService {
     claudeAccounts: { id: string; label?: string; authenticated: boolean }[] | undefined,
     listing: SessionRecord[],
     stillCurrent?: () => boolean,
-    attentionRuntimeDeadline = false,
+    attentionRuntimeMode?: AttentionRuntimeMode,
   ): Promise<
     Awaited<ReturnType<SessionService["enrichWithClassified"]>> & {
       receipt: SessionLifecycleSnapshot;
@@ -15861,7 +15877,7 @@ export class SessionService {
       listing,
       stillCurrent,
       false,
-      attentionRuntimeDeadline,
+      attentionRuntimeMode,
     );
     if (
       enriched.source !== null &&
@@ -33978,7 +33994,8 @@ export class SessionService {
 
   private async readAttentionRuntimeSnapshot(
     session: SessionRecord,
-    fresh = false,
+    fresh: boolean,
+    mode: AttentionRuntimeMode,
   ): Promise<PsDeadlineRuntime> {
     const workspaceId = workspaceIdOf(session);
     if (this.isDeliveryStopped() || this.attentionRuntimeReads.has(workspaceId)) {
@@ -34003,7 +34020,10 @@ export class SessionService {
       allowance.session.agentLaunchId === current.agentLaunchId &&
       sameSessionRuntimeOwner(allowance.session, session) &&
       sameSessionRuntimeOwner(allowance.session, current);
-    if (this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT) {
+    if (
+      (eligible && mode !== "retry") ||
+      this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT
+    ) {
       this.attentionRuntimeNextWorkspace ??= workspaceId;
       throw new AttentionRuntimeReadDeferred();
     }
@@ -35378,7 +35398,7 @@ export class SessionService {
       bypassClearBarrier?: boolean;
       suppressMenuConfirmation?: boolean;
       journalPolicy?: SessionJournalPolicy;
-      attentionRuntimeDeadline?: boolean;
+      attentionRuntimeMode?: AttentionRuntimeMode | undefined;
     },
     observePreparation?: (session: SessionRecord) => void,
   ): Promise<ClassifiedSessionObservation> {
@@ -35763,7 +35783,7 @@ export class SessionService {
       reconcileRuntime?: boolean;
       suppressMenuConfirmation?: boolean;
       journalPolicy?: SessionJournalPolicy;
-      attentionRuntimeDeadline?: boolean;
+      attentionRuntimeMode?: AttentionRuntimeMode | undefined;
     },
     observePreparation?: (session: SessionRecord) => void,
   ): Promise<ClassifiedSessionObservation> {
@@ -35825,8 +35845,8 @@ export class SessionService {
     if (!isTerminalSessionStatus(session.status)) {
       try {
         const readRuntime = (fresh = false) =>
-          options?.attentionRuntimeDeadline
-            ? this.readAttentionRuntimeSnapshot(session, fresh)
+          options?.attentionRuntimeMode
+            ? this.readAttentionRuntimeSnapshot(session, fresh, options.attentionRuntimeMode)
             : fresh
               ? this.readRuntimeSnapshot(session, { fresh: true })
               : this.readRuntimeSnapshot(session);
@@ -37408,7 +37428,7 @@ export class SessionService {
     // Set on the one reclassification after a status move; a second move skips
     // the state publish.
     retried = false,
-    attentionRuntimeDeadline = false,
+    attentionRuntimeMode?: AttentionRuntimeMode,
   ): Promise<{
     view: Omit<SessionListItemView, "lifecycle">;
     classified: ClassifiedSessionObservation;
@@ -37424,7 +37444,7 @@ export class SessionService {
     const inputHasIndependentError = hasIndependentError(session);
     const classified = await this.classifySessionRecord(session, {
       journalPolicy: "read",
-      attentionRuntimeDeadline,
+      attentionRuntimeMode,
     });
     const persisted = this.persistClassifiedTokenUsage(classified.session, classified, "read");
     if (persisted.status === "missing") {
@@ -37464,7 +37484,7 @@ export class SessionService {
         sessionBatch,
         stillCurrent,
         true,
-        attentionRuntimeDeadline,
+        attentionRuntimeMode,
       );
     }
     const reported = this.withReportingError(session);
@@ -37528,7 +37548,7 @@ export class SessionService {
           sessionBatch,
           stillCurrent,
           true,
-          attentionRuntimeDeadline,
+          attentionRuntimeMode,
         );
       dropHeldFailure();
     } else {
@@ -37544,7 +37564,7 @@ export class SessionService {
         sessionBatch,
         undefined,
         false,
-        attentionRuntimeDeadline,
+        attentionRuntimeMode,
       );
     }
     const queuedMessagesView = displayQueuedMessages(session);
@@ -37564,7 +37584,7 @@ export class SessionService {
             sessionBatch,
             stillCurrent,
             true,
-            attentionRuntimeDeadline,
+            attentionRuntimeMode,
           );
         dropHeldFailure();
         const currentMember = requestScoped.deskGroupMembers?.find(
@@ -37590,7 +37610,7 @@ export class SessionService {
             sessionBatch,
             stillCurrent,
             true,
-            attentionRuntimeDeadline,
+            attentionRuntimeMode,
           );
         state =
           hasRetainedSessionError(session) || session.serverErrorAt
