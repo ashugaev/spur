@@ -28097,6 +28097,11 @@ describe("SessionService", () => {
   });
 
   describe("attention-monitor overrun logging", () => {
+    async function drainAttentionRetries(internals: SessionServiceInternals) {
+      const monitor = internals as unknown as { attentionRetryWorkspaces: Map<string, unknown> };
+      await vi.waitFor(() => expect(monitor.attentionRetryWorkspaces.size).toBe(0));
+    }
+
     function claudeMenuRecord(id: string) {
       return parseJsonlRecord(
         JSON.stringify({
@@ -28360,11 +28365,14 @@ describe("SessionService", () => {
     it.each(slowRuntimeCases)(
       "rechecks current runtime without reusing the liveness result of a completed slow observation: %s",
       async (mode) => {
+        if (mode === "exited pane" || mode === "slow absence")
+          mockTimerPromisesSleepWithFakeTimers();
         const { service, internals } = await bootServiceDrainedOfBaselineSweep();
         const monitorTimer = (
           internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
         ).attentionMonitorTimer;
         if (monitorTimer) clearInterval(monitorTimer);
+        (internals as unknown as { stopDashboardCacheLoop(): void }).stopDashboardCacheLoop();
         const multiStage = mode === "multi-stage forced fresh";
         const forced = mode === "forced fresh" || multiStage;
         const record = runningSession({
@@ -28438,8 +28446,9 @@ describe("SessionService", () => {
           if (mode === "exited pane") present = false;
           vi.setSystemTime(start + (multiStage ? 15_000 : 5_000));
           const second = internals.runAttentionMonitor(false);
-          await vi.advanceTimersByTimeAsync(readWindowMs);
+          await vi.advanceTimersByTimeAsync(present ? readWindowMs : 5_000);
           await second;
+          await drainAttentionRetries(internals);
           expect(attentionReads).toEqual(forced ? [false, true, false, true] : [false, false]);
           expect(internals.attentionStates.get(record.id)).toBe(
             mode === "same launch" || forced ? "needs_input:current-question" : undefined,
@@ -28494,19 +28503,18 @@ describe("SessionService", () => {
           return readRuntime(session, options);
         },
       );
-      const start = Date.now();
       try {
         for (let tick = 0; tick < 7; tick += 1) {
-          // Model one suppressed scheduled tick between actual sweeps.
-          vi.setSystemTime(start + tick * 10_000);
           const sweep = internals.runAttentionMonitor(false);
-          await vi.advanceTimersByTimeAsync(3_000);
+          // No scheduled callback runs between these explicit sweeps.
+          // Pending runtime reads can still complete during the skipped tick.
+          await vi.advanceTimersByTimeAsync(10_000);
           await sweep;
           if (tick === 0) {
             expect(joined).toHaveLength(8);
             expect(joined).not.toContain("fleet-8");
           } else if (tick === 1) {
-            expect(joined[8]).toBe("fleet-8");
+            expect(joined.slice(8).find((id) => !joined.slice(0, 8).includes(id))).toBe("fleet-8");
           }
         }
         expect(new Set(internals.attentionStates.keys())).toEqual(new Set(ids));
@@ -28563,6 +28571,7 @@ describe("SessionService", () => {
           expect(sessions.get(id)?.status).toBe("running");
         }
         await internals.runAttentionMonitor(false);
+        await drainAttentionRetries(internals);
         for (const id of slow) {
           expect(attempts.filter((attempt) => attempt === id)).toHaveLength(2);
           expect(internals.lastObservedRunStates.get(id)).toBe("needs_input");
@@ -28636,15 +28645,119 @@ describe("SessionService", () => {
             "Spur needs input [healthy]",
           ]);
           expect(activeRetries.size).toBe(3);
-          expect(internals.attentionMonitorRunning).toBe(true);
+          for (let tick = 1; tick <= (stageCount === 3 ? 3 : 1); tick += 1) {
+            await vi.advanceTimersByTimeAsync(tick === 1 ? 3_500 : 5_000);
+            const healthy = sessions.get("healthy")!;
+            const requestId = `raised-during-retry-${tick}`;
+            sessions.set("healthy", {
+              ...healthy,
+              taskStatusRevision: tick + 1,
+              taskStatus: {
+                ...healthy.taskStatus!,
+                revision: tick + 1,
+                request: {
+                  id: requestId,
+                  askedAt: new Date().toISOString(),
+                  questions: [{ question: "Which target?", options: [], images: [] }],
+                  answers: [],
+                },
+              },
+            });
+            await internals.runAttentionMonitor(false);
+            expect(activeRetries.size).toBeGreaterThan(0);
+            expect(internals.attentionStates.get("healthy")).toBe(`needs_input:${requestId}`);
+            expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(tick + 1);
+            expect(internals.attentionMonitorRunning).toBe(false);
+          }
         } finally {
-          await vi.advanceTimersByTimeAsync(duration * 2);
+          await vi.advanceTimersByTimeAsync(duration * 2 + 500);
           await retry;
+          const remaining = internals.runAttentionMonitor(false);
+          await vi.advanceTimersByTimeAsync(duration * 2 + 500);
+          await remaining;
           service.dispose();
         }
         expect(peakRetries).toBe(3);
         for (const id of ids) expect(internals.lastObservedRunStates.get(id)).toBe("waiting");
         expect(internals.attentionMonitorRunning).toBe(false);
+      },
+    );
+
+    it.each(["old launch", "unused forced read"] as const)(
+      "does not queue a healthy workspace behind retries for an allowance from an %s",
+      async (reason) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const ids = ["slow-1", "slow-2", "slow-3"];
+        const slow = ids.map((id) => runningSession({ id, worktree: false }));
+        const healthy = runningSession({
+          id: "healthy",
+          worktree: false,
+          agentLaunchId: "current",
+          taskStatusRevision: 1,
+          taskStatus: {
+            state: "needs_input",
+            agentLaunchId: "current",
+            revision: 1,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        createSessionStore(...slow, healthy);
+        const fixture = internals as unknown as {
+          attentionRuntimeAllowances: Map<
+            string,
+            {
+              session: SessionRecord;
+              deadlineMs: number;
+              statusEpoch: number | undefined;
+              lifecycleRevision: number;
+              configGeneration: number;
+            }
+          >;
+          configGeneration: number;
+        };
+        for (const record of [...slow, healthy]) {
+          const appliesToForcedRead = record === healthy && reason === "unused forced read";
+          fixture.attentionRuntimeAllowances.set(`${record.id}\0${appliesToForcedRead}`, {
+            session:
+              record === healthy && reason === "old launch"
+                ? { ...record, agentLaunchId: "retired" }
+                : record,
+            deadlineMs: 10_000,
+            statusEpoch: undefined,
+            lifecycleRevision: internals.lifecycle.snapshot(record.id).revision,
+            configGeneration: fixture.configGeneration,
+          });
+        }
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const active = new Set<string>();
+        const readRuntime = internals.readRuntimeSnapshot.bind(internals);
+        vi.spyOn(internals, "readRuntimeSnapshot").mockImplementation(
+          async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
+            if (options?.signal && ids.includes(session.id)) {
+              active.add(session.id);
+              await held;
+              active.delete(session.id);
+            }
+            return readRuntime(session, options);
+          },
+        );
+        const sweep = internals.runAttentionMonitor(false);
+        try {
+          await vi.waitFor(() =>
+            expect(internals.attentionStates.get("healthy")).toBe("needs_input:"),
+          );
+          expect(active.size).toBe(3);
+          await sweep;
+          expect(internals.attentionMonitorRunning).toBe(false);
+        } finally {
+          release();
+          await sweep;
+          await vi.advanceTimersByTimeAsync(0);
+          service.dispose();
+        }
       },
     );
 
@@ -28692,6 +28805,7 @@ describe("SessionService", () => {
           } finally {
             releaseSlow();
             await sweep;
+            await drainAttentionRetries(internals);
           }
           expect(attempts).toHaveLength(ids.length);
           expect(new Set(attempts)).toEqual(new Set(ids));

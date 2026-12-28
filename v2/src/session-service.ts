@@ -4946,6 +4946,17 @@ export class SessionService {
   private readonly paneChildFallbackNotified = new Set<string>();
   private attentionMonitorTimer: NodeJS.Timeout | null = null;
   private attentionMonitorRunning = false;
+  private readonly attentionObservationGate = createConcurrencyGate(
+    ATTENTION_OBSERVATION_CONCURRENCY,
+  );
+  private readonly attentionEffectGate = createConcurrencyGate(1);
+  private readonly attentionRetryGate = createConcurrencyGate(
+    ATTENTION_OBSERVATION_CONCURRENCY - 1,
+  );
+  private readonly attentionRetryWorkspaces = new Map<
+    string,
+    { started: boolean; canceled: boolean }
+  >();
   private readonly attentionRuntimeReads = new Map<string, AbortController>();
   // At most two allowances per live session, one for each read mode. Keep
   // them until admission so a skipped sweep or rotation cannot erase the retry.
@@ -10434,14 +10445,9 @@ export class SessionService {
     this.attentionMonitorSuppressedTicks = 0;
 
     try {
-      const nextStates = new Map<string, AttentionEdge>();
-      const nextRunStates = new Map<string, SessionState>();
       const allSessions = listSessions(this.config.dataDir);
       const liveSessions = allSessions.filter(
         (session) => !isTerminalSessionStatus(session.status),
-      );
-      const snapshotEpochs = new Map(
-        liveSessions.map((session) => [session.id, this.statusEpochs.get(session.id) ?? 0]),
       );
       // Run the sweep before the per-session loop, off this same liveIds
       // snapshot, so a session that throws below (see the per-session
@@ -10450,6 +10456,11 @@ export class SessionService {
       // liveIds, so nothing the loop is about to populate for a live id is at
       // risk of being evicted on this same pass.
       const liveIds = new Set(liveSessions.map((session) => session.id));
+      for (const states of [this.attentionStates, this.lastObservedRunStates]) {
+        for (const id of states.keys()) {
+          if (!liveIds.has(id)) states.delete(id);
+        }
+      }
       for (const [key, allowance] of this.attentionRuntimeAllowances) {
         if (!liveIds.has(allowance.session.id)) {
           this.attentionRuntimeAllowances.delete(key);
@@ -10458,16 +10469,46 @@ export class SessionService {
       this.pruneSessionScopedState(liveIds);
       this.pruneFullViewCache(new Set(allSessions.map((session) => session.id)));
       const claudeAccounts = await this.computeClaudeAccountsView();
-      this.prCheckGitSpentMs = 0;
-      const carryPrevious = (sessionId: string): void => {
+      await this.attentionEffectGate.run(async () => {
+        this.prCheckGitSpentMs = 0;
+      });
+      const createBatch = () => ({
+        attention: new Map<string, AttentionEdge>(),
+        runStates: new Map<string, SessionState>(),
+      });
+      type AttentionBatch = ReturnType<typeof createBatch>;
+      const ordinary = createBatch();
+      const carryPrevious = (sessionId: string, batch: AttentionBatch): void => {
         const previousAttention = this.attentionStates.get(sessionId);
-        if (previousAttention !== undefined) nextStates.set(sessionId, previousAttention);
+        if (previousAttention !== undefined) batch.attention.set(sessionId, previousAttention);
         const previousRunState = this.lastObservedRunStates.get(sessionId);
-        if (previousRunState !== undefined) nextRunStates.set(sessionId, previousRunState);
+        if (previousRunState !== undefined) batch.runStates.set(sessionId, previousRunState);
+      };
+      const commitBatch = (
+        records: SessionRecord[],
+        batch: AttentionBatch,
+        retry = false,
+      ): void => {
+        if (this.isDeliveryStopped()) return;
+        // Retry workspaces can finish between ordinary ticks. Commit only
+        // the rows this batch owns so neither path replaces the other's state.
+        for (const { id } of records) {
+          if (retry) {
+            const current = readSession(this.config.dataDir, id);
+            if (!current || isTerminalSessionStatus(current.status)) continue;
+          }
+          const attention = batch.attention.get(id);
+          if (attention === undefined) this.attentionStates.delete(id);
+          else this.attentionStates.set(id, attention);
+          const runState = batch.runStates.get(id);
+          if (runState === undefined) this.lastObservedRunStates.delete(id);
+          else this.lastObservedRunStates.set(id, runState);
+        }
       };
       const applyObservation = async (
         session: SessionRecord,
         observation: Awaited<ReturnType<SessionService["enrichFullView"]>>,
+        batch: AttentionBatch,
       ): Promise<(() => Promise<void>) | undefined> => {
         if (this.isDeliveryStopped()) return;
         const { view, classified, detectionOnlyError } = observation;
@@ -10484,9 +10525,9 @@ export class SessionService {
             void this.trackBackgroundLoop(
               this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
             );
-            carryPrevious(view.id);
+            carryPrevious(view.id, batch);
           } else if (!(await this.stopForTokenBudget(view))) {
-            carryPrevious(view.id);
+            carryPrevious(view.id, batch);
           }
           return;
         }
@@ -10496,7 +10537,7 @@ export class SessionService {
         await this.checkPrForSession(session, discoveryState);
         if (this.isDeliveryStopped()) return;
         if (psDeadline || detectionOnlyError) {
-          carryPrevious(view.id);
+          carryPrevious(view.id, batch);
           return;
         }
         if (
@@ -10505,12 +10546,12 @@ export class SessionService {
           (view.request || view.stateSource === "task_status") &&
           !(await this.attentionRequestIsCurrent(view, classified.session))
         ) {
-          carryPrevious(view.id);
+          carryPrevious(view.id, batch);
           return;
         }
         if (this.isDeliveryStopped()) return;
         const prevRunState = this.lastObservedRunStates.get(view.id);
-        if (view.request?.kind !== "menu") nextRunStates.set(view.id, view.state);
+        if (view.request?.kind !== "menu") batch.runStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {
           await this.maybeNudgeForgottenReply(view);
         }
@@ -10538,7 +10579,7 @@ export class SessionService {
             void this.trackBackgroundLoop(
               this.runAttentionStop(session, () => this.parkStaleSession(view)),
             );
-            carryPrevious(view.id);
+            carryPrevious(view.id, batch);
           } else {
             await this.parkStaleSession(view);
           }
@@ -10572,7 +10613,7 @@ export class SessionService {
             ? `${attention}:launch-hold:${launchHoldAt}`
             : `${attention}:${view.request?.id ?? ""}`;
         const dispatch = async (): Promise<void> => {
-          nextStates.set(view.id, edge);
+          batch.attention.set(view.id, edge);
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
@@ -10588,33 +10629,29 @@ export class SessionService {
           // must not hold the shared gate or precede another gate wait.
           return async () => {
             if (!(await this.attentionRequestIsCurrent(view, classified.session))) {
-              carryPrevious(view.id);
+              carryPrevious(view.id, batch);
               return;
             }
             if (this.isDeliveryStopped()) return;
-            nextRunStates.set(view.id, view.state);
+            batch.runStates.set(view.id, view.state);
             await dispatch();
           };
         }
         await dispatch();
       };
-      const effectGate = createConcurrencyGate(1);
       const pollSession = async (
         record: SessionRecord,
         attentionRuntimeMode: AttentionRuntimeMode,
+        batch: AttentionBatch,
       ): Promise<void> => {
         if (this.isDeliveryStopped()) return;
         try {
           // Account and earlier-row reads may have outlived this snapshot.
-          const current = readSession(this.config.dataDir, record.id);
-          if (!current || isTerminalSessionStatus(current.status)) return;
-          const session =
-            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id)
-              ? record
-              : current;
+          const session = readSession(this.config.dataDir, record.id);
+          if (!session || isTerminalSessionStatus(session.status)) return;
           this.refreshSessionToolsOnce(session);
           if (this.attentionStopsInFlight.has(session.id)) {
-            carryPrevious(session.id);
+            carryPrevious(session.id, batch);
             return;
           }
           this.warnIfTokenBudgetUnenforced(session);
@@ -10626,12 +10663,20 @@ export class SessionService {
             attentionRuntimeMode,
           );
           const observedEpoch = this.statusEpochs.get(record.id);
-          const afterGate = await effectGate.run(async () => {
-            if (observedEpoch !== this.statusEpochs.get(record.id)) {
-              carryPrevious(record.id);
+          const afterGate = await this.attentionEffectGate.run(async () => {
+            const current = readSession(this.config.dataDir, record.id);
+            if (
+              !current ||
+              isTerminalSessionStatus(current.status) ||
+              observedEpoch !== this.statusEpochs.get(record.id) ||
+              current.status !== observation.classified.session.status ||
+              current.agentLaunchId !== observation.classified.session.agentLaunchId ||
+              !sameSessionRuntimeOwner(current, observation.classified.session)
+            ) {
+              carryPrevious(record.id, batch);
               return;
             }
-            return applyObservation(session, observation);
+            return applyObservation(current, observation, batch);
           });
           await afterGate?.();
         } catch (error) {
@@ -10649,7 +10694,7 @@ export class SessionService {
           // working->waiting edge landing on the very next tick would
           // otherwise never see its "working" predecessor). Only carry
           // forward what was actually observed before; never invent one.
-          carryPrevious(record.id);
+          carryPrevious(record.id, batch);
           if (failure instanceof AttentionRuntimeReadDeferred) return;
           const message = failure instanceof Error ? failure.message : String(failure);
           this.logEvent("session.attention_monitor.session_failed", {
@@ -10662,8 +10707,6 @@ export class SessionService {
       };
       // Bound concurrent observations across workspaces. Siblings share state
       // and run in order. Keep effects serial, including the sweep's git budget.
-      const observationGate = createConcurrencyGate(ATTENTION_OBSERVATION_CONCURRENCY);
-      const retryGate = createConcurrencyGate(ATTENTION_OBSERVATION_CONCURRENCY - 1);
       const workspaces = new Map<string, SessionRecord[]>();
       for (const record of liveSessions) {
         const id = workspaceIdOf(record);
@@ -10679,26 +10722,77 @@ export class SessionService {
         start > 0
           ? [...workspaceRows.slice(start), ...workspaceRows.slice(0, start)]
           : workspaceRows;
-      const results = await Promise.allSettled(
-        ordered.map(([id, records]) => {
-          const observe = (mode: AttentionRuntimeMode) =>
-            observationGate.run(async () => {
-              for (const record of records) {
-                if (this.isDeliveryStopped()) return;
-                await pollSession(record, mode);
-              }
-            });
-          // A read already pending can learn its allowance while queued.
-          // Extend retries only in workspaces that leave a slot for ordinary reads.
-          const mayRetry =
-            this.attentionRuntimeReads.has(id) ||
-            records.some(
-              (record) =>
-                this.attentionRuntimeAllowances.has(`${record.id}\0false`) ||
-                this.attentionRuntimeAllowances.has(`${record.id}\0true`),
+      const observe = (
+        records: SessionRecord[],
+        mode: AttentionRuntimeMode,
+        batch: AttentionBatch,
+      ) =>
+        this.attentionObservationGate.run(async () => {
+          for (const record of records) {
+            if (this.isDeliveryStopped()) return;
+            await pollSession(record, mode, batch);
+          }
+        });
+      const ordinaryRows: SessionRecord[] = [];
+      const ordinaryWorkspaces: SessionRecord[][] = [];
+      const canRetry = (records: SessionRecord[]) =>
+        records.some((record) => {
+          if (
+            !this.attentionRuntimeAllowances.has(`${record.id}\0false`) &&
+            !this.attentionRuntimeAllowances.has(`${record.id}\0true`)
+          ) {
+            return false;
+          }
+          try {
+            const current = readSession(this.config.dataDir, record.id);
+            return (
+              current &&
+              !isTerminalSessionStatus(current.status) &&
+              (this.currentAttentionRuntimeAllowance(current, false) ||
+                (this.psDeadlineDelivery.has(current.id) &&
+                  this.currentAttentionRuntimeAllowance(current, true)))
             );
-          return mayRetry ? retryGate.run(() => observe("retry")) : observe("ordinary");
-        }),
+          } catch {
+            // Route unreadable records through the ordinary row error path.
+            return false;
+          }
+        });
+      for (const [id, records] of ordered) {
+        const queued = this.attentionRetryWorkspaces.get(id);
+        if (queued?.started) continue;
+        const mayRetry = canRetry(records);
+        if (queued && !queued.canceled) {
+          if (mayRetry) continue;
+          queued.canceled = true;
+        }
+        if (mayRetry && !queued) {
+          if (this.attentionRetryWorkspaces.size >= workspaces.size) {
+            this.attentionRuntimeNextWorkspace ??= id;
+            continue;
+          }
+          const entry = { started: false, canceled: false };
+          this.attentionRetryWorkspaces.set(id, entry);
+          const retry = createBatch();
+          void this.trackBackgroundLoop(
+            this.attentionRetryGate
+              .run(async () => {
+                if (entry.canceled || this.isDeliveryStopped() || !canRetry(records)) return;
+                entry.started = true;
+                await observe(records, "retry", retry);
+                commitBatch(records, retry, true);
+              })
+              .finally(() => this.attentionRetryWorkspaces.delete(id)),
+          );
+        } else {
+          ordinaryRows.push(...records);
+          ordinaryWorkspaces.push(records);
+        }
+      }
+      // Let newly admitted retries request their slots before queuing the
+      // ordinary rows. The retry gate still leaves one ordinary slot free.
+      await Promise.resolve();
+      const results = await Promise.allSettled(
+        ordinaryWorkspaces.map((records) => observe(records, "ordinary", ordinary)),
       );
       const failure = results.find((result) => result.status === "rejected");
       if (failure) throw failure.reason;
@@ -10707,14 +10801,7 @@ export class SessionService {
       // out as one `gh api graphql` per repo instead of one call per branch.
       await flushPrLookups();
       if (this.isDeliveryStopped()) return;
-      this.attentionStates.clear();
-      for (const [sessionId, attention] of nextStates) {
-        this.attentionStates.set(sessionId, attention);
-      }
-      this.lastObservedRunStates.clear();
-      for (const [sessionId, runState] of nextRunStates) {
-        this.lastObservedRunStates.set(sessionId, runState);
-      }
+      commitBatch(ordinaryRows, ordinary);
     } finally {
       this.attentionMonitorRunning = false;
     }
@@ -33992,6 +34079,27 @@ export class SessionService {
     });
   }
 
+  private currentAttentionRuntimeAllowance(
+    session: SessionRecord,
+    fresh: boolean,
+  ): AttentionRuntimeAllowance | undefined {
+    const allowance = this.attentionRuntimeAllowances.get(`${session.id}\0${fresh}`);
+    if (!allowance) return undefined;
+    const lifecycle = this.lifecycle.snapshot(session.id);
+    if (
+      allowance.statusEpoch === this.statusEpochs.get(session.id) &&
+      allowance.lifecycleRevision === lifecycle.revision &&
+      lifecycle.operation?.phase !== "pending" &&
+      allowance.configGeneration === this.configGeneration &&
+      allowance.session.status === session.status &&
+      allowance.session.agentLaunchId === session.agentLaunchId &&
+      sameSessionRuntimeOwner(allowance.session, session)
+    ) {
+      return allowance;
+    }
+    return undefined;
+  }
+
   private async readAttentionRuntimeSnapshot(
     session: SessionRecord,
     fresh: boolean,
@@ -34005,23 +34113,18 @@ export class SessionService {
     const lifecycle = this.lifecycle.snapshot(session.id);
     const configGeneration = this.configGeneration;
     const key = `${session.id}\0${fresh}`;
-    const allowance = this.attentionRuntimeAllowances.get(key);
-    const current = allowance ? readSession(this.config.dataDir, session.id) : null;
-    const eligible =
-      allowance &&
+    const current = this.attentionRuntimeAllowances.has(key)
+      ? readSession(this.config.dataDir, session.id)
+      : null;
+    const allowance =
       current &&
-      allowance.statusEpoch === statusEpoch &&
-      allowance.lifecycleRevision === lifecycle.revision &&
-      lifecycle.operation?.phase !== "pending" &&
-      allowance.configGeneration === configGeneration &&
-      allowance.session.status === session.status &&
-      allowance.session.status === current.status &&
-      allowance.session.agentLaunchId === session.agentLaunchId &&
-      allowance.session.agentLaunchId === current.agentLaunchId &&
-      sameSessionRuntimeOwner(allowance.session, session) &&
-      sameSessionRuntimeOwner(allowance.session, current);
+      current.status === session.status &&
+      current.agentLaunchId === session.agentLaunchId &&
+      sameSessionRuntimeOwner(current, session)
+        ? this.currentAttentionRuntimeAllowance(current, fresh)
+        : undefined;
     if (
-      (eligible && mode !== "retry") ||
+      (allowance && mode !== "retry") ||
       this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT
     ) {
       this.attentionRuntimeNextWorkspace ??= workspaceId;
@@ -34060,10 +34163,7 @@ export class SessionService {
     const deferred = new Promise<never>((_, reject) => {
       const defer = () => reject(new AttentionRuntimeReadDeferred());
       controller.signal.addEventListener("abort", defer, { once: true });
-      deadline = setTimeout(
-        defer,
-        eligible ? allowance.deadlineMs : ATTENTION_RUNTIME_READ_DEADLINE_MS,
-      );
+      deadline = setTimeout(defer, allowance?.deadlineMs ?? ATTENTION_RUNTIME_READ_DEADLINE_MS);
     });
     try {
       const runtime = await Promise.race([pending, deferred]);
