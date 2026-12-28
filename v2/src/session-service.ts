@@ -5240,7 +5240,7 @@ export class SessionService {
   private readonly prCheckTrackers = new Map<string, PrCheckTracker>();
   private readonly prCheckRuns = new Set<Promise<void>>();
   /** Git wall clock spent by the current sweep resolving PR discovery targets. */
-  private prCheckGitSpentMs = 0;
+  private prCheckGitBudget = { spentMs: 0 };
   private sidecarPortLock: Promise<void> = Promise.resolve();
   // One in-flight startup verdict per owner+sidecar, registered while the port
   // lock is held and removed by identity on settle.
@@ -10449,6 +10449,9 @@ export class SessionService {
       const liveSessions = allSessions.filter(
         (session) => !isTerminalSessionStatus(session.status),
       );
+      const snapshotEpochs = new Map(
+        liveSessions.map((session) => [session.id, this.statusEpochs.get(session.id) ?? 0]),
+      );
       // Run the sweep before the per-session loop, off this same liveIds
       // snapshot, so a session that throws below (see the per-session
       // try/catch) can never skip reclamation for the rest of the daemon's
@@ -10469,12 +10472,18 @@ export class SessionService {
       this.pruneSessionScopedState(liveIds);
       this.pruneFullViewCache(new Set(allSessions.map((session) => session.id)));
       const claudeAccounts = await this.computeClaudeAccountsView();
-      await this.attentionEffectGate.run(async () => {
-        this.prCheckGitSpentMs = 0;
-      });
+      this.prCheckGitBudget = { spentMs: 0 };
       const createBatch = () => ({
         attention: new Map<string, AttentionEdge>(),
         runStates: new Map<string, SessionState>(),
+        owners: new Map<
+          string,
+          {
+            session: SessionRecord;
+            lifecycle: SessionLifecycleSnapshot;
+            statusEpoch: number | undefined;
+          }
+        >(),
       });
       type AttentionBatch = ReturnType<typeof createBatch>;
       const ordinary = createBatch();
@@ -10484,23 +10493,37 @@ export class SessionService {
         const previousRunState = this.lastObservedRunStates.get(sessionId);
         if (previousRunState !== undefined) batch.runStates.set(sessionId, previousRunState);
       };
-      const commitBatch = (
-        records: SessionRecord[],
-        batch: AttentionBatch,
-        retry = false,
-      ): void => {
+      const commitBatch = (batch: AttentionBatch): void => {
         if (this.isDeliveryStopped()) return;
         // Retry workspaces can finish between ordinary ticks. Commit only
         // the rows this batch owns so neither path replaces the other's state.
-        for (const { id } of records) {
-          if (retry) {
-            const current = readSession(this.config.dataDir, id);
-            if (!current || isTerminalSessionStatus(current.status)) continue;
-          }
+        for (const [id, owner] of batch.owners) {
           const attention = batch.attention.get(id);
+          const runState = batch.runStates.get(id);
+          if (
+            attention === this.attentionStates.get(id) &&
+            runState === this.lastObservedRunStates.get(id)
+          ) {
+            continue;
+          }
+          const current = readSession(this.config.dataDir, id);
+          const lifecycle = this.lifecycle.snapshot(id);
+          if (
+            !current ||
+            isTerminalSessionStatus(current.status) ||
+            owner.statusEpoch !== this.statusEpochs.get(id) ||
+            owner.lifecycle.instanceId !== lifecycle.instanceId ||
+            owner.lifecycle.revision !== lifecycle.revision ||
+            owner.lifecycle.operation !== lifecycle.operation ||
+            current.status !== owner.session.status ||
+            current.agentLaunchId !== owner.session.agentLaunchId ||
+            current.taskStatusRevision !== owner.session.taskStatusRevision ||
+            !sameSessionRuntimeOwner(current, owner.session)
+          ) {
+            continue;
+          }
           if (attention === undefined) this.attentionStates.delete(id);
           else this.attentionStates.set(id, attention);
-          const runState = batch.runStates.get(id);
           if (runState === undefined) this.lastObservedRunStates.delete(id);
           else this.lastObservedRunStates.set(id, runState);
         }
@@ -10647,8 +10670,14 @@ export class SessionService {
         if (this.isDeliveryStopped()) return;
         try {
           // Account and earlier-row reads may have outlived this snapshot.
-          const session = readSession(this.config.dataDir, record.id);
-          if (!session || isTerminalSessionStatus(session.status)) return;
+          const current = readSession(this.config.dataDir, record.id);
+          if (!current) return;
+          const session =
+            attentionRuntimeMode === "ordinary" &&
+            (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id)
+              ? record
+              : current;
+          if (isTerminalSessionStatus(session.status)) return;
           this.refreshSessionToolsOnce(session);
           if (this.attentionStopsInFlight.has(session.id)) {
             carryPrevious(session.id, batch);
@@ -10676,6 +10705,11 @@ export class SessionService {
               carryPrevious(record.id, batch);
               return;
             }
+            batch.owners.set(record.id, {
+              session: current,
+              lifecycle: this.lifecycle.snapshot(record.id),
+              statusEpoch: observedEpoch,
+            });
             return applyObservation(current, observation, batch);
           });
           await afterGate?.();
@@ -10733,7 +10767,6 @@ export class SessionService {
             await pollSession(record, mode, batch);
           }
         });
-      const ordinaryRows: SessionRecord[] = [];
       const ordinaryWorkspaces: SessionRecord[][] = [];
       const canRetry = (records: SessionRecord[]) =>
         records.some((record) => {
@@ -10779,18 +10812,17 @@ export class SessionService {
                 if (entry.canceled || this.isDeliveryStopped() || !canRetry(records)) return;
                 entry.started = true;
                 await observe(records, "retry", retry);
-                commitBatch(records, retry, true);
+                commitBatch(retry);
               })
               .finally(() => this.attentionRetryWorkspaces.delete(id)),
           );
         } else {
-          ordinaryRows.push(...records);
           ordinaryWorkspaces.push(records);
         }
       }
       // Let newly admitted retries request their slots before queuing the
       // ordinary rows. The retry gate still leaves one ordinary slot free.
-      await Promise.resolve();
+      if (this.attentionRetryWorkspaces.size > 0) await Promise.resolve();
       const results = await Promise.allSettled(
         ordinaryWorkspaces.map((records) => observe(records, "ordinary", ordinary)),
       );
@@ -10801,7 +10833,7 @@ export class SessionService {
       // out as one `gh api graphql` per repo instead of one call per branch.
       await flushPrLookups();
       if (this.isDeliveryStopped()) return;
-      commitBatch(ordinaryRows, ordinary);
+      commitBatch(ordinary);
     } finally {
       this.attentionMonitorRunning = false;
     }
@@ -11755,14 +11787,15 @@ export class SessionService {
 
     // Past here the sweep pays for git. Out of budget means "next sweep", with
     // the throttle deliberately left untouched.
-    if (this.prCheckGitSpentMs >= PR_CHECK_GIT_BUDGET_MS) {
+    const budget = this.prCheckGitBudget;
+    if (budget.spentMs >= PR_CHECK_GIT_BUDGET_MS) {
       return;
     }
     const gitStartedAt = Date.now();
     const discoveryBranch = await resolvePrDiscoveryBranch(session.worktreePath, session.branch);
     // git only, no GitHub budget, and memoized per worktree.
     const slug = await resolvePrLookupRepo(session.worktreePath);
-    this.prCheckGitSpentMs += Date.now() - gitStartedAt;
+    budget.spentMs += Date.now() - gitStartedAt;
     tracker.discovery = { branch: discoveryBranch, slug, resolvedAt: Date.now() };
 
     tracker.lastCheckAt = Date.now();
@@ -36004,7 +36037,14 @@ export class SessionService {
         session.stopReason === "token_budget" ||
         isStaleParked(session);
       const current = protectedSnapshot ? session : observed;
-      // This observation lost ownership and must leave the current log edge intact.
+      // Leave the current log edge intact unless this records the end of the same launch.
+      if (
+        isTerminalSessionStatus(session.status) &&
+        session.agentLaunchId === observed.agentLaunchId &&
+        sameSessionRuntimeOwner(session, observed)
+      ) {
+        this.lastClassifiedLogStates.delete(session.id);
+      }
       return {
         session: current,
         runtime: {

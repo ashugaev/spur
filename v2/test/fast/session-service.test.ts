@@ -28102,6 +28102,89 @@ describe("SessionService", () => {
       await vi.waitFor(() => expect(monitor.attentionRetryWorkspaces.size).toBe(0));
     }
 
+    it("discards an old launch's attention edge when its retry waits on a sibling", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const launch = "original-launch";
+      const asked = {
+        state: "needs_input" as const,
+        agentLaunchId: launch,
+        revision: 1,
+        updatedAt: new Date().toISOString(),
+      };
+      const anchor = runningSession({
+        id: "anchor",
+        worktree: false,
+        agentLaunchId: launch,
+        taskStatusRevision: 1,
+        taskStatus: asked,
+      });
+      const sessions = createSessionStore(
+        anchor,
+        runningSession({ id: "sibling", workspaceId: anchor.id, worktree: false }),
+      );
+      const fixture = internals as unknown as {
+        attentionRuntimeAllowances: Map<
+          string,
+          {
+            session: SessionRecord;
+            deadlineMs: number;
+            statusEpoch: number | undefined;
+            lifecycleRevision: number;
+            configGeneration: number;
+          }
+        >;
+        configGeneration: number;
+        enrichFullView(record: SessionRecord, ...args: unknown[]): Promise<unknown>;
+      };
+      fixture.attentionRuntimeAllowances.set(`${anchor.id}\0false`, {
+        session: anchor,
+        deadlineMs: 2_000,
+        statusEpoch: undefined,
+        lifecycleRevision: internals.lifecycle.snapshot(anchor.id).revision,
+        configGeneration: fixture.configGeneration,
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let siblingWaiting = false;
+      const enrich = fixture.enrichFullView.bind(fixture);
+      vi.spyOn(fixture, "enrichFullView").mockImplementation(async (record, ...args) => {
+        if (record.id === "sibling") {
+          siblingWaiting = true;
+          await held;
+        }
+        return enrich(record, ...args);
+      });
+      sendDesktopNotificationMock.mockClear();
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await vi.waitFor(() => expect(siblingWaiting).toBe(true));
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        sessions.set(anchor.id, {
+          ...anchor,
+          agentLaunchId: "replacement-launch",
+          taskStatusRevision: 2,
+          taskStatus: { ...asked, agentLaunchId: "replacement-launch", revision: 2 },
+        });
+        release();
+        await sweep;
+        await drainAttentionRetries(internals);
+        expect(internals.attentionStates.has(anchor.id)).toBe(false);
+        expect(internals.lastObservedRunStates.has(anchor.id)).toBe(false);
+        await internals.runAttentionMonitor(false);
+        await internals.runAttentionMonitor(false);
+        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
+          "Spur needs input [anchor]",
+          "Spur needs input [anchor]",
+        ]);
+      } finally {
+        release();
+        await sweep;
+        service.dispose();
+      }
+    });
+
     function claudeMenuRecord(id: string) {
       return parseJsonlRecord(
         JSON.stringify({
