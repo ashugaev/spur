@@ -81,7 +81,10 @@ describe("FileAttachmentTextarea", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Queue" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Clear text" })).toHaveClass("min-h-11", "min-w-11");
+    const clear = screen.getByRole("button", { name: "Clear text" });
+    expect(clear).toHaveClass("size-11");
+    expect(clear).not.toHaveClass("border");
+    expect(clear.firstElementChild).toHaveClass("size-3");
     expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
     const tools = screen.getByRole("button", { name: "Attach file" }).parentElement;
     expect(tools).toHaveClass("flex-1", "justify-between");
@@ -107,9 +110,11 @@ describe("FileAttachmentTextarea", () => {
         voice={makeVoiceInput({ recording, hasRetainedTake: !recording })}
       />,
     );
-    const controls = screen.getByRole("button", { name: label }).parentElement;
-    expect(controls).toHaveClass("flex");
-    expect(controls).not.toHaveClass("absolute", "flex-col");
+    const control = screen.getByRole("button", { name: label });
+    expect(control).toHaveClass("h-8", "w-8", "border", "after:-inset-[7px]");
+    const stack = recording ? control.parentElement?.parentElement : control.parentElement;
+    expect(stack).toHaveClass("flex-col", "gap-3");
+    expect(stack).not.toHaveClass("absolute");
   });
 
   beforeEach(() => {

@@ -7186,6 +7186,22 @@ describe("SessionDetail artifacts", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
 
+    it("keeps matching framed Queue and Send controls beside the phone draft", async () => {
+      mockPhoneSession([]);
+      render(<SessionDetail sessionId="api-a1" />);
+      fireEvent.click(await screen.findByRole("button", { name: "Chat" }));
+      const draft = screen.getByRole("textbox", { name: "Message" });
+      fireEvent.change(draft, { target: { value: "Follow up" } });
+      const queue = screen.getByRole("button", { name: "Queue" });
+      const send = screen.getByRole("button", { name: "Send now" });
+      expect(queue).toHaveClass("border", "h-8", "border-[var(--color-border-strong)]");
+      expect(send).toHaveClass("border", "h-8", "border-[var(--color-accent)]");
+      expect(send).toHaveTextContent(/^Send$/);
+      fireEvent.click(screen.getByRole("button", { name: "Clear message" }));
+      expect(draft).toHaveValue("");
+      expect(draft).toHaveFocus();
+    });
+
     it("shows one phone answer surface and suspends it while browsing session context", async () => {
       const phoneQuestion = {
         state: "needs_input",

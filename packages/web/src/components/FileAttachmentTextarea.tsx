@@ -1,6 +1,6 @@
 "use client";
 
-import { INPUT_CLASS } from "@/design/classes";
+import { FOCUS_RING_CLASS, INPUT_CLASS } from "@/design/classes";
 import { filesFromDataTransfer, type FileAttachment } from "@/lib/file-attachments";
 import { CloseIcon } from "@/components/icons/CloseIcon";
 import { VoiceControls } from "@/components/VoiceInput";
@@ -80,7 +80,11 @@ export function FileAttachmentTextarea({
       {(value.length > 0 || onClear) && !voice?.recording ? (
         <button
           aria-label={effectiveClearLabel}
-          className={`${COMPOSER_TOOL_BUTTON_CLASS} absolute ${toolbar ? "right-1 top-1 min-h-11 min-w-11" : "right-2 top-2"}`}
+          className={
+            toolbar
+              ? `${FOCUS_RING_CLASS} absolute right-0 top-0 inline-flex size-11 items-center justify-center text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]`
+              : `${COMPOSER_TOOL_BUTTON_CLASS} absolute right-2 top-2`
+          }
           onClick={() => {
             if (onClear) onClear();
             else onChange("");
@@ -89,7 +93,7 @@ export function FileAttachmentTextarea({
           title={effectiveClearLabel}
           type="button"
         >
-          <CloseIcon />
+          <CloseIcon className={toolbar ? "size-3" : undefined} />
         </button>
       ) : null}
 
@@ -116,17 +120,28 @@ export function FileAttachmentTextarea({
         <div
           className={
             toolbar
-              ? "flex flex-1 items-center justify-between [&_button]:size-11 [&_button]:border-0"
+              ? "flex flex-1 items-end justify-between"
               : "pointer-events-auto flex items-center gap-1.5"
           }
         >
-          <FilePickerButton onAddFiles={onAddFiles} />
+          <FilePickerButton
+            className={
+              toolbar
+                ? `${FOCUS_RING_CLASS} inline-flex size-11 items-center justify-center`
+                : undefined
+            }
+            onAddFiles={onAddFiles}
+          />
           {voice ? (
             <VoiceControls
-              className={COMPOSER_TOOL_BUTTON_CLASS}
+              className={
+                toolbar
+                  ? `${COMPOSER_TOOL_BUTTON_CLASS} relative after:absolute after:-inset-[7px]`
+                  : COMPOSER_TOOL_BUTTON_CLASS
+              }
               groupClassName={
                 toolbar
-                  ? "flex"
+                  ? "flex flex-col gap-3"
                   : "absolute bottom-0 right-0 z-10 flex flex-col items-center gap-1.5"
               }
               recordingActionGroupClassName={
@@ -136,7 +151,9 @@ export function FileAttachmentTextarea({
               }
               showRecordingCancel
               slotClassName={
-                toolbar ? undefined : "relative inline-flex h-8 w-8 items-end justify-end"
+                toolbar
+                  ? "inline-flex flex-col gap-3 p-1.5"
+                  : "relative inline-flex h-8 w-8 items-end justify-end"
               }
               voice={voice}
             />
