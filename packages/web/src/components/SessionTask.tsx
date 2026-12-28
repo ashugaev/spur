@@ -131,15 +131,15 @@ export function PromptDetails({ session, onCopy }: PromptProps) {
   );
 }
 
-function TaskHeading({ session, detail = false }: { session: DashboardSession; detail?: boolean }) {
-  const tracker = session.links.find((link) => isTrackerLinkLabel(link.label));
+function TaskHeading({ session }: { session?: DashboardSession }) {
+  const tracker = session?.links.find((link) => isTrackerLinkLabel(link.label));
   const time =
-    detail && Number.isFinite(Date.parse(session.createdAt))
+    session && Number.isFinite(Date.parse(session.createdAt))
       ? formatRelativeTime(session.createdAt)
       : null;
   return (
     <div
-      className={`flex min-w-0 flex-wrap items-center gap-x-2 text-[var(--color-text-secondary)] ${detail ? "text-meta" : "text-label"}`}
+      className={`flex min-w-0 flex-wrap items-center gap-x-2 text-[var(--color-text-secondary)] ${session ? "text-meta" : "text-label"}`}
     >
       <h2 className="font-bold uppercase tracking-label text-[var(--color-text-primary)]">Task</h2>
       {tracker ? (
@@ -147,12 +147,12 @@ function TaskHeading({ session, detail = false }: { session: DashboardSession; d
           href={tracker.url}
           target="_blank"
           rel="noreferrer"
-          className={`${FOCUS_RING_CLASS} ${HARD_WRAP_TEXT_CLASS} inline-flex min-h-11 items-center hover:underline ${detail ? "" : "-mt-3"}`}
+          className={`${FOCUS_RING_CLASS} ${HARD_WRAP_TEXT_CLASS} inline-flex min-h-11 items-center hover:underline`}
         >
           {tracker.label === "jira" ? "Jira" : "Tracker"} {extractLinkId(tracker)}
         </a>
       ) : null}
-      {time ? (
+      {session && time ? (
         <time dateTime={session.createdAt}>
           {tracker ? "· " : ""}
           {time}
@@ -171,13 +171,11 @@ function Chevron() {
 }
 
 function TaskSummary({
-  session,
   todo,
   onOpen,
   view,
   stepCount,
 }: {
-  session: DashboardSession;
   todo: TaskProps["todo"];
   onOpen: NonNullable<TaskProps["onOpen"]>;
   view: SessionPromptView;
@@ -231,7 +229,7 @@ function TaskSummary({
         aria-label="Task"
         className="border-t border-[var(--color-border-default)] px-4 py-3"
       >
-        <TaskHeading session={session} />
+        <TaskHeading />
         {view.task ? (
           <button
             type="button"
@@ -267,15 +265,7 @@ export function SessionTask({ session, todo, onCopy, onOpen }: TaskProps) {
   const view = parseSessionPromptView(session);
   const steps = session.queuedMessages.pipelineMessages ?? [];
   if (onOpen)
-    return (
-      <TaskSummary
-        session={session}
-        todo={todo}
-        onOpen={onOpen}
-        view={view}
-        stepCount={steps.length}
-      />
-    );
+    return <TaskSummary todo={todo} onOpen={onOpen} view={view} stepCount={steps.length} />;
   const attachments = session.artifacts.filter((file) =>
     session.startupAttachmentIds.includes(file.id),
   );
@@ -283,7 +273,7 @@ export function SessionTask({ session, todo, onCopy, onOpen }: TaskProps) {
   return (
     <div className="space-y-4 px-4 pb-4 text-meta">
       <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2">
-        <TaskHeading session={session} detail />
+        <TaskHeading session={session} />
         {hasRawPrompt ? (
           <button
             className={`${FOCUS_RING_CLASS} min-h-11 text-[var(--color-accent)]`}

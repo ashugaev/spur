@@ -169,37 +169,46 @@ export function SessionSheet({
 
 export type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
 
+export const PHONE_PANE_BAR_CLASS =
+  "flex h-13 shrink-0 items-center gap-2 border-b border-[var(--color-border-default)] pl-2 pr-3";
+
+export function SessionPaneBack({ onBack }: { onBack: () => void }) {
+  return (
+    <button
+      aria-label="Back"
+      className={`${ICON_BUTTON_CLASS} relative mr-1.5 size-8 shrink-0 after:absolute after:-inset-1.5 [&_svg]:size-4`}
+      onClick={onBack}
+      type="button"
+    >
+      <SessionHeaderIcon>
+        <path d="m15 5-7 7 7 7" strokeWidth="2" />
+      </SessionHeaderIcon>
+    </button>
+  );
+}
+
 export function SessionPaneBar({
   session,
   title,
   onBack,
-  showState,
 }: {
   session: Pick<DashboardSession, "id" | "state" | "status">;
-  title: "Task" | Capitalize<SessionPane>;
+  title: "Task" | Capitalize<Exclude<SessionPane, "terminal">>;
   onBack: () => void;
-  showState: boolean;
 }) {
   const activity = isTerminalSession(session) ? "closed" : session.state;
   const config = getActivityConfig(activity);
   return (
     <>
-      <div className="flex h-13 shrink-0 items-center gap-2 border-b border-[var(--color-border-default)] pl-2 pr-3 text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]">
-        <button
-          aria-label="Back"
-          className={`${ICON_BUTTON_CLASS} relative mr-1.5 size-8 shrink-0 after:absolute after:-inset-1.5 [&_svg]:size-4`}
-          onClick={onBack}
-          type="button"
-        >
-          <SessionHeaderIcon>
-            <path d="m15 5-7 7 7 7" strokeWidth="2" />
-          </SessionHeaderIcon>
-        </button>
+      <div
+        className={`${PHONE_PANE_BAR_CLASS} text-label font-bold uppercase tracking-label text-[var(--color-text-primary)]`}
+      >
+        <SessionPaneBack onBack={onBack} />
         <ActivityDot activity={activity} dotOnly />
         <span className="truncate" title={session.id}>
           {truncateMiddle(session.id, 18)}
         </span>
-        {showState ? (
+        {title === "Chat" ? (
           <span className="ml-auto shrink-0" style={{ color: toneColor(config.tone) }}>
             {config.label}
           </span>

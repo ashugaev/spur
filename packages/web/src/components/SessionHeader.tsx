@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useId, useState, type ReactNode } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { ChatIcon } from "@/components/icons/ChatIcon";
+import { CheckIcon } from "@/components/icons/CheckIcon";
+import { TrashIcon } from "@/components/icons/TrashIcon";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
 import { SessionSidecarShortcuts } from "@/components/SessionSidecars";
 import { useMediaQuery, SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
@@ -399,7 +401,7 @@ function SessionActions({
                 busyLabel={busyAction === "complete" ? "Closing session" : undefined}
                 disabled={disabled}
                 className={phone ? "text-[var(--color-status-ready)]" : styles.closeMenuAction}
-                icon={<CloseSessionIcon />}
+                icon={phone ? <CheckIcon className="size-3.5" /> : <CloseSessionIcon />}
                 onClick={run(onComplete)}
                 title={CLOSE_SESSION_TOOLTIP}
               >
@@ -412,7 +414,11 @@ function SessionActions({
                 disabled={disabled}
                 className="text-[var(--color-status-error)]"
                 icon={
-                  <AlertIcon className={cn("size-3.5 shrink-0", !phone && styles.killMenuIcon)} />
+                  phone ? (
+                    <TrashIcon className="size-3.5" />
+                  ) : (
+                    <AlertIcon className={cn("size-3.5 shrink-0", styles.killMenuIcon)} />
+                  )
                 }
                 onClick={run(onKill)}
                 shortcut="Shift+K"
@@ -466,10 +472,9 @@ export function SessionHeader(props: SessionHeaderProps) {
     <>
       {!phone ? wake : null}
       <ServiceIssue session={session} onReveal={props.onServices} />
-      {props.onSidecarTerminal && props.onSidecarAction ? (
+      {!phone && props.onSidecarTerminal && props.onSidecarAction ? (
         <SessionSidecarShortcuts
           session={session}
-          phone={phone}
           canAttach={Boolean(props.terminalEligible)}
           busyAction={busyAction}
           pendingSidecars={props.pendingSidecars}
@@ -510,7 +515,11 @@ export function SessionHeader(props: SessionHeaderProps) {
               {action.id === "pause" ? (
                 <PauseIcon />
               ) : action.id === "complete" ? (
-                <CloseSessionIcon />
+                phone ? (
+                  <CheckIcon className="size-3.5" />
+                ) : (
+                  <CloseSessionIcon />
+                )
               ) : action.id === "respawn" ? (
                 <EditIcon />
               ) : action.id === "answer" ? (

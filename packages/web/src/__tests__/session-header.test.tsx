@@ -2,6 +2,8 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getActivityConfig } from "@/components/ActivityDot";
 import { SessionHeader } from "@/components/SessionHeader";
+import { CheckIcon } from "@/components/icons/CheckIcon";
+import { TrashIcon } from "@/components/icons/TrashIcon";
 import { WakeControls } from "@/components/WakeControls";
 import { SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { formatClockTime } from "@/lib/format";
@@ -114,12 +116,16 @@ describe("session header", () => {
     fireEvent.click(within(taskMenu).getByRole("menuitem", { name: "Add agent" }));
     expect(onAddAgent).toHaveBeenCalledOnce();
     fireEvent.click(taskActions);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Close task" }));
+    const closeTask = screen.getByRole("menuitem", { name: "Close task" });
+    expect(closeTask.querySelector("rect")).toBeInTheDocument();
+    fireEvent.click(closeTask);
     expect(onCloseTask).toHaveBeenCalledOnce();
     expect(onComplete).not.toHaveBeenCalled();
     fireEvent.click(within(agents).getByRole("button", { name: "Agent actions" }));
     expect(screen.queryByRole("menuitem", { name: "Close task" })).not.toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Logs" })).toBeInTheDocument();
+    const trash = render(<TrashIcon />).container.querySelector("path");
+    expect(screen.getByRole("menuitem", { name: "Kill" }).querySelector("path")).toEqual(trash);
   });
 
   it("reveals the selected phone tab on entry without overriding manual scroll on poll", () => {
@@ -472,6 +478,11 @@ describe("session header", () => {
       if (!inStrip) fireEvent.click(trigger);
       const close = screen.getByRole(inStrip ? "button" : "menuitem", { name: /close session/i });
       expect(close).toHaveAccessibleName(phone ? "Close session" : "Close Session");
+      if (phone) {
+        expect(close.querySelector("path")).toEqual(
+          render(<CheckIcon />).container.querySelector("path"),
+        );
+      }
       expect(close).toBeEnabled();
       await act(async () => {
         fireEvent.click(close);

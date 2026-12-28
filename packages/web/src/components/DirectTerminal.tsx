@@ -32,6 +32,7 @@ import {
   type FileAttachment,
 } from "@/lib/file-attachments";
 import { TerminalStatusDot } from "@/components/TerminalStatusDot";
+import { PHONE_PANE_BAR_CLASS, SessionPaneBack } from "@/components/SessionContext";
 import { ToastViewport } from "@/components/Toast";
 import { useToasts } from "@/hooks/useToasts";
 import { readResponsePayload, responseErrorMessage } from "@/lib/json-payload";
@@ -1046,9 +1047,14 @@ export function DirectTerminal({
     <div className="flex h-full min-h-0 flex-col overflow-hidden border-0 border-[var(--color-border-default)] bg-[var(--color-terminal-bg)] sm:border">
       {hideHeader ? null : (
         <div
-          className="flex items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-3 py-2"
+          className={
+            phone
+              ? `${PHONE_PANE_BAR_CLASS} bg-[var(--color-bg-base)]`
+              : "flex items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] px-3 py-2"
+          }
           data-testid="direct-terminal-header"
         >
+          {phone && onClose ? <SessionPaneBack onBack={onClose} /> : null}
           <TerminalStatusDot activity={activity} error={error} wsStatus={status} />
           {title ? (
             <div
@@ -1059,15 +1065,18 @@ export function DirectTerminal({
               {title}
             </div>
           ) : null}
-          {/* Never truncates: the title yields space, this label just butts against it. */}
           <div
-            className="ml-auto shrink-0 whitespace-nowrap text-label leading-4 text-[var(--color-text-tertiary)]"
+            className={cn(
+              "ml-auto shrink-0 whitespace-nowrap text-label leading-4 text-[var(--color-text-tertiary)]",
+              phone && "max-w-[45%] truncate",
+            )}
+            title={phone ? model : undefined}
             data-testid="direct-terminal-header-agent"
           >
             {getAgentDisplayName(agent)}
             {model ? ` • ${model}` : null}
           </div>
-          {onClose ? (
+          {onClose && !phone ? (
             <button
               ref={closeButtonRef}
               aria-label="Close terminal"

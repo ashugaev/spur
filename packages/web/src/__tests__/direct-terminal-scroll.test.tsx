@@ -350,10 +350,38 @@ function dispatchTouch(
 describe("DirectTerminal embedded lifetime", () => {
   it("keeps phone commands and arrow controls reachable with connection status", async () => {
     const { DirectTerminal } = await import("@/components/DirectTerminal");
-    render(<DirectTerminal sessionId="phone" phone hideHeader showConnectionStatusInToolbar />);
+    const onClose = vi.fn();
+    const model = "model".repeat(60);
+    render(
+      <DirectTerminal
+        sessionId="phone-123"
+        title="Agent page redesign"
+        agent="claude"
+        model={model}
+        activity="needs_input"
+        onClose={onClose}
+        phone
+        showConnectionStatusInToolbar
+      />,
+    );
+    const header = screen.getByTestId("direct-terminal-header");
+    expect(header).toHaveClass("h-13");
+    expect(header).toHaveTextContent("Agent page redesign");
+    expect(header).not.toHaveTextContent(/needs input|phone-123/i);
+    const provider = within(header).getByTestId("direct-terminal-header-agent");
+    expect(provider).toHaveTextContent(`claude • ${model}`);
+    expect(provider).toHaveClass("truncate");
+    expect(provider).toHaveAttribute("title", model);
+    const dot = within(header).getByTestId("direct-terminal-header-status-dot");
+    expect(dot).toHaveAttribute("data-ws-status", "connecting");
+    expect(within(header).queryByRole("button", { name: "Close terminal" })).toBeNull();
     const controls = screen.getByTestId("direct-terminal-controls");
     const toolbar = within(controls);
-    await waitFor(() => expect(toolbar.getByRole("status")).toHaveTextContent("Terminal connected"));
+    await waitFor(() =>
+      expect(toolbar.getByRole("status")).toHaveTextContent("Terminal connected"),
+    );
+    expect(dot).toHaveAttribute("data-ws-status", "connected");
+    expect(dot).toHaveAttribute("title", "needs input");
     expect(toolbar.getByRole("button", { name: "Enter" }).parentElement).toHaveClass(
       "[&_button]:min-h-11",
       "[&_button]:min-w-11",
@@ -362,6 +390,11 @@ describe("DirectTerminal embedded lifetime", () => {
     expect(toolbar.getByRole("menu", { name: "Arrow controls" })).toHaveClass("bottom-full");
     expect(toolbar.getByRole("menuitem", { name: "Arrow Up" })).toBeVisible();
     expect(wsInstances).toHaveLength(1);
+    act(() => (wsInstances[0].onerror as () => void)());
+    expect(toolbar.getByRole("status")).toHaveTextContent("Terminal connection failed");
+    expect(dot).toHaveAttribute("title", "Terminal connection failed. Retrying…");
+    fireEvent.click(within(header).getByRole("button", { name: "Back" }));
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("announces inline connection changes in the toolbar without restoring the header", async () => {

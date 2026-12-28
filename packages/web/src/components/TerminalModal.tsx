@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { DirectTerminal } from "@/components/DirectTerminal";
-import { SessionPaneBar, useSessionPaneFocus } from "@/components/SessionContext";
+import { useSessionPaneFocus } from "@/components/SessionContext";
 import { getSessionTitle } from "@/lib/format";
 import type { DashboardSession } from "@/lib/types";
 
@@ -45,6 +45,7 @@ export function TerminalModal({
   titleSuffix,
 }: TerminalModalProps) {
   const panel = useRef<HTMLDivElement>(null);
+  const title = buildTerminalTitle(session, titleSuffix);
   // Keep Escape available to the terminal and its menus.
   useSessionPaneFocus(panel, phone, false, opener);
   useEffect(() => {
@@ -68,21 +69,17 @@ export function TerminalModal({
       ref={panel}
       role="dialog"
     >
-      {phone ? (
-        <SessionPaneBar session={session} title="Terminal" showState onBack={onClose} />
-      ) : null}
       <DirectTerminal
         activity={session.state}
         agentInputEnabled={!tmuxSessionOverride}
         agent={session.agent}
         apiSessionId={session.id}
-        hideHeader={phone}
         model={session.model}
         onClose={onClose}
         phone={phone}
         sessionId={tmuxSessionOverride ?? session.tmuxSession ?? session.id}
         showConnectionStatusInToolbar={phone}
-        title={buildTerminalTitle(session, titleSuffix)}
+        title={phone && title === session.id ? session.projectName : title}
       />
     </div>
   );

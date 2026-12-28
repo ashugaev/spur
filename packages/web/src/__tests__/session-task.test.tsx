@@ -72,12 +72,9 @@ describe("SessionTask", () => {
         }}
       />,
     );
-    expect(screen.getByRole("link", { name: "Tracker APP-123" })).toHaveAttribute(
-      "href",
-      "https://example.org/browse/APP-123",
-    );
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Task" }).parentElement).toHaveTextContent(/^Task$/);
     expect(screen.getByText("1/2")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Tracker APP-123" })).toHaveClass("min-h-11");
     expect(screen.getByText("Update mobile")).toHaveClass(
       "whitespace-pre-wrap",
       "[overflow-wrap:anywhere]",
@@ -144,6 +141,9 @@ describe("SessionTask", () => {
         onCopy={onCopy}
       />,
     );
+    const tracker = screen.getByRole("link", { name: "Tracker APP-123" });
+    expect(tracker).toHaveAttribute("href", "https://example.org/browse/APP-123");
+    expect(tracker).toHaveClass("min-h-11");
     expect(screen.getByRole("link", { name: "a b.md" })).toHaveAttribute(
       "href",
       "/api/sessions/demo-a1/artifacts/in/a%20b.md",

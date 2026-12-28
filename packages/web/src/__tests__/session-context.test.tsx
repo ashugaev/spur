@@ -46,9 +46,9 @@ describe("SessionPaneBar", () => {
     status: "running",
   } as const;
 
-  it.each(["Chat", "Terminal"] as const)("shows the active agent state in %s", (title) => {
+  it("shows the active agent state in Chat", () => {
     const onBack = vi.fn();
-    render(<SessionPaneBar session={session} title={title} showState onBack={onBack} />);
+    render(<SessionPaneBar session={session} title="Chat" onBack={onBack} />);
     expect(screen.getByTitle(session.id)).toHaveTextContent("agent-wi…entifier");
     expect(screen.getByText("needs input")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
@@ -56,7 +56,7 @@ describe("SessionPaneBar", () => {
   });
 
   it.each(["Task", "Widgets", "Artifacts"] as const)("omits state text in %s", (title) => {
-    render(<SessionPaneBar session={session} title={title} showState={false} onBack={vi.fn()} />);
+    render(<SessionPaneBar session={session} title={title} onBack={vi.fn()} />);
     expect(screen.queryByText("needs input")).toBeNull();
     if (title === "Task") expect(screen.queryByRole("heading")).toBeNull();
     else expect(screen.getByRole("heading", { name: title })).toBeVisible();

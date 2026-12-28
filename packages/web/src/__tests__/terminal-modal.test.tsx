@@ -7,14 +7,16 @@ vi.mock("@/components/DirectTerminal", () => ({
     title,
     model,
     hideHeader,
+    phone,
     showConnectionStatusInToolbar,
     sessionId,
   }: {
     onClose: () => void;
     title?: string;
     model?: string;
-    hideHeader: boolean;
-    showConnectionStatusInToolbar: boolean;
+    hideHeader?: boolean;
+    phone?: boolean;
+    showConnectionStatusInToolbar?: boolean;
     sessionId: string;
   }) => (
     <div
@@ -26,7 +28,7 @@ vi.mock("@/components/DirectTerminal", () => ({
       {showConnectionStatusInToolbar ? <span>Connection status</span> : null}
       {hideHeader ? null : (
         <button onClick={onClose} type="button">
-          close
+          {phone ? "Back" : "close"}
         </button>
       )}
     </div>
@@ -71,6 +73,7 @@ describe("TerminalModal", () => {
     const onClose = vi.fn();
     const { unmount } = render(<TerminalModal phone session={makeSession()} onClose={onClose} />);
     expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-session", "tmux-1");
+    expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-title", "My session");
     expect(screen.getByText("Connection status")).toBeVisible();
     expect(screen.queryByRole("button", { name: "close" })).toBeNull();
     expect(screen.getByRole("dialog")).toHaveClass(
@@ -84,6 +87,13 @@ describe("TerminalModal", () => {
     expect(onClose).toHaveBeenCalledOnce();
     unmount();
     expect(document.documentElement.style.overflow).toBe("");
+  });
+
+  it("uses the project on phones when the title would fall back to the session id", () => {
+    render(<TerminalModal session={{ ...makeSession(), title: null }} phone onClose={vi.fn()} />);
+    expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-title", "Project");
+    expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
+    expect(screen.queryByText("sess-1")).toBeNull();
   });
 
   it("retains the sidecar target and default header", () => {
