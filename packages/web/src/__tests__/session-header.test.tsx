@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getActivityConfig } from "@/components/ActivityDot";
 import { SessionHeader } from "@/components/SessionHeader";
+import { TagsContext, type TagsContextValue } from "@/components/TagsContext";
 import { CheckIcon } from "@/components/icons/CheckIcon";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { WakeControls } from "@/components/WakeControls";
@@ -89,6 +90,42 @@ afterEach(() => {
 });
 
 describe("session header", () => {
+  it("keeps the tag sheet and a focus target as the first tag appears and disappears", () => {
+    matchPhone();
+    const value: TagsContextValue = {
+      catalog: [{ name: "bug", description: "Bug", color: "#ff0000" }],
+      isPending: () => false,
+      applyTags: vi.fn(),
+    };
+    const view = (tags: string[], context = value) => (
+      <TagsContext.Provider value={context}>
+        {header(sessionFixture({ slots: { links: [], tags } }))}
+      </TagsContext.Provider>
+    );
+    const { rerender } = render(view([]));
+    const task = screen.getByRole("button", { name: "Task actions" });
+    expect(screen.queryByRole("navigation", { name: "Task" })).toBeNull();
+    fireEvent.click(task);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add tag" }));
+    rerender(view(["bug"]));
+    fireEvent.click(screen.getByRole("button", { name: "Close tags" }));
+    expect(task).toHaveFocus();
+    rerender(view(["bug"], { ...value, catalog: [] }));
+    fireEvent.click(screen.getByRole("button", { name: "Tags · 1" }));
+    rerender(view([]));
+    expect(screen.queryByRole("navigation", { name: "Task" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close tags" }));
+    expect(task).toHaveFocus();
+  });
+
+  it("omits empty phone tags and the add action without a catalog", () => {
+    matchPhone();
+    renderHeader();
+    expect(screen.queryByRole("button", { name: /Tags/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Task actions" }));
+    expect(screen.queryByRole("menuitem", { name: "Add tag" })).toBeNull();
+  });
+
   it("measures the clamped phone label inside the full-height rename button", () => {
     matchPhone();
     renderHeader();

@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { FOCUS_RING_CLASS } from "@/design/classes";
 import { BusyContent } from "@/components/BusyContent";
@@ -30,6 +37,7 @@ interface HeaderMenuProps {
   trigger: ReactNode;
   className: string;
   triggerClassName: string;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   disabled?: boolean;
   anchorToSelectedTab?: boolean;
   phoneMenu?: "task" | "agent";
@@ -47,6 +55,7 @@ export function SessionHeaderMenu({
   trigger,
   className,
   triggerClassName,
+  triggerRef,
   disabled,
   anchorToSelectedTab = false,
   phoneMenu,
@@ -150,7 +159,10 @@ export function SessionHeaderMenu({
             else setOpen(true);
           }
         }}
-        ref={buttonRef}
+        ref={(button) => {
+          buttonRef.current = button;
+          if (triggerRef) triggerRef.current = button;
+        }}
         type="button"
       >
         {trigger}

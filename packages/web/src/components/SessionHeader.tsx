@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BusyContent } from "@/components/BusyContent";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CheckIcon } from "@/components/icons/CheckIcon";
 import { TrashIcon } from "@/components/icons/TrashIcon";
 import { AccountsIcon } from "@/components/icons/AccountsIcon";
-import { SessionSidecarShortcuts } from "@/components/SessionSidecars";
+import { PhoneSidecarLinks, SessionSidecarShortcuts } from "@/components/SessionSidecars";
 import { useMediaQuery, SESSION_PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { requestAnswers } from "@/lib/request-answers";
 import { AlertIcon } from "@/components/icons/AlertIcon";
@@ -31,8 +31,8 @@ import {
 } from "@/components/SessionHeaderMenu";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import { SessionMutes } from "@/components/SessionMutes";
-import { Skeleton } from "@/components/Skeleton";
 import { TagEditor } from "@/components/TagEditor";
+import { useTags } from "@/components/TagsContext";
 import {
   FOCUS_RING_CLASS,
   ICON_BUTTON_CLASS,
@@ -464,15 +464,30 @@ export function SessionHeader(props: SessionHeaderProps) {
   } = props;
   const branch = session.branch;
   const phone = useMediaQuery(SESSION_PHONE_QUERY);
+  const { catalog, catalogStatus, isPending } = useTags();
+  const taskButton = useRef<HTMLButtonElement>(null);
+  const [tagOpener, setTagOpener] = useState<HTMLElement | null>(null);
+  useEffect(() => setTagOpener(null), [phone, session.id, session.lifecycle?.instanceId]);
+  const hasTags = session.tags.length > 0;
+  const hasContext = links.length > 0 || hasTags;
   const actions = stripActions(props, phone);
   const hiddenActions = new Set(actions.map((action) => action.id));
   const mutationDisabled = busyAction !== null || Boolean(session.lifecyclePending);
+  const canAddTag =
+    phone &&
+    !hasTags &&
+    !mutationDisabled &&
+    !isPending(session) &&
+    (catalogStatus ?? "success") === "success" &&
+    catalog.length > 0;
   const agentMenu = <SessionActions {...props} hiddenActions={hiddenActions} phone={phone} />;
   const stripControls = (
     <>
       {!phone ? wake : null}
       <ServiceIssue session={session} onReveal={props.onServices} />
-      {!phone && props.onSidecarTerminal && props.onSidecarAction ? (
+      {phone ? (
+        <PhoneSidecarLinks session={session} pendingSidecars={props.pendingSidecars} />
+      ) : props.onSidecarTerminal && props.onSidecarAction ? (
         <SessionSidecarShortcuts
           session={session}
           canAttach={Boolean(props.terminalEligible)}
@@ -613,6 +628,7 @@ export function SessionHeader(props: SessionHeaderProps) {
                 className={styles.actionMenu}
                 label="Task actions"
                 phoneMenu="task"
+                triggerRef={taskButton}
                 trigger={props.moreIcon}
                 triggerClassName={cn(ICON_BUTTON_CLASS, styles.phoneHeaderTarget)}
               >
@@ -629,6 +645,16 @@ export function SessionHeader(props: SessionHeaderProps) {
                     >
                       Add agent
                     </SessionHeaderMenuItem>
+                    {canAddTag ? (
+                      <SessionHeaderMenuItem
+                        onClick={() => {
+                          close();
+                          setTagOpener(taskButton.current);
+                        }}
+                      >
+                        Add tag
+                      </SessionHeaderMenuItem>
+                    ) : null}
                     {closedCount > 0 ? (
                       <SessionHeaderMenuItem
                         icon={
@@ -666,7 +692,11 @@ export function SessionHeader(props: SessionHeaderProps) {
                 )}
               </SessionHeaderMenu>,
             )}
-            <nav aria-label="Task" className={styles.phoneTaskContext}>
+            <div
+              role={hasContext ? "navigation" : undefined}
+              aria-label={hasContext ? "Task" : undefined}
+              className={hasContext ? styles.phoneTaskContext : "contents"}
+            >
               {links.map((link) => (
                 <SessionLinkBadge key={link.url} link={link} phone />
               ))}
@@ -675,26 +705,19 @@ export function SessionHeader(props: SessionHeaderProps) {
                 disabled={mutationDisabled}
                 session={session}
                 variant="sheet"
+                sheet={{
+                  opener: tagOpener,
+                  onOpen: setTagOpener,
+                  onClose: () => {
+                    setTagOpener(null);
+                    if (!tagOpener?.isConnected) taskButton.current?.focus({ preventScroll: true });
+                  },
+                }}
               />
-            </nav>
+            </div>
           </>
         )}
       />
-    </header>
-  );
-}
-
-export function SessionHeaderSkeleton({ projectId }: { projectId?: string }) {
-  return (
-    <header aria-busy="true" role="banner">
-      <div className={styles.row}>
-        <SessionBackLink projectId={projectId} />
-        <Skeleton className="h-2.5 w-20" label="Loading project" />
-        <Skeleton className="h-2.5 w-64 max-w-1/2" label="Loading session title" />
-      </div>
-      <div className={cn(styles.desk, "items-center")}>
-        <Skeleton className="h-5 w-20" label="Loading agents" />
-      </div>
     </header>
   );
 }

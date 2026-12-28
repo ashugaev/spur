@@ -476,7 +476,6 @@
   .row {
     height: 52px;
     gap: 4px;
-    padding-inline: 14px;
     border: 0;
   }
 
@@ -534,7 +533,6 @@
     gap: 4px;
     margin-block-start: -4px;
     overflow-x: auto;
-    padding-inline: 6px;
     scrollbar-width: none;
   }
 
@@ -552,7 +550,7 @@
 
   .phoneBadge::before {
     position: absolute;
-    inset: 10px 0;
+    inset: 10px -1px;
     border: 1px solid var(--color-border-default);
     content: "";
     pointer-events: none;
@@ -562,6 +560,9 @@
     position: relative;
     display: inline-flex;
     min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    cursor: pointer;
     align-items: center;
     gap: 3px;
     padding-inline: 6px;
@@ -607,25 +608,19 @@
     border-color: var(--color-accent);
   }
 
-  .tagCheck {
-    width: 14px;
-    height: 14px;
-  }
-
-  .tagCheck:checked {
-    border-color: var(--color-text-primary);
-    background-color: var(--color-text-primary);
-    background-clip: border-box;
-  }
-
   .desk {
     height: 44px;
     align-items: flex-end;
     gap: 2px;
     overflow-x: auto;
     margin-bottom: -1px;
-    padding: 0 6px;
     scrollbar-width: none;
+  }
+
+  .row,
+  .phoneTaskContext,
+  .desk {
+    padding-inline: 14px;
   }
 
   .deskTab {
@@ -684,19 +679,6 @@
     min-height: 24px;
     align-items: center;
     padding-block: 0;
-  }
-
-  .phoneSidecar {
-    min-width: 44px;
-    border-color: transparent;
-  }
-
-  .phoneSidecar::before {
-    position: absolute;
-    inset: 8px;
-    border: 1px solid var(--color-border-default);
-    content: "";
-    pointer-events: none;
   }
 
   .phoneMenu {
