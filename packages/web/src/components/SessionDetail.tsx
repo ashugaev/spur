@@ -68,6 +68,7 @@ import { pruneSnippetRecords } from "@/lib/snippets/snippet-store";
 import { TerminalModal } from "@/components/TerminalModal";
 import { DirectTerminal } from "@/components/DirectTerminal";
 import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
+import { SidecarIcon } from "@/components/icons/SidecarIcon";
 import { TerminalIcon } from "@/components/icons/TerminalIcon";
 import { SessionHeaderIcon, WidgetsIcon } from "@/components/icons/SessionHeaderIcons";
 import { ChatIcon } from "@/components/icons/ChatIcon";
@@ -3438,7 +3439,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       className={chipClass}
                       onClick={(event) => openPhoneView("sidecars", event.currentTarget)}
                     >
-                      <TerminalIcon />
+                      <SidecarIcon />
                       <span className="max-[360px]:sr-only">Sidecars</span>
                       {session.sidecars.length}
                     </button>

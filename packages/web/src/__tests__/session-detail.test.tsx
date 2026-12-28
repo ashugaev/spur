@@ -503,6 +503,9 @@ describe("SessionDetail desktop dialog return focus", () => {
     phone = true;
     render(<SessionDetail sessionId="api-a1" />);
     const opener = await screen.findByRole("button", { name: "Sidecars · 1" });
+    const icon = opener.querySelector("svg");
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(icon?.querySelector('path[d="M8.5 12h7"]')).toBeInTheDocument();
     const agentRow = screen.getByRole("navigation", { name: "Agent" });
     expect(agentRow).toHaveClass("py-2.5");
     for (const chip of within(agentRow).getAllByRole("button")) {
@@ -511,6 +514,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     const readyLink = screen.getByRole("link", { name: "Open sidecar demo" });
     expect(readyLink).toHaveAttribute("href", sidecars[0].url);
     expect(readyLink).toHaveTextContent("Open");
+    expect(readyLink.querySelector('path[d="M14 4h6v6"]')).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Runtime" }));
     expect(screen.getByRole("dialog", { name: "Runtime" })).not.toHaveTextContent("Sidecars");
     fireEvent.click(screen.getByRole("button", { name: "Close runtime" }));
