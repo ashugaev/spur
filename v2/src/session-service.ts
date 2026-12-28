@@ -1118,6 +1118,8 @@ const BACKGROUND_SPAWN_READY_TIMEOUT_MS = 120_000;
 const RECOVERED_SPAWN_READY_TIMEOUT_MS = 5_000;
 export const ATTENTION_POLL_INTERVAL_MS = 5_000;
 const ATTENTION_OBSERVATION_CONCURRENCY = 4;
+const ATTENTION_RUNTIME_READ_DEADLINE_MS = 1_000;
+const ATTENTION_RUNTIME_READ_LIMIT = 2 * ATTENTION_OBSERVATION_CONCURRENCY;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
 // Shared derivation, one path for every collapseWindowMs-scaled backoff
@@ -1421,6 +1423,7 @@ export class SidecarProbeUnresponsiveError extends Error {
 }
 
 class SidecarLaunchIncompleteError extends Error {}
+class AttentionRuntimeReadDeferred extends Error {}
 
 export class OpenPrActionRequiredError extends Error {
   readonly statusCode = 409;
@@ -4930,6 +4933,7 @@ export class SessionService {
   private readonly paneChildFallbackNotified = new Set<string>();
   private attentionMonitorTimer: NodeJS.Timeout | null = null;
   private attentionMonitorRunning = false;
+  private readonly attentionRuntimeReads = new Map<string, AbortController>();
   // Ticks the re-entrancy guard dropped while the CURRENTLY running sweep was
   // in flight. Zeroed by pollAttentionStates at the point the guard PASSES
   // (the sweep that starts owns the counter for its own duration), incremented
@@ -5567,6 +5571,7 @@ export class SessionService {
     // cannot hang on a batch that will never flush.
     cancelPendingPrLookups();
     this.deliveryStopped = true;
+    for (const controller of this.attentionRuntimeReads.values()) controller.abort();
     this.detachedOrphanSweepAbort.abort();
     this.sessionToolsSweepAbort.abort();
     this.codexPaneLimitObservedAt.clear();
@@ -10587,7 +10592,13 @@ export class SessionService {
             return;
           }
           this.warnIfTokenBudgetUnenforced(session);
-          const observation = await this.enrichFullView(session, claudeAccounts, allSessions);
+          const observation = await this.enrichFullView(
+            session,
+            claudeAccounts,
+            allSessions,
+            undefined,
+            true,
+          );
           const observedEpoch = this.statusEpochs.get(record.id);
           const afterGate = await effectGate.run(async () => {
             if (observedEpoch !== this.statusEpochs.get(record.id)) {
@@ -10613,6 +10624,7 @@ export class SessionService {
           // otherwise never see its "working" predecessor). Only carry
           // forward what was actually observed before; never invent one.
           carryPrevious(record.id);
+          if (failure instanceof AttentionRuntimeReadDeferred) return;
           const message = failure instanceof Error ? failure.message : String(failure);
           this.logEvent("session.attention_monitor.session_failed", {
             level: "warn",
@@ -15804,6 +15816,7 @@ export class SessionService {
     claudeAccounts: { id: string; label?: string; authenticated: boolean }[] | undefined,
     listing: SessionRecord[],
     stillCurrent?: () => boolean,
+    attentionRuntimeDeadline = false,
   ): Promise<
     Awaited<ReturnType<SessionService["enrichWithClassified"]>> & {
       receipt: SessionLifecycleSnapshot;
@@ -15812,7 +15825,14 @@ export class SessionService {
     const receipt = this.lifecycle.snapshot(record.id);
     const clearRevision = this.rateLimitClearRevisions.get(record.id) ?? 0;
     const configGeneration = this.configGeneration;
-    const enriched = await this.enrichWithClassified(record, claudeAccounts, listing, stillCurrent);
+    const enriched = await this.enrichWithClassified(
+      record,
+      claudeAccounts,
+      listing,
+      stillCurrent,
+      false,
+      attentionRuntimeDeadline,
+    );
     if (
       enriched.source !== null &&
       !enriched.detectionOnlyError &&
@@ -33850,21 +33870,24 @@ export class SessionService {
   // stopped.
   private async readRuntimeSnapshot(
     session: Pick<SessionRecord, "id" | "tmuxSession" | "agent" | "launchCommand">,
-    options?: { fresh?: boolean },
+    options?: { fresh?: boolean; signal?: AbortSignal },
   ): Promise<PsDeadlineRuntime> {
     const fresh = options?.fresh ?? false;
     // Single read per snapshot (getTmuxSessionPresence/getTmuxPanePresence),
     // never a second top-level fleet-probe call for the unresponsive flag —
     // see the "no second memoizedProbe lookup" comment on those exports.
     const sessionPresence = await getTmuxSessionPresence(session.tmuxSession, { fresh });
+    options?.signal?.throwIfAborted();
     const runtimeAlive = sessionPresence.present;
     const panePresence = runtimeAlive
       ? await getTmuxPanePresence(session.tmuxSession, { fresh })
       : null;
+    options?.signal?.throwIfAborted();
     // panePresence is non-null exactly when runtimeAlive (assigned by the same
     // condition just above) — narrow on the value itself rather than assert.
     const paneUsable = panePresence ? !panePresence.dead : false;
     const tmuxActivityAt = runtimeAlive ? await getTmuxSessionActivity(session.tmuxSession) : null;
+    options?.signal?.throwIfAborted();
     const processProbe: AgentProcessProbe =
       runtimeAlive && paneUsable
         ? await probeAgentProcess(
@@ -33876,6 +33899,7 @@ export class SessionService {
             { fresh },
           )
         : { alive: false, unresponsive: false };
+    options?.signal?.throwIfAborted();
     // Fires once on the transition into the pane-child fallback answering
     // ALIVE instead of every readRuntimeSnapshot call — see
     // paneChildFallbackNotified's own comment for the event-volume math.
@@ -33915,6 +33939,42 @@ export class SessionService {
       ...(diagnostic ? { diagnostic } : {}),
       ...(processUnresponsive && diagnostic === PS_ABORT_DIAGNOSTIC ? { psDeadline: true } : {}),
     };
+  }
+
+  private async readAttentionRuntimeSnapshot(
+    session: SessionRecord,
+    fresh = false,
+  ): Promise<PsDeadlineRuntime> {
+    const workspaceId = workspaceIdOf(session);
+    if (
+      this.isDeliveryStopped() ||
+      this.attentionRuntimeReads.has(workspaceId) ||
+      this.attentionRuntimeReads.size >= ATTENTION_RUNTIME_READ_LIMIT
+    ) {
+      throw new AttentionRuntimeReadDeferred();
+    }
+    const controller = new AbortController();
+    this.attentionRuntimeReads.set(workspaceId, controller);
+    // A shared read may outlive its caller. Charge it to this workspace
+    // until it settles, and fence its continuation after abort.
+    const pending = this.readRuntimeSnapshot(session, { fresh, signal: controller.signal }).finally(
+      () => this.attentionRuntimeReads.delete(workspaceId),
+    );
+    const deferred = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => reject(new AttentionRuntimeReadDeferred()),
+        {
+          once: true,
+        },
+      );
+    });
+    const deadline = setTimeout(() => controller.abort(), ATTENTION_RUNTIME_READ_DEADLINE_MS);
+    try {
+      return await Promise.race([pending, deferred]);
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   private isInRestoreWarmup(sessionId: string): boolean {
@@ -35241,6 +35301,7 @@ export class SessionService {
       bypassClearBarrier?: boolean;
       suppressMenuConfirmation?: boolean;
       journalPolicy?: SessionJournalPolicy;
+      attentionRuntimeDeadline?: boolean;
     },
     observePreparation?: (session: SessionRecord) => void,
   ): Promise<ClassifiedSessionObservation> {
@@ -35262,6 +35323,7 @@ export class SessionService {
           observePreparation?.(prepared);
         });
       } catch (error) {
+        if (error instanceof AttentionRuntimeReadDeferred) throw error;
         if (
           error instanceof SessionResourceNotFoundError &&
           !readSession(this.config.dataDir, session.id)
@@ -35624,6 +35686,7 @@ export class SessionService {
       reconcileRuntime?: boolean;
       suppressMenuConfirmation?: boolean;
       journalPolicy?: SessionJournalPolicy;
+      attentionRuntimeDeadline?: boolean;
     },
     observePreparation?: (session: SessionRecord) => void,
   ): Promise<ClassifiedSessionObservation> {
@@ -35684,7 +35747,13 @@ export class SessionService {
     };
     if (!isTerminalSessionStatus(session.status)) {
       try {
-        runtime = await this.readRuntimeSnapshot(session);
+        const readRuntime = (fresh = false) =>
+          options?.attentionRuntimeDeadline
+            ? this.readAttentionRuntimeSnapshot(session, fresh)
+            : fresh
+              ? this.readRuntimeSnapshot(session, { fresh: true })
+              : this.readRuntimeSnapshot(session);
+        runtime = await readRuntime();
         if (
           pendingDeliveryAtRead &&
           !runtime.probeUnresponsive &&
@@ -35692,8 +35761,9 @@ export class SessionService {
           runtime.paneUsable &&
           runtime.processAlive
         )
-          runtime = await this.readRuntimeSnapshot(session, { fresh: true });
+          runtime = await readRuntime(true);
       } catch (error) {
+        if (error instanceof AttentionRuntimeReadDeferred) throw error;
         const result = this.classificationErrorResult(
           session,
           error,
@@ -37261,6 +37331,7 @@ export class SessionService {
     // Set on the one reclassification after a status move; a second move skips
     // the state publish.
     retried = false,
+    attentionRuntimeDeadline = false,
   ): Promise<{
     view: Omit<SessionListItemView, "lifecycle">;
     classified: ClassifiedSessionObservation;
@@ -37274,7 +37345,10 @@ export class SessionService {
       Boolean(record.serverErrorAt) ||
       Boolean(record.error?.trim() && !record.error.startsWith(STATUS_DETECTION_ERROR_PREFIX));
     const inputHasIndependentError = hasIndependentError(session);
-    const classified = await this.classifySessionRecord(session, { journalPolicy: "read" });
+    const classified = await this.classifySessionRecord(session, {
+      journalPolicy: "read",
+      attentionRuntimeDeadline,
+    });
     const persisted = this.persistClassifiedTokenUsage(classified.session, classified, "read");
     if (persisted.status === "missing") {
       throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
@@ -37307,7 +37381,14 @@ export class SessionService {
       (epochChanged && !retried)
     ) {
       if (!latest) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
-      return this.enrichWithClassified(latest, claudeAccounts, sessionBatch, stillCurrent, true);
+      return this.enrichWithClassified(
+        latest,
+        claudeAccounts,
+        sessionBatch,
+        stillCurrent,
+        true,
+        attentionRuntimeDeadline,
+      );
     }
     const reported = this.withReportingError(session);
     const reportingConsistent = isDeepStrictEqual(reported, session);
@@ -37370,6 +37451,7 @@ export class SessionService {
           sessionBatch,
           stillCurrent,
           true,
+          attentionRuntimeDeadline,
         );
       dropHeldFailure();
     } else {
@@ -37379,7 +37461,14 @@ export class SessionService {
     if ((this.rateLimitClearRevisions.get(session.id) ?? 0) !== clearRevision) {
       const current = readSession(this.config.dataDir, session.id);
       if (!current) throw new SessionResourceNotFoundError(`Session not found: ${session.id}`);
-      return this.enrichWithClassified(current, claudeAccounts, sessionBatch);
+      return this.enrichWithClassified(
+        current,
+        claudeAccounts,
+        sessionBatch,
+        undefined,
+        false,
+        attentionRuntimeDeadline,
+      );
     }
     const queuedMessagesView = displayQueuedMessages(session);
     const requestScoped = await this.requestScopedFields(
@@ -37398,6 +37487,7 @@ export class SessionService {
             sessionBatch,
             stillCurrent,
             true,
+            attentionRuntimeDeadline,
           );
         dropHeldFailure();
         const currentMember = requestScoped.deskGroupMembers?.find(
@@ -37423,6 +37513,7 @@ export class SessionService {
             sessionBatch,
             stillCurrent,
             true,
+            attentionRuntimeDeadline,
           );
         state =
           hasRetainedSessionError(session) || session.serverErrorAt

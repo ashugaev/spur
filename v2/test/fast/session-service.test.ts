@@ -28348,6 +28348,64 @@ describe("SessionService", () => {
       },
     );
 
+    it("keeps healthy workspaces progressing across ticks with all runtime slots stalled", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
+      const slow = ids.slice(0, 4);
+      const attempts: string[] = [];
+      const sessions = createSessionStore(
+        ...ids.map((id) => runningSession({ id, worktree: false })),
+      );
+      let release!: () => void;
+      const stalled = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      getTmuxSessionActivityMock.mockImplementation(async (id) => {
+        attempts.push(id);
+        if (slow.includes(id)) await stalled;
+        return new Date();
+      });
+      for (const id of slow) internals.attentionStates.set(id, "needs_input:previous");
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await vi.waitFor(() => expect(attempts).toEqual(slow));
+        await internals.runAttentionMonitor(false);
+        expect(internals.attentionMonitorRunning).toBe(true);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => expect(attempts).toContain("fleet-39"), { timeout: 500 });
+        await sweep;
+        for (let tick = 0; tick < 2; tick += 1) {
+          vi.setSystemTime(Date.now() + 5_000);
+          await internals.runAttentionMonitor(false);
+        }
+        expect(attempts.filter((id) => id === "fleet-39")).toHaveLength(3);
+        for (const id of slow) {
+          expect(attempts.filter((attempt) => attempt === id)).toHaveLength(1);
+          expect(internals.attentionStates.get(id)).toBe("needs_input:previous");
+          expect(internals.lastObservedRunStates.has(id)).toBe(false);
+        }
+        expect(internals.attentionMonitorRunning).toBe(false);
+
+        mockClaudeJsonlState("needs_input");
+        release();
+        await vi.advanceTimersByTimeAsync(0);
+        for (const id of slow) {
+          expect(internals.attentionStates.get(id)).toBe("needs_input:previous");
+          expect(internals.lastObservedRunStates.has(id)).toBe(false);
+          expect(sessions.get(id)?.status).toBe("running");
+        }
+        await internals.runAttentionMonitor(false);
+        for (const id of slow) {
+          expect(attempts.filter((attempt) => attempt === id)).toHaveLength(2);
+          expect(internals.lastObservedRunStates.get(id)).toBe("needs_input");
+        }
+      } finally {
+        release();
+        await sweep;
+        service.dispose();
+      }
+    });
+
     it("checks the healthy tail across ticks while the first sessions are stalled", async () => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       try {
