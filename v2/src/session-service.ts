@@ -10478,6 +10478,7 @@ export class SessionService {
       this.prCheckGitBudget = { spentMs: 0 };
       const createBatch = () => ({
         attention: new Map<string, AttentionEdge>(),
+        nativePrompts: new Map<string, NonNullable<SessionView["nativePrompt"]>>(),
         runStates: new Map<string, SessionState>(),
         owners: new Map<
           string,
@@ -10523,17 +10524,25 @@ export class SessionService {
           if (
             isTerminalSessionStatus(current.status) ||
             owner.statusEpoch !== this.statusEpochs.get(id) ||
-            owner.taskStatusWrite !== this.taskStatusWrites.get(id) ||
             owner.lifecycle.instanceId !== lifecycle.instanceId ||
             owner.lifecycle.revision !== lifecycle.revision ||
             owner.lifecycle.operation !== lifecycle.operation ||
             current.status !== owner.session.status ||
             current.agentLaunchId !== owner.session.agentLaunchId ||
-            current.taskStatusRevision !== owner.session.taskStatusRevision ||
-            !isDeepStrictEqual(current.taskStatus, owner.session.taskStatus) ||
             !sameSessionRuntimeOwner(current, owner.session)
           ) {
             continue;
+          }
+          const taskStatusChanged =
+            owner.taskStatusWrite !== this.taskStatusWrites.get(id) ||
+            current.taskStatusRevision !== owner.session.taskStatusRevision ||
+            !isDeepStrictEqual(current.taskStatus, owner.session.taskStatus);
+          if (taskStatusChanged) {
+            // A delivered native prompt does not belong to the declaration.
+            const prompt = batch.nativePrompts.get(id);
+            if (!prompt || this.nativePromptOf(current, "needs_input", "status") !== prompt) {
+              continue;
+            }
           }
           if (attention === undefined) this.attentionStates.delete(id);
           else this.attentionStates.set(id, attention);
@@ -10654,6 +10663,9 @@ export class SessionService {
               : `${attention}:${view.request?.id ?? ""}`;
         const dispatch = async (): Promise<void> => {
           batch.attention.set(view.id, edge);
+          if (view.nativePrompt && !view.request && launchHoldAt === undefined) {
+            batch.nativePrompts.set(view.id, view.nativePrompt);
+          }
           const holdAlreadyAlerted =
             launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
           if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);

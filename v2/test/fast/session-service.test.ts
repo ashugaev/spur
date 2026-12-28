@@ -28110,17 +28110,23 @@ describe("SessionService", () => {
       "redeclare during PR lookup",
       "clearing during a native Claude prompt",
       "clearing during a native Codex prompt",
+      "clearing during a staged native Codex prompt",
+      "replacing the launch behind a staged native Codex prompt",
       "ToDo clear and redeclare",
       "repeating pending consent",
     ] as const;
     it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       const nativeClaude = change === "clearing during a native Claude prompt";
-      const nativeCodex = change === "clearing during a native Codex prompt";
+      const replacedNativeLaunch =
+        change === "replacing the launch behind a staged native Codex prompt";
+      const stagedNative =
+        replacedNativeLaunch || change === "clearing during a staged native Codex prompt";
+      const nativeCodex = stagedNative || change === "clearing during a native Codex prompt";
       const native = nativeClaude || nativeCodex;
       const todo = change === "ToDo clear and redeclare";
       const consent = change === "repeating pending consent";
-      const published = native || todo || change === "clearing a published edge";
+      const published = (native && !stagedNative) || todo || change === "clearing a published edge";
       const launch = "original-launch";
       const asked = {
         state: "needs_input" as const,
@@ -28246,6 +28252,7 @@ describe("SessionService", () => {
       try {
         await vi.waitFor(() => expect(waiting).toBe(true));
         expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
+        if (stagedNative) expect(internals.attentionStates.has(anchor.id)).toBe(false);
         if (change === "replaced launch") {
           sessions.set(anchor.id, {
             ...anchor,
@@ -28261,6 +28268,9 @@ describe("SessionService", () => {
             agentLaunchId: launch,
             revision: 1,
           });
+          if (replacedNativeLaunch) {
+            sessions.set(anchor.id, { ...sessions.get(anchor.id)!, agentLaunchId: "new-launch" });
+          }
         } else {
           vi.setSystemTime(new Date(asked.updatedAt));
           try {
@@ -28283,7 +28293,8 @@ describe("SessionService", () => {
         release();
         await sweep;
         await drainAttentionRetries(internals);
-        const keepsEdge = native || consent || change === "identical status";
+        const keepsEdge =
+          (native && !replacedNativeLaunch) || consent || change === "identical status";
         expect(internals.attentionStates.has(anchor.id)).toBe(keepsEdge);
         expect(internals.lastObservedRunStates.has(anchor.id)).toBe(keepsEdge || published);
         expect(anchorAlerts()).toHaveLength(duringPrLookup ? 0 : 1);
