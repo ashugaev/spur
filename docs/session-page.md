@@ -2,6 +2,8 @@
 
 Select an agent by its tab. Use the active tab's chevron for agent actions.
 Use Back to dashboard to return to the selected project.
+Tag edits appear immediately on the dashboard and across active agents sharing the workspace.
+Rejected edits restore the previous tags and show an error.
 
 ## Phone
 
@@ -9,15 +11,18 @@ Below 744 CSS pixels, the task opens first.
 Swipe horizontally to find an agent, then tap its tab. The selected tab scrolls into view.
 
 - Open Task actions beside the title to add an agent or toggle closed agents.
-- Confirm Close task in that menu to close the group. Close Session affects the selected agent.
-- Find tracker links, review links and Tags under the title.
+- Confirm Close task in that menu to close the group. Close session affects the selected agent.
+- Find tracker links, review links and assigned tags under the title.
+- Tap the tag count to edit tags. For the first tag, use Task actions → Add tag when the catalog has entries.
 - Tap Answer in the status strip to open Chat.
-- Find wake controls, ToDo and Runtime below the strip. Runtime shows workspace and agent details.
+- Find wake controls below the strip. Tap the info icon for Runtime and workspace details.
+- Open Sidecars for controls and terminals. Ready URLs also open from the status strip.
+- ToDo progress appears from the first item through completion.
 - Tap the ToDo progress line or a prompt section for task details.
 - View six active items, then 50 more per tap. Expand history for resolved items.
 - Open Terminal, Chat, Widgets or Artifacts full screen. Widgets and Artifacts appear when populated.
-- Tap a widget title to expand or collapse it. Collapsing a widget keeps its draft.
-- Use Back to return to the task. Close Tags or Runtime with ×.
+- Widgets opens live panels. Expand a panel to full screen or return to the task without losing drafts.
+- Use Back to return to the task. Close Tags, Runtime or Sidecars with ×.
 
 ## Desktop and tablet
 
@@ -39,6 +44,7 @@ The right column holds ToDo, Task & Handoff, Runtime & Access and sidecars.
 ## Terminal controls
 
 Main terminal URLs retain `?terminal=<session-id>` and browser back/forward behavior.
+On phones, both entry points open the same full-screen terminal. Back returns to the dashboard or agent page.
 Sidecar terminals retain their separate overlay and target.
 If Terminal is unavailable, use the strip's recovery controls.
 Terminal voice drafts completed while hidden appear when Terminal is revealed.

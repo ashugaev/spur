@@ -15,3 +15,5 @@ Append-only log of user design feedback turned into rules. Newest last. Each ent
   2026-11-25  icons redrawn instead of reused                   reuse repo icon components exactly; new icons only as approved proposals              patterns.md ICONS
   2026-11-25  voice input on every free-text input             free-text inputs carry the voice button with the full state set; strict inputs do not  patterns.md VOICE INPUT
   2026-12-02  iPad layout follows width, not input type          layout by width; touch targets 40px (phone 44px) as hit areas, bar height fixed            patterns.md TARGET SIZES
+  2026-12-28  immediate tag edits everywhere                    one optimistic editor across active workspace views                                  components.md OWNERS, patterns.md STATES
+  2026-12-28  empty controls clutter the phone agent page       hide empty shortcuts, retain progress and first-add actions                          patterns.md STATES

@@ -65,6 +65,8 @@ STATES
   error      error edge, message below, aria-invalid plus aria-describedby
 
   Data views show loading, empty, error. Forms show disabled, error, focused. Actions show disabled, busy.
+  Phone agent page: hide empty shortcuts and zero counts without an action. Keep progress, errors and first-add actions.
+  Apply tag edits optimistically across active workspace views through TagEditor. Preserve closed sessions’ tag snapshots.
 
 
 OVERLAYS
