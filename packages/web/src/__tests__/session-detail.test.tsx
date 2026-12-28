@@ -424,6 +424,41 @@ describe("SessionDetail desktop dialog return focus", () => {
     });
   }
 
+  it("omits empty ToDo, token and worktree fields while keeping prompt and Runtime on both layouts", async () => {
+    const fetch = vi.mocked(global.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    fetch.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/sessions/api-a1")
+        return Response.json(sessionFixture({ worktreePath: "", branch: "" }));
+      if (String(input) === "/api/sessions/api-a1/todo")
+        return Response.json({
+          revision: "empty",
+          status: "resolved",
+          counts: { total: 0, held: 0, open: 0, completed: 0, cancelled: 0 },
+          items: [],
+          finishOverrides: [],
+        });
+      return fallback(input, init);
+    });
+    phone = true;
+    render(<SessionDetail sessionId="api-a1" />);
+    await screen.findByRole("button", { name: "Fix auth" });
+    expect(screen.queryByRole("button", { name: /ToDo|0 of 0/ })).toBeNull();
+    expect(screen.queryByText("0/0")).toBeNull();
+    const runtime = screen.getByRole("button", { name: "Runtime" });
+    expect(runtime.querySelector("svg circle")).toBeTruthy();
+    fireEvent.click(runtime);
+    const sheet = screen.getByRole("dialog", { name: "Runtime" });
+    expect(within(sheet).queryByText("Tokens")).toBeNull();
+    expect(within(sheet).queryByText("Worktree")).toBeNull();
+    switchToDesktop();
+    expect(screen.getByText("Runtime & Access").querySelector("svg circle")).toBeTruthy();
+    expect(screen.queryByText("Worktree path")).toBeNull();
+    expect(screen.queryByText("Tokens")).toBeNull();
+    expect(screen.queryByText("ToDo")).toBeNull();
+    expect(screen.queryByText("0/0")).toBeNull();
+  });
+
   it("restores the Sidecars sheet and its phone opener after closing a sidecar terminal", async () => {
     const fetch = vi.mocked(global.fetch);
     const fallback = fetch.getMockImplementation()!;
@@ -438,7 +473,9 @@ describe("SessionDetail desktop dialog return focus", () => {
     phone = true;
     render(<SessionDetail sessionId="api-a1" />);
     const opener = await screen.findByRole("button", { name: "Sidecars · 1" });
-    expect(screen.queryByRole("link", { name: "Open sidecar demo" })).toBeNull();
+    const readyLink = screen.getByRole("link", { name: "Open sidecar demo" });
+    expect(readyLink).toHaveAttribute("href", sidecars[0].url);
+    expect(readyLink).toHaveTextContent("Open");
     fireEvent.click(screen.getByRole("button", { name: "Runtime" }));
     expect(screen.getByRole("dialog", { name: "Runtime" })).not.toHaveTextContent("Sidecars");
     fireEvent.click(screen.getByRole("button", { name: "Close runtime" }));
@@ -465,6 +502,70 @@ describe("SessionDetail desktop dialog return focus", () => {
     expect(screen.getByRole("button", { name: "Stop sidecar demo" })).toBeVisible();
     switchToPhone();
     expect(screen.queryByRole("dialog", { name: "Sidecars" })).toBeNull();
+  });
+
+  it("tracks ready phone links through start, URL publication, pending stop and restart", async () => {
+    const fetch = vi.mocked(global.fetch);
+    const fallback = fetch.getMockImplementation()!;
+    const demo = { name: "demo", alive: false, tmuxSession: "shared--demo" };
+    const url = "https://example.com/demo";
+    let sidecars: NonNullable<SpurSessionView["sidecars"]> = [demo];
+    const payload = () => Response.json(sessionFixture({ sidecars }));
+    let stop!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      stop = resolve;
+    });
+    const now = vi.spyOn(Date, "now");
+    const refresh = async () => {
+      now.mockReturnValue(Date.now() + 60000);
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+    fetch.mockImplementation(async (input, init) => {
+      if (String(input) === "/api/sessions/api-a1") return payload();
+      if (String(input).endsWith("/demo/start")) {
+        sidecars = [{ ...demo, alive: true }];
+        return payload();
+      }
+      if (String(input).endsWith("/demo/stop")) return pending;
+      return fallback(input, init);
+    });
+    phone = true;
+    render(<SessionDetail sessionId="api-a1" />);
+    const opener = await screen.findByRole("button", { name: "Sidecars · 1" });
+    const link = () => screen.queryByRole("link", { name: "Open sidecar demo" });
+    expect(link()).toBeNull();
+    fireEvent.click(opener);
+    fireEvent.click(screen.getByRole("button", { name: "Start sidecar demo" }));
+    const close = () => fireEvent.click(screen.getByRole("button", { name: "Close sidecars" }));
+    await screen.findByRole("button", { name: "Stop sidecar demo" });
+    expect(screen.queryByRole("link", { name: "Open" })).toBeNull();
+    close();
+    expect(link()).toBeNull();
+    sidecars = [
+      { ...demo, alive: true, url },
+      { name: "app", tmuxSession: "app", alive: false, url: "https://example.com/app" },
+    ];
+    await refresh();
+    expect(link()).toHaveAttribute("href", url);
+    expect(link()).toHaveTextContent("demo");
+    expect(screen.getByRole("link", { name: "Open sidecar app" })).toHaveAttribute(
+      "href",
+      "https://example.com/app",
+    );
+    fireEvent.click(opener);
+    expect(screen.getAllByRole("link", { name: "Open" })).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Stop sidecar demo" }));
+    expect(screen.getAllByRole("link", { name: "Open" })).toHaveLength(1);
+    close();
+    expect(link()).toBeNull();
+    sidecars = [demo];
+    await act(async () => stop(payload()));
+    expect(screen.queryByRole("link", { name: /Open sidecar/ })).toBeNull();
+    sidecars = [{ ...demo, alive: true, url: url + "/new" }];
+    await refresh();
+    expect(link()).toHaveAttribute("href", url + "/new");
   });
 
   it("lists stopped sidecars on phone and closes the sheet after the final removal", async () => {
@@ -694,7 +795,7 @@ describe("SessionDetail desktop dialog return focus", () => {
     const transcript = await screen.findByTestId("conversation-scroll");
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(chat).toHaveFocus();
-    const task = screen.getByRole("button", { name: "ToDo" });
+    const task = screen.getByRole("button", { name: "Fix auth" });
     fireEvent.click(task);
     expect(document.documentElement.style.overflow).toBe("hidden");
     expect(input).not.toBeVisible();
@@ -11528,7 +11629,7 @@ describe("SessionDetail snippets", () => {
     const { rerender } = render(<SessionDetail sessionId={SID} />);
     const outputs = await screen.findByRole("button", { name: /^Widgets/ });
     const loads = () => fetch.mock.calls.filter(([url]) => String(url).endsWith(file));
-    const taskChip = screen.getByRole("button", { name: "ToDo" });
+    const taskChip = screen.getByRole("button", { name: "Fix auth" });
     fireEvent.click(taskChip);
     expect(loads()).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
