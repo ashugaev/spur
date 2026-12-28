@@ -1117,6 +1117,7 @@ const SPAWN_RETRY_ATTEMPTS = 3;
 const BACKGROUND_SPAWN_READY_TIMEOUT_MS = 120_000;
 const RECOVERED_SPAWN_READY_TIMEOUT_MS = 5_000;
 export const ATTENTION_POLL_INTERVAL_MS = 5_000;
+const ATTENTION_OBSERVATION_CONCURRENCY = 4;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
 // Shared derivation, one path for every collapseWindowMs-scaled backoff
@@ -10436,12 +10437,121 @@ export class SessionService {
         const previousRunState = this.lastObservedRunStates.get(sessionId);
         if (previousRunState !== undefined) nextRunStates.set(sessionId, previousRunState);
       };
-      for (const record of liveSessions) {
+      const applyObservation = async (
+        session: SessionRecord,
+        observation: Awaited<ReturnType<SessionService["enrichFullView"]>>,
+      ): Promise<void> => {
+        if (this.isDeliveryStopped()) return;
+        const { view, classified, detectionOnlyError } = observation;
+        const psDeadline =
+          classified.state === "error" &&
+          isPsDeadlineOnly(classified.session, classified.runtime, classified.workspaceDiagnostic);
+        if (
+          !psDeadline &&
+          view.status === "running" &&
+          view.tokenBudgetView?.exhausted &&
+          view.tokenBudgetView.warnOnly !== true
+        ) {
+          if (this.sessionHasStopCommand(session)) {
+            void this.trackBackgroundLoop(
+              this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
+            );
+            carryPrevious(view.id);
+          } else if (!(await this.stopForTokenBudget(view))) {
+            carryPrevious(view.id);
+          }
+          return;
+        }
+        const discoveryState = psDeadline
+          ? (this.prCheckTrackers.get(session.id)?.lastState ?? view.state)
+          : classified.state;
+        await this.checkPrForSession(session, discoveryState);
+        if (this.isDeliveryStopped()) return;
+        if (psDeadline || detectionOnlyError) {
+          carryPrevious(view.id);
+          return;
+        }
+        const prevRunState = this.lastObservedRunStates.get(view.id);
+        nextRunStates.set(view.id, view.state);
+        if (!baseline && prevRunState === "working" && view.state === "waiting") {
+          await this.maybeNudgeForgottenReply(view);
+        }
+        if (view.state === "working") this.maybeSendTelegramTyping(view.id);
+        // Routine record writes also update view.lastActivityAt. Only genuine
+        // transcript activity can start the idle clock for parking.
+        const parkActivityAt = resolveParkActivityAt(classified, classified.session.restoredAt);
+        if (
+          session.project !== SHEPHERD_PROJECT_ID &&
+          !this.spawnsInFlight.has(session.id) &&
+          !this.isInRestoreWarmup(session.id) &&
+          !this.shouldRunDelivery(session) &&
+          parkActivityAt !== null &&
+          shouldParkForStale(
+            {
+              status: view.status,
+              state: classified.state,
+              lastActivityAt: parkActivityAt.toISOString(),
+            },
+            this.resolveStaleAfterMs(session),
+          ) &&
+          !this.hasPendingInterfaceConsent(classified.session)
+        ) {
+          if (this.sessionHasStopCommand(session)) {
+            void this.trackBackgroundLoop(
+              this.runAttentionStop(session, () => this.parkStaleSession(view)),
+            );
+            carryPrevious(view.id);
+          } else {
+            await this.parkStaleSession(view);
+          }
+          return;
+        }
+        if (
+          view.status === "running" &&
+          view.state === "waiting" &&
+          !this.isInRestoreWarmup(session.id)
+        ) {
+          this.scheduleTodoNudge(session, classified.agentActivityAt);
+        }
+        const attention: AttentionState | null =
+          view.state === "needs_input"
+            ? "needs_input"
+            : view.state === "error"
+              ? "error"
+              : view.state === "rate_limited"
+                ? "rate_limited"
+                : null;
+        if (!attention) return;
+        // The launch-hold alert has its own edge, so a real needs_input on the
+        // same session is never read as a continuation of it. The map covers
+        // the working tick that drops the edge mid-hold.
+        const launchHoldAt =
+          launchHoldAttentionMinutes(view, Date.now()) !== undefined
+            ? view.submitUnconfirmedAt
+            : undefined;
+        const edge: AttentionEdge =
+          launchHoldAt !== undefined
+            ? `${attention}:launch-hold:${launchHoldAt}`
+            : `${attention}:${view.request?.id ?? ""}`;
+        nextStates.set(view.id, edge);
+        const holdAlreadyAlerted =
+          launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
+        if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
+        if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
+          await this.notifyAttention(view, attention);
+        } else if (view.request?.kind === "question") {
+          // Baseline too: a question not yet posted (restart, crash between
+          // answer and post) posts once; the marker skips a posted one.
+          await this.postTelegramQuestion(view.id, view);
+        }
+      };
+      const effectGate = createConcurrencyGate(1);
+      const pollSession = async (record: SessionRecord): Promise<void> => {
         if (this.isDeliveryStopped()) return;
         try {
           // Account and earlier-row reads may have outlived this snapshot.
           const current = readSession(this.config.dataDir, record.id);
-          if (!current || isTerminalSessionStatus(current.status)) continue;
+          if (!current || isTerminalSessionStatus(current.status)) return;
           const session =
             (this.statusEpochs.get(record.id) ?? 0) === snapshotEpochs.get(record.id)
               ? record
@@ -10449,132 +10559,23 @@ export class SessionService {
           this.refreshSessionToolsOnce(session);
           if (this.attentionStopsInFlight.has(session.id)) {
             carryPrevious(session.id);
-            continue;
+            return;
           }
           this.warnIfTokenBudgetUnenforced(session);
-          const { view, classified, detectionOnlyError } = await this.enrichFullView(
-            session,
-            claudeAccounts,
-            allSessions,
-          );
-          if (this.isDeliveryStopped()) return;
-          const psDeadline =
-            classified.state === "error" &&
-            isPsDeadlineOnly(
-              classified.session,
-              classified.runtime,
-              classified.workspaceDiagnostic,
-            );
-          if (
-            !psDeadline &&
-            view.status === "running" &&
-            view.tokenBudgetView?.exhausted &&
-            view.tokenBudgetView.warnOnly !== true
-          ) {
-            if (this.sessionHasStopCommand(session)) {
-              void this.trackBackgroundLoop(
-                this.runAttentionStop(session, () => this.stopForTokenBudget(view)),
-              );
-              carryPrevious(view.id);
-            } else if (!(await this.stopForTokenBudget(view))) {
-              carryPrevious(view.id);
+          const observation = await this.enrichFullView(session, claudeAccounts, allSessions);
+          const observedEpoch = this.statusEpochs.get(record.id);
+          await effectGate.run(async () => {
+            if (observedEpoch !== this.statusEpochs.get(record.id)) {
+              carryPrevious(record.id);
+              return;
             }
-            continue;
-          }
-          const discoveryState = psDeadline
-            ? (this.prCheckTrackers.get(session.id)?.lastState ?? view.state)
-            : classified.state;
-          await this.checkPrForSession(session, discoveryState);
-          if (this.isDeliveryStopped()) return;
-          if (psDeadline || detectionOnlyError) {
-            carryPrevious(view.id);
-            continue;
-          }
-          const prevRunState = this.lastObservedRunStates.get(view.id);
-          nextRunStates.set(view.id, view.state);
-          if (!baseline && prevRunState === "working" && view.state === "waiting") {
-            await this.maybeNudgeForgottenReply(view);
-          }
-          if (view.state === "working") this.maybeSendTelegramTyping(view.id);
-          // Gated on genuine transcript activity (resolveParkActivityAt), not
-          // view.lastActivityAt: that value is the UI-facing max of agent
-          // activity AND every routine record write, so gating on it directly
-          // would reset the idle clock on writes that are not the agent doing
-          // anything (see resolveParkActivityAt's own comment). A null result
-          // means no transcript signal exists at all — fail safe and never
-          // park rather than fall back to the tmux attach clock.
-          const parkActivityAt = resolveParkActivityAt(classified, classified.session.restoredAt);
-          if (
-            session.project !== SHEPHERD_PROJECT_ID &&
-            !this.spawnsInFlight.has(session.id) &&
-            !this.isInRestoreWarmup(session.id) &&
-            !this.shouldRunDelivery(session) &&
-            parkActivityAt !== null &&
-            shouldParkForStale(
-              {
-                status: view.status,
-                state: classified.state,
-                lastActivityAt: parkActivityAt.toISOString(),
-              },
-              this.resolveStaleAfterMs(session),
-            ) &&
-            !this.hasPendingInterfaceConsent(classified.session)
-          ) {
-            if (this.sessionHasStopCommand(session)) {
-              void this.trackBackgroundLoop(
-                this.runAttentionStop(session, () => this.parkStaleSession(view)),
-              );
-              carryPrevious(view.id);
-            } else {
-              await this.parkStaleSession(view);
-            }
-            continue;
-          }
-          if (
-            view.status === "running" &&
-            view.state === "waiting" &&
-            !this.isInRestoreWarmup(session.id)
-          ) {
-            this.scheduleTodoNudge(session, classified.agentActivityAt);
-          }
-          const attention: AttentionState | null =
-            view.state === "needs_input"
-              ? "needs_input"
-              : view.state === "error"
-                ? "error"
-                : view.state === "rate_limited"
-                  ? "rate_limited"
-                  : null;
-          if (!attention) {
-            continue;
-          }
-          // The launch-hold alert has its own edge, so a real needs_input on the
-          // same session is never read as a continuation of it. The map covers
-          // the working tick that drops the edge mid-hold.
-          const launchHoldAt =
-            launchHoldAttentionMinutes(view, Date.now()) !== undefined
-              ? view.submitUnconfirmedAt
-              : undefined;
-          const edge: AttentionEdge =
-            launchHoldAt !== undefined
-              ? `${attention}:launch-hold:${launchHoldAt}`
-              : `${attention}:${view.request?.id ?? ""}`;
-          nextStates.set(view.id, edge);
-          const holdAlreadyAlerted =
-            launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
-          if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
-          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
-            await this.notifyAttention(view, attention);
-          } else if (view.request?.kind === "question") {
-            // Baseline too: a question not yet posted (restart, crash between
-            // answer and post) posts once; the marker skips a posted one.
-            await this.postTelegramQuestion(view.id, view);
-          }
+            await applyObservation(session, observation);
+          });
         } catch (error) {
           let failure = error;
           if (error instanceof SessionResourceNotFoundError) {
             try {
-              if (!readSession(this.config.dataDir, record.id)) continue;
+              if (!readSession(this.config.dataDir, record.id)) return;
             } catch (readError) {
               failure = readError;
             }
@@ -10594,10 +10595,34 @@ export class SessionService {
             message: `Attention monitor skipped session ${record.id}: ${message}`,
           });
         }
+      };
+      // Bound concurrent observations across workspaces. Siblings share state
+      // and run in order. Keep effects serial, including the sweep's git budget.
+      const observationGate = createConcurrencyGate(ATTENTION_OBSERVATION_CONCURRENCY);
+      const workspaces = new Map<string, SessionRecord[]>();
+      for (const record of liveSessions) {
+        const id = workspaceIdOf(record);
+        const records = workspaces.get(id);
+        if (records) records.push(record);
+        else workspaces.set(id, [record]);
       }
+      const results = await Promise.allSettled(
+        Array.from(workspaces.values(), (records) =>
+          observationGate.run(async () => {
+            for (const record of records) {
+              if (this.isDeliveryStopped()) return;
+              await pollSession(record);
+            }
+          }),
+        ),
+      );
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+      if (this.isDeliveryStopped()) return;
       // The sweep is the batch window: every PR lookup this sweep queued goes
       // out as one `gh api graphql` per repo instead of one call per branch.
       await flushPrLookups();
+      if (this.isDeliveryStopped()) return;
       this.attentionStates.clear();
       for (const [sessionId, attention] of nextStates) {
         this.attentionStates.set(sessionId, attention);

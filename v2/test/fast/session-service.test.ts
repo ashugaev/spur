@@ -28097,6 +28097,91 @@ describe("SessionService", () => {
   });
 
   describe("attention-monitor overrun logging", () => {
+    it("checks the healthy tail across ticks while the first sessions are stalled", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      try {
+        const realTimers =
+          await vi.importActual<typeof timersPromisesModule>("node:timers/promises");
+        const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
+        createSessionStore(...ids.map((id) => runningSession({ id, worktree: false })));
+        const slow = new Set(ids.slice(0, 3));
+        for (let tick = 0; tick < 3; tick += 1) {
+          let releaseSlow!: () => void;
+          const stall = new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+          let finishTail!: () => void;
+          const tail = new Promise<void>((resolve) => {
+            finishTail = resolve;
+          });
+          const attempts: string[] = [];
+          const failedId = tick === 1 ? "fleet-0" : undefined;
+          if (failedId) internals.attentionStates.set(failedId, "needs_input:");
+          getTmuxSessionActivityMock.mockImplementation(async (id) => {
+            attempts.push(id);
+            if (slow.has(id)) await stall;
+            if (id === failedId) throw new Error("synthetic probe failure");
+            if (id === "fleet-39") finishTail();
+            return new Date();
+          });
+          const sweep = internals.runAttentionMonitor(false);
+          try {
+            expect(
+              await Promise.race([tail.then(() => true), realTimers.setTimeout(2_000, false)]),
+            ).toBe(true);
+            vi.setSystemTime(Date.now() + 5_000);
+            await internals.runAttentionMonitor(false);
+            expect(internals.attentionMonitorRunning).toBe(true);
+          } finally {
+            releaseSlow();
+            await sweep;
+          }
+          expect(attempts).toHaveLength(ids.length);
+          expect(new Set(attempts)).toEqual(new Set(ids));
+          expect(internals.attentionMonitorRunning).toBe(false);
+          expect(internals.attentionStates.get("fleet-0")).toBe(
+            failedId ? "needs_input:" : undefined,
+          );
+          vi.setSystemTime(Date.now() + 5_000);
+        }
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it("drains an in-flight observation on shutdown and skips its queued workspace sibling", async () => {
+      const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+      createSessionStore(
+        runningSession({ id: "anchor", worktree: false }),
+        runningSession({ id: "sibling", workspaceId: "anchor", worktree: false }),
+      );
+      const observations = vi.spyOn(
+        internals as unknown as {
+          enrichFullView(record: SessionRecord, ...args: unknown[]): Promise<unknown>;
+        },
+        "enrichFullView",
+      );
+      let releaseProbe!: () => void;
+      const probe = new Promise<void>((resolve) => {
+        releaseProbe = resolve;
+      });
+      getTmuxSessionActivityMock.mockClear().mockImplementation(async (id) => {
+        if (id === "anchor") await probe;
+        return new Date();
+      });
+      const sweep = internals.runAttentionMonitor(false);
+      try {
+        await vi.waitFor(() => expect(getTmuxSessionActivityMock).toHaveBeenCalledWith("anchor"));
+        expect(observations.mock.calls.map(([record]) => record.id)).toEqual(["anchor"]);
+      } finally {
+        service.dispose();
+        releaseProbe();
+        await sweep;
+      }
+      expect(observations.mock.calls.map(([record]) => record.id)).toEqual(["anchor"]);
+      expect(internals.attentionMonitorRunning).toBe(false);
+    });
+
     async function bootServiceDrainedOfBaselineSweep() {
       mockClaudeJsonlState("waiting");
       const sessions = createSessionStore();
