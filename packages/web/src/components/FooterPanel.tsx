@@ -3,6 +3,7 @@
 import { type ReactNode, type RefObject, useEffect } from "react";
 import { IconCloseButton } from "@/components/IconCloseButton";
 import { Sheet } from "@/components/Sheet";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import { FOCUS_RING_CLASS, SECONDARY_BUTTON_CLASS } from "@/design/classes";
 import { PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { TOUCH_POINTER_QUERY } from "@/lib/footer-popover";
@@ -97,6 +98,7 @@ export function FooterPanel({
 }) {
   const phone = useMediaQuery(PHONE_QUERY);
   const touch = useMediaQuery(TOUCH_POINTER_QUERY);
+  const showShortcutHints = useShowShortcutHints();
   const popover = open && !phone;
 
   useEffect(() => {
@@ -160,10 +162,10 @@ export function FooterPanel({
         </h2>
         {tabs ? <span className="ml-1 flex">{tabs}</span> : null}
         <span className="ml-auto flex">
-          {touch ? (
+          {touch || !showShortcutHints ? (
             <IconCloseButton
               label={`Close ${title.toLowerCase()}`}
-              sizeClass="h-10 w-10"
+              sizeClass={showShortcutHints ? "h-10 w-10" : "size-11"}
               onClick={() => {
                 onClose();
                 triggerRef.current?.focus();

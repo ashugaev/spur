@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { FooterPanel } from "@/components/FooterPanel";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import { PHONE_QUERY } from "@/hooks/useMediaQuery";
 import { TOUCH_POINTER_QUERY } from "@/lib/footer-popover";
 
@@ -98,6 +99,23 @@ describe("FooterPanel", () => {
     const close = screen.getByRole("button", { name: "Close usage" });
     expect(close).not.toHaveTextContent("esc");
     expect(close.className).toContain("h-10 w-10");
+  });
+
+  it("shows an icon for a phone host even above the sheet width with a mouse", () => {
+    stubMedia([]);
+    render(
+      <ShortcutHints phone>
+        <Harness variant="panel" />
+      </ShortcutHints>,
+    );
+    const trigger = screen.getByRole("button", { name: "Trigger" });
+    fireEvent.click(trigger);
+    const close = screen.getByRole("button", { name: "Close usage" });
+    expect(close).not.toHaveTextContent("esc");
+    expect(close.querySelector("svg")).toBeTruthy();
+    fireEvent.click(close);
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("keeps the phone panel on the independent sheet height cap", () => {

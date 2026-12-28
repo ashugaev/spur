@@ -15,6 +15,7 @@ import { SendIcon } from "@/components/icons/SendIcon";
 import { Spinner } from "@/components/icons/Spinner";
 import { LoadingBar } from "@/components/LoadingBar";
 import { ChatVoiceView } from "@/components/ChatVoiceControls";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import { ICON_BUTTON_CLASS } from "@/design/classes";
 import { useVoiceInput, type UseVoiceInput } from "@/hooks/useVoiceInput";
 import { placeVoiceSlots } from "@/lib/snippets/snippet-voice-layout";
@@ -412,6 +413,7 @@ export function SnippetPanel({
   bridge,
   onApplyResult,
 }: SnippetPanelProps) {
+  const showShortcutHints = useShowShortcutHints();
   const onApplyResultRef = useRef(onApplyResult);
   useEffect(() => {
     onApplyResultRef.current = onApplyResult;
@@ -663,7 +665,8 @@ export function SnippetPanel({
             {state.manifest.title}
           </span>
           <span className="hidden truncate text-label uppercase tracking-label text-[var(--color-text-tertiary)] sm:inline">
-            {state.manifest.snippetId} · r{state.manifest.revision} · Esc to exit
+            {state.manifest.snippetId} · r{state.manifest.revision}
+            {showShortcutHints ? " · Esc to exit" : null}
           </span>
         </div>
         <div className="snippet-frame-region relative min-h-0 overflow-hidden" ref={regionRef}>

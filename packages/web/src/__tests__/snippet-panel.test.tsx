@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider, useTheme } from "@/lib/theme-context";
 import { SnippetPanel, type SnippetPanelProps } from "@/components/snippets/SnippetPanel";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import type { SnippetChannel } from "@/lib/snippets/snippet-host";
 import {
   SNIPPET_CONFIRM_REASON_TEXT,
@@ -343,6 +344,25 @@ describe("projected per-input voice", () => {
 });
 
 describe("SnippetPanel structure", () => {
+  it("hides the fullscreen Escape hint on a phone without replacing the live frame", async () => {
+    const s = setup();
+    const panel = (phone: boolean) => (
+      <ShortcutHints phone={phone}>
+        <SnippetPanel {...s.props} />
+      </ShortcutHints>
+    );
+    const { rerender } = render(panel(false));
+    const frame = await screen.findByTitle("Picker");
+    fireEvent.click(screen.getByRole("button", { name: "Open Picker fullscreen" }));
+    const meta = screen.getByText(/ · Esc to exit$/);
+    const revision = `${s.props.manifest.snippetId} · r${s.props.manifest.revision}`;
+    rerender(panel(true));
+    expect(meta.textContent).toBe(revision);
+    expect(screen.getByTitle("Picker")).toBe(frame);
+    fireEvent.click(screen.getByRole("button", { name: "Exit fullscreen" }));
+    expect(dialog.exitFullscreen).toHaveBeenCalledOnce();
+  });
+
   it("renders iframe, confirm strip and status line in that order inside the panel element", async () => {
     const s = setup();
     const { port } = await mount(s);

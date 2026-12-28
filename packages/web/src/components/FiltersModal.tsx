@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { ShortcutCloseButton } from "@/components/ShortcutHints";
 import { getAgentDisplayName, type AgentName } from "@/lib/agents";
 import { tagChipStyle } from "@/design/tag";
 import type { AttentionLevel } from "@/lib/types";
@@ -242,14 +243,11 @@ export function FiltersModal({
           >
             Filters
           </h2>
-          <button
-            aria-label="Close filters"
+          <ShortcutCloseButton
+            label="Close filters"
             className="uppercase text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
             onClick={onClose}
-            type="button"
-          >
-            esc
-          </button>
+          />
         </div>
 
         <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-[13px]">
