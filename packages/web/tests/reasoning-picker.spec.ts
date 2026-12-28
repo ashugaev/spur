@@ -7,6 +7,7 @@ import {
   mockSessions,
 } from "./fixtures.js";
 import type { AgentName } from "../src/lib/agents.js";
+import { SESSION_PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import type { ProviderReasoningEffort } from "../src/lib/types.js";
 
 type Surface = "Spawn" | "Respawn" | "Desk spawn" | "Handoff";
@@ -101,23 +102,12 @@ async function open(
     await page.route("**/api/preflight", (route) => route.fulfill({ json: { branch: null } }));
   await page.goto(surface === "Spawn" ? "/" : "/sessions/reasoning-source");
   const opener = surface === "Spawn" ? /^spawn session$/i : /^handoff to another agent$/i;
-  const phoneMenu = page.getByRole("button", { name: "More session actions" });
-  if (surface !== "Spawn" && (await phoneMenu.isVisible())) {
-    await phoneMenu.click();
+  const phone = await page.evaluate((query) => matchMedia(query).matches, SESSION_PHONE_QUERY);
+  if (surface === "Desk spawn") {
+    await page.getByRole("button", { name: phone ? "Task actions" : "Desk actions" }).click();
     await page
-      .getByRole("menuitem", {
-        name:
-          surface === "Respawn"
-            ? "Edit & Respawn"
-            : surface === "Desk spawn"
-              ? "Add agent to desk"
-              : "Handoff to another agent",
-        exact: true,
-      })
+      .getByRole("menuitem", { name: phone ? "Add agent" : "Spawn agent", exact: true })
       .click();
-  } else if (surface === "Desk spawn") {
-    await page.getByRole("button", { name: "Desk actions" }).click();
-    await page.getByRole("menuitem", { name: "Spawn agent", exact: true }).click();
   } else if (surface === "Respawn") {
     await page.getByRole("button", { name: "Edit and respawn", exact: true }).click();
   } else if (surface === "Handoff") {
@@ -131,12 +121,17 @@ async function open(
     await page.getByRole("combobox", { name: "Spawn agent" }).selectOption(agent);
     await page.getByRole("textbox", { name: "Prompt...", exact: true }).fill("Verify reasoning");
   } else if (surface === "Desk spawn") {
-    await page.getByRole("combobox", { name: "Desk spawn agent" }).selectOption(agent);
-    await page.getByRole("textbox", { name: "Desk agent prompt" }).fill("Verify reasoning");
+    await page
+      .getByRole("combobox", { name: phone ? "Agent" : "Desk spawn agent" })
+      .selectOption(agent);
+    await page
+      .getByRole("textbox", { name: phone ? "Agent prompt" : "Desk agent prompt" })
+      .fill("Verify reasoning");
   } else if (surface === "Handoff" && chooseHandoffTarget) {
     await page.getByRole("combobox", { name: "Handoff agent" }).selectOption(agent);
   }
-  const select = page.getByRole("combobox", { name: `${surface} reasoning` });
+  const name = phone && surface === "Desk spawn" ? "Agent reasoning" : `${surface} reasoning`;
+  const select = page.getByRole("combobox", { name });
   await expect(select).toBeVisible();
   return select;
 }

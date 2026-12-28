@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
+import { SESSION_PHONE_QUERY } from "../src/hooks/useMediaQuery.js";
 import {
   devices,
   test,
@@ -240,7 +240,7 @@ async function openTerminal(page: Page, session: WorkingSession) {
 }
 
 async function openTerminalPresentation(page: Page, sessionId: string) {
-  const phone = await page.evaluate((query) => matchMedia(query).matches, PHONE_QUERY);
+  const phone = await page.evaluate((query) => matchMedia(query).matches, SESSION_PHONE_QUERY);
   await page.getByRole(phone ? "button" : "tab", { name: "Terminal", exact: true }).click();
   const terminal = phone
     ? page.getByRole("dialog", { name: `Terminal ${sessionId}`, exact: true })
