@@ -846,7 +846,8 @@ describe("SessionDetail desktop dialog return focus", () => {
     if (outcome === "pending" || outcome === "unknown") {
       expect(screen.getByRole("tab", { name: "Chat", selected: true })).toBeVisible();
       expect(option).toBeDisabled();
-      if (outcome === "pending") expect(screen.getByText("Sending answer…")).toBeVisible();
+      if (outcome === "pending")
+        expect(screen.getByRole("status", { name: "Sending answer" })).toBeVisible();
       else expect(screen.getByText(/Delivery unconfirmed/)).toBeVisible();
       fireEvent.click(screen.getByRole("tab", { name: originalTab }));
       if (outcome === "pending") {

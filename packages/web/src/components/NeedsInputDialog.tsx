@@ -758,7 +758,9 @@ function QuestionSteps({
       {NOT_SENT.unknown}
     </span>
   ) : inline && delivery === "pending" ? (
-    <span role="status">Sending answer…</span>
+    <span aria-label="Sending answer" className="inline-flex" role="status">
+      <Spinner className="h-3 w-3" strokeWidth={1.5} />
+    </span>
   ) : null;
 
   return (
@@ -956,7 +958,11 @@ function QuestionSteps({
               Close
             </button>
           </>
-        ) : !showShortcutHints && !errorFooter && editable && !current?.multiSelect && step === 0 ? null : (
+        ) : !showShortcutHints &&
+          !errorFooter &&
+          editable &&
+          !current?.multiSelect &&
+          step === 0 ? null : (
           <>
             {step > 0 ? (
               <button
@@ -1261,7 +1267,8 @@ function SessionQuestions({
   const consumed = requestAnswers.consumed(session);
   const delivery = requestAnswers.unsettled(session);
   // A pending or unconfirmed answer consumes the index too. Keep its feedback and draft mounted.
-  const showInline = onAnswered && isInlineQuestion(single) && (!consumed || delivery !== undefined);
+  const showInline =
+    onAnswered && isInlineQuestion(single) && (!consumed || delivery !== undefined);
   // Reveal delivery once per layout transition. Subsequent pane choices belong to the user.
   const wasInline = useRef(inline);
   useLayoutEffect(() => {
@@ -1311,7 +1318,7 @@ function SessionQuestions({
             onSent={onSent}
           />
         </section>
-      ) : consumed ? null : !session.request && sentTotal != null ? (
+      ) : consumed ? null : !session.request && typeof sentTotal === "number" ? (
         <NeedsInputSentCard total={sentTotal} />
       ) : session.request || session.state === "needs_input" ? (
         <RequestSummary session={session} onOpen={onOpen} />

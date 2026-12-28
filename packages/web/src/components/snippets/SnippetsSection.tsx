@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { CenteredLoader } from "@/components/CenteredLoader";
 import { SnippetErrorCard, SnippetPanel } from "@/components/snippets/SnippetPanel";
 import { artifactUrl } from "@/components/SessionActionDialogs";
 import { formatRelativeTime } from "@/lib/format";
@@ -224,7 +225,7 @@ export function SnippetsSection({
           ) : null;
           return (
             <div key={snippetId} className="space-y-3">
-              {!entry && visible ? <p role="status">Loading widget…</p> : null}
+              {!entry && visible ? <CenteredLoader label="Loading widget" /> : null}
               {card}
               {entry?.loaded ? (
                 <SnippetPanel

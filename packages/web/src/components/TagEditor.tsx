@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { SessionSheet } from "@/components/SessionContext";
+import { Skeleton } from "@/components/Skeleton";
 import { useTags, type TagsContextValue } from "@/components/TagsContext";
 import { SessionHeaderIcon } from "@/components/icons/SessionHeaderIcons";
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
@@ -52,7 +53,16 @@ export function TagPlusIcon({ className = "h-2.5 w-2.5" }: { className?: string 
   );
 }
 
-function MobileTagEditor({ applied, catalog, catalogStatus, reloadCatalog, pending, disabled, toggle, sheet }: EditorControls & { sheet: TagSheetControls }) {
+function MobileTagEditor({
+  applied,
+  catalog,
+  catalogStatus,
+  reloadCatalog,
+  pending,
+  disabled,
+  toggle,
+  sheet,
+}: EditorControls & { sheet: TagSheetControls }) {
   const { opener, onOpen, onClose } = sheet;
   const [filter, setFilter] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
@@ -89,30 +99,36 @@ function MobileTagEditor({ applied, catalog, catalogStatus, reloadCatalog, pendi
 
   return (
     <>
-      {applied.length > 0 ? <button
-        aria-expanded={Boolean(opener)}
-        aria-haspopup="dialog"
-        aria-label={`Tags · ${applied.length}`}
-        className={cn(styles.tagTrigger, "uppercase tracking-label", FOCUS_RING_CLASS)}
-        disabled={disabled}
-        onClick={(event) => onOpen(event.currentTarget)}
-        type="button"
-      >
-        {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
-          <span
-            aria-hidden="true"
-            className="size-2"
-            key={name}
-            style={{ background: swatchColor(name) }}
-          />
-        ))}
-        <span>{applied.length}</span>
-      </button> : null}
+      {applied.length > 0 ? (
+        <button
+          aria-expanded={Boolean(opener)}
+          aria-haspopup="dialog"
+          aria-label={`Tags · ${applied.length}`}
+          className={cn(styles.tagTrigger, "uppercase tracking-label", FOCUS_RING_CLASS)}
+          disabled={disabled}
+          onClick={(event) => onOpen(event.currentTarget)}
+          type="button"
+        >
+          {applied.slice(0, MAX_PHONE_TAGS).map((name) => (
+            <span
+              aria-hidden="true"
+              className="size-2"
+              key={name}
+              style={{ background: swatchColor(name) }}
+            />
+          ))}
+          <span>{applied.length}</span>
+        </button>
+      ) : null}
       {opener ? (
-        <SessionSheet title="Tags" opener={opener} onClose={() => {
-          setFilter("");
-          onClose();
-        }}>
+        <SessionSheet
+          title="Tags"
+          opener={opener}
+          onClose={() => {
+            setFilter("");
+            onClose();
+          }}
+        >
           {applied.length > 0 ? (
             <div
               aria-label="Selected tags"
@@ -173,7 +189,9 @@ function MobileTagEditor({ applied, catalog, catalogStatus, reloadCatalog, pendi
               ) : null}
             </div>
           ) : null}
-          {catalogStatus === "pending" ? <p role="status">Loading tags</p> : null}
+          {catalogStatus === "pending" ? (
+            <Skeleton className="h-4 w-36" label="Loading tags" />
+          ) : null}
           <div
             aria-busy={pending || undefined}
             className="mt-1 max-h-[260px] overflow-y-auto overscroll-contain"
@@ -246,12 +264,21 @@ export function TagEditor({ session, variant, disabled, sheet }: TagEditorProps)
       else applyTags(session, selected ? { remove } : { add });
     },
   };
-  return variant === "sheet"
-    ? <MobileTagEditor {...controls} sheet={sheet} />
-    : <PopoverTagEditor {...controls} variant={variant} />;
+  return variant === "sheet" ? (
+    <MobileTagEditor {...controls} sheet={sheet} />
+  ) : (
+    <PopoverTagEditor {...controls} variant={variant} />
+  );
 }
 
-function PopoverTagEditor({ applied, catalog, variant, disabled, pending, toggle }: EditorControls & { variant: "dots" | "header" }) {
+function PopoverTagEditor({
+  applied,
+  catalog,
+  variant,
+  disabled,
+  pending,
+  toggle,
+}: EditorControls & { variant: "dots" | "header" }) {
   const [open, setOpen] = useState(false);
 
   const colorByName = useMemo(

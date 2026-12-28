@@ -250,14 +250,14 @@ describe("inline phone questions", () => {
     const { rerender } = render(card(true));
     fireEvent.click(screen.getByRole("button", { name: /Tabs in header/ }));
     rerender(card(false));
-    expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
+    expect(screen.getByRole("status", { name: "Sending answer" })).toHaveTextContent(/^$/);
     expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
     expect(onSent).not.toHaveBeenCalled();
     rerender(card(true));
     expect(onRevealDelivery).toHaveBeenCalledTimes(2);
     rerender(card(true));
     expect(onRevealDelivery).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
+    expect(screen.getByRole("status", { name: "Sending answer" })).toBeVisible();
     expect(screen.getByRole("button", { name: /Tabs in header/ })).toBeDisabled();
     release();
     await waitFor(() => expect(onSent).toHaveBeenCalledWith(1));
@@ -338,7 +338,7 @@ describe("inline phone questions", () => {
       "aria-busy",
       "true",
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Sending answer");
+    expect(screen.getByRole("status", { name: "Sending answer" })).toBeVisible();
     release();
     expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
     rerender(card(true));
