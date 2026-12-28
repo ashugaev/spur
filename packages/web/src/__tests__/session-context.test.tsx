@@ -138,11 +138,12 @@ describe("SessionSheet", () => {
   it("suspends dismissal behind a terminal and restores the prior focused control", () => {
     const onClose = vi.fn();
     const sheet = (covered: boolean) => (
-      <SessionSheet title="Runtime" opener={null} onClose={onClose} covered={covered}>
+      <SessionSheet title="Sidecars" opener={null} onClose={onClose} covered={covered}>
         <button>Terminal</button>
       </SessionSheet>
     );
     const { rerender } = render(sheet(false));
+    expect(screen.getByRole("dialog", { name: "Sidecars" })).toHaveClass("min-h-[min(180px,78%)]");
     const terminal = screen.getByRole("button", { name: "Terminal" });
     terminal.focus();
     rerender(sheet(true));
