@@ -24,6 +24,7 @@ import { Zone } from "@/components/Zone";
 import { StatusBar } from "@/components/StatusBar";
 import { ShortcutHints } from "@/components/ShortcutHints";
 import { EmptyState } from "@/components/EmptyState";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
 import { IconSliders } from "@/components/icons/IconSliders";
@@ -807,13 +808,7 @@ function NewProjectModal({
           <h2 className="text-title font-bold uppercase tracking-label text-[var(--color-text-primary)]">
             New project
           </h2>
-          <button
-            className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-            onClick={onClose}
-            type="button"
-          >
-            ✕
-          </button>
+          <IconCloseButton label="Close new project" onClick={onClose} />
         </div>
         <label className="mb-3 flex flex-col gap-1">
           <span className="text-[var(--color-text-secondary)]">Display name</span>
@@ -967,13 +962,7 @@ function EditProjectModal({
           >
             Project settings
           </h2>
-          <button
-            className="text-[var(--color-text-tertiary)] transition hover:text-[var(--color-text-primary)]"
-            onClick={onClose}
-            type="button"
-          >
-            ✕
-          </button>
+          <IconCloseButton label="Close project settings" onClick={onClose} />
         </div>
         <label className="mb-3 flex flex-col gap-1">
           <span className="text-[var(--color-text-secondary)]">Display name</span>

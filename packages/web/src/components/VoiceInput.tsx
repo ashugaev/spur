@@ -5,6 +5,7 @@ import { CloseIcon } from "@/components/icons/CloseIcon";
 import { BusyContent } from "@/components/BusyContent";
 import { Spinner } from "@/components/icons/Spinner";
 import { InputHistoryButton } from "@/components/InputHistory";
+import { IconCloseButton } from "@/components/IconCloseButton";
 import { useShowShortcutHints } from "@/components/ShortcutHints";
 import {
   FileAttachmentPreviewStrip,
@@ -379,16 +380,11 @@ export function VoiceConfirmModal({
           <span className="font-bold uppercase text-[var(--color-text-primary)]">
             Confirm voice input
           </span>
-          <button
-            aria-label="Close voice draft"
-            className="text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] disabled:opacity-50"
+          <IconCloseButton
+            label="Close voice draft"
             disabled={voice.voiceBusy === "sending"}
             onClick={dismiss}
-            title="Close voice draft"
-            type="button"
-          >
-            ✕
-          </button>
+          />
         </div>
         <div className="space-y-3 px-4 py-4">
           <div className="relative">

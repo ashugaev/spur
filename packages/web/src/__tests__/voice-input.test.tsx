@@ -113,6 +113,17 @@ describe("VoiceInput", () => {
     expect(queueButton.querySelector(".voice-spinner")).not.toBeNull();
     expect(queueButton).toBeDisabled();
     expect(cancelButton).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close voice draft" })).toBeDisabled();
+  });
+
+  it("dismisses the voice draft from its header", () => {
+    const voice = createVoice();
+    const onDismiss = vi.fn();
+    render(<VoiceConfirmModal onDismiss={onDismiss} onInsert={vi.fn()} voice={voice} />);
+    fireEvent.click(screen.getByRole("button", { name: "Close voice draft" }));
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(voice.dismissModal).toHaveBeenCalledOnce();
+    expect(voice.cancelRecording).not.toHaveBeenCalled();
   });
 
   it("keeps Tab and Shift+Tab inside the voice confirmation", () => {
