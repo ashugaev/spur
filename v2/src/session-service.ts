@@ -10440,7 +10440,7 @@ export class SessionService {
       const applyObservation = async (
         session: SessionRecord,
         observation: Awaited<ReturnType<SessionService["enrichFullView"]>>,
-      ): Promise<void> => {
+      ): Promise<(() => Promise<void>) | undefined> => {
         if (this.isDeliveryStopped()) return;
         const { view, classified, detectionOnlyError } = observation;
         const psDeadline =
@@ -10473,6 +10473,7 @@ export class SessionService {
         }
         if (
           view.state === "needs_input" &&
+          view.request?.kind !== "menu" &&
           (view.request || view.stateSource === "task_status") &&
           !(await this.attentionRequestIsCurrent(view, classified.session))
         ) {
@@ -10481,7 +10482,7 @@ export class SessionService {
         }
         if (this.isDeliveryStopped()) return;
         const prevRunState = this.lastObservedRunStates.get(view.id);
-        nextRunStates.set(view.id, view.state);
+        if (view.request?.kind !== "menu") nextRunStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {
           await this.maybeNudgeForgottenReply(view);
         }
@@ -10542,17 +10543,32 @@ export class SessionService {
           launchHoldAt !== undefined
             ? `${attention}:launch-hold:${launchHoldAt}`
             : `${attention}:${view.request?.id ?? ""}`;
-        nextStates.set(view.id, edge);
-        const holdAlreadyAlerted =
-          launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
-        if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
-        if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
-          await this.notifyAttention(view, attention);
-        } else if (view.request?.kind === "question") {
-          // Baseline too: a question not yet posted (restart, crash between
-          // answer and post) posts once; the marker skips a posted one.
-          await this.postTelegramQuestion(view.id, view);
+        const dispatch = async (): Promise<void> => {
+          nextStates.set(view.id, edge);
+          const holdAlreadyAlerted =
+            launchHoldAt !== undefined && this.launchHoldAlerted.get(view.id) === launchHoldAt;
+          if (launchHoldAt !== undefined) this.launchHoldAlerted.set(view.id, launchHoldAt);
+          if (!baseline && this.attentionStates.get(view.id) !== edge && !holdAlreadyAlerted) {
+            await this.notifyAttention(view, attention);
+          } else if (view.request?.kind === "question") {
+            // A question missed during restart posts once through its marker.
+            await this.postTelegramQuestion(view.id, view);
+          }
+        };
+        if (view.request?.kind === "menu") {
+          // The workspace still owns an observation slot, but transcript I/O
+          // must not hold the shared gate or precede another gate wait.
+          return async () => {
+            if (!(await this.attentionRequestIsCurrent(view, classified.session))) {
+              carryPrevious(view.id);
+              return;
+            }
+            if (this.isDeliveryStopped()) return;
+            nextRunStates.set(view.id, view.state);
+            await dispatch();
+          };
         }
+        await dispatch();
       };
       const effectGate = createConcurrencyGate(1);
       const pollSession = async (record: SessionRecord): Promise<void> => {
@@ -10573,13 +10589,14 @@ export class SessionService {
           this.warnIfTokenBudgetUnenforced(session);
           const observation = await this.enrichFullView(session, claudeAccounts, allSessions);
           const observedEpoch = this.statusEpochs.get(record.id);
-          await effectGate.run(async () => {
+          const afterGate = await effectGate.run(async () => {
             if (observedEpoch !== this.statusEpochs.get(record.id)) {
               carryPrevious(record.id);
               return;
             }
-            await applyObservation(session, observation);
+            return applyObservation(session, observation);
           });
+          await afterGate?.();
         } catch (error) {
           let failure = error;
           if (error instanceof SessionResourceNotFoundError) {

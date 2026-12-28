@@ -28097,6 +28097,28 @@ describe("SessionService", () => {
   });
 
   describe("attention-monitor overrun logging", () => {
+    function claudeMenuRecord(id: string) {
+      return parseJsonlRecord(
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id,
+                name: "AskUserQuestion",
+                input: {
+                  questions: [{ question: "Which target?", options: [{ label: "First" }] }],
+                },
+              },
+            ],
+          },
+        }),
+        Date.now(),
+      )!;
+    }
+
     it.each(["clear", "replace", "clear bare declaration", "answer menu"] as const)(
       "skips queued attention after %s without a status change",
       async (change) => {
@@ -28134,25 +28156,7 @@ describe("SessionService", () => {
         });
         const sessions = createSessionStore(runningSession({ id: "blocker" }), target);
         if (change === "answer menu") {
-          const menu = parseJsonlRecord(
-            JSON.stringify({
-              type: "assistant",
-              message: {
-                role: "assistant",
-                content: [
-                  {
-                    type: "tool_use",
-                    id: "old-menu",
-                    name: "AskUserQuestion",
-                    input: {
-                      questions: [{ question: "Which target?", options: [{ label: "First" }] }],
-                    },
-                  },
-                ],
-              },
-            }),
-            Date.now(),
-          )!;
+          const menu = claudeMenuRecord("old-menu");
           readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => ({
             state: id === "target-transcript" ? "needs_input" : "waiting",
             reader: {
@@ -28237,6 +28241,107 @@ describe("SessionService", () => {
           );
         } finally {
           release();
+          await sweep;
+          service.dispose();
+        }
+      },
+    );
+
+    it.each(["answer", "replace"] as const)(
+      "lets healthy workspaces notify while menu refresh stalls before %s",
+      async (change) => {
+        const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const healthyIds = ["healthy-1", "healthy-2", "healthy-3", "healthy-tail"];
+        const menuSession = runningSession({
+          id: "menu",
+          agentSessionId: "menu-transcript",
+          worktree: false,
+        });
+        createSessionStore(
+          menuSession,
+          ...healthyIds.map((id) =>
+            runningSession({
+              id,
+              worktree: false,
+              agentLaunchId: "fixture-launch",
+              taskStatusRevision: 1,
+              taskStatus: {
+                state: "needs_input",
+                revision: 1,
+                agentLaunchId: "fixture-launch",
+                updatedAt: new Date().toISOString(),
+              },
+            }),
+          ),
+        );
+        let releaseRefresh!: () => void;
+        const refresh = new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        });
+        let reads = 0;
+        let refreshStarted = false;
+        let menu = claudeMenuRecord("old-menu");
+        readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => {
+          const isMenu = id === "menu-transcript";
+          if (isMenu && ++reads === 2) {
+            refreshStarted = true;
+            await refresh;
+          }
+          return {
+            state: isMenu ? "needs_input" : "waiting",
+            reader: {
+              filePath: "test.jsonl",
+              lastOffset: 0,
+              lastMtimeMs: Date.now(),
+              tailRecords: isMenu ? [menu] : [],
+            },
+          };
+        });
+        const prCheck = internals as unknown as {
+          checkPrForSession(record: SessionRecord): Promise<void>;
+        };
+        // Let the menu enter the shared effects first, like a locally fast
+        // observation ahead of rows whose runtime probes are still running.
+        const healthy = getTmuxSessionActivityMock.getMockImplementation()!;
+        getTmuxSessionActivityMock.mockImplementation(async (id) => {
+          if (healthyIds.includes(id)) await vi.waitFor(() => expect(refreshStarted).toBe(true));
+          return healthy(id);
+        });
+        vi.spyOn(prCheck, "checkPrForSession").mockResolvedValue(undefined);
+        vi.spyOn(service, "answerQuestion").mockResolvedValue(undefined);
+        sendDesktopNotificationMock.mockClear();
+        const sweep = internals.runAttentionMonitor(false);
+        try {
+          await vi.waitFor(() =>
+            expect(
+              sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title),
+            ).toContain("Spur needs input [healthy-tail]"),
+          );
+          expect(refreshStarted).toBe(true);
+          expect(internals.attentionMonitorRunning).toBe(true);
+          if (change === "answer") {
+            await service.answerRequest("menu", {
+              kind: "menu",
+              menuId: "old-menu",
+              optionIndex: 0,
+            });
+          } else {
+            menu = claudeMenuRecord("new-menu");
+          }
+          releaseRefresh();
+          await sweep;
+          expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual(
+            expect.arrayContaining(healthyIds.map((id) => `Spur needs input [${id}]`)),
+          );
+          expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(healthyIds.length);
+          expect(internals.attentionStates.has("menu")).toBe(false);
+          if (change === "replace") {
+            await internals.runAttentionMonitor(false);
+            expect(internals.attentionStates.get("menu")).toBe("needs_input:new-menu");
+            expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(healthyIds.length + 1);
+          }
+        } finally {
+          releaseRefresh();
           await sweep;
           service.dispose();
         }
