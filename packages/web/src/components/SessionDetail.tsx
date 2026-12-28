@@ -65,7 +65,7 @@ import { SpurActionSummary } from "@/components/snippets/SpurActionSummary";
 import { browserSnippetStorage } from "@/components/snippets/SnippetPanel";
 import { SnippetsSection } from "@/components/snippets/SnippetsSection";
 import { pruneSnippetRecords } from "@/lib/snippets/snippet-store";
-import { TerminalModal } from "@/components/TerminalModal";
+import { terminalRequestAction, TerminalModal } from "@/components/TerminalModal";
 import { DirectTerminal } from "@/components/DirectTerminal";
 import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmented";
 import { SidecarIcon } from "@/components/icons/SidecarIcon";
@@ -1839,7 +1839,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const titleReturnFocusRef = useRef<(() => void) | null>(null);
   const sendingRef = useRef(false);
   const [answerConflict, setAnswerConflict] = useState(false);
-  const [askOpen, setAskOpen] = useState(false);
+  const [askSource, setAskSource] = useState<
+    "chat" | { terminal: string; fullscreen: boolean } | null
+  >(null);
   // Question count of the request this page answered last; shown until a new request appears.
   const [answersSent, setAnswersSent] = useState<number | null>(null);
   const pendingRequestId = session?.request?.id;
@@ -1935,7 +1937,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     setExpandedPane(null);
     setTerminalOpenedFor(null);
     setPendingSidecars(new Set());
-    setAskOpen(false);
+    setAskSource(null);
     setAnswersSent(null);
     setMessage("");
     editAttachments([]);
@@ -3070,6 +3072,22 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
   const phoneTerminal = phone && mainTerminalOpen;
   const visiblePane = phone && !phoneTerminal ? phonePane : activePane;
+  const terminalIdentity = session?.tmuxSession
+    ? JSON.stringify([session.id, session.lifecycle?.instanceId, session.tmuxSession])
+    : null;
+  const terminalVisible = visiblePane === "terminal" && !sidecarTerminalOpen;
+  const terminalAsk = Boolean(
+    askSource &&
+    askSource !== "chat" &&
+    canAttach &&
+    terminalVisible &&
+    askSource.terminal === terminalIdentity &&
+    askSource.fullscreen === mainTerminalOpen,
+  );
+  const askOpen = askSource === "chat" || terminalAsk;
+  useEffect(() => {
+    if (askSource && !askOpen) setAskSource(null);
+  }, [askSource, askOpen]);
   const covered = Boolean(
     selectedArtifact || sidecarTerminalOpen || sidecarPortConflict || askOpen || quotaOverride,
   );
@@ -3099,7 +3117,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const fullscreen = mainTerminalOpen || (!phone && expandedPane !== null);
   const fluidInlinePane = Boolean(session) && !phone && !fullscreen && activePane !== "artifacts";
   const paneId = `session-${sessionId}-view`;
-  const terminalIdentity = session?.tmuxSession ? `${session.id}:${session.tmuxSession}` : null;
 
   useEffect(() => {
     if (phone || !canAttach || !terminalIdentity) {
@@ -3379,11 +3396,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     openPhoneView("chat", document.querySelector('button[aria-label="Answer"]'));
                     if (isInlineQuestion(requestAnswers.authoritativeRequest(session))) {
                       window.requestAnimationFrame(() => inlineQuestionRef.current?.focus());
-                    } else setAskOpen(true);
+                    } else setAskSource("chat");
                     return;
                   }
                   setPane("chat");
-                  setAskOpen(true);
+                  setAskSource("chat");
                 }}
                 onServices={revealServices}
                 onSidecarTerminal={syncTerminalFilter}
@@ -3495,8 +3512,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           >
             <div
               hidden={phone && !phonePane && !phoneTerminal}
-              inert={(phonePane || phoneTerminal) && covered ? true : undefined}
-              aria-hidden={(phonePane || phoneTerminal) && covered ? true : undefined}
+              inert={terminalAsk || ((phonePane || phoneTerminal) && covered) || undefined}
+              aria-hidden={terminalAsk || ((phonePane || phoneTerminal) && covered) || undefined}
               aria-label={
                 phonePane && !phoneTerminal
                   ? phoneTitles[phonePane]
@@ -3642,6 +3659,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 className={mainTerminalOpen ? "h-full min-h-0" : styles.terminalPane}
               >
                 {canAttach &&
+                terminalIdentity &&
                 (mainTerminalOpen || (!phone && terminalOpenedFor === terminalIdentity)) ? (
                   <DirectTerminal
                     key={terminalIdentity}
@@ -3659,7 +3677,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     }
                     hideHeader={!mainTerminalOpen}
                     showConnectionStatusInToolbar={phone || !mainTerminalOpen}
-                    visible={visiblePane === "terminal" && !sidecarTerminalOpen}
+                    visible={terminalVisible}
+                    requestAction={terminalRequestAction(session, () =>
+                      setAskSource({ terminal: terminalIdentity, fullscreen: mainTerminalOpen }),
+                    )}
+                    requestOpen={terminalAsk}
                     autoFocus={phone}
                     overlayContainer={overlayContainer}
                   />
@@ -3860,7 +3882,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       )
                         setAnswersSent(total);
                     }}
-                    onOpen={() => setAskOpen(true)}
+                    onOpen={() => setAskSource("chat")}
                   />
 
                   {/* Message */}
@@ -4422,7 +4444,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 session={session}
                 overlayContainer={overlayContainer}
                 onAnswered={() => void loadSession()}
-                onClose={() => setAskOpen(false)}
+                onClose={() => setAskSource(null)}
                 onSent={setAnswersSent}
               />
             ) : null}

@@ -18,7 +18,9 @@ import { StopSquareIcon, VoiceConfirmModal, VoiceControls } from "@/components/V
 import "xterm/css/xterm.css";
 import type { FitAddon as FitAddonType } from "@xterm/addon-fit";
 import type { Terminal as TerminalType } from "xterm";
-import { SAFE_GAP_X_CLASS } from "@/design/classes";
+import { FOCUS_RING_CLASS, SAFE_GAP_X_CLASS } from "@/design/classes";
+import { ChatIcon } from "@/components/icons/ChatIcon";
+import { Spinner } from "@/components/icons/Spinner";
 import { getTerminalTheme } from "@/design/colors";
 import { cn } from "@/lib/cn";
 import { getAgentHotkeys } from "@/lib/agent-hotkeys";
@@ -64,6 +66,8 @@ interface DirectTerminalProps {
   hideHeader?: boolean;
   showConnectionStatusInToolbar?: boolean;
   phone?: boolean;
+  requestAction?: { label: string; onOpen: () => void; pending?: boolean };
+  requestOpen?: boolean;
   /** Phone-only Esc, up and down keys under the terminal, for native CLI prompts; Enter is in the control row. */
   keyBar?: boolean;
   visible?: boolean;
@@ -266,6 +270,8 @@ export function DirectTerminal({
   hideHeader = false,
   showConnectionStatusInToolbar = false,
   phone = false,
+  requestAction,
+  requestOpen = false,
   keyBar = false,
   visible = true,
   autoFocus = true,
@@ -275,12 +281,22 @@ export function DirectTerminal({
   const terminalInstanceRef = useRef<TerminalType | null>(null);
   const hotkeyMenuRef = useRef<HTMLDivElement>(null);
   const arrowMenuRef = useRef<HTMLDivElement>(null);
+  const questionButton = useRef<HTMLButtonElement>(null);
+  const arrowButton = useRef<HTMLButtonElement>(null);
+  const wasRequestOpen = useRef(false);
   const websocketRef = useRef<WebSocket | null>(null);
   const fitRef = useRef<FitAddonType | null>(null);
   const visibleRef = useRef(visible);
   const autoFocusRef = useRef(autoFocus);
   visibleRef.current = visible;
-  autoFocusRef.current = autoFocus;
+  autoFocusRef.current = autoFocus && !requestOpen;
+  useEffect(() => {
+    if (wasRequestOpen.current && !requestOpen && visible) {
+      // A final answer removes its launcher before the dialog closes.
+      (questionButton.current ?? arrowButton.current)?.focus({ preventScroll: true });
+    }
+    wasRequestOpen.current = requestOpen;
+  }, [requestOpen, visible]);
   const voiceModalOpenRef = useRef(false);
   const resizeTerminal = useCallback(() => {
     const container = terminalRef.current;
@@ -1304,13 +1320,33 @@ export function DirectTerminal({
               {status === "connected" ? "Terminal connected" : toolbarStatus.title}
             </span>
           ) : null}
-          <div className="relative ml-auto" ref={arrowMenuRef}>
+          {requestAction ? (
+            <button
+              aria-busy={requestAction.pending || undefined}
+              aria-haspopup="dialog"
+              aria-label={requestAction.label}
+              className={cn(
+                terminalControlIconButtonClass,
+                FOCUS_RING_CLASS,
+                "ml-auto border-[var(--color-status-attention-border)] text-[var(--color-status-attention)]",
+              )}
+              disabled={requestAction.pending}
+              onClick={requestAction.onOpen}
+              ref={questionButton}
+              title={requestAction.label}
+              type="button"
+            >
+              {requestAction.pending ? <Spinner /> : <ChatIcon />}
+            </button>
+          ) : null}
+          <div className={cn("relative", !requestAction && "ml-auto")} ref={arrowMenuRef}>
             <button
               aria-expanded={arrowsOpen}
               aria-haspopup="menu"
               aria-label="Open arrow controls"
               className={terminalControlIconButtonClass}
               onClick={() => setArrowsOpen((current) => !current)}
+              ref={arrowButton}
               type="button"
             >
               <FourDirectionArrowIcon />

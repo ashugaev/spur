@@ -348,6 +348,41 @@ function dispatchTouch(
 }
 
 describe("DirectTerminal embedded lifetime", () => {
+  it.each([true, false])(
+    "restores the question launcher or arrow control with phone=%s",
+    async (phone) => {
+      const { DirectTerminal } = await import("@/components/DirectTerminal");
+      const action = { label: "Answer agent question", onOpen: vi.fn() };
+      const terminal = (open: boolean, answered = false) => (
+        <DirectTerminal
+          sessionId="asks"
+          phone={phone}
+          requestAction={answered ? undefined : action}
+          requestOpen={open}
+        />
+      );
+      const view = render(terminal(false));
+      await waitFor(() => expect(wsInstances).toHaveLength(1));
+      const button = screen.getByRole("button", { name: action.label });
+      const arrows = screen.getByRole("button", { name: "Open arrow controls" });
+      expect(button).toHaveAttribute("aria-haspopup", "dialog");
+      expect(button.nextElementSibling).toContainElement(arrows);
+      fireEvent.click(button);
+      expect(action.onOpen).toHaveBeenCalledOnce();
+      view.rerender(terminal(true));
+      mockTerminal.focus.mockClear();
+      act(() => (wsInstances[0].onopen as () => void)());
+      expect(mockTerminal.focus).not.toHaveBeenCalled();
+      view.rerender(terminal(false));
+      expect(button).toHaveFocus();
+      view.rerender(terminal(true, true));
+      view.rerender(terminal(false, true));
+      expect(button).not.toBeInTheDocument();
+      expect(arrows).toHaveFocus();
+      expect(wsInstances).toHaveLength(1);
+    },
+  );
+
   it("keeps phone commands and arrow controls reachable with connection status", async () => {
     const { DirectTerminal } = await import("@/components/DirectTerminal");
     const onClose = vi.fn();

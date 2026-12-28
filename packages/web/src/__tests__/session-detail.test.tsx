@@ -97,6 +97,7 @@ vi.mock("@/components/DirectTerminal", () => ({
     closeButtonClassName,
     hideHeader,
     phone,
+    requestAction,
     sessionId,
     title,
   }: {
@@ -105,6 +106,7 @@ vi.mock("@/components/DirectTerminal", () => ({
     closeButtonClassName?: string;
     hideHeader?: boolean;
     phone?: boolean;
+    requestAction?: { label: string; onOpen: () => void };
     sessionId: string;
     title?: string;
   }) => {
@@ -119,6 +121,11 @@ vi.mock("@/components/DirectTerminal", () => ({
         <div className="xterm">
           <input aria-label="Native terminal draft" />
         </div>
+        {requestAction ? (
+          <button onClick={requestAction.onOpen} type="button">
+            {requestAction.label}
+          </button>
+        ) : null}
         {onClose ? (
           <button
             ref={closeButtonRef}
@@ -5219,6 +5226,62 @@ describe("SessionDetail voice input", () => {
       });
       return posts;
     }
+
+    it.each(["inline", "fullscreen", "phone"])(
+      "answers from the %s terminal without opening Chat",
+      async (mode) => {
+        const posts = mockRequestFetch(200);
+        if (mode === "phone") {
+          const matchMedia = window.matchMedia.bind(window);
+          vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+            ...matchMedia(query),
+            matches: query === "(width < 744px)",
+          }));
+        }
+        if (mode !== "inline")
+          window.history.replaceState(null, "", "/sessions/api-a1?terminal=api-a1");
+        render(<SessionDetail sessionId="api-a1" />);
+        const trigger = await screen.findByRole("button", { name: "Answer agent question" });
+        const draft = screen.getByRole("textbox", { name: "Native terminal draft" });
+        fireEvent.change(draft, { target: { value: "untouched" } });
+        trigger.focus();
+        fireEvent.click(trigger);
+        const dialog = await screen.findByRole("dialog", { name: "Questions from claude" });
+        expect(draft.closest("[inert]")).toBeTruthy();
+        expect(posts).toHaveLength(0);
+        fireEvent.keyDown(dialog, { key: "Escape" });
+        expect(trigger).toHaveFocus();
+        fireEvent.click(trigger);
+        const reopened = screen.getByRole("dialog", { name: "Questions from claude" });
+        fireEvent.click(within(reopened).getByRole("button", { name: /UTC/ }));
+        await within(reopened).findByText("Answers sent");
+        expect(posts).toEqual([
+          {
+            url: "/api/sessions/api-a1/answer",
+            body: { requestId: question.id, questionIndex: 1, value: "utc" },
+          },
+        ]);
+        fireEvent.click(within(reopened).getByRole("button", { name: "Close dialog" }));
+        expect(screen.queryByRole("button", { name: "Answer agent question" })).toBeNull();
+        expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toBe(draft);
+        expect(draft).toHaveValue("untouched");
+        expect(window.location.search).toBe(mode === "inline" ? "" : "?terminal=api-a1");
+      },
+    );
+
+    it("closes the terminal question when browser Back exits fullscreen", async () => {
+      const posts = mockRequestFetch(200);
+      window.history.replaceState(null, "", "/sessions/api-a1?terminal=api-a1");
+      render(<SessionDetail sessionId="api-a1" />);
+      fireEvent.click(await screen.findByRole("button", { name: "Answer agent question" }));
+      expect(screen.getByRole("dialog", { name: "Questions from claude" })).toBeVisible();
+      act(() => {
+        window.history.replaceState(null, "", "/sessions/api-a1");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(posts).toHaveLength(0);
+    });
 
     it("shows the ask card above Message with waiting time, progress and the current prompt", async () => {
       mockRequestFetch(200);

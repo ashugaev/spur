@@ -8,6 +8,7 @@ vi.mock("@/components/DirectTerminal", () => ({
     model,
     hideHeader,
     phone,
+    requestAction,
     showConnectionStatusInToolbar,
     sessionId,
   }: {
@@ -16,6 +17,7 @@ vi.mock("@/components/DirectTerminal", () => ({
     model?: string;
     hideHeader?: boolean;
     phone?: boolean;
+    requestAction?: { label: string; onOpen: () => void; pending?: boolean };
     showConnectionStatusInToolbar?: boolean;
     sessionId: string;
   }) => (
@@ -26,6 +28,11 @@ vi.mock("@/components/DirectTerminal", () => ({
       data-session={sessionId}
     >
       {showConnectionStatusInToolbar ? <span>Connection status</span> : null}
+      {requestAction ? (
+        <button type="button" onClick={requestAction.onOpen} disabled={requestAction.pending}>
+          {requestAction.label}
+        </button>
+      ) : null}
       {hideHeader ? null : (
         <button onClick={onClose} type="button">
           {phone ? "Back" : "close"}
@@ -82,6 +89,49 @@ afterEach(() => {
 });
 
 describe("TerminalModal", () => {
+  it("opens only actionable questions in the main terminal and suspends it under the dialog", () => {
+    const onOpenRequest = vi.fn();
+    const session: DashboardSession = { ...makeSession(), state: "needs_input" };
+    const props = { session, onClose: vi.fn(), onOpenRequest };
+    const { rerender } = render(<TerminalModal {...props} />);
+    expect(screen.queryByRole("button", { name: /Answer/ })).toBeNull();
+    const summary = { ...session, requestNeedsDetail: true };
+    rerender(<TerminalModal {...props} session={summary} requestPending />);
+    expect(screen.getByRole("button", { name: /Answer/ })).toBeDisabled();
+    const menu: DashboardSession = {
+      ...session,
+      request: { kind: "menu", id: "q", question: "Choose", options: [{ text: "Go", index: 0 }] },
+    };
+    rerender(<TerminalModal {...props} session={menu} />);
+    fireEvent.click(screen.getByRole("button", { name: "Answer agent question" }));
+    expect(onOpenRequest).toHaveBeenCalledExactlyOnceWith(menu);
+    const panel = screen.getByRole("dialog");
+    rerender(<TerminalModal {...props} session={menu} requestOpen />);
+    expect(panel).toHaveAttribute("inert");
+    expect(panel).toHaveAttribute("aria-hidden", "true");
+    rerender(<TerminalModal {...props} session={menu} tmuxSessionOverride="sidecar" />);
+    expect(screen.queryByRole("button", { name: /Answer/ })).toBeNull();
+    rerender(
+      <TerminalModal
+        {...props}
+        session={{
+          ...session,
+          request: {
+            kind: "consent",
+            id: "approval",
+            askedAt: "",
+            summary: "Review",
+            surfaces: [],
+            manifestArtifact: "",
+            images: [],
+            imageBytes: [],
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Answer|consent/ })).toBeNull();
+  });
+
   it("uses the phone Back bar and restores the dashboard trigger", () => {
     matchPhone();
     const onClose = vi.fn();

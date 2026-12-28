@@ -45,6 +45,8 @@ The right column holds ToDo, Task & Handoff, Runtime & Access and sidecars.
 
 Main terminal URLs retain `?terminal=<session-id>` and browser back/forward behavior.
 On phones, both entry points open the same full-screen terminal. Back returns to the dashboard or agent page.
+When the agent asks a question, select the speech bubble beside the arrow controls to answer without leaving the terminal.
+Escape closes an image preview first, then the question dialog.
 Sidecar terminals retain their separate overlay and target.
 If Terminal is unavailable, use the strip's recovery controls.
 Terminal voice drafts completed while hidden appear when Terminal is revealed.

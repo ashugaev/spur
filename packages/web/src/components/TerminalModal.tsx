@@ -2,9 +2,11 @@
 
 import { useEffect, useRef } from "react";
 import { DirectTerminal } from "@/components/DirectTerminal";
+import { needsInputLabel } from "@/components/NeedsInputDialog";
 import { PHONE_PANE_CLASS, useSessionPaneFocus } from "@/components/SessionContext";
 import { SESSION_PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { getSessionTitle } from "@/lib/format";
+import { canOpenRequest } from "@/lib/request-answers";
 import type { DashboardSession } from "@/lib/types";
 
 const TERMINAL_MODAL_CLASS =
@@ -13,10 +15,26 @@ const TERMINAL_MODAL_CLASS =
 interface TerminalModalProps {
   session: DashboardSession;
   onClose: () => void;
+  onOpenRequest?: (session: DashboardSession) => void;
+  requestOpen?: boolean;
+  requestPending?: boolean;
   /** Override the tmux session name (e.g. for sidecar terminals). */
   tmuxSessionOverride?: string;
   /** Override the modal title suffix (e.g. sidecar name). */
   titleSuffix?: string;
+}
+
+export function terminalRequestAction(
+  session: DashboardSession,
+  onOpen?: (session: DashboardSession) => void,
+  pending = false,
+) {
+  if (!onOpen || session.request?.kind === "consent" || !canOpenRequest(session)) return;
+  return {
+    label: session.request ? needsInputLabel(session.request) : "Answer agent question",
+    onOpen: () => onOpen(session),
+    pending,
+  };
 }
 
 function normalizeTitleSuffix(titleSuffix?: string): string | undefined {
@@ -38,6 +56,9 @@ function buildTerminalTitle(session: DashboardSession, titleSuffix?: string): st
 export function TerminalModal({
   session,
   onClose,
+  onOpenRequest,
+  requestOpen = false,
+  requestPending,
   tmuxSessionOverride,
   titleSuffix,
 }: TerminalModalProps) {
@@ -45,7 +66,7 @@ export function TerminalModal({
   const phone = useMediaQuery(SESSION_PHONE_QUERY) && !tmuxSessionOverride;
   const title = buildTerminalTitle(session, titleSuffix);
   // Keep Escape available to the terminal and its menus.
-  useSessionPaneFocus(panel, phone, false, null);
+  useSessionPaneFocus(panel, phone, requestOpen, null);
   useEffect(() => {
     if (phone) return;
     const previousOverflow = document.body.style.overflow;
@@ -59,6 +80,8 @@ export function TerminalModal({
     <div
       aria-label={`Terminal ${session.id}`}
       aria-modal="true"
+      aria-hidden={requestOpen || undefined}
+      inert={requestOpen || undefined}
       className={phone ? PHONE_PANE_CLASS : TERMINAL_MODAL_CLASS}
       ref={panel}
       role="dialog"
@@ -71,6 +94,12 @@ export function TerminalModal({
         model={session.model}
         onClose={onClose}
         phone={phone}
+        requestOpen={requestOpen}
+        requestAction={
+          tmuxSessionOverride
+            ? undefined
+            : terminalRequestAction(session, onOpenRequest, requestPending)
+        }
         sessionId={tmuxSessionOverride ?? session.tmuxSession ?? session.id}
         showConnectionStatusInToolbar={phone}
         title={phone && title === session.id ? session.projectName : title}
