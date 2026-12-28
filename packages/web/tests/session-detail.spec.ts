@@ -6004,7 +6004,8 @@ test.describe("S5: Runtime sidebar", () => {
     }
     await page.setViewportSize({ width: 390, height: 844 });
     const phoneRuntime = await openPhoneRuntime(page);
-    await phoneRuntime.getByLabel("Tokens: at least 100").focus();
+    const count = phoneRuntime.getByLabel("Tokens: at least 100");
+    await count.focus();
     await expect
       .poll(() =>
         card.evaluate((element) => {
@@ -6027,6 +6028,18 @@ test.describe("S5: Runtime sidebar", () => {
       await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
       await page.screenshot({ path: join(artifacts, "token-count", "preflight-mobile-light.png") });
     }
+    await page.keyboard.press("Escape");
+    await expect(card).toHaveCount(0);
+    await expect(count).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(phoneRuntime).toHaveCount(0);
+    await openPhoneRuntime(page);
+    await count.focus();
+    await expect(card).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 270 });
+    await expect(count).not.toBeInViewport();
+    await expect(card).toHaveCount(0);
+    await expect(count).not.toHaveAttribute("aria-describedby");
   });
 
   test.describe("budget approval evidence", () => {

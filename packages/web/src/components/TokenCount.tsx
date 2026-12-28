@@ -38,10 +38,30 @@ export function TokenCount({
       card.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - width - margin))}px`;
       card.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`;
     };
+    const dismiss = () => {
+      setFocused(false);
+      setHovered(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      dismiss();
+    };
+    // A fixed tooltip escapes scroll clipping, but its anchor can leave the sheet.
+    const visibility =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver(([entry]) => {
+            if (!entry.isIntersecting && cardRef.current === card) dismiss();
+          });
+    visibility?.observe(anchor);
     place();
+    document.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
+      visibility?.disconnect();
+      document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };

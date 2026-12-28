@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionSheet } from "@/components/SessionContext";
 import { TokenCount } from "@/components/TokenCount";
 import type { SpurSessionView } from "@/lib/types";
 
@@ -400,6 +401,32 @@ describe("TokenCount", () => {
     );
     const count = screen.getByLabelText("Tokens: unavailable");
     expect(count).toHaveTextContent("—");
+  });
+
+  it("dismisses the token tooltip before the Runtime sheet without moving focus", () => {
+    const close = vi.fn();
+    render(
+      <SessionSheet title="Runtime" opener={null} onClose={close}>
+        <TokenCount
+          sidebar
+          session={{
+            status: "running",
+            tokenBudgetView: { knownTotalTokens: 800, exhausted: false, enforced: true },
+          }}
+        />
+      </SessionSheet>,
+    );
+    const count = screen.getByLabelText("Tokens: 800");
+    fireEvent.mouseEnter(count.parentElement!);
+    act(() => count.focus());
+    expect(screen.getByRole("tooltip")).toBeVisible();
+    fireEvent.keyDown(count, { key: "Escape" });
+    expect(close).not.toHaveBeenCalled();
+    expect(count).toHaveFocus();
+    expect(count).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.keyDown(count, { key: "Escape" });
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("anchors the card inside the viewport when its scroll container moves or resizes", () => {
