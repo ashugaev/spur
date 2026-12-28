@@ -7303,6 +7303,18 @@ describe("SessionDetail artifacts", () => {
       },
     ];
 
+    it("keeps the phone Artifacts notice reachable when every file was truncated", async () => {
+      mockPhoneSession([], { artifactsTruncated: true });
+      render(<SessionDetail sessionId="api-a1" />);
+      const opener = await screen.findByRole("button", { name: "Artifacts" });
+      fireEvent.click(opener);
+      const pane = screen.getByRole("dialog", { name: "Artifacts" });
+      expect(within(pane).getByText(/Nested artifacts were truncated/)).toBeVisible();
+      expect(within(pane).queryByText("No artifacts.")).toBeNull();
+      fireEvent.click(within(pane).getByRole("button", { name: "Back" }));
+      expect(opener).toHaveFocus();
+    });
+
     it("opens a nonempty file category for automatic artifacts without a duplicate heading", async () => {
       mockPhoneSession([{ ...phoneArtifacts[0], origin: "automatic" }]);
       render(<SessionDetail sessionId="api-a1" />);

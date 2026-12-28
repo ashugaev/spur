@@ -238,12 +238,14 @@ export function SessionPaneButtons({
   needsInput,
   widgets,
   artifacts,
+  artifactsTruncated,
   onOpen,
 }: {
   canAttach: boolean;
   needsInput: boolean;
   widgets: number;
   artifacts: number;
+  artifactsTruncated?: boolean;
   onOpen: (pane: SessionPane, button: HTMLButtonElement) => void;
 }) {
   function button(pane: SessionPane, label: string, icon: ReactNode, count?: number) {
@@ -280,7 +282,9 @@ export function SessionPaneButtons({
       {canAttach ? button("terminal", "Terminal", <TerminalIcon strokeWidth={1.5} />) : null}
       {button("chat", "Chat", <ChatIcon />)}
       {widgets > 0 ? button("widgets", "Widgets", <WidgetsIcon />, widgets) : null}
-      {artifacts > 0 ? button("artifacts", "Artifacts", <ArtifactFileIcon />, artifacts) : null}
+      {artifacts > 0 || artifactsTruncated
+        ? button("artifacts", "Artifacts", <ArtifactFileIcon />, artifacts || undefined)
+        : null}
     </nav>
   );
 }

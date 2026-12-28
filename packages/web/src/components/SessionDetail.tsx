@@ -3469,6 +3469,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   needsInput={displayState === "needs_input"}
                   widgets={snippetPartition.owned.length}
                   artifacts={genericArtifacts.length}
+                  artifactsTruncated={session.artifactsTruncated}
                   onOpen={(target, button) => {
                     if (target === "terminal") syncTerminalFilter(session.id);
                     else openPhoneView(target, button);

@@ -22,6 +22,7 @@ Keyboard shortcuts work without on-screen hints. Terminal key buttons stay avail
 - Tap the ToDo progress line or a prompt section for task details.
 - View six active items, then 50 more per tap. Expand history for resolved items.
 - Open Terminal, Chat, Widgets or Artifacts full screen. Widgets and Artifacts appear when populated.
+- Artifacts also opens the truncation notice when no files remain in the listing.
 - Widgets opens live panels. Expand a panel to full screen or return to the task without losing drafts.
 - Use Back to return to the task. Close Tags, Runtime or Sidecars with ×.
 
