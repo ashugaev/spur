@@ -7,6 +7,7 @@ ITERATIONS
 
   - First publication: all affected states in assets/pr-body.md format. Count unnumbered original as iteration 1.
   - Group UI feedback since last publication into one numbered PR comment per assets/pr-iteration.md. Unpublished retakes and internal retries stay in same batch.
+  - Repeat state heading and three-column table per comparison. Keep state and revisions above images.
   - Show only requested changes and every state they affect, including shared surfaces. Keep full PR validation and interface consent bound to B/H.
   - Pin P to published head user reviewed. Reuse matching AFTER images as BEFORE or capture missing states at P. Never substitute branch base or current UI.
   - Preserve published screenshot blocks, links and conformance history byte-for-byte. Update facts and latest iteration links outside them after readback. No visible delta: no new gallery.

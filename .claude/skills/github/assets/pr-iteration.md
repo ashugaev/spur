@@ -4,9 +4,13 @@
 
 [Previous review](<previous-permalink>)
 
-| State / viewport / theme / input / interaction | DESIGN <used version> | BEFORE <reviewed sha> | AFTER <head sha> |
-|---|---|---|---|
-| <state ID and conditions> | ![<state> design](<design-url>) | ![<state> before](<before-url>) | ![<state> after](<after-url>) |
+### <state ID and change> · <viewport, theme, input and interaction>
+
+<design version> · <reviewed sha> → <head sha>
+
+| DESIGN | BEFORE | AFTER |
+|---|---|---|
+| ![<state> design](<design-url>) | ![<state> before](<before-url>) | ![<state> after](<after-url>) |
 
 **DESIGN CONFORMANCE**
 
