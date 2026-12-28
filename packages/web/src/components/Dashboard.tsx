@@ -11,7 +11,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRequestAnswers } from "@/hooks/useRequestAnswers";
-import { requestAnswers } from "@/lib/request-answers";
+import { canOpenRequest, requestAnswers } from "@/lib/request-answers";
 import { AttentionZone } from "@/components/AttentionZone";
 import { AuthAlertsBanner } from "@/components/AuthAlertsBanner";
 import type { SessionRowAction } from "@/components/SessionRow";
@@ -3206,43 +3206,37 @@ export function Dashboard() {
       });
   }, []);
 
-  const [askSession, setAskSession] = useState<DashboardSession | null>(null);
-  const askReadPending = useRef(false);
-  const openRequest = async (session: DashboardSession) => {
-    if (askReadPending.current) return;
-    if (!session.requestNeedsDetail) {
-      setAskSession(session);
-      return;
-    }
-    askReadPending.current = true;
-    const read = lifecycleRef.current.beginRead();
-    try {
-      const source = await readDashboardSession(session.id, AbortSignal.timeout(10_000));
-      const accepted = source && lifecycleRef.current.acceptUpdate(source, read);
-      if (!accepted?.request) throw new Error("Question changed. Refresh before answering.");
-      requestAnswers.observe(accepted);
-      setAskSession(toDashboardSession(requestAnswers.project(accepted), session.projectName));
-    } catch (error) {
-      showErrorToast(errorMessage(error, "Failed to load the question"));
-    } finally {
-      askReadPending.current = false;
-    }
-  };
-
   const listedTerminal = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
+  const instanceId = data?.lifecycleInstanceId ?? lifecycleRef.current.instanceId;
+  const terminalQueryKey = ["dashboard-terminal", requestedTerminalSessionId, instanceId];
   const terminalRead = useQuery({
-    queryKey: ["dashboard-terminal", requestedTerminalSessionId],
-    enabled: !!requestedTerminalSessionId && !listedTerminal,
-    queryFn: ({ signal }) => readDashboardSession(requestedTerminalSessionId ?? "", signal),
+    queryKey: terminalQueryKey,
+    enabled: (query) =>
+      !!requestedTerminalSessionId &&
+      !!data &&
+      (!listedTerminal || (!!listedTerminal.requestNeedsDetail && !!query.state.data)),
+    queryFn: async ({ signal }) => {
+      const row = await readDashboardSession(requestedTerminalSessionId ?? "", signal);
+      if (row && !signal.aborted && row.lifecycle.instanceId === instanceId)
+        requestAnswers.observe(row);
+      return row;
+    },
     refetchInterval: SESSIONS_POLL_INTERVAL_MS,
   });
+  const terminalDetail =
+    terminalRead.data && terminalRead.data.lifecycle.instanceId === instanceId
+      ? toDashboardSession(
+          requestAnswers.project(terminalRead.data),
+          projectNameMap.get(terminalRead.data.project),
+        )
+      : null;
   const terminalCandidate =
-    listedTerminal ??
-    (terminalRead.data &&
-    terminalRead.data.lifecycle.instanceId ===
-      (data?.lifecycleInstanceId ?? lifecycleRef.current.instanceId)
-      ? toDashboardSession(terminalRead.data, projectNameMap.get(terminalRead.data.project))
-      : null);
+    listedTerminal?.requestNeedsDetail &&
+    terminalDetail &&
+    terminalDetail.lifecycle?.revision === listedTerminal.lifecycle?.revision &&
+    terminalDetail.updatedAt >= listedTerminal.updatedAt
+      ? terminalDetail
+      : listedTerminal ?? terminalDetail;
   const terminalSession =
     terminalCandidate?.runtimeAlive &&
     !isTerminalSession(terminalCandidate) &&
@@ -3250,6 +3244,65 @@ export function Dashboard() {
       ? terminalCandidate
       : null;
   const terminalKnown = !!terminalCandidate || terminalRead.data === null;
+
+  const [askSession, setAskSession] = useState<DashboardSession | null>(null);
+  const [overlayContainer, setOverlayContainer] = useState<HTMLDivElement | null>(null);
+  const [requestPending, setRequestPending] = useState(false);
+  const askRead = useRef<AbortController | null>(null);
+  const terminalKey = JSON.stringify([
+    instanceId,
+    requestedTerminalSessionId,
+    terminalSession?.tmuxSession,
+  ]);
+  useLayoutEffect(() => {
+    setAskSession(null);
+    setRequestPending(false);
+    return () => {
+      askRead.current?.abort();
+      askRead.current = null;
+    };
+  }, [terminalKey]);
+
+  const openRequest = async (session: DashboardSession) => {
+    if (askSession || askRead.current) return;
+    if (terminalSession && (session !== terminalSession || !canOpenRequest(session))) return;
+    if (!session.requestNeedsDetail) {
+      setAskSession(session);
+      return;
+    }
+    const controller = new AbortController();
+    askRead.current = controller;
+    setRequestPending(true);
+    const read = lifecycleRef.current.beginRead();
+    try {
+      const source = await readDashboardSession(
+        session.id,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+      );
+      if (controller.signal.aborted) return;
+      const accepted = source && lifecycleRef.current.acceptUpdate(source, read);
+      if (!accepted?.request) throw new Error("Question changed. Refresh before answering.");
+      requestAnswers.observe(accepted);
+      publishTransitions();
+      const detail = toDashboardSession(requestAnswers.project(accepted), session.projectName);
+      if (terminalSession) {
+        queryClient.setQueryData(terminalQueryKey, accepted);
+        if (accepted.request.kind === "consent")
+          throw new Error("Review interface consent from the Dashboard session row.");
+      }
+      if (!canOpenRequest(detail)) throw new Error("Question changed. Refresh before answering.");
+      setAskSession(detail);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        showErrorToast(errorMessage(error, "Failed to load the question"));
+    } finally {
+      if (askRead.current === controller) {
+        askRead.current = null;
+        setRequestPending(false);
+      }
+    }
+  };
+  const liveAsk = terminalSession ?? allSessions.find((entry) => entry.id === askSession?.id);
 
   useEffect(() => {
     if (!terminalSession) return;
@@ -3888,19 +3941,28 @@ export function Dashboard() {
           ) : null}
 
           {terminalSession ? (
-            <TerminalModal onClose={() => syncTerminalFilter(null)} session={terminalSession} />
+            <TerminalModal
+              key={terminalKey}
+              onClose={() => syncTerminalFilter(null)}
+              onOpenRequest={openRequest}
+              requestOpen={!!askSession}
+              requestPending={requestPending}
+              session={terminalSession}
+            />
           ) : null}
           {askSession ? (
-            <NeedsInputDialog
-              // Live list entry feeds progress; the opened snapshot keeps the modal up once answered.
-              session={
-                allSessions.find(
-                  (entry) => entry.id === askSession.id && !entry.requestNeedsDetail,
-                ) ?? askSession
-              }
-              onAnswered={() => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey })}
-              onClose={() => setAskSession(null)}
-            />
+            <div className="relative z-[100]" ref={setOverlayContainer}>
+              <NeedsInputDialog
+                overlayContainer={overlayContainer}
+                session={liveAsk && !liveAsk.requestNeedsDetail ? liveAsk : askSession}
+                onAnswered={() => {
+                  void queryClient.invalidateQueries({ queryKey: sessionsQueryKey });
+                  if (terminalSession)
+                    void queryClient.invalidateQueries({ queryKey: terminalQueryKey });
+                }}
+                onClose={() => setAskSession(null)}
+              />
+            </div>
           ) : null}
           {actionDialogs.dialogs}
           {openPrAction ? (
@@ -3930,7 +3992,9 @@ export function Dashboard() {
             />
           ) : null}
         </main>
-        <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+        <div className={terminalSession ? "relative z-[95]" : undefined}>
+          <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+        </div>
         <StatusBar onOpenCron={() => setCronOpen(true)} sessionsKey={sessionsQueryKey} />
       </div>
     </TagsContext.Provider>
