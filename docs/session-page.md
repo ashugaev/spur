@@ -4,6 +4,8 @@ Select an agent by its tab. Use the active tab's chevron for agent actions.
 Use Back to dashboard to return to the selected project.
 Tag edits appear immediately on the dashboard and across active agents sharing the workspace.
 Rejected edits restore the previous tags and show an error.
+Unconfirmed saves lock tag editing across the current tab's workspace views.
+Reload the page to reset the local lock and read the latest tags. The save outcome stays unconfirmed.
 
 ## Phone
 

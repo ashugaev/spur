@@ -105,7 +105,7 @@ describe("shared session tags", () => {
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["first", "external"]);
   });
 
-  it("leaves ambiguous delivery pending until a fresh read and sends no retry", async () => {
+  it("keeps ambiguous delivery pending without polling detail from dashboard reads", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first");
     controller.observe("first", [source], controller.beginRead());
@@ -120,15 +120,16 @@ describe("shared session tags", () => {
       "/api/sessions/desk-first/tags",
       "/api/sessions/desk-first",
     ]);
-    const sibling = view("desk-sibling", ["bug"]);
-    fetch.mockResolvedValueOnce(Response.json(sibling));
+    const sibling = view("desk-sibling", ["bug", "external"]);
     controller.observe("first", [sibling], controller.beginRead());
-    await vi.waitFor(() => expect(controller.isPending(toDashboardSession(source))).toBe(false));
-    expect(fetch.mock.calls[2]?.[0]).toBe("/api/sessions/desk-sibling");
-    expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug"]);
+    controller.observe("first", [sibling], controller.beginRead());
+    expect(fetch).toHaveBeenCalledTimes(2);
+    controller.observe("first", [sibling], controller.beginRead(), true);
+    expect(controller.isPending(toDashboardSession(source))).toBe(true);
+    expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug", "external"]);
   });
 
-  it("holds an inverse edit until the unconfirmed write is visible in an authoritative read", async () => {
+  it("holds an inverse edit through partial and matching reads after an unconfirmed write", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first", ["retired"]);
     controller.observe("first", [source], controller.beginRead());
@@ -149,8 +150,37 @@ describe("shared session tags", () => {
 
     const visible = view(source.id, ["external", "bug"]);
     controller.observe("first", [visible], controller.beginRead(), true);
-    expect(controller.isPending(toDashboardSession(source))).toBe(false);
+    expect(controller.isPending(toDashboardSession(source))).toBe(true);
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["external", "bug"]);
+    await controller.apply(toDashboardSession(source), { remove: ["bug"] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    const restarted = view(source.id, ["external", "bug"], "second");
+    controller.observe("second", [restarted], controller.beginRead(), true);
+    expect(controller.isPending(toDashboardSession(restarted))).toBe(false);
+  });
+
+  it("reports unconfirmed delivery even when another client added the same tag first", async () => {
+    const controller = sessionTags(new QueryClient());
+    const source = view("desk-first");
+    controller.observe("first", [source], controller.beginRead());
+    const report = vi.fn();
+    controller.subscribeToErrors(report);
+    const post = Promise.withResolvers<Response>();
+    const sibling = view("desk-sibling", ["bug", "external"]);
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(post.promise)
+      .mockResolvedValueOnce(Response.json(view(source.id, sibling.slots?.tags)));
+    const editing = controller.apply(toDashboardSession(source), { add: ["bug"] });
+    controller.observe("first", [sibling], controller.beginRead(), true);
+    post.resolve(Response.json({ error: "Connection closed" }, { status: 502 }));
+    await editing;
+
+    expect(report).toHaveBeenCalledWith("Connection closed. Refresh to check the tags.");
+    expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["bug", "external"]);
+    expect(controller.isPending(toDashboardSession(sibling))).toBe(true);
+    await controller.apply(toDashboardSession(sibling), { remove: ["bug"] });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 

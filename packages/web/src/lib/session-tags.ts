@@ -27,7 +27,7 @@ type TagEdit = {
   confirmed: string[];
   read: number;
   phase: "sending" | "unknown" | "settled";
-  observedWrite?: true;
+  matchingRead?: true;
   verifying?: true;
 };
 
@@ -149,14 +149,14 @@ export class SessionTags {
     if (!instanceId || !this.acceptInstance(instanceId, read)) return;
     // One authoritative observation per desk and read; prefer the caller over a cached sibling.
     for (const [key, edit] of this.edits) {
-      if (read <= edit.read) continue;
+      if (read <= edit.read || (!detail && edit.phase === "unknown")) continue;
       const row =
         rows.find((row) => row.id === edit.caller && snapshotKey(row) === key) ??
         rows.find((row) => snapshotKey(row) === key);
       if (!row || row.lifecycle.instanceId !== instanceId) continue;
       const tags = row.slots?.tags ?? [];
       // The dashboard summary can serve a warm sibling snapshot after a workspace write.
-      if (!detail && (edit.phase === "unknown" || !sameTags(tags, edit.confirmed))) {
+      if (!detail && !sameTags(tags, edit.confirmed)) {
         void this.verify(instanceId, key, edit, row.id);
         continue;
       }
@@ -212,10 +212,13 @@ export class SessionTags {
     edit.read = read;
     edit.confirmed = tags;
     if (edit.phase === "settled") return this.reconcile(edit, tags);
-    // A GET can complete on either side of a write whose POST reply is still missing.
-    if (reflectsChange(tags, edit.change)) edit.observedWrite = true;
-    if (edit.phase === "sending" || !edit.observedWrite) return;
-    this.reconcile(edit, tags);
+    // A matching read can reflect another client's write. Keep delivery unconfirmed.
+    if (reflectsChange(tags, edit.change)) edit.matchingRead = true;
+    if (edit.phase === "unknown" && edit.matchingRead && !sameTags(edit.tags, tags)) {
+      edit.tags = tags;
+      this.patchCaches();
+      this.publish();
+    }
   }
 
   async apply(row: SessionTagTarget, change: TagChange) {
@@ -259,7 +262,7 @@ export class SessionTags {
           receipt.deskKey === row.deskKey
         ) {
           edit.read = this.reads;
-          if (!edit.observedWrite) edit.confirmed = receipt.tags;
+          if (!edit.matchingRead) edit.confirmed = receipt.tags;
           this.reconcile(edit, edit.confirmed);
           return;
         }
@@ -279,11 +282,6 @@ export class SessionTags {
       if (ownsEdit() && edit.phase === "settled") this.invalidate();
     }
     if (!ownsEdit()) return;
-    if (edit.observedWrite) {
-      this.reconcile(edit, edit.confirmed);
-      this.invalidate();
-      return;
-    }
     edit.phase = "unknown";
     edit.read = this.reads;
     this.reportError(
@@ -316,7 +314,7 @@ export class SessionTags {
         return;
       this.observeTags(edit, receipt.tags, read);
     } catch {
-      // A later poll can reconcile; no POST is replayed.
+      // A later read can refresh the displayed tags; it cannot settle the write.
     } finally {
       delete edit.verifying;
     }
