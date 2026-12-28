@@ -45,7 +45,7 @@ export function SessionLoading({ projectId }: { projectId?: string }) {
             <Bar width="84px" />
           </div>
           <div className={phone}>
-            <div className={`${row} ${rule} h-[41px]`}>
+            <div className={`${row} ${rule} h-[45px]`}>
               <Lines widths={["56px", "70px", "48px"]} />
             </div>
             <div className={`${row} ${rule} h-[53px] justify-around`}>
