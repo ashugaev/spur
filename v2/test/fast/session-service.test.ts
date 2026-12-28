@@ -34663,9 +34663,18 @@ describe("SessionService", () => {
       expect(reserveNextSessionIdMock).toHaveBeenCalledTimes(1);
     });
 
-    it.each(["host branch", "host defer", "managed pin", "explicit branch"] as const)(
-      "resumes a %s workspace checkpoint after preflight is disabled and the pool changes",
-      async (mode) => {
+    it.each([
+      ["host branch", "queued"],
+      ["host defer", "queued"],
+      ["managed pin", "queued"],
+      ["explicit branch", "queued"],
+      ["host branch", "workspace_ready"],
+      ["host defer", "workspace_ready"],
+      ["managed pin", "workspace_ready"],
+      ["explicit branch", "workspace_ready"],
+    ] as const)(
+      "resumes %s from %s after preflight is disabled and the pool changes",
+      async (mode, phase) => {
         isolateSessionSlotTool();
         mockClaudeJsonlState("waiting");
         const config = durableConfig();
@@ -34700,18 +34709,35 @@ describe("SessionService", () => {
             ? { noProjectBranchRequirements: true }
             : { branch: "feature/checkpoint" },
         );
+        let finishInterruptedWorktree: ((path: string) => void) | undefined;
+        if (phase === "queued") {
+          createWorktreeMock.mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finishInterruptedWorktree = resolve;
+              }),
+          );
+        }
         const accepted = await first.spawnInBackground({
           project: "api",
           prompt: "checkpoint authorization",
           ...(pinned ? { authAccountId: "accepted-pin" } : {}),
           ...(explicitBranch ? { branch: "feature/checkpoint" } : {}),
         });
+        if (phase === "queued") {
+          await vi.waitFor(() => expect(finishInterruptedWorktree).toBeDefined());
+          first.dispose();
+          finishInterruptedWorktree?.(accepted.worktreePath);
+        }
         await first.settleBackgroundSpawns();
-        const checkpoint = writeSessionMock.mock.calls.find(
-          ([, record]) =>
-            record.id === accepted.id && record.spawnIntent?.phase === "workspace_ready",
-        )?.[1];
-        if (!checkpoint) throw new Error("Missing durable workspace checkpoint");
+        const checkpoint =
+          phase === "queued"
+            ? sessions.get(accepted.id)
+            : writeSessionMock.mock.calls.find(
+                ([, record]) => record.id === accepted.id && record.spawnIntent?.phase === phase,
+              )?.[1];
+        if (checkpoint?.spawnIntent?.phase !== phase)
+          throw new Error(`Missing durable ${phase} checkpoint`);
         expect(JSON.stringify(checkpoint)).not.toContain("fixture-routing-key");
         expect(JSON.stringify(checkpoint)).not.toContain("http://127.0.0.1:9999");
         expect(runSpawnPreflightMock).toHaveBeenCalledTimes(explicitBranch ? 0 : 1);
@@ -34738,12 +34764,16 @@ describe("SessionService", () => {
           sessions: [],
         });
         const restored = new SessionService("/tmp/spur.yaml", "2026-03-18T10:06:00.000Z");
+        const worktreesBeforeRestart = createWorktreeMock.mock.calls.length;
         try {
           await (restored as unknown as DurableService).runMemoryShedTick();
           await restored.settleBackgroundSpawns();
           expect(sessions.get(accepted.id)).toMatchObject({ status: "running" });
           expect(runSpawnPreflightMock).toHaveBeenCalledTimes(explicitBranch ? 0 : 1);
           expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
+          expect(createWorktreeMock).toHaveBeenCalledTimes(
+            worktreesBeforeRestart + (phase === "queued" ? 1 : 0),
+          );
           if (pinned || explicitBranch) {
             expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
             expect(authProxyRegisterSessionMock).toHaveBeenCalledWith(
@@ -34753,10 +34783,12 @@ describe("SessionService", () => {
             expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
             expect(sessions.get(accepted.id)).not.toHaveProperty("auth");
           }
+          expect(accepted.spawnIntent).not.toHaveProperty("keepClaudePreflightAuthorization");
         } finally {
           restored.dispose();
         }
       },
+      15_000,
     );
 
     it.each(["unavailable", "incomplete", "pane unavailable"] as const)(

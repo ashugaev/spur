@@ -4727,8 +4727,14 @@ function publicAuthChangePing(
   return visible;
 }
 
-function publicSpawnIntent(intent: DurableSpawnIntent): NonNullable<SessionView["spawnIntent"]> {
-  const { closeoutTakenFrom: _closeoutTakenFrom, ...view } = intent;
+function publicSpawnIntent(
+  intent: NonNullable<SessionRecord["spawnIntent"]>,
+): NonNullable<SessionView["spawnIntent"]> {
+  const {
+    closeoutTakenFrom: _closeoutTakenFrom,
+    keepClaudePreflightAuthorization: _keepClaudePreflightAuthorization,
+    ...view
+  } = intent;
   return view;
 }
 
@@ -19853,6 +19859,13 @@ export class SessionService {
           ? { transferredOwner: options.closeoutOwnerTransfer }
           : {}),
       });
+      const keepClaudePreflightAuthorization =
+        agent === "claude" &&
+        !reuseCtx &&
+        !request.branch &&
+        worktree &&
+        project.preflight &&
+        prompt;
       const preflightTokenUsage = await this.claimSpawnPreflightBatch(
         preflightBatchId,
         request.project,
@@ -19943,6 +19956,8 @@ export class SessionService {
           placeholder.spawnIntent = {
             version: 1,
             phase: "queued",
+            // The record's auth binding (or its absence) selects the preflight route.
+            ...(keepClaudePreflightAuthorization ? { keepClaudePreflightAuthorization: true } : {}),
             request: {
               ...storedRequest,
               prompt,
@@ -20165,15 +20180,6 @@ export class SessionService {
       sessionId,
     } = prepared;
     let stage = attempt > 1 ? `retry.${attempt}.preflight` : "preflight";
-    // Recovery of an owned worktree must use the accepted binding even if
-    // preflight is no longer configured.
-    const keepsAcceptedClaudeAuthorization =
-      agent === "claude" &&
-      !request.branch &&
-      !request.reuseWorkspaceSessionId &&
-      prepared.worktree &&
-      (prepared.reuseWorkspacePath !== undefined ||
-        (project.preflight !== undefined && prompt.length > 0));
     const registerSavedClaudeAuthorization = () =>
       this.withWorkspaceLifecycleLocks(sessionId, async () => {
         this.assertSpawnNotKilled(sessionId);
@@ -20213,6 +20219,14 @@ export class SessionService {
         );
       }
       const sessionToolDir = this.prepareSessionTools(sessionId, agent, request.project);
+      const keepsAcceptedClaudeAuthorization =
+        agent === "claude" &&
+        !request.branch &&
+        !request.reuseWorkspaceSessionId &&
+        prepared.worktree &&
+        (prepared.placeholder.spawnIntent?.keepClaudePreflightAuthorization === true ||
+          prepared.reuseWorkspacePath !== undefined ||
+          (project.preflight !== undefined && prompt.length > 0));
       const usesSavedClaudeAuthorization =
         keepsAcceptedClaudeAuthorization &&
         (prepared.placeholder.auth !== undefined ||
