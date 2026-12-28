@@ -28097,8 +28097,8 @@ describe("SessionService", () => {
   });
 
   describe("attention-monitor overrun logging", () => {
-    it.each(["clear", "replace"] as const)(
-      "skips a queued attention request after a %s without a status change",
+    it.each(["clear", "replace", "clear bare declaration", "answer menu"] as const)(
+      "skips queued attention after %s without a status change",
       async (change) => {
         const { service, internals } = await bootServiceDrainedOfBaselineSweep();
         const status = {
@@ -28118,9 +28118,53 @@ describe("SessionService", () => {
           worktree: false,
           agentLaunchId: "launch-a",
           taskStatusRevision: 1,
-          taskStatus: status,
+          ...(change !== "answer menu"
+            ? {
+                taskStatus:
+                  change === "clear bare declaration"
+                    ? {
+                        state: status.state,
+                        revision: status.revision,
+                        agentLaunchId: status.agentLaunchId,
+                        updatedAt: status.updatedAt,
+                      }
+                    : status,
+              }
+            : {}),
         });
         const sessions = createSessionStore(runningSession({ id: "blocker" }), target);
+        if (change === "answer menu") {
+          const menu = parseJsonlRecord(
+            JSON.stringify({
+              type: "assistant",
+              message: {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "old-menu",
+                    name: "AskUserQuestion",
+                    input: {
+                      questions: [{ question: "Which target?", options: [{ label: "First" }] }],
+                    },
+                  },
+                ],
+              },
+            }),
+            Date.now(),
+          )!;
+          readClaudeJsonlStateMock.mockImplementation(async (_path, _reader, id) => ({
+            state: id === "target-transcript" ? "needs_input" : "waiting",
+            reader: {
+              filePath: "test.jsonl",
+              lastOffset: 0,
+              lastMtimeMs: Date.now(),
+              tailRecords: id === "target-transcript" ? [menu] : [],
+            },
+          }));
+          sessions.set(target.id, { ...target, agentSessionId: "target-transcript" });
+          vi.spyOn(service, "answerQuestion").mockResolvedValue(undefined);
+        }
         let release!: () => void;
         const blocked = new Promise<void>((resolve) => {
           release = resolve;
@@ -28130,7 +28174,7 @@ describe("SessionService", () => {
           enrichFullView(
             record: SessionRecord,
             ...args: unknown[]
-          ): Promise<{ view: { request?: { id: string } } }>;
+          ): Promise<{ view: { state: string; request?: { id: string } } }>;
         };
         let effectStarted = false;
         vi.spyOn(monitor, "checkPrForSession").mockImplementation(async (record) => {
@@ -28146,27 +28190,42 @@ describe("SessionService", () => {
             await vi.waitFor(() => expect(effectStarted).toBe(true));
           }
           const observation = await enrich(record, ...args);
-          if (record.id === target.id) observedRequest = observation.view.request?.id;
+          if (record.id === target.id && observation.view.state === "needs_input")
+            observedRequest = observation.view.request?.id ?? "bare";
           return observation;
         });
         sendDesktopNotificationMock.mockClear();
         const sweep = internals.runAttentionMonitor(false);
         try {
-          await vi.waitFor(() => expect(observedRequest).toBe("old-request"));
-          const { taskStatus: _oldStatus, ...current } = sessions.get(target.id)!;
-          sessions.set(target.id, {
-            ...current,
-            taskStatusRevision: 2,
-            ...(change === "replace"
-              ? {
-                  taskStatus: {
-                    ...status,
-                    revision: 2,
-                    request: { ...status.request, id: "new-request" },
-                  },
-                }
-              : {}),
-          });
+          const expectedRequest =
+            change === "answer menu"
+              ? "old-menu"
+              : change === "clear bare declaration"
+                ? "bare"
+                : "old-request";
+          await vi.waitFor(() => expect(observedRequest).toBe(expectedRequest));
+          if (change === "answer menu") {
+            await service.answerRequest(target.id, {
+              kind: "menu",
+              menuId: "old-menu",
+              optionIndex: 0,
+            });
+          } else {
+            const { taskStatus: _oldStatus, ...current } = sessions.get(target.id)!;
+            sessions.set(target.id, {
+              ...current,
+              taskStatusRevision: 2,
+              ...(change === "replace"
+                ? {
+                    taskStatus: {
+                      ...status,
+                      revision: 2,
+                      request: { ...status.request, id: "new-request" },
+                    },
+                  }
+                : {}),
+            });
+          }
           release();
           await sweep;
           expect(sendDesktopNotificationMock).not.toHaveBeenCalled();

@@ -10471,26 +10471,15 @@ export class SessionService {
           carryPrevious(view.id);
           return;
         }
-        // A persisted request can change without a status epoch change
-        // while the observation waits for effects or PR discovery.
-        const request = view.request;
-        if (request?.kind === "question" || request?.kind === "consent") {
-          const current = readSession(this.config.dataDir, view.id);
-          if (!current || isTerminalSessionStatus(current.status)) return;
-          const consent = this.currentInterfaceConsent(current);
-          const pendingConsent = this.isPendingInterfaceConsent(consent);
-          const question = taskStatusView(current).request;
-          const matches =
-            request.kind === "consent"
-              ? pendingConsent && consent.challenge === request.id
-              : !pendingConsent &&
-                question?.id === request.id &&
-                question.answers.length === request.current;
-          if (!matches) {
-            carryPrevious(view.id);
-            return;
-          }
+        if (
+          view.state === "needs_input" &&
+          (view.request || view.stateSource === "task_status") &&
+          !(await this.attentionRequestIsCurrent(view, classified.session))
+        ) {
+          carryPrevious(view.id);
+          return;
         }
+        if (this.isDeliveryStopped()) return;
         const prevRunState = this.lastObservedRunStates.get(view.id);
         nextRunStates.set(view.id, view.state);
         if (!baseline && prevRunState === "working" && view.state === "waiting") {
@@ -11772,6 +11761,57 @@ export class SessionService {
       projectId: session.project,
       message: `Auto-detected PR for ${session.id}: ${reviewUrl}`,
     });
+  }
+
+  // Input can change without moving the session's status epoch while
+  // an observation waits for effects or PR discovery.
+  private async attentionRequestIsCurrent(
+    view: Pick<SessionView, "request">,
+    observed: SessionRecord,
+  ): Promise<boolean> {
+    const current = readSession(this.config.dataDir, observed.id);
+    if (
+      !current ||
+      current.status !== observed.status ||
+      current.agentLaunchId !== observed.agentLaunchId ||
+      !sameSessionRuntimeOwner(current, observed)
+    )
+      return false;
+    const request = view.request;
+    const declaration = taskStatusView(current);
+    if (request?.kind === "menu") {
+      const statusEpoch = this.statusEpochs.get(observed.id);
+      if (
+        this.answeredMenus.has(request.id) ||
+        declaration.revision !== taskStatusView(observed).revision
+      )
+        return false;
+      const transcript = await readClaudeJsonlState(
+        current.worktreePath,
+        this.claudeJsonlReaderFor(current),
+        current.agentSessionId,
+      );
+      if (!transcript || pendingClaudeMenu(transcript.reader.tailRecords)?.id !== request.id)
+        return false;
+      const latest = readSession(this.config.dataDir, observed.id);
+      return (
+        !this.answeredMenus.has(request.id) &&
+        this.statusEpochs.get(observed.id) === statusEpoch &&
+        latest !== null &&
+        latest.status === current.status &&
+        latest.agentLaunchId === current.agentLaunchId &&
+        sameSessionRuntimeOwner(latest, current) &&
+        taskStatusView(latest).revision === declaration.revision
+      );
+    }
+    const consent = this.currentInterfaceConsent(current);
+    const pendingConsent = this.isPendingInterfaceConsent(consent);
+    if (request?.kind === "consent") return pendingConsent && consent.challenge === request.id;
+    if (declaration.state !== "needs_input" || pendingConsent) return false;
+    const question = declaration.request;
+    return request
+      ? question?.id === request.id && question.answers.length === request.current
+      : question === undefined && declaration.revision === taskStatusView(observed).revision;
   }
 
   private async notifyAttention(
