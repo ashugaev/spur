@@ -28354,15 +28354,23 @@ describe("SessionService", () => {
       "exited pane",
       "slow absence",
       "forced fresh",
+      "multi-stage forced fresh",
     ] as const;
 
     it.each(slowRuntimeCases)(
       "rechecks current runtime without reusing the liveness result of a completed slow observation: %s",
       async (mode) => {
         const { service, internals } = await bootServiceDrainedOfBaselineSweep();
+        const monitorTimer = (
+          internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
+        ).attentionMonitorTimer;
+        if (monitorTimer) clearInterval(monitorTimer);
+        const multiStage = mode === "multi-stage forced fresh";
+        const forced = mode === "forced fresh" || multiStage;
         const record = runningSession({
           worktree: false,
           agentLaunchId: "launch-a",
+          ...(forced ? { queuedMessages: { messages: [], awaitingPrompt: true } } : {}),
           taskStatusRevision: 1,
           taskStatus: {
             state: "needs_input",
@@ -28380,7 +28388,7 @@ describe("SessionService", () => {
         const sessions = createSessionStore(record);
         const attentionReads: boolean[] = [];
         let present = mode !== "slow absence";
-        if (mode === "forced fresh") {
+        if (forced) {
           const delivery = internals as unknown as {
             psDeadlineDelivery: Map<
               string,
@@ -28397,8 +28405,10 @@ describe("SessionService", () => {
           async (session, options?: { fresh?: boolean; signal?: AbortSignal }) => {
             if (options?.signal) {
               attentionReads.push(options.fresh ?? false);
-              if (mode !== "forced fresh" || options.fresh) {
-                await new Promise<void>((resolve) => setTimeout(resolve, 1_200));
+              if (!forced || options.fresh) {
+                for (const stageMs of multiStage ? [2_750, 2_750] : [1_200]) {
+                  await new Promise<void>((resolve) => setTimeout(resolve, stageMs));
+                }
               }
             }
             if (!present) {
@@ -28415,27 +28425,24 @@ describe("SessionService", () => {
         );
         const start = Date.now();
         try {
+          const readWindowMs = multiStage ? 6_000 : 1_500;
           const first = internals.runAttentionMonitor(false);
-          await vi.advanceTimersByTimeAsync(1_500);
+          await vi.advanceTimersByTimeAsync(readWindowMs);
           await first;
           expect(internals.attentionStates.has(record.id)).toBe(false);
-          expect(attentionReads).toEqual(mode === "forced fresh" ? [false, true] : [false]);
+          expect(attentionReads).toEqual(forced ? [false, true] : [false]);
 
           if (mode === "replaced launch") {
             sessions.set(record.id, { ...record, agentLaunchId: "launch-b" });
           }
           if (mode === "exited pane") present = false;
-          vi.setSystemTime(start + 5_000);
+          vi.setSystemTime(start + (multiStage ? 15_000 : 5_000));
           const second = internals.runAttentionMonitor(false);
-          await vi.advanceTimersByTimeAsync(1_500);
+          await vi.advanceTimersByTimeAsync(readWindowMs);
           await second;
-          expect(attentionReads).toEqual(
-            mode === "forced fresh" ? [false, true, false, true] : [false, false],
-          );
+          expect(attentionReads).toEqual(forced ? [false, true, false, true] : [false, false]);
           expect(internals.attentionStates.get(record.id)).toBe(
-            mode === "same launch" || mode === "forced fresh"
-              ? "needs_input:current-question"
-              : undefined,
+            mode === "same launch" || forced ? "needs_input:current-question" : undefined,
           );
           if (mode === "exited pane" || mode === "slow absence") {
             expect(internals.lastObservedRunStates.get(record.id)).toBe("stopped");
@@ -28446,9 +28453,13 @@ describe("SessionService", () => {
       },
     );
 
-    it("checks the ninth workspace across ticks despite a recurring 2.5s shared runtime read", async () => {
+    it("checks all 40 workspaces within seven sweeps despite a recurring 2.5s shared read", async () => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
-      const ids = Array.from({ length: 9 }, (_, index) => `fleet-${index}`);
+      const monitorTimer = (
+        internals as unknown as { attentionMonitorTimer: NodeJS.Timeout | null }
+      ).attentionMonitorTimer;
+      if (monitorTimer) clearInterval(monitorTimer);
+      const ids = Array.from({ length: 40 }, (_, index) => `fleet-${index}`);
       createSessionStore(
         ...ids.map((id) =>
           runningSession({
@@ -28485,8 +28496,9 @@ describe("SessionService", () => {
       );
       const start = Date.now();
       try {
-        for (let tick = 0; tick < 3; tick += 1) {
-          vi.setSystemTime(start + tick * 5_000);
+        for (let tick = 0; tick < 7; tick += 1) {
+          // Model one suppressed scheduled tick between actual sweeps.
+          vi.setSystemTime(start + tick * 10_000);
           const sweep = internals.runAttentionMonitor(false);
           await vi.advanceTimersByTimeAsync(3_000);
           await sweep;
@@ -28497,7 +28509,7 @@ describe("SessionService", () => {
             expect(joined[8]).toBe("fleet-8");
           }
         }
-        expect(internals.attentionStates.get("fleet-8")).toBe("needs_input:");
+        expect(new Set(internals.attentionStates.keys())).toEqual(new Set(ids));
         expect(internals.attentionMonitorRunning).toBe(false);
       } finally {
         service.dispose();

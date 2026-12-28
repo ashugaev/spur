@@ -1119,6 +1119,9 @@ const RECOVERED_SPAWN_READY_TIMEOUT_MS = 5_000;
 export const ATTENTION_POLL_INTERVAL_MS = 5_000;
 const ATTENTION_OBSERVATION_CONCURRENCY = 4;
 const ATTENTION_RUNTIME_READ_DEADLINE_MS = 1_000;
+// The runtime snapshot can read sessions, panes, activity, fresh panes and
+// ps in sequence. Each subprocess already bounds its own wait at five seconds.
+const ATTENTION_RUNTIME_RETRY_LIMIT_MS = 26_000;
 const ATTENTION_RUNTIME_READ_LIMIT = 2 * ATTENTION_OBSERVATION_CONCURRENCY;
 const TODO_NUDGE_BACKOFF_BASE_MS = 2 * 60 * 1000;
 const TODO_NUDGE_BACKOFF_MAX_MS = 30 * 60 * 1000;
@@ -2020,7 +2023,6 @@ interface AttentionRuntimeAllowance {
   statusEpoch: number | undefined;
   lifecycleRevision: number;
   configGeneration: number;
-  expiresAt: number;
 }
 
 function isLivePsDeadline(session: Pick<SessionRecord, "status">, runtime: SessionRuntimeSnapshot) {
@@ -4944,6 +4946,8 @@ export class SessionService {
   private attentionMonitorTimer: NodeJS.Timeout | null = null;
   private attentionMonitorRunning = false;
   private readonly attentionRuntimeReads = new Map<string, AbortController>();
+  // At most two allowances per live session, one for each read mode. Keep
+  // them until admission so a skipped sweep or rotation cannot erase the retry.
   private readonly attentionRuntimeAllowances = new Map<string, AttentionRuntimeAllowance>();
   private attentionRuntimeNextWorkspace: string | undefined;
   // Ticks the re-entrancy guard dropped while the CURRENTLY running sweep was
@@ -10446,7 +10450,7 @@ export class SessionService {
       // risk of being evicted on this same pass.
       const liveIds = new Set(liveSessions.map((session) => session.id));
       for (const [key, allowance] of this.attentionRuntimeAllowances) {
-        if (!liveIds.has(allowance.session.id) || allowance.expiresAt < Date.now()) {
+        if (!liveIds.has(allowance.session.id)) {
           this.attentionRuntimeAllowances.delete(key);
         }
       }
@@ -33989,7 +33993,6 @@ export class SessionService {
     const eligible =
       allowance &&
       current &&
-      allowance.expiresAt >= Date.now() &&
       allowance.statusEpoch === statusEpoch &&
       allowance.lifecycleRevision === lifecycle.revision &&
       lifecycle.operation?.phase !== "pending" &&
@@ -34012,28 +34015,22 @@ export class SessionService {
     // result never feeds classification after its caller has timed out.
     const pending = this.readRuntimeSnapshot(session, { fresh, signal: controller.signal })
       .then((runtime) => {
-        const completedAt = Date.now();
-        const durationMs = completedAt - startedAt;
+        const durationMs = Date.now() - startedAt;
         if (
           !controller.signal.aborted &&
           !runtime.probeUnresponsive &&
           durationMs >= ATTENTION_RUNTIME_READ_DEADLINE_MS &&
-          durationMs <= ATTENTION_POLL_INTERVAL_MS
+          durationMs < ATTENTION_RUNTIME_RETRY_LIMIT_MS
         ) {
-          if (this.attentionRuntimeAllowances.size >= 2 * ATTENTION_RUNTIME_READ_LIMIT) {
-            const oldest = this.attentionRuntimeAllowances.keys().next();
-            if (!oldest.done) this.attentionRuntimeAllowances.delete(oldest.value);
-          }
           this.attentionRuntimeAllowances.set(key, {
             deadlineMs: Math.min(
               durationMs + ATTENTION_RUNTIME_READ_DEADLINE_MS,
-              ATTENTION_POLL_INTERVAL_MS,
+              ATTENTION_RUNTIME_RETRY_LIMIT_MS,
             ),
             session,
             statusEpoch,
             lifecycleRevision: lifecycle.revision,
             configGeneration,
-            expiresAt: completedAt + ATTENTION_POLL_INTERVAL_MS,
           });
         }
         return runtime;
@@ -35887,7 +35884,7 @@ export class SessionService {
         session.stopReason === "token_budget" ||
         isStaleParked(session);
       const current = protectedSnapshot ? session : observed;
-      this.lastClassifiedLogStates.delete(session.id);
+      // This observation lost ownership and must leave the current log edge intact.
       return {
         session: current,
         runtime: {
