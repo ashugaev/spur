@@ -1151,7 +1151,7 @@ export function DirectTerminal({
       <div
         className={cn(
           "shrink-0 border-t border-[var(--color-border-default)] bg-[var(--color-bg-base)] py-1.5",
-          SAFE_GAP_X_CLASS,
+          phone ? "px-2" : SAFE_GAP_X_CLASS,
         )}
         data-testid="direct-terminal-controls"
       >

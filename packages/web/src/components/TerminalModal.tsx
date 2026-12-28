@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { DirectTerminal } from "@/components/DirectTerminal";
-import { useSessionPaneFocus } from "@/components/SessionContext";
+import { PHONE_PANE_CLASS, useSessionPaneFocus } from "@/components/SessionContext";
 import { SESSION_PHONE_QUERY, useMediaQuery } from "@/hooks/useMediaQuery";
 import { getSessionTitle } from "@/lib/format";
 import type { DashboardSession } from "@/lib/types";
@@ -13,7 +13,6 @@ const TERMINAL_MODAL_CLASS =
 interface TerminalModalProps {
   session: DashboardSession;
   onClose: () => void;
-  opener?: HTMLElement | null;
   /** Override the tmux session name (e.g. for sidecar terminals). */
   tmuxSessionOverride?: string;
   /** Override the modal title suffix (e.g. sidecar name). */
@@ -39,7 +38,6 @@ function buildTerminalTitle(session: DashboardSession, titleSuffix?: string): st
 export function TerminalModal({
   session,
   onClose,
-  opener = null,
   tmuxSessionOverride,
   titleSuffix,
 }: TerminalModalProps) {
@@ -47,7 +45,7 @@ export function TerminalModal({
   const phone = useMediaQuery(SESSION_PHONE_QUERY) && !tmuxSessionOverride;
   const title = buildTerminalTitle(session, titleSuffix);
   // Keep Escape available to the terminal and its menus.
-  useSessionPaneFocus(panel, phone, false, opener);
+  useSessionPaneFocus(panel, phone, false, null);
   useEffect(() => {
     if (phone) return;
     const previousOverflow = document.body.style.overflow;
@@ -61,11 +59,7 @@ export function TerminalModal({
     <div
       aria-label={`Terminal ${session.id}`}
       aria-modal="true"
-      className={
-        phone
-          ? "fixed inset-0 z-[90] flex flex-col overflow-hidden bg-[var(--color-bg-base)] pt-[var(--safe-top)] pb-[var(--safe-bottom)]"
-          : TERMINAL_MODAL_CLASS
-      }
+      className={phone ? PHONE_PANE_CLASS : TERMINAL_MODAL_CLASS}
       ref={panel}
       role="dialog"
     >

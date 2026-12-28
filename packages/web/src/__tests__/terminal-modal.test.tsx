@@ -82,25 +82,21 @@ afterEach(() => {
 });
 
 describe("TerminalModal", () => {
-  it.each(["dashboard", "agent"])("shares the phone Back bar and status from %s", (source) => {
+  it("uses the phone Back bar and restores the dashboard trigger", () => {
     matchPhone();
     const onClose = vi.fn();
     const trigger = document.createElement("button");
     document.body.append(trigger);
-    if (source === "dashboard") trigger.focus();
-    const { unmount } = render(
-      <TerminalModal
-        opener={source === "agent" ? trigger : undefined}
-        session={makeSession()}
-        onClose={onClose}
-      />,
-    );
+    trigger.focus();
+    const { unmount } = render(<TerminalModal session={makeSession()} onClose={onClose} />);
     expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-session", "tmux-1");
     expect(screen.getByTestId("direct-terminal")).toHaveAttribute("data-title", "My session");
     expect(screen.getByText("Connection status")).toBeVisible();
     expect(screen.queryByRole("button", { name: "close" })).toBeNull();
     expect(screen.getByRole("dialog")).toHaveClass(
       "pt-[var(--safe-top)]",
+      "pr-[var(--safe-right)]",
+      "pl-[var(--safe-left)]",
       "pb-[var(--safe-bottom)]",
     );
     expect(document.documentElement.style.overflow).toBe("hidden");

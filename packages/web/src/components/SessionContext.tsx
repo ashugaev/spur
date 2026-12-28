@@ -30,7 +30,7 @@ export function useSessionPaneFocus(
   ref: RefObject<HTMLDivElement | null>,
   open: boolean,
   covered: boolean,
-  opener: HTMLElement | null,
+  opener: HTMLElement | "terminal" | null,
   onClose?: () => void,
 ) {
   const lastFocus = useRef<HTMLElement | null>(null);
@@ -38,8 +38,12 @@ export function useSessionPaneFocus(
     const pane = ref.current;
     if (!open || !pane) return;
     const page = pane.closest<HTMLElement>("[data-session-page]");
+    // Rotation replaces the terminal launcher while the live pane stays mounted.
     const focusTarget =
-      opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      opener === "terminal"
+        ? page?.querySelector<HTMLElement>('[data-session-pane="terminal"]')
+        : (opener ??
+          (document.activeElement instanceof HTMLElement ? document.activeElement : null));
     const overflow = page?.style.overflowY;
     if (page) page.style.overflowY = "hidden";
     const rememberFocus = (event: FocusEvent) => {
@@ -51,7 +55,7 @@ export function useSessionPaneFocus(
       if (page) page.style.overflowY = overflow ?? "";
       lastFocus.current = null;
       if (focusTarget?.isConnected) focusTarget.focus({ preventScroll: true });
-      else if (opener?.dataset.sessionPane && pane.isConnected) {
+      else if (focusTarget?.dataset.sessionPane && pane.isConnected) {
         // The last file vanished with its trigger. Chat remains on the same page.
         page
           ?.querySelector<HTMLButtonElement>('[data-session-pane="chat"]')
@@ -170,6 +174,9 @@ export function SessionSheet({
 }
 
 export type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
+
+export const PHONE_PANE_CLASS =
+  "fixed inset-x-0 top-0 z-[90] flex h-[min(100dvh,var(--session-height,100dvh))] flex-col overflow-hidden bg-[var(--color-bg-base)] pt-[var(--safe-top)] pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]";
 
 export const PHONE_PANE_BAR_CLASS =
   "flex h-13 shrink-0 items-center gap-2 border-b border-[var(--color-border-default)] pl-2 pr-3";

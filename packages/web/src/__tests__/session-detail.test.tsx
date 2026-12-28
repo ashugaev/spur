@@ -424,6 +424,26 @@ describe("SessionDetail desktop dialog return focus", () => {
     });
   }
 
+  it("keeps one live terminal and its draft through phone and desktop rotation", async () => {
+    phone = true;
+    terminalMounted.mockClear();
+    terminalDisposed.mockClear();
+    render(<SessionDetail sessionId="api-a1" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Terminal" }));
+    const draft = await screen.findByRole("textbox", { name: "Native terminal draft" });
+    fireEvent.change(draft, { target: { value: "keep me" } });
+    switchToDesktop();
+    expect(screen.getByRole("button", { name: "Close terminal" })).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toBe(draft);
+    switchToPhone();
+    expect(screen.getByRole("textbox", { name: "Native terminal draft" })).toHaveValue("keep me");
+    expect(terminalMounted).toHaveBeenCalledExactlyOnceWith("api-a1");
+    expect(terminalDisposed).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(terminalDisposed).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Terminal" })).toHaveFocus();
+  });
+
   it("omits empty ToDo, token and worktree fields while keeping prompt and Runtime on both layouts", async () => {
     const fetch = vi.mocked(global.fetch);
     const fallback = fetch.getMockImplementation()!;

@@ -31,6 +31,7 @@ import { SessionBackLink, SessionHeader } from "@/components/SessionHeader";
 import { SessionLoading } from "@/components/SessionLoading";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import {
+  PHONE_PANE_CLASS,
   SessionPaneBar,
   SessionPaneButtons,
   type SessionPane,
@@ -3062,19 +3063,21 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         session.sidecars.some((sc) => sc.tmuxSession === requestedTerminalSessionId))),
   );
   const terminalOpen = Boolean(canAttach && isSessionTerminal);
-  const mainTerminalOpen = !phone && terminalOpen && requestedTerminalSessionId === session?.id;
+  const mainTerminalOpen = terminalOpen && requestedTerminalSessionId === session?.id;
   const sidecarTerminalOpen = terminalOpen && !mainTerminalOpen;
-  const terminalOpener = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
-    if (sidecarTerminalOpen || !terminalOpener.current) return;
-    terminalOpener.current = null;
-  }, [sidecarTerminalOpen]);
   const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
-  const visiblePane = phone ? phonePane : activePane;
+  const phoneTerminal = phone && mainTerminalOpen;
+  const visiblePane = phone && !phoneTerminal ? phonePane : activePane;
   const covered = Boolean(
     selectedArtifact || sidecarTerminalOpen || sidecarPortConflict || askOpen || quotaOverride,
   );
-  useSessionPaneFocus(paneRef, Boolean(phonePane), covered, contextOpener.current, closePhoneView);
+  useSessionPaneFocus(
+    paneRef,
+    phoneTerminal || Boolean(phonePane),
+    covered,
+    phoneTerminal ? "terminal" : contextOpener.current,
+    phoneTerminal ? undefined : closePhoneView,
+  );
   useEffect(() => {
     if (
       (sidecarsOpen && !session?.sidecars.length) ||
@@ -3091,7 +3094,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     session?.artifactsTruncated,
     closePhoneView,
   ]);
-  const fullscreen = !phone && (mainTerminalOpen || expandedPane !== null);
+  const fullscreen = mainTerminalOpen || (!phone && expandedPane !== null);
   const fluidInlinePane = Boolean(session) && !phone && !fullscreen && activePane !== "artifacts";
   const paneId = `session-${sessionId}-view`;
   const terminalIdentity = session?.tmuxSession ? `${session.id}:${session.tmuxSession}` : null;
@@ -3106,7 +3109,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   }, [activePane, canAttach, phone, terminalIdentity]);
 
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!fullscreen || phone) return;
     const previousOverflow = document.body.style.overflow;
     const previousFocus = document.activeElement;
     document.body.style.overflow = "hidden";
@@ -3125,7 +3128,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         fullscreenButtonRef.current?.focus();
       }
     };
-  }, [fullscreen]);
+  }, [fullscreen, phone]);
 
   useEffect(() => {
     if (!requestedTerminalSessionId || !session || typeof window === "undefined") return;
@@ -3446,10 +3449,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   widgets={snippetPartition.owned.length}
                   artifacts={genericArtifacts.length}
                   onOpen={(target, button) => {
-                    if (target === "terminal") {
-                      terminalOpener.current = button;
-                      syncTerminalFilter(session.id);
-                    } else openPhoneView(target, button);
+                    if (target === "terminal") syncTerminalFilter(session.id);
+                    else openPhoneView(target, button);
                   }}
                 />
                 <SessionTask
@@ -3482,7 +3483,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
           {/* Content */}
           <div
             data-session-workspace
-            hidden={phone && !phonePane && !runtimeOpen}
+            hidden={phone && !phonePane && !runtimeOpen && !phoneTerminal}
             className={cn(
               !phone && styles.workspace,
               !phone &&
@@ -3491,11 +3492,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             )}
           >
             <div
-              hidden={phone && !phonePane}
-              inert={phonePane && covered ? true : undefined}
-              aria-hidden={phonePane && covered ? true : undefined}
+              hidden={phone && !phonePane && !phoneTerminal}
+              inert={(phonePane || phoneTerminal) && covered ? true : undefined}
+              aria-hidden={(phonePane || phoneTerminal) && covered ? true : undefined}
               aria-label={
-                phonePane
+                phonePane && !phoneTerminal
                   ? phoneTitles[phonePane]
                   : fullscreen
                     ? `${activePane === "terminal" ? "Terminal" : activePane} ${session.id}`
@@ -3503,8 +3504,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               }
               aria-modal={Boolean(phonePane) || fullscreen || undefined}
               className={
-                phonePane
-                  ? "fixed inset-x-0 top-0 z-[90] flex h-[min(100dvh,var(--session-height,100dvh))] flex-col overflow-hidden bg-[var(--color-bg-base)] pt-[var(--safe-top)] pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]"
+                phoneTerminal || phonePane
+                  ? PHONE_PANE_CLASS
                   : mainTerminalOpen
                     ? `${styles.fullscreenPane} ${styles.terminalFullscreenPane}`
                     : fullscreen
@@ -3514,7 +3515,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               ref={paneRef}
               role={fullscreen || phonePane ? "dialog" : undefined}
               onKeyDown={(event) => {
-                if (!fullscreen || !(event.target instanceof HTMLElement)) return;
+                if (phone || !fullscreen || !(event.target instanceof HTMLElement)) return;
                 if (
                   event.target.closest(".xterm, iframe") ||
                   event.target.closest('dialog:modal, [role="dialog"]') !== event.currentTarget
@@ -3550,14 +3551,14 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 }
               }}
             >
-              {phonePane ? (
+              {phonePane && !phoneTerminal ? (
                 <SessionPaneBar
                   session={session}
                   title={phoneTitles[phonePane]}
                   onBack={closePhoneView}
                 />
               ) : null}
-              {phonePane === "task" ? (
+              {visiblePane === "task" ? (
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   <SessionTask
                     key={identity}
@@ -3631,16 +3632,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 </div>
               ) : null}
               <div
-                hidden={phone || activePane !== "terminal"}
+                hidden={visiblePane !== "terminal"}
                 role="tabpanel"
                 id={segmentedPanelId(paneId, "terminal")}
                 aria-label={fullscreen ? "Terminal" : undefined}
                 aria-labelledby={fullscreen ? undefined : segmentedTabId(paneId, "terminal")}
                 className={mainTerminalOpen ? "h-full min-h-0" : styles.terminalPane}
               >
-                {!phone &&
-                canAttach &&
-                (mainTerminalOpen || terminalOpenedFor === terminalIdentity) ? (
+                {canAttach &&
+                (mainTerminalOpen || (!phone && terminalOpenedFor === terminalIdentity)) ? (
                   <DirectTerminal
                     key={terminalIdentity}
                     sessionId={session.tmuxSession!}
@@ -3648,16 +3648,17 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     agent={session.agent}
                     model={session.model}
                     activity={session.state}
-                    title={title}
+                    title={phone && title === session.id ? session.projectName : title}
+                    phone={phone}
                     onClose={mainTerminalOpen ? closeFullscreen : undefined}
                     closeButtonRef={mainTerminalOpen ? exitFullscreenRef : undefined}
                     closeButtonClassName={
                       mainTerminalOpen ? `${PANE_FULLSCREEN_EXIT_CLASS} ms-1` : undefined
                     }
                     hideHeader={!mainTerminalOpen}
-                    showConnectionStatusInToolbar={!mainTerminalOpen}
-                    visible={activePane === "terminal" && !sidecarTerminalOpen}
-                    autoFocus={false}
+                    showConnectionStatusInToolbar={phone || !mainTerminalOpen}
+                    visible={visiblePane === "terminal" && !sidecarTerminalOpen}
+                    autoFocus={phone}
                     overlayContainer={overlayContainer}
                   />
                 ) : (
@@ -4181,7 +4182,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 phone={phone}
                 opener={contextOpener.current}
                 onClose={closePhoneView}
-                covered={phone ? covered : fullscreen}
+                covered={phone ? covered || phoneTerminal : fullscreen}
               >
                 {!phone ? (
                   <>
@@ -4406,7 +4407,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               title="Sidecars"
               onClose={closePhoneView}
               opener={contextOpener.current}
-              covered={covered}
+              covered={covered || phoneTerminal}
             >
               {sidecars}
             </SessionSheet>
@@ -4508,25 +4509,15 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             ) : null}
 
             {/* Terminal modal */}
-            {sidecarTerminalOpen && canAttach ? (
+            {sidecarTerminalOpen && requestedTerminalSessionId ? (
               <TerminalModal
                 onClose={() => syncTerminalFilter(null)}
-                opener={terminalOpener.current}
                 session={session}
-                tmuxSessionOverride={
-                  requestedTerminalSessionId !== session.id
-                    ? (requestedTerminalSessionId ?? undefined)
-                    : undefined
-                }
+                tmuxSessionOverride={requestedTerminalSessionId}
                 titleSuffix={
-                  requestedTerminalSessionId !== session.id
-                    ? // A workspace-shared sidecar's pane is named after the
-                      // workspace, not this session, so stripping this
-                      // session's own prefix would leave the whole name. The
-                      // sidecar view already carries both.
-                      (session.sidecars.find((sc) => sc.tmuxSession === requestedTerminalSessionId)
-                        ?.name ?? requestedTerminalSessionId?.replace(`${session.id}--`, ""))
-                    : undefined
+                  // Workspace-shared targets use the workspace prefix.
+                  session.sidecars.find((sc) => sc.tmuxSession === requestedTerminalSessionId)
+                    ?.name ?? requestedTerminalSessionId.replace(`${session.id}--`, "")
                 }
               />
             ) : null}
