@@ -163,7 +163,10 @@ describe("TagEditor phone sheet", () => {
     renderEditor([], "sheet", { catalogStatus: "pending" });
     expect(screen.queryByRole("button", { name: "Tags · 0" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add tag" }));
-    expect(screen.getByRole("status", { name: "Loading tags" })).toHaveTextContent(/^$/);
+    const loading = screen.getByRole("status", { name: "Loading tags" });
+    expect(loading).toHaveTextContent(/^$/);
+    expect(loading).toHaveClass("loader-skeleton");
+    expect(loading).toBeVisible();
     expect(screen.queryByText("No tags")).not.toBeInTheDocument();
   });
 

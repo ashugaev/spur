@@ -3203,7 +3203,7 @@ export function Dashboard() {
   const listedTerminal = allSessions.find((entry) => entry.id === requestedTerminalSessionId);
   const instanceId = data?.lifecycleInstanceId ?? lifecycleRef.current.instanceId;
   const terminalQueryKey = ["dashboard-terminal", requestedTerminalSessionId, instanceId];
-  const terminalRead = useQuery({
+  const terminalRead = useQuery<SpurSessionView | null>({
     queryKey: terminalQueryKey,
     enabled: (query) =>
       !!requestedTerminalSessionId &&

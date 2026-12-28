@@ -123,7 +123,9 @@ describe("SnippetsSection stale loads", () => {
       <SnippetsSection files={files(1)} session={SESSION} sessionId={SID} visible={visible} />
     );
     const { rerender } = render(section(true));
-    expect(screen.getByRole("status", { name: "Loading widget" })).toHaveTextContent(/^$/);
+    const loading = screen.getByRole("status", { name: "Loading widget" });
+    expect(loading).toHaveTextContent(/^$/);
+    expect(loading.querySelector(".loader-centered-mark")).toBeVisible();
     const panel = await screen.findByText("loaded revision 1");
     expect(panel).toBeVisible();
     expect(screen.queryByRole("button")).toBeNull();

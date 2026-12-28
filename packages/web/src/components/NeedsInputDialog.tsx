@@ -757,10 +757,6 @@ function QuestionSteps({
     <span className={FAILURE_CLASS} role="alert">
       {NOT_SENT.unknown}
     </span>
-  ) : inline && delivery === "pending" ? (
-    <span aria-label="Sending answer" className="inline-flex" role="status">
-      <Spinner className="h-3 w-3" strokeWidth={1.5} />
-    </span>
   ) : null;
 
   return (
@@ -943,6 +939,15 @@ function QuestionSteps({
           </>
         ) : null}
       </div>
+      {inline && delivery === "pending" ? (
+        <div aria-label="Sending answer" className={sending ? "sr-only" : undefined} role="status">
+          {sending ? null : (
+            <Footer>
+              <Spinner className="h-3 w-3" strokeWidth={1.5} />
+            </Footer>
+          )}
+        </div>
+      ) : null}
       <Footer>
         {inline ? (
           errorFooter

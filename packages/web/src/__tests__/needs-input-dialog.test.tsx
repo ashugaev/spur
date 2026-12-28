@@ -231,6 +231,22 @@ describe("inline phone questions", () => {
     expect(screen.queryByRole("region")).not.toBeInTheDocument();
   });
 
+  it("shows one footer spinner when returning to a pending answer without its local row state", async () => {
+    const { release } = mockAnswers([200], true);
+    const session = makeSession(single);
+    const onSent = vi.fn();
+    const card = <NeedsInputCard inline session={session} onAnswered={vi.fn()} onSent={onSent} />;
+    const { unmount } = render(card);
+    fireEvent.click(screen.getByRole("button", { name: /Tabs in header/ }));
+    unmount();
+    render(card);
+    const status = screen.getByRole("status", { name: "Sending answer" });
+    expect(status.querySelector(".voice-spinner")).toBeVisible();
+    expect(screen.getByRole("region").querySelectorAll(".voice-spinner")).toHaveLength(1);
+    release();
+    await waitFor(() => expect(onSent).toHaveBeenCalledOnce());
+  });
+
   it("keeps a pending answer visible when widening and narrowing until confirmation", async () => {
     const { bodies, release } = mockAnswers([200], true);
     const session = makeSession(single);
@@ -251,6 +267,9 @@ describe("inline phone questions", () => {
     fireEvent.click(screen.getByRole("button", { name: /Tabs in header/ }));
     rerender(card(false));
     expect(screen.getByRole("status", { name: "Sending answer" })).toHaveTextContent(/^$/);
+    const option = screen.getByRole("button", { name: /Tabs in header/ });
+    expect(option.querySelector(".voice-spinner")).toBeVisible();
+    expect(screen.getByRole("region").querySelectorAll(".voice-spinner")).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
     expect(onSent).not.toHaveBeenCalled();
     rerender(card(true));
@@ -338,7 +357,10 @@ describe("inline phone questions", () => {
       "aria-busy",
       "true",
     );
-    expect(screen.getByRole("status", { name: "Sending answer" })).toBeVisible();
+    expect(screen.getByRole("status", { name: "Sending answer" })).toHaveClass("sr-only");
+    const send = screen.getByRole("button", { name: "Send answer" });
+    expect(send.querySelector(".voice-spinner")).toBeVisible();
+    expect(screen.getByRole("region").querySelectorAll(".voice-spinner")).toHaveLength(1);
     release();
     expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
     rerender(card(true));
