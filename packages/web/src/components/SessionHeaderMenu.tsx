@@ -11,6 +11,7 @@ import {
 import { useAnchoredMenu } from "@/hooks/useAnchoredMenu";
 import { FOCUS_RING_CLASS } from "@/design/classes";
 import { BusyContent } from "@/components/BusyContent";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import { cn } from "@/lib/cn";
 import styles from "./SessionHeader.module.css";
 
@@ -213,6 +214,7 @@ export function SessionHeaderMenuItem({
   title,
   shortcut,
 }: MenuItemProps) {
+  const showShortcutHints = useShowShortcutHints();
   return (
     <button
       aria-busy={busyLabel ? true : undefined}
@@ -227,7 +229,7 @@ export function SessionHeaderMenuItem({
     >
       {icon}
       <BusyContent busy={Boolean(busyLabel)}>{children}</BusyContent>
-      {shortcut ? (
+      {showShortcutHints && shortcut ? (
         <kbd aria-hidden="true" className="ml-auto text-[var(--color-text-tertiary)]">
           {shortcut === "Shift+K" ? "⇧K" : shortcut.toUpperCase()}
         </kbd>

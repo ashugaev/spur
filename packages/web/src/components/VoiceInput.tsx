@@ -5,6 +5,7 @@ import { CloseIcon } from "@/components/icons/CloseIcon";
 import { BusyContent } from "@/components/BusyContent";
 import { Spinner } from "@/components/icons/Spinner";
 import { InputHistoryButton } from "@/components/InputHistory";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import {
   FileAttachmentPreviewStrip,
   FilePickerButton,
@@ -109,6 +110,7 @@ export function VoiceButton({
   className?: string;
   borderless?: boolean;
 }) {
+  const showShortcutHints = useShowShortcutHints();
   if (!voice.canUseVoice) return null;
   const active = voice.recording || voice.voiceBusy === "transcribing";
   const baseClass =
@@ -122,11 +124,11 @@ export function VoiceButton({
   return (
     <button
       aria-label={label}
-      aria-keyshortcuts="Meta+."
+      aria-keyshortcuts={showShortcutHints ? "Meta+." : undefined}
       className={`${baseClass} transition ${active ? activeStyle : ""} disabled:cursor-not-allowed disabled:opacity-50`}
       disabled={voice.voiceBusy === "starting" || voice.voiceBusy === "transcribing"}
       onClick={voice.toggleRecording}
-      title={`${label} (${VOICE_TOGGLE_HINT})`}
+      title={showShortcutHints ? `${label} (${VOICE_TOGGLE_HINT})` : label}
       type="button"
     >
       <MicOrSpinner voice={voice} />
@@ -256,6 +258,7 @@ export function VoiceControls({
 }
 
 export function VoiceStatusHint({ voice }: { voice: UseVoiceInput }) {
+  const showShortcutHints = useShowShortcutHints();
   if (voice.voiceBusy === "starting") {
     return (
       <span aria-label="Starting microphone" role="status">
@@ -270,12 +273,14 @@ export function VoiceStatusHint({ voice }: { voice: UseVoiceInput }) {
       </span>
     );
   }
-  if (voice.recording) return <>Recording — {VOICE_TOGGLE_HINT} to stop</>;
+  if (voice.recording) {
+    return showShortcutHints ? <>Recording — {VOICE_TOGGLE_HINT} to stop</> : <>Recording</>;
+  }
   return null;
 }
 
-export function voicePlaceholder(base: string, voice: UseVoiceInput) {
-  if (voice.canUseVoice && !voice.recording && !voice.voiceBusy) {
+export function voicePlaceholder(base: string, voice: UseVoiceInput, showShortcutHints: boolean) {
+  if (showShortcutHints && voice.canUseVoice && !voice.recording && !voice.voiceBusy) {
     return `${base} Voice ${VOICE_TOGGLE_HINT}`;
   }
   return base;
@@ -300,6 +305,7 @@ export function VoiceConfirmModal({
   onRemoveAttachment?: (index: number) => void;
   onDismiss?: () => void;
 }) {
+  const showShortcutHints = useShowShortcutHints();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const hasAttachments = attachments.length > 0;
   const dismiss = () => {
@@ -406,7 +412,7 @@ export function VoiceConfirmModal({
                 event.preventDefault();
                 onAddFiles(files);
               }}
-              placeholder={voicePlaceholder("Edit transcription...", voice)}
+              placeholder={voicePlaceholder("Edit transcription...", voice, showShortcutHints)}
               ref={textareaRef}
               value={voice.voiceDraft}
             />
@@ -499,12 +505,14 @@ export function VoiceConfirmModal({
             >
               <BusyContent busy={voice.voiceBusy === "sending"}>
                 <span>Insert</span>
-                <span
-                  aria-hidden="true"
-                  className="whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-inverse)]/72"
-                >
-                  {PRIMARY_SUBMIT_HINT}
-                </span>
+                {showShortcutHints ? (
+                  <span
+                    aria-hidden="true"
+                    className="whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-inverse)]/72"
+                  >
+                    {PRIMARY_SUBMIT_HINT}
+                  </span>
+                ) : null}
               </BusyContent>
             </button>
           </div>

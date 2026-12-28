@@ -22,6 +22,7 @@ import { BrandGlyph } from "@/components/BrandGlyph";
 import { DataRow, RowIconButton } from "@/components/DataRow";
 import { Zone } from "@/components/Zone";
 import { StatusBar } from "@/components/StatusBar";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import { EmptyState } from "@/components/EmptyState";
 import { ChatIcon } from "@/components/icons/ChatIcon";
 import { CloseIcon } from "@/components/icons/CloseIcon";
@@ -2948,6 +2949,7 @@ export function Dashboard() {
     handleSessionTransition(session, "kill", { ...body, force: true });
 
   const actionDialogs = useSessionActionDialogs({
+    showShortcutHints: !isMobile,
     resolve: (id) => allSessions.find((candidate) => candidate.id === id) ?? null,
     showErrorToast,
     onCreated: () => void queryClient.invalidateQueries({ queryKey: sessionsQueryKey }),
@@ -3369,7 +3371,7 @@ export function Dashboard() {
     return () => window.removeEventListener("keydown", handler);
   }, [newProjectOpen, openPrAction, prCheckUnavailable, quotaOverride, spawnOpen, terminalSession]);
 
-  return (
+  const dashboard = (
     <TagsContext.Provider value={tagsContextValue}>
       <div className="flex min-h-dvh flex-col">
         <header className="sticky top-0 z-40 border-b border-[var(--color-border-default)] bg-[var(--color-bg-base)]">
@@ -3426,7 +3428,7 @@ export function Dashboard() {
                       searchVoice.toggleRecording();
                     }
                   }}
-                  placeholder={voicePlaceholder("Filter...", searchVoice)}
+                  placeholder={voicePlaceholder("Filter...", searchVoice, !isMobile)}
                   ref={searchInputRef}
                   value={searchQuery}
                 />
@@ -3999,4 +4001,5 @@ export function Dashboard() {
       </div>
     </TagsContext.Provider>
   );
+  return <ShortcutHints phone={isMobile}>{dashboard}</ShortcutHints>;
 }

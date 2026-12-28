@@ -9,6 +9,7 @@ import { FileAttachmentTextarea } from "@/components/FileAttachmentTextarea";
 import { IconCloseButton } from "@/components/IconCloseButton";
 import { InputHistoryButton } from "@/components/InputHistory";
 import { SlashSuggestions } from "@/components/SlashSuggestions";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import { VoiceStatusHint, voicePlaceholder } from "@/components/VoiceInput";
 import { DANGER_BUTTON_CLASS, INPUT_CLASS } from "@/design/classes";
 import type { InputHistoryEntry } from "@/hooks/useInputHistory";
@@ -403,6 +404,7 @@ export function SpawnModal({
   slashEndpoint,
   history,
 }: SpawnModalProps) {
+  const showShortcutHints = useShowShortcutHints();
   const noteSlot = mode.kind === "respawn" ? mode.noteSlot : undefined;
   const artifactSlot = mode.kind === "respawn" ? mode.artifactSlot : undefined;
   const phone = mode.kind === "desk" && mode.phone;
@@ -465,7 +467,7 @@ export function SpawnModal({
             onChange={onPromptChange}
             onClear={onPromptClear}
             onRemoveAttachment={onRemoveAttachment}
-            placeholder={voicePlaceholder(promptPlaceholder, voice)}
+            placeholder={voicePlaceholder(promptPlaceholder, voice, showShortcutHints)}
             textareaRef={promptRef}
             value={prompt}
             voice={voice}
@@ -542,12 +544,14 @@ export function SpawnModal({
             >
               <BusyContent busy={submitting}>
                 <span>{submitLabel}</span>
-                <span
-                  aria-hidden="true"
-                  className="whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal"
-                >
-                  {PRIMARY_SUBMIT_HINT}
-                </span>
+                {showShortcutHints ? (
+                  <span
+                    aria-hidden="true"
+                    className="whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal"
+                  >
+                    {PRIMARY_SUBMIT_HINT}
+                  </span>
+                ) : null}
               </BusyContent>
             </button>
           </div>

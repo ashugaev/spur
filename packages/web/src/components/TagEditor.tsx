@@ -223,12 +223,6 @@ function MobileTagEditor({ applied, catalog, catalogStatus, reloadCatalog, pendi
               </p>
             ) : null}
           </div>
-          <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-[var(--color-border-default)] px-2 py-1.5 text-label text-[var(--color-text-secondary)]">
-            <span>↑↓ Move</span>
-            <span>Enter toggle</span>
-            <span title="When the filter is empty">⌫ Remove last</span>
-            <span>Esc close</span>
-          </div>
         </SessionSheet>
       ) : null}
     </>

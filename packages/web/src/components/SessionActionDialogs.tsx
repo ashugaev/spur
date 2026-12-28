@@ -91,6 +91,7 @@ interface SessionActionDialogsOptions {
   onBusyChange?: (busy: SessionDialogBusy) => void;
   deskTitle?: "Desk agent" | "Spawn agent";
   deskErrorDismissInk?: "primary";
+  showShortcutHints?: boolean;
 }
 
 /** Handoff, Edit & Respawn, Desk agent, Switch auth, and Recover: shared by detail and dashboard. */
@@ -105,8 +106,10 @@ export function useSessionActionDialogs({
   onBusyChange,
   deskTitle = "Desk agent",
   deskErrorDismissInk,
+  showShortcutHints,
 }: SessionActionDialogsOptions) {
   const phone = useMediaQuery(SESSION_PHONE_QUERY);
+  const showHints = showShortcutHints ?? !phone;
   const phoneSpawn = phone && deskTitle === "Spawn agent";
   const spawnFailure = phoneSpawn ? "Failed to spawn agent" : "Failed to spawn desk agent";
   // Snapshot from open time; the live row wins while the page still lists it,
@@ -668,7 +671,7 @@ export function useSessionActionDialogs({
                 onAddFiles={() => {}}
                 onChange={setHandoffNotes}
                 onRemoveAttachment={() => {}}
-                placeholder={voicePlaceholder("Optional notes for the next agent...", handoffVoice)}
+                placeholder={voicePlaceholder("Optional notes for the next agent...", handoffVoice, showHints)}
                 textareaRef={handoffNotesRef}
                 value={handoffNotes}
                 voice={handoffVoice}
@@ -703,12 +706,14 @@ export function useSessionActionDialogs({
                   >
                     <BusyContent busy={busy === "handoff"}>
                       <span>Handoff</span>
-                      <span
-                        aria-hidden="true"
-                        className="ml-2 whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-inverse)]/70"
-                      >
-                        {PRIMARY_SUBMIT_HINT}
-                      </span>
+                      {showHints ? (
+                        <span
+                          aria-hidden="true"
+                          className="ml-2 whitespace-nowrap font-mono text-label font-medium normal-case tracking-normal text-[var(--color-text-inverse)]/70"
+                        >
+                          {PRIMARY_SUBMIT_HINT}
+                        </span>
+                      ) : null}
                     </BusyContent>
                   </button>
                 </div>

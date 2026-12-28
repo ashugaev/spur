@@ -26,6 +26,7 @@ import { Spinner } from "@/components/icons/Spinner";
 import { artifactUrl } from "@/components/SessionActionDialogs";
 import type { ArtifactPreviewState } from "@/components/SessionDetail";
 import { VoiceControls, voicePlaceholder } from "@/components/VoiceInput";
+import { useShowShortcutHints } from "@/components/ShortcutHints";
 import {
   DANGER_BUTTON_CLASS,
   FOCUS_RING_CLASS,
@@ -420,6 +421,7 @@ function TextAnswerRow({
   setText: Dispatch<SetStateAction<string>>;
   onSubmit: (text: string) => void;
 }) {
+  const showShortcutHints = useShowShortcutHints();
   const voice = useVoiceInput({
     contextKey: `needs-input:${sessionId}`,
     onTranscribed: (spoken) =>
@@ -443,7 +445,7 @@ function TextAnswerRow({
         }`}
         data-ask-text="true"
         disabled={disabled}
-        placeholder={inline ? label : voicePlaceholder(label, voice)}
+        placeholder={inline ? label : voicePlaceholder(label, voice, showShortcutHints)}
         type="text"
         value={text}
         onChange={(event) => setText(event.target.value)}
@@ -514,6 +516,7 @@ function QuestionSteps({
   };
 }) {
   useRequestAnswers();
+  const showShortcutHints = useShowShortcutHints();
   const inline = inlineDraft !== undefined;
   const delivery = requestAnswers.unsettled({ ...session, request });
   const steps = askSteps(request);
@@ -958,7 +961,7 @@ function QuestionSteps({
               Close
             </button>
           </>
-        ) : (
+        ) : !showShortcutHints && !errorFooter && editable && !current?.multiSelect && step === 0 ? null : (
           <>
             {step > 0 ? (
               <button
@@ -987,9 +990,11 @@ function QuestionSteps({
               </button>
             ) : current?.multiSelect ? (
               <>
-                <span className="max-sm:hidden">
-                  Pick any · <span className={KBD_CLASS}>Space</span> toggles
-                </span>
+                {showShortcutHints ? (
+                  <span className="max-sm:hidden">
+                    Pick any · <span className={KBD_CLASS}>Space</span> toggles
+                  </span>
+                ) : null}
                 <button
                   aria-busy={sending?.key === "multi" || undefined}
                   className={`${PRIMARY_BUTTON_CLASS} ${FOOTER_BUTTON_CLASS}`}
@@ -1002,7 +1007,7 @@ function QuestionSteps({
                   </BusyContent>
                 </button>
               </>
-            ) : (
+            ) : showShortcutHints ? (
               <span className="flex flex-wrap gap-3 max-sm:hidden">
                 {current && current.options.length > 0 ? (
                   <span>
@@ -1019,7 +1024,7 @@ function QuestionSteps({
                   <span className={KBD_CLASS}>Esc</span> close
                 </span>
               </span>
-            )}
+            ) : null}
           </>
         )}
       </Footer>

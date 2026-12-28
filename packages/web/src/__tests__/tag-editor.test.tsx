@@ -113,6 +113,7 @@ describe("TagEditor phone sheet", () => {
     renderEditor(["retired", "docs"], "sheet");
     fireEvent.click(screen.getByRole("button", { name: "Tags · 2" }));
     const dialog = screen.getByRole("dialog", { name: "Tags" });
+    expect(dialog).not.toHaveTextContent(/Enter toggle|Esc close|Remove last/);
     const fields = within(dialog).getAllByRole("checkbox");
     expect(fields[0]).toHaveAccessibleName("retired");
     expect(fields[0]).toBeChecked();

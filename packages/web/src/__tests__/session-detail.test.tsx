@@ -5312,6 +5312,41 @@ describe("SessionDetail voice input", () => {
       expect(posts).toHaveLength(0);
     });
 
+    it("keeps the inline terminal and its answer draft across the 744px breakpoint", async () => {
+      const posts = mockRequestFetch(200);
+      const matchMedia = window.matchMedia.bind(window);
+      const phone = Object.assign(new EventTarget(), { matches: false });
+      vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+        query === "(width < 744px)" ? (phone as MediaQueryList) : matchMedia(query),
+      );
+      function resize(width: number) {
+        act(() => {
+          phone.matches = width < 744;
+          phone.dispatchEvent(Object.assign(new Event("change"), { matches: phone.matches }));
+        });
+      }
+      render(<SessionDetail sessionId="api-a1" />);
+      fireEvent.click(await screen.findByRole("button", { name: "Answer agent question" }));
+      const dialog = screen.getByRole("dialog", { name: "Questions from claude" });
+      const answer = within(dialog).getByRole("textbox", { name: "Other answer" });
+      const nativeDraft = screen.getByLabelText("Native terminal draft");
+      fireEvent.change(answer, { target: { value: "Keep my answer" } });
+      expect(within(dialog).getByText("Esc")).toBeInTheDocument();
+
+      resize(743);
+      expect(dialog).toBeVisible();
+      expect(answer).toHaveValue("Keep my answer");
+      expect(within(dialog).queryByText("Esc")).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Native terminal draft")).toBe(nativeDraft);
+      expect(window.location.search).toBe("");
+
+      resize(744);
+      expect(answer).toHaveValue("Keep my answer");
+      expect(within(dialog).getByText("Esc")).toBeInTheDocument();
+      expect(screen.getByLabelText("Native terminal draft")).toBe(nativeDraft);
+      expect(posts).toHaveLength(0);
+    });
+
     it("shows the ask card above Message with waiting time, progress and the current prompt", async () => {
       mockRequestFetch(200);
       await renderChat(<SessionDetail sessionId="api-a1" />);

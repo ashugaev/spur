@@ -29,6 +29,7 @@ import { artifactUrl, useSessionActionDialogs } from "@/components/SessionAction
 import { TitleEditDialog } from "@/components/TitleEditDialog";
 import { SessionBackLink, SessionHeader } from "@/components/SessionHeader";
 import { SessionLoading } from "@/components/SessionLoading";
+import { ShortcutHints } from "@/components/ShortcutHints";
 import { SessionLinkBadge } from "@/components/SessionLinkBadge";
 import {
   PHONE_PANE_CLASS,
@@ -3070,20 +3071,21 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
   const mainTerminalOpen = terminalOpen && requestedTerminalSessionId === session?.id;
   const sidecarTerminalOpen = terminalOpen && !mainTerminalOpen;
   const activePane = mainTerminalOpen ? "terminal" : (expandedPane ?? pane);
-  const phoneTerminal = phone && mainTerminalOpen;
-  const visiblePane = phone && !phoneTerminal ? phonePane : activePane;
   const terminalIdentity = session?.tmuxSession
     ? JSON.stringify([session.id, session.lifecycle?.instanceId, session.tmuxSession])
     : null;
-  const terminalVisible = visiblePane === "terminal" && !sidecarTerminalOpen;
   const terminalAsk = Boolean(
     askSource &&
     askSource !== "chat" &&
     canAttach &&
-    terminalVisible &&
+    activePane === "terminal" &&
+    !sidecarTerminalOpen &&
     askSource.terminal === terminalIdentity &&
     askSource.fullscreen === mainTerminalOpen,
   );
+  const phoneTerminal = phone && (mainTerminalOpen || terminalAsk);
+  const visiblePane = phone && !phoneTerminal ? phonePane : activePane;
+  const terminalVisible = visiblePane === "terminal" && !sidecarTerminalOpen;
   const askOpen = askSource === "chat" || terminalAsk;
   useEffect(() => {
     if (askSource && !askOpen) setAskSource(null);
@@ -3321,7 +3323,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       </section>
     ) : null;
 
-  return (
+  const page = (
     <main
       ref={pageRef}
       data-session-page
@@ -3670,7 +3672,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               >
                 {canAttach &&
                 terminalIdentity &&
-                (mainTerminalOpen || (!phone && terminalOpenedFor === terminalIdentity)) ? (
+                (mainTerminalOpen || terminalAsk || (!phone && terminalOpenedFor === terminalIdentity)) ? (
                   <DirectTerminal
                     key={terminalIdentity}
                     sessionId={session.tmuxSession!}
@@ -3955,7 +3957,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                               ? session.request
                                 ? "Answer or add context"
                                 : "Message"
-                              : voicePlaceholder("Message...", voice)
+                              : voicePlaceholder("Message...", voice, !phone)
                           }
                           textareaRef={messageRef}
                           value={message}
@@ -4742,4 +4744,5 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </main>
   );
+  return <ShortcutHints phone={phone}>{page}</ShortcutHints>;
 }

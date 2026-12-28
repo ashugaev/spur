@@ -181,6 +181,25 @@ describe("Dashboard row actions", () => {
     return null;
   }
 
+  it.each([767, 768])("applies Dashboard shortcut visibility to Handoff at %dpx", async (width) => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(max-width: 767px)" && width === 767,
+    }));
+    mount(async (url) => {
+      if (url === "/api/sessions") return list([running]);
+      if (url === `/api/sessions/${running.id}`) return json(running);
+      const editor = editorFetch(url);
+      if (editor) return editor;
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await choose("Handoff");
+    const dialog = await screen.findByRole("dialog");
+    if (width === 767) expect(dialog).not.toHaveTextContent("⌘");
+    else expect(dialog).toHaveTextContent("⌘ + ⏎");
+  });
+
   it.each([
     ["Handoff", running, "Handoff"],
     ["Desk agent", running, "Desk agent"],
