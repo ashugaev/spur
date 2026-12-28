@@ -1487,7 +1487,7 @@ export function hasSessionErrorEvidence(
   );
 }
 
-export function isTerminalSession(session: Pick<DashboardSession, "status">): boolean {
+export function isTerminalSession(session: { status: string }): boolean {
   return session.status === "completed" || session.status === "killed";
 }
 

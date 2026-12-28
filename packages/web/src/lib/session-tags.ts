@@ -20,9 +20,9 @@ export type SessionTagTarget = Pick<
   "id" | "deskKey" | "status" | "lifecycle" | "tags"
 >;
 type TagSnapshot = { sessions: SpurSessionView[] };
-type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[] };
+type Receipt = { id: string; deskKey: string; instanceId: string; tags: string[]; owner?: string };
 type WriteOutcome =
-  | { type: "accepted"; tags: string[] }
+  | { type: "accepted"; receipt: Receipt }
   | { type: "rejected"; message: string }
   | { type: "unknown"; message?: string };
 type TagEdit = {
@@ -32,6 +32,8 @@ type TagEdit = {
   tags: string[];
   confirmed: string[];
   read: number;
+  callerRead: number;
+  ownerChanged?: true;
   phase: "sending" | "unknown" | "settled";
   queued: TagChange[];
   matchingRead?: true;
@@ -41,7 +43,7 @@ type TagEdit = {
 
 const CACHE_KEYS = [["sessions"], ["dashboard-project-facets"]];
 
-function ownerKey(row: Pick<SessionTagTarget, "id" | "deskKey" | "status">): string {
+function ownerKey(row: { id: string; deskKey: string; status: string }): string {
   return isTerminalSession(row) ? `terminal:${row.id}` : `desk:${row.deskKey}`;
 }
 
@@ -89,7 +91,14 @@ function readReceipt(value: unknown): Receipt | undefined {
         : undefined,
     deskId: "deskId" in value && typeof value.deskId === "string" ? value.deskId : undefined,
   });
-  return { id: value.id, deskKey, instanceId: lifecycle.instanceId, tags: tags ?? [] };
+  const status = "status" in value && typeof value.status === "string" ? value.status : undefined;
+  return {
+    id: value.id,
+    deskKey,
+    instanceId: lifecycle.instanceId,
+    tags: tags ?? [],
+    owner: status === undefined ? undefined : ownerKey({ id: value.id, deskKey, status }),
+  };
 }
 
 export class SessionTags {
@@ -161,6 +170,17 @@ export class SessionTags {
     if (!instanceId || !this.acceptInstance(instanceId, read)) return;
     // One authoritative observation per desk and read; prefer the caller over a cached sibling.
     for (const [key, edit] of this.edits) {
+      if (detail && edit.phase === "sending" && read > edit.callerRead) {
+        const caller = rows.find(
+          (row) => row.id === edit.caller && row.lifecycle.instanceId === instanceId,
+        );
+        if (caller) {
+          edit.callerRead = read;
+          if (snapshotKey(caller) !== key || sessionDeskKey(caller) !== edit.deskKey) {
+            this.interruptQueue(edit);
+          }
+        }
+      }
       if (read <= edit.read) continue;
       if (!detail && edit.phase === "unknown") {
         this.verifyChangedSummary(instanceId, key, edit, rows);
@@ -221,7 +241,10 @@ export class SessionTags {
     if (!this.isPending(row)) return false;
     const pending = this.pendingByDesk.get(row.deskKey);
     return (
-      pending?.phase !== "sending" || pending.caller !== row.id || this.editFor(row) !== pending
+      pending?.phase !== "sending" ||
+      pending.ownerChanged === true ||
+      pending.caller !== row.id ||
+      this.editFor(row) !== pending
     );
   };
 
@@ -265,6 +288,20 @@ export class SessionTags {
     if (sameTags(edit.tags, visible)) return;
     edit.tags = visible;
     this.patchCaches();
+    this.publish();
+  }
+
+  private interruptQueue(edit: TagEdit) {
+    if (edit.ownerChanged) return;
+    edit.ownerChanged = true;
+    if (edit.queued.length > 0) {
+      edit.queued.length = 0;
+      edit.tags = edit.matchingRead ? edit.confirmed : applyChange(edit.confirmed, edit.change);
+      this.patchCaches();
+      this.reportError(
+        "The session changed while saving tags. Queued changes were not sent. Reopen Tags to try again.",
+      );
+    }
     this.publish();
   }
 
@@ -317,7 +354,17 @@ export class SessionTags {
         this.invalidate();
         return true;
       }
-      if (outcome.type === "accepted" && !edit.matchingRead) edit.confirmed = outcome.tags;
+      if (outcome.type === "accepted") {
+        const { owner, tags } = outcome.receipt;
+        if (owner !== undefined && owner !== key) {
+          this.interruptQueue(edit);
+          if (!edit.matchingRead && !isTerminalSession(row)) {
+            edit.confirmed = applyChange(edit.confirmed, edit.change);
+          }
+        } else if (!edit.matchingRead) {
+          edit.confirmed = tags;
+        }
+      }
       if (outcome.type === "rejected") {
         this.reportError(`${outcome.message}. Check the tag and try again.`);
       }
@@ -346,6 +393,7 @@ export class SessionTags {
       tags: queued.reduce(applyChange, applyChange(confirmed, change)),
       confirmed,
       read: this.reads,
+      callerRead: this.reads,
       phase: "sending",
       queued,
     };
@@ -374,7 +422,7 @@ export class SessionTags {
           receipt.instanceId === instanceId &&
           receipt.deskKey === row.deskKey
         ) {
-          return { type: "accepted", tags: receipt.tags };
+          return { type: "accepted", receipt };
         }
       } else {
         const message = await readApiErrorMessage(

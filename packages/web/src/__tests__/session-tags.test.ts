@@ -289,6 +289,84 @@ describe("shared session tags", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["detail", "receipt", "workspace move", "stale detail", "stale summary"])(
+    "fences queued toggles on a confirmed caller ownership change from %s",
+    async (observation) => {
+      const controller = sessionTags(new QueryClient());
+      const source = view("desk-first", ["existing"]);
+      const sibling = view("desk-sibling", ["existing"]);
+      const closed = { ...view(source.id, ["frozen"]), status: "completed" as const };
+      const target = toDashboardSession(source);
+      const report = vi.fn();
+      controller.subscribeToErrors(report);
+      controller.observe("first", [source, sibling], controller.beginRead());
+      const staleRead = controller.beginRead();
+      const first = Promise.withResolvers<Response>();
+      const fetch = vi
+        .spyOn(globalThis, "fetch")
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce(Response.json(view(source.id, ["existing", "bug", "docs"])));
+
+      const editing = controller.apply(target, { toggle: "bug" });
+      await controller.apply(target, { toggle: "docs" });
+      expect(controller.project(toDashboardSession(sibling)).tags).toEqual([
+        "existing",
+        "bug",
+        "docs",
+      ]);
+
+      if (observation === "detail") {
+        controller.observe("first", [closed], controller.beginRead(), true);
+        controller.observe("first", [source], controller.beginRead(), true);
+        expect(controller.isToggleBlocked(target)).toBe(true);
+        expect(controller.project(toDashboardSession(sibling)).tags).toEqual(["existing", "bug"]);
+      } else if (observation === "workspace move") {
+        const moved = { ...source, workspaceId: "another-desk" };
+        controller.observe("first", [moved], controller.beginRead(), true);
+      } else if (observation === "stale detail") {
+        controller.observe("first", [closed], staleRead, true);
+      } else if (observation === "stale summary") {
+        controller.observe("first", [closed], controller.beginRead());
+      }
+      first.resolve(
+        Response.json(observation === "receipt" ? closed : view(source.id, ["existing", "bug"])),
+      );
+      await editing;
+
+      const interrupted =
+        observation === "detail" || observation === "receipt" || observation === "workspace move";
+      expect(fetch).toHaveBeenCalledTimes(interrupted ? 1 : 2);
+      expect(controller.isPending(target)).toBe(false);
+      expect(controller.project(toDashboardSession(sibling)).tags).toEqual(
+        interrupted ? ["existing", "bug"] : ["existing", "bug", "docs"],
+      );
+      if (interrupted) {
+        expect(report).toHaveBeenCalledWith(
+          "The session changed while saving tags. Queued changes were not sent. Reopen Tags to try again.",
+        );
+      } else {
+        expect(report).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("keeps frozen tag history when an accepted receipt returns a reopened caller", async () => {
+    const controller = sessionTags(new QueryClient());
+    const closed = { ...view("desk-first", ["frozen"]), status: "completed" as const };
+    const target = toDashboardSession(closed);
+    controller.observe("first", [closed], controller.beginRead());
+    const first = Promise.withResolvers<Response>();
+    const fetch = vi.spyOn(globalThis, "fetch").mockReturnValueOnce(first.promise);
+
+    const editing = controller.apply(target, { toggle: "bug" });
+    await controller.apply(target, { toggle: "docs" });
+    first.resolve(Response.json(view(closed.id, ["existing", "bug"])));
+    await editing;
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(controller.project(target).tags).toEqual(["frozen"]);
+  });
+
   it("checks a differing warm list without hiding a real subsequent edit", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first");
