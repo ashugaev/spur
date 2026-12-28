@@ -70,7 +70,7 @@ import { Segmented, segmentedPanelId, segmentedTabId } from "@/components/Segmen
 import { TerminalIcon } from "@/components/icons/TerminalIcon";
 import { SessionHeaderIcon, WidgetsIcon } from "@/components/icons/SessionHeaderIcons";
 import { ChatIcon } from "@/components/icons/ChatIcon";
-import { IconSliders } from "@/components/icons/IconSliders";
+import { IconInfo } from "@/components/icons/IconInfo";
 import { TodoIcon } from "@/components/icons/TodoIcon";
 import styles from "./SessionHeader.module.css";
 import { ToastViewport } from "@/components/Toast";
@@ -1906,6 +1906,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     }
   };
   const { toasts, showSuccessToast, showErrorToast, dismissToast } = useToasts();
+  useEffect(() => tags.subscribeToErrors(showErrorToast), [tags, showErrorToast]);
   const sessionRef = useRef<DashboardSession | null>(null);
   const currentSessionIdRef = useRef(sessionId);
   currentSessionIdRef.current = sessionId;
@@ -2058,7 +2059,8 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
         if (!payload.lifecycle) throw new Error("Invalid session lifecycle snapshot");
         const accepted = consumer.accept(payload.lifecycle.instanceId, [payload], read)?.[0];
         if (!accepted) return "ok";
-        if (accepted === payload) tags.observe(payload.lifecycle.instanceId, [payload], tagRead, true);
+        if (accepted === payload)
+          tags.observe(payload.lifecycle.instanceId, [payload], tagRead, true);
         const reconciling = lifecycleReconcileRef.current;
         if (reconciling && accepted === payload) {
           consumer.releaseUnmatched(reconciling);
@@ -2111,11 +2113,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
       },
       isPending: tags.isPending,
       applyTags: async (target, change) => {
-        await tags.apply(target, change, showErrorToast);
+        await tags.apply(target, change);
         if (currentSessionIdRef.current === target.id) void loadSession();
       },
     }),
-    [tagCatalog, catalogStatus, reloadCatalog, tags, tagVersion, showErrorToast, loadSession],
+    [tagCatalog, catalogStatus, reloadCatalog, tags, tagVersion, loadSession],
   );
 
   useEffect(() => {
@@ -3395,35 +3397,32 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                   className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--color-border-default)] px-3 py-2 text-meta"
                 >
                   {wake}
-                  <button
-                    aria-label={
-                      counts
-                        ? `Task, ${todo.resolved} of ${counts.total} resolved, ${counts.held} held`
-                        : "ToDo"
-                    }
-                    type="button"
-                    className={chipClass}
-                    onClick={(event) => openPhoneView("task", event.currentTarget)}
-                  >
-                    <TodoIcon />
-                    {counts ? (
+                  {counts?.total ? (
+                    <button
+                      data-session-pane="task"
+                      aria-label={`Task, ${todo.resolved} of ${counts.total} resolved, ${counts.held} held`}
+                      type="button"
+                      className={chipClass}
+                      onClick={(event) => openPhoneView("task", event.currentTarget)}
+                    >
+                      <TodoIcon />
                       <b>
                         {todo.resolved}/{counts.total}
                       </b>
-                    ) : (
-                      "ToDo"
-                    )}
-                    {counts?.held ? (
-                      <span className="text-[var(--color-status-attention)]">Ⅱ {counts.held}</span>
-                    ) : null}
-                  </button>
+                      {counts.held ? (
+                        <span className="text-[var(--color-status-attention)]">
+                          Ⅱ {counts.held}
+                        </span>
+                      ) : null}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     aria-label="Runtime"
                     className={chipClass}
                     onClick={(event) => openPhoneView("runtime", event.currentTarget)}
                   >
-                    <IconSliders className="size-3.5" />
+                    <IconInfo />
                   </button>
                   {sidecars ? (
                     <button
@@ -4185,9 +4184,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
               >
                 {!phone ? (
                   <>
-                    <div className="order-1 min-w-0">
-                      <SessionTodo sessionId={session.id} todo={todo} />
-                    </div>
+                    <SessionTodo sessionId={session.id} todo={todo} />
                     <PromptDetails key={session.id} session={session} onCopy={copyLabeledValue} />
                   </>
                 ) : null}
@@ -4203,25 +4200,33 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                 >
                   {phone ? (
                     <>
-                      <h3 className={runtimeLabel}>Task</h3>
-                      <dl className="mb-4 grid grid-cols-[6rem_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 text-[var(--color-text-secondary)]">
-                        {branch ? (
-                          <>
-                            <dt>Branch</dt>
-                            <dd className="min-w-0">
-                              <button
-                                className={`${FOCUS_RING_CLASS} relative block min-h-6 max-w-full text-left after:absolute after:inset-x-0 after:-inset-y-2.5`}
-                                type="button"
-                                onClick={() => copyBranch(branch)}
-                              >
-                                <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
-                              </button>
-                            </dd>
-                          </>
-                        ) : null}
-                        <dt>Worktree</dt>
-                        <dd className="break-all">{session.worktreePath}</dd>
-                      </dl>
+                      {branch || session.worktreePath ? (
+                        <>
+                          <h3 className={runtimeLabel}>Task</h3>
+                          <dl className="mb-4 grid grid-cols-[6rem_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 text-[var(--color-text-secondary)]">
+                            {branch ? (
+                              <>
+                                <dt>Branch</dt>
+                                <dd className="min-w-0">
+                                  <button
+                                    className={`${FOCUS_RING_CLASS} relative block min-h-6 max-w-full text-left after:absolute after:inset-x-0 after:-inset-y-2.5`}
+                                    type="button"
+                                    onClick={() => copyBranch(branch)}
+                                  >
+                                    <span className={HARD_WRAP_TEXT_CLASS}>{branch}</span>
+                                  </button>
+                                </dd>
+                              </>
+                            ) : null}
+                            {session.worktreePath ? (
+                              <>
+                                <dt>Worktree</dt>
+                                <dd className="break-all">{session.worktreePath}</dd>
+                              </>
+                            ) : null}
+                          </dl>
+                        </>
+                      ) : null}
                       <h3 className={runtimeLabel}>Agent</h3>
                     </>
                   ) : (
@@ -4229,6 +4234,9 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                       tabIndex={0}
                       className={`${FOCUS_RING_CLASS} cursor-pointer py-3 font-bold uppercase tracking-label text-[var(--color-text-secondary)]`}
                     >
+                      <span className="mr-1.5 inline-flex align-middle">
+                        <IconInfo />
+                      </span>
                       Runtime &amp; Access
                     </summary>
                   )}
@@ -4268,7 +4276,11 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                             ]
                           : []),
                         ["Workspace", session.workspaceExists ? "present" : "missing"],
-                        ["Tokens", <TokenCount session={session} sidebar />],
+                        ...(session.tokenUsageView ||
+                        session.preflightTokenUsageView ||
+                        session.tokenBudgetView
+                          ? [["Tokens", <TokenCount session={session} sidebar />]]
+                          : []),
                         ...(wakeSummary && wakeCountdown
                           ? [
                               ["Wake", wakeSummary.label],
@@ -4297,7 +4309,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
                     ))}
                   </dl>
 
-                  {!phone ? (
+                  {!phone && session.worktreePath ? (
                     <div className="mt-3 border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-2">
                       <div className="text-label uppercase tracking-label text-[var(--color-text-tertiary)]">
                         Worktree path
@@ -4498,7 +4510,6 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
             {sidecarTerminalOpen && canAttach ? (
               <TerminalModal
                 onClose={() => syncTerminalFilter(null)}
-                phone={phone && requestedTerminalSessionId === session.id}
                 opener={terminalOpener.current}
                 session={session}
                 tmuxSessionOverride={

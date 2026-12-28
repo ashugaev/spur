@@ -20,6 +20,30 @@ interface SidecarProps {
   onAction: (name: string, action: "start" | "stop") => Promise<void>;
 }
 
+// URL readiness is projected by the daemon independently of tmux liveness.
+export function PhoneSidecarLinks({
+  session,
+  pendingSidecars,
+}: Pick<SidecarProps, "session" | "pendingSidecars">) {
+  const ready = session.sidecars.filter((sc) => sc.url && !pendingSidecars?.has(sc.name));
+  return ready.map((sc) => (
+    <a
+      key={sc.name}
+      aria-label={`Open sidecar ${sc.name}`}
+      title={`Open sidecar ${sc.name}`}
+      className={`${FOCUS_RING_CLASS} inline-flex min-h-11 min-w-11 items-center justify-center`}
+      href={sc.url}
+      target="_blank"
+      rel="noreferrer"
+    >
+      <span className="inline-flex h-6 items-center gap-1 border border-[var(--color-border-strong)] bg-[var(--color-bg-base)] px-1.5 text-label font-bold uppercase text-[var(--color-accent)] hover:bg-[var(--color-bg-elevated)]">
+        <ArtifactOpenExternalIcon />
+        <span className="max-w-20 truncate">{ready.length > 1 ? sc.name : "Open"}</span>
+      </span>
+    </a>
+  ));
+}
+
 function PlayIcon() {
   return (
     <svg aria-hidden="true" className="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 16 16">
@@ -89,7 +113,7 @@ export function SessionSidecarRows({
                     Terminal
                   </button>
                 ) : null}
-                {sc.url ? (
+                {sc.url && !pending ? (
                   <a
                     className={`${linkClass} hover:no-underline`}
                     href={sc.url}
