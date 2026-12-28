@@ -34668,28 +34668,38 @@ describe("SessionService", () => {
       ["host defer", "queued"],
       ["managed pin", "queued"],
       ["explicit branch", "queued"],
+      ["no preflight", "queued"],
+      ["enable preflight on recovery", "queued"],
       ["host branch", "workspace_ready"],
       ["host defer", "workspace_ready"],
+      ["legacy host", "workspace_ready"],
       ["managed pin", "workspace_ready"],
       ["explicit branch", "workspace_ready"],
+      ["no preflight", "workspace_ready"],
     ] as const)(
-      "resumes %s from %s after preflight is disabled and the pool changes",
+      "resumes %s from %s after the authorization pool changes",
       async (mode, phase) => {
         isolateSessionSlotTool();
         mockClaudeJsonlState("waiting");
         const config = durableConfig();
-        loadConfigMock.mockReturnValue({
+        const enablePreflightOnRecovery = mode === "enable preflight on recovery";
+        const hasPreflight = mode !== "no preflight" && !enablePreflightOnRecovery;
+        const configWithPreflight = {
           ...config,
           projects: {
             api: { ...config.projects.api, preflight: { prompt: "Choose a branch" } },
           },
-        });
+        };
+        if (hasPreflight) {
+          loadConfigMock.mockReturnValue(configWithPreflight);
+        }
         setRecoveryMemory(20_000_000_000);
         const sessions = createSessionStore();
         const { SessionService } = await loadSessionServiceModule();
         const first = new SessionService("/tmp/spur.yaml", "2026-03-18T10:00:00.000Z");
         const pinned = mode === "managed pin";
         const explicitBranch = mode === "explicit branch";
+        const expectedPreflights = hasPreflight && !explicitBranch ? 1 : 0;
         const accounts = ["accepted-pin", "new-ready"].map((id) => ({
           id,
           provider: "claude",
@@ -34740,12 +34750,22 @@ describe("SessionService", () => {
           throw new Error(`Missing durable ${phase} checkpoint`);
         expect(JSON.stringify(checkpoint)).not.toContain("fixture-routing-key");
         expect(JSON.stringify(checkpoint)).not.toContain("http://127.0.0.1:9999");
-        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(explicitBranch ? 0 : 1);
+        expect(runSpawnPreflightMock).toHaveBeenCalledTimes(expectedPreflights);
         first.dispose();
         await first.settleBackgroundSpawns();
 
-        sessions.set(accepted.id, clone(checkpoint));
-        loadConfigMock.mockReturnValue(config);
+        const recovered = clone(checkpoint);
+        if (mode === "legacy host") delete recovered.spawnIntent?.keepClaudePreflightAuthorization;
+        sessions.set(accepted.id, recovered);
+        loadConfigMock.mockReturnValue(enablePreflightOnRecovery ? configWithPreflight : config);
+        if (enablePreflightOnRecovery) {
+          runSpawnPreflightMock.mockImplementationOnce(async () => {
+            expect(sessions.get(accepted.id)?.spawnIntent?.keepClaudePreflightAuthorization).toBe(
+              true,
+            );
+            return { branch: "feature/checkpoint" };
+          });
+        }
         authProxyRegisterSessionMock.mockClear();
         createTmuxSessionMock.mockClear();
         tmuxSessionExistsMock.mockResolvedValue(false);
@@ -34769,12 +34789,14 @@ describe("SessionService", () => {
           await (restored as unknown as DurableService).runMemoryShedTick();
           await restored.settleBackgroundSpawns();
           expect(sessions.get(accepted.id)).toMatchObject({ status: "running" });
-          expect(runSpawnPreflightMock).toHaveBeenCalledTimes(explicitBranch ? 0 : 1);
+          expect(runSpawnPreflightMock).toHaveBeenCalledTimes(
+            enablePreflightOnRecovery ? 1 : expectedPreflights,
+          );
           expect(createTmuxSessionMock).toHaveBeenCalledTimes(1);
           expect(createWorktreeMock).toHaveBeenCalledTimes(
             worktreesBeforeRestart + (phase === "queued" ? 1 : 0),
           );
-          if (pinned || explicitBranch) {
+          if (pinned || explicitBranch || mode === "no preflight") {
             expect(authProxyRegisterSessionMock).toHaveBeenCalledTimes(1);
             expect(authProxyRegisterSessionMock).toHaveBeenCalledWith(
               expect.objectContaining({ accountId: pinned ? "accepted-pin" : null }),

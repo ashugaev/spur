@@ -1477,7 +1477,7 @@ function validateDurableSpawnFields(session: SessionRecord): void {
   );
   durableCheck(
     intent["keepClaudePreflightAuthorization"] === undefined ||
-      (intent["keepClaudePreflightAuthorization"] === true &&
+      (typeof intent["keepClaudePreflightAuthorization"] === "boolean" &&
         session.agent === "claude" &&
         session.worktree &&
         request["branch"] === undefined &&

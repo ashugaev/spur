@@ -1442,7 +1442,7 @@ export interface SessionRecord {
   prompt: string;
   originalTaskPrompt?: string;
   startupAttachmentIds?: string[];
-  spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: true };
+  spawnIntent?: DurableSpawnIntent & { keepClaudePreflightAuthorization?: boolean };
   spawnReceipt?: DurableSpawnReceipt;
   branch: string;
   branchSource?: BranchSource;
