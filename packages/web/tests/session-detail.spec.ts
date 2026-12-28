@@ -1337,12 +1337,14 @@ test.describe("S1: Session detail header", () => {
 });
 
 test.describe("Spur ToDo audit", () => {
-  test("default empty projection is available", async ({ page }) => {
+  test("empty projection hides the ToDo section without an error", async ({ page }) => {
     const session = makeStoppedSession({ id: "detail-todo-empty" });
     await mockSessionDetail(page, session);
+    const todo = page.waitForResponse(`**/api/sessions/${session.id}/todo`);
     await page.goto(`/sessions/${session.id}`);
 
-    await expect(page.getByText("No ToDo items yet.")).toBeVisible();
+    expect((await todo).ok()).toBe(true);
+    await expect(page.getByRole("region", { name: "ToDo", exact: true })).toHaveCount(0);
     await expect(page.getByText(/ToDo unavailable/)).toHaveCount(0);
   });
 
@@ -3088,6 +3090,26 @@ test.describe("S2a: Logs modal", () => {
 
 // S2b: Conversation dialog
 test.describe("S2b: Conversation dialog", () => {
+  async function expectPhoneChatFits(chat: Locator, ...content: Locator[]) {
+    const page = chat.page();
+    for (const target of [
+      page.locator("body"),
+      page.getByRole("main"),
+      chat,
+      chat.getByTestId("conversation-scroll"),
+      ...content,
+    ]) {
+      const widths = await target.evaluate((node) => ({
+        client: node.clientWidth,
+        scroll: node.scrollWidth,
+        viewport: window.innerWidth,
+      }));
+      expect(widths.client, target.toString()).toBeGreaterThan(0);
+      expect(widths.client, target.toString()).toBeLessThanOrEqual(widths.viewport);
+      expect(widths.scroll, target.toString()).toBe(widths.client);
+    }
+  }
+
   test("older-page loading belongs to the pending request", async ({ page }) => {
     const session = makeWorkingSession({ id: "detail-older-owner", state: "waiting" });
     await mockSessionDetail(page, session);
@@ -3173,28 +3195,13 @@ test.describe("S2b: Conversation dialog", () => {
     await expect(chat.getByRole("heading", { name: /dialog/i })).toBeVisible();
     await expect(chat.getByRole("heading", { name: /queued messages/i })).toBeVisible();
     await expect(chat.getByText(longToken, { exact: true })).toHaveCount(2);
-
-    const layout = await page.evaluate(() => {
-      const main = document.querySelector("main");
-      return {
-        bodyScrollWidth: document.body.scrollWidth,
-        bodyClientWidth: document.body.clientWidth,
-        mainScrollWidth: main?.scrollWidth ?? null,
-        mainClientWidth: main?.clientWidth ?? null,
-      };
-    });
-
-    expect(layout.bodyScrollWidth).toBe(layout.bodyClientWidth);
-    expect(layout.mainScrollWidth).toBe(layout.mainClientWidth);
+    await expectPhoneChatFits(chat, chat.getByRole("list", { name: "Queued messages list" }));
   });
 
   test("wide dialog code blocks and tables stay within the mobile viewport width", async ({
     page,
   }) => {
-    // A fenced code block (white-space: pre) and a wide table have irreducible
-    // min-content that `overflow-wrap` cannot break — unlike the plain long token
-    // above. They only stay contained when the mobile grid columns carry min-w-0,
-    // so this guards that fix. See SessionDetail content grid.
+    // Code and tables may scroll internally. The transcript and Chat pane must not.
     const wideCodeLine = `const payload = "${"x".repeat(180)}";`;
     const wideTable = [
       `| ${"alpha".repeat(6)} | ${"bravo".repeat(6)} |`,
@@ -3217,19 +3224,8 @@ test.describe("S2b: Conversation dialog", () => {
     const chat = await openPhonePane(page, "Chat");
     await expect(chat.getByRole("heading", { name: /dialog/i })).toBeVisible();
     await expect(chat.getByText("const payload", { exact: false })).toBeVisible();
-
-    const layout = await page.evaluate(() => {
-      const main = document.querySelector("main");
-      return {
-        bodyScrollWidth: document.body.scrollWidth,
-        bodyClientWidth: document.body.clientWidth,
-        mainScrollWidth: main?.scrollWidth ?? null,
-        mainClientWidth: main?.clientWidth ?? null,
-      };
-    });
-
-    expect(layout.bodyScrollWidth).toBe(layout.bodyClientWidth);
-    expect(layout.mainScrollWidth).toBe(layout.mainClientWidth);
+    await expect(chat.getByRole("table")).toBeVisible();
+    await expectPhoneChatFits(chat);
   });
 
   test("long unbroken dialog and queued tokens hard-wrap on desktop without horizontal overflow", async ({
