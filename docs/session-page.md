@@ -9,6 +9,7 @@ Rejected edits restore the previous tags and show an error.
 
 Below 744 CSS pixels, the task opens first.
 Swipe horizontally to find an agent, then tap its tab. The selected tab scrolls into view.
+Keyboard shortcuts work without on-screen hints. Terminal key buttons stay available.
 
 - Open Task actions beside the title to add an agent or toggle closed agents.
 - Confirm Close task in that menu to close the group. Close session affects the selected agent.

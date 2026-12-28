@@ -80,6 +80,8 @@ OVERLAYS
 
 COPY
 
+  Phone layouts: never show or announce keyboard hints in Spur controls, including keycaps, labels, tooltips, placeholders and the Tags footer.
+  Preserve action names, keyboard operation and terminal buttons that send keystrokes.
   Visible labels use spaces: "Needs Input", never NEEDS_INPUT.
   Buttons, labels, headers uppercase via class; source sentence case.
   Placeholders sentence case: "Filter".

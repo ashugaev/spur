@@ -35,6 +35,7 @@ STRUCTURE
   E20  hand-built tone chip or banner               review, #1515           Chip / Banner
   E21  delayed or view-local tag changes            review                  TagEditor, patterns.md STATES
   E22  empty phone agent shortcuts without actions  review                  patterns.md STATES
+  E23  visible or announced keyboard hints on phones  review                patterns.md COPY
 
 
 PROMOTING A REVIEW CHECK TO THE GUARD
