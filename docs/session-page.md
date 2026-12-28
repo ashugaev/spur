@@ -5,7 +5,7 @@ Use Back to dashboard to return to the selected project.
 Desktop Spawn agent opens another agent in the same checkout with the existing branch defaults.
 
 On desktop, select Terminal, Chat, Widgets or Artifacts beneath the status strip.
-Chat opens by default; empty panes remain available.
+Terminal opens by default. Empty panes remain available.
 Pane changes preserve the selected agent's drafts, files and interactive state.
 Agent navigation retains the existing route reset behavior; pane selection has no global preference.
 

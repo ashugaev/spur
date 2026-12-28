@@ -1754,6 +1754,7 @@ async function readSidecarPortConflict(
 }
 
 type SessionPane = "terminal" | "chat" | "widgets" | "artifacts";
+const DEFAULT_SESSION_PANE: SessionPane = "terminal";
 
 const PANE_FULLSCREEN_EXIT_CLASS = `${ICON_BUTTON_CLASS} ${styles.paneFullscreen} ${styles.paneFullscreenExit} text-[var(--color-text-secondary)]`;
 
@@ -1773,7 +1774,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
     draftGeneration.current += 1;
     setMessage(value);
   };
-  const [pane, setPane] = useState<SessionPane>("chat");
+  const [pane, setPane] = useState<SessionPane>(DEFAULT_SESSION_PANE);
   const [expandedPane, setExpandedPane] = useState<SessionPane | null>(null);
   const [terminalOpenedFor, setTerminalOpenedFor] = useState<string | null>(null);
   const [overlayContainer, setOverlayContainer] = useState<HTMLDivElement | null>(null);
@@ -1902,7 +1903,7 @@ export function SessionDetail({ sessionId, projectId }: SessionDetailProps) {
 
   useEffect(() => {
     lifecycleRef.current = new SessionLifecycleConsumer();
-    setPane("chat");
+    setPane(DEFAULT_SESSION_PANE);
     setExpandedPane(null);
     setTerminalOpenedFor(null);
     setPendingSidecars(new Set());
