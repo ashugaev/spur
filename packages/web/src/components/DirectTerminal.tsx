@@ -292,7 +292,7 @@ export function DirectTerminal({
   const autoFocusRef = useRef(autoFocus);
   visibleRef.current = visible;
   autoFocusRef.current = autoFocus && !requestOpen;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (wasRequestOpen.current && !requestOpen && visible) {
       // A final answer removes its launcher before the dialog closes.
       (questionButton.current ?? arrowButton.current)?.focus({ preventScroll: true });
@@ -425,6 +425,7 @@ export function DirectTerminal({
 
   useScreenWakeLock(visible);
   const voice = useVoiceInput({ contextKey: `terminal:${sessionId}` });
+  const showVoiceDraft = visible && !requestOpen && voice.voiceModalOpen;
   voiceModalOpenRef.current = voice.voiceModalOpen;
   const terminalError =
     voice.voiceModalOpen && voice.voiceError === queueConflictError
@@ -433,13 +434,13 @@ export function DirectTerminal({
   const draftHistory = useInputHistory(TERMINAL_DRAFT_HISTORY_STORAGE_KEY);
 
   useLayoutEffect(() => {
-    if (!visible || !overlayContainer || !voice.voiceModalOpen) return;
+    if (!showVoiceDraft) return;
     const previousFocus = document.activeElement;
     return () => {
       if (visibleRef.current && previousFocus instanceof HTMLElement && previousFocus.isConnected)
         previousFocus.focus();
     };
-  }, [overlayContainer, visible, voice.voiceModalOpen]);
+  }, [showVoiceDraft]);
 
   useEffect(() => {
     if (visible) resizeTerminal();
@@ -1049,7 +1050,7 @@ export function DirectTerminal({
   const terminalActiveVoiceButtonClass =
     "border-[var(--color-status-error)] bg-[var(--color-status-error)]/12 text-[var(--color-status-error)]";
 
-  const voiceConfirmation = visible ? (
+  const voiceConfirmation = showVoiceDraft ? (
     <VoiceConfirmModal
       attachments={voiceAttachments}
       historyEntries={draftHistory.entries}

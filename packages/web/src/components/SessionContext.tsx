@@ -79,7 +79,9 @@ export function useSessionPaneFocus(
   useEffect(() => {
     const pane = ref.current;
     if (!open || covered || !pane) return;
-    if (!pane.contains(document.activeElement)) {
+    // A portal can already own focus when a terminal question hands off to a voice draft.
+    const modal = document.activeElement?.closest('[aria-modal="true"]');
+    if (!pane.contains(document.activeElement) && (!modal || modal.contains(pane))) {
       const previous = lastFocus.current;
       const stops = paneStops(pane);
       (previous && stops.includes(previous) ? previous : stops[0])?.focus({ preventScroll: true });

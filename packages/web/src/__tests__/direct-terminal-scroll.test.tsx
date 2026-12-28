@@ -1,4 +1,6 @@
 import { render, waitFor, act, screen, fireEvent, within } from "@testing-library/react";
+import { useRef } from "react";
+import { useSessionPaneFocus } from "@/components/SessionContext";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 let onBinaryCallback: ((data: string) => void) | null = null;
@@ -348,6 +350,59 @@ function dispatchTouch(
 }
 
 describe("DirectTerminal embedded lifetime", () => {
+  it.each([true, false])(
+    "defers a late voice draft until the terminal question closes with portal=%s",
+    async (portal) => {
+      const { DirectTerminal } = await import("@/components/DirectTerminal");
+      let finish!: (response: Response) => void;
+      const transcript = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const transcribe = vi.fn(() => transcript);
+      vi.mocked(fetch).mockImplementation(async (input) => {
+        if (String(input) === "/api/runtime/voice/transcribe") return transcribe();
+        return Response.json({ available: true, language: "auto" });
+      });
+      const action = { label: "Answer agent question", onOpen: vi.fn() };
+      function View({ open }: { open: boolean }) {
+        const panel = useRef<HTMLDivElement>(null);
+        useSessionPaneFocus(panel, true, open, null);
+        return (
+          <>
+            <div ref={panel}>
+              <DirectTerminal
+                overlayContainer={portal ? document.body : undefined}
+                requestAction={action}
+                requestOpen={open}
+                sessionId="late-voice"
+              />
+            </div>
+            {open ? <input aria-label="Question answer" /> : null}
+          </>
+        );
+      }
+      const { rerender } = render(<View open={false} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Start voice recording" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Edit voice transcript" }));
+      await waitFor(() => expect(transcribe).toHaveBeenCalledOnce());
+      fireEvent.click(screen.getByRole("button", { name: action.label }));
+      expect(action.onOpen).toHaveBeenCalledOnce();
+      rerender(<View open />);
+      const answer = screen.getByRole("textbox", { name: "Question answer" });
+      answer.focus();
+      await act(async () => finish(Response.json({ text: "Hold this draft" })));
+      expect(answer).toHaveFocus();
+      expect(screen.queryByRole("dialog", { name: "Confirm voice input" })).toBeNull();
+      rerender(<View open={false} />);
+      const draft = await screen.findByDisplayValue("Hold this draft");
+      expect(draft).toHaveFocus();
+      fireEvent.click(screen.getByRole("button", { name: "Close voice draft" }));
+      expect(screen.getByRole("button", { name: action.label })).toHaveFocus();
+      expect(transcribe).toHaveBeenCalledOnce();
+      expect(wsInstances).toHaveLength(1);
+    },
+  );
+
   it.each([true, false])(
     "restores the question launcher or arrow control with phone=%s",
     async (phone) => {
