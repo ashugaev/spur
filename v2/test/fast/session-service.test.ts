@@ -28102,8 +28102,14 @@ describe("SessionService", () => {
       await vi.waitFor(() => expect(monitor.attentionRetryWorkspaces.size).toBe(0));
     }
 
-    const replacedAttentionOwners = ["replaced launch", "redeclared status"] as const;
-    it.each(replacedAttentionOwners)("discards the attention edge of a %s", async (change) => {
+    const attentionOwnerChanges = [
+      "replaced launch",
+      "redeclared status",
+      "identical status",
+      "clearing a published edge",
+      "redeclare during PR lookup",
+    ] as const;
+    it.each(attentionOwnerChanges)("tracks the attention edge after %s", async (change) => {
       const { service, internals } = await bootServiceDrainedOfBaselineSweep();
       const launch = "original-launch";
       const asked = {
@@ -28136,7 +28142,13 @@ describe("SessionService", () => {
         >;
         configGeneration: number;
         enrichFullView(record: SessionRecord, ...args: unknown[]): Promise<unknown>;
+        checkPrForSession(record: SessionRecord, state: SessionState): Promise<void>;
       };
+      sendDesktopNotificationMock.mockClear();
+      if (change === "clearing a published edge") {
+        await internals.runAttentionMonitor(false);
+        expect(internals.attentionStates.get(anchor.id)).toBe("needs_input:");
+      }
       fixture.attentionRuntimeAllowances.set(`${anchor.id}\0false`, {
         session: anchor,
         deadlineMs: 2_000,
@@ -28148,20 +28160,31 @@ describe("SessionService", () => {
       const held = new Promise<void>((resolve) => {
         release = resolve;
       });
-      let siblingWaiting = false;
-      const enrich = fixture.enrichFullView.bind(fixture);
-      vi.spyOn(fixture, "enrichFullView").mockImplementation(async (record, ...args) => {
-        if (record.id === "sibling") {
-          siblingWaiting = true;
-          await held;
-        }
-        return enrich(record, ...args);
-      });
-      sendDesktopNotificationMock.mockClear();
+      let waiting = false;
+      const duringPrLookup = change === "redeclare during PR lookup";
+      if (duringPrLookup) {
+        const checkPr = fixture.checkPrForSession.bind(fixture);
+        vi.spyOn(fixture, "checkPrForSession").mockImplementation(async (record, state) => {
+          if (record.id === anchor.id) {
+            waiting = true;
+            await held;
+          }
+          return checkPr(record, state);
+        });
+      } else {
+        const enrich = fixture.enrichFullView.bind(fixture);
+        vi.spyOn(fixture, "enrichFullView").mockImplementation(async (record, ...args) => {
+          if (record.id === "sibling") {
+            waiting = true;
+            await held;
+          }
+          return enrich(record, ...args);
+        });
+      }
       const sweep = internals.runAttentionMonitor(false);
       try {
-        await vi.waitFor(() => expect(siblingWaiting).toBe(true));
-        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(waiting).toBe(true));
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(duringPrLookup ? 0 : 1);
         if (change === "replaced launch") {
           sessions.set(anchor.id, {
             ...anchor,
@@ -28173,7 +28196,9 @@ describe("SessionService", () => {
           vi.setSystemTime(new Date(asked.updatedAt));
           try {
             const owner = { agentLaunchId: launch, revision: 1 };
-            await service.writeTaskStatus(anchor.id, { ...owner, state: "clear" });
+            if (change !== "identical status") {
+              await service.writeTaskStatus(anchor.id, { ...owner, state: "clear" });
+            }
             await service.writeTaskStatus(anchor.id, { ...owner, state: "needs_input" });
             expect(sessions.get(anchor.id)?.taskStatus).toEqual(asked);
           } finally {
@@ -28183,14 +28208,17 @@ describe("SessionService", () => {
         release();
         await sweep;
         await drainAttentionRetries(internals);
-        expect(internals.attentionStates.has(anchor.id)).toBe(false);
-        expect(internals.lastObservedRunStates.has(anchor.id)).toBe(false);
+        expect(internals.attentionStates.has(anchor.id)).toBe(change === "identical status");
+        expect(internals.lastObservedRunStates.has(anchor.id)).toBe(
+          change === "identical status" || change === "clearing a published edge",
+        );
+        expect(sendDesktopNotificationMock).toHaveBeenCalledTimes(duringPrLookup ? 0 : 1);
         await internals.runAttentionMonitor(false);
         await internals.runAttentionMonitor(false);
-        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual([
-          "Spur needs input [anchor]",
-          "Spur needs input [anchor]",
-        ]);
+        const alerts = duringPrLookup || change === "identical status" ? 1 : 2;
+        expect(sendDesktopNotificationMock.mock.calls.map(([notice]) => notice.title)).toEqual(
+          Array.from({ length: alerts }, () => "Spur needs input [anchor]"),
+        );
       } finally {
         release();
         await sweep;

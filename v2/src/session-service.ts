@@ -10579,7 +10579,9 @@ export class SessionService {
           view.state === "needs_input" &&
           view.request?.kind !== "menu" &&
           (view.request || view.stateSource === "task_status") &&
-          !(await this.attentionRequestIsCurrent(view, classified.session))
+          (!(await this.attentionRequestIsCurrent(view, classified.session)) ||
+            (!view.request &&
+              batch.owners.get(view.id)?.taskStatusWrite !== this.taskStatusWrites.get(view.id)))
         ) {
           carryPrevious(view.id, batch);
           return;
@@ -12033,7 +12035,7 @@ export class SessionService {
     const question = declaration.request;
     return request
       ? question?.id === request.id && question.answers.length === request.current
-      : question === undefined && declaration.revision === taskStatusView(observed).revision;
+      : question === undefined && isDeepStrictEqual(current.taskStatus, observed.taskStatus);
   }
 
   private async notifyAttention(
@@ -26040,6 +26042,18 @@ export class SessionService {
       }
       const previous = taskStatusView(session);
       const questions = request.questions;
+      const previousBareAttention =
+        previous.state === "needs_input" &&
+        !previous.request &&
+        !session.taskStatus?.consentChallenge;
+      if (
+        previousBareAttention &&
+        request.state === "needs_input" &&
+        questions === undefined &&
+        request.interfaceManifest === undefined
+      ) {
+        return previous;
+      }
       // One count and byte cap across every question of the request.
       if (questions)
         readRequestImages(
@@ -26089,6 +26103,9 @@ export class SessionService {
             };
       writeSession(this.config.dataDir, record);
       this.taskStatusWrites.set(sessionId, Symbol());
+      if (previousBareAttention && this.attentionStates.get(sessionId) === "needs_input:") {
+        this.attentionStates.delete(sessionId);
+      }
       await this.refreshDashboardCacheEntry(record);
       return taskStatusView(record);
     });
