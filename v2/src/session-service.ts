@@ -93,6 +93,7 @@ import {
 import {
   AuthProxy,
   authProxyBinaryPath,
+  newPreflightAuthorizationId,
   type AuthRegistration,
   type AuthSession,
   type AuthLogin,
@@ -17281,6 +17282,26 @@ export class SessionService {
         ),
       };
     }
+    let authorization: AuthRegistration | undefined;
+    let previewBindingId: string | undefined;
+    const accountId = request.authAccountId;
+    const prepareAuthorization =
+      agent === "claude" && accountId !== undefined
+        ? async () => {
+            const selection = await this.selectSessionAuthorization(
+              agent,
+              project,
+              accountId,
+              false,
+            );
+            if (!selection) return;
+            previewBindingId = newPreflightAuthorizationId();
+            authorization = await this.registerWithQuotaGate(
+              { ...selection, sessionId: previewBindingId },
+              false,
+            );
+          }
+        : undefined;
     try {
       let result: SpawnPreflightResult;
       try {
@@ -17296,7 +17317,10 @@ export class SessionService {
               baseBranch: defaultBranch,
               worktree,
               prompt: request.prompt,
+              ...(authorization ? { claudeAuthorization: authorization } : {}),
             }),
+          undefined,
+          prepareAuthorization,
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -17326,11 +17350,22 @@ export class SessionService {
     } catch (error) {
       if (error instanceof PreflightBatchClaimedError)
         throw this.spawnBatchConflict(error.claimedBy);
+      if (error instanceof AuthorizationError) throw error;
       throw new PreflightPreviewError(
         error,
         preflightBatchId,
         await this.preflightUsageStore.view(preflightBatchId, request.project),
       );
+    } finally {
+      if (previewBindingId) {
+        await this.authProxy.revokeSession(previewBindingId).catch(() => {
+          this.logEvent("auth.preview.revoke_failed", {
+            level: "warn",
+            projectId: request.project,
+            message: "Could not revoke temporary Claude branch preview authorization",
+          });
+        });
+      }
     }
   }
 

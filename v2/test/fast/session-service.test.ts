@@ -65463,6 +65463,75 @@ describe("SessionService", () => {
   });
 
   describe("preflight()", () => {
+    it.each(["omitted", "auto", "pin", "unavailable", "non-Claude"] as const)(
+      "routes the %s preview account and releases temporary authorization",
+      async (mode) => {
+        const config = baseConfig();
+        loadConfigMock.mockReturnValue({
+          ...config,
+          projects: {
+            api: { ...config.projects.api, preflight: { prompt: "Choose a branch" } },
+          },
+        });
+        const account = { id: "selected", provider: "claude", createdAt: "2026-03-18T00:00:00Z" };
+        authAccountsReadMock.mockReturnValue({
+          schema: 1,
+          accounts: [account],
+          pools: {
+            claude: { defaultAccountId: account.id, defaultGeneration: 1, autoRotate: true },
+          },
+        });
+        authProxyGetStateMock.mockResolvedValue({
+          accounts: [{ ...account, status: "ready" }],
+          sessions: [],
+        });
+        runSpawnPreflightMock.mockResolvedValue({
+          branch: "feature/preview",
+          usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+        });
+        const service = await createDisposedSessionService();
+        const project = "api";
+        const existing = await service.createPreflightBatch(project);
+        if (mode === "unavailable") {
+          const { AuthorizationError } = await import("../../src/auth-accounts.js");
+          authProxyRegisterSessionMock.mockRejectedValueOnce(
+            new AuthorizationError("Sign in again"),
+          );
+        }
+        const result = service.preflight({
+          project,
+          prompt: "Branch preview",
+          ...existing,
+          ...(mode === "omitted" ? {} : { authAccountId: mode === "auto" ? null : account.id }),
+          ...(mode === "non-Claude" ? { agent: "codex" } : {}),
+        });
+        if (mode === "unavailable") {
+          await expect(result).rejects.toMatchObject({ statusCode: 409 });
+          expect(runSpawnPreflightMock).not.toHaveBeenCalled();
+          return;
+        }
+        await expect(result).resolves.toMatchObject({
+          branch: "feature/preview",
+          ...existing,
+          preflightTokenUsageView: { totalTokens: 3, attemptCount: 1 },
+        });
+        if (mode === "omitted" || mode === "non-Claude") {
+          expect(authProxyRegisterSessionMock).not.toHaveBeenCalled();
+          expect(runSpawnPreflightMock.mock.calls[0]?.[0]).not.toHaveProperty(
+            "claudeAuthorization",
+          );
+          return;
+        }
+        const accountId = mode === "auto" ? null : account.id;
+        const sessionId = authProxyRegisterSessionMock.mock.calls[0]?.[0].sessionId;
+        expect(sessionId).toMatch(/^preflight_[a-f0-9]{32}$/);
+        expect(runSpawnPreflightMock.mock.calls[0]?.[0]).toMatchObject({
+          claudeAuthorization: { accountId, sessionId },
+        });
+        expect(authProxyRevokeSessionMock).toHaveBeenCalledExactlyOnceWith(sessionId);
+      },
+    );
+
     it("returns branch when project has preflight config and worktree enabled", async () => {
       loadConfigMock.mockReturnValue({
         ...baseConfig(),

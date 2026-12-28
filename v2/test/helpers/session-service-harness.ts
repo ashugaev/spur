@@ -698,6 +698,8 @@ vi.mock("../../src/auth-accounts.js", async (importOriginal) => ({
 
 vi.mock("../../src/auth-proxy.js", async (importOriginal) => ({
   authSessionSchema: (await importOriginal<typeof authProxyModule>()).authSessionSchema,
+  newPreflightAuthorizationId: (await importOriginal<typeof authProxyModule>())
+    .newPreflightAuthorizationId,
   authProxyBinaryPath: () => "/fixture/auth-proxy",
   AuthProxy: class {
     constructor(

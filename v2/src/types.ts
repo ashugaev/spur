@@ -1843,6 +1843,7 @@ export interface PreflightRequest {
   project: string;
   prompt: string;
   agent?: AgentName;
+  authAccountId?: string | null;
   overrides?: SpawnOverrides;
   preflightBatchId?: string;
 }
