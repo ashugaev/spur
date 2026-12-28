@@ -28,6 +28,7 @@ type TagEdit = {
   read: number;
   phase: "sending" | "unknown" | "settled";
   matchingRead?: true;
+  summaryTags?: Map<string, string[]>;
   verifying?: true;
 };
 
@@ -50,6 +51,10 @@ function reflectsChange(tags: string[], { add, remove }: TagChange): boolean {
     !add?.some((tag) => !remove?.includes(tag) && !tags.includes(tag)) &&
     !remove?.some((tag) => tags.includes(tag))
   );
+}
+
+function applyChange(tags: string[], { add, remove }: TagChange): string[] {
+  return [...new Set([...tags, ...(add ?? [])])].filter((tag) => !remove?.includes(tag));
 }
 
 function readReceipt(value: unknown): Receipt | undefined {
@@ -149,7 +154,11 @@ export class SessionTags {
     if (!instanceId || !this.acceptInstance(instanceId, read)) return;
     // One authoritative observation per desk and read; prefer the caller over a cached sibling.
     for (const [key, edit] of this.edits) {
-      if (read <= edit.read || (!detail && edit.phase === "unknown")) continue;
+      if (read <= edit.read) continue;
+      if (!detail && edit.phase === "unknown") {
+        this.verifyChangedSummary(instanceId, key, edit, rows);
+        continue;
+      }
       const row =
         rows.find((row) => row.id === edit.caller && snapshotKey(row) === key) ??
         rows.find((row) => snapshotKey(row) === key);
@@ -162,6 +171,27 @@ export class SessionTags {
       }
       this.observeTags(edit, tags, read);
     }
+  }
+
+  private verifyChangedSummary(
+    instanceId: string,
+    key: string,
+    edit: TagEdit,
+    rows: readonly SpurSessionView[],
+  ) {
+    if (edit.verifying) return;
+    const previous = (edit.summaryTags ??= new Map());
+    let changedId: string | undefined;
+    for (const row of rows) {
+      if (row.lifecycle.instanceId !== instanceId || snapshotKey(row) !== key) continue;
+      const tags = row.slots?.tags ?? [];
+      const seen = previous.get(row.id);
+      previous.set(row.id, tags);
+      if ((!seen || !sameTags(seen, tags)) && !sameTags(edit.confirmed, tags)) {
+        changedId ??= row.id;
+      }
+    }
+    if (changedId) void this.verify(instanceId, key, edit, changedId);
   }
 
   project<T extends SessionTagTarget>(row: T): T {
@@ -214,11 +244,12 @@ export class SessionTags {
     if (edit.phase === "settled") return this.reconcile(edit, tags);
     // A matching read can reflect another client's write. Keep delivery unconfirmed.
     if (reflectsChange(tags, edit.change)) edit.matchingRead = true;
-    if (edit.phase === "unknown" && edit.matchingRead && !sameTags(edit.tags, tags)) {
-      edit.tags = tags;
-      this.patchCaches();
-      this.publish();
-    }
+    if (edit.phase !== "unknown") return;
+    const visible = edit.matchingRead ? tags : applyChange(tags, edit.change);
+    if (sameTags(edit.tags, visible)) return;
+    edit.tags = visible;
+    this.patchCaches();
+    this.publish();
   }
 
   async apply(row: SessionTagTarget, change: TagChange) {
@@ -226,9 +257,7 @@ export class SessionTags {
     if (!instanceId || instanceId !== this.instanceId || this.isPending(row)) return;
     const key = ownerKey(row);
     const confirmed = this.project(row).tags;
-    const tags = [...new Set([...confirmed, ...(change.add ?? [])])].filter(
-      (tag) => !change.remove?.includes(tag),
-    );
+    const tags = applyChange(confirmed, change);
     if (sameTags(confirmed, tags)) return;
     const edit: TagEdit = {
       caller: row.id,

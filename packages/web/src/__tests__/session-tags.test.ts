@@ -105,28 +105,42 @@ describe("shared session tags", () => {
     expect(controller.project(toDashboardSession(source)).tags).toEqual(["first", "external"]);
   });
 
-  it("keeps ambiguous delivery pending without polling detail from dashboard reads", async () => {
+  it("refreshes other clients' tags on a changed dashboard read without unlocking", async () => {
     const controller = sessionTags(new QueryClient());
     const source = view("desk-first");
     controller.observe("first", [source], controller.beginRead());
     const report = vi.fn();
     controller.subscribeToErrors(report);
-    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    const sibling = view("desk-sibling", ["external"]);
+    const verify = Promise.withResolvers<Response>();
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json(source))
+      .mockReturnValueOnce(verify.promise);
     await controller.apply(toDashboardSession(source), { add: ["bug"] });
     expect(controller.isPending(toDashboardSession(source))).toBe(true);
     expect(report).toHaveBeenCalledWith("Tag change unconfirmed. Refresh to check the tags.");
-    await controller.apply(toDashboardSession(source), { remove: ["bug"] });
+    controller.observe("first", [source], controller.beginRead());
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    controller.observe("first", [source, sibling], controller.beginRead());
+    controller.observe("first", [source, sibling], controller.beginRead());
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       "/api/sessions/desk-first/tags",
       "/api/sessions/desk-first",
+      "/api/sessions/desk-sibling",
     ]);
-    const sibling = view("desk-sibling", ["bug", "external"]);
-    controller.observe("first", [sibling], controller.beginRead());
-    controller.observe("first", [sibling], controller.beginRead());
-    expect(fetch).toHaveBeenCalledTimes(2);
-    controller.observe("first", [sibling], controller.beginRead(), true);
+    expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug"]);
+    verify.resolve(Response.json(sibling));
+    await vi.waitFor(() => {
+      expect(controller.project(toDashboardSession(source)).tags).toEqual(["external", "bug"]);
+    });
+
+    controller.observe("first", [source, sibling], controller.beginRead());
+    await controller.apply(toDashboardSession(sibling), { remove: ["external"] });
+    expect(fetch).toHaveBeenCalledTimes(3);
     expect(controller.isPending(toDashboardSession(source))).toBe(true);
-    expect(controller.project(toDashboardSession(source)).tags).toEqual(["bug", "external"]);
   });
 
   it("holds an inverse edit through partial and matching reads after an unconfirmed write", async () => {
